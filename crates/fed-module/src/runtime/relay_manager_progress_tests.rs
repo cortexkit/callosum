@@ -1221,10 +1221,41 @@ mod relay_manager_progress {
         }
 
         async fn live_session(class: DeviceClass, vault: &Vault) -> Live {
-            let (fixture, manager) = idle_fixture();
-            let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
-            entry.device_class = Some(class);
-            fixture.admission.lock_state().roster_entry = Some(entry);
+            let (mut fixture, mut manager) = idle_fixture();
+            let entry = fixture
+                .shared
+                .store
+                .roster_entry(fixture.peer_key.public())
+                .unwrap()
+                .unwrap();
+            crate::store::roster_cli_set_class(
+                &fixture.root.join("store.db"),
+                fixture.peer_key.public(),
+                entry.roster_version,
+                None,
+                class.as_str(),
+            )
+            .unwrap();
+            let entry = fixture
+                .shared
+                .store
+                .roster_entry(fixture.peer_key.public())
+                .unwrap()
+                .unwrap();
+            assert_eq!(entry.device_class, Some(class));
+            let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+                Arc::clone(&fixture.shared.store),
+                fixture.peer_key.public(),
+                Arc::clone(&fixture.shared.health),
+                manager.peer().name.clone(),
+                DEFAULT_MAX_BODY_BYTES,
+            );
+            admission.publish_roster_entry(entry);
+            admission.state.lock().unwrap().static_expose =
+                manager.peer().expose.clone().into();
+            manager.runtime.admission = Arc::clone(&admission);
+            manager.link = Arc::new(PeerLink::new(&manager.runtime));
+            fixture.admission = admission;
             let source = Arc::new(VaultOwnKeyRecord::rotating(Arc::clone(
                 fixture.shared.health.own_record_sessions(),
             )));

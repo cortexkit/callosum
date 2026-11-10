@@ -447,7 +447,7 @@ impl PeerLink {
         );
         Self {
             shared: Arc::clone(&runtime.shared),
-            catalog_observation: Mutex::new(None),
+            catalog_observation: Arc::new(Mutex::new(None)),
             peer_fp,
             session,
             admission,
@@ -767,14 +767,17 @@ impl PeerLink {
         panic!("provider reconcile worker did not complete {expected} attempts");
     }
 
-    pub(super) async fn translate_catalog(&self, body: &[u8]) -> Result<Vec<RemoteModule>, String> {
+    pub(super) async fn translate_catalog(
+        &self,
+        body: &[u8],
+    ) -> Result<Vec<RemoteModule>, CatalogRejection> {
         // The caller holds the body credit until this returns. Parse
         // concurrency is a separate bound on transient DOMs, and provider
         // drains stay outside the session loop.
         let parse_permit = Arc::clone(&self.catalog_parse_permits)
             .acquire_owned()
             .await
-            .map_err(|_| "catalog parse limiter closed".to_string())?;
+            .map_err(|_| CatalogRejection::Unusable("catalog parse limiter closed".into()))?;
         // A catalog body can be 1 MiB, and parsing it inline would stall every
         // other task on this async worker. The parse permit moves into the
         // blocking task, so a parse whose caller was dropped keeps counting
@@ -785,7 +788,9 @@ impl PeerLink {
             translate_and_validate_catalog(&body)
         })
         .await
-        .map_err(|error| format!("catalog translation task failed: {error}"))?
+        .map_err(|error| {
+            CatalogRejection::Unusable(format!("catalog translation task failed: {error}"))
+        })?
     }
 
     #[cfg(test)]
@@ -822,17 +827,26 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
     ) -> Result<(), String> {
-        let mut latest = self.catalog_observation.lock().await;
+        let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
         let translated = self.translate_catalog(body).await;
         let modules = match translated {
             Ok(modules) => modules,
             Err(error) => {
-                if self.admission.catalog_session_current(session_generation) {
-                    self.forget_catalog().await;
-                    self.teardown_providers().await;
+                if matches!(error, CatalogRejection::ClassA(_))
+                    && self.admission.reject_computer_catalog(session_generation)
+                {
+                    self.clear_pending_provider_reconcile();
+                    let link = Arc::clone(self);
+                    tokio::spawn(async move {
+                        // Keep later accepted snapshots behind the deletion, but
+                        // never make the rejected session's BYE wait for a drain.
+                        let _observation = latest;
+                        link.forget_catalog().await;
+                        link.teardown_providers().await;
+                    });
                 }
-                return Err(error);
+                return Err(error.to_string());
             }
         };
         if self.admission.catalog_session_current(session_generation)

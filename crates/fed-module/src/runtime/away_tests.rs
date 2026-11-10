@@ -502,16 +502,267 @@ async fn away_class_a_catalog_violation_discards_stored_catalog_and_providers() 
         .unwrap()
         .is_some());
     assert!(!link.provider_snapshot().is_empty());
-    let oversized = vec![b' '; MAX_CATALOG_BODY_BYTES as usize + 1];
+    let oversized = provider_catalog_body(
+        (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+            .map(|index| {
+                provider_catalog_module(
+                    format!("candidate-{index}"),
+                    serde_json::json!({"type":"object"}),
+                )
+            })
+            .collect(),
+    );
     assert!(link
         .process_catalog(generation, 2, &oversized)
         .await
         .is_err());
+    // Withdrawal is serialized with reconciliation, not with the session's BYE.
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if link.provider_snapshot().is_empty()
+                && harness
+                    .store
+                    .peer_catalog(harness.peer_public)
+                    .unwrap()
+                    .is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Class-A violation did not withdraw the computer catalog");
     assert!(link.provider_snapshot().is_empty());
     assert!(harness
         .store
         .peer_catalog(harness.peer_public)
         .unwrap()
         .is_none());
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn away_unusable_catalog_preserves_computer_snapshot_and_stored_catalog() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "incumbent".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let generation = harness.admission.session_generation().unwrap();
+    link.process_catalog(generation, 1, &body).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    let providers = link.provider_snapshot();
+    for invalid in [b"{".as_slice(), b"null", b"{}"] {
+        assert!(link.process_catalog(generation, 2, invalid).await.is_err());
+        assert_eq!(link.provider_snapshot(), providers);
+        assert_eq!(link.last_applied_generation(), Some(1));
+        assert_eq!(
+            harness
+                .store
+                .peer_catalog(harness.peer_public)
+                .unwrap()
+                .unwrap()
+                .0,
+            body
+        );
+    }
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn away_invalid_stored_catalog_does_not_stop_the_connection_manager() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    assert!(harness
+        .store
+        .save_peer_catalog(
+            harness.peer_public,
+            entry.roster_version,
+            b"{}",
+            unix_now_ms(),
+        )
+        .unwrap());
+    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+    harness.admission.down("restart");
+    let (accepted_tx, accepted_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let manager = ConnectionManager::new(PeerRuntime {
+        shared: Arc::clone(&session.shared),
+        peer: Arc::clone(&session.peer),
+        origin: PeerOrigin::StaticProfile,
+        admission: Arc::clone(&harness.admission),
+        mutating_lane: Arc::clone(&harness.lane),
+        accepted_rx,
+        control_rx,
+    });
+    let link = Arc::clone(&manager.link);
+    let task = tokio::spawn(manager.run());
+    timeout(Duration::from_secs(30), async {
+        loop {
+            assert!(
+                !session.shared.shutdown.is_cancelled(),
+                "catalog restore stopped callosum"
+            );
+            if harness
+                .store
+                .peer_catalog(harness.peer_public)
+                .unwrap()
+                .is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("invalid stored catalog was not discarded");
+    assert!(!accepted_tx.is_closed());
+    assert!(!task.is_finished());
+    assert!(link.provider_snapshot().is_empty());
+    assert!(harness.admission.lock_state().away_since_ms.is_none());
+    session.shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn away_class_a_catalog_byes_while_reconcile_worker_is_draining() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let (session, events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    let generation = harness.admission.session_generation().unwrap();
+    link.process_catalog(generation, 1, &body).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    let (drain_entered_tx, drain_entered_rx) = oneshot::channel();
+    let (drain_release_tx, drain_release_rx) = oneshot::channel();
+    link.set_provider_drain_wait(drain_entered_tx, drain_release_rx);
+    let session_task = tokio::spawn(session.run(events));
+    let mut replacement = provider_reconcile_test_module_value();
+    replacement["concurrency"] = serde_json::json!("stateless_parallel");
+    harness
+        .send_catalog(2, provider_catalog_body(vec![replacement]))
+        .await;
+    timeout(Duration::from_secs(30), drain_entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let oversized = provider_catalog_body(
+        (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
+            .map(|index| {
+                provider_catalog_module(
+                    format!("candidate-{index}"),
+                    serde_json::json!({"type":"object"}),
+                )
+            })
+            .collect(),
+    );
+    harness.send_catalog(3, oversized).await;
+    loop {
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+        if let FedHeader::Bye { code, .. } = frame.header {
+            assert_eq!(code, "fed_protocol_violation");
+            break;
+        }
+    }
+    timeout(Duration::from_secs(30), session_task)
+        .await
+        .unwrap()
+        .unwrap();
+    harness.admission.down("test session closed");
+    drain_release_tx.send(()).unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            if link.provider_snapshot().is_empty()
+                && harness
+                    .store
+                    .peer_catalog(harness.peer_public)
+                    .unwrap()
+                    .is_none()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Class-A cleanup did not finish after the drain");
+    harness.cleanup();
+}
+
+fn provider_reconcile_test_module_value() -> serde_json::Value {
+    provider_catalog_module(
+        "registration-race".into(),
+        serde_json::json!({"type":"object"}),
+    )
+}
+
+#[tokio::test]
+async fn away_generic_protocol_violation_preserves_last_verified_computer_catalog() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    link.process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    let providers = link.provider_snapshot();
+    let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let mut manager = ConnectionManager::new(PeerRuntime {
+        shared: Arc::clone(&session.shared),
+        peer: Arc::clone(&session.peer),
+        origin: PeerOrigin::StaticProfile,
+        admission: Arc::clone(&harness.admission),
+        mutating_lane: Arc::clone(&harness.lane),
+        accepted_rx,
+        control_rx,
+    });
+    manager.link = Arc::clone(&link);
+    harness
+        .health
+        .set_for_peer(harness.peer_public, "peer", "closed:protocol_violation");
+    assert_eq!(
+        manager
+            .after_session_close(
+                &CloseReason::Violation {
+                    what: "declared body_len over negotiated cap".into(),
+                },
+                CarrierKind::Tcp
+            )
+            .await,
+        SessionCloseClass::Partition
+    );
+    assert_eq!(link.provider_snapshot(), providers);
+    assert_eq!(
+        harness
+            .store
+            .peer_catalog(harness.peer_public)
+            .unwrap()
+            .unwrap()
+            .0,
+        body
+    );
+    assert!(harness
+        .admission
+        .away_error(providers[0].1, "peer")
+        .is_some());
+    assert!(
+        harness.health.status().1,
+        "away retention must not hide a protocol fault"
+    );
+    link.teardown_providers().await;
     harness.cleanup();
 }

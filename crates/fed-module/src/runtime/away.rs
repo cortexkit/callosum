@@ -273,16 +273,64 @@ impl PeerLink {
             .as_ref()
             .map(|(peer, store)| (Arc::clone(store), *peer))
             .ok_or("computer catalog has no store")?;
-        let stored = run_blocking("restore peer catalog", move || store.peer_catalog(peer))
+        let restored = async {
+            let stored = run_blocking("restore peer catalog", move || store.peer_catalog(peer))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            let Some((body, since)) = stored else {
+                return Ok(());
+            };
+            self.restore_away_catalog_body(&body, since).await
+        }
+        .await;
+        if let Err(error) = restored {
+            // A previously accepted catalog can become invalid after an upgrade.
+            // Discard only that peer's cache so the next live catalog can repair it.
+            tracing::warn!(target: "runtime", "discarding stored catalog for peer {}: {error}", self.peer_fp);
+            self.forget_catalog().await;
+            self.teardown_providers().await;
+        }
+        Ok(())
+    }
+
+    async fn restore_away_catalog_body(&self, body: &[u8], since: u64) -> Result<(), String> {
+        let modules = self
+            .translate_catalog(body)
             .await
-            .map_err(|error| error.to_string())?
             .map_err(|error| error.to_string())?;
-        let Some((body, since)) = stored else {
-            return Ok(());
-        };
-        let modules = self.translate_catalog(&body).await?;
         let _processing = self.catalog_processing.lock().await;
-        self.admission.lock_state().away_since_ms = Some(since);
+        let mut providers = ProviderSetLease::take(&self.providers);
+        let stage = providers.providers_mut().stage_reconcile(0, &modules).await;
+        let ProviderReconcileStage::Prepared(staged) = stage else {
+            return Err("stored catalog could not be reconciled".into());
+        };
+        if staged.registration_failed {
+            return Err("stored catalog provider registration failed".into());
+        }
+        {
+            let _barrier = self.admission.local_membership.admission_barrier();
+            let mut state = self.admission.lock_state();
+            if state.tombstoned
+                || state.membership_latched
+                || !self.admission.local_membership.gate().allows_new
+                || state.session.is_some()
+                || !state.roster_entry.as_ref().is_some_and(|entry| {
+                    entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+                })
+            {
+                return Err("stored catalog authority changed before restoration".into());
+            }
+            for generation in staged.authority_generations() {
+                state
+                    .providers
+                    .get_mut(&generation)
+                    .expect("staged provider")
+                    .lifecycle = ProviderLifecycle::Away;
+            }
+            providers.providers_mut().commit_staged_reconcile(staged);
+            state.away_since_ms = Some(since);
+        }
         if let Some((health, peer, _)) = &self.admission.health {
             if let Some(entry) = health
                 .peers
@@ -291,29 +339,6 @@ impl PeerLink {
                 .get_mut(peer)
             {
                 entry.away_since_ms = Some(since);
-            }
-        }
-        let mut providers = ProviderSetLease::take(&self.providers);
-        let stage = providers.providers_mut().stage_reconcile(0, &modules).await;
-        if let ProviderReconcileStage::Prepared(staged) = stage {
-            let _barrier = self.admission.local_membership.admission_barrier();
-            let mut state = self.admission.lock_state();
-            if !state.tombstoned
-                && !state.membership_latched
-                && self.admission.local_membership.gate().allows_new
-                && state.session.is_none()
-                && state.roster_entry.as_ref().is_some_and(|entry| {
-                    entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
-                })
-            {
-                for generation in staged.authority_generations() {
-                    state
-                        .providers
-                        .get_mut(&generation)
-                        .expect("staged provider")
-                        .lifecycle = ProviderLifecycle::Away;
-                }
-                providers.providers_mut().commit_staged_reconcile(staged);
             }
         }
         Ok(())
@@ -334,6 +359,23 @@ impl PeerLink {
                 tracing::error!(target: "runtime", "catalog deletion failed: {error}");
                 self.shared.shutdown.cancel();
             }
+        }
+    }
+
+    pub(super) async fn mark_catalog_away(&self, peer: PublicKey) {
+        let since = self.shared.health.peer_snapshot(peer)["away_since_ms"]
+            .as_u64()
+            .unwrap_or_else(unix_now_ms);
+        self.admission.lock_state().away_since_ms = Some(since);
+        self.machine_notice("away");
+        let store = Arc::clone(&self.shared.store);
+        let result = run_blocking("mark peer catalog away", move || {
+            store.mark_peer_catalog_away(peer, since)
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::error!(target: "runtime", "cannot persist machine away timestamp: {result:?}");
+            self.shared.shutdown.cancel();
         }
     }
 }

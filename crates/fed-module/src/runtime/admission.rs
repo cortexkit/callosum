@@ -1354,6 +1354,7 @@ impl PeerAdmission {
                 peer_max_body: negotiated.peer_max_body_bytes,
             },
             serving_admission_open: false,
+            catalog_rejected: false,
             fence: fence.clone(),
         });
         debug_assert!(state.session.as_ref().is_some_and(|session| {
@@ -2633,8 +2634,35 @@ impl PeerAdmission {
         generation: u64,
     ) -> bool {
         state.session.as_ref().is_some_and(|session| {
-            session.generation == generation && !session.fence.is_cancelled()
+            session.generation == generation
+                && !session.catalog_rejected
+                && !session.fence.is_cancelled()
         })
+    }
+
+    pub(super) fn reject_computer_catalog(&self, generation: u64) -> bool {
+        let mut state = self.lock_state();
+        if !Self::catalog_session_current_locked(&state, generation)
+            || !state.roster_entry.as_ref().is_some_and(|entry| {
+                entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+            })
+        {
+            return false;
+        }
+        // Refuse new calls through existing providers and prevent an in-flight
+        // reconciliation from publishing, without fencing the BYE transport.
+        state
+            .session
+            .as_mut()
+            .expect("current session")
+            .catalog_rejected = true;
+        state.away_since_ms = None;
+        for provider in state.providers.values_mut() {
+            provider.lifecycle = ProviderLifecycle::Draining;
+        }
+        drop(state);
+        self.changed.notify_waiters();
+        true
     }
 
     pub(super) fn catalog_session_current(&self, generation: u64) -> bool {
@@ -3732,10 +3760,28 @@ pub(super) fn provider_reconcile_retry_delay(attempt: usize) -> Duration {
 
 /// Translate a peer catalog body and apply the Class-A checks. CPU-bound on up
 /// to a 1 MiB body, so callers run it on the blocking pool.
-pub(super) fn translate_and_validate_catalog(body: &[u8]) -> Result<Vec<RemoteModule>, String> {
+pub(super) fn translate_and_validate_catalog(
+    body: &[u8],
+) -> Result<Vec<RemoteModule>, CatalogRejection> {
     #[cfg(test)]
     CATALOG_TRANSLATIONS_ON_THREAD.with(|count| count.set(count.get() + 1));
-    let modules = translate_snapshot(body).map_err(|error| error.to_string())?;
-    validate_class_a(&modules).map_err(|error| error.to_string())?;
+    let modules =
+        translate_snapshot(body).map_err(|error| CatalogRejection::Unusable(error.to_string()))?;
+    validate_class_a(&modules).map_err(CatalogRejection::ClassA)?;
     Ok(modules)
+}
+
+#[derive(Debug)]
+pub(super) enum CatalogRejection {
+    Unusable(String),
+    ClassA(CatalogCapViolation),
+}
+
+impl std::fmt::Display for CatalogRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unusable(error) => error.fmt(formatter),
+            Self::ClassA(error) => error.fmt(formatter),
+        }
+    }
 }

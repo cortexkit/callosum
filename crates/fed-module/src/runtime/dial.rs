@@ -1408,25 +1408,7 @@ impl ConnectionManager {
         tracing::warn!(target: "runtime", "peer {} left dormant: {detail}", self.peer().name);
         let computer = self.link.admission.is_computer();
         if computer {
-            let since = self
-                .runtime
-                .shared
-                .health
-                .peer_snapshot(self.peer().public_key)["away_since_ms"]
-                .as_u64()
-                .unwrap_or_else(unix_now_ms);
-            self.link.admission.lock_state().away_since_ms = Some(since);
-            self.link.machine_notice("away");
-            let store = Arc::clone(&self.runtime.shared.store);
-            let peer = self.peer().public_key;
-            let result = run_blocking("mark peer catalog away", move || {
-                store.mark_peer_catalog_away(peer, since)
-            })
-            .await;
-            if !matches!(result, Ok(Ok(()))) {
-                tracing::error!(target: "runtime", "cannot persist machine away timestamp: {result:?}");
-                self.runtime.shared.shutdown.cancel();
-            }
+            self.link.mark_catalog_away(self.peer().public_key).await;
         }
         self.link.teardown_reachable_close_inner(computer).await;
         self.runtime.shared.health.set_for_peer(
@@ -2453,10 +2435,20 @@ impl ConnectionManager {
         let protocol_fault = matches!(reason, CloseReason::Violation { .. })
             || matches!(reason, CloseReason::LocalBye { code } | CloseReason::LocalClose { code }
                 | CloseReason::PeerBye { code } if code == "fed_protocol_violation");
-        if protocol_fault {
-            self.link.forget_catalog().await;
-        }
-        let class = if self.link.admission.is_computer()
+        let computer = self.link.admission.is_computer();
+        // Decoder violations, including catalog byte caps, do not identify the
+        // offending frame. Retain the last verified computer catalog as away;
+        // only a typed Class-A module/tool count-cap rejection revokes it.
+        let retain_catalog = computer
+            && protocol_fault
+            && !self
+                .link
+                .admission
+                .lock_state()
+                .session
+                .as_ref()
+                .is_some_and(|session| session.catalog_rejected);
+        let class = if computer
             && !protocol_fault
             && (matches!(
                 reason,
@@ -2475,7 +2467,12 @@ impl ConnectionManager {
         };
         match class {
             SessionCloseClass::Partition | SessionCloseClass::Graceful => {
-                self.link.teardown_reachable_close().await;
+                if retain_catalog {
+                    self.link.mark_catalog_away(self.peer().public_key).await;
+                }
+                self.link
+                    .teardown_reachable_close_inner(retain_catalog)
+                    .await;
             }
             SessionCloseClass::Dormant => {}
             SessionCloseClass::Rotation => {

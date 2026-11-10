@@ -1200,6 +1200,7 @@ struct AdmissionSession {
     /// Current-session serving admission. This can close independently of the
     /// transport fence so a terminal BYE can still be written.
     serving_admission_open: bool,
+    catalog_rejected: bool,
     fence: CancellationToken,
 }
 
@@ -1569,7 +1570,7 @@ thread_local! {
 
 struct PeerLink {
     shared: Arc<Shared>,
-    catalog_observation: Mutex<Option<(u64, u64)>>,
+    catalog_observation: Arc<Mutex<Option<(u64, u64)>>>,
     peer_fp: String,
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,

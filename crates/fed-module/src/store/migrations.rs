@@ -1151,7 +1151,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 away_since_ms INTEGER NULL
             );
             CREATE TRIGGER peer_catalogs_roster_update AFTER UPDATE ON roster
-            WHEN NEW.provenance NOT IN ('local_verified', 'org_member')
+            WHEN NEW.provenance IS NOT OLD.provenance
                 OR NEW.device_class IS NOT 'computer'
                 OR NEW.device_epoch != OLD.device_epoch
                 OR NEW.ceremony_counter != OLD.ceremony_counter
