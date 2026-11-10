@@ -1242,6 +1242,9 @@ impl ReexportHandler {
                                     return error;
                                 }
                             }
+                            if let Some(dispatch) = self.claim_names.as_ref() {
+                                dispatch.deferred_activation.wake.notify_one();
+                            }
                             terminal_to_handler_outcome(terminal)
                         }
                         OutboundReply::Recovery(settlement) => {
@@ -1346,6 +1349,9 @@ impl ReexportHandler {
                 Ok(Ok(()))
             ) {
                 tracing::error!(target: "runtime", "deferred observation could not be persisted; keeping the request fenced");
+            }
+            if let Some(dispatch) = self.claim_names.as_ref() {
+                dispatch.deferred_activation.wake.notify_one();
             }
         }
     }

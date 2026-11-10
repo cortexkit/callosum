@@ -78,7 +78,7 @@ impl FedStore {
     ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
         let incoming_digest = send_log_body_digest(outcome_body);
-        self.store.with_conn(|conn| {
+        let result = self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4,
@@ -129,7 +129,12 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
-        })
+        })?;
+        #[cfg(test)]
+        if matches!(result, SettlementTransition::Applied) {
+            super::deferred::deferred_fault(super::deferred::DeferredFault::Settlement)?;
+        }
+        Ok(result)
     }
 
     /// Durably settle a recovery state without overwriting another winner.
@@ -144,7 +149,7 @@ impl FedStore {
             ));
         }
         let settled_ms = now_unix_ms();
-        self.store.with_conn(|conn| {
+        let result = self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = ?3, outcome_kind = NULL, outcome_body = NULL, settled_ms = ?4
@@ -170,7 +175,12 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
-        })
+        })?;
+        #[cfg(test)]
+        if matches!(result, SettlementTransition::Applied) {
+            super::deferred::deferred_fault(super::deferred::DeferredFault::Settlement)?;
+        }
+        Ok(result)
     }
 
     /// Non-terminal rows (`intent` or `sent`) consumed by the recovery slice.
@@ -366,7 +376,7 @@ impl FedStore {
             )?;
             let mut compact = transaction.prepare(
                 "UPDATE send_log SET outcome_body = NULL, body_compacted = 1, body_digest = ?3
-                 WHERE incarnation = ?1 AND seq = ?2",
+                 WHERE incarnation = ?1 AND seq = ?2 AND deferred_request_id IS NULL",
             )?;
             for (incarnation, seq, body_len, stored_digest) in &candidates {
                 let digest = match stored_digest {
@@ -634,7 +644,7 @@ fn send_log_settled_watermark_conn(
     }))
 }
 
-fn send_log_get_conn(
+pub(super) fn send_log_get_conn(
     conn: &rusqlite::Connection,
     effect: &EffectRef,
 ) -> rusqlite::Result<Option<SendLogRow>> {

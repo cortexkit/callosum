@@ -2,6 +2,7 @@
 
 use super::*;
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
 
 pub const DEFERRED_RECEIPT_RETENTION_MS: u64 = 8 * 24 * 60 * 60 * 1_000;
 pub const DEFERRED_YOUNG_TERMINAL_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -140,6 +141,101 @@ pub(crate) struct DeferredActivationFacts {
     pub content_version: Option<String>,
 }
 
+/// A transaction-local view of one attempt. Mutation decisions must use the
+/// durable send-log winner, even when a newer wire observation disagrees.
+pub(crate) struct DeferredReductionInput {
+    pub attempt: DeferredAttempt,
+    pub mutating: bool,
+    pub stop_reason: Option<String>,
+    pub deadline_ms: u64,
+    pub charged_attempts: u32,
+    pub capacity_refusals: u32,
+    pub observation_kind: Option<String>,
+    pub observation_code: Option<String>,
+    pub body: Option<Vec<u8>>,
+    pub size: Option<u64>,
+    pub winner: Option<SendLogRow>,
+    pub retired: bool,
+    pub recovering: bool,
+    pub now: u64,
+}
+
+pub(crate) enum DeferredDecision {
+    Keep,
+    Pending,
+    Retry {
+        charged_attempts: u32,
+        capacity_refusals: u32,
+        delay_ms: u64,
+        code: Option<String>,
+    },
+    Terminal {
+        state: &'static str,
+        kind: &'static str,
+        code: Option<String>,
+        body: Option<Vec<u8>>,
+        size: Option<u64>,
+    },
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeferredFault {
+    Activation,
+    Settlement,
+    Terminalization,
+    Retirement,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DEFERRED_FAULT: std::cell::Cell<Option<DeferredFault>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn deferred_fault(point: DeferredFault) -> Result<(), StoreError> {
+    DEFERRED_FAULT.with(|hook| {
+        if hook.get() == Some(point) {
+            hook.set(None);
+            Err(StoreError::Backend(format!(
+                "deferred crash after {point:?}"
+            )))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn machine_name_conn(tx: &Connection, fingerprint: &str) -> rusqlite::Result<String> {
+    for (peer, _) in super::roster::roster_entries_conn(tx)? {
+        if peer.fingerprint() == fingerprint {
+            return Ok(tx
+                .query_row(
+                    "SELECT registry_name FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1",
+                    [peer.to_hex()],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .unwrap_or_else(|| fingerprint.to_owned()));
+        }
+    }
+    Ok(fingerprint.to_owned())
+}
+
+fn outbox_conn(tx: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO deferred_outbox (request_id, created_ms, not_before_ms)
+         VALUES (?1, ?2, ?2)",
+        params![id, sql_seq(now, "outbox time")?],
+    )?;
+    tx.execute("UPDATE deferred_calls SET outbox_pending = 0 WHERE request_id IN (
+        SELECT request_id FROM deferred_outbox ORDER BY created_ms DESC, rowid DESC LIMIT -1 OFFSET 4096)", [])?;
+    tx.execute("DELETE FROM deferred_outbox WHERE request_id IN (
+        SELECT request_id FROM deferred_outbox ORDER BY created_ms DESC, rowid DESC LIMIT -1 OFFSET 4096)", [])?;
+    Ok(())
+}
+
 fn queued_terminal_conn(
     tx: &Connection,
     id: &str,
@@ -157,25 +253,11 @@ fn queued_terminal_conn(
     else {
         return Ok(());
     };
-    let mut machine_name = fingerprint.clone();
-    for (peer, _) in super::roster::roster_entries_conn(tx)? {
-        if peer.fingerprint() == fingerprint {
-            machine_name = tx
-                .query_row(
-                    "SELECT registry_name FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1",
-                    [peer.to_hex()],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .flatten()
-                .unwrap_or(fingerprint);
-            break;
-        }
-    }
+    let machine_name = machine_name_conn(tx, &fingerprint)?;
     let changed = tx.execute(
         "UPDATE deferred_calls SET state = ?2, outcome_kind = 'never_ran',
          outcome_code = ?3, terminal_ms = ?4, request_body = NULL, result_size = 0,
-         machine_name = ?5, outbox_pending = 1
+         machine_name = ?5, outbox_pending = 1, capacity_refusals = 0
          WHERE request_id = ?1 AND state = 'queued'",
         params![
             id,
@@ -186,16 +268,180 @@ fn queued_terminal_conn(
         ],
     )?;
     if changed != 0 {
-        tx.execute(
-            "INSERT OR IGNORE INTO deferred_outbox (request_id, created_ms, not_before_ms)
-            VALUES (?1, ?2, ?2)",
-            params![id, sql_seq(now, "outbox time")?],
-        )?;
+        outbox_conn(tx, id, now)?;
     }
     Ok(())
 }
 
 impl FedStore {
+    /// Retirement is already committed before this independent cleanup runs.
+    /// A failure here never rolls back revocation; a later scan repeats it.
+    pub(crate) fn deferred_reduce(
+        &self,
+        recovering: bool,
+        now: u64,
+        decide: fn(&DeferredReductionInput) -> DeferredDecision,
+    ) -> Result<Vec<EffectRef>, StoreError> {
+        let (terminalized, finished) = core::with_write_transaction(self, |tx| {
+            let mut pairings = HashMap::new();
+            for (peer, entry) in super::roster::roster_entries_conn(tx)? {
+                if entry.effective_verified() && !rdv_is_tombstoned_conn(tx, &peer.to_hex())? {
+                    let counter: u64 = tx.query_row(
+                        "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+                        [peer.to_hex()],
+                        |r| r.get(0),
+                    )?;
+                    pairings.insert(
+                        peer.fingerprint(),
+                        format!("{}:{counter}", self.incarnation()),
+                    );
+                }
+            }
+            let rows = {
+                let mut stmt = tx.prepare("SELECT request_id, target_fingerprint, pairing_id, state
+                    FROM deferred_calls WHERE state IN ('queued', 'dispatching', 'sent', 'outcome_pending')")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut terminalized = false;
+            let mut finished = Vec::new();
+            for (id, fingerprint, pairing, state) in rows {
+                let retired = pairings.get(&fingerprint) != Some(&pairing);
+                if retired {
+                    #[cfg(test)]
+                    deferred_fault(DeferredFault::Retirement)
+                        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+                    tx.execute(
+                        "UPDATE deferred_calls SET stop_requested = 1,
+                        stop_reason = COALESCE(stop_reason, 'target_gone') WHERE request_id = ?1",
+                        [&id],
+                    )?;
+                    // Only unsettled links change. A recorded or not-sent winner
+                    // remains authoritative even when retirement raced its reply.
+                    tx.execute(
+                        "UPDATE send_log SET state = 'ambiguous', settled_ms = ?2
+                        WHERE deferred_request_id = ?1 AND state IN ('intent', 'sent')",
+                        params![id, sql_seq(now, "retirement time")?],
+                    )?;
+                    if state == "queued" {
+                        let reason: String = tx.query_row(
+                            "SELECT stop_reason FROM deferred_calls WHERE request_id = ?1",
+                            [&id],
+                            |r| r.get(0),
+                        )?;
+                        queued_terminal_conn(tx, &id, &reason, &reason, now)?;
+                        terminalized = true;
+                        continue;
+                    }
+                }
+                if state == "queued" {
+                    continue;
+                }
+                let mut input = tx.query_row("SELECT current_attempt_id, current_effect_id, mutability = 'mutating',
+                    stop_reason, deadline_ms, charged_attempts, capacity_refusals, outcome_kind, outcome_code,
+                    result_body, result_size FROM deferred_calls WHERE request_id = ?1", [&id], |r| {
+                    let encoded: String = r.get(1)?;
+                    let effect: serde_json::Value = serde_json::from_str(&encoded)
+                        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
+                    let incarnation = effect["incarnation"].as_str().ok_or(rusqlite::Error::InvalidQuery)?;
+                    let seq = effect["seq"].as_str().and_then(|s| s.parse::<u64>().ok()).ok_or(rusqlite::Error::InvalidQuery)?;
+                    Ok(DeferredReductionInput {
+                        attempt: DeferredAttempt { request_id: id.clone(), attempt_id: r.get(0)?,
+                            effect: EffectRef { incarnation: incarnation.to_owned(), seq } },
+                        mutating: r.get(2)?, stop_reason: r.get(3)?,
+                        deadline_ms: r.get(4)?, charged_attempts: r.get(5)?, capacity_refusals: r.get(6)?,
+                        observation_kind: r.get(7)?, observation_code: r.get(8)?, body: r.get(9)?, size: r.get(10)?,
+                        winner: None, retired, recovering, now,
+                    })
+                })?;
+                if input.mutating {
+                    input.winner = super::send_log::send_log_get_conn(tx, &input.attempt.effect)?;
+                }
+                let effect = deferred_effect_id(&input.attempt.effect);
+                match decide(&input) {
+                    DeferredDecision::Keep => continue,
+                    DeferredDecision::Pending => {
+                        // Waiting for the durable winner is not a non-capacity
+                        // outcome and must not erase the previous refusal streak.
+                        tx.execute("UPDATE deferred_calls SET state = 'outcome_pending'
+                            WHERE request_id = ?1 AND current_attempt_id = ?2 AND current_effect_id = ?3
+                            AND state IN ('dispatching', 'sent')", params![id, input.attempt.attempt_id, effect])?;
+                        continue;
+                    }
+                    DeferredDecision::Retry {
+                        charged_attempts,
+                        capacity_refusals,
+                        delay_ms,
+                        code,
+                    } => {
+                        tx.execute("UPDATE deferred_calls SET state = 'queued', charged_attempts = ?4,
+                            capacity_refusals = ?5, not_before_ms = ?6, last_transient_reason = ?7,
+                            current_attempt_id = NULL, current_effect_id = NULL, outcome_kind = NULL,
+                            outcome_code = NULL, result_body = NULL, result_size = NULL
+                            WHERE request_id = ?1 AND current_attempt_id = ?2 AND current_effect_id = ?3
+                            AND state IN ('dispatching', 'sent', 'outcome_pending')",
+                            params![id, input.attempt.attempt_id, effect, charged_attempts, capacity_refusals,
+                                sql_seq(now.saturating_add(delay_ms), "retry time")?, code])?;
+                    }
+                    DeferredDecision::Terminal {
+                        state,
+                        kind,
+                        code,
+                        body,
+                        size,
+                    } => {
+                        let used: u64 = tx.query_row(
+                            "SELECT COALESCE(SUM(LENGTH(result_body)), 0) FROM deferred_calls
+                            WHERE terminal_ms IS NOT NULL AND request_id != ?1",
+                            [&id],
+                            |r| r.get(0),
+                        )?;
+                        let body = body.filter(|b| {
+                            b.len() <= 1_048_576
+                                && used.saturating_add(b.len() as u64) <= 64 * 1024 * 1024
+                        });
+                        let machine_name = machine_name_conn(tx, &fingerprint)?;
+                        tx.execute("UPDATE deferred_calls SET state = ?4, outcome_kind = ?5, outcome_code = ?6,
+                            result_body = ?7, result_size = ?8, machine_name = ?9, terminal_ms = ?10,
+                            request_body = NULL, outbox_pending = 1, capacity_refusals = 0
+                            WHERE request_id = ?1 AND current_attempt_id = ?2 AND current_effect_id = ?3
+                            AND state IN ('dispatching', 'sent', 'outcome_pending')",
+                            params![id, input.attempt.attempt_id, effect, state, kind, code, body, size,
+                                machine_name, sql_seq(now, "terminal time")?])?;
+                        outbox_conn(tx, &id, now)?;
+                        terminalized = true;
+                    }
+                }
+                // Requeue and terminalization both finish this identity. Clearing
+                // its link in the same transaction permits later body compaction.
+                tx.execute(
+                    "UPDATE send_log SET deferred_request_id = NULL
+                    WHERE incarnation = ?1 AND seq = ?2 AND deferred_request_id = ?3",
+                    params![
+                        input.attempt.effect.incarnation,
+                        sql_seq(input.attempt.effect.seq, "effect seq")?,
+                        id
+                    ],
+                )?;
+                finished.push(input.attempt.effect);
+            }
+            Ok((terminalized, finished))
+        })?;
+        #[cfg(test)]
+        if terminalized {
+            deferred_fault(DeferredFault::Terminalization)?;
+        }
+        let _ = terminalized;
+        Ok(finished)
+    }
+
     pub(crate) fn deferred_next_activation(&self, now: u64) -> Result<Option<u64>, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
@@ -288,7 +534,7 @@ impl FedStore {
         effect: EffectRef,
         now: u64,
     ) -> Result<Option<DeferredAttempt>, StoreError> {
-        core::with_write_transaction(self, |tx| {
+        let attempt = core::with_write_transaction(self, |tx| {
             let eligible: Option<(bool, u64, u64)> = tx
                 .query_row(
                     "SELECT stop_requested, deadline_ms, not_before_ms FROM deferred_calls
@@ -375,7 +621,12 @@ impl FedStore {
                 ],
             )?;
             Ok(Some(attempt))
-        })
+        })?;
+        #[cfg(test)]
+        if attempt.is_some() {
+            deferred_fault(DeferredFault::Activation)?;
+        }
+        Ok(attempt)
     }
 
     pub(crate) fn deferred_mark_sent(&self, attempt: &DeferredAttempt) -> Result<(), StoreError> {
@@ -427,6 +678,8 @@ impl FedStore {
             Ok(changed != 0)
         })?;
         if changed {
+            #[cfg(test)]
+            deferred_fault(DeferredFault::Settlement)?;
             return Ok(SettlementTransition::Applied);
         }
         Ok(match self.send_log_get(effect)? {
@@ -534,35 +787,17 @@ impl FedStore {
                 return Ok(None);
             };
             if row.state == "queued" {
-                let fingerprint: String = tx.query_row(
-                    "SELECT target_fingerprint FROM deferred_calls WHERE request_id = ?1",
+                tx.execute(
+                    "UPDATE deferred_calls SET stop_requested = 1,
+                    stop_reason = COALESCE(stop_reason, 'cancelled') WHERE request_id = ?1",
                     [request_id],
-                    |row| row.get(0),
                 )?;
-                let mut machine_name = fingerprint.clone();
-                for (peer, _) in super::roster::roster_entries_conn(tx)? {
-                    if peer.fingerprint() == fingerprint {
-                        machine_name = tx.query_row("SELECT registry_name FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1", [peer.to_hex()], |row| row.get::<_, Option<String>>(0)).optional()?.flatten().unwrap_or(fingerprint);
-                        break;
-                    }
-                }
-                tx.execute(
-                    "UPDATE deferred_calls SET state = 'cancelled', stop_requested = 1,
-                    stop_reason = 'cancelled', terminal_ms = ?2, request_body = NULL,
-                    outcome_kind = 'never_ran', outcome_code = 'cancelled', result_size = 0,
-                    machine_name = ?3, outbox_pending = 1
-                    WHERE request_id = ?1 AND state = 'queued'",
-                    params![
-                        request_id,
-                        sql_seq(now_unix_ms(), "terminal_ms")?,
-                        machine_name
-                    ],
+                let reason: String = tx.query_row(
+                    "SELECT stop_reason FROM deferred_calls WHERE request_id = ?1",
+                    [request_id],
+                    |r| r.get(0),
                 )?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO deferred_outbox (request_id, created_ms, not_before_ms)
-                    VALUES (?1, ?2, ?2)",
-                    params![request_id, sql_seq(now_unix_ms(), "outbox time")?],
-                )?;
+                queued_terminal_conn(tx, request_id, &reason, &reason, now_unix_ms())?;
             } else if matches!(
                 row.state.as_str(),
                 "dispatching" | "sent" | "outcome_pending"
@@ -856,6 +1091,20 @@ mod tests {
                 root,
             }
         }
+
+        fn reopen(self) -> Self {
+            let Self {
+                store,
+                root,
+                _cleanup,
+            } = self;
+            drop(store);
+            Self {
+                store: FedStore::open(&descriptor(&root)).unwrap(),
+                root,
+                _cleanup,
+            }
+        }
     }
 
     struct DirectoryCleanup(std::path::PathBuf);
@@ -995,6 +1244,932 @@ mod tests {
         EffectRef {
             incarnation: "origin".into(),
             seq,
+        }
+    }
+
+    fn reduce(store: &FedStore, recovering: bool, now: u64) {
+        store
+            .deferred_reduce(recovering, now, crate::runtime::deferred_reducer::decide)
+            .unwrap();
+    }
+
+    fn error_observation(code: &str) -> DeferredObservation {
+        DeferredObservation::Received {
+            kind: fed_core::frame::CallFrameKind::Error,
+            body: serde_json::to_vec(&serde_json::json!({"code": code, "message": "test reply"}))
+                .unwrap(),
+            omitted: false,
+        }
+    }
+
+    fn response_observation() -> DeferredObservation {
+        DeferredObservation::Received {
+            kind: fed_core::frame::CallFrameKind::Response,
+            body: b"{\"ok\":true}".to_vec(),
+            omitted: false,
+        }
+    }
+
+    fn activate(store: &FedStore, row: &DeferredQueued, seq: u64, now: u64) -> DeferredAttempt {
+        store
+            .deferred_activate(
+                row,
+                &activation_facts(row.mutating),
+                activation_effect(seq),
+                now,
+            )
+            .unwrap()
+            .unwrap()
+    }
+
+    fn state(store: &FedStore, id: &str) -> String {
+        store.deferred_status(id, None).unwrap().unwrap().state
+    }
+
+    fn retry_counters(store: &FedStore, id: &str) -> (u32, u32, u64) {
+        store
+            .store
+            .with_conn(|tx| {
+                tx.query_row(
+                    "SELECT charged_attempts, capacity_refusals, not_before_ms
+            FROM deferred_calls WHERE request_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn deferred_reducer_pure_outcome_table_and_provenance() {
+        for initial in ["dispatching", "sent", "outcome_pending"] {
+            for (code, expected) in [
+                ("consent_denied", "settled"),
+                ("consent_required", "settled"),
+                ("fed_seq_fenced", "outcome_unknown"),
+                ("fed_future_unknown", "outcome_unknown"),
+                ("fed_deadline", "outcome_unknown"),
+                ("fed_cancelled", "outcome_unknown"),
+                ("fed_not_deferrable", "refused_before_send"),
+                ("fed_target_unavailable", "queued"),
+                ("fed_busy", "queued"),
+                ("fed_deferred_quota_full", "queued"),
+                ("fed_ledger_full", "queued"),
+            ] {
+                let f = Fixture::new();
+                let row = activation_row(&f, false);
+                let attempt = activate(&f.store, &row, 1, NOW);
+                f.store
+                    .store
+                    .with_conn(|tx| {
+                        tx.execute("UPDATE deferred_calls SET state = ?1", [initial])?;
+                        Ok(())
+                    })
+                    .unwrap();
+                f.store
+                    .deferred_observe(&attempt, &error_observation(code))
+                    .unwrap();
+                reduce(&f.store, false, NOW + 1);
+                assert_eq!(
+                    state(&f.store, &row.request_id),
+                    expected,
+                    "{initial} / {code}"
+                );
+                if expected != "queued" {
+                    assert_eq!(
+                        f.store
+                            .deferred_status(&row.request_id, None)
+                            .unwrap()
+                            .unwrap()
+                            .outcome_code
+                            .as_deref(),
+                        Some(code)
+                    );
+                }
+            }
+        }
+        for observation in [
+            DeferredObservation::TransportLost,
+            DeferredObservation::PurePostDispatchError,
+            DeferredObservation::Received {
+                kind: fed_core::frame::CallFrameKind::Error,
+                body: br#"{"code":"fed_busy","message":"omitted"}"#.to_vec(),
+                omitted: true,
+            },
+        ] {
+            let f = Fixture::new();
+            let row = activation_row(&f, false);
+            let attempt = activate(&f.store, &row, 1, NOW);
+            f.store.deferred_observe(&attempt, &observation).unwrap();
+            reduce(&f.store, false, NOW);
+            assert_eq!(state(&f.store, &row.request_id), "outcome_unknown");
+            assert_eq!(retry_counters(&f.store, &row.request_id).0, 0);
+        }
+    }
+
+    #[test]
+    fn deferred_reducer_durable_mutation_winner_name_and_atomic_outbox() {
+        let f = Fixture::new();
+        let row = activation_row(&f, true);
+        let attempt = activate(&f.store, &row, 1, NOW);
+        let peer = f.store.roster_entries().unwrap()[0].0;
+        f.store
+            .store
+            .with_conn(|tx| {
+                tx.execute(
+                    "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms, registry_name)
+                     VALUES (?1, 'computer', ?2, 'Study computer')",
+                    params![peer.to_hex(), NOW],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let body = br#"{"code":"consent_denied","message":"no grant"}"#;
+        f.store
+            .send_log_settle(&attempt.effect, "error", body)
+            .unwrap();
+        f.store
+            .deferred_observe(&attempt, &error_observation("fed_busy"))
+            .unwrap();
+        reduce(&f.store, false, NOW);
+        let status = f
+            .store
+            .deferred_status(&row.request_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "settled");
+        assert_eq!(status.outcome_kind.as_deref(), Some("recorded"));
+        assert_eq!(status.outcome_code.as_deref(), Some("consent_denied"));
+        assert_eq!(status.result_body.as_deref(), Some(body.as_slice()));
+        assert_eq!(status.result_size, Some(body.len() as u64));
+        assert!(f
+            .store
+            .send_log_get(&attempt.effect)
+            .unwrap()
+            .unwrap()
+            .deferred_request_id
+            .is_none());
+        f.store
+            .store
+            .with_conn(|tx| {
+                let saved: (String, bool, bool, u32) = tx.query_row(
+                    "SELECT machine_name, request_body IS NULL,
+                outbox_pending, (SELECT COUNT(*) FROM deferred_outbox) FROM deferred_calls",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+                assert_eq!(saved, ("Study computer".into(), true, true, 1));
+                tx.execute(
+                    "UPDATE rdv_registry_platform SET registry_name = 'Renamed'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        reduce(&f.store, true, NOW + 1);
+        let saved: String = f
+            .store
+            .store
+            .with_conn(|tx| {
+                tx.query_row("SELECT machine_name FROM deferred_calls", [], |r| r.get(0))
+            })
+            .unwrap();
+        assert_eq!(saved, "Study computer");
+    }
+
+    #[test]
+    fn deferred_reducer_capacity_doubling_cap_reopen_and_no_charge() {
+        for mutating in [false, true] {
+            let mut f = Fixture::new();
+            let row = activation_row(&f, mutating);
+            let mut now = NOW;
+            for (index, delay) in [60_000, 120_000, 240_000, 480_000, 600_000, 600_000]
+                .into_iter()
+                .enumerate()
+            {
+                let attempt = activate(&f.store, &row, index as u64 + 1, now);
+                f.store
+                    .deferred_observe(&attempt, &error_observation("fed_busy"))
+                    .unwrap();
+                if mutating {
+                    // Observation publication can wake the reducer before the
+                    // ordinary send-log settlement commits its durable winner.
+                    reduce(&f.store, false, now);
+                    assert_eq!(state(&f.store, &row.request_id), "outcome_pending");
+                    assert_eq!(retry_counters(&f.store, &row.request_id).1, index as u32);
+                    f.store
+                        .deferred_settle_not_sent(&attempt.effect, Some("fed_busy"))
+                        .unwrap();
+                }
+                reduce(&f.store, false, now);
+                f = f.reopen();
+                assert_eq!(state(&f.store, &row.request_id), "queued");
+                assert_eq!(
+                    retry_counters(&f.store, &row.request_id),
+                    (0, index as u32 + 1, now + delay)
+                );
+                assert!(f.store.deferred_queued(now + delay - 1).unwrap().is_empty());
+                now += delay;
+            }
+            let attempt = activate(&f.store, &row, 7, now);
+            f.store
+                .deferred_observe(&attempt, &error_observation("fed_target_unavailable"))
+                .unwrap();
+            if mutating {
+                f.store
+                    .deferred_settle_not_sent(&attempt.effect, None)
+                    .unwrap();
+            }
+            reduce(&f.store, false, now);
+            assert_eq!(
+                retry_counters(&f.store, &row.request_id),
+                (1, 0, now + 60_000)
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_reducer_not_sent_new_identity_budget_cutoff_and_stale_event() {
+        let f = Fixture::new();
+        let row = activation_row(&f, false);
+        let old = activate(&f.store, &row, 1, NOW);
+        let mut current = old.clone();
+        let mut now = NOW;
+        for count in 1..=3 {
+            f.store
+                .deferred_observe(&current, &error_observation("fed_target_unavailable"))
+                .unwrap();
+            reduce(&f.store, false, now);
+            assert_eq!(state(&f.store, &row.request_id), "queued");
+            let delay = 30_000 << count;
+            assert_eq!(
+                retry_counters(&f.store, &row.request_id),
+                (count, 0, now + delay)
+            );
+            reduce(&f.store, true, now);
+            assert_eq!(
+                retry_counters(&f.store, &row.request_id),
+                (count, 0, now + delay)
+            );
+            now += delay;
+            let next = activate(&f.store, &row, count as u64 + 1, now);
+            assert_ne!(current.attempt_id, next.attempt_id);
+            assert_ne!(current.effect, next.effect);
+            current = next;
+            f.store
+                .deferred_observe(&old, &response_observation())
+                .unwrap();
+            f.store.deferred_mark_sent(&old).unwrap();
+            assert_eq!(state(&f.store, &row.request_id), "dispatching");
+        }
+        f.store
+            .deferred_observe(&current, &error_observation("fed_target_unavailable"))
+            .unwrap();
+        reduce(&f.store, false, now);
+        assert_eq!(state(&f.store, &row.request_id), "never_ran");
+        for code in ["fed_busy", "fed_target_unavailable"] {
+            let f = Fixture::new();
+            let row = activation_row(&f, false);
+            let attempt = activate(&f.store, &row, 1, NOW);
+            f.store
+                .deferred_observe(&attempt, &error_observation(code))
+                .unwrap();
+            reduce(&f.store, false, row.deadline_ms - 60_000);
+            assert_eq!(state(&f.store, &row.request_id), "expired");
+        }
+    }
+
+    #[test]
+    fn deferred_cancel_in_flight_keeps_state_and_attempt_outcome() {
+        for initial in ["dispatching", "sent", "outcome_pending"] {
+            for mutating in [false, true] {
+                for success in [false, true] {
+                    let f = Fixture::new();
+                    let row = activation_row(&f, mutating);
+                    let attempt = activate(&f.store, &row, 1, NOW);
+                    f.store
+                        .store
+                        .with_conn(|tx| {
+                            tx.execute("UPDATE deferred_calls SET state = ?1", [initial])?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    let cancelled = f
+                        .store
+                        .deferred_cancel(&row.request_id, None)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(cancelled.state, initial);
+                    assert!(cancelled.stop_requested);
+                    assert!(f.store.deferred_stop_requested(&attempt).unwrap());
+                    let observation = if success {
+                        response_observation()
+                    } else {
+                        error_observation("fed_busy")
+                    };
+                    f.store.deferred_observe(&attempt, &observation).unwrap();
+                    if mutating {
+                        if success {
+                            f.store
+                                .send_log_settle(&attempt.effect, "response", b"{\"ok\":true}")
+                                .unwrap();
+                        } else {
+                            f.store
+                                .deferred_settle_not_sent(&attempt.effect, Some("fed_busy"))
+                                .unwrap();
+                        }
+                    }
+                    reduce(&f.store, false, NOW);
+                    assert_eq!(
+                        state(&f.store, &row.request_id),
+                        if success { "settled" } else { "cancelled" }
+                    );
+                    assert!(f.store.deferred_queued(NOW + 1_000_000).unwrap().is_empty());
+                    assert!(f
+                        .store
+                        .deferred_activate(
+                            &row,
+                            &activation_facts(mutating),
+                            activation_effect(2),
+                            NOW + 1
+                        )
+                        .unwrap()
+                        .is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_cancel_first_stop_reason_wins_and_ambiguity_is_not_cancelled() {
+        for ambiguous in [false, true] {
+            let f = Fixture::new();
+            let row = activation_row(&f, true);
+            let attempt = activate(&f.store, &row, 1, NOW);
+            f.store
+                .store
+                .with_conn(|tx| {
+                    tx.execute(
+                        "UPDATE deferred_calls SET stop_requested = 1, stop_reason = 'source_gone'",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            f.store.deferred_cancel(&row.request_id, None).unwrap();
+            f.store
+                .send_log_settle_state(
+                    &attempt.effect,
+                    if ambiguous { "ambiguous" } else { "not_sent" },
+                )
+                .unwrap();
+            reduce(&f.store, false, NOW);
+            assert_eq!(
+                state(&f.store, &row.request_id),
+                if ambiguous {
+                    "outcome_unknown"
+                } else {
+                    "source_gone"
+                }
+            );
+        }
+    }
+
+    fn retire(f: &Fixture) {
+        let peer = f.store.roster_entries().unwrap()[0].0;
+        let version: u64 = f
+            .store
+            .store
+            .with_conn(|tx| {
+                tx.query_row(
+                    "SELECT roster_version FROM roster
+            WHERE peer_pubkey_hex = ?1",
+                    [peer.to_hex()],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            rdv_cli_retire_roster_entry(&f.root.join("store.db"), &peer.to_hex(), version, false)
+                .unwrap(),
+            RosterRetirementOutcome::Retired
+        );
+        assert!(f.store.roster_get(peer).unwrap().is_none());
+    }
+
+    #[test]
+    fn deferred_unpair_two_step_crash_sweep_preserves_durable_winner() {
+        for winner in ["intent", "recorded", "not_sent"] {
+            let f = Fixture::new();
+            let row = activation_row(&f, true);
+            let attempt = activate(&f.store, &row, 1, NOW);
+            match winner {
+                "recorded" => {
+                    f.store
+                        .send_log_settle(&attempt.effect, "response", b"done")
+                        .unwrap();
+                }
+                "not_sent" => {
+                    f.store
+                        .deferred_settle_not_sent(&attempt.effect, Some("fed_busy"))
+                        .unwrap();
+                }
+                _ => {}
+            }
+            retire(&f);
+            DEFERRED_FAULT.with(|hook| hook.set(Some(DeferredFault::Retirement)));
+            assert!(f
+                .store
+                .deferred_reduce(false, NOW, crate::runtime::deferred_reducer::decide)
+                .is_err());
+            assert!(f.store.roster_entries().unwrap().is_empty());
+            assert_eq!(
+                f.store
+                    .send_log_get(&attempt.effect)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                winner
+            );
+            assert_eq!(state(&f.store, &row.request_id), "dispatching");
+            let f = f.reopen();
+            reduce(&f.store, true, NOW + 1);
+            assert_eq!(
+                state(&f.store, &row.request_id),
+                match winner {
+                    "recorded" => "settled",
+                    "not_sent" => "target_gone",
+                    _ => "outcome_unknown",
+                }
+            );
+            let send = f.store.send_log_get(&attempt.effect).unwrap().unwrap();
+            assert_eq!(
+                send.state,
+                if winner == "intent" {
+                    "ambiguous"
+                } else {
+                    winner
+                }
+            );
+            assert!(send.deferred_request_id.is_none());
+            assert!(f
+                .store
+                .send_log_unsettled_for_peer(&row.target_fingerprint)
+                .unwrap()
+                .is_empty());
+            reduce(&f.store, true, NOW + 2);
+            assert!(f.store.deferred_queued(NOW + 1_000_000).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn deferred_unpair_queued_pure_and_tombstoned() {
+        for sent in [false, true] {
+            let f = Fixture::new();
+            let row = activation_row(&f, false);
+            if sent {
+                activate(&f.store, &row, 1, NOW);
+            }
+            retire(&f);
+            let f = f.reopen();
+            reduce(&f.store, true, NOW);
+            assert_eq!(
+                state(&f.store, &row.request_id),
+                if sent {
+                    "outcome_unknown"
+                } else {
+                    "target_gone"
+                }
+            );
+        }
+        let f = Fixture::new();
+        let row = activation_row(&f, true);
+        let attempt = activate(&f.store, &row, 1, NOW);
+        let peer = f.store.roster_entries().unwrap()[0].0;
+        f.store
+            .rdv_append_tombstone(&fed_core::rdv::LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "enrollment".into(),
+                generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+                supersession_generation: None,
+                issued_at_ms: fed_core::rdv::DecimalString::new(NOW.to_string()).unwrap(),
+            })
+            .unwrap();
+        reduce(&f.store, false, NOW);
+        assert_eq!(state(&f.store, &row.request_id), "outcome_unknown");
+        assert_eq!(
+            f.store
+                .send_log_get(&attempt.effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "ambiguous"
+        );
+    }
+
+    #[test]
+    fn deferred_crash_after_activation_never_double_executes() {
+        for mutating in [false, true] {
+            let f = Fixture::new();
+            let row = activation_row(&f, mutating);
+            DEFERRED_FAULT.with(|hook| hook.set(Some(DeferredFault::Activation)));
+            assert!(f
+                .store
+                .deferred_activate(&row, &activation_facts(mutating), activation_effect(1), NOW)
+                .is_err());
+            let f = f.reopen();
+            reduce(&f.store, true, NOW);
+            assert_eq!(
+                state(&f.store, &row.request_id),
+                if mutating {
+                    "outcome_pending"
+                } else {
+                    "outcome_unknown"
+                }
+            );
+            assert!(f.store.deferred_queued(NOW + 100_000).unwrap().is_empty());
+            assert!(f
+                .store
+                .deferred_activate(
+                    &row,
+                    &activation_facts(mutating),
+                    activation_effect(2),
+                    NOW + 1
+                )
+                .unwrap()
+                .is_none());
+            if mutating {
+                f.store
+                    .send_log_settle(&activation_effect(1), "response", b"done")
+                    .unwrap();
+                reduce(&f.store, false, NOW + 1);
+                assert_eq!(state(&f.store, &row.request_id), "settled");
+            }
+            let count: u32 = f
+                .store
+                .store
+                .with_conn(|tx| tx.query_row("SELECT COUNT(*) FROM send_log", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(count, u32::from(mutating));
+        }
+    }
+
+    #[test]
+    fn deferred_crash_after_settlement_and_terminalization_keeps_outcome_once() {
+        for recorded in [false, true] {
+            let f = Fixture::new();
+            let row = activation_row(&f, true);
+            let attempt = activate(&f.store, &row, 1, NOW);
+            DEFERRED_FAULT.with(|hook| hook.set(Some(DeferredFault::Settlement)));
+            let result = if recorded {
+                f.store
+                    .send_log_settle(&attempt.effect, "response", b"done")
+            } else {
+                f.store
+                    .deferred_settle_not_sent(&attempt.effect, Some("fed_not_deferrable"))
+            };
+            assert!(result.is_err());
+            let f = f.reopen();
+            DEFERRED_FAULT.with(|hook| hook.set(Some(DeferredFault::Terminalization)));
+            assert!(f
+                .store
+                .deferred_reduce(true, NOW, crate::runtime::deferred_reducer::decide)
+                .is_err());
+            let f = f.reopen();
+            reduce(&f.store, true, NOW + 1);
+            let status = f
+                .store
+                .deferred_status(&row.request_id, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                status.state,
+                if recorded {
+                    "settled"
+                } else {
+                    "refused_before_send"
+                }
+            );
+            if recorded {
+                assert_eq!(status.result_body.as_deref(), Some(b"done".as_slice()));
+            } else {
+                assert_eq!(status.outcome_code.as_deref(), Some("fed_not_deferrable"));
+            }
+            assert!(f
+                .store
+                .send_log_get(&attempt.effect)
+                .unwrap()
+                .unwrap()
+                .deferred_request_id
+                .is_none());
+            let count: u32 = f
+                .store
+                .store
+                .with_conn(|tx| {
+                    tx.query_row("SELECT COUNT(*) FROM deferred_outbox", [], |r| r.get(0))
+                })
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
+    #[test]
+    fn deferred_crash_compaction_cannot_touch_linked_body() {
+        let f = Fixture::new();
+        let row = activation_row(&f, true);
+        let attempt = activate(&f.store, &row, 1, NOW);
+        f.store
+            .send_log_settle(&attempt.effect, "response", b"retained")
+            .unwrap();
+        f.store
+            .age_send_log_settlement_for_test(&attempt.effect, BODY_RETENTION_FLOOR_MS + 1)
+            .unwrap();
+        assert!(f
+            .store
+            .send_log_compaction_epochs(&row.target_fingerprint)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            f.store
+                .send_log_compact(&row.target_fingerprint, "epoch", 1)
+                .unwrap()
+                .rows,
+            0
+        );
+        assert_eq!(
+            f.store
+                .send_log_get(&attempt.effect)
+                .unwrap()
+                .unwrap()
+                .outcome_body
+                .as_deref(),
+            Some(b"retained".as_slice())
+        );
+        reduce(&f.store, true, NOW);
+        assert_eq!(
+            f.store
+                .send_log_compaction_epochs(&row.target_fingerprint)
+                .unwrap(),
+            vec!["epoch"]
+        );
+        assert_eq!(
+            f.store
+                .send_log_compact(&row.target_fingerprint, "epoch", 1)
+                .unwrap()
+                .rows,
+            1
+        );
+        assert_eq!(
+            f.store
+                .deferred_status(&row.request_id, None)
+                .unwrap()
+                .unwrap()
+                .result_body
+                .as_deref(),
+            Some(b"retained".as_slice())
+        );
+    }
+
+    #[test]
+    fn deferred_crash_legacy_compacted_winner_never_resends() {
+        let f = Fixture::new();
+        let row = activation_row(&f, true);
+        let attempt = activate(&f.store, &row, 1, NOW);
+        f.store
+            .send_log_settle(&attempt.effect, "response", b"old body")
+            .unwrap();
+        f.store
+            .store
+            .with_conn(|tx| {
+                tx.execute(
+                    "UPDATE send_log SET outcome_body = NULL, body_compacted = 1",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let f = f.reopen();
+        reduce(&f.store, true, NOW);
+        let status = f
+            .store
+            .deferred_status(&row.request_id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.state, "settled");
+        assert_eq!(status.outcome_kind.as_deref(), Some("result_unavailable"));
+        assert!(status.result_body.is_none());
+        assert!(f.store.deferred_queued(NOW + 1_000_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deferred_reducer_live_pure_and_unsettled_mutation_never_retry_from_observation() {
+        let f = Fixture::new();
+        let row = activation_row(&f, false);
+        activate(&f.store, &row, 1, NOW);
+        reduce(&f.store, false, NOW);
+        assert_eq!(state(&f.store, &row.request_id), "dispatching");
+        for observation in [
+            error_observation("fed_busy"),
+            response_observation(),
+            DeferredObservation::TransportLost,
+        ] {
+            let f = Fixture::new();
+            let row = activation_row(&f, true);
+            let attempt = activate(&f.store, &row, 1, NOW);
+            f.store.deferred_observe(&attempt, &observation).unwrap();
+            reduce(&f.store, false, NOW);
+            assert_eq!(state(&f.store, &row.request_id), "outcome_pending");
+            assert_eq!(retry_counters(&f.store, &row.request_id).0, 0);
+            assert!(f.store.deferred_queued(NOW + 1_000_000).unwrap().is_empty());
+            assert_eq!(
+                f.store
+                    .send_log_get(&attempt.effect)
+                    .unwrap()
+                    .unwrap()
+                    .deferred_request_id
+                    .as_deref(),
+                Some(row.request_id.as_str())
+            );
+            f.store
+                .send_log_settle_state(&attempt.effect, "not_sent")
+                .unwrap();
+            reduce(&f.store, false, NOW);
+            assert_eq!(
+                retry_counters(&f.store, &row.request_id),
+                (1, 0, NOW + 60_000)
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_reducer_outbox_failure_rolls_back_entire_terminalization() {
+        let f = Fixture::new();
+        let row = activation_row(&f, true);
+        let attempt = activate(&f.store, &row, 1, NOW);
+        f.store
+            .send_log_settle(&attempt.effect, "response", b"done")
+            .unwrap();
+        f.store
+            .store
+            .with_conn(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER reject_outbox BEFORE INSERT ON deferred_outbox
+            BEGIN SELECT RAISE(ABORT, 'outbox fault'); END;",
+                )
+            })
+            .unwrap();
+        assert!(f
+            .store
+            .deferred_reduce(false, NOW, crate::runtime::deferred_reducer::decide)
+            .is_err());
+        assert_eq!(state(&f.store, &row.request_id), "dispatching");
+        assert_eq!(
+            f.store
+                .send_log_get(&attempt.effect)
+                .unwrap()
+                .unwrap()
+                .deferred_request_id
+                .as_deref(),
+            Some(row.request_id.as_str())
+        );
+        let kept: bool = f.store.store.with_conn(|tx| tx.query_row("SELECT request_body IS NOT NULL
+            AND machine_name IS NULL AND terminal_ms IS NULL AND outbox_pending = 0 FROM deferred_calls", [], |r| r.get(0))).unwrap();
+        assert!(kept);
+        f.store
+            .store
+            .with_conn(|tx| tx.execute_batch("DROP TRIGGER reject_outbox;"))
+            .unwrap();
+        reduce(&f.store, false, NOW);
+        assert_eq!(state(&f.store, &row.request_id), "settled");
+    }
+
+    #[test]
+    fn deferred_reducer_result_caps_preserve_size_and_outcome() {
+        for oversized in [false, true] {
+            let f = Fixture::new();
+            let row = activation_row(&f, true);
+            let attempt = activate(&f.store, &row, 1, NOW);
+            if !oversized {
+                // Seed the byte-accounting boundary directly, independently of
+                // the result reservation logic being exercised.
+                fill_calls(&f.store, 1, true, false, false);
+                f.store
+                    .store
+                    .with_conn(|tx| {
+                        tx.execute(
+                            "UPDATE deferred_calls SET result_body = zeroblob(67108864)
+                    WHERE request_id = 'seed-0'",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let body = vec![42; if oversized { 1_048_577 } else { 5 }];
+            f.store
+                .send_log_settle(&attempt.effect, "response", &body)
+                .unwrap();
+            reduce(&f.store, false, NOW);
+            let status = f
+                .store
+                .deferred_status(&row.request_id, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(status.state, "settled");
+            assert_eq!(status.outcome_kind.as_deref(), Some("recorded"));
+            assert!(status.result_body.is_none());
+            assert_eq!(status.result_size, Some(body.len() as u64));
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_crash_worker_reconciles_startup_and_settlement_wake() {
+        use crate::runtime::deferred_activation::{Activation, Authorizer};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        struct NoAuthorization;
+        #[async_trait::async_trait]
+        impl Authorizer for NoAuthorization {
+            async fn authorize(
+                &self,
+                _: &crate::runtime::deferred_tools::Source,
+            ) -> Result<subc_protocol::scope::RouteAuthorizeResponse, String> {
+                panic!("no endpoint was registered for authorization")
+            }
+        }
+
+        async fn wait_for(store: &FedStore, id: &str, expected: &str) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if state(store, id) == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        for retired in [false, true] {
+            let f = Fixture::new();
+            let row = activation_row(&f, false);
+            activate(&f.store, &row, 1, NOW);
+            if retired {
+                let mut request = admission(NOW, 2);
+                request.target_fingerprint = row.target_fingerprint.clone();
+                request.pairing_id = row.pairing_id.clone();
+                request.deadline_ms = 1;
+                admitted(admit(&f.store, &request, NOW));
+                retire(&f);
+            }
+            let Fixture {
+                store,
+                root: _,
+                _cleanup,
+            } = f;
+            let store = Arc::new(store);
+            let worker = Arc::new(Activation::default());
+            let shutdown = CancellationToken::new();
+            let task = tokio::spawn(Arc::clone(&worker).run(
+                Arc::clone(&store),
+                Arc::new(NoAuthorization),
+                shutdown.clone(),
+            ));
+            wait_for(&store, &row.request_id, "outcome_unknown").await;
+            if retired {
+                assert_eq!(state(&store, "request-2"), "target_gone");
+            } else {
+                let mut request = admission(NOW, 2);
+                request.target_fingerprint = row.target_fingerprint;
+                request.pairing_id = row.pairing_id;
+                admitted(admit(&store, &request, NOW));
+                let row = store.deferred_queued(NOW).unwrap().remove(0);
+                let attempt = activate(&store, &row, 2, NOW);
+                store
+                    .send_log_settle(&attempt.effect, "response", b"done")
+                    .unwrap();
+                worker.wake.notify_one();
+                wait_for(&store, &row.request_id, "settled").await;
+                assert_eq!(
+                    store
+                        .deferred_status(&row.request_id, None)
+                        .unwrap()
+                        .unwrap()
+                        .result_body
+                        .as_deref(),
+                    Some(b"done".as_slice())
+                );
+            }
+            shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(store);
+            drop(_cleanup);
         }
     }
 

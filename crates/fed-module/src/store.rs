@@ -419,6 +419,7 @@ const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "WITH RECURSIVE epoch_keys(peer_l
             FROM send_log INDEXED BY send_log_compaction_eligible_by_epoch
            WHERE peer_fp = ?1
              AND state = 'recorded'
+             AND deferred_request_id IS NULL
              AND body_compacted = 0
              AND outcome_body IS NOT NULL
              AND peer_ledger_epoch IS NOT NULL
@@ -429,6 +430,7 @@ const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "WITH RECURSIVE epoch_keys(peer_l
                 FROM send_log AS candidate INDEXED BY send_log_compaction_eligible_by_epoch
                WHERE candidate.peer_fp = ?1
                  AND candidate.state = 'recorded'
+                 AND candidate.deferred_request_id IS NULL
                  AND candidate.body_compacted = 0
                  AND candidate.outcome_body IS NOT NULL
                  AND candidate.peer_ledger_epoch IS NOT NULL
@@ -447,6 +449,7 @@ const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "WITH RECURSIVE epoch_keys(peer_l
               WHERE eligible.peer_fp = ?1
                 AND eligible.peer_ledger_epoch = epoch_keys.peer_ledger_epoch
                 AND eligible.state = 'recorded'
+                AND eligible.deferred_request_id IS NULL
                 AND eligible.body_compacted = 0
                 AND eligible.outcome_body IS NOT NULL
                 AND eligible.peer_ledger_epoch IS NOT NULL
@@ -464,6 +467,7 @@ const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
         AND peer_ledger_epoch = ?2
         AND mutating = 1
         AND state = 'recorded'
+        AND deferred_request_id IS NULL
         AND body_compacted = 0
         AND outcome_body IS NOT NULL
         AND settled_ms IS NOT NULL

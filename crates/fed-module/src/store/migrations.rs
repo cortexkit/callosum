@@ -1206,6 +1206,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 stop_reason TEXT NULL CHECK (stop_reason IN ('cancelled', 'source_gone', 'target_gone')),
                 current_attempt_id TEXT NULL,
                 charged_attempts INTEGER NOT NULL DEFAULT 0 CHECK (charged_attempts >= 0),
+                capacity_refusals INTEGER NOT NULL DEFAULT 0 CHECK (capacity_refusals >= 0),
                 not_before_ms INTEGER NOT NULL,
                 last_transient_reason TEXT NULL,
                 current_effect_id TEXT NULL,

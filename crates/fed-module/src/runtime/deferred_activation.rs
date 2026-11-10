@@ -472,7 +472,7 @@ impl Activation {
         }
     }
 
-    async fn run(
+    pub(crate) async fn run(
         self: Arc<Self>,
         store: Arc<FedStore>,
         authorizer: Arc<dyn Authorizer>,
@@ -483,6 +483,7 @@ impl Activation {
         let mut dirty = HashSet::new();
         let mut passes = tokio::task::JoinSet::new();
         let mut sweep = tokio::time::interval(Duration::from_secs(60));
+        let mut recovering = true;
         loop {
             let now = unix_now_ms();
             let scan = Arc::clone(&store);
@@ -503,12 +504,12 @@ impl Activation {
                 }
             }
             let due = tokio::time::sleep(Duration::from_millis(next.saturating_sub(now)));
+            let mut sweep_due = false;
             let triggered = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
                 _ = sweep.tick() => {
-                    let store = Arc::clone(&store);
-                    let _ = run_blocking("deferred expiry sweep", move || store.deferred_expiry_sweep(unix_now_ms())).await;
+                    sweep_due = true;
                     true
                 }
                 () = self.wake.notified() => true,
@@ -516,12 +517,25 @@ impl Activation {
                 Some(result) = passes.join_next(), if !passes.is_empty() => {
                     if let Ok(peer) = result {
                         running.remove(&peer);
-                        if !dirty.contains(&peer) { continue }
                     }
                     false
                 }
             };
             self.cancel_pending(Arc::clone(&store)).await;
+            let Some(finished) = deferred_reducer::run(Arc::clone(&store), recovering).await else {
+                continue;
+            };
+            recovering = false;
+            for effect in finished {
+                self.forget(&effect);
+            }
+            if sweep_due {
+                let store = Arc::clone(&store);
+                let _ = run_blocking("deferred expiry sweep", move || {
+                    store.deferred_expiry_sweep(unix_now_ms())
+                })
+                .await;
+            }
             let peers = crate::lock_poison::lock_or_refuse(&self.endpoints)
                 .map(|entries| {
                     entries
