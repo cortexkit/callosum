@@ -2134,9 +2134,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.38.2"
+version = "0.38.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e03fd2860189a6a9b98b517b97e21317f449836208da81636074a710a7cfb96a"
+checksum = "518a44774a1e762e2ff74b0ac93537c53c6e50ba96cae732fbe177446d3c37fc"
 dependencies = [
  "async-trait",
  "serde",

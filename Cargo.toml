@@ -27,7 +27,7 @@ members = ["crates/fed-core", "crates/fed-module"]
 subc-protocol = "=0.36.2"
 subc-transport = "=0.17.0"
 subc-control = "=0.38.2"
-subc-client-rs = "=0.38.2"
+subc-client-rs = "=0.38.3"
 # Commons crates come from crates.io, not the ../commons checkout: a path
 # dependency puts the sibling's exact version in Cargo.lock, so every commons
 # release would break `--locked` gates here until the lock is refreshed. Move

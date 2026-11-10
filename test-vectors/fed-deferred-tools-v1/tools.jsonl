@@ -1,0 +1,16 @@
+{"fed_body":{"arguments":{"a":{"x":3,"y":2},"z":1},"name":"send"},"id":"tool_submit_request","receipt_digest":"34df6c585431bc495292f7fa54f4bf42188ee2f48326f4ca945817efcb9ce70b","request":{"arguments":{"arguments":{"a":{"x":3,"y":2},"z":1},"client_request_id":"01932dc6-4800-7000-8000-000000000001","expires_in":3600,"machine_fingerprint":"0123456789abcdef0123456789abcdef","module":"fixture-module","name":"send","surface":"tool"},"name":"federation.call_when_online"}}
+{"id":"tool_submit_reply","reply":{"request_id":"b49590e5-b528-43ca-8859-e0ea9f7ce130","state":"queued"}}
+{"id":"federation.call_status","reply":{"client_request_id":"01932dc6-4800-7000-8000-000000000001","outcome_code":"cancelled","outcome_kind":"never_ran","request_id":"b49590e5-b528-43ca-8859-e0ea9f7ce130","result_size":0,"state":"cancelled","stop_requested":true},"request":{"arguments":{"request_id":"b49590e5-b528-43ca-8859-e0ea9f7ce130"},"name":"federation.call_status"},"unknown_reply":{"request_id":"b49590e5-b528-43ca-8859-e0ea9f7ce130","state":"unknown"}}
+{"id":"federation.call_cancel","reply":{"request_id":"b49590e5-b528-43ca-8859-e0ea9f7ce130","state":"cancelled","stop_requested":true},"request":{"arguments":{"request_id":"b49590e5-b528-43ca-8859-e0ea9f7ce130"},"name":"federation.call_cancel"},"unknown_reply":{"request_id":"b49590e5-b528-43ca-8859-e0ea9f7ce130","state":"unknown"}}
+{"error":{"code":"invalid_params","message":"deferred call: invalid_params"},"id":"submit_refusal_invalid_params"}
+{"error":{"code":"deferred_claim_required","message":"deferred call: deferred_claim_required"},"id":"submit_refusal_deferred_claim_required"}
+{"error":{"code":"deferred_run_claim","message":"deferred call: deferred_run_claim"},"id":"submit_refusal_deferred_run_claim"}
+{"error":{"code":"request_id_conflict","message":"deferred call: request_id_conflict"},"id":"submit_refusal_request_id_conflict"}
+{"error":{"code":"request_id_expired","message":"deferred call: request_id_expired"},"id":"submit_refusal_request_id_expired"}
+{"error":{"code":"target_unknown","message":"deferred call: target_unknown"},"id":"submit_refusal_target_unknown"}
+{"error":{"code":"not_deferrable","message":"deferred call: not_deferrable"},"id":"submit_refusal_not_deferrable"}
+{"error":{"code":"not_authorized","message":"deferred call: not_authorized"},"id":"submit_refusal_not_authorized"}
+{"error":{"code":"proof_required","message":"deferred call: proof_required"},"id":"submit_refusal_proof_required"}
+{"error":{"code":"authorization_unavailable","message":"deferred call: authorization_unavailable"},"id":"submit_refusal_authorization_unavailable"}
+{"error":{"code":"receipts_full","message":"deferred call: receipts_full"},"id":"submit_refusal_receipts_full"}
+{"error":{"code":"capacity_full","message":"deferred call: capacity_full"},"id":"submit_refusal_capacity_full"}

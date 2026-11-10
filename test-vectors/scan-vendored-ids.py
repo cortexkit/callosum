@@ -142,6 +142,21 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/fed-deferred-tools-v1/README.md": {
+        "sha256": "9ff1589cff8df6bdbcf49ee91cd885c897276e4ad754219b15a011bbc9af3ee8",
+        "source_repo": "callosum (fed-deferred-tools-v1, awaiting release tag)",
+        "source_path": "test-vectors/fed-deferred-tools-v1/README.md",
+    },
+    "test-vectors/fed-deferred-tools-v1/SHA256SUMS": {
+        "sha256": "13b5efcc47f416f93072620702835516f9f72b8e2b49f7c95c9e90786e8592ce",
+        "source_repo": "callosum (fed-deferred-tools-v1, awaiting release tag)",
+        "source_path": "test-vectors/fed-deferred-tools-v1/SHA256SUMS",
+    },
+    "test-vectors/fed-deferred-tools-v1/tools.jsonl": {
+        "sha256": "e7246f3b04b7158346ed2bac629a3ddfe793f05cc714c061a02567fde2e3057a",
+        "source_repo": "callosum (fed-deferred-tools-v1, awaiting release tag)",
+        "source_path": "crates/fed-module/src/runtime/deferred_tools.rs",
+    },
     "test-vectors/fed-deferred-v1/README.md": {
         "sha256": "a69e9f1e19d349112e860504619a49559707a3638c78f7e777b3a49e48c13cc1",
         "source_repo": "callosum (fed-deferred-v1, awaiting release tag)",

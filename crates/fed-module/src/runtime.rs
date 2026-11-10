@@ -2227,6 +2227,7 @@ use audit_retention::*;
 
 mod authority;
 mod away;
+pub mod deferred_tools;
 
 mod catalog;
 pub(crate) mod federated;
@@ -2316,6 +2317,7 @@ source_files!(
         "runtime/audit_retention.rs",
         "runtime/authority.rs",
         "runtime/away.rs",
+        "runtime/deferred_tools.rs",
         "runtime/catalog.rs",
         "runtime/federated.rs",
         "runtime/sharing.rs",

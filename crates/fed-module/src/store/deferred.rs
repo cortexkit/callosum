@@ -75,7 +75,110 @@ pub enum DeferredAdmitOutcome {
     Refused(DeferredSubmitRefusal),
 }
 
+#[derive(Debug, Clone)]
+pub struct DeferredStatus {
+    pub request_id: String,
+    pub client_request_id: String,
+    pub state: String,
+    pub stop_requested: bool,
+    pub outcome_kind: Option<String>,
+    pub outcome_code: Option<String>,
+    pub result_body: Option<Vec<u8>>,
+    pub result_size: Option<u64>,
+    pub result_binary: bool,
+}
+
+fn status_conn(
+    conn: &Connection,
+    request_id: &str,
+    namespace: Option<&str>,
+) -> rusqlite::Result<Option<DeferredStatus>> {
+    conn.query_row(
+        "SELECT request_id, client_request_id, state, stop_requested, outcome_kind,
+                outcome_code, result_body, result_size, result_binary
+         FROM deferred_calls WHERE request_id = ?1 AND (?2 IS NULL OR namespace = ?2)",
+        params![request_id, namespace],
+        |row| {
+            Ok(DeferredStatus {
+                request_id: row.get(0)?,
+                client_request_id: row.get(1)?,
+                state: row.get(2)?,
+                stop_requested: row.get(3)?,
+                outcome_kind: row.get(4)?,
+                outcome_code: row.get(5)?,
+                result_body: row.get(6)?,
+                result_size: row.get(7)?,
+                result_binary: row.get(8)?,
+            })
+        },
+    )
+    .optional()
+}
+
 impl FedStore {
+    /// `None` is reserved for an already-authorized Direct caller. Other callers
+    /// must supply their derived namespace so existence does not leak across it.
+    pub fn deferred_status(
+        &self,
+        request_id: &str,
+        namespace: Option<&str>,
+    ) -> Result<Option<DeferredStatus>, StoreError> {
+        self.store
+            .with_conn(|conn| status_conn(conn, request_id, namespace))
+    }
+
+    /// Queued work has not crossed the possibly-sent boundary. Later states
+    /// record only the stop request; the outcome reducer must settle the attempt.
+    pub fn deferred_cancel(
+        &self,
+        request_id: &str,
+        namespace: Option<&str>,
+    ) -> Result<Option<DeferredStatus>, StoreError> {
+        core::with_write_transaction(self, |tx| {
+            let Some(row) = status_conn(tx, request_id, namespace)? else {
+                return Ok(None);
+            };
+            if row.state == "queued" {
+                let fingerprint: String = tx.query_row(
+                    "SELECT target_fingerprint FROM deferred_calls WHERE request_id = ?1",
+                    [request_id],
+                    |row| row.get(0),
+                )?;
+                let mut machine_name = fingerprint.clone();
+                for (peer, _) in super::roster::roster_entries_conn(tx)? {
+                    if peer.fingerprint() == fingerprint {
+                        machine_name = tx.query_row("SELECT registry_name FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1", [peer.to_hex()], |row| row.get::<_, Option<String>>(0)).optional()?.flatten().unwrap_or(fingerprint);
+                        break;
+                    }
+                }
+                tx.execute(
+                    "UPDATE deferred_calls SET state = 'cancelled', stop_requested = 1,
+                    stop_reason = 'cancelled', terminal_ms = ?2, request_body = NULL,
+                    outcome_kind = 'never_ran', outcome_code = 'cancelled', result_size = 0,
+                    machine_name = ?3, outbox_pending = 1
+                    WHERE request_id = ?1 AND state = 'queued'",
+                    params![
+                        request_id,
+                        sql_seq(now_unix_ms(), "terminal_ms")?,
+                        machine_name
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO deferred_outbox (request_id, created_ms, not_before_ms)
+                    VALUES (?1, ?2, ?2)",
+                    params![request_id, sql_seq(now_unix_ms(), "outbox time")?],
+                )?;
+            } else if matches!(
+                row.state.as_str(),
+                "dispatching" | "sent" | "outcome_pending"
+            ) {
+                tx.execute("UPDATE deferred_calls SET stop_requested = 1, stop_reason = COALESCE(stop_reason, 'cancelled')
+                    WHERE request_id = ?1", [request_id])?;
+            }
+            status_conn(tx, request_id, namespace)
+        })
+    }
+
     /// Run before the target/authorization checks. A receipt hit wins even if
     /// the target's deferrability or the caller's current authority has changed.
     pub fn deferred_receipt_lookup(
@@ -830,6 +933,35 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn deferred_access_imported_store_answers_unknown_for_old_request() {
+        let f = Fixture::new();
+        let admitted = admission(now_unix_ms(), 7);
+        assert!(matches!(
+            f.store.deferred_admit(&admitted).unwrap(),
+            DeferredAdmitOutcome::Admitted(_)
+        ));
+        assert!(f
+            .store
+            .deferred_status(&admitted.request_id, Some(&admitted.namespace))
+            .unwrap()
+            .is_some());
+        drop(f.store);
+        let document = export_trust_document(&f.root.join("store.db")).unwrap();
+        let target = f.root.join("imported");
+        fs::create_dir_all(&target).unwrap();
+        import_trust_document(&document.bytes, &target, None).unwrap();
+        let store = FedStore::open(&descriptor(&target)).unwrap();
+        assert!(store
+            .deferred_status(&admitted.request_id, None)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .deferred_cancel(&admitted.request_id, Some(&admitted.namespace))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

@@ -313,3 +313,82 @@ fn compact(value: &str) -> String {
         .filter(|character| !character.is_whitespace())
         .collect()
 }
+
+#[test]
+fn deferred_access_tools_have_stamped_context_and_documented_caller_policy() {
+    let main = super::super::source_scan::without_comments(include_str!("../main.rs"));
+    assert!(main.contains("scope: req.scope.clone()"));
+    assert!(main.contains("principal: req.principal.clone()"));
+    assert!(main.contains("deferred_tools::handle("));
+    let docs = include_str!("../../../../docs/push-wire.md");
+    for (tool, policy) in [
+        (fed_module::CALL_WHEN_ONLINE_TOOL, "claimed source"),
+        (fed_module::CALL_STATUS_TOOL, "namespace or direct caller"),
+        (fed_module::CALL_CANCEL_TOOL, "namespace or direct caller"),
+    ] {
+        let row = docs
+            .lines()
+            .find(|line| line.starts_with('|') && line.contains(tool))
+            .expect("tool caller policy row");
+        assert!(row.to_ascii_lowercase().contains(policy));
+        assert!(row.to_ascii_lowercase().contains("never federated"));
+    }
+}
+
+#[tokio::test]
+async fn deferred_access_tool_dispatch_uses_bound_surface_and_scope() {
+    let root = temp_dir("deferred-tool-dispatch");
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    let handler = test_handler();
+    *handler.state.store.lock().unwrap() = Some(Arc::clone(&store));
+    let state = Arc::clone(&handler.state);
+    let mut module = subc_client_rs::test_support::ModuleHarness::start(
+        |_handle| FedModuleHandler {
+            state: Arc::clone(&state),
+        },
+        Vec::new(),
+    )
+    .await;
+    let route = subc_client_rs::RouteHandle::detached(11, 1);
+    let mut scope = subc_protocol::scope::ScopeStamp::new(
+        subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        },
+        "head",
+        1,
+        subc_protocol::scope::ScopeKind::Head,
+    );
+    scope.owner_authorized = true;
+    scope.attributes.agent_id = Some("sage".into());
+    scope.attributes.delegates = true;
+    let route = module
+        .bind_route(
+            subc_client_rs::RouteBindRequest::new(
+                route,
+                subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "callosum".into(),
+                },
+                subc_protocol::BindIdentity::new("test", "test"),
+            )
+            .with_principal(subc_protocol::Principal::Direct)
+            .with_scope(scope),
+        )
+        .await;
+    for (body, expected) in [
+        (b"not json".to_vec(), json!({"code":"invalid_params"})),
+        (serde_json::to_vec(&json!({"name":fed_module::CALL_STATUS_TOOL,"arguments":{"request_id":"lost"}})).unwrap(), json!({"state":"unknown"})),
+        (serde_json::to_vec(&json!({"name":fed_module::CALL_WHEN_ONLINE_TOOL,"arguments":{
+            "machine_fingerprint":"0123456789abcdef0123456789abcdef","surface":"tool","module":"messages","name":"send","arguments":{},"expires_in":61,"client_request_id":"01932dc6-4800-7000-8000-000000000001"
+        }})).unwrap(), json!({"code":"target_unknown"})),
+    ] {
+        let corr = module.send_request(route, body).await;
+        let reply = module.read_reply(route, corr).await;
+        let reply: Value = serde_json::from_slice(&reply.body).unwrap();
+        for (key,value) in expected.as_object().unwrap() { assert_eq!(&reply[key],value); }
+    }
+    drop(module);
+    drop(state);
+    drop(handler);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

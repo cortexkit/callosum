@@ -1892,6 +1892,9 @@ peer exposure list names it.
 | `callosum.push_device_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal-core` only | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal-core` only | Never federated |
+| `federation.call_when_online` (tool) | Claimed source, except run claims; re-export principal checks and daemon route authorization | Never federated |
+| `federation.call_status` (tool) | Request namespace or Direct caller | Never federated |
+| `federation.call_cancel` (tool) | Request namespace or Direct caller | Never federated |
 | `callosum.paired_devices_read` | `reserved:claustrum` only; returns paired devices and this computer's serving static public key in `self` | Never federated |
 | `callosum.paired_devices_watch` | `reserved:claustrum` only; watches the same caller-scoped pairing inventory | Never federated |
 
@@ -2066,3 +2069,104 @@ after review and dependency confirmation; generation does not create the tag.
   framing boundaries are unchanged. Authentic cloud `worker-replies.json` bytes
   are unchanged pending regeneration from the live rendezvous route by the
   cortexkit-cloud maintainers.
+
+## Local deferred-call tools
+
+Callosum registers a ToolProvider on its own module id. Requests use the tool
+body `{name, arguments}`; these tools are local only and a peer naming one is
+refused `fed_not_exposed` regardless of the exposure profile. The module declares
+`scope-on-behalf-of/v1`, `flow-scopes/v1`, `flow-identity-scopes/v1`,
+`agent-run-scopes/v1` and `route-authorize/v1`, in addition to `bind-no-project/v1`.
+The caller principal and source scope come exclusively from the daemon's bind
+stamp, never from arguments.
+
+### `federation.call_when_online`
+
+Arguments are exactly `{machine_fingerprint, surface, module, name, arguments,
+expires_in, client_request_id}`. `machine_fingerprint` is 32 lowercase hex digits;
+`surface` is `tool` or `management`; `module` is the remote module id, not a
+`fed:` id. `arguments` is an object. `expires_in` is an integer number of seconds
+from 61 through 86,400 inclusive (0, 60, 86,401 and fractional numbers are
+invalid). `client_request_id` is an RFC 4122 variant UUIDv7. Unknown members are
+invalid. Callosum uses the direct-call body canonicalizer, producing
+`{name, arguments}` for tools or `{method, params}` for management operations,
+including fed-wire strict-JSON validation. Binary request payloads are not part
+of this contract.
+
+The reply is `{request_id, state}`. Admission fixes the deadline once; retrying
+never extends it. A receipt maps the derived namespace and client id to the
+request id. Its digest is SHA-256 over the UTF-8 compact JSON array
+`[machine_fingerprint, surface, module, name, arguments, expires_in]`, with object
+keys recursively sorted. Receipt hits return the original id and current state,
+or `pruned` if its row is gone, even after the target's mark or authorization
+changes. A changed digest is `request_id_conflict`. Concurrent misses repeat the
+receipt and capacity checks in the admitting transaction, inserting one row and
+one receipt atomically.
+
+Submit checks run in this order, and the first failure wins:
+
+1. Params (`invalid_params`).
+2. Claim derivation: no claim, unauthorized owner, or an authorized stamp that
+   cannot be represented is `deferred_claim_required`; a run is `deferred_run_claim`.
+3. Receipt lookup (`request_id_conflict`, or the original reply).
+4. On a miss, id time: more than five minutes ahead or at/below the retirement
+   boundary is `request_id_expired`. The boundary is a durable high-water mark of
+   the timestamps of retired client ids. Receipts older than eight days whose
+   requests are terminal may be retired; deleting a receipt advances the boundary
+   in the same transaction. A trust import restores paired-device trust into a
+   fresh store incarnation without copying deferred calls or receipts. The local
+   time recorded when that import is applied (its marker time), plus ten minutes,
+   is also a lower bound on the retirement boundary.
+5. Target (`target_unknown` if neither re-exported nor away). An away computer
+   is a still-paired computer whose disconnected re-exports and last verified
+   catalog are retained locally. Next check the catalog mark
+   (`not_deferrable`), re-export principal policy (`not_authorized`, including
+   the vault's `reserved:claustrum` restriction), then daemon `route.authorize`.
+   Only `authorized` admits. `not_authorized`, `claim_changed`, `scope_ended` and
+   `epoch_changed` map to `not_authorized`; `proof_required` maps to
+   `proof_required`; `target_absent`, `indeterminate` and a five-second timeout
+   map to `authorization_unavailable`. A control-call error such as
+   `route_authorize_not_permitted` is a logged callosum fault, never a target
+   authorization judgment, and also admits nothing (`authorization_unavailable`).
+6. Receipt caps (`receipts_full`), then row, byte and terminal-slot reservation
+   caps (`capacity_full`), then admission. No submit refusal creates a request
+   row or receipt. No store transaction remains open during daemon authorization.
+
+Namespaces identify an agent by id, a worker by owner module and scope ref, or
+a flow by `flow_id`, `flow_version`, `flow_install_id` and `flow_code_hash`.
+Flow submits are admitted but get no notice; flow callers poll status. A run
+submit has a source scope stamped with `run_id`, representing an agent run
+rather than a persistent agent session (a head), its worker, or a flow identity.
+Run submits and unscoped submits are not admitted.
+The stored admission context retains the attested principal, scope owner/ref/
+epoch, expected stamp fields, derived claim and destination `fed:<fp>:<module>`
+for authority checks on later attempts.
+
+### `federation.call_status` and `federation.call_cancel`
+
+Each takes exactly `{request_id}`. Status returns
+`{request_id, client_request_id, state, stop_requested}`. State is one of
+`queued`, `dispatching`, `sent`, `outcome_pending`, `settled`, `never_ran`,
+`expired`, `cancelled`, `target_gone`, `source_gone`, `refused_before_send`, or
+`outcome_unknown`. Terminal states add `outcome_kind` and `outcome_code`.
+If a result of at most 1 MiB was kept, it is `result` as a strict-JSON value when
+not sent binary; otherwise it is `result_base64` as standard base64 bytes.
+The stored binary flag decides even when binary bytes happen to look like JSON.
+If the result was not kept, `result_size` reports its size instead.
+
+Cancel returns `{request_id, state, stop_requested}`. A queued request ends
+`cancelled` atomically. A request in `dispatching`, `sent` or `outcome_pending`
+keeps its state and records `stop_requested: true`; it may have reached the peer.
+A best-effort wire cancel does not prove non-dispatch. The reducer finishes the
+current attempt honestly and no later attempt starts. A terminal request is
+returned unchanged.
+
+The caller's daemon-stamped claim must derive the request's namespace, or its
+route principal must be `Direct` (the person). A claimed caller from another
+namespace gets `{request_id, state: "unknown"}` and changes nothing. A caller
+that is neither is refused `not_authorized`. Any id without a row, including
+one pruned or lost to a trust import, gets the same `unknown` answer: it never
+asserts that an earlier call did not run.
+
+The production-generated tool vectors and receipt digest are published separately
+from the fed-wire vectors in `test-vectors/fed-deferred-tools-v1/`.
