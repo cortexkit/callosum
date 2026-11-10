@@ -480,11 +480,11 @@ fn finish_federated_scope_initialization(
     daemon_version: Option<&str>,
 ) -> Result<(), String> {
     match &result {
-        Ok(false) => tracing::info!(target: "callosum",
+        Ok(false) => tracing::info!(target: "runtime",
             "federated scopes are unavailable: daemon {} does not advertise scope-federated/v1; on-behalf-v1 and deferred-v1 won't be offered",
             fed_core::pairing::display_safe(daemon_version.unwrap_or("unknown")),
         ),
-        Err(error) => tracing::warn!(target: "callosum",
+        Err(error) => tracing::warn!(target: "runtime",
             "federated scope initialization failed: {error}"
         ),
         Ok(true) => {}

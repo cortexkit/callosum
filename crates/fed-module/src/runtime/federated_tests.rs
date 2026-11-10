@@ -18,7 +18,7 @@ fn federated_scope_initialization_logs_unavailable_daemon_and_errors() {
         let matching: Vec<_> = records.iter().filter(|r| r.message == expected).collect();
         assert_eq!(matching.len(), 1, "{records:?}");
         assert_eq!(matching[0].level, tracing::Level::INFO);
-        assert_eq!(matching[0].target, "callosum");
+        assert_eq!(matching[0].target, "runtime");
     }
     let matching: Vec<_> = records
         .iter()
@@ -26,7 +26,7 @@ fn federated_scope_initialization_logs_unavailable_daemon_and_errors() {
         .collect();
     assert_eq!(matching.len(), 1, "{records:?}");
     assert_eq!(matching[0].level, tracing::Level::WARN);
-    assert_eq!(matching[0].target, "callosum");
+    assert_eq!(matching[0].target, "runtime");
 
     let mark = install_test_logger();
     finish_federated_scope_initialization(Ok(true), Some("supported-test-daemon")).unwrap();
