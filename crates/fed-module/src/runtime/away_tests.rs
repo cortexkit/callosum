@@ -36,6 +36,207 @@ fn away_test_scope(index: usize) -> subc_protocol::scope::ScopeStamp {
 }
 
 #[tokio::test]
+async fn deferred_away_hint_uses_persisted_catalog_after_restart_and_preserves_detail() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let roster_version = entry.roster_version;
+    let catalog = serde_json::json!({"modules":[
+        {"module_id":"remote", "module_version":"1", "concurrency":"serial",
+         "tools":[
+             {"name":"shared", "execution_mode":"pure", "schema":{}, "deferrable":true},
+             {"name":"plain", "execution_mode":"pure", "schema":{}},
+             {"name":"false", "execution_mode":"pure", "schema":{}, "deferrable":false},
+             {"name":"string", "execution_mode":"pure", "schema":{}, "deferrable":"true"}
+         ],
+         "management":{"operations":[
+             {"name":"shared", "kind":"query"},
+             {"name":"later", "kind":"mutate", "deferrable":true},
+             {"name":"false", "kind":"query", "deferrable":false},
+             {"name":"string", "kind":"query", "deferrable":"true"}
+         ]}},
+        {"module_id":"other", "module_version":"1", "concurrency":"serial",
+         "tools":[{"name":"elsewhere", "execution_mode":"pure", "schema":{}, "deferrable":true}]}
+    ]});
+    let body = serde_json::to_vec(&catalog).unwrap();
+    assert!(harness
+        .store
+        .save_peer_catalog(
+            harness.peer_public,
+            roster_version,
+            &catalog_body_for_storage(&body, true),
+            1234,
+        )
+        .unwrap());
+    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+    let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+        Arc::clone(&harness.store),
+        harness.peer_public,
+        Arc::clone(&harness.health),
+        "peer".into(),
+        DEFAULT_MAX_BODY_BYTES,
+    );
+    admission.publish_roster_entry(entry);
+    let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let runtime = PeerRuntime {
+        shared: Arc::clone(&session.shared),
+        peer: Arc::clone(&session.peer),
+        origin: PeerOrigin::StaticProfile,
+        admission: Arc::clone(&admission),
+        mutating_lane: Arc::new(Mutex::new(())),
+        accepted_rx,
+        control_rx,
+    };
+    let restarted = PeerLink::new(&runtime);
+    restarted.enable_fake_provider_spawn();
+    restarted.restore_away_catalog().await.unwrap();
+    let generation = restarted
+        .provider_snapshot()
+        .into_iter()
+        .find(|(module, _)| module == "remote")
+        .unwrap()
+        .1;
+    let mut handler = harness.handler(true, 30_000);
+    let handler = Arc::get_mut(&mut handler).unwrap();
+    handler.admission = Arc::clone(&admission);
+    handler.provider_generation = generation;
+    let subc_client_rs::HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = admission.away_error(generation, "peer").unwrap()
+    else {
+        panic!("restored provider must be away")
+    };
+    assert_eq!(code, "fed_peer_away");
+    assert_eq!(detail["machine"], "peer");
+    assert!(detail["away_since_ms"].as_u64().is_some());
+    assert_eq!(detail.as_object().unwrap().len(), 2);
+    let before = harness.store.next_seq().unwrap();
+    for (surface, request, hinted) in [
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"name":"shared", "arguments":{}}),
+            true,
+        ),
+        (
+            CallSurfaceKind::Management,
+            serde_json::json!({"method":"later", "params":{}}),
+            true,
+        ),
+        (
+            CallSurfaceKind::Management,
+            serde_json::json!({"method":"shared", "params":{}}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"name":"later", "arguments":{}}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"name":"plain"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"name":"false"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"name":"string"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Management,
+            serde_json::json!({"method":"false"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Management,
+            serde_json::json!({"method":"string"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"name":"elsewhere"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"method":"shared"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Management,
+            serde_json::json!({"name":"later"}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"name":true}),
+            false,
+        ),
+        (
+            CallSurfaceKind::Tool,
+            serde_json::json!({"arguments":{}}),
+            false,
+        ),
+    ] {
+        let outcome = handler
+            .handle_provider_request(
+                CancellationToken::new(),
+                surface,
+                serde_json::to_vec(&request).unwrap(),
+            )
+            .await;
+        let subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code: actual_code,
+            message: actual_message,
+            detail: actual_detail,
+        } = outcome
+        else {
+            panic!("away request {request} must retain its detailed error")
+        };
+        let mut expected = detail.clone();
+        if hinted {
+            expected["hint"] = serde_json::json!("federation.call_when_online");
+        }
+        assert_eq!(actual_code, code);
+        assert_eq!(actual_message, message);
+        assert_eq!(actual_detail, expected, "{surface:?}: {request}");
+    }
+    // The provider's in-memory catalog remains marked. Removing the saved
+    // deferred-v1 negotiation flag or corrupting stored JSON must suppress the hint.
+    for stored in [
+        catalog_body_for_storage(&body, false),
+        body,
+        b"not JSON".to_vec(),
+    ] {
+        assert!(harness
+            .store
+            .save_peer_catalog(harness.peer_public, roster_version, &stored, 1234)
+            .unwrap());
+        let outcome = handler
+            .handle_provider_request(
+                CancellationToken::new(),
+                CallSurfaceKind::Tool,
+                call_body("shared"),
+            )
+            .await;
+        assert!(matches!(outcome,
+            subc_client_rs::HandlerOutcome::ErrorWithDetail { detail: actual, .. }
+            if actual == detail));
+    }
+    assert_eq!(harness.store.next_seq().unwrap(), before + 1);
+    assert!(harness.store.send_log_unsettled().unwrap().is_empty());
+    assert!(harness.no_call_for(Duration::from_millis(50)).await);
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn away_catalog_restart_answers_detail_without_seq_or_send_log_and_unpair_withdraws() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let entry = away_test_computer(&harness);

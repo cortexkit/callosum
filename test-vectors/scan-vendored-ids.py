@@ -143,17 +143,17 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fed-deferred-tools-v1/README.md": {
-        "sha256": "9ff1589cff8df6bdbcf49ee91cd885c897276e4ad754219b15a011bbc9af3ee8",
+        "sha256": "c72a1201b2204e8377a0dc73728fe71141481cc4cfee6502e0e0759b0613e9e0",
         "source_repo": "callosum (fed-deferred-tools-v1, awaiting release tag)",
         "source_path": "test-vectors/fed-deferred-tools-v1/README.md",
     },
     "test-vectors/fed-deferred-tools-v1/SHA256SUMS": {
-        "sha256": "13b5efcc47f416f93072620702835516f9f72b8e2b49f7c95c9e90786e8592ce",
+        "sha256": "514dfd93810c2c03dcc3dd3c0e4d15476b943ccde2cafb017f01f6c4bca67265",
         "source_repo": "callosum (fed-deferred-tools-v1, awaiting release tag)",
         "source_path": "test-vectors/fed-deferred-tools-v1/SHA256SUMS",
     },
     "test-vectors/fed-deferred-tools-v1/tools.jsonl": {
-        "sha256": "e7246f3b04b7158346ed2bac629a3ddfe793f05cc714c061a02567fde2e3057a",
+        "sha256": "defcc2bd65045ae9d01c83e398ac392f2f32c84e381ca8baadeae1e621fb9823",
         "source_repo": "callosum (fed-deferred-tools-v1, awaiting release tag)",
         "source_path": "crates/fed-module/src/runtime/deferred_tools.rs",
     },

@@ -14,3 +14,4 @@
 {"error":{"code":"authorization_unavailable","message":"deferred call: authorization_unavailable"},"id":"submit_refusal_authorization_unavailable"}
 {"error":{"code":"receipts_full","message":"deferred call: receipts_full"},"id":"submit_refusal_receipts_full"}
 {"error":{"code":"capacity_full","message":"deferred call: capacity_full"},"id":"submit_refusal_capacity_full"}
+{"error":{"code":"fed_peer_away","detail":{"away_since_ms":1730000000000,"hint":"federation.call_when_online","machine":"fixture-computer"},"message":"“fixture-computer” is away. Calls to its modules fail until it reconnects."},"id":"fed_peer_away_deferrable_hint"}

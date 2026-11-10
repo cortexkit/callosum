@@ -976,6 +976,45 @@ mod tests {
             };
             rows.push(json!({"id":format!("submit_refusal_{code}"),"error":{"code":code,"message":message}}));
         }
+        let modules = super::super::translate_and_validate_stored_catalog(
+            &super::super::catalog_body_for_storage(
+                &serde_json::to_vec(&json!({"modules":[{
+                    "module_id":"fixture-module", "module_version":"1", "concurrency":"serial",
+                    "tools":[{"name":"send", "execution_mode":"mutating", "schema":{}, "deferrable":true}]
+                }]})).unwrap(),
+                true,
+            ),
+        ).unwrap();
+        let away = super::super::reexport::with_deferred_away_hint(
+            HandlerOutcome::ErrorWithDetail {
+                code: "fed_peer_away".into(),
+                message:
+                    "“fixture-computer” is away. Calls to its modules fail until it reconnects."
+                        .into(),
+                detail: json!({"machine":"fixture-computer", "away_since_ms":1_730_000_000_000_u64}),
+            },
+            &modules,
+            "fixture-module",
+            super::super::CallSurfaceKind::Tool,
+            Some("send"),
+        );
+        let HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } = away
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            detail,
+            json!({
+                "machine":"fixture-computer",
+                "away_since_ms":1_730_000_000_000_u64,
+                "hint":"federation.call_when_online"
+            })
+        );
+        rows.push(json!({"id":"fed_peer_away_deferrable_hint", "error":{"code":code,"message":message,"detail":detail}}));
         let mut bytes = Vec::new();
         for row in rows {
             serde_json::to_writer(&mut bytes, &row).unwrap();

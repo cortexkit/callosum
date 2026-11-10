@@ -2,9 +2,11 @@
 
 These local ToolProvider vectors complement the separate `fed-deferred-v1`
 fed-wire set. `tools.jsonl` contains submit, status and cancel requests/replies,
-unknown replies, every typed submit refusal, and the key-sorted SHA-256 receipt
-digest. The fed-module test generates bodies with the production strict direct-
-call canonicalizers and replies with the production tool reply builders.
+unknown replies, every typed submit refusal, the key-sorted SHA-256 receipt
+digest, and the origin-local `fed_peer_away` deferrable-operation hint. The
+fed-module test uses the production direct-call body builders, key-sorted receipt
+digest builder, tool reply builders, and persisted-catalog translation and
+error-detail decorator for the away hint.
 
 Regenerate on Linux (return both generated paths to the checkout):
 
