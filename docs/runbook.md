@@ -261,6 +261,24 @@ Only `fed-phone:` denotes an operator-declared phone; a simulator's device key
 is accessible to same-user processes under CoreSimulator and carries no operator
 authority. A NULL class on a legacy row is stamped `fed-unknown:`.
 
+### Enable a sharing switch
+
+To enable a named sharing switch for a paired computer, use its full 32-hex
+fingerprint from `ck callosum devices`:
+
+```sh
+ck callosum share a6d3b4e2c34fa09b348aa2381dc06e73 claustrum/vault on
+```
+
+Use `off` to disable the switch. A unique paired device name, such as
+`ck callosum share "Test VM" claustrum/vault on`, is accepted as a convenience.
+Names can repeat or change: an ambiguous name is refused without changing
+sharing, and the error lists every match with its fingerprint. An exact
+fingerprint always takes precedence over a name match; prefixes are not
+accepted. The operator confirmation for enabling a switch shows both the
+display-safe peer name and its full fingerprint. Pairing alone grants no sharing
+access, and disabling needs no operator prompt.
+
 ### Backfill a legacy peer's device class
 
 Only NULL classes may be backfilled. Changing an existing declaration requires

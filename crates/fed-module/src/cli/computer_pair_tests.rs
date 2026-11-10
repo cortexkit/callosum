@@ -5,6 +5,7 @@ use std::sync::Mutex;
 struct FakeOps {
     calls: Mutex<Vec<(String, Value)>>,
     events: Mutex<Option<Vec<Value>>>,
+    devices: Value,
 }
 
 impl FakeOps {
@@ -12,7 +13,18 @@ impl FakeOps {
         Self {
             calls: Mutex::new(Vec::new()),
             events: Mutex::new(Some(events)),
+            devices: serde_json::json!([
+                {"fingerprint": "02d449a31fbb267c8f352e9968a79e3e", "name": "Build box",
+                 "platform": "linux", "state": "available"},
+                {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac",
+                 "platform": "macos", "state": "paired"},
+            ]),
         }
+    }
+
+    fn with_devices(mut self, devices: Value) -> Self {
+        self.devices = devices;
+        self
     }
 }
 
@@ -25,12 +37,7 @@ impl PairOps for FakeOps {
         Ok(match method {
             "callosum.pairing_candidates_read" | "callosum.devices_read" => serde_json::json!({
                 "registry": "synced",
-                "devices": [
-                    {"fingerprint": "02d449a31fbb267c8f352e9968a79e3e", "name": "Build box",
-                     "platform": "linux", "state": "available"},
-                    {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac",
-                     "platform": "macos", "state": "paired"},
-                ],
+                "devices": self.devices,
             }),
             "callosum.pairing_computer_open" => {
                 serde_json::json!({"window_id": 4294967297_i64, "expires_at_ms": 1})
@@ -137,4 +144,75 @@ async fn share_rejects_unknown_device_and_invalid_switch_paths() {
     }
     assert_eq!(ops.calls.lock().unwrap().len(), 1);
     assert!(run_share(&["Office Mac".into(), "claustrum/vault".into(), "yes".into()]).is_err());
+}
+
+#[tokio::test]
+async fn share_ambiguous_name_lists_fingerprints_without_writing() {
+    for enabled in [true, false] {
+        let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+            {"fingerprint": "02d449a31fbb267c8f352e9968a79e3e", "name": "Office Mac", "state": "paired"},
+            {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac", "state": "paired"},
+        ]));
+        let error = set_share(&ops, "Office Mac", "claustrum/vault", enabled)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Office Mac (02d449a31fbb267c8f352e9968a79e3e)"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("Office Mac (9f72ea0cf49536e3c66c787f705186df)"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("pass the fingerprint"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            *ops.calls.lock().unwrap(),
+            vec![("callosum.devices_read".into(), serde_json::json!({}))]
+        );
+    }
+}
+
+#[tokio::test]
+async fn share_fingerprint_selects_one_of_same_named_peers_and_wins_over_names() {
+    let fingerprint = "9f72ea0cf49536e3c66c787f705186df";
+    for other_name in ["Office Mac", fingerprint] {
+        for enabled in [true, false] {
+            let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+                {"fingerprint": "02d449a31fbb267c8f352e9968a79e3e", "name": other_name, "state": "paired"},
+                {"fingerprint": fingerprint, "name": "Office Mac", "state": "paired"},
+            ]));
+            set_share(&ops, fingerprint, "claustrum/vault", enabled)
+                .await
+                .unwrap();
+            assert_eq!(
+                *ops.calls.lock().unwrap(),
+                vec![
+                    ("callosum.devices_read".into(), serde_json::json!({})),
+                    (
+                        "callosum.sharing_set".into(),
+                        serde_json::json!({"fingerprint":fingerprint,"module":"claustrum","share":"vault","enabled":enabled})
+                    ),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn share_usage_leads_with_fingerprint_and_mentions_name_convenience() {
+    let error = run_share(&[]).unwrap_err();
+    assert!(error
+        .message
+        .starts_with("usage: ck callosum share <fingerprint> <module>/<share> on|off"));
+    assert!(error.message.contains("name is accepted as a convenience"));
 }
