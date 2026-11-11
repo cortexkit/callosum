@@ -178,6 +178,15 @@ fn manifest(id: &str) -> ModuleManifest {
     manifest
         .operation_delivery
         .insert("watch".into(), OperationDelivery::Watch);
+    // A live deferred-call check places this fixture on a real target computer;
+    // the mark lets callosum offer `stamp` as an operation that may wait while
+    // that computer is away. The automated rigs leave it unset.
+    if std::env::var_os("FED_SCOPE_DEFERRABLE_STAMP").is_some() {
+        manifest
+            .operation_deferral
+            .get_or_insert_with(Default::default)
+            .insert("tool:stamp".into(), true);
+    }
     manifest
 }
 
