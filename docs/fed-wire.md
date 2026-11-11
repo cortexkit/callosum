@@ -722,12 +722,13 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 
 **Consumed services and the phone vault exception.** Modules callosum consumes
 (`claustrum`) may expose static management operations to current roster computers,
-except for these eight phone-only management operations:
+except for these nine phone-only management operations:
 `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
-`secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`, and
-`secret.revoke_grant`. Phones deposit sealed secrets and post signed approvals
-straight to the vault, and ask any vault which computer holds the account's
-secrets.
+`secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`,
+`secret.revoke_grant`, and `manifest.approve`. Phones deposit sealed secrets
+and post signed approvals straight to the vault, ask any vault which computer
+holds the account's secrets, and approve a bot's GitHub App gaining a
+repository.
 Each operation must still appear in the peer's effective exposure, and each call
 checks the current roster cache through its `fed-phone:<fingerprint>` identity;
 the forwarded harness is never `callosum-self`, the identity reserved for
