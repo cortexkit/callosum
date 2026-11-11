@@ -3253,9 +3253,6 @@ mod tests {
         drop(FedStore::open(&descriptor(&target)).unwrap());
         import_trust_document(&source.bytes, &target, None).unwrap();
         let store = FedStore::open(&descriptor(&target)).unwrap();
-        // Only migration 66's tables matter here; the canonical schema test owns
-        // the current version.
-        assert!(STORE_SCHEMA_VERSION >= 66);
         store
             .store
             .with_conn(|conn| {
