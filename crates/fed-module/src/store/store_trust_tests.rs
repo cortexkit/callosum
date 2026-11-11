@@ -472,7 +472,7 @@ fn a_failed_pairing_confirmation_leaves_its_window_and_ceremony() {
         "a window and its ceremony must both be open"
     );
 
-    arm_pairing_before_commit_fault();
+    arm_pairing_before_commit_fault(&peer.to_hex());
     let failed = rdv_cli_confirm_pairing_ceremony(&store_path, peer).unwrap_err();
     assert_eq!(
         failed.to_string(),
@@ -531,7 +531,7 @@ fn failed_repair_does_not_unretire_an_old_trust_document() {
     let post_retirement = export_trust_document(&path).unwrap().bytes;
 
     rdv_cli_begin_pairing_ceremony(&path, peer, now_unix_ms() + 600_000).unwrap();
-    arm_pairing_before_commit_fault();
+    arm_pairing_before_commit_fault(&peer_hex);
     let failed = rdv_cli_confirm_pairing_ceremony(&path, peer).unwrap_err();
     assert_eq!(
         failed.to_string(),

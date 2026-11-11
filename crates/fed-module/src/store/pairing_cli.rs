@@ -438,7 +438,7 @@ pub(super) fn rdv_cli_confirm_pairing_ceremony_with_clock(
 
     consume_pairing_ceremony_tx(&transaction, peer_pubkey_hex)?;
     #[cfg(test)]
-    if run_pairing_before_commit_hook() {
+    if run_pairing_before_commit_hook(peer_pubkey_hex) {
         return Err(StoreError::Backend(
             "injected pairing fault before commit".into(),
         ));

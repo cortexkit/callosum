@@ -635,8 +635,7 @@ static ROSTER_RETIREMENT_BEFORE_COMMIT_PEERS: Mutex<Vec<String>> = Mutex::new(Ve
 
 /// Set by [`arm_pairing_before_commit_fault`].
 #[cfg(test)]
-static PAIRING_BEFORE_COMMIT_FAULT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static PAIRING_BEFORE_COMMIT_PEERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Provenance of the durable exposure projection. `OrgGrant` supersedes the
 /// static profile, while `Local` represents the static fallback.

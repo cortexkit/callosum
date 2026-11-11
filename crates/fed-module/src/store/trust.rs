@@ -1375,18 +1375,29 @@ pub(super) fn run_roster_retirement_before_commit_hook(
     }
 }
 
-/// Fail the next pairing confirmation between its ceremony bookkeeping and its
-/// commit, so a test can check that the failed attempt left the window, the
-/// ceremony and the roster as they were.
+/// Fail the next pairing confirmation of `peer_pubkey_hex` between its ceremony
+/// bookkeeping and its commit, so a test can check that the failed attempt left
+/// the window, the ceremony and the roster as they were. The fault is keyed by
+/// peer so a pairing in a concurrently running test never consumes it.
 #[cfg(test)]
-pub(crate) fn arm_pairing_before_commit_fault() {
-    PAIRING_BEFORE_COMMIT_FAULT.store(true, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn arm_pairing_before_commit_fault(peer_pubkey_hex: &str) {
+    PAIRING_BEFORE_COMMIT_PEERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(peer_pubkey_hex.to_owned());
 }
 
-/// Whether a pairing fault is armed, consuming it.
+/// Whether a pairing fault is armed for `peer_pubkey_hex`, consuming it.
 #[cfg(test)]
-pub(super) fn run_pairing_before_commit_hook() -> bool {
-    PAIRING_BEFORE_COMMIT_FAULT.swap(false, std::sync::atomic::Ordering::SeqCst)
+pub(super) fn run_pairing_before_commit_hook(peer_pubkey_hex: &str) -> bool {
+    let mut peers = PAIRING_BEFORE_COMMIT_PEERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    peers
+        .iter()
+        .position(|peer| peer == peer_pubkey_hex)
+        .map(|index| peers.remove(index))
+        .is_some()
 }
 
 /// Import a validated trust document into a never-served canonical store directory.
