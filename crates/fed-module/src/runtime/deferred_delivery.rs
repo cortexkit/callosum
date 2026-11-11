@@ -92,17 +92,44 @@ fn permanent(code: &str) -> bool {
     )
 }
 
-fn acknowledged(reply: Result<Vec<u8>, crate::subc::LocalManagementCallError>) -> bool {
+/// What core's answer to one `inbox.post` means for the stored notice.
+#[derive(Debug, PartialEq, Eq)]
+enum PostAnswer {
+    /// Core took the notice; it decides where it goes.
+    Accepted,
+    /// Core will never take this notice (for example its scope ended), so
+    /// retrying is pointless. Carries core's code.
+    Refused(String),
+    /// Core could not answer now; keep the notice and retry. Carries core's
+    /// code when it gave one.
+    Retry(Option<String>),
+}
+
+impl PostAnswer {
+    fn done(&self) -> bool {
+        !matches!(self, Self::Retry(_))
+    }
+}
+
+fn post_answer(reply: Result<Vec<u8>, crate::subc::LocalManagementCallError>) -> PostAnswer {
+    let classify = |code: Option<&str>| match code {
+        Some(code) if permanent(code) => PostAnswer::Refused(code.to_owned()),
+        code => PostAnswer::Retry(code.map(str::to_owned)),
+    };
     match reply {
-        Err(error) => error.code.as_deref().is_some_and(permanent),
+        Err(error) => classify(error.code.as_deref()),
         Ok(body) => {
             let Ok(reply) = serde_json::from_slice::<Value>(&body) else {
-                return false;
+                return PostAnswer::Retry(Some("malformed reply".into()));
             };
             if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
-                return error["code"].as_str().is_some_and(permanent);
+                return classify(error["code"].as_str());
             }
-            reply.get("result").is_some_and(|result| !result.is_null())
+            if reply.get("result").is_some_and(|result| !result.is_null()) {
+                PostAnswer::Accepted
+            } else {
+                PostAnswer::Retry(Some("empty reply".into()))
+            }
         }
     }
 }
@@ -141,7 +168,24 @@ async fn deliver_one(
                     result = tokio::time::timeout(POST_DEADLINE,
                         client.call_management_with_error("prefrontal-core", body, POST_DEADLINE)) => result,
                 };
-                result.is_ok_and(acknowledged)
+                let answer =
+                    result.map_or(PostAnswer::Retry(Some("timed out".into())), post_answer);
+                // Core's answer is the only record of where a result went, so a
+                // delivered or dropped notice is logged; retries stay at debug
+                // because an unavailable core repeats them every 30 seconds.
+                let request_id = &row.status.request_id;
+                match &answer {
+                    PostAnswer::Accepted => {
+                        tracing::info!(target: "runtime", request_id, "deferred result notice delivered to core")
+                    }
+                    PostAnswer::Refused(code) => {
+                        tracing::info!(target: "runtime", request_id, code, "core refused the deferred result notice for good; dropping it")
+                    }
+                    PostAnswer::Retry(code) => {
+                        tracing::debug!(target: "runtime", request_id, code = code.as_deref().unwrap_or("none"), "core did not take the deferred result notice; retrying")
+                    }
+                }
+                answer.done()
             }
             Err(error) => {
                 tracing::warn!(target: "runtime", request_id = row.status.request_id, "invalid deferred delivery source: {error}");
@@ -218,6 +262,39 @@ mod tests {
     };
 
     const NOW: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn post_answer_names_the_code_it_drops_or_retries_on() {
+        let error = |code: Option<&str>| {
+            Err(LocalManagementCallError {
+                code: code.map(str::to_owned),
+                message: "test".into(),
+            })
+        };
+        let body = |value: Value| Ok(serde_json::to_vec(&value).unwrap());
+        assert_eq!(
+            post_answer(body(json!({"result":{"accepted":true}}))),
+            PostAnswer::Accepted
+        );
+        assert_eq!(
+            post_answer(body(
+                json!({"error":{"code":"scope_not_yours","message":"x"}})
+            )),
+            PostAnswer::Refused("scope_not_yours".into())
+        );
+        assert_eq!(
+            post_answer(error(Some("scope_ended"))),
+            PostAnswer::Refused("scope_ended".into())
+        );
+        assert_eq!(
+            post_answer(body(
+                json!({"error":{"code":"scope_unknown","message":"x"}})
+            )),
+            PostAnswer::Retry(Some("scope_unknown".into()))
+        );
+        assert_eq!(post_answer(error(None)), PostAnswer::Retry(None));
+        assert!(!post_answer(body(json!({"result":null}))).done());
+    }
 
     #[tokio::test]
     async fn deferred_audit_notice_owner_is_part_of_destination() {
