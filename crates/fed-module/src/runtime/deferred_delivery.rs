@@ -26,26 +26,16 @@ pub(super) fn post_body(row: &DeferredDelivery) -> Result<Option<Vec<u8>>, serde
         return Ok(None);
     }
     let status = &row.status;
-    let mut notice = json!({
-        "idempotency_key": status.request_id,
-        "attention": "ride",
-        "content": {
-            "text": format!("“{}”: {}.{} finished with {} ({}).", row.machine_name,
-                row.module, row.name, status.outcome_kind.as_deref().unwrap_or("unknown"),
-                status.outcome_code.as_deref().unwrap_or("unknown")),
-            "deferred_call": {
-                "request_id": status.request_id,
-                "client_request_id": status.client_request_id,
-                "machine_fingerprint": row.machine_fingerprint,
-                "machine_name": row.machine_name,
-                "module": row.module,
-                "name": row.name,
-                "outcome_kind": status.outcome_kind,
-                "outcome_code": status.outcome_code,
-            }
-        }
+    let mut call = json!({
+        "request_id": status.request_id,
+        "client_request_id": status.client_request_id,
+        "machine_fingerprint": row.machine_fingerprint,
+        "machine_name": row.machine_name,
+        "module": row.module,
+        "name": row.name,
+        "outcome_kind": status.outcome_kind,
+        "outcome_code": status.outcome_code,
     });
-    let call = &mut notice["content"]["deferred_call"];
     if let Some(body) = &status.result_body {
         let parsed = (!status.result_binary)
             .then(|| fed_core::strict_json::parse(body).ok())
@@ -56,25 +46,56 @@ pub(super) fn post_body(row: &DeferredDelivery) -> Result<Option<Vec<u8>>, serde
             call["result_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(body));
         }
     }
+    let summary = format!(
+        "“{}”: {}.{} finished with {} ({}).",
+        row.machine_name,
+        row.module,
+        row.name,
+        status.outcome_kind.as_deref().unwrap_or("unknown"),
+        status.outcome_code.as_deref().unwrap_or("unknown")
+    );
+    // Core's notice content is a closed `{"text"}` object (any other member is
+    // refused as invalid_params), and the agent reads only that text. So the
+    // call, result included, rides in the text as compact JSON after the
+    // summary line. Compact JSON escapes every newline, so the text's last
+    // newline always starts the call, even when a machine name holds one.
+    let notice = |call: &Value| -> Result<Value, serde_json::Error> {
+        Ok(json!({
+            "idempotency_key": status.request_id,
+            "attention": "ride",
+            "content": {"text": format!("{summary}\n{}", serde_json::to_string(call)?)},
+        }))
+    };
+    let mut built = notice(&call)?;
     // Measure the notice itself, including JSON escaping and base64 expansion;
     // the management envelope and destination scope are not part of its limit.
-    if status.result_body.is_none() || serde_json::to_vec(&notice)?.len() > MAX_NOTICE_BYTES {
-        let call = notice["content"]["deferred_call"].as_object_mut().unwrap();
-        call.remove("result");
-        call.remove("result_base64");
-        call.insert("result_size".into(), json!(status.result_size));
-        call.insert("status_tool".into(), json!(crate::CALL_STATUS_TOOL));
+    if status.result_body.is_none() || serde_json::to_vec(&built)?.len() > MAX_NOTICE_BYTES {
+        let fields = call.as_object_mut().unwrap();
+        fields.remove("result");
+        fields.remove("result_base64");
+        fields.insert("result_size".into(), json!(status.result_size));
+        fields.insert("status_tool".into(), json!(crate::CALL_STATUS_TOOL));
+        built = notice(&call)?;
     }
-    if serde_json::to_vec(&notice)?.len() > MAX_NOTICE_BYTES {
+    if serde_json::to_vec(&built)?.len() > MAX_NOTICE_BYTES {
         tracing::warn!(target: "runtime", request_id = status.request_id, "deferred notice metadata exceeds inbox limit");
         return Ok(None);
     }
+    let notice = built;
     Ok(Some(serde_json::to_vec(
         &json!({"method": "inbox.post", "params": {
             "scope": {"scope_ref": source.scope.scope_ref, "epoch": source.scope.epoch},
             "notice": notice,
         }}),
     )?))
+}
+
+/// The call object a notice carries as compact JSON after its last newline.
+#[cfg(test)]
+pub(crate) fn notice_call(notice: &Value) -> Value {
+    let text = notice["content"]["text"].as_str().expect("notice text");
+    let (_, call) = text.rsplit_once('\n').expect("summary line, then the call");
+    serde_json::from_str(call).expect("call JSON")
 }
 
 fn permanent(code: &str) -> bool {
@@ -533,12 +554,26 @@ mod tests {
             assert_eq!(notice["idempotency_key"], "request-1");
             assert_eq!(notice["attention"], "ride");
             assert!(notice.get("replace_key").is_none());
+            // Core's content object is closed: `text` must be its only member.
             assert_eq!(
-                notice["content"]["text"],
+                notice["content"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                ["text"]
+            );
+            assert_eq!(
+                notice["content"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit_once('\n')
+                    .unwrap()
+                    .0,
                 "“Study computer”: messages.send finished with response (ok)."
             );
             assert_eq!(
-                notice["content"]["deferred_call"],
+                notice_call(notice),
                 json!({
                     "request_id":"request-1", "client_request_id":"client-1",
                     "machine_fingerprint":"peer", "machine_name":"Study computer",
@@ -618,6 +653,31 @@ mod tests {
         assert!(f.row(NOW + 30_000).is_some());
     }
 
+    /// Core decodes `inbox.post` params with the published inbox crate, whose
+    /// notice content is closed; the live posts were refused `invalid_params`
+    /// while callosum added a member. Every shape the post can take must decode.
+    #[test]
+    fn deferred_delivery_notice_decodes_with_cores_inbox_crate() {
+        let f = Fixture::new();
+        f.seed("head", ScopeKind::Head, ScopeAttributes::default());
+        let mut row = f.row(NOW).unwrap();
+        for (body, binary, size) in [
+            (Some(br#"{"text":"private"}"#.to_vec()), false, None),
+            (Some(vec![0, 255, 1]), true, None),
+            (Some(vec![0; 12_288]), true, Some(12_288)),
+            (None, false, Some(1_048_577)),
+        ] {
+            row.status.result_body = body;
+            row.status.result_binary = binary;
+            row.status.result_size = size;
+            let post: Value = serde_json::from_slice(&post_body(&row).unwrap().unwrap()).unwrap();
+            let request: cortexkit_role_agent_inbox::post::PostRequest =
+                serde_json::from_value(post["params"].clone()).expect("core decodes the post");
+            cortexkit_role_agent_inbox::post::check_notice_len(&request.notice)
+                .expect("notice within core's limit");
+        }
+    }
+
     fn notice(row: &DeferredDelivery) -> Value {
         let body = post_body(row).unwrap().unwrap();
         serde_json::from_slice::<Value>(&body).unwrap()["params"]["notice"].clone()
@@ -638,7 +698,7 @@ mod tests {
         let at_limit = notice(&row);
         assert_eq!(serde_json::to_vec(&at_limit).unwrap().len(), 16_384);
         assert_eq!(
-            at_limit["content"]["deferred_call"]["result"]["value"],
+            notice_call(&at_limit)["result"]["value"],
             "x".repeat(padding)
         );
         row.status.result_body =
@@ -646,7 +706,7 @@ mod tests {
         let result_size = row.status.result_body.as_ref().unwrap().len();
         row.status.result_size = Some(result_size as u64);
         let over = notice(&row);
-        let call = &over["content"]["deferred_call"];
+        let call = &notice_call(&over);
         assert!(call.get("result").is_none());
         assert!(call.get("result_base64").is_none());
         assert_eq!(call["result_size"], result_size);
@@ -667,7 +727,7 @@ mod tests {
             row.status.result_body = Some(body.clone());
             row.status.result_binary = binary;
             let n = notice(&row);
-            let call = &n["content"]["deferred_call"];
+            let call = &notice_call(&n);
             assert!(call.get("result").is_none());
             assert_eq!(
                 call["result_base64"],
@@ -678,14 +738,11 @@ mod tests {
         row.status.result_binary = true;
         row.status.result_size = Some(12_288);
         let n = notice(&row);
-        assert!(n["content"]["deferred_call"].get("result_base64").is_none());
-        assert_eq!(n["content"]["deferred_call"]["result_size"], 12_288);
+        assert!(notice_call(&n).get("result_base64").is_none());
+        assert_eq!(notice_call(&n)["result_size"], 12_288);
         row.status.result_body = None;
         row.status.result_size = Some(1_048_577);
-        assert_eq!(
-            notice(&row)["content"]["deferred_call"]["result_size"],
-            1_048_577
-        );
+        assert_eq!(notice_call(&notice(&row))["result_size"], 1_048_577);
     }
 
     #[tokio::test]

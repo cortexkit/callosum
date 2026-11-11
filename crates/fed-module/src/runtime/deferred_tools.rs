@@ -734,7 +734,9 @@ mod tests {
         assert_eq!(
             (
                 stored.as_str(),
-                notice["params"]["notice"]["content"]["deferred_call"]["machine_name"].as_str()
+                super::super::deferred_delivery::notice_call(&notice["params"]["notice"])
+                    ["machine_name"]
+                    .as_str()
             ),
             ("Profile computer", Some("Profile computer"))
         );

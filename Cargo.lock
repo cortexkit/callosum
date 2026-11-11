@@ -336,6 +336,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-role-agent-inbox"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b421c0a5a0891087071f4edaccedde18a592506c5a79057b114619b8664b21d8"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-role-harness"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -706,6 +716,7 @@ dependencies = [
  "cortexkit-claustrum-client",
  "cortexkit-lease",
  "cortexkit-log",
+ "cortexkit-role-agent-inbox",
  "cortexkit-role-harness",
  "cortexkit-role-tool-provider",
  "cortexkit-role-tool-provider-conformance",

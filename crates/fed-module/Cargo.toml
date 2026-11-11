@@ -108,6 +108,8 @@ rusqlite = { workspace = true, features = ["hooks"] }
 cortexkit-test-support = "0.1.1"
 cortexkit-role-tool-provider-conformance = "=0.15.5"
 cortexkit-role-harness = "=0.1.0"
+# Core's published inbox decoder; the waiting-call result notice round-trips through it.
+cortexkit-role-agent-inbox = "=0.1.0"
 # The end-to-end rigs spawn `ck-subc` with tokio::process. The feature was
 # reaching this crate through the now-removed subc-core dev-dep's own tokio
 # features; a test target's requirements are declared here, not inherited.

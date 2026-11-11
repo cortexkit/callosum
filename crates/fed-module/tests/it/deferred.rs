@@ -748,12 +748,21 @@ fn assert_post(
     assert_eq!(notice["idempotency_key"], request);
     assert_eq!(notice["attention"], "ride");
     assert!(notice.get("replace_key").is_none());
-    assert!(notice["content"]["text"]
+    // Core's notice content is a closed `{"text"}` object, so the call rides
+    // in the text as compact JSON after the summary line.
+    let (summary, call) = notice["content"]["text"]
         .as_str()
         .unwrap()
-        .contains("finished with recorded"));
+        .rsplit_once('\n')
+        .unwrap();
+    assert!(summary.contains("finished with recorded"));
     assert_eq!(
-        notice["content"]["deferred_call"],
+        notice["content"].as_object().unwrap().len(),
+        1,
+        "text is the only content member"
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(call).unwrap(),
         json!({
             "request_id":request, "client_request_id":client,
             "machine_fingerprint":rig.keys.peer_fp, "machine_name":"scripted",
