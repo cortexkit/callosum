@@ -518,7 +518,7 @@ pub fn provider_role() -> subc_protocol::manifest::ProviderRole {
     let id_schema = json!({"type":"object","additionalProperties":false,"required":["request_id"],"properties":{"request_id":{"type":"string","minLength":1}}});
     let submit_schema = json!({"type":"object","additionalProperties":false,
         "required":["machine_fingerprint","surface","module","name","arguments","expires_in","client_request_id"],
-        "properties":{"machine_fingerprint":{"type":"string","pattern":"^[0-9a-f]{32}$"},"surface":{"enum":["tool","management"]},"module":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"arguments":{"type":"object"},"expires_in":{"type":"integer","minimum":61,"maximum":86400},"client_request_id":{"type":"string","format":"uuid"}}});
+        "properties":{"machine_fingerprint":{"type":"string","pattern":"^[0-9a-f]{32}$"},"surface":{"type":"string","enum":["tool","management"]},"module":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"arguments":{"type":"object"},"expires_in":{"type":"integer","minimum":61,"maximum":86400},"client_request_id":{"type":"string","format":"uuid"}}});
     ProviderRole::ToolProvider {tools: vec![
         Tool {name:CALL_WHEN_ONLINE_TOOL.into(),description:Some("Queues one bounded call to a paired computer until it is online; requires a claimed source and standing authority.".into()),execution_mode:ExecutionMode::Mutating,schema:submit_schema},
         Tool {name:CALL_STATUS_TOOL.into(),description:Some("Reads a deferred call in the caller's namespace; the direct operator may read any request.".into()),execution_mode:ExecutionMode::Pure,schema:id_schema.clone()},
@@ -528,6 +528,26 @@ pub fn provider_role() -> subc_protocol::manifest::ProviderRole {
 
 #[cfg(test)]
 mod tests {
+    /// Some model APIs (Moonshot's, for one) refuse a whole request when any
+    /// tool property lacks a `type`, and core puts these tools in every plan.
+    #[test]
+    fn deferred_tool_schema_properties_all_declare_a_type() {
+        let subc_protocol::manifest::ProviderRole::ToolProvider { tools, .. } = provider_role()
+        else {
+            panic!("deferred calls must be a tool provider");
+        };
+        for tool in tools {
+            assert_eq!(tool.schema["type"], "object", "{}", tool.name);
+            for (property, schema) in tool.schema["properties"].as_object().unwrap() {
+                assert!(
+                    schema["type"].is_string(),
+                    "{}.{property} has no type",
+                    tool.name
+                );
+            }
+        }
+    }
+
     #[test]
     fn deferred_tool_names_are_model_safe() {
         let subc_protocol::manifest::ProviderRole::ToolProvider { tools, .. } = provider_role()
