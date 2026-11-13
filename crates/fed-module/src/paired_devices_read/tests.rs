@@ -101,7 +101,7 @@ impl Fixture {
     }
 
     fn runtime(&self) -> Arc<RendezvousRuntime> {
-        self.runtime_with_sharing(Default::default())
+        self.runtime_with_sharing(self.loaded_registry())
     }
 
     fn runtime_with_sharing(
@@ -141,7 +141,27 @@ impl Fixture {
     }
 
     fn devices(&self) -> Vec<PairedDevice> {
-        read_devices(&self.store, &Default::default(), "claustrum", |_| false).unwrap()
+        read_devices(&self.store, &self.loaded_registry(), "claustrum", |_| false)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A registry whose installed catalog lists the vault with no switches.
+    fn loaded_registry(&self) -> crate::runtime::SharingRegistry {
+        use crate::sharing::{tests::entry, Declarations};
+        let sharing = crate::runtime::SharingRegistry::default();
+        sharing
+            .catalog(
+                &self.store,
+                &Declarations::from_catalog(&[entry(
+                    "claustrum",
+                    &[],
+                    Some(json!({"shares": []})),
+                    true,
+                )]),
+            )
+            .unwrap();
+        sharing
     }
 }
 
@@ -642,9 +662,13 @@ fn only_effectively_verified_non_tombstoned_peers_are_included() {
             issued_at_ms: DecimalString::from(1),
         })
         .unwrap();
-    let devices = read_devices(&fixture.store, &Default::default(), "claustrum", |peer| {
-        peer == key(9)
-    })
+    let devices = read_devices(
+        &fixture.store,
+        &fixture.loaded_registry(),
+        "claustrum",
+        |peer| peer == key(9),
+    )
+    .unwrap()
     .unwrap();
     let mut expected = vec![key(1).fingerprint(), key(2).fingerprint()];
     expected.sort();
@@ -1045,4 +1069,66 @@ fn vector_checksums() {
         .collect();
     files.sort();
     assert_eq!(names, files);
+}
+
+/// Right after a restart the vault can ask before callosum has installed a
+/// catalog that lists it. An empty share list then would read as "switch off"
+/// and the vault would revoke every grant it built from the switch, so the
+/// read must refuse as not ready until the caller's catalog entry is known.
+#[tokio::test]
+async fn switches_are_unknown_until_the_installed_catalog_lists_the_caller() {
+    use crate::sharing::{tests::entry, Declarations};
+    let fixture = Fixture::new();
+    let peer = key(20);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    approve(
+        &fixture,
+        peer,
+        "claustrum",
+        "vault",
+        "federation.remote_token",
+    );
+    let sharing = crate::runtime::SharingRegistry::default();
+    let runtime = fixture.runtime_with_sharing(sharing.clone());
+    let (caller, request) = (caller(), request());
+    let read = || {
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller),
+            &request,
+        )
+    };
+
+    assert_not_ready(read().await);
+
+    sharing
+        .catalog(
+            &fixture.store,
+            &Declarations::from_catalog(&[entry("other", &["files_read"], None, true)]),
+        )
+        .unwrap();
+    assert_not_ready(read().await);
+
+    sharing
+        .catalog(&fixture.store, &Declarations::from_catalog(&[entry(
+            "claustrum",
+            &["federation.remote_token"],
+            Some(json!({"shares": [
+                {"id":"vault", "label":"Vault", "operations":["federation.remote_token"], "peer_classes":["computer"]}
+            ]})),
+            true,
+        )]))
+        .unwrap();
+    assert_eq!(
+        response(read().await)["devices"][0]["shares"],
+        json!([{"share": "vault", "enabled": true}])
+    );
+}
+
+fn assert_not_ready(outcome: HandlerOutcome) {
+    match outcome {
+        HandlerOutcome::Error { code, .. } => assert_eq!(code, "fed_not_ready"),
+        other => panic!("expected fed_not_ready, got {other:?}"),
+    }
 }

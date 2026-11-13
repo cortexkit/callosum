@@ -9,6 +9,10 @@ struct RegistryState {
     peers: HashMap<PublicKey, (Weak<PeerAdmission>, Approvals)>,
     builtin_retired: Option<bool>,
     builtin_retirement_seen: bool,
+    /// Modules listed by the last successfully installed catalog; `None`
+    /// before the first install or after a failed one. Until a module appears
+    /// here its switches are unknown, not off.
+    catalog_modules: Option<BTreeSet<String>>,
     #[cfg(test)]
     work_hooks: BTreeMap<&'static str, Box<dyn FnOnce() + Send>>,
 }
@@ -86,6 +90,7 @@ impl SharingRegistry {
         // A failed retirement write must not keep the built-in granting access.
         let next = update.as_ref().cloned().unwrap_or_default();
         state.declarations = next;
+        state.catalog_modules = update.is_ok().then(|| declarations.modules.clone());
         let declarations = &state.declarations;
         for (admission, approvals) in state.peers.values() {
             if let Some(admission) = admission.upgrade() {
@@ -144,14 +149,27 @@ impl SharingRegistry {
         })
     }
 
+    /// The caller module's switches for one peer, or `None` while the installed
+    /// catalog does not list that module. Right after a restart the first
+    /// catalog may not be installed, or may predate the module's registration;
+    /// answering an empty list then would read as "every switch is off" and
+    /// the vault would revoke the grants it built from them.
     pub(crate) fn module_switches(
         &self,
         store: &FedStore,
         peer: PublicKey,
         class: Option<DeviceClass>,
         caller_module: &str,
-    ) -> Result<Vec<crate::paired_devices_read::PairedShare>, StoreError> {
-        self.available_with(store, peer, class, |module, id, share, approved| {
+    ) -> Result<Option<Vec<crate::paired_devices_read::PairedShare>>, StoreError> {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if !state
+            .catalog_modules
+            .as_ref()
+            .is_some_and(|modules| modules.contains(caller_module))
+        {
+            return Ok(None);
+        }
+        Self::project(&state, store, peer, class, |module, id, share, approved| {
             (module == caller_module).then(|| crate::paired_devices_read::PairedShare {
                 share: id.to_string(),
                 // The vault reconciles authority, not the operator's approval
@@ -160,6 +178,7 @@ impl SharingRegistry {
                     .is_some_and(|approval| !approval.effective_operations(share).is_empty()),
             })
         })
+        .map(Some)
     }
 
     fn available_with<T>(
@@ -167,9 +186,19 @@ impl SharingRegistry {
         store: &FedStore,
         peer: PublicKey,
         class: Option<DeviceClass>,
-        mut project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
+        project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
     ) -> Result<Vec<T>, StoreError> {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        Self::project(&state, store, peer, class, project)
+    }
+
+    fn project<T>(
+        state: &RegistryState,
+        store: &FedStore,
+        peer: PublicKey,
+        class: Option<DeviceClass>,
+        mut project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
+    ) -> Result<Vec<T>, StoreError> {
         let approvals = store.sharing_approvals(peer)?;
         Ok(state
             .declarations

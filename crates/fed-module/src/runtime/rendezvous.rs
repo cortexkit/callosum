@@ -1463,7 +1463,7 @@ impl RendezvousRuntime {
     pub(crate) fn paired_devices_read(
         &self,
         module_id: &str,
-    ) -> Result<Vec<crate::paired_devices_read::PairedDevice>, StoreError> {
+    ) -> Result<Option<Vec<crate::paired_devices_read::PairedDevice>>, StoreError> {
         crate::paired_devices_read::read_devices(
             &self.shared.store,
             &self.shared.sharing,

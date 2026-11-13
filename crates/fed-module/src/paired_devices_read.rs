@@ -88,7 +88,13 @@ async fn read_reply(
     })
     .await;
     let read = match read {
-        Ok(Ok(devices)) => Ok(devices),
+        Ok(Ok(Some(devices))) => Ok(devices),
+        Ok(Ok(None)) => {
+            return Err(HandlerOutcome::Error {
+                code: "fed_not_ready".into(),
+                message: "this module's sharing declarations are not loaded yet".into(),
+            })
+        }
         Ok(Err(error)) => {
             tracing::warn!(target: "callosum", "callosum.paired_devices_read: store read failed: {error}");
             Err(())
@@ -162,7 +168,7 @@ pub(crate) fn read_devices(
     sharing: &crate::runtime::SharingRegistry,
     module_id: &str,
     transiently_tombstoned: impl Fn(PublicKey) -> bool,
-) -> Result<Vec<PairedDevice>, StoreError> {
+) -> Result<Option<Vec<PairedDevice>>, StoreError> {
     let mut devices = Vec::new();
     for state in store.paired_devices_snapshot()? {
         if !state.entry.effective_verified()
@@ -177,16 +183,19 @@ pub(crate) fn read_devices(
             fingerprint,
             class,
             pairing_id: format!("{}:{}", store.incarnation(), state.ceremony_counter),
-            shares: sharing.module_switches(
+            shares: match sharing.module_switches(
                 store,
                 state.key,
                 state.entry.device_class,
                 module_id,
-            )?,
+            )? {
+                Some(shares) => shares,
+                None => return Ok(None),
+            },
         });
     }
     devices.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
-    Ok(devices)
+    Ok(Some(devices))
 }
 
 #[cfg(test)]

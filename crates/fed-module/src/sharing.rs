@@ -75,6 +75,10 @@ pub struct Declarations {
     pub shares: BTreeMap<(String, String), Share>,
     pub claustrum_declared: bool,
     pub builtin: Option<Share>,
+    /// Every module this catalog lists unambiguously and verified, declaring or
+    /// not. A module absent here has no known switches yet, which is not the
+    /// same as switches that are off.
+    pub modules: BTreeSet<String>,
 }
 
 impl Declarations {
@@ -93,6 +97,7 @@ impl Declarations {
             {
                 continue;
             }
+            result.modules.insert(entry.module_id.clone());
             let management: BTreeSet<_> = entry
                 .roles
                 .iter()
