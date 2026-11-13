@@ -604,42 +604,53 @@ impl WatchRoutes for PeerWatchRoutes {
         request: Vec<u8>,
         _device_class: Option<&'static str>,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
-        let identity = (self.identity)();
-        if !crate::subc::peer_route_permits_module(module, &identity) {
-            return Err(FED_NOT_EXPOSED.to_string());
+        let mut timings = crate::subc::PeerDispatchTimings::new();
+        let outcome = async {
+            let identity = (self.identity)();
+            if !crate::subc::peer_route_permits_module(module, &identity) {
+                return Err(FED_NOT_EXPOSED.to_string());
+            }
+            let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
+                Some("fed-phone") => Some("phone"),
+                Some("fed-sim") => Some("sim"),
+                Some("fed-computer") => Some("computer"),
+                _ => None,
+            };
+            let prepared = match (self.federated_peer, self.dispatch.federated_scopes.get()) {
+                (Some(peer), Some(scopes)) => scopes
+                    .prepare_watch(peer, module, identity.clone(), &mut timings)
+                    .await
+                    .map_err(str::to_owned)?,
+                _ => crate::forwarder::PreparedDispatch::default(),
+            };
+            let scope = prepared.selector.clone();
+            self.remember_route(
+                module,
+                OpenedWatchRoute {
+                    identity: identity.clone(),
+                    scope: scope.clone(),
+                },
+            );
+            let watch = self
+                .dispatch
+                .subscribe_management(module, identity, request, scope, &mut timings)
+                .await?;
+            Ok((
+                Box::new(BudgetedWatch {
+                    inner: watch,
+                    _prepared: prepared,
+                }) as Box<dyn ModuleWatch>,
+                device_class,
+            ))
         }
-        let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
-            Some("fed-phone") => Some("phone"),
-            Some("fed-sim") => Some("sim"),
-            Some("fed-computer") => Some("computer"),
-            _ => None,
-        };
-        let prepared = match (self.federated_peer, self.dispatch.federated_scopes.get()) {
-            (Some(peer), Some(scopes)) => scopes
-                .prepare_watch(peer, module, identity.clone())
-                .await
-                .map_err(str::to_owned)?,
-            _ => crate::forwarder::PreparedDispatch::default(),
-        };
-        let scope = prepared.selector.clone();
-        self.remember_route(
+        .await;
+        timings.log(
+            "watch open",
             module,
-            OpenedWatchRoute {
-                identity: identity.clone(),
-                scope: scope.clone(),
-            },
+            crate::forwarder::CallSurfaceKind::Management,
+            self.federated_peer,
         );
-        let watch = self
-            .dispatch
-            .subscribe_management(module, identity, request, scope)
-            .await?;
-        Ok((
-            Box::new(BudgetedWatch {
-                inner: watch,
-                _prepared: prepared,
-            }),
-            device_class,
-        ))
+        outcome
     }
 
     async fn close_route(&self, module: &str) {

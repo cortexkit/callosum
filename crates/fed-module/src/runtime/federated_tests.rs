@@ -939,6 +939,78 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_peer_dispatch_reports_held_window_and_keeps_fast_refusals_quiet() {
+    use crate::forwarder::{LocalDispatch, PreparedDispatch};
+    let mark = crate::rdv_control::install_test_logger();
+    let (scopes, mut harness, directory) = scope_test_manager("slow-peer-window").await;
+    let inner = ConsumerDispatchShared::disconnected();
+    assert!(inner.federated_scopes.set(scopes.clone()).is_ok());
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let dispatch = crate::subc::PeerDispatch::new(
+        inner,
+        subc_protocol::BindIdentity::new("fed-phone:peer", "test"),
+    )
+    .with_federated_peer(peer);
+    let module = "slow-peer-window-test";
+    let effect = fed_core::frame::EffectRef {
+        incarnation: "test".into(),
+        seq: 1,
+    };
+    let slot = scopes
+        .acquire_module_window(peer, module, CallSurfaceKind::Management)
+        .await;
+    {
+        let call = dispatch.call_prepared(
+            &effect,
+            module,
+            CallSurfaceKind::Management,
+            b"private arguments must not be logged".to_vec(),
+            false,
+            PreparedDispatch::default(),
+        );
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+        tokio::time::advance(Duration::from_millis(1300)).await;
+        drop(slot);
+        assert!(matches!(
+            call.await,
+            crate::forwarder::DispatchOutcome::NotDispatched(..)
+        ));
+    }
+    let lines = crate::rdv_control::test_records_since(mark)
+        .into_iter()
+        .filter(|record| record.target == "callosum" && record.message.contains(module))
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].level, tracing::Level::INFO);
+    assert_eq!(lines[0].message, format!(
+        "slow peer dispatch module={module} surface=management peer={} total_ms=1300 scope_ms=0 rebind_ms=0 window_ms=1300 bind_route_ms=0 rebind2_ms=0 call_ms=0",
+        &peer.fingerprint()[..8],
+    ));
+    let mark = crate::rdv_control::install_test_logger();
+    assert!(matches!(
+        dispatch
+            .call_prepared(
+                &effect,
+                module,
+                CallSurfaceKind::Management,
+                vec![],
+                false,
+                PreparedDispatch::default()
+            )
+            .await,
+        crate::forwarder::DispatchOutcome::NotDispatched(..)
+    ));
+    assert!(!crate::rdv_control::test_records_since(mark)
+        .iter()
+        .any(|record| record.target == "callosum" && record.message.contains(module)));
+    drop(dispatch);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[derive(Clone)]
 struct ScopeApplyCall {
     upsert: Vec<ScopeRecord>,

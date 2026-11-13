@@ -32,7 +32,73 @@ use crate::forwarder::{
 };
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const SLOW_PEER_DISPATCH_THRESHOLD: Duration = Duration::from_secs(1);
 pub const ADMISSION_FACTS_RELAY_CAPABILITY: &str = "admission_facts_relay_v1";
+
+#[derive(Clone, Copy)]
+pub(crate) enum PeerDispatchStage {
+    Scope,
+    Rebind,
+    Window,
+    BindRoute,
+    Rebind2,
+    Call,
+}
+
+/// Keep route preparation separate from the SDK wait, which includes a lazy
+/// route.open on the first use. Repeated route checks accumulate in their stage.
+pub(crate) struct PeerDispatchTimings {
+    started: tokio::time::Instant,
+    elapsed: [Duration; 6],
+}
+
+impl PeerDispatchTimings {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            elapsed: [Duration::ZERO; 6],
+        }
+    }
+
+    pub(crate) async fn measure<T>(
+        &mut self,
+        stage: PeerDispatchStage,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        let started = tokio::time::Instant::now();
+        let outcome = future.await;
+        self.elapsed[stage as usize] += started.elapsed();
+        outcome
+    }
+
+    pub(crate) fn log(
+        &self,
+        operation: &str,
+        module: &str,
+        surface: CallSurfaceKind,
+        peer: Option<fed_core::identity::PublicKey>,
+    ) {
+        let total = self.started.elapsed();
+        if total < SLOW_PEER_DISPATCH_THRESHOLD {
+            return;
+        }
+        // Production peer dispatchers have the key; disconnected test consumers
+        // may not. Derive the fingerprint only when a slow operation is logged.
+        let fingerprint = peer.map(|peer| peer.fingerprint());
+        let peer = fingerprint.as_deref().unwrap_or("unknown");
+        let peer = &peer[..peer.len().min(8)];
+        let surface = match surface {
+            CallSurfaceKind::Tool => "tool",
+            CallSurfaceKind::Management => "management",
+        };
+        let [scope, rebind, window, bind_route, rebind2, call] =
+            self.elapsed.map(|d| d.as_millis());
+        tracing::info!(target: "callosum",
+            "slow peer {operation} module={module} surface={surface} peer={peer} total_ms={} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
+            total.as_millis()
+        );
+    }
+}
 
 /// Dedicated control connection for `catalog.list`.
 ///
@@ -1902,27 +1968,35 @@ impl ConsumerDispatchShared {
         identity: BindIdentity,
         request: Vec<u8>,
         scope: Option<subc_protocol::scope::ScopeSelector>,
+        timings: &mut PeerDispatchTimings,
     ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
         let target = RouteTarget::ManagementSurface {
             module_id: module_id.to_string(),
         };
         // Like a forwarded call, a new watch must not travel on a route
         // bound under the other class.
-        self.rebind_route_for_build_class(&target, &identity, scope.as_ref())
+        timings
+            .measure(
+                PeerDispatchStage::Rebind,
+                self.rebind_route_for_build_class(&target, &identity, scope.as_ref()),
+            )
             .await;
         let Some(consumer) = self.consumer() else {
             return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
-        let subscription = consumer
-            .subscribe(
-                target,
-                identity,
-                request,
-                subc_client_rs::SubscribeOptions {
-                    scope,
-                    event_buffer: crate::subscription::MODULE_EVENT_BUFFER,
-                    ..subc_client_rs::SubscribeOptions::default()
-                },
+        let subscription = timings
+            .measure(
+                PeerDispatchStage::Call,
+                consumer.subscribe(
+                    target,
+                    identity,
+                    request,
+                    subc_client_rs::SubscribeOptions {
+                        scope,
+                        event_buffer: crate::subscription::MODULE_EVENT_BUFFER,
+                        ..subc_client_rs::SubscribeOptions::default()
+                    },
+                ),
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -2556,6 +2630,16 @@ impl LocalDispatch for PeerDispatch {
         framed: bool,
         prepared: crate::forwarder::PreparedDispatch,
     ) -> DispatchOutcome {
+        let mut timings = PeerDispatchTimings::new();
+        // Refusals can follow a slow preparation await too, so every outcome
+        // passes through the same threshold check, even before an SDK call.
+        macro_rules! finish {
+            ($outcome:expr) => {{
+                let outcome = $outcome;
+                timings.log("dispatch", module, surface, self.federated_peer);
+                return outcome;
+            }};
+        }
         let identity = (self.identity)();
         let name = if module == "claustrum" {
             let canonical = if framed {
@@ -2567,13 +2651,13 @@ impl LocalDispatch for PeerDispatch {
             };
             match canonical {
                 Ok(call) => call.name,
-                Err(_) => return DispatchOutcome::NotExposed,
+                Err(_) => finish!(DispatchOutcome::NotExposed),
             }
         } else {
             String::new()
         };
         if !peer_route_permits_call(module, surface, &name, &identity) {
-            return DispatchOutcome::NotExposed;
+            finish!(DispatchOutcome::NotExposed);
         }
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
@@ -2585,9 +2669,15 @@ impl LocalDispatch for PeerDispatch {
         };
         let scope_selector = match prepared.selector.clone() {
             Some(selector) => Some(selector),
-            None => match self.prepare_federated_scope_selector(module).await {
+            None => match timings
+                .measure(
+                    PeerDispatchStage::Scope,
+                    self.prepare_federated_scope_selector(module),
+                )
+                .await
+            {
                 Ok(selector) => selector,
-                Err(error) => return DispatchOutcome::NotDispatched(error, None),
+                Err(error) => finish!(DispatchOutcome::NotDispatched(error, None)),
             },
         };
         let _placement = prepared;
@@ -2595,36 +2685,58 @@ impl LocalDispatch for PeerDispatch {
         // class, nor an unverified one on a verified route: close the cached
         // route when the class changed so the SDK reopens with this bind.
         // Refused calls never reach a route, so this runs only past the gate.
-        self.inner
-            .rebind_route_for_build_class(&target, &identity, scope_selector.as_ref())
+        timings
+            .measure(
+                PeerDispatchStage::Rebind,
+                self.inner.rebind_route_for_build_class(
+                    &target,
+                    &identity,
+                    scope_selector.as_ref(),
+                ),
+            )
             .await;
         // Admission and quota already succeeded. A shared module window queues
         // base and claim routes like the SDK queues calls on one full route.
         let _window = match (self.federated_peer, self.inner.federated_scopes.get()) {
-            (Some(peer), Some(scopes)) => {
-                Some(scopes.acquire_module_window(peer, module, surface).await)
-            }
+            (Some(peer), Some(scopes)) => Some(
+                timings
+                    .measure(
+                        PeerDispatchStage::Window,
+                        scopes.acquire_module_window(peer, module, surface),
+                    )
+                    .await,
+            ),
             _ => None,
         };
         let mut route_lease = match (self.federated_peer, self.inner.federated_scopes.get()) {
-            (Some(peer), Some(scopes)) => match scopes
-                .bind_route(
-                    peer,
-                    module,
-                    surface,
-                    identity.clone(),
-                    scope_selector.clone(),
-                    false,
+            (Some(peer), Some(scopes)) => match timings
+                .measure(
+                    PeerDispatchStage::BindRoute,
+                    scopes.bind_route(
+                        peer,
+                        module,
+                        surface,
+                        identity.clone(),
+                        scope_selector.clone(),
+                        false,
+                    ),
                 )
                 .await
             {
                 Ok(lease) => Some(lease),
-                Err(error) => return DispatchOutcome::NotDispatched(error, None),
+                Err(error) => finish!(DispatchOutcome::NotDispatched(error, None)),
             },
             _ => None,
         };
-        self.inner
-            .rebind_route_for_build_class(&target, &identity, scope_selector.as_ref())
+        timings
+            .measure(
+                PeerDispatchStage::Rebind2,
+                self.inner.rebind_route_for_build_class(
+                    &target,
+                    &identity,
+                    scope_selector.as_ref(),
+                ),
+            )
             .await;
         // The forwarder owns the call's lifetime (the fed deadline for a pure
         // call, the dispatch bound for a ledgered one) and drops this future
@@ -2653,36 +2765,55 @@ impl LocalDispatch for PeerDispatch {
             .before_dispatch(&identity, &body, framed)
             .await
         {
-            return outcome;
+            finish!(outcome);
         }
         let Some(consumer) = self.inner.consumer() else {
             // Nothing was sent, so the module cannot have run the call.
-            return DispatchOutcome::NotDispatched(CONSUMER_NOT_CONNECTED.to_string(), None);
+            finish!(DispatchOutcome::NotDispatched(
+                CONSUMER_NOT_CONNECTED.to_string(),
+                None
+            ));
         };
         if let (Some(peer), Some(scopes)) = (self.federated_peer, self.inner.federated_scopes.get())
         {
             loop {
-                self.inner
-                    .rebind_route_for_build_class(&target, &identity, opts.scope.as_ref())
+                timings
+                    .measure(
+                        PeerDispatchStage::Rebind2,
+                        self.inner.rebind_route_for_build_class(
+                            &target,
+                            &identity,
+                            opts.scope.as_ref(),
+                        ),
+                    )
                     .await;
                 if let Some(lease) = &route_lease {
-                    if scopes.route_lease_is_open(lease).await {
+                    if timings
+                        .measure(
+                            PeerDispatchStage::BindRoute,
+                            scopes.route_lease_is_open(lease),
+                        )
+                        .await
+                    {
                         break;
                     }
                 }
-                route_lease = match scopes
-                    .bind_route(
-                        peer,
-                        module,
-                        surface,
-                        identity.clone(),
-                        opts.scope.clone(),
-                        false,
+                route_lease = match timings
+                    .measure(
+                        PeerDispatchStage::BindRoute,
+                        scopes.bind_route(
+                            peer,
+                            module,
+                            surface,
+                            identity.clone(),
+                            opts.scope.clone(),
+                            false,
+                        ),
                     )
                     .await
                 {
                     Ok(lease) => Some(lease),
-                    Err(error) => return DispatchOutcome::NotDispatched(error, None),
+                    Err(error) => finish!(DispatchOutcome::NotDispatched(error, None)),
                 };
             }
         }
@@ -2697,27 +2828,35 @@ impl LocalDispatch for PeerDispatch {
             let (head, payload) = match subc_protocol::framed_body::decode(&body) {
                 Ok(parts) => parts,
                 Err(error) => {
-                    return DispatchOutcome::Internal(format!("framed body: {error}"));
+                    finish!(DispatchOutcome::Internal(format!("framed body: {error}")));
                 }
             };
             // The SDK re-encodes the head with the same serializer, so the
             // module receives exactly `body`, with FLAG_BINARY on the request.
-            let (cancel, reply) = consumer.call_framed_cancellable_with_reply(
-                target,
-                identity,
-                head,
-                payload.to_vec(),
-                opts,
-            );
-            let _pending = self.pending_cancels.register(effect, cancel);
-            reply.await
+            timings
+                .measure(PeerDispatchStage::Call, async {
+                    let (cancel, reply) = consumer.call_framed_cancellable_with_reply(
+                        target,
+                        identity,
+                        head,
+                        payload.to_vec(),
+                        opts,
+                    );
+                    let _pending = self.pending_cancels.register(effect, cancel);
+                    reply.await
+                })
+                .await
         } else {
-            let (cancel, reply) =
-                consumer.call_cancellable_with_reply(target, identity, body, opts);
-            let _pending = self.pending_cancels.register(effect, cancel);
-            reply.await
+            timings
+                .measure(PeerDispatchStage::Call, async {
+                    let (cancel, reply) =
+                        consumer.call_cancellable_with_reply(target, identity, body, opts);
+                    let _pending = self.pending_cancels.register(effect, cancel);
+                    reply.await
+                })
+                .await
         };
-        match reply {
+        let outcome = match reply {
             Ok(reply) => {
                 let binary = reply.is_binary();
                 DispatchOutcome::Response {
@@ -2726,7 +2865,8 @@ impl LocalDispatch for PeerDispatch {
                 }
             }
             Err(error) => classify_call_error(error),
-        }
+        };
+        finish!(outcome)
     }
 
     async fn cancel(&self, effect: &fed_core::frame::EffectRef) {
@@ -2787,6 +2927,92 @@ fn peer_route_permits_call(
 mod consumed_route_tests {
     use super::*;
     use crate::subscription::{PeerWatchRoutes, WatchRoutes};
+
+    #[tokio::test]
+    async fn slow_peer_watch_open_includes_sdk_route_open_and_keeps_fast_opens_quiet() {
+        let mark = crate::rdv_control::install_test_logger();
+        let (inner, mut daemon) =
+            scripted_daemon::start_with_manual_route_opens("slow-peer-watch").await;
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let routes = Arc::new(
+            PeerWatchRoutes::new(
+                inner,
+                Arc::new(|| BindIdentity::new("fed-phone:peer", "test:watch")),
+            )
+            .with_federated_peer(peer),
+        );
+        let module = "slow-peer-watch-test";
+        let opening = tokio::spawn({
+            let routes = Arc::clone(&routes);
+            async move {
+                routes
+                    .subscribe(module, b"private request".to_vec(), None)
+                    .await
+            }
+        });
+        let open = daemon.next_of(FrameType::Request).await;
+        assert!(matches!(
+            serde_json::from_slice::<ClientControlRequest>(&open.body).unwrap(),
+            ClientControlRequest::RouteOpen { .. }
+        ));
+        // Keep real socket I/O on the running clock; only the held route.open
+        // uses simulated time so its contribution is deterministic and quick.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        daemon.send(scripted_daemon::reply(
+            FrameType::Response,
+            0,
+            0,
+            open.header.corr,
+            serde_json::to_vec(&ClientControlResponse::RouteOpen {
+                route_channel: scripted_daemon::FIRST_ROUTE_CHANNEL,
+                route_epoch: scripted_daemon::ROUTE_EPOCH,
+                request_window: None,
+                watch_window: None,
+            })
+            .unwrap(),
+        ));
+        let (mut watch, _) = timeout(Duration::from_secs(30), opening)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let lines = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|record| record.target == "callosum" && record.message.contains(module))
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].level, tracing::Level::INFO);
+        assert!(lines[0].message.starts_with(&format!(
+            "slow peer watch open module={module} surface=management peer={} ",
+            &peer.fingerprint()[..8]
+        )));
+        let call_ms: u128 = lines[0]
+            .message
+            .split_whitespace()
+            .find_map(|field| {
+                field
+                    .strip_prefix("call_ms=")
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap();
+        assert!(
+            call_ms >= 1000,
+            "route.open belongs to the SDK stage: {}",
+            lines[0].message
+        );
+        assert!(!lines[0].message.contains("private request"));
+        let mark = crate::rdv_control::install_test_logger();
+        let (mut fast_watch, _) = routes.subscribe(module, vec![], None).await.unwrap();
+        assert!(!crate::rdv_control::test_records_since(mark)
+            .iter()
+            .any(|record| record.target == "callosum" && record.message.contains(module)));
+        watch.unsubscribe();
+        fast_watch.unsubscribe();
+    }
 
     #[tokio::test]
     async fn phone_vault_framed_calls_use_the_same_operation_and_class_gate() {
@@ -3503,6 +3729,7 @@ mod tests {
                 own_key_bind_identity(),
                 b"{}".to_vec(),
                 None,
+                &mut PeerDispatchTimings::new(),
             )
             .await
             .expect("the scripted management subscription opens");
@@ -4525,7 +4752,13 @@ mod scoped_route_tests {
         for scope in [Some(first.clone()), Some(second.clone()), None] {
             watches.push(
                 dispatch
-                    .subscribe_management("scoped-watch", identity.clone(), b"{}".to_vec(), scope)
+                    .subscribe_management(
+                        "scoped-watch",
+                        identity.clone(),
+                        b"{}".to_vec(),
+                        scope,
+                        &mut PeerDispatchTimings::new(),
+                    )
                     .await
                     .unwrap(),
             );

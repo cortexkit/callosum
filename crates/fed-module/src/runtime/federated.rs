@@ -1014,19 +1014,26 @@ impl FederatedScopes {
         peer: PublicKey,
         module: &str,
         identity: subc_protocol::BindIdentity,
+        timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
-        let selector = self
-            .selector_for_provider(peer, module)
+        let selector = timings
+            .measure(
+                crate::subc::PeerDispatchStage::Scope,
+                self.selector_for_provider(peer, module),
+            )
             .await
             .map_err(|_| "fed_busy")?;
-        let lease = self
-            .bind_route(
-                peer,
-                module,
-                CallSurfaceKind::Management,
-                identity,
-                selector.clone(),
-                true,
+        let lease = timings
+            .measure(
+                crate::subc::PeerDispatchStage::BindRoute,
+                self.bind_route(
+                    peer,
+                    module,
+                    CallSurfaceKind::Management,
+                    identity,
+                    selector.clone(),
+                    true,
+                ),
             )
             .await
             .map_err(|_| "fed_busy")?;
