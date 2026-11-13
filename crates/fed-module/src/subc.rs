@@ -122,7 +122,7 @@ impl PeerDispatchTimings {
         };
         let [scope, rebind, window, bind_route, rebind2, call, lookup, claim_placement, admission, permit, final_start, relay_route_lock, relay_audit, relay_reply, pre_forwarder] =
             self.elapsed.map(|d| d.as_millis());
-        tracing::info!(target: "callosum",
+        tracing::info!(target: "subc",
             "slow peer {operation} module={module} surface={surface} peer={peer} total_ms={} pre_forwarder_ms={pre_forwarder} lookup_ms={lookup} claim_placement_ms={claim_placement} admission_ms={admission} permit_ms={permit} final_start_ms={final_start} relay_route_lock_ms={relay_route_lock} relay_audit_ms={relay_audit} relay_reply_ms={relay_reply} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
             total.as_millis()
         );
@@ -3014,7 +3014,7 @@ mod consumed_route_tests {
             .unwrap();
         let lines = crate::rdv_control::test_records_since(mark)
             .into_iter()
-            .filter(|record| record.target == "callosum" && record.message.contains(module))
+            .filter(|record| record.target == "subc" && record.message.contains(module))
             .collect::<Vec<_>>();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].level, tracing::Level::INFO);
@@ -3041,7 +3041,7 @@ mod consumed_route_tests {
         let (mut fast_watch, _) = routes.subscribe(module, vec![], None).await.unwrap();
         assert!(!crate::rdv_control::test_records_since(mark)
             .iter()
-            .any(|record| record.target == "callosum" && record.message.contains(module)));
+            .any(|record| record.target == "subc" && record.message.contains(module)));
         watch.unsubscribe();
         fast_watch.unsubscribe();
     }

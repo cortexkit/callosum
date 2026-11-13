@@ -3505,7 +3505,7 @@ mod tests {
         );
         let lines = crate::rdv_control::test_records_since(mark)
             .into_iter()
-            .filter(|record| record.target == "callosum" && record.message.starts_with(&marker))
+            .filter(|record| record.target == "subc" && record.message.starts_with(&marker))
             .collect::<Vec<_>>();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].level, tracing::Level::INFO);
@@ -3524,7 +3524,7 @@ mod tests {
         fixture.expect_open(2).await;
         assert!(!crate::rdv_control::test_records_since(mark)
             .iter()
-            .any(|record| record.target == "callosum" && record.message.starts_with(&marker)));
+            .any(|record| record.target == "subc" && record.message.starts_with(&marker)));
         drop(held);
         fixture.cleanup();
     }

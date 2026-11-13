@@ -980,7 +980,7 @@ async fn slow_peer_dispatch_reports_held_window_and_keeps_fast_refusals_quiet() 
     }
     let lines = crate::rdv_control::test_records_since(mark)
         .into_iter()
-        .filter(|record| record.target == "callosum" && record.message.contains(module))
+        .filter(|record| record.target == "subc" && record.message.contains(module))
         .collect::<Vec<_>>();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].level, tracing::Level::INFO);
@@ -1004,7 +1004,7 @@ async fn slow_peer_dispatch_reports_held_window_and_keeps_fast_refusals_quiet() 
     ));
     assert!(!crate::rdv_control::test_records_since(mark)
         .iter()
-        .any(|record| record.target == "callosum" && record.message.contains(module)));
+        .any(|record| record.target == "subc" && record.message.contains(module)));
     drop(dispatch);
     drop(scopes);
     harness.shutdown().await;

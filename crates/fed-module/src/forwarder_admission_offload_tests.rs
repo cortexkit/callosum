@@ -154,7 +154,7 @@ async fn slow_peer_dispatch_includes_claimless_admission_before_fast_dispatch() 
     let lines = crate::rdv_control::test_records_since(mark)
         .into_iter()
         .filter(|record| {
-            record.target == "callosum"
+            record.target == "subc"
                 && record.message.starts_with("slow peer dispatch ")
                 && record.message.contains(&peer_marker)
         })
