@@ -62,6 +62,7 @@ async fn opening_change(change: impl FnOnce(&Fixture), reason: &'static str) {
         MODULE.to_string(),
         WATCH.to_string(),
         admitted,
+        crate::subc::PeerDispatchTimings::new(),
     ));
     entered.acquire().await.unwrap().forget();
     assert!(matches!(
@@ -152,6 +153,7 @@ async fn accepting_watch_keeps_its_bound_device_class() {
         MODULE.to_string(),
         WATCH.to_string(),
         admitted,
+        crate::subc::PeerDispatchTimings::new(),
     ));
     fixture.routes.wait_requests(1).await;
     *fixture.authority.device_class.lock().unwrap() = Some("computer");
@@ -179,7 +181,10 @@ async fn accepting_watch_keeps_its_bound_device_class() {
 #[tokio::test]
 async fn idle_watch_route_closes_every_bound_identity_once() {
     let dispatch = ConsumerDispatchShared::disconnected();
-    let identity = Arc::new(StdMutex::new(BindIdentity::new("fed-phone:peer".to_string(), "s:watch".to_string())));
+    let identity = Arc::new(StdMutex::new(BindIdentity::new(
+        "fed-phone:peer".to_string(),
+        "s:watch".to_string(),
+    )));
     let routes = PeerWatchRoutes::new(Arc::clone(&dispatch), {
         let identity = Arc::clone(&identity);
         Arc::new(move || identity.lock().unwrap().clone())
@@ -247,9 +252,7 @@ async fn production_watch_reports_the_class_in_its_bind_identity() {
     let (dispatch, _daemon) = crate::subc::scripted_daemon::start("watch-bound-class").await;
     let routes = PeerWatchRoutes::new(
         dispatch,
-        Arc::new(|| {
-            BindIdentity::new("fed-sim:peer".to_string(), "s:watch".to_string())
-        }),
+        Arc::new(|| BindIdentity::new("fed-sim:peer".to_string(), "s:watch".to_string())),
     );
     let (mut watch, class) = routes.subscribe(MODULE, BODY.to_vec(), None).await.unwrap();
     assert_eq!(class, Some("sim"));

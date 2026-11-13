@@ -40,6 +40,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     runtime::{CatalogWatchValue, DispatchAuthoritySnapshot, InboundDispatchGuard, PeerAdmission},
     store::{AuditEvent, FedStore},
+    subc::{PeerDispatchStage, PeerDispatchTimings},
 };
 
 #[cfg(any(test, feature = "fault-hooks"))]
@@ -473,6 +474,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
 /// Placement is held through dispatch and settlement, including route binding.
 #[derive(Default, Clone)]
 pub struct PreparedDispatch {
+    pub(crate) timings: Option<crate::subc::PeerDispatchTimings>,
     pub(crate) selector: Option<subc_protocol::scope::ScopeSelector>,
     pub(crate) _lease: Option<Arc<dyn Send + Sync>>,
     pub(crate) _scope_guard: Option<Arc<InboundDispatchGuard>>,
@@ -1817,6 +1819,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         mut call: InboundCall,
         received_at: tokio::time::Instant,
     ) -> Option<OutboundCallFrame> {
+        // Use the receipt clock also carried into read summaries, rather than
+        // restarting after admission or when a spawned dispatch is scheduled.
+        let mut timings = PeerDispatchTimings::from_started(received_at);
         // Refresh peer authority without adopting a replacement session's
         // generation. The final-start fence rechecks this handoff before pure
         // dispatch or ledger admission; durable admission may still await I/O.
@@ -1830,7 +1835,12 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let call_meta = CallMeta::from(&call);
         let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
-        let decision = self.lookup_existing_decision(&call_meta).await;
+        let decision = timings
+            .measure(
+                PeerDispatchStage::Lookup,
+                self.lookup_existing_decision(&call_meta),
+            )
+            .await;
         if let Some(frame) = self.existing_call_frame(&call, decision).await {
             return Some(frame);
         }
@@ -1957,34 +1967,38 @@ impl<D: LocalDispatch> Forwarder<D> {
         let mut prepared = if call.on_behalf_of.is_none() {
             PreparedDispatch::default()
         } else {
-            let placement = tokio::time::timeout_at(
-                received_at + Duration::from_millis(call.deadline_ms),
-                async {
-                    if call.deferred.is_some() {
-                        self.dispatch
-                            .prepare_deferred_claim(
-                                &call.module,
-                                surface_kind,
-                                call.on_behalf_of.as_ref(),
-                                peer.max_in_flight.min(64) as usize,
-                                module_window,
-                            )
-                            .await
-                    } else {
-                        self.dispatch
-                            .prepare_claim(
-                                &call.module,
-                                surface_kind,
-                                call.on_behalf_of.as_ref(),
-                                peer.max_in_flight.min(64) as usize,
-                                module_window,
-                            )
-                            .await
-                    }
-                },
-            )
-            .await
-            .unwrap_or(Err("fed_busy"));
+            let placement = timings
+                .measure(
+                    PeerDispatchStage::ClaimPlacement,
+                    tokio::time::timeout_at(
+                        received_at + Duration::from_millis(call.deadline_ms),
+                        async {
+                            if call.deferred.is_some() {
+                                self.dispatch
+                                    .prepare_deferred_claim(
+                                        &call.module,
+                                        surface_kind,
+                                        call.on_behalf_of.as_ref(),
+                                        peer.max_in_flight.min(64) as usize,
+                                        module_window,
+                                    )
+                                    .await
+                            } else {
+                                self.dispatch
+                                    .prepare_claim(
+                                        &call.module,
+                                        surface_kind,
+                                        call.on_behalf_of.as_ref(),
+                                        peer.max_in_flight.min(64) as usize,
+                                        module_window,
+                                    )
+                                    .await
+                            }
+                        },
+                    ),
+                )
+                .await
+                .unwrap_or(Err("fed_busy"));
             match placement {
                 Ok(prepared) => prepared,
                 Err(code) => {
@@ -2005,8 +2019,14 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         #[cfg(test)]
         if let Some(authority) = &self.authority {
-            authority.wait_before_final_start().await;
+            timings
+                .measure(
+                    PeerDispatchStage::FinalStart,
+                    authority.wait_before_final_start(),
+                )
+                .await;
         }
+        prepared.timings = Some(timings);
 
         if ledgered {
             self.start_ledgered(
@@ -2265,8 +2285,12 @@ impl<D: LocalDispatch> Forwarder<D> {
         canonical: CanonicalCall,
         call_meta: CallMeta,
         received_at: tokio::time::Instant,
-        prepared: PreparedDispatch,
+        mut prepared: PreparedDispatch,
     ) -> Option<OutboundCallFrame> {
+        let mut timings = prepared
+            .timings
+            .take()
+            .unwrap_or_else(|| PeerDispatchTimings::from_started(received_at));
         let effect = call.effect.clone();
         let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         if elapsed_ms >= call.deadline_ms {
@@ -2340,28 +2364,31 @@ impl<D: LocalDispatch> Forwarder<D> {
             transferred: false,
         };
 
-        let ledger_final_start_guard = match self.final_start(
-            peer,
-            surface_kind,
-            &call.module,
-            &canonical.name,
-            &call.authority_snapshot,
-        ) {
-            Ok(guard) => guard,
-            Err(code) => {
-                let refusal = self.final_start_refusal(
-                    code,
-                    &call.module,
+        let ledger_final_start_guard =
+            match timings.measure_sync(PeerDispatchStage::FinalStart, || {
+                self.final_start(
+                    peer,
                     surface_kind,
+                    &call.module,
                     &canonical.name,
-                    "authority changed before ledger admission",
-                );
-                return Some(
-                    self.refuse(&effect, &call, &canonical.name, refusal.0, refusal.1)
-                        .await,
-                );
-            }
-        };
+                    &call.authority_snapshot,
+                )
+            }) {
+                Ok(guard) => guard,
+                Err(code) => {
+                    let refusal = self.final_start_refusal(
+                        code,
+                        &call.module,
+                        surface_kind,
+                        &canonical.name,
+                        "authority changed before ledger admission",
+                    );
+                    return Some(
+                        self.refuse(&effect, &call, &canonical.name, refusal.0, refusal.1)
+                            .await,
+                    );
+                }
+            };
         let admission = Arc::clone(&self.admission);
         let peer_fingerprint = self.peer_fingerprint.clone();
         let admission_call = call_meta.clone();
@@ -2448,23 +2475,27 @@ impl<D: LocalDispatch> Forwarder<D> {
         // detaches the blocking transaction without stopping it. It then
         // finds its owner gone: `precommit` and the pending-owner guard
         // release or abandon whatever it committed.
-        let transition = tokio::select! {
-            biased;
-            () = tokio::time::sleep(remaining) => {
-                PrecommitTransition::Released("fed_deadline", "deadline exceeded")
-            }
-            () = cancel.cancelled() => {
-                PrecommitTransition::Released("fed_cancelled", "cancelled")
-            }
-            () = self.shutdown.cancelled() => {
-                PrecommitTransition::Released("fed_session_closed", SESSION_ENDED_MESSAGE)
-            }
-            joined = &mut admission_task => {
-                PrecommitTransition::Completed(joined.unwrap_or_else(|error| {
-                    Err(format!("admission task failed: {error}"))
-                }))
-            }
-        };
+        let transition = timings
+            .measure(PeerDispatchStage::Admission, async {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep(remaining) => {
+                        PrecommitTransition::Released("fed_deadline", "deadline exceeded")
+                    }
+                    () = cancel.cancelled() => {
+                        PrecommitTransition::Released("fed_cancelled", "cancelled")
+                    }
+                    () = self.shutdown.cancelled() => {
+                        PrecommitTransition::Released("fed_session_closed", SESSION_ENDED_MESSAGE)
+                    }
+                    joined = &mut admission_task => {
+                        PrecommitTransition::Completed(joined.unwrap_or_else(|error| {
+                            Err(format!("admission task failed: {error}"))
+                        }))
+                    }
+                }
+            })
+            .await;
 
         let typed = match transition {
             PrecommitTransition::Completed(Ok(result)) => result,
@@ -2605,6 +2636,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // The gauge unit now belongs to the dispatch task, which releases it
         // once the outcome is recorded or the row abandoned.
         let admitted_at = tokio::time::Instant::now();
+        prepared.timings = Some(timings);
         let task = self.dispatch_task(
             &call,
             surface_kind,
@@ -2636,8 +2668,12 @@ impl<D: LocalDispatch> Forwarder<D> {
         canonical: CanonicalCall,
         call_meta: CallMeta,
         received_at: tokio::time::Instant,
-        prepared: PreparedDispatch,
+        mut prepared: PreparedDispatch,
     ) -> Option<OutboundCallFrame> {
+        let mut timings = prepared
+            .timings
+            .take()
+            .unwrap_or_else(|| PeerDispatchTimings::from_started(received_at));
         let effect = call.effect.clone();
         // Pure admission can read the serving ledger (effects sessions use
         // `LedgerAdmission`), which is store I/O, so it runs on a blocking
@@ -2647,10 +2683,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             let admission = Arc::clone(&self.admission);
             let peer_fingerprint = self.peer_fingerprint.clone();
             let admission_call = call_meta.clone();
-            match ledger_completion_unit(move || {
-                admission.admit(&peer_fingerprint, &admission_call)
-            })
-            .await
+            match timings
+                .measure(
+                    PeerDispatchStage::Admission,
+                    ledger_completion_unit(move || {
+                        admission.admit(&peer_fingerprint, &admission_call)
+                    }),
+                )
+                .await
             {
                 Ok(decision) => decision,
                 Err(error) => AdmissionDecision::Refuse {
@@ -2659,7 +2699,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 },
             }
         };
-        let pure_admission = 'admission: {
+        let pure_admission = timings.measure_sync(PeerDispatchStage::Permit, || 'admission: {
             match policy_decision {
                 AdmissionDecision::Admit => {}
                 decision => break 'admission Err(decision),
@@ -2725,7 +2765,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             };
             let reservation = PureReservationGuard::new(Arc::clone(&self.pure_dedup), reservation);
             break 'admission Ok((cancel, permit, reservation));
-        };
+        });
         let (cancel, permit, reservation) = match pure_admission {
             Ok(admitted) => admitted,
             Err(AdmissionDecision::Refuse { code, message }) => {
@@ -2772,13 +2812,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                     .await,
             );
         }
-        let final_start_guard = match self.final_start(
-            peer,
-            surface_kind,
-            &call.module,
-            &canonical.name,
-            &call.authority_snapshot,
-        ) {
+        let final_start_guard = match timings.measure_sync(PeerDispatchStage::FinalStart, || {
+            self.final_start(
+                peer,
+                surface_kind,
+                &call.module,
+                &canonical.name,
+                &call.authority_snapshot,
+            )
+        }) {
             Ok(guard) => guard,
             Err(code) => {
                 reservation.release();
@@ -2797,6 +2839,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
 
+        prepared.timings = Some(timings);
         let task = self.dispatch_task(
             &call,
             surface_kind,

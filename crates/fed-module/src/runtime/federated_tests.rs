@@ -985,7 +985,7 @@ async fn slow_peer_dispatch_reports_held_window_and_keeps_fast_refusals_quiet() 
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].level, tracing::Level::INFO);
     assert_eq!(lines[0].message, format!(
-        "slow peer dispatch module={module} surface=management peer={} total_ms=1300 scope_ms=0 rebind_ms=0 window_ms=1300 bind_route_ms=0 rebind2_ms=0 call_ms=0",
+        "slow peer dispatch module={module} surface=management peer={} total_ms=1300 pre_forwarder_ms=0 lookup_ms=0 claim_placement_ms=0 admission_ms=0 permit_ms=0 final_start_ms=0 relay_route_lock_ms=0 relay_audit_ms=0 relay_reply_ms=0 scope_ms=0 rebind_ms=0 window_ms=1300 bind_route_ms=0 rebind2_ms=0 call_ms=0",
         &peer.fingerprint()[..8],
     ));
     let mark = crate::rdv_control::install_test_logger();

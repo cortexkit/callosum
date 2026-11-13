@@ -510,6 +510,17 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
         request: Vec<u8>,
         device_class: Option<&'static str>,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String>;
+    /// The relay owns the acceptance clock and logs after its open reply. Direct
+    /// route users can still subscribe without supplying a relay timing record.
+    async fn subscribe_timed(
+        &self,
+        module: &str,
+        request: Vec<u8>,
+        device_class: Option<&'static str>,
+        _timings: &mut crate::subc::PeerDispatchTimings,
+    ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
+        self.subscribe(module, request, device_class).await
+    }
     /// Close the peer's watch route to this module; its last subscription ended.
     async fn close_route(&self, module: &str);
 }
@@ -605,45 +616,9 @@ impl WatchRoutes for PeerWatchRoutes {
         _device_class: Option<&'static str>,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let mut timings = crate::subc::PeerDispatchTimings::new();
-        let outcome = async {
-            let identity = (self.identity)();
-            if !crate::subc::peer_route_permits_module(module, &identity) {
-                return Err(FED_NOT_EXPOSED.to_string());
-            }
-            let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
-                Some("fed-phone") => Some("phone"),
-                Some("fed-sim") => Some("sim"),
-                Some("fed-computer") => Some("computer"),
-                _ => None,
-            };
-            let prepared = match (self.federated_peer, self.dispatch.federated_scopes.get()) {
-                (Some(peer), Some(scopes)) => scopes
-                    .prepare_watch(peer, module, identity.clone(), &mut timings)
-                    .await
-                    .map_err(str::to_owned)?,
-                _ => crate::forwarder::PreparedDispatch::default(),
-            };
-            let scope = prepared.selector.clone();
-            self.remember_route(
-                module,
-                OpenedWatchRoute {
-                    identity: identity.clone(),
-                    scope: scope.clone(),
-                },
-            );
-            let watch = self
-                .dispatch
-                .subscribe_management(module, identity, request, scope, &mut timings)
-                .await?;
-            Ok((
-                Box::new(BudgetedWatch {
-                    inner: watch,
-                    _prepared: prepared,
-                }) as Box<dyn ModuleWatch>,
-                device_class,
-            ))
-        }
-        .await;
+        let outcome = self
+            .subscribe_timed(module, request, _device_class, &mut timings)
+            .await;
         timings.log(
             "watch open",
             module,
@@ -651,6 +626,50 @@ impl WatchRoutes for PeerWatchRoutes {
             self.federated_peer,
         );
         outcome
+    }
+    async fn subscribe_timed(
+        &self,
+        module: &str,
+        request: Vec<u8>,
+        _device_class: Option<&'static str>,
+        timings: &mut crate::subc::PeerDispatchTimings,
+    ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
+        let identity = (self.identity)();
+        if !crate::subc::peer_route_permits_module(module, &identity) {
+            return Err(FED_NOT_EXPOSED.to_string());
+        }
+        let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
+            Some("fed-phone") => Some("phone"),
+            Some("fed-sim") => Some("sim"),
+            Some("fed-computer") => Some("computer"),
+            _ => None,
+        };
+        let prepared = match (self.federated_peer, self.dispatch.federated_scopes.get()) {
+            (Some(peer), Some(scopes)) => scopes
+                .prepare_watch(peer, module, identity.clone(), timings)
+                .await
+                .map_err(str::to_owned)?,
+            _ => crate::forwarder::PreparedDispatch::default(),
+        };
+        let scope = prepared.selector.clone();
+        self.remember_route(
+            module,
+            OpenedWatchRoute {
+                identity: identity.clone(),
+                scope: scope.clone(),
+            },
+        );
+        let watch = self
+            .dispatch
+            .subscribe_management(module, identity, request, scope, timings)
+            .await?;
+        Ok((
+            Box::new(BudgetedWatch {
+                inner: watch,
+                _prepared: prepared,
+            }) as Box<dyn ModuleWatch>,
+            device_class,
+        ))
     }
 
     async fn close_route(&self, module: &str) {
@@ -1155,6 +1174,7 @@ impl SubscriptionRelay {
         op: String,
         body: Vec<u8>,
     ) {
+        let timings = crate::subc::PeerDispatchTimings::new();
         match self.admit(&module, &op, &body) {
             Err(code) => self.refuse(id, &module, &op, code).await,
             Ok(admitted) => {
@@ -1165,7 +1185,7 @@ impl SubscriptionRelay {
                         op: op.clone(),
                     },
                 );
-                tokio::spawn(Arc::clone(self).dispatch(id, module, op, admitted));
+                tokio::spawn(Arc::clone(self).dispatch(id, module, op, admitted, timings));
             }
         }
     }
@@ -1304,16 +1324,41 @@ impl SubscriptionRelay {
 
     /// Send an admitted subscription to the module and, once it accepts and
     /// the peer's authority still allows it, open it.
-    async fn dispatch(self: Arc<Self>, id: u64, module: String, op: String, admitted: Admitted) {
+    async fn dispatch(
+        self: Arc<Self>,
+        id: u64,
+        module: String,
+        op: String,
+        admitted: Admitted,
+        mut timings: crate::subc::PeerDispatchTimings,
+    ) {
+        macro_rules! finish_open {
+            () => {{
+                timings.log(
+                    "watch open",
+                    &module,
+                    crate::forwarder::CallSurfaceKind::Management,
+                    Some(self.peer.public_key),
+                );
+                return;
+            }};
+        }
         let Admitted {
             request,
             slot,
             snapshot,
         } = admitted;
         let subscribed = {
-            let _opening = slot.route_lock.read().await;
+            let _opening = timings
+                .measure(
+                    crate::subc::PeerDispatchStage::RelayRouteLock,
+                    slot.route_lock.read(),
+                )
+                .await;
             let device_class = self.authority.device_class();
-            self.routes.subscribe(&module, request, device_class).await
+            self.routes
+                .subscribe_timed(&module, request, device_class, &mut timings)
+                .await
         };
         let (mut watch, device_class) = match subscribed {
             Ok(subscribed) => subscribed,
@@ -1331,15 +1376,20 @@ impl SubscriptionRelay {
                     } else {
                         FED_TARGET_UNAVAILABLE
                     };
-                    self.refuse(id, &module, &op, code).await;
+                    timings
+                        .measure(
+                            crate::subc::PeerDispatchStage::RelayReply,
+                            self.refuse(id, &module, &op, code),
+                        )
+                        .await;
                 }
-                return;
+                finish_open!();
             }
         };
         if !self.is_pending(id) {
             // Cancelled while the module decided; already answered.
             watch.unsubscribe();
-            return;
+            finish_open!();
         }
         if let Err(code) = self
             .authority
@@ -1349,9 +1399,14 @@ impl SubscriptionRelay {
             drop(watch);
             drop(slot);
             if self.take_pending(id) {
-                self.refuse(id, &module, &op, code).await;
+                timings
+                    .measure(
+                        crate::subc::PeerDispatchStage::RelayReply,
+                        self.refuse(id, &module, &op, code),
+                    )
+                    .await;
             }
-            return;
+            finish_open!();
         }
         if !self.begin_opening(id) {
             watch.unsubscribe();
@@ -1361,11 +1416,20 @@ impl SubscriptionRelay {
             // while the module decided, so this one is refused, not opened.
             // Otherwise it was cancelled and already answered.
             if self.take_pending(id) {
-                self.refuse(id, &module, &op, FED_TARGET_UNAVAILABLE).await;
+                timings
+                    .measure(
+                        crate::subc::PeerDispatchStage::RelayReply,
+                        self.refuse(id, &module, &op, FED_TARGET_UNAVAILABLE),
+                    )
+                    .await;
             }
-            return;
+            finish_open!();
         }
-        self.audit(id, &module, &op, DECISION_OPENED, None, None)
+        timings
+            .measure(
+                crate::subc::PeerDispatchStage::RelayAudit,
+                self.audit(id, &module, &op, DECISION_OPENED, None, None),
+            )
             .await;
         // Counted before `open` is queued, so health never shows fewer live
         // subscriptions than the peer has been told about. The count is given
@@ -1375,7 +1439,18 @@ impl SubscriptionRelay {
             "fed subscription open peer={} module={module} op={op} id={id}",
             self.fp8()
         );
-        self.wire.send(FedHeader::Open { id }, Vec::new()).await;
+        timings
+            .measure(
+                crate::subc::PeerDispatchStage::RelayReply,
+                self.wire.send(FedHeader::Open { id }, Vec::new()),
+            )
+            .await;
+        timings.log(
+            "watch open",
+            &module,
+            crate::forwarder::CallSurfaceKind::Management,
+            Some(self.peer.public_key),
+        );
         let lane = self.wire.notice_lane(id);
         let (served, stop) =
             ServedSubscription::new(id, module, op, device_class, slot, lane, live_count);
@@ -3409,6 +3484,48 @@ mod tests {
         fixture.expect_open(1).await;
         assert!(!fixture.routes.watch(0).unsubscribed());
         assert_eq!(fixture.limits.live(&fixture.fp()), 1);
+        fixture.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_peer_watch_open_includes_relay_route_lock_before_route_subscribe() {
+        let mark = crate::rdv_control::install_test_logger();
+        let mut fixture = Fixture::new(16);
+        let held = fixture.relay.admit(MODULE, WATCH, BODY).unwrap();
+        let exclusive = held.slot.route_lock.write().await;
+        fixture.subscribe(1).await;
+        tokio::task::yield_now().await;
+        assert!(fixture.routes.requests().is_empty());
+        tokio::time::advance(Duration::from_millis(1300)).await;
+        drop(exclusive);
+        fixture.expect_open(1).await;
+        let marker = format!(
+            "slow peer watch open module={MODULE} surface=management peer={}",
+            &fixture.fp()[..8]
+        );
+        let lines = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|record| record.target == "callosum" && record.message.starts_with(&marker))
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].level, tracing::Level::INFO);
+        assert!(
+            lines[0].message.contains("total_ms=1300 "),
+            "{}",
+            lines[0].message
+        );
+        assert!(
+            lines[0].message.contains("relay_route_lock_ms=1300 "),
+            "{}",
+            lines[0].message
+        );
+        let mark = crate::rdv_control::install_test_logger();
+        fixture.subscribe(2).await;
+        fixture.expect_open(2).await;
+        assert!(!crate::rdv_control::test_records_since(mark)
+            .iter()
+            .any(|record| record.target == "callosum" && record.message.starts_with(&marker)));
+        drop(held);
         fixture.cleanup();
     }
 

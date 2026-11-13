@@ -91,6 +91,106 @@ fn plain_ledger_admission(store: &Arc<FedStore>) -> Arc<dyn EffectAdmission> {
     ))
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_peer_dispatch_includes_claimless_admission_before_fast_dispatch() {
+    let mark = crate::rdv_control::install_test_logger();
+    let profile = Arc::new(test_peer());
+    let (store, dir) = temp_store("slow-peer-admission");
+    let (parked_tx, parked) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let admission = Arc::new(PureAdmitGate::new(
+        plain_ledger_admission(&store),
+        move || {
+            parked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        },
+    ));
+    let inner = crate::subc::ConsumerDispatchShared::disconnected();
+    inner.set_scripted_outcome(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let peer = fed_core::identity::DeviceKeypair::generate()
+        .unwrap()
+        .public();
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(
+            Arc::clone(&inner),
+            subc_protocol::BindIdentity::new("fed-phone:peer", "test"),
+        )
+        .with_federated_peer(peer),
+    );
+    let (tx, mut rx) = mpsc::channel(8);
+    let forwarder = Arc::new(Forwarder::new(
+        dispatch,
+        admission,
+        Arc::clone(&store),
+        "fp".into(),
+        4,
+        Duration::from_secs(30),
+        true,
+        4096,
+        tx,
+    ));
+    let call_task = tokio::spawn({
+        let forwarder = Arc::clone(&forwarder);
+        let profile = Arc::clone(&profile);
+        async move {
+            forwarder
+                .on_call(&profile.peers[0], pure_call(1, true))
+                .await;
+        }
+    });
+    parked.await.unwrap();
+    assert_eq!(inner.dispatched_calls(), 0);
+    tokio::time::advance(Duration::from_millis(1300)).await;
+    release.send(()).unwrap();
+    call_task.await.unwrap();
+    assert_eq!(
+        recv_frame(&mut rx, "slow admission terminal").await.kind,
+        "response"
+    );
+    let peer_marker = format!("peer={}", &peer.fingerprint()[..8]);
+    let lines = crate::rdv_control::test_records_since(mark)
+        .into_iter()
+        .filter(|record| {
+            record.target == "callosum"
+                && record.message.starts_with("slow peer dispatch ")
+                && record.message.contains(&peer_marker)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].level, tracing::Level::INFO);
+    assert!(
+        lines[0].message.contains("total_ms=1300 "),
+        "{}",
+        lines[0].message
+    );
+    assert!(
+        lines[0].message.contains("admission_ms=1300 "),
+        "{}",
+        lines[0].message
+    );
+    assert!(
+        lines[0].message.contains("call_ms=0"),
+        "the scripted dispatch itself was fast"
+    );
+    let mark = crate::rdv_control::install_test_logger();
+    forwarder
+        .on_call(&profile.peers[0], pure_call(2, true))
+        .await;
+    assert_eq!(
+        recv_frame(&mut rx, "fast admission terminal").await.kind,
+        "response"
+    );
+    assert!(!crate::rdv_control::test_records_since(mark)
+        .iter()
+        .any(|record| record.target == "callosum" && record.message.contains(&peer_marker)));
+    drop(forwarder);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// One worker thread, so an admission that blocks it stops every other task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn pure_admission_store_wait_keeps_the_async_worker_running() {
@@ -98,7 +198,10 @@ async fn pure_admission_store_wait_keeps_the_async_worker_running() {
     let (store, dir) = temp_store("pure-admission-off-worker");
     let (park, progress) = crate::runtime::async_progress_probe::probe();
     let admission = Arc::new(PureAdmitGate::new(plain_ledger_admission(&store), park));
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false }));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    }));
     let (forwarder, mut rx) =
         pure_forwarder_with_admission(dispatch, admission, Arc::clone(&store), true);
     // The call runs as a task, as a session's frame loop does, so an inline
@@ -137,7 +240,10 @@ async fn pure_admission_rechecks_a_ledgered_owner_published_during_its_await() {
             .recv_timeout(Duration::from_secs(30))
             .expect("test must release the parked pure admission");
     }));
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ledgered".to_vec(), binary: false }));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+        body: b"ledgered".to_vec(),
+        binary: false,
+    }));
     let (tx, mut rx) = mpsc::channel(8);
     let forwarder = Arc::new(Forwarder::new(
         Arc::clone(&dispatch),
@@ -212,7 +318,10 @@ async fn drain_gauge_counts_an_admission_as_soon_as_its_row_commits() {
     let (tx, mut rx) = mpsc::channel(4);
     let forwarder = Arc::new(
         Forwarder::new(
-            Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false })),
+            Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"ok".to_vec(),
+                binary: false,
+            })),
             Arc::new(admission),
             Arc::clone(&store),
             "fp".to_string(),
@@ -256,7 +365,10 @@ async fn drain_gauge_counts_an_admission_as_soon_as_its_row_commits() {
 async fn ledgered_admission_completes_before_on_session_call_returns() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response { body: b"truth".to_vec(), binary: false }));
+    let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+        body: b"truth".to_vec(),
+        binary: false,
+    }));
     let (store, dir) = temp_store("admission-before-return");
     let (fwd, mut rx) = ledger_forwarder(
         Arc::clone(&dispatch),
@@ -314,7 +426,10 @@ async fn ledgered_admission_completes_before_on_session_call_returns() {
 async fn ledgered_call_commits_twice_with_its_audit_rows_beside_the_outcome() {
     let profile = test_peer();
     let peer = &profile.peers[0];
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"ok".to_vec(), binary: false }));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    }));
     let (store, dir) = temp_store("ledgered-commit-count");
     let (fwd, mut rx) = ledger_forwarder(
         Arc::clone(&dispatch),
@@ -350,7 +465,10 @@ async fn ledgered_call_commits_twice_with_its_audit_rows_beside_the_outcome() {
 #[tokio::test]
 async fn failed_settlement_still_audits_the_dispatch_as_allowed() {
     let profile = test_peer();
-    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response { body: b"unpersisted".to_vec(), binary: false }));
+    let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+        body: b"unpersisted".to_vec(),
+        binary: false,
+    }));
     let (store, dir) = temp_store("failed-settlement-audit");
     let (mut fwd, mut rx) = ledger_forwarder(
         Arc::clone(&dispatch),

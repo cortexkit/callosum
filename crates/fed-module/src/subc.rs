@@ -43,21 +43,50 @@ pub(crate) enum PeerDispatchStage {
     BindRoute,
     Rebind2,
     Call,
+    Lookup,
+    ClaimPlacement,
+    Admission,
+    Permit,
+    FinalStart,
+    RelayRouteLock,
+    RelayAudit,
+    RelayReply,
+    PreForwarder,
 }
 
 /// Keep route preparation separate from the SDK wait, which includes a lazy
 /// route.open on the first use. Repeated route checks accumulate in their stage.
+#[derive(Clone)]
 pub(crate) struct PeerDispatchTimings {
     started: tokio::time::Instant,
-    elapsed: [Duration; 6],
+    elapsed: [Duration; 15],
 }
 
 impl PeerDispatchTimings {
     pub(crate) fn new() -> Self {
-        Self {
-            started: tokio::time::Instant::now(),
-            elapsed: [Duration::ZERO; 6],
-        }
+        Self::from_started(tokio::time::Instant::now())
+    }
+
+    pub(crate) fn from_started(started: tokio::time::Instant) -> Self {
+        let mut timings = Self {
+            started,
+            elapsed: [Duration::ZERO; 15],
+        };
+        // Receipt precedes the session's confirmation/watermark work. Preserve
+        // that gap as well as the awaits measured by the forwarder itself.
+        timings.elapsed[PeerDispatchStage::PreForwarder as usize] = started.elapsed();
+        timings
+    }
+
+    pub(crate) fn measure_sync<T>(
+        &mut self,
+        stage: PeerDispatchStage,
+        operation: impl FnOnce() -> T,
+    ) -> T {
+        let started = tokio::time::Instant::now();
+        let outcome = operation();
+        self.elapsed[stage as usize] += started.elapsed();
+        outcome
     }
 
     pub(crate) async fn measure<T>(
@@ -91,10 +120,10 @@ impl PeerDispatchTimings {
             CallSurfaceKind::Tool => "tool",
             CallSurfaceKind::Management => "management",
         };
-        let [scope, rebind, window, bind_route, rebind2, call] =
+        let [scope, rebind, window, bind_route, rebind2, call, lookup, claim_placement, admission, permit, final_start, relay_route_lock, relay_audit, relay_reply, pre_forwarder] =
             self.elapsed.map(|d| d.as_millis());
         tracing::info!(target: "callosum",
-            "slow peer {operation} module={module} surface={surface} peer={peer} total_ms={} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
+            "slow peer {operation} module={module} surface={surface} peer={peer} total_ms={} pre_forwarder_ms={pre_forwarder} lookup_ms={lookup} claim_placement_ms={claim_placement} admission_ms={admission} permit_ms={permit} final_start_ms={final_start} relay_route_lock_ms={relay_route_lock} relay_audit_ms={relay_audit} relay_reply_ms={relay_reply} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
             total.as_millis()
         );
     }
@@ -2628,9 +2657,12 @@ impl LocalDispatch for PeerDispatch {
         surface: CallSurfaceKind,
         body: Vec<u8>,
         framed: bool,
-        prepared: crate::forwarder::PreparedDispatch,
+        mut prepared: crate::forwarder::PreparedDispatch,
     ) -> DispatchOutcome {
-        let mut timings = PeerDispatchTimings::new();
+        let mut timings = prepared
+            .timings
+            .take()
+            .unwrap_or_else(PeerDispatchTimings::new);
         // Refusals can follow a slow preparation await too, so every outcome
         // passes through the same threshold check, even before an SDK call.
         macro_rules! finish {
