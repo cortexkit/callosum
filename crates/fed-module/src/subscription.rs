@@ -716,13 +716,15 @@ pub(crate) trait SubscriptionAuthority: Send + Sync + 'static {
     fn serving_gate_open(&self) -> bool;
     /// Recheck, after the module accepted, that nothing in `snapshot` changed
     /// and the operation is still exposed (the forwarder's final-start fence).
+    /// The error is the refusal to send: `fed_target_unavailable` while the
+    /// module's sharing is unavailable, `fed_not_exposed` otherwise.
     fn still_exposed(
         &self,
         peer: &Peer,
         module: &str,
         op: &str,
         snapshot: &DispatchAuthoritySnapshot,
-    ) -> bool;
+    ) -> Result<(), &'static str>;
     /// The peer's membership no longer admits new work, though the session
     /// may stay up to let admitted work finish (a soft membership downgrade).
     fn membership_refused(&self) -> bool;
@@ -1164,19 +1166,23 @@ impl SubscriptionRelay {
     ///    drain is under way, and this session's subscriptions were not all
     ///    ended for one of those or for the session closing
     ///    (`fed_target_unavailable`);
-    /// 3. the module is configured for the peer (`fed_unknown_module`);
-    /// 4. a local catalog is held and lists the module (`fed_target_unavailable`);
-    /// 5. exposure is determinate (`fed_target_unavailable`);
-    /// 6. the operation is exposed and not on the never-federate list
+    /// 3. the peer has a sharing approval for the module whose switches are
+    ///    not known yet, because the module has not registered or published
+    ///    its sharing declaration since startup (`fed_target_unavailable`);
+    ///    never-federate operations skip this and are refused at check 7;
+    /// 4. the module is configured for the peer (`fed_unknown_module`);
+    /// 5. a local catalog is held and lists the module (`fed_target_unavailable`);
+    /// 6. exposure is determinate (`fed_target_unavailable`);
+    /// 7. the operation is exposed and not on the never-federate list
     ///    (`fed_not_exposed`);
-    /// 7. the operation is a watch (`fed_not_exposed`);
-    /// 8. the module is not serial (`fed_not_exposed`);
-    /// 9. a non-empty body is one strict-JSON value (`fed_bad_call`); an empty
-    ///    body is valid;
-    /// 10. a token was available and the peer and route are under their caps
+    /// 8. the operation is a watch (`fed_not_exposed`);
+    /// 9. the module is not serial (`fed_not_exposed`);
+    /// 10. a non-empty body is one strict-JSON value (`fed_bad_call`); an empty
+    ///     body is valid;
+    /// 11. a token was available and the peer and route are under their caps
     ///     (`fed_subscription_limit`).
     ///
-    /// Check 11, delivering the request to the module
+    /// Check 12, delivering the request to the module
     /// (`fed_target_unavailable`), happens in
     /// [`SubscriptionRelay::dispatch`].
     fn admit(&self, module: &str, op: &str, body: &[u8]) -> Result<Admitted, &'static str> {
@@ -1211,6 +1217,11 @@ impl SubscriptionRelay {
                 })
         {
             return Err(FED_NOT_EXPOSED);
+        }
+        if !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
+            && snapshot.module_unavailable(module)
+        {
+            return Err(FED_TARGET_UNAVAILABLE);
         }
         let static_expose = &snapshot.static_expose;
         let org_grant = snapshot.org_grant_exposure.as_deref();
@@ -1319,7 +1330,7 @@ impl SubscriptionRelay {
             watch.unsubscribe();
             return;
         }
-        if !self
+        if let Err(code) = self
             .authority
             .still_exposed(&self.peer, &module, &op, &snapshot)
         {
@@ -1327,7 +1338,7 @@ impl SubscriptionRelay {
             drop(watch);
             drop(slot);
             if self.take_pending(id) {
-                self.refuse(id, &module, &op, FED_NOT_EXPOSED).await;
+                self.refuse(id, &module, &op, code).await;
             }
             return;
         }
@@ -1648,8 +1659,10 @@ impl SubscriptionRelay {
     /// no longer run: `revoked` when the peer itself lost standing (it is no
     /// longer verified, its membership no longer admits new work, or its
     /// device class changed), `not_exposed` when only the operation lost
-    /// exposure or stopped being a watch. A session that is gone is left to
-    /// [`SubscriptionRelay::close_session`].
+    /// exposure or stopped being a watch, and `module_restarted` instead when
+    /// that loss is because the module's sharing is unavailable (it has not
+    /// registered or published its sharing declaration again yet). A session
+    /// that is gone is left to [`SubscriptionRelay::close_session`].
     pub(crate) async fn reevaluate(&self) {
         let open: Vec<Arc<ServedSubscription>> = self
             .entries()
@@ -1704,7 +1717,14 @@ impl SubscriptionRelay {
                             &snapshot.static_expose,
                             snapshot.org_grant_exposure.as_deref(),
                         );
-                    (!exposed || !still_watch).then_some((id, END_NOT_EXPOSED))
+                    // A module that is merely not back yet is not a withdrawal:
+                    // the origin may reopen the watch once it returns.
+                    let reason = if snapshot.module_unavailable(&served.module) {
+                        END_MODULE_RESTARTED
+                    } else {
+                        END_NOT_EXPOSED
+                    };
+                    (!exposed || !still_watch).then_some((id, reason))
                 })
                 .collect()
         };
@@ -2255,6 +2275,7 @@ pub(crate) mod test_support {
                     local_membership_generation: 0,
                     exposure_provenance: crate::store::ExposureProvenance::Local,
                     exposure_generation: 0,
+                    unavailable_modules: Default::default(),
                 }),
                 gate_open: AtomicBool::new(true),
                 membership_refused: AtomicBool::new(false),
@@ -2313,9 +2334,12 @@ pub(crate) mod test_support {
             module: &str,
             op: &str,
             snapshot: &DispatchAuthoritySnapshot,
-        ) -> bool {
+        ) -> Result<(), &'static str> {
             let current = self.current.lock().unwrap();
-            current.authority_generation == snapshot.authority_generation
+            if current.effective_verified && current.module_unavailable(module) {
+                return Err(FED_TARGET_UNAVAILABLE);
+            }
+            let exposed = current.authority_generation == snapshot.authority_generation
                 && current.capability_generation == snapshot.capability_generation
                 && !current.exposure_indeterminate
                 && peer.exposes_operation(
@@ -2324,7 +2348,12 @@ pub(crate) mod test_support {
                     current.effective_verified,
                     &current.static_expose,
                     current.org_grant_exposure.as_deref(),
-                )
+                );
+            if exposed {
+                Ok(())
+            } else {
+                Err(FED_NOT_EXPOSED)
+            }
         }
 
         fn membership_refused(&self) -> bool {
@@ -3403,6 +3432,77 @@ mod tests {
         assert!(fixture.routes.watch(0).unsubscribed());
         assert_eq!(sent.live, 0, "the slot is released before the refusal");
         fixture.nothing_sent();
+        fixture.cleanup();
+    }
+
+    fn sharing_unavailable(authority: &mut DispatchAuthoritySnapshot) {
+        authority.unavailable_modules =
+            Arc::new(std::collections::BTreeSet::from([MODULE.to_string()]));
+    }
+
+    // A module whose sharing switches are not known yet (it has not
+    // registered again since a restart) answers a transient refusal where its
+    // missing grant would otherwise read as "not shared", both at admission
+    // and when the verdict appears while the module decides.
+    #[tokio::test]
+    async fn unavailable_sharing_refuses_target_unavailable_at_admission_and_acceptance() {
+        let mut fixture = Fixture::new(16);
+        fixture.authority.change(|authority| {
+            authority.static_expose = Arc::from([]);
+            sharing_unavailable(authority);
+        });
+        fixture.subscribe(1).await;
+        fixture
+            .expect_refused_undispatched(1, FED_TARGET_UNAVAILABLE)
+            .await;
+        // The same exposure without the verdict is a definite refusal.
+        fixture
+            .authority
+            .change(|authority| authority.unavailable_modules = Arc::default());
+        fixture.subscribe(2).await;
+        fixture
+            .expect_refused_undispatched(2, FED_UNKNOWN_MODULE)
+            .await;
+        fixture.cleanup();
+
+        let mut fixture = Fixture::new(16);
+        let accept = fixture.routes.hold();
+        fixture.subscribe(1).await;
+        fixture.routes.wait_requests(1).await;
+        fixture.authority.change(|authority| {
+            authority.org_grant_exposure = Some(Arc::from([]));
+            sharing_unavailable(authority);
+        });
+        accept.add_permits(1);
+        fixture.expect_refused(1, FED_TARGET_UNAVAILABLE).await;
+        assert!(fixture.routes.watch(0).unsubscribed());
+        fixture.nothing_sent();
+        fixture.cleanup();
+    }
+
+    // An open watch whose exposure goes because the module's sharing is not
+    // known any more ends `module_restarted`, so the origin may reopen it.
+    // Losing standing still ends it `revoked` first.
+    #[tokio::test]
+    async fn unavailable_sharing_ends_open_watches_module_restarted_unless_revoked() {
+        let mut fixture = Fixture::new(16);
+        let probe = fixture.open(1).await;
+        fixture.authority.change(|authority| {
+            authority.static_expose = Arc::from([]);
+            sharing_unavailable(authority);
+        });
+        fixture.expect_end(1, END_MODULE_RESTARTED).await;
+        assert!(probe.unsubscribed());
+        fixture.cleanup();
+
+        let mut fixture = Fixture::new(16);
+        fixture.open(1).await;
+        fixture.authority.change(|authority| {
+            authority.effective_verified = false;
+            authority.static_expose = Arc::from([]);
+            sharing_unavailable(authority);
+        });
+        fixture.expect_end(1, END_REVOKED).await;
         fixture.cleanup();
     }
 

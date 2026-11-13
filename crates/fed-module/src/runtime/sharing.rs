@@ -13,6 +13,12 @@ struct RegistryState {
     /// before the first install or after a failed one. Until a module appears
     /// here its switches are unknown, not off.
     catalog_modules: Option<BTreeSet<String>>,
+    /// Modules in that catalog with a usable sharing declaration: a valid
+    /// `peer-sharing/v1` role, or the vault's built-in declaration while it is
+    /// still live and grants something. A declaration is authoritative even
+    /// when it lists fewer shares or operations than before; a listed module
+    /// without one has not told us its switches yet.
+    declared_modules: BTreeSet<String>,
     #[cfg(test)]
     work_hooks: BTreeMap<&'static str, Box<dyn FnOnce() + Send>>,
 }
@@ -34,6 +40,30 @@ fn grants(declarations: &BTreeMap<(String, String), Share>, approvals: &Approval
             })
         })
         .collect()
+}
+
+/// One peer's share of the registry: the grants its approvals produce, and
+/// the modules it has an approval for that cannot be judged yet because the
+/// installed catalog does not list them or they have published no usable
+/// declaration. Right after a restart a module may simply not have registered
+/// again; answering its approved peers as if the switch were off would make
+/// them discard what the switch let them keep. An `Off` approval is a definite
+/// answer and never makes a module unavailable.
+fn projection(state: &RegistryState, approvals: &Approvals) -> (Vec<Grant>, BTreeSet<String>) {
+    let unavailable = approvals
+        .iter()
+        .filter(|(_, approval)| approval.enabled())
+        .map(|((module, _), _)| module)
+        .filter(|module| {
+            !state
+                .catalog_modules
+                .as_ref()
+                .is_some_and(|modules| modules.contains(*module))
+                || !state.declared_modules.contains(*module)
+        })
+        .cloned()
+        .collect();
+    (grants(&state.declarations, approvals), unavailable)
 }
 
 impl SharingRegistry {
@@ -89,12 +119,28 @@ impl SharingRegistry {
         }
         // A failed retirement write must not keep the built-in granting access.
         let next = update.as_ref().cloned().unwrap_or_default();
+        let mut declared = declarations.declared.clone();
+        // Without an explicit role, a vault share in the live set can only be
+        // the built-in one; it counts as a declaration while it grants anything.
+        if !declarations.claustrum_declared
+            && next
+                .get(&("claustrum".to_string(), "vault".to_string()))
+                .is_some_and(|share| !share.operations.is_empty())
+        {
+            declared.insert("claustrum".into());
+        }
         state.declarations = next;
         state.catalog_modules = update.is_ok().then(|| declarations.modules.clone());
-        let declarations = &state.declarations;
+        state.declared_modules = if update.is_ok() {
+            declared
+        } else {
+            BTreeSet::new()
+        };
+        let state = &*state;
         for (admission, approvals) in state.peers.values() {
             if let Some(admission) = admission.upgrade() {
-                admission.set_named_shares(grants(declarations, approvals));
+                let (grants, unavailable) = projection(state, approvals);
+                admission.set_named_shares(grants, unavailable);
             }
         }
         update.map(|_| ())
@@ -113,7 +159,8 @@ impl SharingRegistry {
         // A re-pair may have replaced every switch. A failed reload must not
         // retain authority from the previous pairing while trust is published.
         let loaded = approvals.as_ref().cloned().unwrap_or_default();
-        admission.set_named_shares(grants(&state.declarations, &loaded));
+        let (grants, unavailable) = projection(&state, &loaded);
+        admission.set_named_shares(grants, unavailable);
         state
             .peers
             .insert(peer, (Arc::downgrade(admission), loaded));
@@ -215,12 +262,16 @@ impl SharingRegistry {
 }
 
 impl PeerAdmission {
-    fn set_named_shares(&self, grants: Vec<Grant>) {
+    /// Publish a peer's grants together with its unavailable modules, under
+    /// one capability generation, so every check that reads one reads the
+    /// other from the same publication.
+    fn set_named_shares(&self, grants: Vec<Grant>, unavailable: BTreeSet<String>) {
         let mut state = self.lock_state();
-        if state.named_shares == grants {
+        if state.named_shares == grants && *state.unavailable_modules == unavailable {
             return;
         }
         state.named_shares = grants;
+        state.unavailable_modules = Arc::new(unavailable);
         if let Some(next) =
             Self::checked_generation_increment(state.capability_generation, "capability_generation")
         {
@@ -394,7 +445,6 @@ impl RendezvousRuntime {
             ));
         }
         // Mutate cached approval only after the durable write succeeds.
-        let declarations = state.declarations.clone();
         if let Some((admission, approvals)) = state.peers.get_mut(&target.peer) {
             let key = (target.module, target.share.id.clone());
             if enabled {
@@ -403,8 +453,11 @@ impl RendezvousRuntime {
             } else {
                 approvals.insert(key, Approval::Off);
             }
-            if let Some(admission) = admission.upgrade() {
-                admission.set_named_shares(grants(&declarations, approvals));
+            let admission = admission.upgrade();
+            let approvals = approvals.clone();
+            if let Some(admission) = admission {
+                let (grants, unavailable) = projection(&state, &approvals);
+                admission.set_named_shares(grants, unavailable);
             }
         }
         Ok(())

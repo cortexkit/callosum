@@ -439,3 +439,159 @@ async fn named_sharing_overlaps_and_existing_exposure_remain_additive() {
     assert!(snapshot.org_grant_exposure.as_ref().unwrap().iter().any(|entry| matches!(entry,ExposeEntry::Operation { module,operation } if module=="claustrum" && operation==op)),"switch grants survive the existing org exposure path");
     harness.cleanup();
 }
+
+/// After a restart a module can register after callosum's first catalog. An
+/// approved switch whose module is missing, or listed without a usable
+/// declaration, is unknown rather than off: the peer is answered "not ready"
+/// and nothing is granted. A declaration that simply leaves the share or the
+/// operation out, and an explicit off, stay definite.
+#[tokio::test]
+async fn approved_switch_without_a_known_declaration_is_unavailable_not_withdrawn() {
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let catalog_client = CatalogClient::new(&harness.root.join("missing.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let op = VAULT_OPERATIONS[0];
+    let declared = || {
+        entry(
+            "claustrum",
+            VAULT_OPERATIONS,
+            Some(declaration(VAULT_OPERATIONS)),
+            true,
+        )
+    };
+    let watches = SessionSubscriptionAuthority {
+        admission: Arc::clone(&harness.admission),
+        session_generation: harness.admission.authority_snapshot().session_generation,
+    };
+    // (verdict published, unary fence refusal, subscription recheck refusal)
+    let check = || {
+        let snapshot = harness.admission.authority_snapshot();
+        let unary = harness
+            .admission
+            .final_start_checked(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "claustrum",
+                op,
+                &snapshot,
+            )
+            .err();
+        let watch = crate::subscription::SubscriptionAuthority::still_exposed(
+            &watches,
+            session.peer(),
+            "claustrum",
+            op,
+            &snapshot,
+        )
+        .err();
+        (snapshot.module_unavailable("claustrum"), unary, watch)
+    };
+    let ready = (false, None, None);
+    let unavailable = (
+        true,
+        Some("fed_not_ready"),
+        Some(crate::subscription::FED_TARGET_UNAVAILABLE),
+    );
+    let withdrawn = (
+        false,
+        Some("fed_admission_fenced"),
+        Some(crate::subscription::FED_NOT_EXPOSED),
+    );
+
+    // The live built-in vault declaration is a usable declaration.
+    toggle(&f, peer, true).await;
+    assert_eq!(check(), ready, "built-in declaration");
+
+    // A registry with no catalog installed yet, as at startup, then a first
+    // catalog that predates the module's registration.
+    let fresh = SharingRegistry::default();
+    fresh
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    assert_eq!(check(), unavailable, "no catalog installed yet");
+    fresh
+        .catalog(&f.shared.store, &sharing::Declarations::from_catalog(&[]))
+        .unwrap();
+    assert_eq!(check(), unavailable, "catalog without the module");
+    fresh
+        .catalog(
+            &f.shared.store,
+            &sharing::Declarations::from_catalog(&[declared()]),
+        )
+        .unwrap();
+    assert_eq!(check(), ready, "first catalog with the declaration");
+
+    // The module disappears, then comes back.
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    install(&f, &[declared()]);
+    assert_eq!(check(), ready);
+    install(&f, &[]);
+    assert_eq!(check(), unavailable, "module gone from the catalog");
+    assert!(
+        harness.admission.lock_state().named_shares.is_empty(),
+        "no grant is kept while the switch is unknown"
+    );
+    install(&f, &[declared()]);
+    assert_eq!(check(), ready, "module back");
+
+    // Listed without a usable declaration: no role once the built-in has
+    // retired, or a malformed role.
+    install(&f, &[entry("claustrum", VAULT_OPERATIONS, None, true)]);
+    assert_eq!(check(), unavailable, "no role, built-in retired");
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            VAULT_OPERATIONS,
+            Some(serde_json::json!({"shares": "malformed"})),
+            true,
+        )],
+    );
+    assert_eq!(check(), unavailable, "malformed role");
+
+    // A valid declaration that leaves out the share or the operation is the
+    // module's authoritative answer.
+    install(
+        &f,
+        &[entry(
+            "claustrum",
+            VAULT_OPERATIONS,
+            Some(serde_json::json!({"shares": []})),
+            true,
+        )],
+    );
+    assert_eq!(check(), withdrawn, "declaration without the share");
+    let others = &VAULT_OPERATIONS[1..];
+    install(
+        &f,
+        &[entry("claustrum", others, Some(declaration(others)), true)],
+    );
+    assert_eq!(check(), withdrawn, "declaration without the operation");
+
+    // The operator's off is definite, even once the module is gone.
+    install(&f, &[declared()]);
+    assert_eq!(check(), ready);
+    toggle(&f, peer, false).await;
+    assert_eq!(check(), withdrawn, "switched off");
+    install(&f, &[]);
+    assert_eq!(check(), withdrawn, "switched off, module gone");
+    harness.cleanup();
+}

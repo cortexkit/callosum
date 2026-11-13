@@ -199,6 +199,7 @@
                 local_membership_generation: 0,
                 exposure_provenance: ExposureProvenance::Local,
                 exposure_generation: 0,
+                unavailable_modules: Default::default(),
             },
             deadline_ms: 5_000,
             framed: false,

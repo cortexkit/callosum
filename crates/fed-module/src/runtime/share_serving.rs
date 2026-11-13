@@ -155,6 +155,9 @@ impl PeerAdmission {
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
+            // Share-session admission reads static exposure only, never the
+            // named sharing switches, so it carries no switch verdict either.
+            unavailable_modules: Default::default(),
         };
         Ok((snapshot, share_generation))
     }

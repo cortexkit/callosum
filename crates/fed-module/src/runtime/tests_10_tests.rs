@@ -416,9 +416,9 @@
                 session.shared.catalog_tx.subscribe(), out));
             let permit = harness.admission.inbound_permit(session.admission_generation, session.authority_generation).unwrap();
             let watch = SessionSubscriptionAuthority { admission: Arc::clone(&harness.admission), session_generation: session.admission_generation };
-            assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot));
+            assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot).is_ok());
             harness.admission.lock_state().scope_rename_pending = true;
-            assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot),
+            assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot).is_ok(),
                 "a rename pause must not revoke a live subscription");
             let effect = EffectRef { incarnation: INC_B.into(), seq: 47 };
             forwarder.on_call(&peer, InboundCall {
@@ -435,7 +435,7 @@
             harness.admission.lock_state().scope_rename_pending = false;
             assert!(harness.admission.final_start(&peer, CallSurfaceKind::Tool, "remote", "mutate", &permit.snapshot).is_some());
             harness.admission.lock_state().tombstoned = true;
-            assert!(!watch.still_exposed(&peer, "remote", "watch", &permit.snapshot), "real revocation must still end a watch");
+            assert_eq!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot), Err(crate::subscription::FED_NOT_EXPOSED), "real revocation must still end a watch");
             forwarder.shutdown();
             harness.cleanup();
         }

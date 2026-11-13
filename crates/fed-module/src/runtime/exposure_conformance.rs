@@ -298,6 +298,7 @@ fn assert_crash(
         local_membership_generation: 0,
         exposure_provenance: ExposureProvenance::OrgGrant,
         exposure_generation: 0,
+        unavailable_modules: Default::default(),
     };
     let actual_served = served_requests(vector, point, &observation_snapshot, static_expose);
     assert!(
@@ -580,6 +581,7 @@ async fn run_vector(vector: &TransitionVector) {
                 local_membership_generation: 0,
                 exposure_provenance: ExposureProvenance::OrgGrant,
                 exposure_generation: 0,
+                unavailable_modules: Default::default(),
             };
             assert_requests(vector, &point.name, &request_snapshot, &static_expose);
         }

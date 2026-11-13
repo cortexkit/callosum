@@ -215,6 +215,7 @@ impl PeerAdmission {
                 org_grant_exposure: None,
                 static_expose: Arc::from([]),
                 named_shares: Vec::new(),
+                unavailable_modules: Arc::default(),
                 share_operations: Arc::from([]),
                 share_generation: 0,
                 exposure_indeterminate: false,
@@ -551,6 +552,7 @@ impl PeerAdmission {
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
+            unavailable_modules: Arc::clone(&state.unavailable_modules),
         }
     }
 
@@ -1634,6 +1636,7 @@ impl PeerAdmission {
         self.start_exposed(peer, surface, module, name, snapshot, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn subscription_still_exposed(
         self: &Arc<Self>,
         peer: &Peer,
@@ -1641,6 +1644,20 @@ impl PeerAdmission {
         op: &str,
         snapshot: &DispatchAuthoritySnapshot,
     ) -> bool {
+        self.subscription_recheck(peer, module, op, snapshot)
+            .is_ok()
+    }
+
+    /// [`Self::subscription_still_exposed`] with its refusal: `fed_not_ready`
+    /// while the module's sharing is unavailable, otherwise
+    /// `fed_admission_fenced`.
+    pub(crate) fn subscription_recheck(
+        self: &Arc<Self>,
+        peer: &Peer,
+        module: &str,
+        op: &str,
+        snapshot: &DispatchAuthoritySnapshot,
+    ) -> Result<(), &'static str> {
         // A rename pauses new calls, not the authority of an existing watch.
         // The daemon ends the watch when the owner publishes its new epoch.
         self.start_exposed(
@@ -1651,7 +1668,7 @@ impl PeerAdmission {
             snapshot,
             false,
         )
-        .is_ok()
+        .map(drop)
     }
 
     fn start_exposed(
@@ -1685,9 +1702,21 @@ impl PeerAdmission {
                     .and_then(|entry| entry.device_class)
                     != Some(DeviceClass::Computer))
             || !Self::session_admission_open_locked(&state, &local, snapshot)
-            || snapshot.exposure_indeterminate
-            || state.capability_generation != snapshot.capability_generation
             || !Self::effective_verified_locked(&state)
+        {
+            return Err("fed_admission_fenced");
+        }
+        // Checked against the current publication, after every gate above:
+        // a module whose switches are not known yet is never dispatched, and
+        // the caller hears that it is not ready rather than not shared, even
+        // when the verdict appeared after the call's snapshot was taken.
+        if matches!(surface, CallSurfaceKind::Management)
+            && state.unavailable_modules.contains(module)
+        {
+            return Err("fed_not_ready");
+        }
+        if snapshot.exposure_indeterminate
+            || state.capability_generation != snapshot.capability_generation
         {
             return Err("fed_admission_fenced");
         }
@@ -2621,6 +2650,7 @@ impl PeerAdmission {
             local_membership_generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
+            unavailable_modules: Arc::clone(&state.unavailable_modules),
         };
         Self::session_admission_open_locked(&state, &local, &snapshot).then(|| {
             InboundAdmissionPermit {

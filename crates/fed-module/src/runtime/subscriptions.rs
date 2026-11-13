@@ -18,9 +18,16 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
         module: &str,
         op: &str,
         snapshot: &DispatchAuthoritySnapshot,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         self.admission
-            .subscription_still_exposed(peer, module, op, snapshot)
+            .subscription_recheck(peer, module, op, snapshot)
+            .map_err(|code| {
+                if code == crate::forwarder::FED_NOT_READY {
+                    crate::subscription::FED_TARGET_UNAVAILABLE
+                } else {
+                    crate::subscription::FED_NOT_EXPOSED
+                }
+            })
     }
 
     fn membership_refused(&self) -> bool {

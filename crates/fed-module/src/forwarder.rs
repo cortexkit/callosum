@@ -56,6 +56,11 @@ pub(crate) const FED_PAYLOAD_NOT_ACCEPTED: &str = "fed_payload_not_accepted";
 /// Refused before admission.
 pub(crate) const FED_PAYLOAD_TOO_LARGE: &str = "fed_payload_too_large";
 pub(crate) const INTERNAL_WIRE_MESSAGE: &str = "internal error";
+/// A management call to a module whose sharing switches are not known yet
+/// (fed-wire §8.3). Refused before admission and before the final dispatch
+/// fence lets anything run, so it always proves non-execution.
+pub(crate) const FED_NOT_READY: &str = "fed_not_ready";
+const MODULE_NOT_READY_MESSAGE: &str = "this module is not available yet";
 
 /// Local management operation that returns every peer the one accessor for
 /// peer names and sealing keys serves.
@@ -1622,6 +1627,29 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
+    /// The terminal for a call the final-start fence refused. A route that no
+    /// longer permits the call is a definite refusal; a module whose sharing
+    /// became unavailable after the call was checked is transient, like the
+    /// same verdict at the first check; anything else is a fence.
+    fn final_start_refusal(
+        &self,
+        code: &'static str,
+        module: &str,
+        surface: CallSurfaceKind,
+        name: &str,
+        fenced_message: &'static str,
+    ) -> (&'static str, &'static str) {
+        if code == "fed_busy" {
+            (code, fenced_message)
+        } else if !self.dispatch.permits_call(module, surface, name) {
+            ("fed_not_exposed", fenced_message)
+        } else if code == FED_NOT_READY {
+            (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
+        } else {
+            ("fed_admission_fenced", fenced_message)
+        }
+    }
+
     fn current_surface_requires_ledger(
         &self,
         surface: CallSurfaceKind,
@@ -2087,6 +2115,22 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
+        // The peer has a sharing approval for this module, but the module has
+        // not registered or published its sharing declaration since this
+        // daemon started. Its operations are not dispatched, and the answer is
+        // transient: refusing it as unknown or not exposed would tell the peer
+        // the switch was turned off. Never-federate operations keep their own
+        // refusal below.
+        if matches!(surface_kind, CallSurfaceKind::Management)
+            && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&canonical.name.as_str())
+            && call.authority_snapshot.module_unavailable(&call.module)
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                FED_NOT_READY,
+                MODULE_NOT_READY_MESSAGE,
+            ));
+        }
         if !peer.configured_module(
             &call.module,
             &call.authority_snapshot.static_expose,
@@ -2305,25 +2349,16 @@ impl<D: LocalDispatch> Forwarder<D> {
         ) {
             Ok(guard) => guard,
             Err(code) => {
+                let refusal = self.final_start_refusal(
+                    code,
+                    &call.module,
+                    surface_kind,
+                    &canonical.name,
+                    "authority changed before ledger admission",
+                );
                 return Some(
-                    self.refuse(
-                        &effect,
-                        &call,
-                        &canonical.name,
-                        if code == "fed_busy" {
-                            code
-                        } else if self.dispatch.permits_call(
-                            &call.module,
-                            surface_kind,
-                            &canonical.name,
-                        ) {
-                            "fed_admission_fenced"
-                        } else {
-                            "fed_not_exposed"
-                        },
-                        "authority changed before ledger admission",
-                    )
-                    .await,
+                    self.refuse(&effect, &call, &canonical.name, refusal.0, refusal.1)
+                        .await,
                 );
             }
         };
@@ -2748,25 +2783,16 @@ impl<D: LocalDispatch> Forwarder<D> {
             Err(code) => {
                 reservation.release();
                 drop(permit);
+                let refusal = self.final_start_refusal(
+                    code,
+                    &call.module,
+                    surface_kind,
+                    &canonical.name,
+                    "authority changed before dispatch",
+                );
                 return Some(
-                    self.refuse(
-                        &effect,
-                        &call,
-                        &canonical.name,
-                        if code == "fed_busy" {
-                            code
-                        } else if self.dispatch.permits_call(
-                            &call.module,
-                            surface_kind,
-                            &canonical.name,
-                        ) {
-                            "fed_admission_fenced"
-                        } else {
-                            "fed_not_exposed"
-                        },
-                        "authority changed before dispatch",
-                    )
-                    .await,
+                    self.refuse(&effect, &call, &canonical.name, refusal.0, refusal.1)
+                        .await,
                 );
             }
         };
@@ -6019,6 +6045,7 @@ mod tests {
             local_membership_generation: 0,
             exposure_provenance: crate::store::ExposureProvenance::Local,
             exposure_generation: 0,
+            unavailable_modules: Default::default(),
         }
     }
 
@@ -10269,6 +10296,101 @@ mod tests {
             .await;
         let _ = rx.recv().await.expect("snapshot exposure reaches dispatch");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A module the peer holds a sharing approval for, whose switches are not
+    /// known yet, answers "not ready" ahead of the refusals that would read as
+    /// the switch being off, and dispatches nothing. Without the verdict the
+    /// same calls get today's definite codes.
+    #[tokio::test]
+    async fn unavailable_sharing_refuses_not_ready_before_module_and_exposure_checks() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        }));
+        let (store, dir) = temp_store("sharing-not-ready");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+        let unavailable = Arc::new(std::collections::BTreeSet::from(["stub".to_string()]));
+        let other_op = || -> Arc<[ExposeEntry]> {
+            Arc::from([ExposeEntry::Operation {
+                module: "stub".into(),
+                operation: "other".into(),
+            }])
+        };
+
+        // No exposure names the module, then exposure names it but not the
+        // operation: unknown module and not exposed without the verdict.
+        let mut seq = 0;
+        let none: Arc<[ExposeEntry]> = Arc::from([]);
+        for (static_expose, definite) in [
+            (none, "fed_unknown_module"),
+            (other_op(), "fed_not_exposed"),
+        ] {
+            for (verdict, expected) in [
+                (Arc::clone(&unavailable), FED_NOT_READY),
+                (Arc::default(), definite),
+            ] {
+                seq += 1;
+                let mut request = management_call(seq, "stub", "private_op");
+                request.authority_snapshot.static_expose = Arc::clone(&static_expose);
+                request.authority_snapshot.unavailable_modules = verdict;
+                fwd.on_call(peer, request).await;
+                let frame = rx.recv().await.unwrap();
+                assert_eq!(error_code(&frame), expected, "call {seq}");
+            }
+        }
+        // An operation the peer is granted is still not dispatched while
+        // the module's sharing is unknown.
+        seq += 1;
+        let mut granted = management_call(seq, "stub", "other");
+        granted.authority_snapshot.static_expose = other_op();
+        granted.authority_snapshot.unavailable_modules = Arc::clone(&unavailable);
+        fwd.on_call(peer, granted).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), FED_NOT_READY);
+        // The never-federate list keeps its own refusal.
+        seq += 1;
+        let mut local_only = management_call(seq, "stub", NEVER_FEDERATE_MANAGEMENT_OPERATIONS[0]);
+        local_only.authority_snapshot.unavailable_modules = Arc::clone(&unavailable);
+        fwd.on_call(peer, local_only).await;
+        assert_ne!(error_code(&rx.recv().await.unwrap()), FED_NOT_READY);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+
+        // The final-start fence keeps the transient answer, but a route that
+        // no longer permits the call stays a definite refusal.
+        let message = "authority changed before dispatch";
+        assert_eq!(
+            fwd.final_start_refusal(
+                FED_NOT_READY,
+                "stub",
+                CallSurfaceKind::Management,
+                "op",
+                message
+            ),
+            (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
+        );
+        assert_eq!(
+            fwd.final_start_refusal(
+                "fed_admission_fenced",
+                "stub",
+                CallSurfaceKind::Management,
+                "op",
+                message
+            ),
+            ("fed_admission_fenced", message)
+        );
+        assert_eq!(
+            fwd.final_start_refusal(
+                FED_NOT_READY,
+                "claustrum",
+                CallSurfaceKind::Management,
+                "op",
+                message
+            ),
+            ("fed_not_exposed", message)
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 

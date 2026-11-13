@@ -79,6 +79,10 @@ pub struct Declarations {
     /// not. A module absent here has no known switches yet, which is not the
     /// same as switches that are off.
     pub modules: BTreeSet<String>,
+    /// Modules whose `peer-sharing/v1` declaration parsed and validated, even
+    /// with no shares. A listed module missing here has published no usable
+    /// declaration, so its switches are unknown rather than withdrawn.
+    pub declared: BTreeSet<String>,
 }
 
 impl Declarations {
@@ -146,6 +150,7 @@ impl Declarations {
             }) {
                 continue;
             }
+            result.declared.insert(entry.module_id.clone());
             for share in &mut declaration.shares {
                 share.operations.retain(|op| management.contains(op));
                 result

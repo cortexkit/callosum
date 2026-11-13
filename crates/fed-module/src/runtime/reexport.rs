@@ -1521,6 +1521,9 @@ impl ReexportHandler {
             | "fed_busy"
             | "fed_duplicate_effect"
             | "fed_ledger_full"
+            // The serving side sends it only before ledger admission and
+            // before the dispatch fence lets the call run (fed-wire §8.8).
+            | "fed_not_ready"
             | "fed_target_unavailable"
             | "fed_internal" => LedgeredTerminalDisposition::NotSent,
             "fed_seq_fenced" | "fed_outcome_expired" | "fed_claim_mismatch" => {

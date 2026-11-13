@@ -1253,6 +1253,16 @@ pub(crate) struct DispatchAuthoritySnapshot {
     pub local_membership_generation: u64,
     pub exposure_provenance: ExposureProvenance,
     pub exposure_generation: u64,
+    /// Modules this peer has a sharing approval for whose switches are not
+    /// known yet (see `SharingRegistry`). Their operations are never
+    /// dispatched; refusals for them say "try again", not "not shared".
+    pub unavailable_modules: Arc<BTreeSet<String>>,
+}
+
+impl DispatchAuthoritySnapshot {
+    pub(crate) fn module_unavailable(&self, module: &str) -> bool {
+        self.unavailable_modules.contains(module)
+    }
 }
 
 struct PeerAdmissionState {
@@ -1278,6 +1288,9 @@ struct PeerAdmissionState {
     org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     static_expose: Arc<[ExposeEntry]>,
     named_shares: Vec<crate::sharing::Grant>,
+    /// Published with `named_shares`; see
+    /// [`DispatchAuthoritySnapshot::unavailable_modules`].
+    unavailable_modules: Arc<BTreeSet<String>>,
     share_operations: Arc<[ExposeEntry]>,
     share_generation: u64,
     /// A durable exposure read failed, so `None` must not be interpreted as the

@@ -1275,6 +1275,8 @@
             "fed_busy",
             "fed_duplicate_effect",
             "fed_internal",
+            // Sent only before ledger admission and before dispatch.
+            "fed_not_ready",
         ] {
             let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
             assert!(matches!(
