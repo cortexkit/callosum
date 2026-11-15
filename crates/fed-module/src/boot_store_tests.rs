@@ -59,7 +59,7 @@ async fn boot_store_open_leaves_the_async_worker_free() {
 fn run_module_opens_store_off_worker(source: &str) -> bool {
     let code = crate::source_scan::code(source);
     let start = code
-        .find("async fn run_module()")
+        .find("async fn run_module(")
         .expect("run_module is defined");
     let body = &code[start..];
     let body = &body[..body.find("\n}\n").expect("run_module ends")];
