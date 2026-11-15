@@ -1937,6 +1937,28 @@ caller. A local call to either answers `fed_bad_request`, as an unknown method d
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's App Attest assertion verified, without an exposure entry (fed-wire.md §8.3) |
 | `callosum.consent_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_register` |
 
+Both consent-key operations include `computer` (this computer's static public
+key, 64 lowercase hex), `device_fingerprint` (the calling phone's fingerprint,
+32 lowercase hex) and `pairing_id` (its current `<incarnation>:<ceremony counter>`)
+in every success reply. Register replies have `state: "registered"`,
+`"already_registered"` or `"replaced"` and a `fingerprint` (SHA-256 of the
+SEC1 approval-key bytes, 64 lowercase hex). Status replies have
+`state: "registered"` and `fingerprint`, or `state: "none"` without
+`fingerprint`; the three identity fields are present in both states. Re-pairing
+drops the key, so status returns `none` with a new `pairing_id` and the phone
+registers again. Production-handler samples live in
+`test-vectors/config-consent-v2/key-operations.json`.
+
+For a config-plan approval the phone signs JCS canonical JSON with exactly
+these string members: `v: "ck-config-consent/v2"`, `computer`,
+`device_fingerprint`, `pairing_id`, `elicitation_id`, `plan_digest`,
+`base_revision`, `decision` and `issued_at_ms`. The three identity values come
+from either key operation's reply; the card id and plan fields come from the
+card the phone rendered. Callosum checks the id against the card it filed and
+the plan fields against its binding; its private `correlation` stays in that
+binding, not in the statement. V1 statements are refused at `parse` with reason
+code `signature`. Statement and refusal vectors live alongside the key replies.
+
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
 the body is validated; `push_targets_read` reports that lookup as an item error.

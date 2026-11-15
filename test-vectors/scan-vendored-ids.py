@@ -145,19 +145,24 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
-    "test-vectors/config-consent-v1/README.md": {
-        "sha256": "80502ddc8d620547297799af49ee26b94ca005a4ac17de7c8a3d1aa91e171630",
-        "source_repo": "callosum (production-generated config-consent-v1 statement vectors)",
-        "source_path": "test-vectors/config-consent-v1/README.md",
+    "test-vectors/config-consent-v2/README.md": {
+        "sha256": "55671c17ad165d4ad715250d258bb26cbf9df86e33703c214a5c0ea8c7253874",
+        "source_repo": "callosum (production-generated config-consent-v2 statement vectors)",
+        "source_path": "test-vectors/config-consent-v2/README.md",
     },
-    "test-vectors/config-consent-v1/SHA256SUMS": {
-        "sha256": "8aafbfc4800c8e06eaefc53bfa975266a849016c8665400edd57e3ee292ced24",
-        "source_repo": "callosum (production-generated config-consent-v1 statement vectors)",
+    "test-vectors/config-consent-v2/SHA256SUMS": {
+        "sha256": "8fd35fc9ecdc707bc3c6c1055bbae380826b0afcb512576a9423c3e4c15a8b04",
+        "source_repo": "callosum (production-generated config-consent-v2 statement vectors)",
         "source_path": "crates/fed-module/src/consent_statement.rs",
     },
-    "test-vectors/config-consent-v1/statements.json": {
-        "sha256": "c381616d5a20d8dc1b71af055aa934e2ddfdbba7fb48bdb70c4b5e1a09325c9a",
-        "source_repo": "callosum (production-generated config-consent-v1 statement vectors)",
+    "test-vectors/config-consent-v2/key-operations.json": {
+        "sha256": "45db63ea70082525fb6b0540ca59106def5a4aa36a524f31b5590a97330667b5",
+        "source_repo": "callosum (production-generated config-consent-v2 key-operation vectors)",
+        "source_path": "crates/fed-module/src/consent_key.rs",
+    },
+    "test-vectors/config-consent-v2/statements.json": {
+        "sha256": "0697e48170b4e743cf62d058a520e35852d2ebc8df0c4e7d05980177313ef44b",
+        "source_repo": "callosum (production-generated config-consent-v2 statement vectors)",
         "source_path": "crates/fed-module/src/consent_statement.rs",
     },
     "test-vectors/config-plan-v1/README.md": {

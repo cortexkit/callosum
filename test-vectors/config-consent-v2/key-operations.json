@@ -1,0 +1,125 @@
+{
+  "cases": [
+    {
+      "name": "status_none",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "state": "none"
+      },
+      "request": {
+        "method": "callosum.consent_key_status",
+        "params": {}
+      }
+    },
+    {
+      "name": "register",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "state": "registered"
+      },
+      "request": {
+        "method": "callosum.consent_key_register",
+        "params": {
+          "public_key": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc"
+        }
+      }
+    },
+    {
+      "name": "register_same_key",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "state": "already_registered"
+      },
+      "request": {
+        "method": "callosum.consent_key_register",
+        "params": {
+          "public_key": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc"
+        }
+      }
+    },
+    {
+      "name": "status_registered",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "state": "registered"
+      },
+      "request": {
+        "method": "callosum.consent_key_status",
+        "params": {}
+      }
+    },
+    {
+      "name": "register_replacement",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fingerprint": "727235892575dc68a1db851287f453e58b458acd43bfae6dd57aaf295e9fb644",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "state": "replaced"
+      },
+      "request": {
+        "method": "callosum.consent_key_register",
+        "params": {
+          "public_key": "BFGnWAgziY6hsYPL1zUKQJkHjG7xweGOlwzXaDA18l59ARBSJxKwtafP8IFoVIaYSpTmgx7axG5zYPqdg0p6gaE"
+        }
+      }
+    },
+    {
+      "name": "status_after_repair",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:2",
+        "state": "none"
+      },
+      "request": {
+        "method": "callosum.consent_key_status",
+        "params": {}
+      }
+    },
+    {
+      "name": "register_after_repair",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:2",
+        "state": "registered"
+      },
+      "request": {
+        "method": "callosum.consent_key_register",
+        "params": {
+          "public_key": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc"
+        }
+      }
+    },
+    {
+      "name": "status_reregistered",
+      "reply": {
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:2",
+        "state": "registered"
+      },
+      "request": {
+        "method": "callosum.consent_key_status",
+        "params": {}
+      }
+    }
+  ],
+  "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+  "phone_static_key_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+  "version": 2
+}

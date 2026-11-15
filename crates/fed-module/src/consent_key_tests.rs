@@ -1,8 +1,15 @@
 use super::*;
 use crate::config_consent::ServiceError;
-use crate::roster::{LocalTrust, RosterEntry};
-use p256::ecdsa::{SigningKey, VerifyingKey};
+use crate::consent_statement::{verify, CardBinding, Check, Statement, STATEMENT_VERSION};
+use crate::store::{
+    rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
+    RdvPairingConfirmationOutcome,
+};
+use p256::ecdsa::{signature::Signer, SigningKey, VerifyingKey};
 use std::sync::Mutex;
+
+const COMPUTER_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+const INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 struct Fixture {
     root: std::path::PathBuf,
@@ -22,27 +29,52 @@ impl Fixture {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let store = Arc::new(
-            FedStore::open(&cortexkit_store::StorageDescriptor {
-                module_id: "callosum".into(),
-                storage_namespace: "default".into(),
-                isolation: cortexkit_store::Isolation::Module,
-                backend: cortexkit_store::StorageBackend::Sqlite {
-                    path: root.join("store.db").to_string_lossy().into_owned(),
-                },
-            })
-            .unwrap(),
-        );
-        let phone = PublicKey::from_hex(&"42".repeat(32)).unwrap();
-        store
-            .roster_commit(phone, RosterEntry::local(LocalTrust::Verified, 0))
-            .unwrap();
-        Self {
-            keys: ConsentKeys::new(Arc::clone(&store)),
+        let descriptor = cortexkit_store::StorageDescriptor {
+            module_id: "callosum".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: root.join("store.db").to_string_lossy().into_owned(),
+            },
+        };
+        drop(FedStore::open(&descriptor).unwrap());
+        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        conn.execute(
+            "UPDATE fed_identity SET incarnation = ?1 WHERE id = 0",
+            [INCARNATION],
+        )
+        .unwrap();
+        drop(conn);
+        let store = Arc::new(FedStore::open(&descriptor).unwrap());
+        let phone = PublicKey::from_hex(&"02".repeat(32)).unwrap();
+        let fixture = Self {
+            keys: ConsentKeys::new(
+                Arc::clone(&store),
+                PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+            ),
             root,
             store,
             phone,
-        }
+        };
+        fixture.pair();
+        fixture
+    }
+
+    fn pair(&self) {
+        let path = self.root.join("store.db");
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, self.phone, i64::MAX as u64, None)
+            .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, self.phone, None, "phone").unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+
+    fn reply(&self, mut value: Value) -> Value {
+        value["computer"] = json!(COMPUTER_HEX);
+        value["device_fingerprint"] = json!(self.phone.fingerprint());
+        value["pairing_id"] = json!(format!("{INCARNATION}:1"));
+        value
     }
 
     async fn call(&self, body: Value, notices: &Notices) -> (bool, Value) {
@@ -118,12 +150,118 @@ fn status() -> Value {
 }
 
 #[tokio::test]
+async fn status_reply_builds_a_statement_the_verifier_accepts() {
+    let fixture = Fixture::new("round-trip");
+    let notices = Notices::default();
+    let key = SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    assert!(fixture.call(register(&public_key(0x5a)), &notices).await.0);
+    let (ok, reply) = fixture.call(status(), &notices).await;
+    assert!(ok);
+    let card = CardBinding {
+        elicitation_id: "el_round_trip".into(),
+        plan_digest: format!("sha256:{}", "ab".repeat(32)),
+        base_revision: "7".into(),
+        filed_at_ms: 1_763_100_000_000,
+        expires_at_ms: 1_763_100_300_000,
+    };
+    let mut statement = Statement {
+        v: STATEMENT_VERSION.into(),
+        computer: reply["computer"].as_str().unwrap().into(),
+        device_fingerprint: reply["device_fingerprint"].as_str().unwrap().into(),
+        pairing_id: reply["pairing_id"].as_str().unwrap().into(),
+        elicitation_id: card.elicitation_id.clone(),
+        plan_digest: card.plan_digest.clone(),
+        base_revision: card.base_revision.clone(),
+        decision: "approved".into(),
+        issued_at_ms: (card.filed_at_ms + 2_000).to_string(),
+    };
+    let directory = crate::config_consent::StoreDirectory::new(Arc::clone(&fixture.store));
+    let verdict = |statement: &Statement| {
+        let bytes = serde_jcs::to_vec(statement).unwrap();
+        let signature: p256::ecdsa::Signature = key.sign(&bytes);
+        verify(
+            &bytes,
+            Some(signature.to_der().as_bytes()),
+            "approve",
+            COMPUTER_HEX,
+            &card,
+            &directory,
+        )
+    };
+    assert_eq!(verdict(&statement), Ok(()));
+    // Restoring paired-device trust mints a new store incarnation, but
+    // ceremony counters can repeat. The counter alone cannot name a pairing.
+    statement.pairing_id = "1".into();
+    assert_eq!(verdict(&statement), Err(Check::Device));
+}
+
+#[tokio::test]
+async fn vectors_match_production() {
+    let fixture = Fixture::new("vectors");
+    let notices = Notices::default();
+    let mut cases = Vec::new();
+    for (name, request) in [
+        ("status_none", status()),
+        ("register", register(&public_key(0x5a))),
+        ("register_same_key", register(&public_key(0x5a))),
+        ("status_registered", status()),
+        ("register_replacement", register(&public_key(0x33))),
+    ] {
+        let (ok, reply) = fixture.call(request.clone(), &notices).await;
+        assert!(ok, "{name}: {reply}");
+        assert_eq!(reply["pairing_id"], json!(format!("{INCARNATION}:1")));
+        cases.push(json!({"name": name, "request": request, "reply": reply}));
+    }
+    fixture.pair();
+    for (name, request, state) in [
+        ("status_after_repair", status(), "none"),
+        (
+            "register_after_repair",
+            register(&public_key(0x5a)),
+            "registered",
+        ),
+        ("status_reregistered", status(), "registered"),
+    ] {
+        let (ok, reply) = fixture.call(request.clone(), &notices).await;
+        assert!(ok, "{name}: {reply}");
+        assert_eq!(reply["state"], json!(state));
+        assert_eq!(reply["pairing_id"], json!(format!("{INCARNATION}:2")));
+        assert_eq!(reply.get("fingerprint").is_none(), state == "none");
+        cases.push(json!({"name": name, "request": request, "reply": reply}));
+    }
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "computer": COMPUTER_HEX,
+            "phone_static_key_hex": fixture.phone.to_hex(),
+            "cases": cases,
+        }))
+        .unwrap()
+    );
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/config-consent-v2");
+    if std::env::var_os("UPDATE_CONFIG_CONSENT_VECTORS").is_some() {
+        let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.clone());
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("key-operations.json"), &generated).unwrap();
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("key-operations.json")).unwrap(),
+        generated
+    );
+}
+
+#[tokio::test]
 async fn register_then_status_reports_the_fingerprint() {
     let fixture = Fixture::new("register");
     let notices = Notices::default();
     assert_eq!(
         fixture.call(status(), &notices).await,
-        (true, json!({"state": "none"}))
+        (true, fixture.reply(json!({"state": "none"})))
     );
     let key = public_key(1);
     let fingerprint = key_fingerprint(&key);
@@ -131,21 +269,21 @@ async fn register_then_status_reports_the_fingerprint() {
         fixture.call(register(&key), &notices).await,
         (
             true,
-            json!({"state": "registered", "fingerprint": fingerprint})
+            fixture.reply(json!({"state": "registered", "fingerprint": fingerprint}))
         )
     );
     assert_eq!(
         fixture.call(register(&key), &notices).await,
         (
             true,
-            json!({"state": "already_registered", "fingerprint": fingerprint})
+            fixture.reply(json!({"state": "already_registered", "fingerprint": fingerprint}))
         )
     );
     assert_eq!(
         fixture.call(status(), &notices).await,
         (
             true,
-            json!({"state": "registered", "fingerprint": fingerprint})
+            fixture.reply(json!({"state": "registered", "fingerprint": fingerprint}))
         )
     );
     assert!(
@@ -164,7 +302,8 @@ async fn a_replacement_is_kept_and_announced() {
         fixture.call(register(&replacement), &notices).await,
         (
             true,
-            json!({"state": "replaced", "fingerprint": key_fingerprint(&replacement)})
+            fixture
+                .reply(json!({"state": "replaced", "fingerprint": key_fingerprint(&replacement)}))
         )
     );
     let posted = notices.posted.lock().unwrap().clone();
@@ -196,7 +335,9 @@ async fn a_failed_notice_never_undoes_the_replacement() {
         fixture.call(status(), &notices).await,
         (
             true,
-            json!({"state": "registered", "fingerprint": key_fingerprint(&replacement)})
+            fixture.reply(
+                json!({"state": "registered", "fingerprint": key_fingerprint(&replacement)})
+            )
         )
     );
 }
@@ -222,6 +363,18 @@ async fn malformed_keys_and_params_are_refused_and_change_nothing() {
         assert_eq!(reply["code"], json!("consent_key_invalid"), "{body}");
     }
     assert!(fixture.store.consent_key_owners().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_phone_without_a_pairing_has_no_success_reply() {
+    let fixture = Fixture::new("unpaired");
+    let notices = Notices::default();
+    fixture.store.roster_delete(fixture.phone).unwrap();
+    for request in [status(), register(&public_key(1))] {
+        let (ok, reply) = fixture.call(request, &notices).await;
+        assert!(!ok);
+        assert_eq!(reply["code"], json!("consent_key_unavailable"));
+    }
 }
 
 #[test]

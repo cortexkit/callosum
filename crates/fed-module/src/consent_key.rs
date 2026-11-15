@@ -108,11 +108,12 @@ pub fn add_to_snapshot(snapshot: &mut Value, module_version: &str) {
 /// Serves the two operations for an admitted phone.
 pub struct ConsentKeys {
     store: Arc<FedStore>,
+    computer: PublicKey,
 }
 
 impl ConsentKeys {
-    pub fn new(store: Arc<FedStore>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<FedStore>, computer: PublicKey) -> Self {
+        Self { store, computer }
     }
 
     /// Serve one admitted call. `body` is the canonical management body
@@ -162,8 +163,8 @@ impl ConsentKeys {
             store.consent_key_register(peer, &key, now_ms)
         })
         .await;
-        let outcome = match registered {
-            Ok(Ok(Some((outcome, _pairing)))) => outcome,
+        let (outcome, pairing) = match registered {
+            Ok(Ok(Some(registered))) => registered,
             Ok(Ok(None)) => return unavailable("this phone is not paired"),
             Ok(Err(error)) => {
                 tracing::warn!(target: "consent", "consent key registration failed: {error}");
@@ -182,7 +183,13 @@ impl ConsentKeys {
         if outcome == ConsentKeyRegistration::Replaced {
             post_replacement_notice(notices, peer, peer_name).await;
         }
-        respond(json!({"state": state, "fingerprint": fingerprint}))
+        respond(json!({
+            "state": state,
+            "fingerprint": fingerprint,
+            "computer": self.computer.to_hex(),
+            "device_fingerprint": peer.fingerprint(),
+            "pairing_id": pairing,
+        }))
     }
 
     async fn status(&self, peer: PublicKey, params: &Value) -> DispatchOutcome {
@@ -195,15 +202,24 @@ impl ConsentKeys {
                 return Ok(None);
             };
             let pairing = crate::store::pairing_id(store.incarnation(), state.ceremony_counter);
-            store.consent_key(peer, &pairing)
+            let key = store.consent_key(peer, &pairing)?;
+            Ok::<_, cortexkit_store::StoreError>(Some((pairing, key)))
         })
         .await;
         match read {
-            Ok(Ok(Some(key))) => respond(json!({
-                "state": "registered",
-                "fingerprint": key_fingerprint(&key),
-            })),
-            Ok(Ok(None)) => respond(json!({"state": "none"})),
+            Ok(Ok(Some((pairing, key)))) => {
+                let mut reply = json!({
+                    "state": if key.is_some() { "registered" } else { "none" },
+                    "computer": self.computer.to_hex(),
+                    "device_fingerprint": peer.fingerprint(),
+                    "pairing_id": pairing,
+                });
+                if let Some(key) = key {
+                    reply["fingerprint"] = json!(key_fingerprint(&key));
+                }
+                respond(reply)
+            }
+            Ok(Ok(None)) => unavailable("this phone is not paired"),
             Ok(Err(error)) => {
                 tracing::warn!(target: "consent", "consent key read failed: {error}");
                 unavailable("the approval key could not be read")

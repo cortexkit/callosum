@@ -767,8 +767,8 @@ its first snapshot receives a new snapshot listing them.
 
 They hold the phone's config-approval key: a P-256 key made in the Secure Enclave
 that needs a fresh Face ID or passcode for every signature, which the phone uses
-to sign its answer to a settings-change card (`ck-config-consent/v1`; vectors in
-`test-vectors/config-consent-v1/`). Callosum keeps one key per pairing of the
+to sign its answer to a settings-change card (`ck-config-consent/v2`; vectors in
+`test-vectors/config-consent-v2/`). Callosum keeps one key per pairing of the
 phone; unpairing, re-pairing and roster retirement delete it, and it is never part
 of a trust export.
 
@@ -786,6 +786,24 @@ of a trust export.
   for the key registered under the phone's current pairing, or `{"state": "none"}`.
   The phone reads it after connecting and registers when it sees `none` or a
   fingerprint that is not its own key's.
+
+Every successful reply from either operation also carries `computer` (this
+computer's static public key, 64 lowercase hex), `device_fingerprint` (the
+calling phone's fingerprint, 32 lowercase hex) and `pairing_id` (the calling
+phone's current pairing, `<incarnation>:<ceremony counter>`). These fields are
+present even with `state: "none"`; `fingerprint` is absent in that state.
+The phone copies the three identity values verbatim into its signed statement.
+After re-pairing, status returns the new `pairing_id` with `state: "none"`, so
+the phone registers its key again before approving a card.
+
+The signed statement is RFC 8785 (JCS) canonical JSON with exactly nine string
+members: `v: "ck-config-consent/v2"`, `computer`, `device_fingerprint`,
+`pairing_id`, `elicitation_id`, `plan_digest`, `base_revision`, `decision` and
+`issued_at_ms`. The phone copies `elicitation_id` and the plan fields from the
+card it rendered; the id must equal the card id `consent.request` returned to
+callosum, and the plan fields must equal that card's binding. Callosum retains
+its private `correlation` in the binding; it is not a signed member. A v1
+statement is refused at the `parse` check with reason code `signature`.
 
 A malformed key or params answers the module error `consent_key_invalid`; a store
 failure, or a phone with no roster row, answers `consent_key_unavailable`. Both
