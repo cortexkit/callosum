@@ -214,14 +214,37 @@ async fn run_catalog_hub(shared: Arc<Shared>) {
     run_catalog_hub_loop(shared, None).await;
 }
 
+const CATALOG_WATCH_BACKSTOP: Duration = Duration::from_secs(300);
+
+async fn refresh_catalog(shared: &Shared) -> Result<Result<(), String>, CatalogClientError> {
+    let local = shared
+        .catalog
+        .list_for_provider(&shared.own_module_id)
+        .await?;
+    record_successful_catalog_poll(shared);
+    Ok(publish_catalog_if_changed(shared, local).await)
+}
+
 pub(super) async fn run_catalog_hub_loop(
     shared: Arc<Shared>,
     mut before_incompatible_cancel: Option<BeforeIncompatibleCancel>,
 ) {
     let mut cadence = shared.catalog_poll_interval();
     let mut next_poll = tokio::time::Instant::now() + cadence;
-    let mut tick = tokio::time::interval_at(next_poll, cadence);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut subscription: Option<subc_client_rs::CatalogSubscription> = None;
+    let mut watch_live = false;
+    let mut generation = shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .and_then(|value| value.as_ref().ok())
+        .map(|catalog| catalog.generation);
+    let policy = &crate::backoff::CONTROL_RECONNECT;
+    let mut backoff = policy.initial;
+    let mut subscribe = Box::pin(shared.dispatch.catalog_watch());
+    let mut retry_at = tokio::time::Instant::now();
+    let mut read: Option<std::pin::Pin<Box<_>>> = None;
+    let mut pending = false;
     // Seeded from the live counters rather than from zero: the consumer has
     // already served the startup catalog reads by this point, so a zero seed
     // would report their drops as though they had just happened.
@@ -232,23 +255,86 @@ pub(super) async fn run_catalog_hub_loop(
 
     loop {
         tokio::select! {
+            // Drain ready generations before completing a read, so a burst
+            // retains only one follow-up read, not one per buffered event.
+            biased;
             () = shared.shutdown.cancelled() => return,
+            event = async {
+                match subscription.as_mut() {
+                    Some(subscription) => subscription.next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match event {
+                    Ok(Some(update)) => {
+                        #[cfg(test)]
+                        shared.catalog.record_watch_generation(update.generation);
+                        if !watch_live {
+                            watch_live = true;
+                            cadence = CATALOG_WATCH_BACKSTOP;
+                            next_poll = tokio::time::Instant::now() + cadence;
+                        }
+                        backoff = policy.initial;
+                        if generation != Some(update.generation) {
+                            generation = Some(update.generation);
+                            pending = true;
+                        }
+                    }
+                    ended => {
+                        if let Err(error) = ended {
+                            tracing::warn!(target: "runtime", "catalog.watch ended; polling until recovery: {error}");
+                        }
+                        subscription = None;
+                        let was_live = watch_live;
+                        watch_live = false;
+                        // Reopening must refresh even if a restarted daemon
+                        // reuses the generation seen on the old connection.
+                        generation = None;
+                        cadence = shared.catalog_poll_interval();
+                        let fallback = tokio::time::Instant::now() + cadence;
+                        next_poll = if was_live { fallback } else { next_poll.min(fallback) };
+                        retry_at = tokio::time::Instant::now() + policy.delay(backoff);
+                        backoff = (backoff * 2).min(policy.cap);
+                        subscribe = Box::pin(shared.dispatch.catalog_watch());
+                    }
+                }
+            }
+            result = async {
+                tokio::time::sleep_until(retry_at).await;
+                subscribe.as_mut().await
+            }, if subscription.is_none() => {
+                match result {
+                    Ok(opened) => subscription = Some(opened),
+                    Err(error) => {
+                        tracing::debug!(target: "runtime", "catalog.watch unavailable; polling until recovery: {error}");
+                        generation = None;
+                        retry_at = tokio::time::Instant::now() + policy.delay(backoff);
+                        backoff = (backoff * 2).min(policy.cap);
+                        subscribe = Box::pin(shared.dispatch.catalog_watch());
+                    }
+                }
+            }
             () = shared.catalog_hub_wake.notified() => {
-                let updated = shared.catalog_poll_interval();
+                let updated = if watch_live { CATALOG_WATCH_BACKSTOP } else { shared.catalog_poll_interval() };
                 if updated != cadence {
                     cadence = updated;
                     next_poll = next_poll.min(tokio::time::Instant::now() + cadence);
-                    tick = tokio::time::interval_at(next_poll, cadence);
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 }
             }
-            _ = tick.tick() => {
+            () = tokio::time::sleep_until(next_poll) => {
                 next_poll = tokio::time::Instant::now() + cadence;
-                report_dropped_frames(&shared, &mut dropped_frames);
-                match shared.catalog.list_for_provider(&shared.own_module_id).await {
-                    Ok(local) => {
-                        record_successful_catalog_poll(&shared);
-                        if let Err(error) = publish_catalog_if_changed(&shared, local).await {
+                pending = true;
+            }
+            result = async {
+                match read.as_mut() {
+                    Some(read) => read.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                read = None;
+                match result {
+                    Ok(publication) => {
+                        if let Err(error) = publication {
                             tracing::error!(target: "runtime", "catalog publication task failed; stopping: {error}");
                             shared.shutdown.cancel();
                             return;
@@ -269,6 +355,12 @@ pub(super) async fn run_catalog_hub_loop(
                     }
                 }
             }
+        }
+        if pending && read.is_none() {
+            report_dropped_frames(&shared, &mut dropped_frames);
+            read = Some(Box::pin(refresh_catalog(&shared)));
+            pending = false;
+            next_poll = tokio::time::Instant::now() + cadence;
         }
     }
 }
