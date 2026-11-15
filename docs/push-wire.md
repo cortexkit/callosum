@@ -1197,7 +1197,7 @@ leaves, no further cloud reads start; an already-started read may finish. The
 cache survives for 30 seconds for reconnects, then is discarded.
 
 Accepted pending or resolved device-approval, removal and merge control notices
-(rdv-wire §5.7), and card-relevant committed registry changes, invalidate the
+(`docs/rdv-wire.md` §5.7), and card-relevant committed registry changes, invalidate the
 shared snapshot. Registry invalidation compares membership, display names and
 platforms, enrollment lineage/generation, and account/key bindings. Candidate
 addresses, presence timestamps, transport sequences and replayed registry or
