@@ -745,6 +745,52 @@ watches or share sessions; all vault entries in `share_operations` are rejected 
 profile load. Computer-class module-route permission is not exposure authority,
 and the never-federate list still applies.
 
+**Callosum's own operations: the phone consent-key exception.** This is the one
+place a peer reaches an operation callosum serves itself, and the one place a
+management call is admitted without an entry in the peer's exposure. Exactly two
+operations on module `callosum`, named by full method in one fixed list, take the
+place of the exposure check (`fed_unknown_module` and `fed_not_exposed` on the
+OPERATION axis): `callosum.consent_key_register` (kind `mutate`) and
+`callosum.consent_key_status` (kind `query`). Nothing else changes for them: the
+call-shape, mgmt-v1, never-federate, mutability and ledger rules apply as to any
+management call, and the final-start fence rechecks them. They are admitted only
+from a peer whose live roster class is `phone`, whose trust is verified, and whose
+current session's App Attest assertion verified (§3.6.1; the session's routes carry
+`build_class: production`). Every other peer, including a simulator, a phone on a
+session without a verified assertion, a computer, and a phone reclassed away from
+`phone`, gets `fed_not_exposed`, exactly as for an unexposed operation, so the
+exception reveals nothing. They are never forwarded to the local daemon: callosum
+answers them from its own store. No local caller reaches them, and no expose
+profile lists them. A session that qualifies finds both operations under module
+`callosum` in its catalog snapshot (§7.1); one that verifies its assertion after
+its first snapshot receives a new snapshot listing them.
+
+They hold the phone's config-approval key: a P-256 key made in the Secure Enclave
+that needs a fresh Face ID or passcode for every signature, which the phone uses
+to sign its answer to a settings-change card (`ck-config-consent/v1`; vectors in
+`test-vectors/config-consent-v1/`). Callosum keeps one key per pairing of the
+phone; unpairing, re-pairing and roster retirement delete it, and it is never part
+of a trust export.
+
+- `callosum.consent_key_register {"public_key": "<base64url>"}`: `public_key` is
+  the uncompressed SEC1 P-256 public key (65 bytes, `0x04` prefix), unpadded
+  base64url; `params` has no other member. The reply is
+  `{"state": "registered" | "already_registered" | "replaced", "fingerprint": "<64 hex>"}`,
+  where `fingerprint` is the SHA-256 of the 65 key bytes. Registering the key
+  already registered for this pairing answers `already_registered` and changes
+  nothing. A different key replaces the registered one (after a reinstall or a
+  Keychain wipe) and answers `replaced`; the computer then tells the person with a
+  user notice, "<phone name> registered a new approval key". A failed notice is
+  logged and never undoes the replacement.
+- `callosum.consent_key_status {}`: `{"state": "registered", "fingerprint": "<64 hex>"}`
+  for the key registered under the phone's current pairing, or `{"state": "none"}`.
+  The phone reads it after connecting and registers when it sees `none` or a
+  fingerprint that is not its own key's.
+
+A malformed key or params answers the module error `consent_key_invalid`; a store
+failure, or a phone with no roster row, answers `consent_key_unavailable`. Both
+change nothing.
+
 **Framed management calls get the same discipline (r6.9).** For a `call` with `framed: true` the serving side, before any admission state exists, checks in this order:
 1. **Surface.** A framed call off the management surface (`surface:"tool"`) → `fed_payload_not_accepted`, before the body is read. Subscriptions cannot be framed. Share calls permit `framed: true` only under `share-v2` (§3.7, §8.10); any other `framed` member in a share header is a header-schema violation.
 2. **Framing.** Splits the body into head and payload per §8.1. A body shorter than 4 bytes, `head_len` of 0 or over 65 536, a `head_len` longer than the rest of the body, a head that is not JSON, or a head that is not an object → `fed_bad_call`, nothing forwarded.

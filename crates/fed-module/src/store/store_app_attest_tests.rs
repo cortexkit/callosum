@@ -33,6 +33,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              ALTER TABLE qr_pairing_windows DROP COLUMN attest_public_key;
              ALTER TABLE qr_pairing_windows DROP COLUMN attest_target_pubkey;
              DROP TABLE cpair_windows;
+             DROP TABLE consent_keys;
              DROP TABLE peer_sharing;
              DROP TABLE deferred_outbox;
              DROP TABLE deferred_calls;

@@ -437,8 +437,11 @@ pub trait LocalDispatch: Send + Sync + 'static {
         !fed_core::profile::CONSUMED_SERVICES.contains(&module)
     }
     /// Recheck operation-level route authority using the current peer identity.
-    fn permits_call(&self, module: &str, _surface: CallSurfaceKind, _name: &str) -> bool {
+    /// The phone consent-key operations are refused unless the dispatch can
+    /// see the session's identity and admits it (see `consent_key`).
+    fn permits_call(&self, module: &str, surface: CallSurfaceKind, name: &str) -> bool {
         self.permits_module(module)
+            && !crate::consent_key::is_phone_consent_key_call(module, surface, name)
     }
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
@@ -2135,6 +2138,25 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
+        // The one place a peer reaches callosum's own operations: the fixed
+        // phone consent-key list stands in for the exposure checks below, for
+        // a current roster phone whose session the dispatch admitted above.
+        // Any other caller hears exactly what an unexposed operation answers.
+        let consent_key_call = crate::consent_key::is_phone_consent_key_call(
+            &call.module,
+            surface_kind,
+            &canonical.name,
+        );
+        if consent_key_call
+            && (!call.authority_snapshot.effective_verified
+                || call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Phone))
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                "fed_not_exposed",
+                "operation is not exposed to this peer",
+            ));
+        }
         // The peer has a sharing approval for this module, but the module has
         // not registered or published its sharing declaration since this
         // daemon started. Its operations are not dispatched, and the answer is
@@ -2151,11 +2173,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                 MODULE_NOT_READY_MESSAGE,
             ));
         }
-        if !peer.configured_module(
-            &call.module,
-            &call.authority_snapshot.static_expose,
-            call.authority_snapshot.org_grant_exposure.as_deref(),
-        ) {
+        if !consent_key_call
+            && !peer.configured_module(
+                &call.module,
+                &call.authority_snapshot.static_expose,
+                call.authority_snapshot.org_grant_exposure.as_deref(),
+            )
+        {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 "fed_unknown_module",
@@ -2175,14 +2199,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
-        if !surface.exposed(
-            peer,
-            &call.module,
-            &canonical.name,
-            call.authority_snapshot.effective_verified,
-            &call.authority_snapshot.static_expose,
-            call.authority_snapshot.org_grant_exposure.as_deref(),
-        ) {
+        if !consent_key_call
+            && !surface.exposed(
+                peer,
+                &call.module,
+                &canonical.name,
+                call.authority_snapshot.effective_verified,
+                &call.authority_snapshot.static_expose,
+                call.authority_snapshot.org_grant_exposure.as_deref(),
+            )
+        {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 "fed_not_exposed",
@@ -2260,9 +2286,12 @@ impl<D: LocalDispatch> Forwarder<D> {
         // surface remains safely over-ledgered; refusing that direction would only
         // reduce availability. A declared-pure call against a current surface
         // that requires ledgering has no durable caller intent and must not execute.
-        if declared_pure
-            && self.current_surface_requires_ledger(surface_kind, &call.module, &canonical.name)
-        {
+        let requires_ledger = if consent_key_call {
+            crate::consent_key::is_mutating(&canonical.name)
+        } else {
+            self.current_surface_requires_ledger(surface_kind, &call.module, &canonical.name)
+        };
+        if declared_pure && requires_ledger {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 FED_MUTABILITY_STALE,
@@ -4700,6 +4729,10 @@ mod tests {
 
     mod local_management_policy {
         include!("forwarder_local_management_policy_tests.rs");
+    }
+
+    mod consent_key_gate {
+        include!("forwarder_consent_key_tests.rs");
     }
 
     mod admission_offload {

@@ -493,6 +493,10 @@ pub(crate) fn device_class_identity(
     )
 }
 
+/// The deduplication key of the last catalog snapshot a session sent; see
+/// `PeerSession::sent_catalog_key`.
+pub(super) type SentCatalogKey = ((u64, u64, u64), bool);
+
 pub(super) fn peer_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
@@ -650,7 +654,8 @@ impl PeerSession {
                     Arc::clone(&self.release_build),
                 ),
             )
-            .with_federated_peer(peer.public_key),
+            .with_federated_peer(peer.public_key)
+            .with_peer_name(&peer.name),
         );
         let reachability = Arc::new(LedgerReachability::new(
             Arc::clone(&self.shared.store),
@@ -709,7 +714,7 @@ impl PeerSession {
 
         // A newly established peer reads the retained value explicitly because
         // watch::Receiver::changed does not report values published before subscribe.
-        let mut last_sent_catalog: Option<(u64, u64, u64)> = None;
+        let mut last_sent_catalog: Option<SentCatalogKey> = None;
         let initial_catalog = catalog_rx.borrow_and_update().clone();
         if let Some(reason) = self
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
@@ -1425,7 +1430,7 @@ impl PeerSession {
     async fn handle_catalog_value(
         &self,
         catalog: CatalogWatchValue,
-        last_sent_catalog: &mut Option<(u64, u64, u64)>,
+        last_sent_catalog: &mut Option<SentCatalogKey>,
     ) -> Option<CloseReason> {
         match catalog {
             Some(Ok(local)) => {
@@ -1474,7 +1479,7 @@ impl PeerSession {
     pub(super) async fn send_snapshot(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<(u64, u64, u64)>,
+        last_sent_catalog: &mut Option<SentCatalogKey>,
     ) {
         while self.send_snapshot_once(local, last_sent_catalog).await {}
         // The store work inside a pass runs on the blocking pool, so a test
@@ -1488,10 +1493,10 @@ impl PeerSession {
     async fn send_snapshot_once(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<(u64, u64, u64)>,
+        last_sent_catalog: &mut Option<SentCatalogKey>,
     ) -> bool {
         let authority = self.link.admission.authority_snapshot();
-        let catalog_key = authority.catalog_key(local.generation);
+        let catalog_key = self.sent_catalog_key(&authority, local.generation);
         if last_sent_catalog.is_some_and(|sent_key| sent_key == catalog_key) {
             // This is the sole snapshot deduplication point. The catalog daemon
             // mints a fresh generation for every catalog change; `suppressed` is
@@ -1537,6 +1542,17 @@ impl PeerSession {
             authority.device_class == Some(DeviceClass::Computer),
             self.negotiated.peer_supports_deferred(),
         );
+        let mut body_value = body_value;
+        if catalog_key.1 {
+            let version = local
+                .modules
+                .iter()
+                .find(|module| module.module_id == crate::consent_key::MODULE)
+                .map_or(env!("CARGO_PKG_VERSION"), |module| {
+                    module.module_version.as_str()
+                });
+            crate::consent_key::add_to_snapshot(&mut body_value, version);
+        }
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
         // The receiver bounds a catalog body by the smaller of its announced
@@ -1616,11 +1632,7 @@ impl PeerSession {
         // The durable counter can wait behind another store transaction while
         // exposure changes. Rebuild before publishing a body captured under the
         // older authority; its notification may arrive while this task is busy.
-        if self
-            .link
-            .admission
-            .authority_snapshot()
-            .catalog_key(local.generation)
+        if self.sent_catalog_key(&self.link.admission.authority_snapshot(), local.generation)
             != catalog_key
         {
             return true;
@@ -1634,11 +1646,26 @@ impl PeerSession {
         {
             *last_sent_catalog = Some(catalog_key);
         }
-        self.link
-            .admission
-            .authority_snapshot()
-            .catalog_key(local.generation)
+        self.sent_catalog_key(&self.link.admission.authority_snapshot(), local.generation)
             != catalog_key
+    }
+
+    /// What a sent snapshot depended on: the authority's catalog key, and
+    /// whether this session is offered the phone consent-key operations.
+    /// The second part changes within a session when its App Attest
+    /// assertion verifies, so it is part of the deduplication key.
+    fn sent_catalog_key(
+        &self,
+        authority: &DispatchAuthoritySnapshot,
+        local_generation: u64,
+    ) -> SentCatalogKey {
+        (
+            authority.catalog_key(local_generation),
+            authority.device_class == Some(DeviceClass::Phone)
+                && authority.effective_verified
+                && self.release_build.load(Ordering::Acquire)
+                && self.negotiated.peer_supports_mgmt(),
+        )
     }
 
     async fn send_catalog_frame(&self, frame: OutboundFrame) -> bool {
@@ -2513,6 +2540,13 @@ impl PeerSession {
             SessionAssertionOutcome::Verified(_) => {
                 self.release_build.store(true, Ordering::Release);
                 self.log_release_build("release build verified");
+                // The verified session is now offered the phone consent-key
+                // operations; wake the session loop to send a snapshot
+                // listing them.
+                self.link
+                    .admission
+                    .catalog_authority_changed
+                    .notify_waiters();
             }
             SessionAssertionOutcome::NotVerified(reason) => {
                 self.log_release_build(&format!("release build not verified: {reason}"));

@@ -1,0 +1,270 @@
+use super::*;
+use crate::consent_key::{ConsentKeys, REGISTER_OPERATION, STATUS_OPERATION};
+use crate::forwarder::{CallSurfaceKind, Forwarder, InboundCall, OutboundCallFrame};
+
+/// A peer session's serving side for the phone consent-key operations: the
+/// production `PeerDispatch` over a disconnected consumer (so anything
+/// forwarded to the daemon is counted), with the in-process service
+/// installed on the harness store.
+struct ConsentPeer {
+    harness: Harness,
+    session: PeerSession,
+    dispatch: Arc<ConsumerDispatchShared>,
+    forwarder: Forwarder<PeerDispatch>,
+    output: mpsc::Receiver<OutboundCallFrame>,
+}
+
+impl ConsentPeer {
+    async fn new(class: Option<DeviceClass>, release_build: bool) -> Self {
+        let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        // No exposure at all: the operations must be reachable without it.
+        let (session, _events, dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = class;
+        harness.admission.lock_state().roster_entry = Some(entry.clone());
+        harness
+            .store
+            .roster_commit(harness.peer_public, entry)
+            .unwrap();
+        dispatch.install_consent_keys(Arc::new(ConsentKeys::new(Arc::clone(&harness.store))));
+        dispatch.set_scripted_outcome(DispatchOutcome::Response {
+            body: b"forwarded to the daemon".to_vec(),
+            binary: false,
+        });
+        let peer_dispatch = Arc::new(
+            PeerDispatch::with_identity_provider(
+                Arc::clone(&dispatch),
+                peer_bind_identity(
+                    &session.peer,
+                    Arc::clone(&harness.admission),
+                    Arc::new(AtomicBool::new(release_build)),
+                ),
+            )
+            .with_federated_peer(harness.peer_public)
+            .with_peer_name("Test iPhone"),
+        );
+        let (out, output) = mpsc::channel(8);
+        // An effects-v1 session with the serving ledger, so registration
+        // (a mutate) is admitted durably and a retry replays its reply.
+        let forwarder = Forwarder::new(
+            peer_dispatch,
+            Arc::new(crate::ledger::LedgerAdmission::new(
+                Arc::clone(&harness.store),
+                1024,
+                1 << 20,
+                crate::forwarder::PureDedupTracker::new(),
+            )),
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            8,
+            Duration::from_secs(30),
+            true,
+            // The ledger reserves a reply of this size per admitted call.
+            4096,
+            out,
+        );
+        Self {
+            harness,
+            session,
+            dispatch,
+            forwarder,
+            output,
+        }
+    }
+
+    async fn call(&mut self, seq: u64, body: serde_json::Value) -> OutboundCallFrame {
+        let mutating = body["method"] == REGISTER_OPERATION;
+        self.forwarder
+            .on_call(
+                &self.session.peer,
+                InboundCall {
+                    deferred: None,
+                    on_behalf_of: None,
+                    effect: EffectRef {
+                        incarnation: INC_B.into(),
+                        seq,
+                    },
+                    module: "callosum".into(),
+                    surface: fed_core::frame::CallSurface::Management,
+                    mutating: Some(mutating),
+                    confirmed_watermark: None,
+                    peer_mgmt_v1: true,
+                    authority_snapshot: self.harness.admission.authority_snapshot(),
+                    deadline_ms: 30_000,
+                    framed: false,
+                    body: serde_json::to_vec(&body).unwrap(),
+                },
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(30), self.output.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn cleanup(self) {
+        drop(self.forwarder);
+        drop(self.session);
+        self.harness.cleanup();
+    }
+}
+
+fn key() -> String {
+    use base64::Engine;
+    let key = p256::ecdsa::VerifyingKey::from(
+        &p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap(),
+    );
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(key.to_encoded_point(false).as_bytes())
+}
+
+fn register() -> serde_json::Value {
+    serde_json::json!({"method": REGISTER_OPERATION, "params": {"public_key": key()}})
+}
+
+fn status() -> serde_json::Value {
+    serde_json::json!({"method": STATUS_OPERATION, "params": {}})
+}
+
+fn body(frame: &OutboundCallFrame) -> serde_json::Value {
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+#[tokio::test]
+async fn an_attested_phone_registers_and_reads_its_key_without_any_exposure() {
+    let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    assert_eq!(body(&peer.call(1, status()).await), serde_json::json!({"state": "none"}));
+    let registered = peer.call(2, register()).await;
+    assert_eq!(registered.kind, "response", "{:?}", body(&registered));
+    assert_eq!(body(&registered)["state"], "registered");
+    // A retry of the same effect replays the recorded reply instead of
+    // registering again (which would answer `already_registered`).
+    assert_eq!(body(&peer.call(2, register()).await)["state"], "registered");
+    assert_eq!(body(&peer.call(3, status()).await)["state"], "registered");
+    assert_eq!(
+        peer.dispatch.dispatched_calls(),
+        0,
+        "served by callosum itself, never forwarded to the daemon"
+    );
+    peer.cleanup();
+}
+
+#[tokio::test]
+async fn sims_computers_unknown_classes_and_unattested_phones_are_refused() {
+    for (class, release_build) in [
+        // A phone session whose App Attest assertion did not verify, like a
+        // test simulator paired with class phone.
+        (Some(DeviceClass::Phone), false),
+        (Some(DeviceClass::Sim), true),
+        (Some(DeviceClass::Computer), true),
+        (None, true),
+    ] {
+        let mut peer = ConsentPeer::new(class, release_build).await;
+        for (seq, call) in [register(), status()].into_iter().enumerate() {
+            let frame = peer.call(seq as u64 + 1, call).await;
+            assert_eq!(
+                body(&frame)["code"],
+                "fed_not_exposed",
+                "{class:?} release_build={release_build}"
+            );
+        }
+        assert!(peer.harness.store.consent_key_owners().unwrap().is_empty());
+        assert_eq!(peer.dispatch.dispatched_calls(), 0);
+        peer.cleanup();
+    }
+}
+
+#[tokio::test]
+async fn the_final_start_fence_admits_only_a_current_phone() {
+    for (class, admitted) in [
+        (Some(DeviceClass::Phone), true),
+        (Some(DeviceClass::Sim), false),
+        (Some(DeviceClass::Computer), false),
+        (None, false),
+    ] {
+        let peer = ConsentPeer::new(class, true).await;
+        let snapshot = peer.harness.admission.authority_snapshot();
+        let started = peer.harness.admission.final_start_checked(
+            &peer.session.peer,
+            CallSurfaceKind::Management,
+            "callosum",
+            REGISTER_OPERATION,
+            &snapshot,
+        );
+        assert_eq!(started.is_ok(), admitted, "{class:?}");
+        if let Err(code) = started {
+            assert_eq!(code, "fed_admission_fenced");
+        }
+        peer.cleanup();
+    }
+}
+
+/// The operations a catalog snapshot lists under module `callosum`, or
+/// `None` when it has no `callosum` entry.
+fn callosum_operations(frame: &FedFrame) -> Option<serde_json::Value> {
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    body["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["module_id"] == "callosum")
+        .map(|module| module["management"]["operations"].clone())
+}
+
+/// The snapshot a session sends for one local module, given the peer's
+/// class and whether the session's App Attest assertion verified.
+async fn snapshot_for(class: Option<DeviceClass>, release_build: bool) -> FedFrame {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let exposure = [ExposeEntry::Operation {
+        module: "quota".into(),
+        operation: "usage.get".into(),
+    }];
+    let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _events, _dispatch, _link) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = class;
+    assert!(harness.admission.publish_roster_entry(entry));
+    session.release_build.store(release_build, Ordering::Release);
+    let local = sender_local_catalog(
+        1,
+        vec![sender_local_module("quota".into(), vec![], vec!["usage.get".into()])],
+    );
+    session.send_snapshot(&local, &mut None).await;
+    let frame = harness.next_peer_catalog_frame().await;
+    drop(session);
+    harness.cleanup();
+    frame
+}
+
+#[tokio::test]
+async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_catalog() {
+    let frame = snapshot_for(Some(DeviceClass::Phone), true).await;
+    assert_eq!(
+        callosum_operations(&frame),
+        Some(serde_json::json!([
+            {"name": REGISTER_OPERATION, "kind": "mutate"},
+            {"name": STATUS_OPERATION, "kind": "query"},
+        ]))
+    );
+    for (class, release_build) in [
+        (Some(DeviceClass::Phone), false),
+        (Some(DeviceClass::Sim), true),
+        (Some(DeviceClass::Computer), true),
+        (None, true),
+    ] {
+        let frame = snapshot_for(class, release_build).await;
+        assert_eq!(
+            callosum_operations(&frame),
+            None,
+            "{class:?} release_build={release_build}"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(
+            body["modules"][0]["module_id"], "quota",
+            "the rest of the catalog is unchanged"
+        );
+    }
+}

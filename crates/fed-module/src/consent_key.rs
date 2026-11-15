@@ -1,0 +1,258 @@
+//! The two operations a phone calls to manage its config-approval key:
+//! `callosum.consent_key_register {public_key}` and
+//! `callosum.consent_key_status {}`.
+//!
+//! They are the only callosum operations a peer can reach, and the only
+//! management operations a peer reaches without an entry in its exposure: the
+//! forwarder admits exactly [`PHONE_CONSENT_KEY_OPERATIONS`] on module
+//! `callosum` in place of the exposure check, and only from a current roster
+//! phone whose current session's App Attest assertion verified (the session's
+//! bind identity carries `build_class: production`). Every other peer,
+//! including a simulator paired as a phone and a phone session without a
+//! verified assertion, gets the refusal an unexposed operation gets. Both
+//! operations are served here, in callosum, and never forwarded to the daemon.
+//! Local callers never reach them: callosum's local management surface does
+//! not serve them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use fed_core::identity::PublicKey;
+use serde_json::{json, Value};
+
+use crate::config_consent::ModuleService;
+use crate::consent_statement::{key_fingerprint, uncompressed_p256_key};
+use crate::forwarder::{CallSurfaceKind, DispatchOutcome};
+use crate::store::{ConsentKeyRegistration, FedStore};
+
+/// The module these operations are addressed to.
+pub const MODULE: &str = "callosum";
+/// Register (or replace) the phone's config-approval key.
+pub const REGISTER_OPERATION: &str = "callosum.consent_key_register";
+/// Read the registered key's fingerprint.
+pub const STATUS_OPERATION: &str = "callosum.consent_key_status";
+/// The fixed list of operations admitted without an exposure entry.
+pub const PHONE_CONSENT_KEY_OPERATIONS: &[&str] = &[REGISTER_OPERATION, STATUS_OPERATION];
+
+/// Bound on posting the replacement notice to Core.
+const NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a call names one of the phone consent-key operations.
+pub fn is_phone_consent_key_call(module: &str, surface: CallSurfaceKind, name: &str) -> bool {
+    module == MODULE
+        && surface == CallSurfaceKind::Management
+        && PHONE_CONSENT_KEY_OPERATIONS.contains(&name)
+}
+
+/// Whether the operation changes state. Registration is a mutate, so it goes
+/// through the serving ledger and a retried call replays its recorded reply;
+/// status is a query.
+pub fn is_mutating(name: &str) -> bool {
+    name == REGISTER_OPERATION
+}
+
+/// The caller rule, read from the bind identity callosum stamps for the peer's
+/// current session: a `fed-phone:` harness (the live roster class is phone)
+/// and `build_class: production` (this session's App Attest assertion
+/// verified).
+pub fn identity_admits(identity: &subc_protocol::BindIdentity) -> bool {
+    identity.harness.starts_with("fed-phone:")
+        && identity.build_class.as_deref() == Some(subc_protocol::BUILD_CLASS_PRODUCTION)
+}
+
+/// Add both operations under module `callosum` to a catalog snapshot being
+/// sent to a session the caller rule admits. `module_version` is used only
+/// when the snapshot has no `callosum` entry yet.
+pub fn add_to_snapshot(snapshot: &mut Value, module_version: &str) {
+    let operations = PHONE_CONSENT_KEY_OPERATIONS
+        .iter()
+        .map(|name| {
+            json!({
+                "name": name,
+                "kind": if is_mutating(name) { "mutate" } else { "query" },
+            })
+        })
+        .collect::<Vec<_>>();
+    let Some(modules) = snapshot.get_mut("modules").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(module) = modules
+        .iter_mut()
+        .find(|module| module["module_id"] == MODULE)
+    {
+        let management = module
+            .as_object_mut()
+            .expect("snapshot modules are objects")
+            .entry("management")
+            .or_insert_with(|| json!({"operations": []}));
+        if let Some(listed) = management["operations"].as_array_mut() {
+            for operation in operations {
+                if !listed
+                    .iter()
+                    .any(|existing| existing["name"] == operation["name"])
+                {
+                    listed.push(operation);
+                }
+            }
+        }
+    } else {
+        modules.push(json!({
+            "module_id": MODULE,
+            "module_version": module_version,
+            "management": {"operations": operations},
+        }));
+    }
+}
+
+/// Serves the two operations for an admitted phone.
+pub struct ConsentKeys {
+    store: Arc<FedStore>,
+}
+
+impl ConsentKeys {
+    pub fn new(store: Arc<FedStore>) -> Self {
+        Self { store }
+    }
+
+    /// Serve one admitted call. `body` is the canonical management body
+    /// (`{"method", "params"}`); `peer_name` names the phone in the
+    /// replacement notice; `notices` reaches Core's management route.
+    pub async fn serve(
+        &self,
+        peer: PublicKey,
+        peer_name: &str,
+        body: &[u8],
+        notices: &dyn ModuleService,
+    ) -> DispatchOutcome {
+        let Ok(request) = serde_json::from_slice::<Value>(body) else {
+            return invalid("the call body is not JSON");
+        };
+        let params = &request["params"];
+        match request["method"].as_str() {
+            Some(REGISTER_OPERATION) => self.register(peer, peer_name, params, notices).await,
+            Some(STATUS_OPERATION) => self.status(peer, params).await,
+            _ => invalid("unknown consent key operation"),
+        }
+    }
+
+    async fn register(
+        &self,
+        peer: PublicKey,
+        peer_name: &str,
+        params: &Value,
+        notices: &dyn ModuleService,
+    ) -> DispatchOutcome {
+        let Some(params) = params.as_object().filter(|params| params.len() == 1) else {
+            return invalid("params must be exactly {public_key}");
+        };
+        let Some(key) = params
+            .get("public_key")
+            .and_then(Value::as_str)
+            .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
+            .and_then(|bytes| uncompressed_p256_key(&bytes))
+        else {
+            return invalid(
+                "public_key must be an uncompressed SEC1 P-256 public key, unpadded base64url",
+            );
+        };
+        let store = Arc::clone(&self.store);
+        let now_ms = fed_core::time::now_ms();
+        let registered = crate::blocking::run_blocking("consent key register", move || {
+            store.consent_key_register(peer, &key, now_ms)
+        })
+        .await;
+        let outcome = match registered {
+            Ok(Ok(Some((outcome, _pairing)))) => outcome,
+            Ok(Ok(None)) => return unavailable("this phone is not paired"),
+            Ok(Err(error)) => {
+                tracing::warn!(target: "consent", "consent key registration failed: {error}");
+                return unavailable("the approval key could not be stored");
+            }
+            Err(_) => return unavailable("the approval key could not be stored"),
+        };
+        let fingerprint = key_fingerprint(&key);
+        let state = match outcome {
+            ConsentKeyRegistration::Registered => "registered",
+            ConsentKeyRegistration::AlreadyRegistered => "already_registered",
+            ConsentKeyRegistration::Replaced => "replaced",
+        };
+        tracing::info!(target: "consent",
+            "phone {} {state} an approval key", &peer.fingerprint()[..8]);
+        if outcome == ConsentKeyRegistration::Replaced {
+            post_replacement_notice(notices, peer, peer_name).await;
+        }
+        respond(json!({"state": state, "fingerprint": fingerprint}))
+    }
+
+    async fn status(&self, peer: PublicKey, params: &Value) -> DispatchOutcome {
+        if !params.as_object().is_some_and(|params| params.is_empty()) {
+            return invalid("params must be {}");
+        }
+        let store = Arc::clone(&self.store);
+        let read = crate::blocking::run_blocking("consent key status", move || {
+            let Some(state) = store.paired_device_snapshot(peer)? else {
+                return Ok(None);
+            };
+            let pairing = crate::store::pairing_id(store.incarnation(), state.ceremony_counter);
+            store.consent_key(peer, &pairing)
+        })
+        .await;
+        match read {
+            Ok(Ok(Some(key))) => respond(json!({
+                "state": "registered",
+                "fingerprint": key_fingerprint(&key),
+            })),
+            Ok(Ok(None)) => respond(json!({"state": "none"})),
+            Ok(Err(error)) => {
+                tracing::warn!(target: "consent", "consent key read failed: {error}");
+                unavailable("the approval key could not be read")
+            }
+            Err(_) => unavailable("the approval key could not be read"),
+        }
+    }
+}
+
+/// Tell the person a phone replaced its approval key. Best effort: the
+/// registration has already committed, and a notice that can't be posted is
+/// logged, never undone. The notice key is per phone, so a later replacement
+/// updates the same notice.
+async fn post_replacement_notice(notices: &dyn ModuleService, peer: PublicKey, peer_name: &str) {
+    let device = peer.fingerprint();
+    let params = json!({
+        "title": format!("{peer_name} registered a new approval key"),
+        "severity": "attention",
+        "key": format!("consent-key:{device}"),
+    });
+    if let Err(error) = notices.call("notice.post", params, NOTICE_TIMEOUT).await {
+        tracing::warn!(target: "consent",
+            code = error.code.as_deref().unwrap_or("none"),
+            "could not post the approval key replacement notice");
+    }
+}
+
+fn respond(value: Value) -> DispatchOutcome {
+    DispatchOutcome::Response {
+        body: serde_json::to_vec(&value).expect("JSON values serialize"),
+        binary: false,
+    }
+}
+
+fn module_error(code: &str, message: &str) -> DispatchOutcome {
+    DispatchOutcome::ModuleError(
+        serde_json::to_vec(&json!({"code": code, "message": message}))
+            .expect("JSON values serialize"),
+    )
+}
+
+fn invalid(message: &str) -> DispatchOutcome {
+    module_error("consent_key_invalid", message)
+}
+
+fn unavailable(message: &str) -> DispatchOutcome {
+    module_error("consent_key_unavailable", message)
+}
+
+#[cfg(test)]
+#[path = "consent_key_tests.rs"]
+mod tests;
