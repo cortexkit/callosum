@@ -1929,6 +1929,14 @@ peer exposure list names it.
 | `callosum.paired_devices_read` | `reserved:claustrum` only; returns paired devices and this computer's serving static public key in `self` | Never federated |
 | `callosum.paired_devices_watch` | `reserved:claustrum` only; watches the same caller-scoped pairing inventory | Never federated |
 
+Two operations are the reverse: they are served only to peers and to no local
+caller. A local call to either answers `fed_bad_request`, as an unknown method does.
+
+| Operation | Local callers | Federation |
+| --- | --- | --- |
+| `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's App Attest assertion verified, without an exposure entry (fed-wire.md §8.3) |
+| `callosum.consent_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_register` |
+
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
 the body is validated; `push_targets_read` reports that lookup as an item error.

@@ -108,6 +108,9 @@ SYNTHETIC_SCENARIO_IDS = {
     "boundary",
     "shared",
     "mod:alpha",
+    # Cingulate's config-plan-v1 samples (vendored); their README states
+    # every module and project name in them is invented.
+    "example-module",
 }
 
 # Ids known to have been retired. Used ONLY by the self-test, to prove each
@@ -142,6 +145,126 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/config-consent-v1/README.md": {
+        "sha256": "80502ddc8d620547297799af49ee26b94ca005a4ac17de7c8a3d1aa91e171630",
+        "source_repo": "callosum (production-generated config-consent-v1 statement vectors)",
+        "source_path": "test-vectors/config-consent-v1/README.md",
+    },
+    "test-vectors/config-consent-v1/SHA256SUMS": {
+        "sha256": "8aafbfc4800c8e06eaefc53bfa975266a849016c8665400edd57e3ee292ced24",
+        "source_repo": "callosum (production-generated config-consent-v1 statement vectors)",
+        "source_path": "crates/fed-module/src/consent_statement.rs",
+    },
+    "test-vectors/config-consent-v1/statements.json": {
+        "sha256": "c381616d5a20d8dc1b71af055aa934e2ddfdbba7fb48bdb70c4b5e1a09325c9a",
+        "source_repo": "callosum (production-generated config-consent-v1 statement vectors)",
+        "source_path": "crates/fed-module/src/consent_statement.rs",
+    },
+    "test-vectors/config-plan-v1/README.md": {
+        "sha256": "11b2ad3b3e815f2591b32343dd5db09d6402cd1b49124c7138f2a014f4afb3c0",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/README.md",
+    },
+    "test-vectors/config-plan-v1/SHA256SUMS": {
+        "sha256": "7050c048711e1ce5a7816a50338d24de1864dff8d7968501bf6c7cd811658fd3",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/SHA256SUMS",
+    },
+    "test-vectors/config-plan-v1/approve.json": {
+        "sha256": "f891946b610bee159bca64500a9aacfeed555e4d3d02a67c2a85b8c24f810637",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/approve.json",
+    },
+    "test-vectors/config-plan-v1/decline.json": {
+        "sha256": "09281ab6b63daa4dac5aca42413a033850f2e2b01ac30c8cc09aef71d3344df6",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/decline.json",
+    },
+    "test-vectors/config-plan-v1/expiry.json": {
+        "sha256": "b114bdbc94922642d233970d57f60524b3c3ec190cad745b4149dc9c00a8c746",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/expiry.json",
+    },
+    "test-vectors/config-plan-v1/filing.json": {
+        "sha256": "e4461a749a2b3f88dadb9a644c3807f736b9cb89a286ac589889c65b00c51e46",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/filing.json",
+    },
+    "test-vectors/config-plan-v1/missing-statement.json": {
+        "sha256": "4c5b3369ee47fe21288ae40e169c45dedb41c8dd7a8e3812d565cca00fc500cf",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/missing-statement.json",
+    },
+    "test-vectors/config-plan-v1/person-notices-two-rounds.json": {
+        "sha256": "63881f4a66ce920aa771f1251bbf812006954f43fb1bcd6935038fca52d5e572",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/person-notices-two-rounds.json",
+    },
+    "test-vectors/config-plan-v1/phone-get.json": {
+        "sha256": "a6d14b7c742e7322f29b8747a9a326f342cd2590f4bbe2dc4740745a0cd7bceb",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/phone-get.json",
+    },
+    "test-vectors/config-plan-v1/phone-list.json": {
+        "sha256": "5e4b6c64806df4a9815132d868c24fa032a83bd5e296cf822e4809eadadfea0d",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/phone-list.json",
+    },
+    "test-vectors/config-plan-v1/phone-reopened.json": {
+        "sha256": "bcc8b5d8b43bff3b4a6a7d659aba28926aa0b7475e4118d968b5742ccf26a13d",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/phone-reopened.json",
+    },
+    "test-vectors/config-plan-v1/report-unverified.json": {
+        "sha256": "8e007df7e99aece985a20b4c923f18f62951254beb9dcdaac592c9bff7a33abd",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/report-unverified.json",
+    },
+    "test-vectors/config-plan-v1/requester-await.json": {
+        "sha256": "d988a722c3126721ebc751ebbbba2b3c4b5d19124cdff26095d60a34bfb0072c",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/requester-await.json",
+    },
+    "test-vectors/config-plan-v1/requester-get.json": {
+        "sha256": "9b0e8357cab2b7f53ad2221177fe475c8170030231e37bb16716b1d0d6537619",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/requester-get.json",
+    },
+    "test-vectors/config-plan-v1/second-answer.json": {
+        "sha256": "83703396b8b5c59ab2380604a8c39491484e1f8592b074f9cedb91219116376c",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/second-answer.json",
+    },
+    "test-vectors/config-plan-v1/withdraw.json": {
+        "sha256": "ac8d7451ffdc56cca4ea3264c5ac58158bfe9ff42850dec1f64d16929ce1c349",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/withdraw.json",
+    },
+    "test-vectors/config-plan-v1/wrong-filer.json": {
+        "sha256": "7aa6e9330ae2cacb4b18d68359461999a836ffe1fce06a18a546c5e2353370fa",
+        "source_repo": "cingulate@482799a7 (config-plan-v1)",
+        "source_path": "test-vectors/config-plan-v1/wrong-filer.json",
+    },
+    "test-vectors/consent-v1/consent_v1_request.json": {
+        "sha256": "1d90ffbd9d5a282eddb394d1def9b6639012ef8fbee1d07439fda8b95f2a4550",
+        "source_repo": "subconscious@9d1b575d95ed0bf1814223911d34cd5085709441 (subc-protocol-v0.37.0)",
+        "source_path": "crates/subc-protocol/tests/golden/config_gate/consent_v1_request.json",
+    },
+    "test-vectors/consent-v1/consent_v1_response_approved.json": {
+        "sha256": "172646e54cb08e15af5e9a06364b920c8df040c96a743a9fd57dc523d54bde16",
+        "source_repo": "subconscious@9d1b575d95ed0bf1814223911d34cd5085709441 (subc-protocol-v0.37.0)",
+        "source_path": "crates/subc-protocol/tests/golden/config_gate/consent_v1_response_approved.json",
+    },
+    "test-vectors/consent-v1/consent_v1_response_declined.json": {
+        "sha256": "0befa0b24b71dde09cd50827972a2efcfc6474172e8275dca3d3e0adcfecddb3",
+        "source_repo": "subconscious@9d1b575d95ed0bf1814223911d34cd5085709441 (subc-protocol-v0.37.0)",
+        "source_path": "crates/subc-protocol/tests/golden/config_gate/consent_v1_response_declined.json",
+    },
+    "test-vectors/consent-v1/consent_v1_response_unknown.json": {
+        "sha256": "f09c06a7cffb225446b342d6c555f4b504462e8d49f25bf3690a2f134a36758a",
+        "source_repo": "subconscious@9d1b575d95ed0bf1814223911d34cd5085709441 (subc-protocol-v0.37.0)",
+        "source_path": "crates/subc-protocol/tests/golden/config_gate/consent_v1_response_unknown.json",
+    },
     "test-vectors/fed-deferred-tools-v2/README.md": {
         "sha256": "9523e17bd7b549e2d222d0ebcdcaaa26183c29ebe864bc0e793876bef391e98f",
         "source_repo": "callosum (fed-deferred-tools-v2, awaiting release tag)",

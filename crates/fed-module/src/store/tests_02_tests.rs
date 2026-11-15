@@ -47,6 +47,10 @@
         include!("store_app_attest_tests.rs");
     }
     #[cfg(test)]
+    mod consent_keys {
+        include!("store_consent_key_tests.rs");
+    }
+    #[cfg(test)]
     mod schema_indexes {
         include!("store_schema_index_tests.rs");
     }

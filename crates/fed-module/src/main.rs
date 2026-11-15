@@ -3132,6 +3132,18 @@ mod tests {
             ),
             (prefrontal, effect_status(), "response"),
             (direct, effect_status(), "response"),
+            // The phone consent-key operations are served only to phones on
+            // the peer path; no local caller reaches them.
+            (
+                direct,
+                json!({"method": fed_module::consent_key::REGISTER_OPERATION, "params": {}}),
+                "fed_bad_request",
+            ),
+            (
+                prefrontal,
+                json!({"method": fed_module::consent_key::STATUS_OPERATION, "params": {}}),
+                "fed_bad_request",
+            ),
         ];
         let expected = vec![
             ("callosum.no_such_op", "none", "fed_bad_request"),
@@ -3141,6 +3153,16 @@ mod tests {
             (DEVICES_READ_OPERATION, "direct", "fed_not_ready"),
             ("fed.effect_status", "reserved:prefrontal-core", "response"),
             ("fed.effect_status", "direct", "response"),
+            (
+                fed_module::consent_key::REGISTER_OPERATION,
+                "direct",
+                "fed_bad_request",
+            ),
+            (
+                fed_module::consent_key::STATUS_OPERATION,
+                "reserved:prefrontal-core",
+                "fed_bad_request",
+            ),
         ];
         for (route, body, outcome) in calls {
             let reply = round_trip(&mut module, route, body).await;
