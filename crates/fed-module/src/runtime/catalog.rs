@@ -281,8 +281,11 @@ pub(super) async fn run_catalog_hub_loop(
                         }
                     }
                     ended => {
+                        // INFO, not WARN: the watch ends on every daemon
+                        // restart and every callosum shutdown, and polling
+                        // covers the gap until it reopens.
                         if let Err(error) = ended {
-                            tracing::warn!(target: "runtime", "catalog.watch ended; polling until recovery: {error}");
+                            tracing::info!(target: "runtime", "catalog.watch ended; polling until recovery: {error}");
                         }
                         subscription = None;
                         let was_live = watch_live;
