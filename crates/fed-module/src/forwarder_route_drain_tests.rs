@@ -358,13 +358,14 @@ impl LocalDispatch for StampRefusalDispatch {
         &self,
         effect: &EffectRef,
         module: &str,
+        op: &str,
         surface: CallSurfaceKind,
         body: Vec<u8>,
         framed: bool,
         prepared: PreparedDispatch,
     ) -> DispatchOutcome {
         self.0
-            .call_prepared(effect, module, surface, body, framed, prepared)
+            .call_prepared(effect, module, op, surface, body, framed, prepared)
             .await
     }
 

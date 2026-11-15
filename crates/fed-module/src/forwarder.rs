@@ -426,6 +426,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
         &self,
         effect: &EffectRef,
         module: &str,
+        _op: &str,
         surface: CallSurfaceKind,
         body: Vec<u8>,
         framed: bool,
@@ -2965,11 +2966,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             let dispatch = Arc::clone(&dispatch);
             let effect = effect.clone();
             let module = module.clone();
+            let call_name = call_name.clone();
             async move {
                 dispatch
                     .call_prepared(
                         &effect,
                         &module,
+                        &call_name,
                         surface_kind,
                         dispatch_body,
                         payload_len.is_some(),
@@ -3160,11 +3163,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             let dispatch = Arc::clone(&dispatch);
             let effect = effect.clone();
             let module = module.clone();
+            let call_name = call_name.clone();
             async move {
                 dispatch
                     .call_prepared(
                         &effect,
                         &module,
+                        &call_name,
                         surface_kind,
                         dispatch_body,
                         payload_len.is_some(),

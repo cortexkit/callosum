@@ -161,6 +161,9 @@ async fn slow_peer_dispatch_includes_claimless_admission_before_fast_dispatch() 
         .collect::<Vec<_>>();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].level, tracing::Level::INFO);
+    assert!(lines[0]
+        .message
+        .starts_with("slow peer dispatch module=stub op=stub_echo surface="));
     assert!(
         lines[0].message.contains("total_ms=1300 "),
         "{}",

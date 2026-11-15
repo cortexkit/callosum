@@ -191,10 +191,19 @@ async fn idle_watch_route_closes_every_bound_identity_once() {
     });
     // Even a failed route open can leave SDK route state to release. Repeated
     // subscribes with one identity must not count as distinct routes.
-    assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
-    assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
+    assert!(routes
+        .subscribe(MODULE, WATCH, BODY.to_vec(), None)
+        .await
+        .is_err());
+    assert!(routes
+        .subscribe(MODULE, WATCH, BODY.to_vec(), None)
+        .await
+        .is_err());
     identity.lock().unwrap().harness = "fed-computer:peer".to_string();
-    assert!(routes.subscribe(MODULE, BODY.to_vec(), None).await.is_err());
+    assert!(routes
+        .subscribe(MODULE, WATCH, BODY.to_vec(), None)
+        .await
+        .is_err());
     let identities = routes.opened_identities(MODULE);
     assert_eq!(
         identities.len(),
@@ -254,7 +263,10 @@ async fn production_watch_reports_the_class_in_its_bind_identity() {
         dispatch,
         Arc::new(|| BindIdentity::new("fed-sim:peer".to_string(), "s:watch".to_string())),
     );
-    let (mut watch, class) = routes.subscribe(MODULE, BODY.to_vec(), None).await.unwrap();
+    let (mut watch, class) = routes
+        .subscribe(MODULE, WATCH, BODY.to_vec(), None)
+        .await
+        .unwrap();
     assert_eq!(class, Some("sim"));
     watch.unsubscribe();
     routes.close_route(MODULE).await;

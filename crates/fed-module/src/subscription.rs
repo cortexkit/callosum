@@ -507,6 +507,7 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
     async fn subscribe(
         &self,
         module: &str,
+        op: &str,
         request: Vec<u8>,
         device_class: Option<&'static str>,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String>;
@@ -515,11 +516,12 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
     async fn subscribe_timed(
         &self,
         module: &str,
+        op: &str,
         request: Vec<u8>,
         device_class: Option<&'static str>,
         _timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
-        self.subscribe(module, request, device_class).await
+        self.subscribe(module, op, request, device_class).await
     }
     /// Close the peer's watch route to this module; its last subscription ended.
     async fn close_route(&self, module: &str);
@@ -612,16 +614,18 @@ impl WatchRoutes for PeerWatchRoutes {
     async fn subscribe(
         &self,
         module: &str,
+        op: &str,
         request: Vec<u8>,
         _device_class: Option<&'static str>,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let mut timings = crate::subc::PeerDispatchTimings::new();
         let outcome = self
-            .subscribe_timed(module, request, _device_class, &mut timings)
+            .subscribe_timed(module, op, request, _device_class, &mut timings)
             .await;
         timings.log(
             "watch open",
             module,
+            op,
             crate::forwarder::CallSurfaceKind::Management,
             self.federated_peer,
         );
@@ -630,6 +634,7 @@ impl WatchRoutes for PeerWatchRoutes {
     async fn subscribe_timed(
         &self,
         module: &str,
+        _op: &str,
         request: Vec<u8>,
         _device_class: Option<&'static str>,
         timings: &mut crate::subc::PeerDispatchTimings,
@@ -1337,6 +1342,7 @@ impl SubscriptionRelay {
                 timings.log(
                     "watch open",
                     &module,
+                    &op,
                     crate::forwarder::CallSurfaceKind::Management,
                     Some(self.peer.public_key),
                 );
@@ -1357,7 +1363,7 @@ impl SubscriptionRelay {
                 .await;
             let device_class = self.authority.device_class();
             self.routes
-                .subscribe_timed(&module, request, device_class, &mut timings)
+                .subscribe_timed(&module, &op, request, device_class, &mut timings)
                 .await
         };
         let (mut watch, device_class) = match subscribed {
@@ -1448,6 +1454,7 @@ impl SubscriptionRelay {
         timings.log(
             "watch open",
             &module,
+            &op,
             crate::forwarder::CallSurfaceKind::Management,
             Some(self.peer.public_key),
         );
@@ -2291,6 +2298,7 @@ pub(crate) mod test_support {
         async fn subscribe(
             &self,
             module: &str,
+            _op: &str,
             request: Vec<u8>,
             device_class: Option<&'static str>,
         ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
@@ -3501,7 +3509,7 @@ mod tests {
         drop(exclusive);
         fixture.expect_open(1).await;
         let marker = format!(
-            "slow peer watch open module={MODULE} surface=management peer={}",
+            "slow peer watch open module={MODULE} op={WATCH} surface=management peer={}",
             &fixture.fp()[..8]
         );
         let lines = crate::rdv_control::test_records_since(mark)

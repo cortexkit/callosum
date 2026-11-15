@@ -353,10 +353,10 @@ async fn watch_route_close_releases_both_build_class_binds() {
     const MODULE: &str = "quota";
     // A failed open still records the route to release. Repeated subscribes
     // with one bind count as one route, not one per attempt.
-    assert!(routes.subscribe(MODULE, vec![], None).await.is_err());
-    assert!(routes.subscribe(MODULE, vec![], None).await.is_err());
+    assert!(routes.subscribe(MODULE, "watch", vec![], None).await.is_err());
+    assert!(routes.subscribe(MODULE, "watch", vec![], None).await.is_err());
     flag.store(true, Ordering::SeqCst);
-    assert!(routes.subscribe(MODULE, vec![], None).await.is_err());
+    assert!(routes.subscribe(MODULE, "watch", vec![], None).await.is_err());
     let identities = routes.opened_identities(MODULE);
     assert_eq!(
         identities

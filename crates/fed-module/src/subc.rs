@@ -109,6 +109,7 @@ impl PeerDispatchTimings {
         &self,
         operation: &str,
         module: &str,
+        op: &str,
         surface: CallSurfaceKind,
         peer: Option<fed_core::identity::PublicKey>,
     ) {
@@ -128,7 +129,7 @@ impl PeerDispatchTimings {
         let [scope, rebind, window, bind_route, rebind2, call, lookup, claim_placement, admission, permit, final_start, relay_route_lock, relay_audit, relay_reply, pre_forwarder] =
             self.elapsed.map(|d| d.as_millis());
         tracing::info!(target: "subc",
-            "slow peer {operation} module={module} surface={surface} peer={peer} total_ms={} pre_forwarder_ms={pre_forwarder} lookup_ms={lookup} claim_placement_ms={claim_placement} admission_ms={admission} permit_ms={permit} final_start_ms={final_start} relay_route_lock_ms={relay_route_lock} relay_audit_ms={relay_audit} relay_reply_ms={relay_reply} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
+            "slow peer {operation} module={module} op={op} surface={surface} peer={peer} total_ms={} pre_forwarder_ms={pre_forwarder} lookup_ms={lookup} claim_placement_ms={claim_placement} admission_ms={admission} permit_ms={permit} final_start_ms={final_start} relay_route_lock_ms={relay_route_lock} relay_audit_ms={relay_audit} relay_reply_ms={relay_reply} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
             total.as_millis()
         );
     }
@@ -2934,9 +2935,19 @@ impl LocalDispatch for PeerDispatch {
             Ok(selector) => selector,
             Err(error) => return DispatchOutcome::NotDispatched(error, None),
         };
+        let op = if framed {
+            crate::forwarder::canonicalize_framed_management_body(&body)
+        } else if surface == CallSurfaceKind::Management {
+            crate::forwarder::canonicalize_management_body(&body)
+        } else {
+            crate::forwarder::canonicalize_call_body(&body)
+        }
+        .map(|call| call.name)
+        .unwrap_or_else(|_| "unknown".to_owned());
         self.call_prepared(
             effect,
             module,
+            &op,
             surface,
             body,
             framed,
@@ -2953,6 +2964,7 @@ impl LocalDispatch for PeerDispatch {
         &self,
         effect: &fed_core::frame::EffectRef,
         module: &str,
+        op: &str,
         surface: CallSurfaceKind,
         body: Vec<u8>,
         framed: bool,
@@ -2967,7 +2979,7 @@ impl LocalDispatch for PeerDispatch {
         macro_rules! finish {
             ($outcome:expr) => {{
                 let outcome = $outcome;
-                timings.log("dispatch", module, surface, self.federated_peer);
+                timings.log("dispatch", module, op, surface, self.federated_peer);
                 return outcome;
             }};
         }
@@ -3287,7 +3299,7 @@ mod consumed_route_tests {
             let routes = Arc::clone(&routes);
             async move {
                 routes
-                    .subscribe(module, b"private request".to_vec(), None)
+                    .subscribe(module, "watch_op", b"private request".to_vec(), None)
                     .await
             }
         });
@@ -3326,7 +3338,7 @@ mod consumed_route_tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].level, tracing::Level::INFO);
         assert!(lines[0].message.starts_with(&format!(
-            "slow peer watch open module={module} surface=management peer={} ",
+            "slow peer watch open module={module} op=watch_op surface=management peer={} ",
             &peer.fingerprint()[..8]
         )));
         let call_ms: u128 = lines[0]
@@ -3345,7 +3357,10 @@ mod consumed_route_tests {
         );
         assert!(!lines[0].message.contains("private request"));
         let mark = crate::rdv_control::install_test_logger();
-        let (mut fast_watch, _) = routes.subscribe(module, vec![], None).await.unwrap();
+        let (mut fast_watch, _) = routes
+            .subscribe(module, "watch_op", vec![], None)
+            .await
+            .unwrap();
         assert!(!crate::rdv_control::test_records_since(mark)
             .iter()
             .any(|record| record.target == "subc" && record.message.contains(module)));
@@ -3495,7 +3510,7 @@ mod consumed_route_tests {
                 DispatchOutcome::NotExposed
             ));
             assert!(
-                matches!(routes.subscribe("claustrum", vec![], Some("computer")).await, Err(code) if code == "fed_not_exposed")
+                matches!(routes.subscribe("claustrum", "watch", vec![], Some("computer")).await, Err(code) if code == "fed_not_exposed")
             );
             assert_eq!(inner.dispatched_calls(), 0);
             assert!(dispatch.permits_module("messages"));
