@@ -304,13 +304,6 @@ impl ConsentHandler {
             .clamp(1, MAX_BUDGET.as_millis() as u64);
         let correlation = hex::encode(rand::random::<[u8; 16]>());
         let filed_at_ms = (self.clock)();
-        let card = CardBinding {
-            correlation: correlation.clone(),
-            plan_digest: request.plan_digest.as_str().to_string(),
-            base_revision: request.base_revision.to_string(),
-            filed_at_ms,
-            expires_at_ms: filed_at_ms.saturating_add(expires_in_ms),
-        };
         // The filing is not raced against a cancel: a card whose filing was
         // abandoned mid-call might exist without an id to withdraw it by.
         let filed = self
@@ -335,6 +328,13 @@ impl ConsentHandler {
                     "Cingulate refused the approval card");
                 return ConsentReply::unavailable("the approval card could not be filed");
             }
+        };
+        let card = CardBinding {
+            elicitation_id: elicitation_id.clone(),
+            plan_digest: request.plan_digest.as_str().to_string(),
+            base_revision: request.base_revision.to_string(),
+            filed_at_ms,
+            expires_at_ms: filed_at_ms.saturating_add(expires_in_ms),
         };
         let settled = tokio::select! {
             biased;

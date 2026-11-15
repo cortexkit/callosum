@@ -11,10 +11,11 @@
 //! every value a JSON string:
 //!
 //! ```json
-//! {"base_revision":"7","computer":"<64 hex>","correlation":"<32 hex>",
+//! {"base_revision":"7","computer":"<64 hex>",
 //!  "decision":"approved","device_fingerprint":"<32 hex>",
+//!  "elicitation_id":"<card id>",
 //!  "issued_at_ms":"1700000000000","pairing_id":"<incarnation>:<counter>",
-//!  "plan_digest":"sha256:<64 hex>","v":"ck-config-consent/v1"}
+//!  "plan_digest":"sha256:<64 hex>","v":"ck-config-consent/v2"}
 //! ```
 //!
 //! The signature is DER ECDSA P-256 with SHA-256 over those exact bytes, by
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The statement's `v` member.
-pub const STATEMENT_VERSION: &str = "ck-config-consent/v1";
+pub const STATEMENT_VERSION: &str = "ck-config-consent/v2";
 
 /// Clock skew allowed between the phone and this computer on each side of the
 /// card's lifetime.
@@ -46,7 +47,7 @@ pub struct Statement {
     pub computer: String,
     pub device_fingerprint: String,
     pub pairing_id: String,
-    pub correlation: String,
+    pub elicitation_id: String,
     pub plan_digest: String,
     pub base_revision: String,
     pub decision: String,
@@ -58,7 +59,7 @@ const MEMBERS: [&str; 9] = [
     "computer",
     "device_fingerprint",
     "pairing_id",
-    "correlation",
+    "elicitation_id",
     "plan_digest",
     "base_revision",
     "decision",
@@ -74,7 +75,7 @@ pub enum Check {
     Parse,
     /// `computer` is this computer's static key.
     Computer,
-    /// `correlation`, `plan_digest` and `base_revision` match the open card.
+    /// `elicitation_id`, `plan_digest` and `base_revision` match the open card.
     Binding,
     /// `device_fingerprint` is a currently paired, verified phone and
     /// `pairing_id` is its current pairing.
@@ -123,7 +124,8 @@ impl Check {
 /// What callosum filed on the card, which an approval must match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardBinding {
-    pub correlation: String,
+    /// The id returned by Cingulate when callosum filed this card.
+    pub elicitation_id: String,
     pub plan_digest: String,
     /// Decimal string, as the statement carries it.
     pub base_revision: String,
@@ -168,7 +170,7 @@ pub fn verify(
     if parsed.computer != computer_hex {
         return Err(Check::Computer);
     }
-    if parsed.correlation != card.correlation
+    if parsed.elicitation_id != card.elicitation_id
         || parsed.plan_digest != card.plan_digest
         || parsed.base_revision != card.base_revision
     {

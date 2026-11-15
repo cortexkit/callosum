@@ -28,7 +28,10 @@ impl ConsentPeer {
             .store
             .roster_commit(harness.peer_public, entry)
             .unwrap();
-        dispatch.install_consent_keys(Arc::new(ConsentKeys::new(Arc::clone(&harness.store))));
+        dispatch.install_consent_keys(Arc::new(ConsentKeys::new(
+            Arc::clone(&harness.store),
+            PublicKey::from_hex(&"01".repeat(32)).unwrap(),
+        )));
         dispatch.set_scripted_outcome(DispatchOutcome::Response {
             body: b"forwarded to the daemon".to_vec(),
             binary: false,
@@ -113,11 +116,9 @@ impl ConsentPeer {
 
 fn key() -> String {
     use base64::Engine;
-    let key = p256::ecdsa::VerifyingKey::from(
-        &p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap(),
-    );
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(key.to_encoded_point(false).as_bytes())
+    let key =
+        p256::ecdsa::VerifyingKey::from(&p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.to_encoded_point(false).as_bytes())
 }
 
 fn register() -> serde_json::Value {
@@ -135,10 +136,22 @@ fn body(frame: &OutboundCallFrame) -> serde_json::Value {
 #[tokio::test]
 async fn an_attested_phone_registers_and_reads_its_key_without_any_exposure() {
     let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
-    assert_eq!(body(&peer.call(1, status()).await), serde_json::json!({"state": "none"}));
+    let initial = body(&peer.call(1, status()).await);
+    assert_eq!(
+        initial,
+        serde_json::json!({
+            "state": "none",
+            "computer": "01".repeat(32),
+            "device_fingerprint": peer.harness.peer_public.fingerprint(),
+            "pairing_id": format!("{}:0", peer.harness.store.incarnation()),
+        })
+    );
     let registered = peer.call(2, register()).await;
     assert_eq!(registered.kind, "response", "{:?}", body(&registered));
     assert_eq!(body(&registered)["state"], "registered");
+    for field in ["computer", "device_fingerprint", "pairing_id"] {
+        assert_eq!(body(&registered)[field], initial[field]);
+    }
     // A retry of the same effect replays the recorded reply instead of
     // registering again (which would answer `already_registered`).
     assert_eq!(body(&peer.call(2, register()).await)["state"], "registered");
@@ -227,10 +240,16 @@ async fn snapshot_for(class: Option<DeviceClass>, release_build: bool) -> FedFra
     let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
     entry.device_class = class;
     assert!(harness.admission.publish_roster_entry(entry));
-    session.release_build.store(release_build, Ordering::Release);
+    session
+        .release_build
+        .store(release_build, Ordering::Release);
     let local = sender_local_catalog(
         1,
-        vec![sender_local_module("quota".into(), vec![], vec!["usage.get".into()])],
+        vec![sender_local_module(
+            "quota".into(),
+            vec![],
+            vec!["usage.get".into()],
+        )],
     );
     session.send_snapshot(&local, &mut None).await;
     let frame = harness.next_peer_catalog_frame().await;

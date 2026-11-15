@@ -163,9 +163,15 @@ fn statement(filing: &Value, change: impl FnOnce(&mut Statement)) -> (String, St
         computer: COMPUTER_HEX.into(),
         device_fingerprint: phone().fingerprint(),
         pairing_id: PAIRING.into(),
-        correlation: filing["binding"]["correlation"].as_str().unwrap().into(),
-        plan_digest: filing["binding"]["plan_digest"].as_str().unwrap().into(),
-        base_revision: filing["binding"]["base_revision"].as_str().unwrap().into(),
+        elicitation_id: "el_1".into(),
+        plan_digest: filing["config_plan"]["plan_digest"]
+            .as_str()
+            .unwrap()
+            .into(),
+        base_revision: filing["config_plan"]["base_revision"]
+            .as_str()
+            .unwrap()
+            .into(),
         decision: "approved".into(),
         issued_at_ms: (NOW_MS + 2_000).to_string(),
     };
@@ -210,8 +216,18 @@ fn declined(request: &ConsentRequest) -> ConsentReply {
 #[tokio::test]
 async fn a_verified_approval_approves_and_echoes_the_binding() {
     let cingulate = FakeCingulate::new(|method, _, filing| match method {
-        "consent.request" => filed(),
-        "consent.await" => Reply::Now(Ok(answered(1, "approve", Some(statement(filing, |_| {}))))),
+        "consent.request" => Reply::Now(Ok(json!({"elicitation_id": "el_filed_card"}))),
+        "consent.await" => {
+            let mut record = answered(
+                1,
+                "approve",
+                Some(statement(filing, |s| {
+                    s.elicitation_id = "el_filed_card".into();
+                })),
+            );
+            record["elicitation_id"] = json!("el_filed_card");
+            Reply::Now(Ok(record))
+        }
         other => panic!("unexpected {other}"),
     });
     let request = request();
@@ -239,7 +255,7 @@ async fn a_verified_approval_approves_and_echoes_the_binding() {
     );
     assert_eq!(filing["expires_in_ms"], json!(300_000));
     let await_params = &cingulate.params("consent.await")[0];
-    assert_eq!(await_params["elicitation_id"], json!("el_1"));
+    assert_eq!(await_params["elicitation_id"], json!("el_filed_card"));
     assert!(await_params["timeout_ms"].as_u64().unwrap() <= 120_000);
 }
 
@@ -286,6 +302,39 @@ async fn a_refused_approval_reopens_the_card_and_the_next_round_can_approve() {
         .handle(request.clone(), BUDGET, CancellationToken::new())
         .await;
     assert_eq!(reply, approved(&request));
+    assert_eq!(
+        cingulate.params("consent.report_unverified"),
+        [json!({"elicitation_id": "el_1", "answer_seq": 1, "code": "plan"})]
+    );
+}
+
+#[tokio::test]
+async fn an_approval_for_another_card_is_reported_as_unverified() {
+    let mut awaits = 0;
+    let cingulate = FakeCingulate::new(move |method, _, filing| match method {
+        "consent.request" => filed(),
+        "consent.await" => {
+            awaits += 1;
+            if awaits == 1 {
+                Reply::Now(Ok(answered(
+                    1,
+                    "approve",
+                    Some(statement(filing, |s| {
+                        s.elicitation_id = "el_another_card".into();
+                    })),
+                )))
+            } else {
+                Reply::Now(Ok(answered(2, "decline", None)))
+            }
+        }
+        "consent.report_unverified" => Reply::Now(Ok(json!({"state": "pending", "round": 1}))),
+        other => panic!("unexpected {other}"),
+    });
+    let request = request();
+    let reply = handler(Arc::clone(&cingulate), true)
+        .handle(request.clone(), BUDGET, CancellationToken::new())
+        .await;
+    assert_eq!(reply, ConsentReply::declined(&request));
     assert_eq!(
         cingulate.params("consent.report_unverified"),
         [json!({"elicitation_id": "el_1", "answer_seq": 1, "code": "plan"})]

@@ -842,6 +842,7 @@ async fn run_module(
         .dispatch
         .install_consent_keys(Arc::new(fed_module::consent_key::ConsentKeys::new(
             Arc::clone(&store),
+            keypair.public(),
         )));
     let consent_client: Arc<dyn fed_module::subc::LocalManagementCall> = shared.dispatch.clone();
     let _ = handler_state.config_consent.set(Arc::new(
