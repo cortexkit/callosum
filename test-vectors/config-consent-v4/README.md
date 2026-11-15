@@ -60,17 +60,17 @@ the real request digest and revision. Callosum's `binding` separately carries
 the correlation, plan digest, base revision, and daemon input vector used to
 verify the answer. The v3 filing sample already uses an array for unknown policies,
 so it needs no shape exception. The invalid typed unknown-transition sample
-is tested through callosum's raw fallback instead. The daemon has not yet
-emitted `layer_file` rows, so that test input follows
-`config-plan-v3/layer-file-only.json` without exposing file contents.
+is tested through callosum's raw fallback instead. The layer-file test input
+follows `config-plan-v3/layer-file-only.json`, which matches the row the daemon
+emits from subc-daemon 0.47.2, and never carries file contents.
 All v2 conformance cases remain covered,
 including their existing raw-policy and unknown-transition exceptions.
 
 ## Regeneration
 
-Use the repository worker guide's `linux,4c` runon target with `--locked`.
-Use a writable
-untracked output directory in the remote checkout and return `filings.json`:
+Run this from the repository root. `--locked` keeps Cargo from rewriting
+`Cargo.lock`, and `CONFIG_CONSENT_VECTOR_OUTPUT_DIR` names a writable,
+untracked directory to receive `filings.json`:
 
 ```sh
 UPDATE_CONFIG_CONSENT_VECTORS=1 CONFIG_CONSENT_VECTOR_OUTPUT_DIR="$PWD/vector-output" cargo test --locked -p fed-module --lib config_consent::tests::filing_vectors_match_production

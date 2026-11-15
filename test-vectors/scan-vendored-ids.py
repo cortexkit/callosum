@@ -146,12 +146,12 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v4/README.md": {
-        "sha256": "98ded62efbd83ef34122ce0207b96ad76d98cf7a0083387a9043c3bd4024ae14",
+        "sha256": "fd56a403a727618ff290ceec0c559a2150b1e7c5e095d81c914c5b1734320704",
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",
         "source_path": "test-vectors/config-consent-v4/README.md",
     },
     "test-vectors/config-consent-v4/SHA256SUMS": {
-        "sha256": "bb338deff6787b3339461df557ec29a9632144d86af870edf5d32e80a1fe2c18",
+        "sha256": "7c432fab72a980d9767be7c05ef9101b3b74dbbb10f4124ace18fe7592b3adea",
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",
         "source_path": "test-vectors/config-consent-v4/SHA256SUMS",
     },
