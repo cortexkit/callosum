@@ -3603,6 +3603,10 @@ pub(crate) mod scripted_daemon {
                     let _ = replies.send(pong);
                     continue;
                 }
+                if let Some(description) = server_description(&frame) {
+                    let _ = replies.send(description);
+                    continue;
+                }
                 if accept_route_opens && header.channel == 0 && header.ty == FrameType::Request {
                     if let Ok(ClientControlRequest::RouteOpen { .. }) =
                         serde_json::from_slice::<ClientControlRequest>(&frame.body)
@@ -3623,9 +3627,13 @@ pub(crate) mod scripted_daemon {
             }
         });
 
-        let dispatch = ConsumerDispatchShared::connect(&connection_path)
-            .await
-            .expect("the consumer connects to the scripted daemon");
+        let dispatch = tokio::time::timeout(
+            Duration::from_secs(30),
+            ConsumerDispatchShared::connect(&connection_path),
+        )
+        .await
+        .expect("the scripted daemon connection does not hang")
+        .expect("the consumer connects to the scripted daemon");
         (
             dispatch,
             ScriptedDaemon {
@@ -3634,6 +3642,35 @@ pub(crate) mod scripted_daemon {
                 dir,
             },
         )
+    }
+
+    /// Answer the SDK's capability probe without exposing it as a module call.
+    fn server_description(request: &Frame) -> Option<Frame> {
+        if request.header.channel != 0
+            || request.header.ty != FrameType::Request
+            || !matches!(
+                serde_json::from_slice::<ClientControlRequest>(&request.body),
+                Ok(ClientControlRequest::ServerDescribe {})
+            )
+        {
+            return None;
+        }
+        // The SDK probes before route.open. These stand-ins model a 0.39
+        // daemon, which describes itself but does not advertise close reasons.
+        let body = serde_json::to_vec(&ClientControlResponse::ServerDescribe {
+            protocol_ver: subc_protocol::PROTOCOL_VERSION,
+            subc_ops: vec!["server.describe".into(), "route.open".into()],
+            capabilities: Vec::new(),
+            connected_clients: 1,
+            counters: None,
+            build_git_sha: None,
+            build_lock_digest: None,
+            capability_requirements: Vec::new(),
+            machine_id: None,
+            config_path: None,
+        })
+        .unwrap();
+        Some(reply(FrameType::Response, 0, 0, request.header.corr, body))
     }
 
     /// A frame as the daemon would write it.
@@ -3705,6 +3742,39 @@ pub(crate) mod scripted_daemon {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[tokio::test]
+    async fn scripted_daemon_describes_before_manual_route_open() {
+        let (dispatch, mut daemon) =
+            scripted_daemon::start_with_manual_route_opens("describe-before-open").await;
+        let call = tokio::spawn(async move {
+            dispatch
+                .call_management("describe-test", b"{}".to_vec(), Duration::from_secs(30))
+                .await
+        });
+        let open = daemon.next_of(FrameType::Request).await;
+        assert_eq!(open.header.channel, 0);
+        assert!(
+            matches!(
+                serde_json::from_slice::<ClientControlRequest>(&open.body).unwrap(),
+                ClientControlRequest::RouteOpen { .. }
+            ),
+            "the daemon answers server.describe before exposing route.open: {:?}",
+            String::from_utf8_lossy(&open.body)
+        );
+        daemon.send(scripted_daemon::reply(
+            FrameType::Error,
+            0,
+            0,
+            open.header.corr,
+            br#"{"code":"module_removed","message":"no such module"}"#.to_vec(),
+        ));
+        assert!(timeout(Duration::from_secs(30), call)
+            .await
+            .expect("the refused call does not hang")
+            .unwrap()
+            .is_err());
+    }
+
     #[tokio::test]
     async fn federated_scope_probe_uses_server_describe_and_preserves_legacy_absence() {
         use super::*;
@@ -4015,16 +4085,19 @@ pub(crate) mod tests {
         let (dispatch, mut daemon) =
             scripted_daemon::start("route-closed-after-ended-subscription").await;
         dispatch.spawn_control_push_logger();
-        let mut subscription = dispatch
-            .subscribe_management(
+        let mut subscription = timeout(
+            Duration::from_secs(30),
+            dispatch.subscribe_management(
                 "subc-ended-watch-test",
                 own_key_bind_identity(),
                 b"{}".to_vec(),
                 None,
                 &mut PeerDispatchTimings::new(),
-            )
-            .await
-            .expect("the scripted management subscription opens");
+            ),
+        )
+        .await
+        .expect("the scripted management subscription does not hang")
+        .expect("the scripted management subscription opens");
         let request = daemon.next_of(FrameType::Request).await;
         daemon.send(scripted_daemon::reply(
             FrameType::StreamEnd,
@@ -4034,7 +4107,9 @@ pub(crate) mod tests {
             Vec::new(),
         ));
         assert!(matches!(
-            subscription.closed().await,
+            timeout(Duration::from_secs(30), subscription.closed())
+                .await
+                .expect("the scripted management subscription ends"),
             crate::subscription::ModuleWatchEnd::Completed
         ));
         drop(subscription);
