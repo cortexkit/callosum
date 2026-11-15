@@ -4731,6 +4731,10 @@ mod tests {
         include!("forwarder_local_management_policy_tests.rs");
     }
 
+    mod consent_key_gate {
+        include!("forwarder_consent_key_tests.rs");
+    }
+
     mod admission_offload {
         include!("forwarder_admission_offload_tests.rs");
     }

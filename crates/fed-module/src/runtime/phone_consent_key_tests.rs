@@ -200,3 +200,71 @@ async fn the_final_start_fence_admits_only_a_current_phone() {
         peer.cleanup();
     }
 }
+
+/// The operations a catalog snapshot lists under module `callosum`, or
+/// `None` when it has no `callosum` entry.
+fn callosum_operations(frame: &FedFrame) -> Option<serde_json::Value> {
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    body["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["module_id"] == "callosum")
+        .map(|module| module["management"]["operations"].clone())
+}
+
+/// The snapshot a session sends for one local module, given the peer's
+/// class and whether the session's App Attest assertion verified.
+async fn snapshot_for(class: Option<DeviceClass>, release_build: bool) -> FedFrame {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let exposure = [ExposeEntry::Operation {
+        module: "quota".into(),
+        operation: "usage.get".into(),
+    }];
+    let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _events, _dispatch, _link) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = class;
+    assert!(harness.admission.publish_roster_entry(entry));
+    session.release_build.store(release_build, Ordering::Release);
+    let local = sender_local_catalog(
+        1,
+        vec![sender_local_module("quota".into(), vec![], vec!["usage.get".into()])],
+    );
+    session.send_snapshot(&local, &mut None).await;
+    let frame = harness.next_peer_catalog_frame().await;
+    drop(session);
+    harness.cleanup();
+    frame
+}
+
+#[tokio::test]
+async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_catalog() {
+    let frame = snapshot_for(Some(DeviceClass::Phone), true).await;
+    assert_eq!(
+        callosum_operations(&frame),
+        Some(serde_json::json!([
+            {"name": REGISTER_OPERATION, "kind": "mutate"},
+            {"name": STATUS_OPERATION, "kind": "query"},
+        ]))
+    );
+    for (class, release_build) in [
+        (Some(DeviceClass::Phone), false),
+        (Some(DeviceClass::Sim), true),
+        (Some(DeviceClass::Computer), true),
+        (None, true),
+    ] {
+        let frame = snapshot_for(class, release_build).await;
+        assert_eq!(
+            callosum_operations(&frame),
+            None,
+            "{class:?} release_build={release_build}"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(
+            body["modules"][0]["module_id"], "quota",
+            "the rest of the catalog is unchanged"
+        );
+    }
+}

@@ -260,3 +260,52 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A phone whose assertion verifies after its first catalog snapshot is woken
+/// to send another, and the snapshot's deduplication does not suppress it: the
+/// new one lists the phone consent-key operations.
+#[tokio::test]
+async fn a_late_verified_assertion_resends_the_catalog_with_the_consent_key_operations() {
+    use crate::consent_key::{REGISTER_OPERATION, STATUS_OPERATION};
+    let sample = sample();
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    enroll(&harness, Some(DeviceClass::Phone), Some(&sample.key));
+    let (session, forwarder, retention, mut outputs) =
+        new_session(&mut harness, sample.handshake_hash);
+    let local = sender_local_catalog(1, vec![]);
+    let operations = |frame: FedFrame| {
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        body["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|module| module["module_id"] == "callosum")
+            .map(|module| module["management"]["operations"].clone())
+    };
+    let mut last_sent = None;
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(operations(harness.next_peer_catalog_frame().await), None);
+
+    let admission = Arc::clone(&session.link.admission);
+    let woken = admission.catalog_authority_changed.notified();
+    tokio::pin!(woken);
+    woken.as_mut().enable();
+    deliver_assertion(&session, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
+    assert!(session.release_build.load(Ordering::Acquire));
+    assert!(
+        futures_util::FutureExt::now_or_never(woken.as_mut()).is_some(),
+        "a verified assertion wakes the session loop to resend its catalog"
+    );
+
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        operations(harness.next_peer_catalog_frame().await),
+        Some(serde_json::json!([
+            {"name": REGISTER_OPERATION, "kind": "mutate"},
+            {"name": STATUS_OPERATION, "kind": "query"},
+        ]))
+    );
+    forwarder.shutdown();
+    drop(session);
+    harness.cleanup();
+}
