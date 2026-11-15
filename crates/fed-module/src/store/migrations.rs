@@ -1322,4 +1322,20 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 VALUES ('peer_sharing_vault_default_v1', 0);
         ",
     },
+    Migration {
+        version: 68,
+        statements: "
+            -- A phone's config-approval key: the P-256 public key (SEC1,
+            -- uncompressed) its Secure Enclave signs settings approvals with.
+            -- One key per pairing of a peer; unpair, re-pair and roster
+            -- retirement delete the row with the pairing it belongs to.
+            CREATE TABLE consent_keys (
+                peer_pubkey_hex TEXT NOT NULL,
+                pairing_id TEXT NOT NULL,
+                public_key BLOB NOT NULL CHECK (length(public_key) = 65),
+                registered_ms INTEGER NOT NULL CHECK (registered_ms >= 0),
+                PRIMARY KEY (peer_pubkey_hex, pairing_id)
+            );
+        ",
+    },
 ];

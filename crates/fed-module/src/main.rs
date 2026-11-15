@@ -812,6 +812,13 @@ async fn run_module() -> Result<Stop, String> {
     });
 
     seed_catalog_hub(&shared).await?;
+    // Phones' consent-key operations are answered by callosum itself, from
+    // its own store, on the peer dispatch path.
+    shared
+        .dispatch
+        .install_consent_keys(Arc::new(fed_module::consent_key::ConsentKeys::new(
+            Arc::clone(&store),
+        )));
     let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
     // Name the daemon's advisory route-lifecycle pushes in the log. With no
     // receiver registered the SDK discards each one and records only a count,

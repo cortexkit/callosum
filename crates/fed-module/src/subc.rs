@@ -1252,6 +1252,9 @@ pub struct PeerDispatch {
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
     pending_cancels: Arc<PendingCancels>,
     federated_peer: Option<fed_core::identity::PublicKey>,
+    /// The peer's display name, for the notice a consent-key replacement
+    /// posts.
+    peer_name: String,
 }
 
 /// The shared consumer connection behind every [`PeerDispatch`].
@@ -1259,6 +1262,9 @@ pub struct ConsumerDispatchShared {
     pub(crate) deferred_activation: Arc<crate::runtime::deferred_activation::Activation>,
     pub(crate) federated_scopes:
         std::sync::OnceLock<Arc<crate::runtime::federated::FederatedScopes>>,
+    /// Serves the phone consent-key operations in-process. Unset only before
+    /// startup installs it; a call meanwhile is refused as not sent.
+    consent_keys: std::sync::OnceLock<Arc<crate::consent_key::ConsentKeys>>,
     /// Always `Some` once [`Self::connect`] has returned; only the test
     /// build's [`Self::disconnected`] holds `None`. Keeping the one type in
     /// both builds means every caller handles a missing consumer the same
@@ -1920,7 +1926,14 @@ impl ConsumerDispatchShared {
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
+            consent_keys: Default::default(),
         }))
+    }
+
+    /// Install the service that answers phones' consent-key operations.
+    /// Installing twice keeps the first.
+    pub fn install_consent_keys(&self, keys: Arc<crate::consent_key::ConsentKeys>) {
+        let _ = self.consent_keys.set(keys);
     }
 
     /// The live consumer, or `None` for the test build's disconnected
@@ -2003,6 +2016,7 @@ impl ConsumerDispatchShared {
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
+            consent_keys: Default::default(),
         })
     }
 
@@ -2070,12 +2084,37 @@ impl PeerDispatch {
             identity,
             pending_cancels: Arc::default(),
             federated_peer: None,
+            peer_name: String::new(),
         }
     }
 
     pub(crate) fn with_federated_peer(mut self, peer: fed_core::identity::PublicKey) -> Self {
         self.federated_peer = Some(peer);
         self
+    }
+
+    pub(crate) fn with_peer_name(mut self, name: &str) -> Self {
+        self.peer_name = name.to_string();
+        self
+    }
+
+    /// Answer an admitted phone consent-key call in callosum itself; it is
+    /// never forwarded to the daemon.
+    async fn serve_consent_key_call(&self, body: &[u8], framed: bool) -> DispatchOutcome {
+        let (Some(peer), Some(keys)) = (self.federated_peer, self.inner.consent_keys.get()) else {
+            return DispatchOutcome::NotDispatched(
+                "consent key service is not installed".to_string(),
+                None,
+            );
+        };
+        if framed {
+            return DispatchOutcome::NotExposed;
+        }
+        let notices = crate::config_consent::ManagementService::new(
+            Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>,
+            "prefrontal-core",
+        );
+        keys.serve(peer, &self.peer_name, body, &notices).await
     }
 
     async fn prepare_federated_scope_selector(
@@ -2933,7 +2972,7 @@ impl LocalDispatch for PeerDispatch {
             }};
         }
         let identity = (self.identity)();
-        let name = if module == "claustrum" {
+        let name = if module == "claustrum" || module == crate::consent_key::MODULE {
             let canonical = if framed {
                 crate::forwarder::canonicalize_framed_management_body(&body)
             } else if surface == CallSurfaceKind::Management {
@@ -2950,6 +2989,9 @@ impl LocalDispatch for PeerDispatch {
         };
         if !peer_route_permits_call(module, surface, &name, &identity) {
             finish!(DispatchOutcome::NotExposed);
+        }
+        if crate::consent_key::is_phone_consent_key_call(module, surface, &name) {
+            finish!(self.serve_consent_key_call(&body, framed).await);
         }
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
@@ -3204,6 +3246,11 @@ fn peer_route_permits_call(
     name: &str,
     identity: &BindIdentity,
 ) -> bool {
+    // The phone consent-key operations take the place of exposure with this
+    // caller rule: a phone session whose App Attest assertion verified.
+    if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
+        return crate::consent_key::identity_admits(identity);
+    }
     if module == "claustrum" {
         if surface != CallSurfaceKind::Management {
             return false;

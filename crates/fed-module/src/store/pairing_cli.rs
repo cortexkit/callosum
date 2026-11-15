@@ -888,6 +888,21 @@ pub(super) fn roster_cli_compare_and_grant_tx(
                 rusqlite::params![peer_pubkey_hex],
             )
             .map_err(|error| StoreError::Backend(format!("clear re-paired peer facts: {error}")))?;
+        // A phone's config-approval key belongs to the pairing this grant
+        // replaces; the phone registers again under the new one. A store
+        // migrated before the table existed has nothing to clear.
+        if table_exists(transaction, "consent_keys")
+            .map_err(|error| StoreError::Backend(format!("inspect consent keys table: {error}")))?
+        {
+            transaction
+                .execute(
+                    "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer_pubkey_hex],
+                )
+                .map_err(|error| {
+                    StoreError::Backend(format!("clear re-paired consent keys: {error}"))
+                })?;
+        }
     }
     Ok(changed == 1)
 }

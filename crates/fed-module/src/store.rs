@@ -58,6 +58,10 @@ pub use cpair::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow};
 #[path = "store/sharing.rs"]
 mod sharing;
 
+#[path = "store/consent_key.rs"]
+mod consent_key;
+pub(crate) use consent_key::{pairing_id, ConsentKeyRegistration};
+
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
@@ -361,6 +365,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "rdv_pairing_ceremonies",
     "rdv_relay_attempts",
     "wan_reachability_verdicts",
+    // A phone's config-approval key belongs to one pairing on this store.
+    // An import replaces the pairings, so phones register their keys again.
+    "consent_keys",
 ];
 const AUTHORITY_TABLES: &[&str] = &[
     "account_standing",
@@ -1902,6 +1909,7 @@ source_files!(
     production: [
         "store/audit.rs",
         "store/authority.rs",
+        "store/consent_key.rs",
         "store/core.rs",
         "store/cpair.rs",
         "store/deferred.rs",

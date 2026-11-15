@@ -1721,21 +1721,32 @@ impl PeerAdmission {
             return Err("fed_admission_fenced");
         }
         let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
-        let exposed = match surface {
-            CallSurfaceKind::Tool => peer.exposes_tool(
-                module,
-                name,
-                true,
-                &static_expose,
-                org_grant_exposure.as_deref(),
-            ),
-            CallSurfaceKind::Management => peer.exposes_operation(
-                module,
-                name,
-                true,
-                &static_expose,
-                org_grant_exposure.as_deref(),
-            ),
+        // The phone consent-key operations have no exposure entry; their
+        // rule here is the live roster class. The dispatch rechecks the
+        // session's verified assertion through its bind identity.
+        let exposed = if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
+            state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class)
+                == Some(DeviceClass::Phone)
+        } else {
+            match surface {
+                CallSurfaceKind::Tool => peer.exposes_tool(
+                    module,
+                    name,
+                    true,
+                    &static_expose,
+                    org_grant_exposure.as_deref(),
+                ),
+                CallSurfaceKind::Management => peer.exposes_operation(
+                    module,
+                    name,
+                    true,
+                    &static_expose,
+                    org_grant_exposure.as_deref(),
+                ),
+            }
         };
         if !exposed {
             return Err("fed_admission_fenced");
