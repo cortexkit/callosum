@@ -23,9 +23,11 @@
 //!    to the card with `consent.report_unverified`, which reopens it so the
 //!    person can try again while time remains. Anything else is declined.
 //!
-//! The SDK does not yet let a module list extra HELLO `control_ops` or route
-//! a channel-0 REQUEST and its CANCEL to the module, so nothing here is wired
-//! to the daemon connection yet.
+//! [`ConsentHandler::serve_control_request`] is the shape the SDK's
+//! control-request hook calls. The SDK version callosum builds against does
+//! not yet let a module list extra HELLO `control_ops` or route a channel-0
+//! REQUEST and its CANCEL to the module, so nothing here is wired to the
+//! daemon connection yet.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -233,6 +235,35 @@ impl ConsentHandler {
     pub fn with_clock(mut self, clock: fn() -> u64) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// The `consent/v1` channel-0 request as the SDK's control-request hook
+    /// hands it over: the request body and a cancellation that fires on the
+    /// daemon's CANCEL or a disconnect. The daemon does not send its remaining
+    /// budget, so the card gets the daemon's whole five minutes; its CANCEL
+    /// withdraws the card as soon as it stops waiting. Returns the RESPONSE
+    /// body, or the ERROR code and message.
+    pub async fn serve_control_request(
+        &self,
+        body: Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, (&'static str, String)> {
+        let request: ConsentRequest = serde_json::from_value(body).map_err(|_| {
+            tracing::warn!(target: "consent", "a consent/v1 request could not be decoded");
+            (
+                "invalid_request",
+                "consent/v1 request could not be decoded".to_string(),
+            )
+        })?;
+        match self.handle(request, MAX_BUDGET, cancel).await {
+            ConsentReply::Response(response) => serde_json::to_value(response).map_err(|_| {
+                (
+                    "internal",
+                    "consent/v1 response could not be encoded".to_string(),
+                )
+            }),
+            ConsentReply::Error { code, message } => Err((code, message)),
+        }
     }
 
     /// Serve one request. `budget` is what remains of the daemon's wait for

@@ -612,3 +612,45 @@ async fn cingulates_samples_drive_a_refusal_and_an_expiry() {
         [expected_report]
     );
 }
+
+#[tokio::test]
+async fn the_control_request_hook_decodes_serves_and_encodes() {
+    let cingulate = FakeCingulate::new(|method, _, filing| match method {
+        "consent.request" => filed(),
+        "consent.await" => Reply::Now(Ok(answered(1, "approve", Some(statement(filing, |_| {}))))),
+        other => panic!("unexpected {other}"),
+    });
+    let request = request();
+    let reply = handler(Arc::clone(&cingulate), true)
+        .serve_control_request(
+            serde_json::to_value(&request).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let response: ConsentResponse = serde_json::from_value(reply).unwrap();
+    assert!(response.approves(&request));
+    assert_eq!(
+        cingulate.params("consent.request")[0]["expires_in_ms"],
+        json!(300_000)
+    );
+
+    let unavailable = handler(
+        FakeCingulate::new(|method, _, _| panic!("unexpected {method}")),
+        false,
+    )
+    .serve_control_request(
+        serde_json::to_value(&request).unwrap(),
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(unavailable.unwrap_err().0, "approval_surface_unavailable");
+
+    let undecodable = handler(
+        FakeCingulate::new(|method, _, _| panic!("unexpected {method}")),
+        true,
+    )
+    .serve_control_request(json!({"protocol": "consent/v1"}), CancellationToken::new())
+    .await;
+    assert_eq!(undecodable.unwrap_err().0, "invalid_request");
+}

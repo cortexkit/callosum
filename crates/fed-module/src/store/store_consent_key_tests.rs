@@ -7,9 +7,9 @@ fn key(byte: u8) -> [u8; 65] {
 }
 
 fn pair_phone(path: &Path, phone: PublicKey) {
-    rdv_cli_begin_pairing_ceremony_for_machine(&path, phone, now_unix_ms() + 30_000, None).unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(path, phone, now_unix_ms() + 30_000, None).unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_device(&path, phone, None, "phone").unwrap(),
+        rdv_cli_confirm_pairing_ceremony_for_device(path, phone, None, "phone").unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
 }
