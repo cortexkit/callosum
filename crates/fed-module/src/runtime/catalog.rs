@@ -90,10 +90,15 @@ pub(super) async fn publish_catalog_if_changed(
     shared: &Shared,
     local: LocalCatalog,
 ) -> Result<(), String> {
-    let changed = !matches!(
+    let catalog_changed = !matches!(
         &*shared.catalog_tx.borrow(),
         Some(Ok(current)) if current.generation == local.generation
     );
+    let changed = catalog_changed
+        || !matches!(
+            &*shared.catalog_tx.borrow(),
+            Some(Ok(current)) if current.phone_declarations == local.phone_declarations
+        );
     if changed {
         {
             let current = shared.catalog_tx.borrow();
@@ -120,6 +125,12 @@ pub(super) async fn publish_catalog_if_changed(
                     }
                 }
             }
+        }
+        if !catalog_changed {
+            // A retry can finish a declaration read without a new daemon
+            // generation. Its sharing projection is already installed.
+            shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+            return Ok(());
         }
         let sharing = shared.sharing.clone();
         let store = Arc::clone(&shared.store);
@@ -184,13 +195,9 @@ pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
                 ));
             }
             Err(error) if attempt < CATALOG_SEED_ATTEMPTS => {
-                if matches!(error, CatalogClientError::CatalogChanged) {
-                    tracing::debug!(target: "runtime", "startup catalog changed during declaration read; retrying");
-                } else {
-                    tracing::warn!(target: "runtime",
-                        "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
-                    );
-                }
+                tracing::warn!(target: "runtime",
+                    "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
+                );
                 sleep(CATALOG_SEED_RETRY_DELAY).await;
             }
             Err(error) => {
@@ -257,7 +264,6 @@ pub(super) async fn run_catalog_hub_loop(
                         shared.shutdown.cancel();
                         return;
                     }
-                    Err(CatalogClientError::CatalogChanged) => {}
                     Err(error) => {
                         tracing::warn!(target: "runtime", "catalog.list failed: {error}");
                     }

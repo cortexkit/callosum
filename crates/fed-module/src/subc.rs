@@ -173,7 +173,8 @@ pub struct LocalCatalog {
     pub generation: u64,
     pub modules: Vec<LocalModule>,
     pub sharing: crate::sharing::Declarations,
-    /// Observations only, published with the live catalog they were checked against.
+    /// Observations only, each carrying the registration it was checked against.
+    /// A failed refresh can retain an older observation beside a newer catalog.
     /// No exposure or admission path consumes these declarations yet.
     pub phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
 }
@@ -284,7 +285,12 @@ fn parse_phone_operations(
             .filter_map(|audience| match audience.as_str() {
                 Some("phone") => Some(PhoneAudience::Phone),
                 Some("simulator") => Some(PhoneAudience::Simulator),
-                _ => {
+                Some(audience) => {
+                    tracing::debug!(target: "subc", module = %entry.module_id, %audience,
+                        "ignoring unknown phone operation audience");
+                    None
+                }
+                None => {
                     ignored = true;
                     None
                 }
@@ -423,24 +429,35 @@ impl CatalogClient {
             let changed_digest = previous.is_none_or(|previous| {
                 previous.parsed.approved_digest != entry.approved_declarations_digest
             });
-            let raw = if changed_digest {
-                let remaining = deadline
+            let raw = if entry.approved_declarations_digest.is_none() {
+                None
+            } else if changed_digest {
+                let Some(remaining) = deadline
                     .checked_duration_since(tokio::time::Instant::now())
-                    .ok_or(CatalogClientError::Timeout)?;
-                let (filtered_generation, filtered) =
-                    self.catalog_read(Some(&entry.module_id), remaining).await?;
+                    .filter(|remaining| !remaining.is_zero())
+                else {
+                    tracing::debug!(target: "subc", module = %entry.module_id,
+                        "declaration read budget exhausted; retrying next poll");
+                    continue;
+                };
+                let filtered = match self.catalog_read(Some(&entry.module_id), remaining).await {
+                    Ok((_, filtered)) => filtered,
+                    Err(error) => {
+                        tracing::debug!(target: "subc", module = %entry.module_id, %error,
+                            "declaration read failed; retrying next poll");
+                        continue;
+                    }
+                };
                 let filtered = filtered
                     .into_iter()
                     .find(|filtered| filtered.module_id == entry.module_id);
                 let Some(filtered) = filtered.filter(|filtered| {
-                    filtered_generation == generation
-                        && filtered.approved_declarations_digest
-                            == entry.approved_declarations_digest
+                    filtered.approved_declarations_digest == entry.approved_declarations_digest
                         && filtered.incarnation == entry.incarnation
                         && filtered.spawn == entry.spawn
                 }) else {
                     tracing::debug!(target: "subc", module = %entry.module_id, "catalog changed during declaration read; retrying next poll");
-                    return Err(CatalogClientError::CatalogChanged);
+                    continue;
                 };
                 filtered
                     .approved_declarations
@@ -474,8 +491,9 @@ impl CatalogClient {
             .collect::<BTreeMap<_, _>>()
             .into();
         next.generation = Some(generation);
-        // Commit only after every filtered read succeeded, so churn cannot advance
-        // a digest or replace declarations beside a catalog we did not publish.
+        // Failed or raced reads left their old entries untouched. Plain catalog
+        // publication must continue, and the cached approved digest must not
+        // change until a matching declaration read succeeds.
         *cache = next;
         for (module, warning) in warnings {
             tracing::warn!(target: "subc", %module, "{warning}");
@@ -899,7 +917,6 @@ pub enum CatalogClientError {
     IncompatibleDaemon(String),
     Io(String),
     Timeout,
-    CatalogChanged,
     ConnectionClosed,
     Rejected(String),
     MissingCapability(String),
@@ -912,7 +929,6 @@ impl std::fmt::Display for CatalogClientError {
             Self::IncompatibleDaemon(e) => write!(f, "incompatible catalog daemon: {e}"),
             Self::Io(e) => write!(f, "catalog io: {e}"),
             Self::Timeout => f.write_str("catalog.list timed out"),
-            Self::CatalogChanged => f.write_str("catalog changed during declaration read"),
             Self::ConnectionClosed => f.write_str("catalog connection closed"),
             Self::Rejected(e) => write!(f, "catalog.list rejected: {e}"),
             Self::MissingCapability(capability) => {
@@ -3688,7 +3704,7 @@ pub(crate) mod scripted_daemon {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[tokio::test]
     async fn federated_scope_probe_uses_server_describe_and_preserves_legacy_absence() {
         use super::*;
@@ -4664,8 +4680,9 @@ mod tests {
             {"surface": "tool", "name": "read", "audience": ["future", "phone"]},
             {"surface": "management", "name": "usage.get", "audience": ["computer"]}
         ]}));
-        let (operations, _) =
+        let (operations, warning) =
             parse_phone_operations(&phone_declaration_entry(), Some(&declaration));
+        assert_eq!(warning, None, "unknown audiences are an extension point");
         assert_eq!(
             operations,
             BTreeMap::from([(
@@ -4751,6 +4768,26 @@ mod tests {
         tokio::task::JoinHandle<()>,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        let (client, server, reads, _) = phone_catalog_script_modules(
+            responses
+                .into_iter()
+                .map(|(module, generation, entry)| {
+                    (module, generation, vec![entry], Duration::ZERO)
+                })
+                .collect(),
+        )
+        .await;
+        (client, server, reads)
+    }
+
+    pub(crate) async fn phone_catalog_script_modules(
+        responses: Vec<(Option<&str>, u64, Vec<CatalogEntry>, Duration)>,
+    ) -> (
+        CatalogClient,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = CatalogClient::new(Path::new("unused-connector"));
         *client.stream.lock().await = Some(
@@ -4760,13 +4797,17 @@ mod tests {
         );
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = Arc::clone(&reads);
+        let plain_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let plain_count = Arc::clone(&plain_reads);
         let responses: Vec<_> = responses
             .into_iter()
-            .map(|(module, generation, entry)| (module.map(str::to_owned), generation, entry))
+            .map(|(module, generation, entries, delay)| {
+                (module.map(str::to_owned), generation, entries, delay)
+            })
             .collect();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            for (module_id, generation, entry) in responses {
+            for (module_id, generation, entries, delay) in responses {
                 let request = timeout(Duration::from_secs(30), read_frame(&mut stream))
                     .await
                     .unwrap()
@@ -4776,16 +4817,24 @@ mod tests {
                 assert_eq!(body, json!({"op": "catalog.list", "module_id": module_id}));
                 if module_id.is_some() {
                     count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    plain_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
                 let reply = Frame::build(FrameType::Response, Flags::new(false, Priority::Passive, false), 0, 0, request.header.corr,
-                    serde_json::to_vec(&json!({"op": "catalog.list", "generation": generation, "modules": [entry], "subc_ops": []})).unwrap()).unwrap();
-                write_frame(&mut stream, &reply).await.unwrap();
+                    serde_json::to_vec(&json!({"op": "catalog.list", "generation": generation, "modules": entries, "subc_ops": []})).unwrap()).unwrap();
+                let written = write_frame(&mut stream, &reply).await;
+                if delay.is_zero() {
+                    written.unwrap();
+                }
             }
         });
-        (client, server, reads)
+        (client, server, reads, plain_reads)
     }
 
-    fn phone_catalog_entry(digest: &str) -> CatalogEntry {
+    pub(crate) fn phone_catalog_entry(digest: &str) -> CatalogEntry {
         let mut entry = phone_declaration_entry();
         entry.first_party = Some(true);
         entry.incarnation = Some("daemon-incarnation".into());
@@ -4794,7 +4843,7 @@ mod tests {
         entry
     }
 
-    fn phone_catalog_filtered(mut entry: CatalogEntry) -> CatalogEntry {
+    pub(crate) fn phone_catalog_filtered(mut entry: CatalogEntry) -> CatalogEntry {
         entry.requested_declarations = Some(BTreeMap::from([(
             "custom-callosum".into(),
             phone_declaration(json!({
@@ -4858,7 +4907,7 @@ mod tests {
 
     #[tokio::test]
     async fn phone_declaration_race_keeps_cache_and_retries_unread_digest() {
-        for race in ["generation", "digest", "incarnation", "spawn"] {
+        for race in ["digest", "incarnation", "spawn"] {
             let first = phone_catalog_entry("first");
             let second = phone_catalog_entry("second");
             let mut raced = phone_catalog_filtered(second.clone());
@@ -4872,23 +4921,29 @@ mod tests {
                 (None, 1, first.clone()),
                 (Some("quota"), 1, phone_catalog_filtered(first)),
                 (None, 2, second.clone()),
-                (
-                    Some("quota"),
-                    if race == "generation" { 3 } else { 2 },
-                    raced,
-                ),
+                (Some("quota"), 3, raced),
                 (None, 2, second.clone()),
                 (Some("quota"), 2, phone_catalog_filtered(second)),
             ])
             .await;
             let initial = client.list_for_provider("custom-callosum").await.unwrap();
-            assert!(
-                client.list_for_provider("custom-callosum").await.is_err(),
+            let initial_raw = client.phone_declarations.lock().await.modules["quota"]
+                .raw
+                .clone();
+            let raced = client.list_for_provider("custom-callosum").await.unwrap();
+            assert_eq!(raced.generation, 2);
+            assert_eq!(raced.modules.len(), 1);
+            assert_eq!(
+                raced.phone_declarations, initial.phone_declarations,
                 "{race}"
             );
             assert_eq!(
                 client.phone_declarations.lock().await.modules["quota"].parsed,
                 initial.phone_declarations["quota"]
+            );
+            assert_eq!(
+                client.phone_declarations.lock().await.modules["quota"].raw,
+                initial_raw
             );
             let retried = client.list_for_provider("custom-callosum").await.unwrap();
             assert_eq!(
@@ -4900,6 +4955,129 @@ mod tests {
             assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 3);
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn phone_declaration_none_digest_never_reads_and_clears_previous() {
+        let mut absent = phone_catalog_entry("unused");
+        absent.approved_declarations_digest = None;
+        absent.requested_declarations_digest = Some("requested-only".into());
+        let present = phone_catalog_entry("approved");
+        let (client, server, reads) = phone_catalog_script(vec![
+            (None, 1, absent.clone()),
+            (None, 2, present.clone()),
+            (Some("quota"), 2, phone_catalog_filtered(present)),
+            (None, 3, absent),
+        ])
+        .await;
+        let empty = client.list_for_provider("custom-callosum").await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(empty.phone_declarations["quota"].operations.is_empty());
+        assert_eq!(empty.phone_declarations["quota"].approved_digest, None);
+        assert_eq!(empty.phone_declarations["quota"].spawn, Some(7));
+        let declared = client.list_for_provider("custom-callosum").await.unwrap();
+        assert!(!declared.phone_declarations["quota"].operations.is_empty());
+        let cleared = client.list_for_provider("custom-callosum").await.unwrap();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(cleared.generation, 3);
+        assert_eq!(cleared.phone_declarations, empty.phone_declarations);
+        assert!(client.phone_declarations.lock().await.modules["quota"]
+            .raw
+            .is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn phone_declaration_budget_expiry_preserves_entries_and_plain_catalog() {
+        // Socket readiness uses real I/O. Keep the executor runnable so its
+        // paused clock cannot jump to a timeout before a reply reaches it.
+        let keep_awake = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        let initial: Vec<_> = ["first", "slow", "later"]
+            .into_iter()
+            .map(|id| {
+                let mut entry = phone_catalog_entry("old");
+                entry.module_id = id.into();
+                entry
+            })
+            .collect();
+        let mut changed = initial.clone();
+        for entry in &mut changed[1..] {
+            entry.approved_declarations_digest = Some("new".into());
+            entry.spawn = Some(9);
+        }
+        let mut new = phone_catalog_entry("new");
+        new.module_id = "new-module".into();
+        changed.push(new);
+        let mut responses = vec![(None, 1, initial.clone(), Duration::ZERO)];
+        for entry in &initial {
+            responses.push((
+                Some(entry.module_id.as_str()),
+                1,
+                vec![phone_catalog_filtered(entry.clone())],
+                Duration::ZERO,
+            ));
+        }
+        responses.push((None, 2, changed.clone(), Duration::ZERO));
+        responses.push((
+            Some("slow"),
+            2,
+            vec![phone_catalog_filtered(changed[1].clone())],
+            Duration::from_secs(1),
+        ));
+        let (client, server, reads, _) = phone_catalog_script_modules(responses).await;
+        let client = Arc::new(client);
+        let before = client.list_for_provider("custom-callosum").await.unwrap();
+        assert_eq!(before.phone_declarations.len(), 3);
+        let before_raw: Vec<_> = client
+            .phone_declarations
+            .lock()
+            .await
+            .modules
+            .values()
+            .map(|cached| cached.raw.clone())
+            .collect();
+        let started = tokio::time::Instant::now();
+        let polling = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .list_for_provider_with_timeout("custom-callosum", Duration::from_millis(50))
+                    .await
+            }
+        });
+        let hang_guard = std::time::Instant::now();
+        while reads.load(std::sync::atomic::Ordering::Relaxed) != 4 {
+            assert!(
+                hang_guard.elapsed() < Duration::from_secs(30),
+                "filtered read never arrived"
+            );
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        let after = polling.await.unwrap().unwrap();
+        keep_awake.abort();
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert_eq!(after.generation, 2);
+        assert_eq!(after.modules.len(), 4);
+        assert_eq!(after.phone_declarations, before.phone_declarations);
+        assert!(!after.phone_declarations.contains_key("new-module"));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(
+            client
+                .phone_declarations
+                .lock()
+                .await
+                .modules
+                .values()
+                .map(|cached| cached.raw.clone())
+                .collect::<Vec<_>>(),
+            before_raw
+        );
+        server.await.unwrap();
     }
 
     fn tool_role() -> ProviderRole {
