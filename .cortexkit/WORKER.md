@@ -31,7 +31,10 @@ needs no question. Everything under "Ask first" does.
    (`cargo test --locked -p fed-module --lib <filter>`). Never run a whole crate
    suite, `scripts/quick-check.sh` or `scripts/local-gates.sh`: the head runs the
    full suite once over a merged batch. If a filtered run takes longer than about
-   15 minutes, the filter is too broad.
+   15 minutes, the filter is too broad. One exception: a change to a `subc-*`
+   crate version changes what the test rigs' scripted daemons must answer, so
+   after it run `cargo test --locked -p fed-module --lib` once in full, under an
+   outer `timeout 1200`, and report the result.
 3. **A failure that looks unrelated:** rerun that one test by name, and on the base
    commit if you need to show it predates you. Never rerun a suite to check.
 4. **For a bug fix, show the new test failing once without the fix.** Say how.
