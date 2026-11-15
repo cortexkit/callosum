@@ -1,4 +1,5 @@
 
+
     #[cfg(test)]
     use super::*;
     #[cfg(test)]
@@ -21,6 +22,7 @@
     #[derive(Default)]
     struct ScriptVault {
         replies: Mutex<VecDeque<Reply>>,
+        optional_keys: Mutex<std::collections::BTreeMap<String, (String, u64)>>,
         calls: Mutex<Vec<String>>,
         watches: Mutex<VecDeque<Result<ScriptWatch, String>>>,
         subscribes: AtomicUsize,
@@ -66,8 +68,21 @@
             assert_eq!(module, "claustrum");
             assert_eq!(deadline, crate::subc::VAULT_CALL_DEADLINE);
             let request: Value = serde_json::from_slice(&body).unwrap();
-            if request["params"]["credential_id"] == crate::subc::VAULT_TRANSFER_CREDENTIAL_ID {
-                return Err("transfer key is absent in this signing-key fixture".into());
+            if request["params"]["credential_id"]
+                .as_str()
+                .is_some_and(|id| id != crate::subc::MSGSIG_CREDENTIAL_ID)
+            {
+                let keys = self.optional_keys.lock().unwrap();
+                let id = request["params"]["credential_id"].as_str().unwrap();
+                let result = match keys.get(id) {
+                    Some((public, version)) => match request["method"].as_str().unwrap() {
+                        "credential.status" => json!({"record_version": version}),
+                        "credential.public_key" => json!({"public_key_hex": public}),
+                        other => panic!("unexpected optional-key method: {other}"),
+                    },
+                    None => json!({"last_error_code": "not_found"}),
+                };
+                return Ok(serde_json::to_vec(&json!({"result": result})).unwrap());
             }
             let method = request["method"].as_str().unwrap();
             assert_eq!(
@@ -188,6 +203,55 @@
         });
         (source, shutdown, task)
     }
+    #[cfg(test)]
+    #[tokio::test(start_paused = true)]
+    async fn fleet_keys_follow_watch_refresh_and_absence_is_silent() {
+        let vault = Arc::new(ScriptVault::default());
+        for _ in 0..4 {
+            vault.full_read("abcd", 7);
+        }
+        let (tx, _, _) = vault.watch(VaultWatchEnd::Closed);
+        let (source, shutdown, task) = start(vault.clone());
+        settle().await;
+        tx.send(bytes(1, "epoch", "view", "initial")).await.unwrap();
+        settle().await;
+        assert_eq!(source.current(), Some(record("abcd", 7)));
+        {
+            let mut keys = vault.optional_keys.lock().unwrap();
+            keys.insert(
+                crate::subc::FLEET_EPOCH_WRAP_CREDENTIAL_ID.into(),
+                ("0011".into(), 11),
+            );
+            keys.insert(
+                crate::subc::FLEET_RECORD_CREDENTIAL_ID.into(),
+                ("2233".into(), 13),
+            );
+        }
+        tx.send(bytes(2, "epoch", "view", "fleet-minted"))
+            .await
+            .unwrap();
+        settle().await;
+        let current = source.current().unwrap();
+        assert_eq!(
+            current.get(FLEET_EPOCH_WRAP_KIND),
+            Some(&fed_core::frame::VersionedKey::new("0011", 11))
+        );
+        assert_eq!(
+            current.get(FLEET_RECORD_KIND),
+            Some(&fed_core::frame::VersionedKey::new("2233", 13))
+        );
+        vault.optional_keys.lock().unwrap().clear();
+        tx.send(bytes(3, "epoch", "view", "fleet-absent"))
+            .await
+            .unwrap();
+        settle().await;
+        assert_eq!(source.current(), Some(record("abcd", 7)));
+        assert_eq!(*source.last_epoch_wrap_failure.lock().unwrap(), None);
+        assert_eq!(*source.last_fleet_record_failure.lock().unwrap(), None);
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
     #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn moved_held_keys_view_reads_once_and_announces_new_key() {

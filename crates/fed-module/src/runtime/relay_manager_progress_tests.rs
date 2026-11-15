@@ -1079,6 +1079,8 @@ mod relay_manager_progress {
         struct Vault {
             msgsig: StdMutex<Option<(String, u64)>>,
             transfer: StdMutex<Option<(String, u64)>>,
+            epoch_wrap: StdMutex<Option<(String, u64)>>,
+            fleet_record: StdMutex<Option<(String, u64)>>,
             transfer_failure: StdMutex<Option<String>>,
         }
 
@@ -1113,6 +1115,12 @@ mod relay_manager_progress {
                             return Err(reason);
                         }
                         self.transfer.lock().unwrap().clone()
+                    }
+                    crate::subc::FLEET_EPOCH_WRAP_CREDENTIAL_ID => {
+                        self.epoch_wrap.lock().unwrap().clone()
+                    }
+                    crate::subc::FLEET_RECORD_CREDENTIAL_ID => {
+                        self.fleet_record.lock().unwrap().clone()
                     }
                     other => panic!("unexpected credential {other}"),
                 };
@@ -1319,6 +1327,39 @@ mod relay_manager_progress {
                 FedHeader::Catalog { .. }
             ));
             finish(live.fixture, live.task).await;
+        }
+
+        #[tokio::test]
+        async fn fleet_key_changes_rotate_computers_and_reannounce_each_kind() {
+            for kind in [FLEET_EPOCH_WRAP_KIND, FLEET_RECORD_KIND] {
+                let vault = Vault::serving(("abcd", 7));
+                let mut live = live_session(DeviceClass::Computer, &vault).await;
+                assert_eq!(live.announced, Some(record(&[(MSGSIG_KIND, "abcd", 7)])));
+                let key = if kind == FLEET_EPOCH_WRAP_KIND {
+                    &vault.epoch_wrap
+                } else {
+                    &vault.fleet_record
+                };
+                for (public, version) in [("0011", 3), ("2233", 4)] {
+                    *key.lock().unwrap() = Some((public.into(), version));
+                    live.source.refresh(&vault).await;
+                    match next_frame(&mut live.wire).await.header {
+                        FedHeader::Bye { code, .. } => assert_eq!(code, FED_REKEY_NEEDED_BYE),
+                        other => panic!("expected rotation for {kind}, got {other:?}"),
+                    }
+                    let (mut successor, announced) = connect(&live.fixture).await;
+                    assert_eq!(
+                        announced,
+                        Some(record(&[(MSGSIG_KIND, "abcd", 7), (kind, public, version)]))
+                    );
+                    assert!(matches!(
+                        next_frame(&mut successor).await.header,
+                        FedHeader::Catalog { .. }
+                    ));
+                    live.wire = successor;
+                }
+                finish(live.fixture, live.task).await;
+            }
         }
 
         /// A periodic re-read that finds the same record is not a change: no

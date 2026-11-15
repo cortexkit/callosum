@@ -1619,6 +1619,8 @@ pub struct LearnedFacts {
     /// The peer has announced an id other than the bound one.
     pub name_withheld: bool,
     pub key_record: Option<KeyRecord>,
+    pub device_class: Option<DeviceClass>,
+    pub pairing_id: String,
     /// The durable row is `effective_verified()`.
     pub row_verified: bool,
     pub row_tombstoned: bool,

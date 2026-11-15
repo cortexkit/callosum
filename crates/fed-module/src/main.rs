@@ -2188,26 +2188,37 @@ fn handle_local_peer_keys_read(
     )
 }
 
-/// `{"peers":[{fingerprint, machine_id?, key_record?, registry_platform?}]}`, where `key_record`
+/// `{"peers":[{fingerprint, machine_id?, key_record?, registry_platform?, class?, pairing_id?}]}`, where `key_record`
 /// is `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`, each kind with
 /// its own version. A field is omitted when the
 /// accessor serves none for that peer, never sent empty.
 fn peer_keys_response(peers: &[PeerKeys], caller: Option<&subc_protocol::Principal>) -> Value {
+    const VAULT_ONLY_KINDS: &[&str] = &[
+        fed_module::runtime::VAULT_TRANSFER_KIND,
+        fed_module::runtime::FLEET_EPOCH_WRAP_KIND,
+    ];
     let vault = matches!(caller, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "claustrum");
     let peers: Vec<Value> = peers
         .iter()
         .map(|peer| {
             let mut entry = serde_json::json!({ "fingerprint": peer.public_key.fingerprint() });
+            if vault {
+                let class = peer.device_class.map_or("unknown", |class| class.as_str());
+                entry["class"] = Value::String(class.to_string());
+                entry["pairing_id"] = Value::String(peer.pairing_id.clone());
+            }
             if let Some(machine_id) = &peer.machine_id {
                 entry["machine_id"] = Value::String(machine_id.clone());
             }
             if let Some(record) = &peer.key_record {
                 let mut record = record.to_wire();
                 if !vault {
-                    record["keys"]
+                    let keys = record["keys"]
                         .as_object_mut()
-                        .expect("key record keys are an object")
-                        .remove("vault_transfer_x25519");
+                        .expect("key record keys are an object");
+                    for kind in VAULT_ONLY_KINDS {
+                        keys.remove(*kind);
+                    }
                 }
                 if record["keys"]
                     .as_object()
@@ -3831,12 +3842,16 @@ mod tests {
             &[
                 PeerKeys {
                     public_key: with_keys,
+                    device_class: None,
+                    pairing_id: "test-incarnation:1".into(),
                     machine_id: None,
                     key_record: Some(record),
                     registry_platform: None,
                 },
                 PeerKeys {
                     public_key: name_only,
+                    device_class: None,
+                    pairing_id: "test-incarnation:2".into(),
                     machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
                     key_record: None,
                     registry_platform: None,
@@ -3867,6 +3882,8 @@ mod tests {
         use fed_core::frame::{KeyRecord, VersionedKey};
         let peers = [PeerKeys {
             public_key: DeviceKeypair::generate().unwrap().public(),
+            device_class: Some(fed_module::roster::DeviceClass::Computer),
+            pairing_id: "test-incarnation:1".into(),
             machine_id: None,
             registry_platform: None,
             key_record: Some(
@@ -3874,6 +3891,10 @@ mod tests {
                     ("vault_transfer_x25519".into(), VersionedKey::new("aa01", 3)),
                     ("msgsig_ed25519".into(), VersionedKey::new("bb02", 5)),
                     ("future_kind".into(), VersionedKey::new("cc03", 7)),
+                    (
+                        "fleet_epoch_wrap_x25519".into(),
+                        VersionedKey::new("dd04", 9),
+                    ),
                 ])
                 .unwrap(),
             ),
@@ -3898,17 +3919,68 @@ mod tests {
             assert_eq!(keys["future_kind"], json!({"pub":"cc03","version":"7"}));
             let is_vault = matches!(caller, Some(subc_protocol::Principal::Reserved { ref module_id }) if module_id == "claustrum");
             assert_eq!(keys.get("vault_transfer_x25519").is_some(), is_vault);
+            assert_eq!(keys.get("fleet_epoch_wrap_x25519").is_some(), is_vault);
+            assert_eq!(response["peers"][0].get("class").is_some(), is_vault);
+            assert_eq!(response["peers"][0].get("pairing_id").is_some(), is_vault);
+            if is_vault {
+                assert_eq!(response["peers"][0]["class"], "computer");
+                assert_eq!(response["peers"][0]["pairing_id"], "test-incarnation:1");
+            }
         }
-        let only_transfer = [PeerKeys {
-            key_record: Some(
-                KeyRecord::new([("vault_transfer_x25519".into(), VersionedKey::new("aa01", 3))])
+        for kind in ["vault_transfer_x25519", "fleet_epoch_wrap_x25519"] {
+            let only_vault_key = [PeerKeys {
+                key_record: Some(
+                    KeyRecord::new([(kind.into(), VersionedKey::new("aa01", 3))]).unwrap(),
+                ),
+                ..peers[0].clone()
+            }];
+            assert!(peer_keys_response(&only_vault_key, None)["peers"][0]
+                .get("key_record")
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn peer_keys_response_pairing_classes_and_public_fleet_record_key() {
+        use fed_module::roster::DeviceClass;
+        let vault = subc_protocol::Principal::Reserved {
+            module_id: "claustrum".into(),
+        };
+        for (device_class, class) in [
+            (None, "unknown"),
+            (Some(DeviceClass::Phone), "phone"),
+            (Some(DeviceClass::Sim), "sim"),
+            (Some(DeviceClass::Computer), "computer"),
+        ] {
+            let peers = [PeerKeys {
+                public_key: DeviceKeypair::generate().unwrap().public(),
+                device_class,
+                pairing_id: "test-incarnation:17".into(),
+                machine_id: None,
+                registry_platform: None,
+                key_record: Some(
+                    fed_core::frame::KeyRecord::new([(
+                        "fleet_record_ed25519".into(),
+                        fed_core::frame::VersionedKey::new("aabb", 13),
+                    )])
                     .unwrap(),
-            ),
-            ..peers[0].clone()
-        }];
-        assert!(peer_keys_response(&only_transfer, None)["peers"][0]
-            .get("key_record")
-            .is_none());
+                ),
+            }];
+            let response = peer_keys_response(&peers, Some(&vault));
+            assert_eq!(response["peers"][0]["class"], class);
+            assert_eq!(response["peers"][0]["pairing_id"], "test-incarnation:17");
+            let ordinary = peer_keys_response(&peers, None);
+            assert!(ordinary["peers"][0].get("class").is_none());
+            assert!(ordinary["peers"][0].get("pairing_id").is_none());
+            assert_eq!(
+                ordinary["peers"][0]["key_record"],
+                response["peers"][0]["key_record"]
+            );
+            assert_eq!(
+                ordinary["peers"][0]["key_record"]["keys"]["fleet_record_ed25519"],
+                json!({"pub":"aabb","version":"13"})
+            );
+        }
     }
 
     #[test]
@@ -3918,6 +3990,8 @@ mod tests {
             let response = peer_keys_response(
                 &[PeerKeys {
                     public_key: peer,
+                    device_class: None,
+                    pairing_id: "test-incarnation:1".into(),
                     machine_id: None,
                     key_record: None,
                     registry_platform: platform.map(str::to_string),

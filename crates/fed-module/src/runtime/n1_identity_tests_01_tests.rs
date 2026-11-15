@@ -313,6 +313,8 @@
             node.runtime.peer_keys_read(),
             vec![PeerKeys {
                 public_key: peer,
+                device_class: None,
+                pairing_id: format!("{}:1", node.shared.store.incarnation()),
                 machine_id: None,
                 key_record: None,
                 registry_platform: Some("ios".to_string()),
@@ -505,6 +507,8 @@
             node.runtime.peer_keys(remote.public()),
             Some(PeerKeys {
                 public_key: remote.public(),
+                device_class: None,
+                pairing_id: format!("{}:1", node.shared.store.incarnation()),
                 machine_id: Some(ID_X.to_string()),
                 key_record: None,
                 registry_platform: None,
@@ -1046,6 +1050,8 @@
     struct FakeVault {
         key: std::sync::Mutex<Option<(String, serde_json::Value)>>,
         transfer: std::sync::Mutex<Option<(String, serde_json::Value)>>,
+        epoch_wrap: std::sync::Mutex<Option<(String, serde_json::Value)>>,
+        fleet_record: std::sync::Mutex<Option<(String, serde_json::Value)>>,
     }
     #[cfg(test)]
     impl FakeVault {
@@ -1053,6 +1059,8 @@
             Self {
                 key: std::sync::Mutex::new(Some((public.to_string(), version))),
                 transfer: std::sync::Mutex::new(None),
+                epoch_wrap: std::sync::Mutex::new(None),
+                fleet_record: std::sync::Mutex::new(None),
             }
         }
 
@@ -1075,6 +1083,8 @@
             let key = match credential_id {
                 "signing:msgsig" => &self.key,
                 "kem:vault-transfer:1" => &self.transfer,
+                "kem:fleet-epoch-wrap:1" => &self.epoch_wrap,
+                "signing:fleet-record:1" => &self.fleet_record,
                 other => panic!("unexpected credential {other}"),
             };
             let Some((public, version)) = key.lock().unwrap().clone() else {
@@ -1107,6 +1117,123 @@
         )])
         .unwrap()
     }
+    #[cfg(test)]
+    #[tokio::test]
+    async fn fleet_keys_are_announced_stored_and_omitted_independently() {
+        let peer = DeviceKeypair::generate().unwrap();
+        let mut node = node("fleet-keys", Some(ID_LOCAL), &[(peer.public(), None)]);
+        let source = Arc::new(VaultOwnKeyRecord::default());
+        node.shared.health.set_own_key_record_source(source.clone());
+        let manager = node.manager_for(peer.public());
+        let vault = FakeVault::serving("abcd", serde_json::json!(7));
+        *vault.transfer.lock().unwrap() = Some(("0011".into(), serde_json::json!(3)));
+        for (wrap, signing) in [
+            (Some(11), Some(13)),
+            (Some(12), Some(13)),
+            (None, Some(14)),
+            (None, None),
+        ] {
+            *vault.epoch_wrap.lock().unwrap() = wrap.map(|v| ("2233".into(), serde_json::json!(v)));
+            *vault.fleet_record.lock().unwrap() =
+                signing.map(|v| ("4455".into(), serde_json::json!(v)));
+            source.refresh(&vault).await;
+            let mut expected = vec![
+                (MSGSIG_KIND.to_string(), VersionedKey::new("abcd", 7)),
+                (
+                    VAULT_TRANSFER_KIND.to_string(),
+                    VersionedKey::new("0011", 3),
+                ),
+            ];
+            if let Some(version) = wrap {
+                expected.push((
+                    FLEET_EPOCH_WRAP_KIND.to_string(),
+                    VersionedKey::new("2233", version),
+                ));
+            }
+            if let Some(version) = signing {
+                expected.push((
+                    FLEET_RECORD_KIND.to_string(),
+                    VersionedKey::new("4455", version),
+                ));
+            }
+            let expected = KeyRecord::new(expected).unwrap();
+            assert_eq!(source.current(), Some(expected.clone()));
+            let (prepared, heard) = session(
+                &manager,
+                &node.keypair,
+                &peer,
+                RemoteHello::Announce(announce(None, Some(expected.clone()), None)),
+            )
+            .await;
+            assert!(prepared);
+            assert_eq!(
+                heard.unwrap().unwrap().peer_announcement.key_record,
+                Some(expected)
+            );
+        }
+        let stored = node
+            .runtime
+            .peer_keys(peer.public())
+            .unwrap()
+            .key_record
+            .unwrap();
+        assert_eq!(
+            stored.get(FLEET_EPOCH_WRAP_KIND),
+            Some(&VersionedKey::new("2233", 12))
+        );
+        assert_eq!(
+            stored.get(FLEET_RECORD_KIND),
+            Some(&VersionedKey::new("4455", 14))
+        );
+        node.stop();
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn peer_keys_pairing_identity_and_keys_share_the_store_snapshot() {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let node = node("pairing-snapshot", None, &[(peer, None)]);
+        let store = &node.shared.store;
+        store
+            .record_session_facts(
+                peer,
+                1,
+                &announce(None, Some(record(1, "aabb")), None),
+                unix_now_ms(),
+            )
+            .unwrap();
+        let before = serve_peer_keys_with(store, peer, &node.admission(peer), || {
+            pair(&node.root, peer, None);
+            let entry = store.roster_entry(peer).unwrap().unwrap();
+            crate::store::roster_cli_set_class(
+                &store_path(&node.root),
+                peer,
+                entry.roster_version,
+                None,
+                "phone",
+            )
+            .unwrap();
+            store
+                .record_session_facts(
+                    peer,
+                    2,
+                    &announce(None, Some(record(2, "ccdd")), None),
+                    unix_now_ms(),
+                )
+                .unwrap();
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(before.device_class, None);
+        assert_eq!(before.pairing_id, format!("{}:1", store.incarnation()));
+        assert_eq!(before.key_record, Some(record(1, "aabb")));
+        let after = node.runtime.peer_keys(peer).unwrap();
+        assert_eq!(after.device_class, Some(DeviceClass::Phone));
+        assert_eq!(after.pairing_id, format!("{}:2", store.incarnation()));
+        assert_eq!(after.key_record, Some(record(2, "ccdd")));
+        node.stop();
+    }
+
     #[cfg(test)]
     #[tokio::test]
     async fn own_transfer_key_is_announced_rotated_and_omitted_independently() {
@@ -1312,6 +1439,8 @@
             node.runtime.peer_keys(peer),
             Some(PeerKeys {
                 public_key: peer,
+                device_class: None,
+                pairing_id: format!("{}:{captured}", node.shared.store.incarnation()),
                 machine_id: Some(ID_X.to_string()),
                 key_record: Some(record(1, "b2b2")),
                 registry_platform: None,
@@ -1456,12 +1585,16 @@
 
         let expect_b = PeerKeys {
             public_key: key_b.public(),
+            device_class: None,
+            pairing_id: format!("{}:1", node_a.shared.store.incarnation()),
             machine_id: Some(ID_B.to_string()),
             key_record: Some(record_b),
             registry_platform: None,
         };
         let expect_a = PeerKeys {
             public_key: key_a.public(),
+            device_class: None,
+            pairing_id: format!("{}:1", node_b.shared.store.incarnation()),
             machine_id: Some(ID_A.to_string()),
             key_record: Some(record_a),
             registry_platform: None,

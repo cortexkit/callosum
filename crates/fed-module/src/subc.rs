@@ -2537,6 +2537,8 @@ pub const VAULT_MODULE_ID: &str = "claustrum";
 /// no host part: each machine has its own vault.
 pub const MSGSIG_CREDENTIAL_ID: &str = "signing:msgsig";
 pub const VAULT_TRANSFER_CREDENTIAL_ID: &str = "kem:vault-transfer:1";
+pub const FLEET_EPOCH_WRAP_CREDENTIAL_ID: &str = "kem:fleet-epoch-wrap:1";
+pub const FLEET_RECORD_CREDENTIAL_ID: &str = "signing:fleet-record:1";
 /// How long one vault operation may take before the read gives up.
 pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 

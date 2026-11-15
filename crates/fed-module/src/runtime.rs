@@ -421,6 +421,8 @@ pub struct NoOwnKeyRecord;
 /// Public key kinds announced from this machine's vault.
 pub const MSGSIG_KIND: &str = "msgsig_ed25519";
 pub const VAULT_TRANSFER_KIND: &str = "vault_transfer_x25519";
+pub const FLEET_EPOCH_WRAP_KIND: &str = "fleet_epoch_wrap_x25519";
+pub const FLEET_RECORD_KIND: &str = "fleet_record_ed25519";
 
 /// How often this machine re-reads its own keys when a watch is unavailable.
 ///
@@ -428,7 +430,7 @@ pub const VAULT_TRANSFER_KIND: &str = "vault_transfer_x25519";
 /// rides the hello, so a refresh faster than sessions are established buys
 /// nothing; slower would leave new sessions announcing a rotated-out key for
 /// longer than an operator waiting on a rotation expects. One minute bounds
-/// that window, and each refresh costs three small local calls that read
+/// that window, and each kind costs three small local calls that read
 /// metadata and a public key, never a secret.
 pub const OWN_KEY_RECORD_REFRESH: Duration = Duration::from_secs(60);
 
@@ -447,6 +449,8 @@ pub struct VaultOwnKeyRecord {
     /// The same for the `vault_transfer_x25519` read. A transfer key that does
     /// not exist yet is not a failure and is never recorded here.
     last_transfer_failure: std::sync::Mutex<Option<String>>,
+    last_epoch_wrap_failure: std::sync::Mutex<Option<String>>,
+    last_fleet_record_failure: std::sync::Mutex<Option<String>>,
     /// The sessions told when the record changes, so a peer learns of the
     /// change without waiting for its next ordinary reconnect.
     sessions: Arc<OwnRecordSessions>,
@@ -621,6 +625,9 @@ struct CatalogReservation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerKeys {
     pub public_key: PublicKey,
+    /// Pairing identity read in the same store snapshot as the key record.
+    pub device_class: Option<DeviceClass>,
+    pub pairing_id: String,
     /// The machine id bound at pairing, unless the peer has contradicted it.
     pub machine_id: Option<String>,
     pub key_record: Option<KeyRecord>,

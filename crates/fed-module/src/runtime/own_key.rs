@@ -35,7 +35,31 @@ impl VaultOwnKeyRecord {
     /// or one never announced before: see [`Self::takes_new_keys`]. A re-read
     /// that returns the same record does neither.
     pub async fn refresh(&self, vault: &dyn crate::subc::LocalManagementCall) {
-        let transfer = self.read_transfer_key(vault).await;
+        let mut optional_keys = Vec::new();
+        for (kind, credential_id, last_failure) in [
+            (
+                VAULT_TRANSFER_KIND,
+                crate::subc::VAULT_TRANSFER_CREDENTIAL_ID,
+                &self.last_transfer_failure,
+            ),
+            (
+                FLEET_EPOCH_WRAP_KIND,
+                crate::subc::FLEET_EPOCH_WRAP_CREDENTIAL_ID,
+                &self.last_epoch_wrap_failure,
+            ),
+            (
+                FLEET_RECORD_KIND,
+                crate::subc::FLEET_RECORD_CREDENTIAL_ID,
+                &self.last_fleet_record_failure,
+            ),
+        ] {
+            if let Some(entry) = self
+                .read_optional_key(vault, kind, credential_id, last_failure)
+                .await
+            {
+                optional_keys.push(entry);
+            }
+        }
         let read = crate::subc::read_own_msgsig_key(vault)
             .await
             .and_then(|(public, version)| {
@@ -44,7 +68,7 @@ impl VaultOwnKeyRecord {
                         MSGSIG_KIND.to_string(),
                         fed_core::frame::VersionedKey::new(public, version),
                     ))
-                    .chain(transfer.clone()),
+                    .chain(optional_keys.clone()),
                 )
                 .map_err(|error| format!("the vault's {MSGSIG_KIND} key is out of bounds: {error}"))
             });
@@ -72,7 +96,7 @@ impl VaultOwnKeyRecord {
                 (previous, Some(record))
             }
             Err(reason) => {
-                let now = KeyRecord::new(transfer).ok();
+                let now = KeyRecord::new(optional_keys).ok();
                 let previous =
                     std::mem::replace(&mut *crate::lock_poison::write(&self.current), now.clone());
                 if last_failure.as_deref() != Some(reason.as_str()) {
@@ -120,22 +144,22 @@ impl VaultOwnKeyRecord {
         new
     }
 
-    /// This machine's `vault_transfer_x25519` key as a record entry, or
-    /// `None` when it can't be announced. A key the vault does not hold is
-    /// the normal state of a machine that has not set up vault transfer, so
-    /// it is silent; any other failure is logged at WARN once per reason.
-    async fn read_transfer_key(
+    /// A vault key as a record entry, or `None` when it can't be announced.
+    /// The vault may not have minted an optional key yet, so absence is
+    /// silent; any other failure is logged at WARN once per kind and reason.
+    async fn read_optional_key(
         &self,
         vault: &dyn crate::subc::LocalManagementCall,
+        kind: &str,
+        credential_id: &str,
+        last_failure: &std::sync::Mutex<Option<String>>,
     ) -> Option<(String, fed_core::frame::VersionedKey)> {
         use crate::subc::OwnKeyReadError;
-        let read =
-            crate::subc::read_own_public_key(vault, crate::subc::VAULT_TRANSFER_CREDENTIAL_ID)
-                .await;
+        let read = crate::subc::read_own_public_key(vault, credential_id).await;
         let failure = match read {
             Ok((public, version)) => {
                 let entry = (
-                    VAULT_TRANSFER_KIND.to_string(),
+                    kind.to_string(),
                     fed_core::frame::VersionedKey::new(public, version),
                 );
                 match KeyRecord::new([entry.clone()]) {
@@ -146,10 +170,7 @@ impl VaultOwnKeyRecord {
             Err(OwnKeyReadError::NotFound(_)) => Err(None),
             Err(OwnKeyReadError::Failed(reason)) => Err(Some(reason)),
         };
-        let mut last = self
-            .last_transfer_failure
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut last = last_failure.lock().unwrap_or_else(|p| p.into_inner());
         match failure {
             Ok(entry) => {
                 *last = None;
@@ -162,7 +183,7 @@ impl VaultOwnKeyRecord {
             Err(Some(reason)) => {
                 if last.as_deref() != Some(reason.as_str()) {
                     tracing::warn!(target: "runtime",
-                        "not announcing this machine's {VAULT_TRANSFER_KIND} key: {reason}"
+                        "not announcing this machine's {kind} key: {reason}"
                     );
                     *last = Some(reason);
                 }

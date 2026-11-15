@@ -340,16 +340,23 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let transaction =
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-            let Some((entry, bound_machine_id)) = transaction
+            let Some((entry, bound_machine_id, ceremony_counter)) = transaction
                 .query_row(
                     counted_sql(
                         "SELECT provenance, roster_version, device_epoch, org, account,
                         membership_epoch, grant_ref, session_assertion_anchor_ms,
-                        reenrollment_enrollment_id, resync_required, device_class, peer_machine_id
+                        reenrollment_enrollment_id, resync_required, device_class, peer_machine_id,
+                        ceremony_counter
                  FROM roster WHERE peer_pubkey_hex = ?1",
                     ),
                     [&peer_hex],
-                    |row| Ok((row_to_roster_entry(row)?, row.get::<_, Option<String>>(11)?)),
+                    |row| {
+                        Ok((
+                            row_to_roster_entry(row)?,
+                            row.get::<_, Option<String>>(11)?,
+                            row.get::<_, i64>(12)?,
+                        ))
+                    },
                 )
                 .optional()?
             else {
@@ -371,6 +378,8 @@ impl FedStore {
                 bound_machine_id,
                 name_withheld,
                 key_record,
+                device_class: entry.device_class,
+                pairing_id: format!("{}:{ceremony_counter}", self.incarnation()),
                 row_verified: entry.effective_verified(),
                 row_tombstoned,
             }))

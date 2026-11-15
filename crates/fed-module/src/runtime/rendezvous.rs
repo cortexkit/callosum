@@ -111,6 +111,8 @@ pub(super) fn serve_peer_keys_with(
     }
     Some(PeerKeys {
         public_key: peer,
+        device_class: facts.device_class,
+        pairing_id: facts.pairing_id,
         machine_id,
         key_record: facts.key_record,
         registry_platform,

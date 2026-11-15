@@ -1941,7 +1941,7 @@ peer exposure list names it.
 | `fed.effect_status` | Any local caller (local effect-status consumers) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
-| `callosum.peer_keys_read` | Any local caller; params ignored; peer key records with `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
+| `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum` | Never federated |
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
@@ -2000,12 +2000,24 @@ code `signature`. Statement and refusal vectors live alongside the key replies.
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
 the body is validated; `push_targets_read` reports that lookup as an item error.
-`callosum.peer_keys_read` omits the `vault_transfer_x25519` key kind unless the
-daemon attests the opener as `reserved:claustrum`. Other kinds, including
-`msgsig_ed25519` and unknown future kinds, retain their existing visibility.
+`callosum.peer_keys_read` omits the vault-only key kinds
+`vault_transfer_x25519` and `fleet_epoch_wrap_x25519` unless the daemon attests
+the opener as `reserved:claustrum`. That caller also receives `class`
+(`computer`, `phone`, `sim` or `unknown`) and `pairing_id` on every peer entry,
+using the same class and opaque `<incarnation>:<ceremony counter>` pairing
+identity as `callosum.paired_devices_read`. These values and the key records
+come from the same store snapshot, so a re-pair cannot mix their identities.
+Other callers receive neither member. Other key kinds, including
+`msgsig_ed25519`, `fleet_record_ed25519` and unknown future kinds, retain their
+existing visibility for all local callers. The fleet epoch-wrap public key
+comes from the vault's `kem:fleet-epoch-wrap:1`; the fleet-record verification
+key comes from `signing:fleet-record:1`. Each uses its own vault generation as
+its decimal-string `version` in hello. A key not yet minted is omitted, and
+omission never clears a key already stored for a peer.
 If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
 Generated responses and the not-ready refusal live in
-`test-vectors/peer-keys/cases.json`.
+`test-vectors/peer-keys-v2/cases.json`; the original `peer-keys/` samples remain
+published unchanged.
 
 ## Local pairing identity discovery: `callosum.paired_devices_read`
 
