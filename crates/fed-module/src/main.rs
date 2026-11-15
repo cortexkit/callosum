@@ -3471,6 +3471,12 @@ mod tests {
                 "old_source": "default", "new_source": "project",
                 "apply": "live", "reasons": []
             }]);
+            // A real plan always carries an apply plan, and the card requires one;
+            // the golden's `{kind: live}` is a codec fixture only.
+            plan["changeset"]["apply_plan"] = serde_json::json!({
+                "operation": "change", "rollback_to": null, "review": null,
+                "module_transitions": {}
+            });
             ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()
         }
 
