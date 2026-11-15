@@ -559,9 +559,9 @@ async fn open_requests_are_capped() {
 }
 
 #[test]
-fn consent_v1_is_not_advertised_until_the_round_readers_ship() {
-    assert!(extra_control_ops(CONSENT_V1_SERVED).is_empty());
-    assert_eq!(extra_control_ops(true), ["consent/v1"]);
+fn consent_v1_is_advertised_now_that_the_round_readers_shipped() {
+    assert_eq!(extra_control_ops(CONSENT_V1_SERVED), ["consent/v1"]);
+    assert!(extra_control_ops(false).is_empty());
 }
 
 #[test]

@@ -3515,7 +3515,7 @@ mod tests {
         #[tokio::test]
         async fn unadvertised_and_unknown_control_ops_are_refused() {
             let production = test_handler();
-            assert!(production.control_ops().is_empty());
+            assert_eq!(production.control_ops(), [CONSENT_V1]);
             let cingulate = Arc::new(Cingulate::default());
             for served in [false, true] {
                 let handler = handler(Arc::clone(&cingulate), true, served);

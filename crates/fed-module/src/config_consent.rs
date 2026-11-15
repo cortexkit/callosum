@@ -45,11 +45,12 @@ use crate::store::FedStore;
 use crate::subc::LocalManagementCall;
 
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
-/// what makes the daemon send it phone approvals. It stays off until Core's
-/// person-notice intake and the phone both read reopened card rounds: a card
-/// this handler files can reopen after a refused approval, and a reader that
-/// doesn't know rounds would treat the reopened card as already settled.
-pub const CONSENT_V1_SERVED: bool = false;
+/// what makes the daemon send it phone approvals. A card this handler files
+/// can reopen as a new round after a refused approval, so it may only be on
+/// while Core's person-notice intake and the phone both read rounds; a reader
+/// that doesn't would treat the reopened card as already settled. Both do:
+/// Core since b2ec0c809e, the phone since TestFlight 408.
+pub const CONSENT_V1_SERVED: bool = true;
 
 /// The error code that tells the daemon no phone could be asked, so it keeps
 /// the plan instead of counting the request as declined.
