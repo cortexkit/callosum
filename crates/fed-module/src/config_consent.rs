@@ -640,12 +640,25 @@ fn build_filing(
         text(&json!(module_id), 128)?;
         let object = manifest.as_object().ok_or(())?;
         let mut programs = Vec::new();
+        let mut entry = json!({"module_id": module_id});
         let mut unknown = manifest["origin"] == "development";
         if let Some(origin) = manifest.get("origin") {
             text(origin, 64)?;
+            entry["origin"] = origin.clone();
         }
         for (key, value) in object {
             if key == "origin" {
+                continue;
+            }
+            if matches!(
+                key.as_str(),
+                "program_changed_since_target" | "program_changed_since_active"
+            ) {
+                if value == &Value::Bool(true) {
+                    entry[key] = Value::Bool(true);
+                } else {
+                    unknown = true;
+                }
                 continue;
             }
             if let Some(input) = key.strip_prefix("program:") {
@@ -664,11 +677,13 @@ fn build_filing(
         if unknown {
             unknown_manifests.insert(module_id.clone(), manifest.clone());
         } else {
-            fits(!programs.is_empty())?;
-            text(&manifest["origin"], 64)?;
-            manifests.push(
-                json!({"module_id": module_id, "origin": manifest["origin"], "programs": programs}),
-            );
+            fits(
+                !programs.is_empty()
+                    || entry.get("program_changed_since_target").is_some()
+                    || entry.get("program_changed_since_active").is_some(),
+            )?;
+            entry["programs"] = json!(programs);
+            manifests.push(entry);
         }
     }
     if !manifests.is_empty() {
@@ -734,6 +749,48 @@ fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<
             Value::Null
         }
     };
+    let mut apply =
+        json!({"operation": value["operation"], "rollback_to": rollback_to, "review": review});
+    if let Some(programs) = value.get("rollback_programs") {
+        let programs = programs.as_array().ok_or(())?;
+        fits(programs.len() <= 64)?;
+        if !programs.is_empty() {
+            let mut rows = Vec::new();
+            let mut known = true;
+            for program in programs {
+                if !closed(
+                    program,
+                    &[
+                        "module_id",
+                        "input",
+                        "reason",
+                        "approved_then",
+                        "on_disk_now",
+                    ],
+                ) {
+                    known = false;
+                    continue;
+                }
+                text(&program["module_id"], 128)?;
+                text(&program["input"], 1024)?;
+                let mut values = json!({
+                    "old": program.get("approved_then").ok_or(())?,
+                    "new": program.get("on_disk_now").ok_or(())?,
+                });
+                sanitise_values(&mut values)?;
+                value_bounds(&values)?;
+                rows.push(json!({
+                    "module_id": program["module_id"], "input": program["input"],
+                    "approved_then": values["old"], "on_disk_now": values["new"],
+                }));
+            }
+            if value["operation"] == "rollback" && known {
+                apply["rollback_programs"] = json!(rows);
+            } else {
+                unknown.insert("rollback_programs".into(), json!(programs));
+            }
+        }
+    }
     let transitions = value["module_transitions"].as_object().ok_or(())?;
     fits(transitions.len() <= 64)?;
     let mut modules = Vec::new();
@@ -771,7 +828,7 @@ fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<
         };
         if !matches!(
             kind,
-            Some("live" | "module_restart" | "next_start" | "daemon_restart")
+            Some("live" | "module_restart" | "next_start" | "daemon_restart" | "route_rebind")
         ) || !closed(
             transition,
             &[
@@ -797,9 +854,8 @@ fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<
     if !unknown.is_empty() {
         other.insert("apply_plan".into(), json!(unknown));
     }
-    Ok(
-        json!({"operation": value["operation"], "rollback_to": rollback_to, "modules": modules, "review": review}),
-    )
+    apply["modules"] = json!(modules);
+    Ok(apply)
 }
 
 fn layer_file_fact(value: &Value) -> FilingResult<()> {

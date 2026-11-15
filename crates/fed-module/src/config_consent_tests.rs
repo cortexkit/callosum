@@ -658,8 +658,7 @@ fn sample_request(name: &str) -> ConsentRequest {
             },
             "previous": {"private_commit_material": true},
             "snapshot": {"private_commit_material": true},
-            "reviewed_programs": {"private_commit_material": true},
-            "rollback_programs": [{"private_commit_material": true}]
+            "reviewed_programs": {"private_commit_material": true}
         });
         c["policy_changes"] = json!([
             {"path": "declaration", "module_id": "example-module", "old": null,
@@ -753,6 +752,79 @@ fn typed_filings_match_cingulates_published_samples() {
     }
 }
 
+fn v3_sample_request(name: &str) -> ConsentRequest {
+    let base = match name {
+        "flag-only" | "target-flag" | "active-flag" | "route-rebind" => "change-all-sections",
+        _ => name,
+    };
+    let mut plan = serde_json::to_value(sample_request(base).plan).unwrap();
+    let c = &mut plan["changeset"];
+    match name {
+        "rollback" => {
+            c["apply_plan"]["rollback_programs"] = json!([{
+                "module_id":"example-module", "input":"bin/tool",
+                "reason":"program changed since that version",
+                "approved_then":{"program":"bin/tool", "sha256":"a".repeat(64)},
+                "on_disk_now":{"program":"bin/tool", "sha256":"b".repeat(64)}
+            }]);
+            c["launch_manifests"]["example-module"]["program_changed_since_target"] = json!(true);
+            c["launch_manifests"]["example-module"]["program_changed_since_active"] = json!(true);
+        }
+        "flag-only" => {
+            c["fields"] = json!([]);
+            c["policy_changes"] = json!([]);
+            c["launch_manifests"] = json!({"example-module":{"program_changed_since_active":true}});
+        }
+        "target-flag" | "active-flag" => {
+            let flag = if name == "target-flag" {
+                "program_changed_since_target"
+            } else {
+                "program_changed_since_active"
+            };
+            c["launch_manifests"]["example-module"][flag] = json!(true);
+        }
+        "route-rebind" => {
+            c["launch_manifests"] = json!({});
+            let module = &mut c["apply_plan"]["module_transitions"]["example-module"];
+            module["transition"] = json!("route_rebind");
+            module["whole_generation"] = json!(false);
+            module["explanation"] =
+                json!("This module's open connections close and reopen under the new settings.");
+        }
+        _ => {}
+    }
+    ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()
+}
+
+#[test]
+fn typed_filings_match_cingulates_v3_published_samples() {
+    for name in [
+        "filing",
+        "change-all-sections",
+        "program-only",
+        "layer-file-only",
+        "rollback",
+        "flag-only",
+        "route-rebind",
+    ] {
+        let sample = vector(&format!("config-plan-v3/{name}.json"));
+        let request = v3_sample_request(name);
+        let filing = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        let mut expected = sample["params"]["config_plan"].clone();
+        expected["plan_digest"] = json!(request.plan_digest.as_str());
+        expected["base_revision"] = json!(request.base_revision.to_string());
+        assert_eq!(filing["config_plan"], expected, "{name}");
+        assert_eq!(
+            filing["binding"],
+            json!({
+                "correlation":"fake-correlation", "plan_digest":request.plan_digest.as_str(),
+                "base_revision":request.base_revision.to_string(), "input_vector":request.input_vector
+            })
+        );
+        assert!(serde_json::to_vec(&filing["binding"]).unwrap().len() <= 4096);
+    }
+}
+
 #[test]
 fn known_values_share_the_recorded_value_sanitiser_and_optional_reason() {
     let request = changed_request(|plan| {
@@ -782,12 +854,7 @@ fn known_values_share_the_recorded_value_sanitiser_and_optional_reason() {
 fn commit_material_is_omitted_and_unknown_content_is_preserved() {
     let mut plan = serde_json::to_value(sample_request("change-all-sections").plan).unwrap();
     let c = &mut plan["changeset"];
-    for member in [
-        "rollback_programs",
-        "reviewed_programs",
-        "previous",
-        "snapshot",
-    ] {
+    for member in ["reviewed_programs", "previous", "snapshot"] {
         c["apply_plan"][member] = json!({"not_card_material":"x".repeat(20_000)});
     }
     c["apply_plan"]["future_member"] = json!({"keep":true});
@@ -812,12 +879,7 @@ fn commit_material_is_omitted_and_unknown_content_is_preserved() {
     assert_eq!(card["apply"]["review"], Value::Null);
     assert!(card.get("launch_manifests").is_none());
     assert!(!card.to_string().contains("not_card_material"));
-    for member in [
-        "rollback_programs",
-        "reviewed_programs",
-        "previous",
-        "snapshot",
-    ] {
+    for member in ["reviewed_programs", "previous", "snapshot"] {
         assert!(!card.to_string().contains(member));
     }
     let development = changed_request(|plan| {
@@ -865,7 +927,7 @@ fn apply_modules_are_sorted_and_all_known_transitions_are_typed() {
 }
 
 #[test]
-fn route_rebind_stays_decline_only_until_the_phone_can_type_it() {
+fn route_rebind_is_a_typed_transition() {
     let request = changed_request(|plan| {
         plan["changeset"]["apply_plan"]["module_transitions"] = json!({"example-module": {
             "transition":"route_rebind", "whole_generation":true,
@@ -874,11 +936,222 @@ fn route_rebind_stays_decline_only_until_the_phone_can_type_it() {
         }});
     });
     let filing = filing_params(&request, "c", 300_000).unwrap();
-    assert_eq!(filing["config_plan"]["apply"]["modules"], json!([]));
     assert_eq!(
-        filing["config_plan"]["other_sections"]["apply_plan"]["module_transitions"],
-        request.plan.changeset.apply_plan["module_transitions"]
+        filing["config_plan"]["apply"]["modules"],
+        json!([{
+            "module_id":"example-module", "transition":"route_rebind", "whole_generation":true,
+            "waits_for_next_start":false, "waits_for_daemon_restart":false,
+            "deferred_live_fields":[], "explanation":"Rebind the module routes."
+        }])
     );
+    assert!(filing["config_plan"]["other_sections"]
+        .get("apply_plan")
+        .is_none());
+}
+
+#[test]
+fn launch_flags_are_true_only_and_unknown_entries_stay_whole() {
+    for flag in [
+        "program_changed_since_target",
+        "program_changed_since_active",
+    ] {
+        for origin in [None, Some("project")] {
+            let request = changed_request(|plan| {
+                let mut manifest = json!({flag:true});
+                if let Some(origin) = origin {
+                    manifest["origin"] = json!(origin);
+                }
+                plan["changeset"]["launch_manifests"] = json!({"example-module":manifest});
+            });
+            let filing = filing_params(&request, "c", 300_000).unwrap();
+            let entry = &filing["config_plan"]["launch_manifests"][0];
+            let mut expected = json!({"module_id":"example-module", "programs":[], flag:true});
+            if let Some(origin) = origin {
+                expected["origin"] = json!(origin);
+            }
+            assert_eq!(entry, &expected);
+            assert!(filing["config_plan"]["other_sections"]
+                .get("launch_manifests")
+                .is_none());
+        }
+        for value in [
+            json!(false),
+            Value::Null,
+            json!(1),
+            json!("true"),
+            json!({}),
+        ] {
+            let request = changed_request(|plan| {
+                plan["changeset"]["launch_manifests"] = json!({"example-module":{
+                    flag:value, "program:bin/tool":{"old":null,"new":"bin/tool"}
+                }});
+            });
+            let filing = filing_params(&request, "c", 300_000).unwrap();
+            assert!(filing["config_plan"].get("launch_manifests").is_none());
+            assert_eq!(
+                filing["config_plan"]["other_sections"]["launch_manifests"],
+                json!(request.plan.changeset.launch_manifests)
+            );
+        }
+    }
+    for extra in [json!({"future":true}), json!({"origin":"development"})] {
+        let request = changed_request(|plan| {
+            let mut manifest = json!({"program_changed_since_active":true});
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            plan["changeset"]["launch_manifests"] = json!({"example-module":manifest});
+        });
+        let filing = filing_params(&request, "c", 300_000).unwrap();
+        assert!(filing["config_plan"].get("launch_manifests").is_none());
+        assert_eq!(
+            filing["config_plan"]["other_sections"]["launch_manifests"],
+            json!(request.plan.changeset.launch_manifests)
+        );
+    }
+    let request = changed_request(|plan| {
+        plan["changeset"]["launch_manifests"] = json!({"example-module":{
+            "program:bin/tool":{"old":null,"new":"bin/tool"}
+        }});
+    });
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    assert_eq!(
+        filing["config_plan"]["launch_manifests"][0],
+        json!({
+            "module_id":"example-module", "programs":[{"input":"bin/tool","old":null,"new":"bin/tool"}]
+        })
+    );
+    let request = changed_request(|plan| {
+        let mut manifest: Map<_, _> = (0..16)
+            .map(|i| (format!("program:p{i}"), json!({"old":null,"new":true})))
+            .collect();
+        manifest.insert("origin".into(), json!("x".repeat(64)));
+        manifest.insert("program_changed_since_active".into(), json!(true));
+        plan["changeset"]["launch_manifests"] = json!({"example-module":manifest});
+    });
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let entry = &filing["config_plan"]["launch_manifests"][0];
+    assert_eq!(entry["programs"].as_array().unwrap().len(), 16);
+    assert_eq!(entry["origin"], json!("x".repeat(64)));
+    assert_eq!(entry["program_changed_since_active"], json!(true));
+}
+
+#[test]
+fn rollback_programs_share_value_sanitising_and_preserve_unknown_content() {
+    let base = serde_json::to_value(v3_sample_request("rollback").plan).unwrap();
+    let mut plan = base.clone();
+    let row = &mut plan["changeset"]["apply_plan"]["rollback_programs"][0];
+    row["approved_then"] = json!({"kind":"value","value":false});
+    row["on_disk_now"] = json!({"redacted":true});
+    let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    assert_eq!(
+        filing["config_plan"]["apply"]["rollback_programs"],
+        json!([{
+            "module_id":"example-module", "input":"bin/tool",
+            "approved_then":false, "on_disk_now":{"redacted":true}
+        }])
+    );
+    assert!(!filing["config_plan"]
+        .to_string()
+        .contains("program changed since that version"));
+    for operation in ["change", "rollback"] {
+        let mut plan = base.clone();
+        let apply = &mut plan["changeset"]["apply_plan"];
+        apply["operation"] = json!(operation);
+        if operation == "change" {
+            apply["rollback_to"] = Value::Null;
+        } else {
+            apply["rollback_programs"][0]["future"] = json!({"keep":true});
+        }
+        let raw = apply["rollback_programs"].clone();
+        let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
+        let filing = filing_params(&request, "c", 300_000).unwrap();
+        assert!(filing["config_plan"]["apply"]
+            .get("rollback_programs")
+            .is_none());
+        assert_eq!(
+            filing["config_plan"]["other_sections"]["apply_plan"]["rollback_programs"],
+            raw
+        );
+    }
+    for count in [0, 64] {
+        let mut plan = base.clone();
+        let mut row = plan["changeset"]["apply_plan"]["rollback_programs"][0].clone();
+        row["approved_then"] = json!({"kind":"value","value":"x".repeat(4094)});
+        row["on_disk_now"] = json!("x".repeat(4094));
+        plan["changeset"]["apply_plan"]["rollback_programs"] = json!(vec![row; count]);
+        let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
+        let filing = filing_params(&request, "c", 300_000).unwrap();
+        assert_eq!(
+            filing["config_plan"]["apply"]["rollback_programs"]
+                .as_array()
+                .map_or(0, Vec::len),
+            count
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_card_caps_reject_the_whole_plan_before_filing() {
+    let base = serde_json::to_value(v3_sample_request("rollback").plan).unwrap();
+    for (path, value) in [
+        (
+            "/changeset/apply_plan/rollback_programs",
+            json!(vec![
+                base["changeset"]["apply_plan"]["rollback_programs"][0]
+                    .clone();
+                65
+            ]),
+        ),
+        (
+            "/changeset/apply_plan/rollback_programs/0/module_id",
+            json!("x".repeat(129)),
+        ),
+        (
+            "/changeset/apply_plan/rollback_programs/0/input",
+            json!("x".repeat(1025)),
+        ),
+        (
+            "/changeset/apply_plan/rollback_programs/0/approved_then",
+            json!({"kind":"value","value":"x".repeat(4095)}),
+        ),
+        (
+            "/changeset/apply_plan/rollback_programs/0/on_disk_now",
+            json!("x".repeat(4095)),
+        ),
+        ("/changeset/launch_manifests/example-module", json!({})),
+        (
+            "/changeset/launch_manifests/example-module",
+            json!({"origin":"project"}),
+        ),
+        (
+            "/changeset/launch_manifests/example-module",
+            json!({"origin":"x".repeat(65),"program_changed_since_active":true}),
+        ),
+        (
+            "/changeset/launch_manifests/example-module",
+            json!(
+                std::iter::once(("program_changed_since_active".into(), json!(true)))
+                    .chain(
+                        (0..17).map(|i| (format!("program:p{i}"), json!({"old":null,"new":true})))
+                    )
+                    .collect::<Map<_, _>>()
+            ),
+        ),
+    ] {
+        for operation in ["change", "rollback"] {
+            let mut plan = base.clone();
+            *plan.pointer_mut(path).unwrap() = value.clone();
+            plan["changeset"]["apply_plan"]["operation"] = json!(operation);
+            if operation == "change" {
+                plan["changeset"]["apply_plan"]["rollback_to"] = Value::Null;
+            }
+            assert_unfileable(ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap())
+                .await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1032,19 +1305,23 @@ fn filing_vectors_match_production() {
         "layer-file-only",
         "rollback",
         "unknown-transition",
+        "target-flag",
+        "active-flag",
+        "flag-only",
+        "route-rebind",
     ]
     .into_iter()
     .map(|name| {
-        let request = sample_request(name);
+        let request = v3_sample_request(name);
         let params = filing_params(&request, "fake-correlation", 300_000).unwrap();
         json!({"name":name, "daemon_plan":request.plan, "params":params})
     })
     .collect();
     let generated = format!(
         "{}\n",
-        serde_json::to_string_pretty(&json!({"version":3,"cases":cases})).unwrap()
+        serde_json::to_string_pretty(&json!({"version":4,"cases":cases})).unwrap()
     );
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v3");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v4");
     if std::env::var_os("UPDATE_CONFIG_CONSENT_VECTORS").is_some() {
         let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR")
             .map(std::path::PathBuf::from)
@@ -1066,7 +1343,21 @@ fn published_consent_vector_checksums_still_match() {
         vector("config-consent-v2/key-operations.json")["cases"],
         vector("config-consent-v3/key-operations.json")["cases"]
     );
-    for folder in ["config-consent-v2", "config-plan-v2"] {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
+    for name in ["statements.json", "key-operations.json"] {
+        assert_eq!(
+            std::fs::read(root.join("config-consent-v3").join(name)).unwrap(),
+            std::fs::read(root.join("config-consent-v4").join(name)).unwrap(),
+            "{name} must be byte-identical to v3"
+        );
+    }
+    for folder in [
+        "config-consent-v2",
+        "config-consent-v3",
+        "config-consent-v4",
+        "config-plan-v2",
+        "config-plan-v3",
+    ] {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors")
             .join(folder);
