@@ -57,8 +57,7 @@ impl PhoneDirectory for Directory {
     }
 }
 
-/// The daemon's golden request with one field change, so Cingulate's closed
-/// filing (which needs at least one change row) would accept it.
+/// The daemon's golden request with one field change and a phone apply summary.
 fn request() -> ConsentRequest {
     let mut golden = vector("consent-v1/consent_v1_request.json");
     golden["plan"]["changeset"]["fields"] = json!([{
@@ -73,6 +72,9 @@ fn request() -> ConsentRequest {
         "reasons": [],
     }]);
     golden["plan"]["changeset"]["policy_changes"] = json!([{"example": true}]);
+    golden["plan"]["changeset"]["apply_plan"] = json!({
+        "operation": "change", "rollback_to": null, "review": null, "module_transitions": {}
+    });
     let plan = serde_json::from_value(golden["plan"].clone()).unwrap();
     ConsentRequest::new(plan).unwrap()
 }
@@ -164,6 +166,7 @@ fn statement(filing: &Value, change: impl FnOnce(&mut Statement)) -> (String, St
         device_fingerprint: phone().fingerprint(),
         pairing_id: PAIRING.into(),
         elicitation_id: "el_1".into(),
+        round: "0".into(),
         plan_digest: filing["config_plan"]["plan_digest"]
             .as_str()
             .unwrap()
@@ -594,8 +597,8 @@ fn the_daemons_goldens_decode_through_the_shared_types() {
 /// filing knows, shaped as its handler-generated sample.
 #[test]
 fn the_filing_matches_cingulates_closed_config_plan_shape() {
-    let sample = vector("config-plan-v1/filing.json");
-    let filing = filing_params(&request(), &"a".repeat(32), 300_000);
+    let sample = vector("config-plan-v2/filing.json");
+    let filing = filing_params(&request(), &"a".repeat(32), 300_000).unwrap();
     let keys = |value: &Value| {
         let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
@@ -623,6 +626,513 @@ fn the_filing_matches_cingulates_closed_config_plan_shape() {
         json!([{"example": true}])
     );
     assert!(filing["binding"].to_string().len() <= 4096);
+}
+
+fn changed_request(change: impl FnOnce(&mut Value)) -> ConsentRequest {
+    let mut plan = serde_json::to_value(request().plan).unwrap();
+    change(&mut plan);
+    ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()
+}
+
+/// Daemon-shaped inputs are written independently of the expected card rows:
+/// recorded field values, path-tagged policies and map-keyed program inputs.
+fn sample_request(name: &str) -> ConsentRequest {
+    changed_request(|plan| {
+        plan["base_revision"] = json!(42);
+        let c = &mut plan["changeset"];
+        c["fields"][0]["path"] = json!("settings.enabled");
+        if name == "filing" {
+            return;
+        }
+        c["affected_projects"] = json!(["example-project"]);
+        c["apply_plan"] = json!({
+            "operation": "change", "rollback_to": null,
+            "review": {"supervisor_reconcile": true},
+            "module_transitions": {
+                "example-module": {
+                    "transition": "module_restart", "whole_generation": true,
+                    "waits_for_next_start": false, "waits_for_daemon_restart": false,
+                    "deferred_live_fields": ["settings.enabled"],
+                    "explanation": "Restart the module to apply its new settings."
+                }
+            },
+            "previous": {"private_commit_material": true},
+            "snapshot": {"private_commit_material": true},
+            "reviewed_programs": {"private_commit_material": true},
+            "rollback_programs": [{"private_commit_material": true}]
+        });
+        c["policy_changes"] = json!([
+            {"path": "declaration", "module_id": "example-module", "old": null,
+             "new": {"read": true}, "reason": "Allow project reads"},
+            {"path": "subc.jsonc", "old": {"redacted": true}, "new": {"redacted": true}},
+            {"path": "reviewed_program", "module_id": "example-module", "old": null, "new": "bin/tool"}
+        ]);
+        c["launch_manifests"] = json!({"example-module": {
+            "origin": "project", "program:bin/tool": {"old": null, "new": {"program": "bin/tool", "args": ["--safe"]}}
+        }});
+        match name {
+            "plain-change" => {
+                c["policy_changes"] = json!([]);
+                c["launch_manifests"] = json!({});
+            }
+            "change-all-sections" => {}
+            "program-only" => {
+                c["fields"] = json!([]);
+                c["policy_changes"] = json!([]);
+            }
+            "layer-file-only" => {
+                c["fields"] = json!([]);
+                c["launch_manifests"] = json!({});
+                c["apply_plan"] = json!({"operation":"change", "rollback_to":null, "review":null, "module_transitions":{}});
+                // The daemon has not emitted layer_file rows yet; use the
+                // published Cingulate facts without exposing file contents.
+                c["policy_changes"] = json!([{
+                    "kind":"layer_file", "module_id":"example-module", "layer":"user",
+                    "old":{"sha256":"a".repeat(64), "bytes":42}, "new":{"absent":true}
+                }]);
+            }
+            "rollback" => {
+                c["apply_plan"]["operation"] = json!("rollback");
+                c["apply_plan"]["rollback_to"] = json!(41);
+            }
+            "unknown-transition" => {
+                c["apply_plan"]["module_transitions"]["example-module"]["transition"] =
+                    json!("future")
+            }
+            "over-cap-list" => {
+                c["affected_projects"] =
+                    json!((0..65).map(|i| format!("project-{i}")).collect::<Vec<_>>())
+            }
+            _ => panic!("unknown sample {name}"),
+        }
+    })
+}
+
+#[test]
+fn typed_filings_match_cingulates_published_samples() {
+    for name in [
+        "filing",
+        "change-all-sections",
+        "program-only",
+        "layer-file-only",
+        "rollback",
+        "unknown-transition",
+    ] {
+        let sample = vector(&format!("config-plan-v2/{name}.json"));
+        let request = sample_request(name);
+        let filing = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        let mut expected = sample["params"]["config_plan"].clone();
+        expected["plan_digest"] = json!(request.plan_digest.as_str());
+        expected["base_revision"] = json!(request.base_revision.to_string());
+        if name == "filing" {
+            // A daemon policy list cannot produce the sample's raw object.
+            expected["other_sections"]["policy_changes"] = json!([{"example":true}]);
+        }
+        if name == "unknown-transition" {
+            let mut unknown = expected["apply"]["modules"][0].clone();
+            unknown.as_object_mut().unwrap().remove("module_id");
+            expected["apply"]["modules"] = json!([]);
+            expected["other_sections"] =
+                json!({"apply_plan":{"module_transitions":{"example-module":unknown}}});
+            assert!(
+                serde_json::to_vec(&filing["config_plan"]["other_sections"])
+                    .unwrap()
+                    .len()
+                    <= 16_384
+            );
+        }
+        assert_eq!(filing["config_plan"], expected, "{name}");
+        assert_eq!(
+            filing["binding"],
+            json!({
+                "correlation":"fake-correlation", "plan_digest":request.plan_digest.as_str(),
+                "base_revision":request.base_revision.to_string(), "input_vector":request.input_vector
+            })
+        );
+        assert!(serde_json::to_vec(&filing["binding"]).unwrap().len() <= 4096);
+    }
+}
+
+#[test]
+fn known_values_share_the_recorded_value_sanitiser_and_optional_reason() {
+    let request = changed_request(|plan| {
+        plan["changeset"]["policy_changes"] = json!([
+            {"path":"declaration", "module_id":"example-module", "old":{"kind":"value", "value":false}, "new":{"kind":"value", "value":true}},
+            {"path":"subc.jsonc", "old":{"redacted":true}, "new":{"redacted":true}}
+        ]);
+        plan["changeset"]["launch_manifests"] = json!({"example-module":{
+            "origin":"other", "program:bin/tool":{"old":{"kind":"value", "value":null}, "new":{"kind":"value", "value":"bin/tool"}}
+        }});
+    });
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let policies = &filing["config_plan"]["policy_changes"];
+    assert_eq!(
+        policies[0],
+        json!({"kind":"declaration", "module_id":"example-module", "old":false, "new":true})
+    );
+    assert!(policies[0].get("reason").is_none());
+    assert_eq!(policies[1]["old"], json!({"redacted":true}));
+    assert_eq!(
+        filing["config_plan"]["launch_manifests"][0]["programs"][0],
+        json!({"input":"bin/tool", "old":null, "new":"bin/tool"})
+    );
+}
+
+#[test]
+fn commit_material_is_omitted_and_unknown_content_is_preserved() {
+    let mut plan = serde_json::to_value(sample_request("change-all-sections").plan).unwrap();
+    let c = &mut plan["changeset"];
+    for member in [
+        "rollback_programs",
+        "reviewed_programs",
+        "previous",
+        "snapshot",
+    ] {
+        c["apply_plan"][member] = json!({"not_card_material":"x".repeat(20_000)});
+    }
+    c["apply_plan"]["future_member"] = json!({"keep":true});
+    c["apply_plan"]["review"] = json!({"development_widening":{"keep":true}});
+    c["policy_changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"future_policy", "keep":true}));
+    c["launch_manifests"]["example-module"]["future_member"] = json!({"keep":true});
+    let expected_manifest = c["launch_manifests"].clone();
+    let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let card = &filing["config_plan"];
+    assert_eq!(
+        card["other_sections"],
+        json!({
+            "apply_plan":{"future_member":{"keep":true}, "review":{"development_widening":{"keep":true}}},
+            "policy_changes":[{"path":"future_policy", "keep":true}],
+            "launch_manifests":expected_manifest
+        })
+    );
+    assert_eq!(card["apply"]["review"], Value::Null);
+    assert!(card.get("launch_manifests").is_none());
+    assert!(!card.to_string().contains("not_card_material"));
+    for member in [
+        "rollback_programs",
+        "reviewed_programs",
+        "previous",
+        "snapshot",
+    ] {
+        assert!(!card.to_string().contains(member));
+    }
+    let development = changed_request(|plan| {
+        plan["changeset"]["launch_manifests"] = json!({"example-module":{"origin":"development", "program:bin/tool":{"old":null, "new":"bin/tool"}}});
+    });
+    let filing = filing_params(&development, "c", 300_000).unwrap();
+    assert_eq!(
+        filing["config_plan"]["other_sections"]["launch_manifests"],
+        json!(development.plan.changeset.launch_manifests)
+    );
+}
+
+#[test]
+fn apply_modules_are_sorted_and_all_known_transitions_are_typed() {
+    let mut plan = serde_json::to_value(sample_request("change-all-sections").plan).unwrap();
+    let template = plan["changeset"]["apply_plan"]["module_transitions"]["example-module"].clone();
+    let mut modules = Map::new();
+    for (module, transition) in [
+        ("z", "daemon_restart"),
+        ("a", "live"),
+        ("d", "next_start"),
+        ("b", "module_restart"),
+        ("c", "next_supervision"),
+    ] {
+        let mut row = template.clone();
+        row["transition"] = json!(transition);
+        modules.insert(module.into(), row);
+    }
+    plan["changeset"]["apply_plan"]["module_transitions"] = json!(modules);
+    let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let modules = filing["config_plan"]["apply"]["modules"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        modules
+            .iter()
+            .map(|row| row["module_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c", "d", "z"]
+    );
+    assert_eq!(modules[2]["transition"], json!("next_start"));
+    assert_eq!(modules[3]["transition"], json!("next_start"));
+    assert!(filing["config_plan"].get("other_sections").is_none());
+}
+
+#[test]
+fn route_rebind_stays_decline_only_until_the_phone_can_type_it() {
+    let request = changed_request(|plan| {
+        plan["changeset"]["apply_plan"]["module_transitions"] = json!({"example-module": {
+            "transition":"route_rebind", "whole_generation":true,
+            "waits_for_next_start":false, "waits_for_daemon_restart":false,
+            "deferred_live_fields":[], "explanation":"Rebind the module routes."
+        }});
+    });
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    assert_eq!(filing["config_plan"]["apply"]["modules"], json!([]));
+    assert_eq!(
+        filing["config_plan"]["other_sections"]["apply_plan"]["module_transitions"],
+        request.plan.changeset.apply_plan["module_transitions"]
+    );
+}
+
+#[tokio::test]
+async fn over_cap_sample_is_unavailable_without_calling_cingulate() {
+    let sample = vector("config-plan-v2/over-cap-list.json");
+    let request = sample_request("over-cap-list");
+    assert_eq!(
+        json!(request.plan.changeset.affected_projects),
+        sample["params"]["config_plan"]["affected_projects"]
+    );
+    assert_unfileable(request).await;
+}
+
+async fn assert_unfileable(request: ConsentRequest) {
+    let cingulate = FakeCingulate::new(|method, _, _| panic!("unexpected {method}"));
+    let reply = handler(Arc::clone(&cingulate), true)
+        .handle(request, BUDGET, CancellationToken::new())
+        .await;
+    assert!(
+        matches!(
+            reply,
+            ConsentReply::Error {
+                code: SURFACE_UNAVAILABLE,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    assert!(cingulate.methods().is_empty());
+}
+
+#[tokio::test]
+async fn every_card_cap_is_checked_before_filing() {
+    let base = serde_json::to_value(sample_request("change-all-sections").plan).unwrap();
+    let cases = [
+        (
+            "/changeset/fields",
+            json!(vec![base["changeset"]["fields"][0].clone(); 65]),
+        ),
+        ("/changeset/fields/0/module_id", json!("x".repeat(129))),
+        ("/changeset/fields/0/project_id", json!("x".repeat(129))),
+        ("/changeset/fields/0/path", json!("x".repeat(1025))),
+        ("/changeset/fields/0/old/value", json!("x".repeat(4095))),
+        (
+            "/changeset/apply_plan/module_transitions",
+            json!((0..65)
+                .map(|i| (
+                    format!("m{i}"),
+                    base["changeset"]["apply_plan"]["module_transitions"]["example-module"].clone()
+                ))
+                .collect::<Map<_, _>>()),
+        ),
+        (
+            "/changeset/apply_plan/module_transitions/example-module/deferred_live_fields",
+            json!(vec!["x"; 65]),
+        ),
+        (
+            "/changeset/apply_plan/module_transitions/example-module/deferred_live_fields/0",
+            json!("x".repeat(1025)),
+        ),
+        (
+            "/changeset/apply_plan/module_transitions/example-module/explanation",
+            json!("x".repeat(513)),
+        ),
+        ("/changeset/affected_projects", json!(vec!["x"; 65])),
+        ("/changeset/affected_projects/0", json!("x".repeat(129))),
+        (
+            "/changeset/policy_changes",
+            json!(vec![base["changeset"]["policy_changes"][0].clone(); 65]),
+        ),
+        (
+            "/changeset/policy_changes/0/module_id",
+            json!("x".repeat(129)),
+        ),
+        ("/changeset/policy_changes/0/reason", json!("x".repeat(513))),
+        ("/changeset/policy_changes/0/new", json!("x".repeat(4095))),
+        (
+            "/changeset/launch_manifests",
+            json!((0..65)
+                .map(|i| (
+                    format!("m{i}"),
+                    base["changeset"]["launch_manifests"]["example-module"].clone()
+                ))
+                .collect::<Map<_, _>>()),
+        ),
+        (
+            "/changeset/launch_manifests/example-module/origin",
+            json!("x".repeat(65)),
+        ),
+        (
+            "/changeset/launch_manifests/example-module",
+            json!(std::iter::once(("origin".into(), json!("project")))
+                .chain((0..17).map(|i| (format!("program:p{i}"), json!({"old":null,"new":true}))))
+                .collect::<Map<_, _>>()),
+        ),
+        (
+            "/changeset/launch_manifests/example-module",
+            json!({"origin":"project", format!("program:{}", "x".repeat(1025)):{"old":null,"new":true}}),
+        ),
+        (
+            "/changeset/launch_manifests/example-module/program:bin~1tool/new",
+            json!("x".repeat(4095)),
+        ),
+    ];
+    for (path, value) in cases {
+        let mut plan = base.clone();
+        *plan
+            .pointer_mut(path)
+            .unwrap_or_else(|| panic!("missing {path}")) = value;
+        let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
+        assert!(filing_params(&request, "c", 300_000).is_err(), "{path}");
+        assert_unfileable(request).await;
+    }
+    let unknown = changed_request(|plan| {
+        plan["changeset"]["apply_plan"]["future"] = json!("x".repeat(16_384))
+    });
+    assert_unfileable(unknown).await;
+    assert!(filing_params(&request(), &"x".repeat(4096), 300_000).is_err());
+}
+
+#[tokio::test]
+async fn non_phone_operations_and_malformed_layer_facts_are_not_filed() {
+    for operation in ["stamp", "unstamp", "future"] {
+        assert_unfileable(changed_request(|plan| {
+            plan["changeset"]["apply_plan"]["operation"] = json!(operation)
+        }))
+        .await;
+    }
+    let sample = vector("config-plan-v2/malformed-layer-file-old.json");
+    let mut plan = serde_json::to_value(sample_request("layer-file-only").plan).unwrap();
+    plan["changeset"]["policy_changes"][0]["old"] =
+        sample["params"]["config_plan"]["policy_changes"][0]["old"].clone();
+    assert_unfileable(ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()).await;
+    assert_unfileable(changed_request(|plan| {
+        plan["changeset"]["apply_plan"] = Value::Null
+    }))
+    .await;
+    assert_unfileable(changed_request(|plan| {
+        plan["changeset"]["fields"] = json!([]);
+        plan["changeset"]["policy_changes"] = json!([]);
+    }))
+    .await;
+}
+
+#[test]
+fn filing_vectors_match_production() {
+    let cases: Vec<_> = [
+        "plain-change",
+        "change-all-sections",
+        "program-only",
+        "rollback",
+        "unknown-transition",
+    ]
+    .into_iter()
+    .map(|name| {
+        let request = sample_request(name);
+        let params = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        json!({"name":name, "daemon_plan":request.plan, "params":params})
+    })
+    .collect();
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version":3,"cases":cases})).unwrap()
+    );
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v3");
+    if std::env::var_os("UPDATE_CONFIG_CONSENT_VECTORS").is_some() {
+        let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(dir);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("filings.json"), generated).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("filings.json")).unwrap(),
+            generated
+        );
+    }
+}
+
+#[test]
+fn published_consent_vector_checksums_still_match() {
+    use sha2::Digest;
+    assert_eq!(
+        vector("config-consent-v2/key-operations.json")["cases"],
+        vector("config-consent-v3/key-operations.json")["cases"]
+    );
+    for folder in ["config-consent-v2", "config-plan-v2"] {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors")
+            .join(folder);
+        let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        for line in sums.lines() {
+            let (expected, name) = line.split_once("  ").unwrap();
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(bytes)),
+                expected,
+                "{folder}/{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn initial_and_reopened_cards_require_distinct_signed_rounds() {
+    let initial = vector("config-plan-v2/phone-get.json");
+    let reopened = vector("config-plan-v2/phone-reopened.json");
+    let second = vector("config-plan-v2/second-answer.json");
+    assert!(initial["reply"]["result"].get("round").is_none());
+    assert_eq!(reopened["reply"]["result"]["round"], json!(1));
+    assert_eq!(second["params"]["expectedRound"], json!(1));
+    for round in [1, 2] {
+        let mut awaits = 0;
+        let cingulate = FakeCingulate::new(move |method, params, filing| match method {
+            "consent.request" => filed(),
+            "consent.await" => {
+                awaits += 1;
+                let mut record = answered(
+                    awaits,
+                    "approve",
+                    Some(statement(filing, |s| {
+                        if awaits > 1 {
+                            s.round = round.to_string();
+                        }
+                    })),
+                );
+                record["round"] = json!(round);
+                Reply::Now(Ok(record))
+            }
+            "consent.report_unverified" => {
+                assert_eq!(params["code"], json!("plan"));
+                Reply::Now(Ok(json!({"state":"pending", "round":round})))
+            }
+            other => panic!("unexpected {other}"),
+        });
+        let request = request();
+        let reply = handler(Arc::clone(&cingulate), true)
+            .handle(request.clone(), BUDGET, CancellationToken::new())
+            .await;
+        assert_eq!(reply, approved(&request));
+        assert_eq!(
+            cingulate.methods(),
+            [
+                "consent.request",
+                "consent.await",
+                "consent.report_unverified",
+                "consent.await"
+            ]
+        );
+        assert_eq!(
+            cingulate.params("consent.report_unverified")[0]["answer_seq"],
+            json!(1)
+        );
+    }
 }
 
 /// The handler driven by Cingulate's own handler-generated replies: the

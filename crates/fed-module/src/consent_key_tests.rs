@@ -159,6 +159,7 @@ async fn status_reply_builds_a_statement_the_verifier_accepts() {
     assert!(ok);
     let card = CardBinding {
         elicitation_id: "el_round_trip".into(),
+        round: 0,
         plan_digest: format!("sha256:{}", "ab".repeat(32)),
         base_revision: "7".into(),
         filed_at_ms: 1_763_100_000_000,
@@ -170,6 +171,7 @@ async fn status_reply_builds_a_statement_the_verifier_accepts() {
         device_fingerprint: reply["device_fingerprint"].as_str().unwrap().into(),
         pairing_id: reply["pairing_id"].as_str().unwrap().into(),
         elicitation_id: card.elicitation_id.clone(),
+        round: card.round.to_string(),
         plan_digest: card.plan_digest.clone(),
         base_revision: card.base_revision.clone(),
         decision: "approved".into(),
@@ -232,7 +234,7 @@ async fn vectors_match_production() {
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({
-            "version": 2,
+            "version": 3,
             "computer": COMPUTER_HEX,
             "phone_static_key_hex": fixture.phone.to_hex(),
             "cases": cases,
@@ -240,7 +242,7 @@ async fn vectors_match_production() {
         .unwrap()
     );
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/config-consent-v2");
+        .join("../../test-vectors/config-consent-v3");
     if std::env::var_os("UPDATE_CONFIG_CONSENT_VECTORS").is_some() {
         let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR")
             .map(std::path::PathBuf::from)

@@ -145,6 +145,171 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/config-plan-v2/README.md": {
+        "sha256": "9d6355b27da6db50334047adcb34f0d0ab59bff989790c84e83ca54922cff4b2",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/README.md",
+    },
+    "test-vectors/config-plan-v2/SHA256SUMS": {
+        "sha256": "493f853aa668ff337f29eff1499daeaee28e4d9572d9d15825fb93270e484298",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/SHA256SUMS",
+    },
+    "test-vectors/config-plan-v2/approve.json": {
+        "sha256": "9c2af0b8dfcda3f1e26540773116f94ed358b817d8cea8f0c02de6efa5a3104d",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/approve.json",
+    },
+    "test-vectors/config-plan-v2/change-all-sections.json": {
+        "sha256": "526fab87194200954e956de3d6106c5507edd12f0455d301150466f0b2484a44",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/change-all-sections.json",
+    },
+    "test-vectors/config-plan-v2/decline.json": {
+        "sha256": "d39c9ff39f23dfa265a77ef3a4214500a257ffc1205544ca38c546d8455f09be",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/decline.json",
+    },
+    "test-vectors/config-plan-v2/empty-plan.json": {
+        "sha256": "229597289401547c5a188cf9965fcbc5f1c2f2072bdc1b8640ed5866c4247ba2",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/empty-plan.json",
+    },
+    "test-vectors/config-plan-v2/expiry.json": {
+        "sha256": "7ee394affef527100579f75bc161900f343cfe44fe97afbf109a3fde63550032",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/expiry.json",
+    },
+    "test-vectors/config-plan-v2/filing.json": {
+        "sha256": "a82136fd627ccac8aad005048a2b99daba6eb3bed3adb923a02619cdcbe29f21",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/filing.json",
+    },
+    "test-vectors/config-plan-v2/layer-file-only.json": {
+        "sha256": "b62b75bb76e4e26769676cfb65668a02e05ba1fd919a9b6c8970ec86fab4cfec",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/layer-file-only.json",
+    },
+    "test-vectors/config-plan-v2/malformed-layer-file-old.json": {
+        "sha256": "11001e1f9ddf50f3ff5ba1f9aa7a0898088f2479a8013a024120d1bcbcd36ab5",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/malformed-layer-file-old.json",
+    },
+    "test-vectors/config-plan-v2/missing-apply.json": {
+        "sha256": "fa386e6f870ece003269f84bec4268964c41251de60a2017db4c28244ec7f512",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/missing-apply.json",
+    },
+    "test-vectors/config-plan-v2/missing-statement.json": {
+        "sha256": "b0721d67f3d9b36737330be3e62f3e31c351a29c02d3c078df012e9c765fd9bf",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/missing-statement.json",
+    },
+    "test-vectors/config-plan-v2/over-cap-list.json": {
+        "sha256": "5ec16634053e63b884f7183fb4c11cd7dcc7e81e5fdd449d3601915c28db754f",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/over-cap-list.json",
+    },
+    "test-vectors/config-plan-v2/person-notices-two-rounds.json": {
+        "sha256": "7cfcb3cfd27234c112c95fea5099c50b601e2a885ed0b2601a7a4b950f2ea959",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/person-notices-two-rounds.json",
+    },
+    "test-vectors/config-plan-v2/phone-get.json": {
+        "sha256": "c6f33f17014665f50fb037b486d91277df262d09e6c23123c43fed5b0dae2ebc",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/phone-get.json",
+    },
+    "test-vectors/config-plan-v2/phone-list.json": {
+        "sha256": "e175802703038fe0d969e5437371b3b8d007bcba3b7a7bba5c01733c3bfacd35",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/phone-list.json",
+    },
+    "test-vectors/config-plan-v2/phone-reopened.json": {
+        "sha256": "c9a21aaa365e6087fe33a10bd806c65d76cf24a990decfd8fad104e9fd0ede11",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/phone-reopened.json",
+    },
+    "test-vectors/config-plan-v2/program-only.json": {
+        "sha256": "a3497b3089c86da3e2ff2ae91140e24df4a8c8c0285259dbb9778dc756b88ea2",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/program-only.json",
+    },
+    "test-vectors/config-plan-v2/report-unverified.json": {
+        "sha256": "19efd1868e2af4ebd341563fc86fb1f09642271af0fb7e5e8c56c07a2216ae22",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/report-unverified.json",
+    },
+    "test-vectors/config-plan-v2/requester-await.json": {
+        "sha256": "6c8f95a6fcc2ae72f13dbb92a3022f038256fda54a89ef146cd064e4556fff57",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/requester-await.json",
+    },
+    "test-vectors/config-plan-v2/requester-get.json": {
+        "sha256": "000980098ac096dc11c99d52407f48cf9470f1a46570ad1231adccfb2259a906",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/requester-get.json",
+    },
+    "test-vectors/config-plan-v2/rollback.json": {
+        "sha256": "19dd02955e0d31eb7baef5f392c6ce6b5590a4eaa03beffac7384cd71ed91d20",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/rollback.json",
+    },
+    "test-vectors/config-plan-v2/second-answer.json": {
+        "sha256": "7eadeb4ec59e5bee3a96ddc4acd8704a113e87106d96f1526cd3cf4782ae77aa",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/second-answer.json",
+    },
+    "test-vectors/config-plan-v2/stale-round.json": {
+        "sha256": "58b252131856724bdb188c2ac58be971f0b53bbe00b3c32f3762a86d8ab31a4c",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/stale-round.json",
+    },
+    "test-vectors/config-plan-v2/statement-reused.json": {
+        "sha256": "ac2e7e1db9497600512d60f0720d6f0e18e0671a8c05a3dcbc4a2b5ee22e5db2",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/statement-reused.json",
+    },
+    "test-vectors/config-plan-v2/unknown-transition.json": {
+        "sha256": "d09448db6c0d75c280f92703e6c79e2e3617253340de6190bc9785a490b8aa95",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/unknown-transition.json",
+    },
+    "test-vectors/config-plan-v2/withdraw.json": {
+        "sha256": "9a9cd40918c2e9274439f2e69da48ee4873764cee3cd4ec71e6aaef56ea63110",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/withdraw.json",
+    },
+    "test-vectors/config-plan-v2/wrong-filer.json": {
+        "sha256": "0394132c9aa94ce7f0ff1fff29f1cf4f035118fee47a25cac1ddc81df3ce51ff",
+        "source_repo": "cingulate@8db69f272990fbc42013c4037c971461085e0c5a (config-plan-vectors-v2)",
+        "source_path": "test-vectors/config-plan-v2/wrong-filer.json",
+    },
+    "test-vectors/config-consent-v3/README.md": {
+        "sha256": "e0c42362f4c03e460042d32a4c9c1fe07a90d39b1dc5dd58548d34dce96fd2bc",
+        "source_repo": "callosum (production-generated config-consent-v3 vectors)",
+        "source_path": "test-vectors/config-consent-v3/README.md",
+    },
+    "test-vectors/config-consent-v3/SHA256SUMS": {
+        "sha256": "62163b3aec6d3fda5ae9ccd58c018c2a3181c96852203bc65a0fe681f0189adf",
+        "source_repo": "callosum (production-generated config-consent-v3 vectors)",
+        "source_path": "crates/fed-module/src/consent_statement.rs",
+    },
+    "test-vectors/config-consent-v3/filings.json": {
+        "sha256": "eab3981d14bae4bb92c1d91c170eb44eb6a25715e7c72b62b91f49740aa528d1",
+        "source_repo": "callosum (production-generated config-consent-v3 vectors)",
+        "source_path": "crates/fed-module/src/config_consent.rs",
+    },
+    "test-vectors/config-consent-v3/key-operations.json": {
+        "sha256": "50679f981257192a47fd67ab85c47038f38669f0ded380d7669e7af5dd09c5d0",
+        "source_repo": "callosum (production-generated config-consent-v3 vectors)",
+        "source_path": "crates/fed-module/src/consent_key.rs",
+    },
+    "test-vectors/config-consent-v3/statements.json": {
+        "sha256": "2bfa6d626040105c71639b9b0caf2e1c07c2da9622e829b0a53d876954706ee8",
+        "source_repo": "callosum (production-generated config-consent-v3 vectors)",
+        "source_path": "crates/fed-module/src/consent_statement.rs",
+    },
     "test-vectors/config-consent-v2/README.md": {
         "sha256": "55671c17ad165d4ad715250d258bb26cbf9df86e33703c214a5c0ea8c7253874",
         "source_repo": "callosum (production-generated config-consent-v2 statement vectors)",

@@ -305,15 +305,15 @@ impl ConsentHandler {
             .clamp(1, MAX_BUDGET.as_millis() as u64);
         let correlation = hex::encode(rand::random::<[u8; 16]>());
         let filed_at_ms = (self.clock)();
+        let params = match filing_params(&request, &correlation, expires_in_ms) {
+            Ok(params) => params,
+            Err(reply) => return reply,
+        };
         // The filing is not raced against a cancel: a card whose filing was
         // abandoned mid-call might exist without an id to withdraw it by.
         let filed = self
             .cingulate
-            .call(
-                "consent.request",
-                filing_params(&request, &correlation, expires_in_ms),
-                CALL_TIMEOUT,
-            )
+            .call("consent.request", params, CALL_TIMEOUT)
             .await;
         let elicitation_id = match filed {
             Ok(result) => match result["elicitation_id"].as_str() {
@@ -332,6 +332,7 @@ impl ConsentHandler {
         };
         let card = CardBinding {
             elicitation_id: elicitation_id.clone(),
+            round: 0,
             plan_digest: request.plan_digest.as_str().to_string(),
             base_revision: request.base_revision.to_string(),
             filed_at_ms,
@@ -454,6 +455,13 @@ impl ConsentHandler {
         let directory = Arc::clone(&self.directory);
         let computer = self.computer_hex.clone();
         let card = card.clone();
+        // Cingulate omits the initial round; later rounds carry the same
+        // reopen count the phone sends as expectedRound.
+        let mut card = card;
+        card.round = match record.get("round") {
+            None => 0,
+            Some(round) => round.as_u64().ok_or(Check::Round)?,
+        };
         crate::blocking::run_blocking("consent statement check", move || {
             verify(
                 &statement,
@@ -487,36 +495,194 @@ impl ConsentHandler {
 }
 
 /// The `consent.request` params for one plan: Cingulate's closed
-/// `config_plan` filing, with typed change rows taken from the plan.
-pub fn filing_params(request: &ConsentRequest, correlation: &str, expires_in_ms: u64) -> Value {
+/// `config_plan` filing. Unknown content stays visible and Decline-only;
+/// content exceeding the phone's bounds is never filed or truncated.
+pub fn filing_params(
+    request: &ConsentRequest,
+    correlation: &str,
+    expires_in_ms: u64,
+) -> Result<Value, ConsentReply> {
+    build_filing(request, correlation, expires_in_ms).map_err(|()| {
+        ConsentReply::unavailable("the plan exceeds or does not fit the approval card")
+    })
+}
+
+type FilingResult<T> = Result<T, ()>;
+
+fn fits(condition: bool) -> FilingResult<()> {
+    condition.then_some(()).ok_or(())
+}
+
+fn text(value: &Value, max: usize) -> FilingResult<()> {
+    fits(
+        value
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= max),
+    )
+}
+
+fn json_fits(value: &Value, max: usize) -> FilingResult<()> {
+    fits(serde_json::to_vec(value).map_err(|_| ())?.len() <= max)
+}
+
+fn closed(value: &Value, members: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| object.keys().all(|key| members.contains(&key.as_str())))
+}
+
+fn decimal(value: &Value) -> FilingResult<String> {
+    if let Some(n) = value.as_u64() {
+        return Ok(n.to_string());
+    }
+    let s = value.as_str().ok_or(())?;
+    fits(!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?;
+    Ok(s.to_string())
+}
+
+fn build_filing(
+    request: &ConsentRequest,
+    correlation: &str,
+    expires_in_ms: u64,
+) -> FilingResult<Value> {
     let base_revision = request.base_revision.to_string();
     let changeset = &request.plan.changeset;
+    fits((1..=300_000).contains(&expires_in_ms))?;
+    fits(changeset.fields.len() <= 64)?;
     let changes: Vec<Value> = changeset.fields.iter().map(change_row).collect();
+    for row in &changes {
+        for (field, max) in [
+            ("module_id", 128),
+            ("path", 1024),
+            ("old_source", 64),
+            ("new_source", 64),
+            ("apply", 64),
+        ] {
+            text(&row[field], max)?;
+        }
+        if let Some(project) = row.get("project_id") {
+            text(project, 128)?;
+        }
+        value_bounds(row)?;
+    }
     let mut other_sections = Map::new();
-    if !changeset.affected_projects.is_empty() {
-        other_sections.insert(
-            "affected_projects".into(),
-            json!(changeset.affected_projects),
-        );
-    }
-    if !changeset.policy_changes.is_empty() {
-        other_sections.insert("policy_changes".into(), json!(changeset.policy_changes));
-    }
-    if !changeset.launch_manifests.is_empty() {
-        other_sections.insert("launch_manifests".into(), json!(changeset.launch_manifests));
-    }
-    if !changeset.apply_plan.is_null() {
-        other_sections.insert("apply_plan".into(), changeset.apply_plan.clone());
-    }
+    let apply = apply_section(&changeset.apply_plan, &mut other_sections)?;
     let mut plan = json!({
         "plan_digest": request.plan_digest.as_str(),
         "base_revision": base_revision,
         "changes": changes,
+        "apply": apply,
     });
+    fits(changeset.affected_projects.len() <= 64)?;
+    let mut seen = std::collections::HashSet::new();
+    for project in &changeset.affected_projects {
+        text(&json!(project), 128)?;
+        fits(seen.insert(project))?;
+    }
+    if !changeset.affected_projects.is_empty() {
+        plan["affected_projects"] = json!(changeset.affected_projects);
+    }
+    fits(changeset.policy_changes.len() <= 64)?;
+    let mut policies = Vec::new();
+    let mut unknown_policies = Vec::new();
+    for row in &changeset.policy_changes {
+        let kind = match row["path"].as_str() {
+            Some("declaration") => Some("declaration"),
+            Some("subc.jsonc") => Some("subc_jsonc"),
+            Some("reviewed_program") => Some("reviewed_program"),
+            _ if row["kind"] == "layer_file" => Some("layer_file"),
+            _ => None,
+        };
+        let Some(kind) = kind.filter(|kind| {
+            if *kind == "layer_file" {
+                closed(row, &["kind", "module_id", "old", "new", "layer"])
+            } else {
+                closed(row, &["path", "module_id", "old", "new", "reason"])
+            }
+        }) else {
+            unknown_policies.push(row.clone());
+            continue;
+        };
+        let mut policy = row.clone();
+        policy.as_object_mut().ok_or(())?.remove("path");
+        policy["kind"] = json!(kind);
+        sanitise_values(&mut policy)?;
+        value_bounds(&policy)?;
+        if kind == "subc_jsonc" {
+            fits(policy.get("module_id").is_none())?;
+        } else {
+            text(&policy["module_id"], 128)?;
+        }
+        if kind == "layer_file" {
+            text(&policy["layer"], 64)?;
+            fits(policy.get("reason").is_none())?;
+            layer_file_fact(&policy["old"])?;
+            layer_file_fact(&policy["new"])?;
+        } else {
+            fits(policy.get("layer").is_none())?;
+            if let Some(reason) = policy.get("reason") {
+                fits(reason.as_str().is_some_and(|s| s.len() <= 512))?;
+            }
+        }
+        policies.push(policy);
+    }
+    if !policies.is_empty() {
+        plan["policy_changes"] = json!(policies);
+    }
+    if !unknown_policies.is_empty() {
+        other_sections.insert("policy_changes".into(), json!(unknown_policies));
+    }
+
+    fits(changeset.launch_manifests.len() <= 64)?;
+    let mut manifests = Vec::new();
+    let mut unknown_manifests = Map::new();
+    for (module_id, manifest) in &changeset.launch_manifests {
+        text(&json!(module_id), 128)?;
+        let object = manifest.as_object().ok_or(())?;
+        let mut programs = Vec::new();
+        let mut unknown = manifest["origin"] == "development";
+        if let Some(origin) = manifest.get("origin") {
+            text(origin, 64)?;
+        }
+        for (key, value) in object {
+            if key == "origin" {
+                continue;
+            }
+            if let Some(input) = key.strip_prefix("program:") {
+                text(&json!(input), 1024)?;
+                let mut program = value.clone();
+                sanitise_values(&mut program)?;
+                value_bounds(&program)?;
+                unknown |= !closed(value, &["old", "new"]);
+                program["input"] = json!(input);
+                programs.push(program);
+            } else {
+                unknown = true;
+            }
+        }
+        fits(programs.len() <= 16)?;
+        if unknown {
+            unknown_manifests.insert(module_id.clone(), manifest.clone());
+        } else {
+            fits(!programs.is_empty())?;
+            text(&manifest["origin"], 64)?;
+            manifests.push(
+                json!({"module_id": module_id, "origin": manifest["origin"], "programs": programs}),
+            );
+        }
+    }
+    if !manifests.is_empty() {
+        plan["launch_manifests"] = json!(manifests);
+    }
+    if !unknown_manifests.is_empty() {
+        other_sections.insert("launch_manifests".into(), json!(unknown_manifests));
+    }
+    fits(!changes.is_empty() || !policies.is_empty() || !manifests.is_empty())?;
     if !other_sections.is_empty() {
         plan["other_sections"] = Value::Object(other_sections);
+        json_fits(&plan["other_sections"], 16_384)?;
     }
-    json!({
+    let params = json!({
         "kind": "config_plan",
         "expires_in_ms": expires_in_ms,
         "binding": {
@@ -526,7 +692,151 @@ pub fn filing_params(request: &ConsentRequest, correlation: &str, expires_in_ms:
             "input_vector": request.input_vector,
         },
         "config_plan": plan,
-    })
+    });
+    json_fits(&params["binding"], 4096)?;
+    Ok(params)
+}
+
+fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<Value> {
+    let object = value.as_object().ok_or(())?;
+    fits(matches!(
+        value["operation"].as_str(),
+        Some("change" | "rollback")
+    ))?;
+    let rollback_to = if value["operation"] == "rollback" {
+        json!(decimal(&value["rollback_to"])?)
+    } else {
+        fits(value["rollback_to"].is_null())?;
+        Value::Null
+    };
+    let mut unknown = Map::new();
+    for (key, value) in object {
+        if ![
+            "operation",
+            "rollback_to",
+            "module_transitions",
+            "review",
+            "rollback_programs",
+            "reviewed_programs",
+            "previous",
+            "snapshot",
+        ]
+        .contains(&key.as_str())
+        {
+            unknown.insert(key.clone(), value.clone());
+        }
+    }
+    let review = match &value["review"] {
+        Value::Null => Value::Null,
+        review if review == &json!({"supervisor_reconcile": true}) => review.clone(),
+        review => {
+            unknown.insert("review".into(), review.clone());
+            Value::Null
+        }
+    };
+    let transitions = value["module_transitions"].as_object().ok_or(())?;
+    fits(transitions.len() <= 64)?;
+    let mut modules = Vec::new();
+    let mut unknown_modules = Map::new();
+    // Sort explicitly even when serde_json is built with insertion-order maps.
+    let mut transitions: Vec<_> = transitions.iter().collect();
+    transitions.sort_by_key(|(module_id, _)| *module_id);
+    for (module_id, transition) in transitions {
+        text(&json!(module_id), 128)?;
+        let deferred = transition["deferred_live_fields"].as_array().ok_or(())?;
+        fits(deferred.len() <= 64)?;
+        for path in deferred {
+            text(path, 1024)?;
+        }
+        text(&transition["explanation"], 512)?;
+        fits(
+            !transition["explanation"]
+                .as_str()
+                .ok_or(())?
+                .chars()
+                .any(|c| c.is_control() && c != '\n'),
+        )?;
+        for flag in [
+            "whole_generation",
+            "waits_for_next_start",
+            "waits_for_daemon_restart",
+        ] {
+            fits(transition[flag].is_boolean())?;
+        }
+        let kind = match transition["transition"].as_str() {
+            // The config-gate design's new-supervision rule (§8) keeps these
+            // policy inputs pending until the next supervision starts.
+            Some("next_supervision") => Some("next_start"),
+            kind => kind,
+        };
+        if !matches!(
+            kind,
+            Some("live" | "module_restart" | "next_start" | "daemon_restart")
+        ) || !closed(
+            transition,
+            &[
+                "transition",
+                "whole_generation",
+                "waits_for_next_start",
+                "waits_for_daemon_restart",
+                "deferred_live_fields",
+                "explanation",
+            ],
+        ) {
+            unknown_modules.insert(module_id.clone(), transition.clone());
+        } else {
+            let mut module = transition.clone();
+            module["transition"] = json!(kind);
+            module["module_id"] = json!(module_id);
+            modules.push(module);
+        }
+    }
+    if !unknown_modules.is_empty() {
+        unknown.insert("module_transitions".into(), json!(unknown_modules));
+    }
+    if !unknown.is_empty() {
+        other.insert("apply_plan".into(), json!(unknown));
+    }
+    Ok(
+        json!({"operation": value["operation"], "rollback_to": rollback_to, "modules": modules, "review": review}),
+    )
+}
+
+fn layer_file_fact(value: &Value) -> FilingResult<()> {
+    fits(
+        value == &json!({"absent": true})
+            || (closed(value, &["sha256", "bytes"])
+                && value["bytes"].as_u64().is_some()
+                && value["sha256"].as_str().is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })),
+    )
+}
+
+fn value_bounds(row: &Value) -> FilingResult<()> {
+    for field in ["old", "new"] {
+        json_fits(row.get(field).ok_or(())?, 4096)?;
+    }
+    Ok(())
+}
+
+fn sanitise_values(row: &mut Value) -> FilingResult<()> {
+    for field in ["old", "new"] {
+        let value = recorded_value(row.get(field).ok_or(())?);
+        row[field] = value;
+    }
+    Ok(())
+}
+
+fn recorded_value(value: &Value) -> Value {
+    match value {
+        Value::Object(object) if object.get("kind") == Some(&json!("value")) => {
+            object.get("value").cloned().unwrap_or(Value::Null)
+        }
+        other => other.clone(),
+    }
 }
 
 /// One plan field change as a card row. A recorded value shows as the value
@@ -534,17 +844,11 @@ pub fn filing_params(request: &ConsentRequest, correlation: &str, expires_in_ms:
 /// a value changed without seeing it.
 fn change_row<T: serde::Serialize>(field: &T) -> Value {
     let field = serde_json::to_value(field).unwrap_or(Value::Null);
-    let recorded = |value: &Value| match value {
-        Value::Object(object) if object.get("kind") == Some(&json!("value")) => {
-            object.get("value").cloned().unwrap_or(Value::Null)
-        }
-        other => other.clone(),
-    };
     let mut row = json!({
         "module_id": field["module_id"],
         "path": field["path"],
-        "old": recorded(&field["old"]),
-        "new": recorded(&field["new"]),
+        "old": recorded_value(&field["old"]),
+        "new": recorded_value(&field["new"]),
         "old_source": field["old_source"],
         "new_source": field["new_source"],
         "apply": field["apply"],

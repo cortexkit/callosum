@@ -15,7 +15,7 @@
 //!  "decision":"approved","device_fingerprint":"<32 hex>",
 //!  "elicitation_id":"<card id>",
 //!  "issued_at_ms":"1700000000000","pairing_id":"<incarnation>:<counter>",
-//!  "plan_digest":"sha256:<64 hex>","v":"ck-config-consent/v2"}
+//!  "plan_digest":"sha256:<64 hex>","round":"0","v":"ck-config-consent/v3"}
 //! ```
 //!
 //! The signature is DER ECDSA P-256 with SHA-256 over those exact bytes, by
@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The statement's `v` member.
-pub const STATEMENT_VERSION: &str = "ck-config-consent/v2";
+pub const STATEMENT_VERSION: &str = "ck-config-consent/v3";
 
 /// Clock skew allowed between the phone and this computer on each side of the
 /// card's lifetime.
@@ -48,18 +48,20 @@ pub struct Statement {
     pub device_fingerprint: String,
     pub pairing_id: String,
     pub elicitation_id: String,
+    pub round: String,
     pub plan_digest: String,
     pub base_revision: String,
     pub decision: String,
     pub issued_at_ms: String,
 }
 
-const MEMBERS: [&str; 9] = [
+const MEMBERS: [&str; 10] = [
     "v",
     "computer",
     "device_fingerprint",
     "pairing_id",
     "elicitation_id",
+    "round",
     "plan_digest",
     "base_revision",
     "decision",
@@ -71,12 +73,14 @@ const MEMBERS: [&str; 9] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
     /// Exactly the statement's members, all strings, canonical bytes, the
-    /// right `v`, and a decimal `issued_at_ms`.
+    /// right `v`, and canonical decimal `round` and `issued_at_ms`.
     Parse,
     /// `computer` is this computer's static key.
     Computer,
     /// `elicitation_id`, `plan_digest` and `base_revision` match the open card.
     Binding,
+    /// The signed round equals the answered card's reopen count.
+    Round,
     /// `device_fingerprint` is a currently paired, verified phone and
     /// `pairing_id` is its current pairing.
     Device,
@@ -97,6 +101,7 @@ impl Check {
             Self::Parse => "parse",
             Self::Computer => "computer",
             Self::Binding => "binding",
+            Self::Round => "round",
             Self::Device => "device",
             Self::Key => "key",
             Self::Signature => "signature",
@@ -113,7 +118,7 @@ impl Check {
     pub fn report_code(self) -> &'static str {
         match self {
             Self::Parse | Self::Signature => "signature",
-            Self::Computer | Self::Binding => "plan",
+            Self::Computer | Self::Binding | Self::Round => "plan",
             Self::Device | Self::Key => "key",
             Self::Time => "time",
             Self::Decision => "decision",
@@ -126,6 +131,8 @@ impl Check {
 pub struct CardBinding {
     /// The id returned by Cingulate when callosum filed this card.
     pub elicitation_id: String,
+    /// Cingulate's reopen count, zero on the initial round.
+    pub round: u64,
     pub plan_digest: String,
     /// Decimal string, as the statement carries it.
     pub base_revision: String,
@@ -176,6 +183,9 @@ pub fn verify(
     {
         return Err(Check::Binding);
     }
+    if decimal_u64(&parsed.round) != Some(card.round) {
+        return Err(Check::Round);
+    }
     let phone = directory
         .current_phone(&parsed.device_fingerprint)
         .filter(|phone| phone.pairing_id == parsed.pairing_id)
@@ -217,6 +227,7 @@ pub fn parse(bytes: &[u8]) -> Option<(Statement, u64)> {
         return None;
     }
     let issued_at_ms = decimal_u64(&statement.issued_at_ms)?;
+    decimal_u64(&statement.round)?;
     Some((statement, issued_at_ms))
 }
 
