@@ -579,7 +579,12 @@ async fn route_open_cancelled_shared_opener_records_the_lost_answer_proof() {
         false,
     ));
     assert!(futures_util::poll!(&mut leader).is_pending());
-    let _open = next_route_open(&mut daemon).await;
+    // Keep driving the opener through the SDK's server.describe round trip
+    // until route.open is on the wire, then leave that open unanswered.
+    let _open = tokio::select! {
+        outcome = &mut leader => panic!("the unanswered route.open completed: {outcome:?}"),
+        open = next_route_open(&mut daemon) => open,
+    };
     let mut waiter =
         Box::pin(dispatch.call(&second_effect, "quota", CallSurfaceKind::Tool, body, false));
     // Polling into the SDK's shared opening makes the drop deterministic: the
