@@ -274,6 +274,7 @@
         modules: Vec<fed_core::catalog::LocalModule>,
     ) -> LocalCatalog {
         LocalCatalog {
+            phone_declarations: Default::default(),
             sharing: Default::default(),
             generation,
             modules,

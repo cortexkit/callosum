@@ -6095,6 +6095,7 @@ mod tests {
     fn tool_catalog(generation: u64, execution_mode: WireExecutionMode) -> LocalCatalog {
         LocalCatalog {
             sharing: Default::default(),
+            phone_declarations: Default::default(),
             generation,
             modules: vec![LocalModule {
                 operation_deferral: Default::default(),
@@ -6120,6 +6121,7 @@ mod tests {
     fn management_catalog(generation: u64, kind: WireOpKind) -> LocalCatalog {
         LocalCatalog {
             sharing: Default::default(),
+            phone_declarations: Default::default(),
             generation,
             modules: vec![LocalModule {
                 operation_deferral: Default::default(),

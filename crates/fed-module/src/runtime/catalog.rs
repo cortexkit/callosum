@@ -95,6 +95,32 @@ pub(super) async fn publish_catalog_if_changed(
         Some(Ok(current)) if current.generation == local.generation
     );
     if changed {
+        {
+            let current = shared.catalog_tx.borrow();
+            let previous = current.as_ref().and_then(|current| current.as_ref().ok());
+            for (module, declaration) in local.phone_declarations.iter() {
+                let before = previous.and_then(|catalog| catalog.phone_declarations.get(module));
+                if before != Some(declaration)
+                    && (before.is_some_and(|before| !before.operations.is_empty())
+                        || !declaration.operations.is_empty())
+                {
+                    tracing::info!(target: "runtime",
+                        "declared phone operations module={module} first_party={} count={} (not granted)",
+                        declaration.first_party, declaration.operations.len());
+                }
+            }
+            if let Some(previous) = previous {
+                for (module, declaration) in previous.phone_declarations.iter() {
+                    if !declaration.operations.is_empty()
+                        && !local.phone_declarations.contains_key(module)
+                    {
+                        tracing::info!(target: "runtime",
+                            "declared phone operations module={module} first_party={} count=0 (not granted)",
+                            declaration.first_party);
+                    }
+                }
+            }
+        }
         let sharing = shared.sharing.clone();
         let store = Arc::clone(&shared.store);
         let catalog_tx = shared.catalog_tx.clone();
@@ -142,7 +168,11 @@ fn report_dropped_frames(shared: &Shared, watch: &mut crate::subc::DroppedFrameW
 /// Obtain a real initial catalog before any peer runtime can become established.
 pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
     for attempt in 1..=CATALOG_SEED_ATTEMPTS {
-        match shared.catalog.list().await {
+        match shared
+            .catalog
+            .list_for_provider(&shared.own_module_id)
+            .await
+        {
             Ok(local) => {
                 record_successful_catalog_poll(shared);
                 publish_catalog_if_changed(shared, local).await?;
@@ -154,9 +184,13 @@ pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
                 ));
             }
             Err(error) if attempt < CATALOG_SEED_ATTEMPTS => {
-                tracing::warn!(target: "runtime",
-                    "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
-                );
+                if matches!(error, CatalogClientError::CatalogChanged) {
+                    tracing::debug!(target: "runtime", "startup catalog changed during declaration read; retrying");
+                } else {
+                    tracing::warn!(target: "runtime",
+                        "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
+                    );
+                }
                 sleep(CATALOG_SEED_RETRY_DELAY).await;
             }
             Err(error) => {
@@ -204,7 +238,7 @@ pub(super) async fn run_catalog_hub_loop(
             _ = tick.tick() => {
                 next_poll = tokio::time::Instant::now() + cadence;
                 report_dropped_frames(&shared, &mut dropped_frames);
-                match shared.catalog.list().await {
+                match shared.catalog.list_for_provider(&shared.own_module_id).await {
                     Ok(local) => {
                         record_successful_catalog_poll(&shared);
                         if let Err(error) = publish_catalog_if_changed(&shared, local).await {
@@ -223,6 +257,7 @@ pub(super) async fn run_catalog_hub_loop(
                         shared.shutdown.cancel();
                         return;
                     }
+                    Err(CatalogClientError::CatalogChanged) => {}
                     Err(error) => {
                         tracing::warn!(target: "runtime", "catalog.list failed: {error}");
                     }

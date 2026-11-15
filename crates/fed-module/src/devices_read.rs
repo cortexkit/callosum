@@ -343,6 +343,7 @@ pub(crate) mod fixture {
             let catalog_tx = new_catalog_watch();
             catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
                 sharing: Default::default(),
+                phone_declarations: Default::default(),
                 generation: 1,
                 modules: vec![LocalModule {
                     operation_deferral: Default::default(),

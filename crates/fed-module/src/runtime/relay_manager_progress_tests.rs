@@ -333,6 +333,7 @@ mod relay_manager_progress {
         shared
             .catalog_tx
             .send_replace(Some(Ok(Arc::new(LocalCatalog {
+                phone_declarations: Default::default(),
             sharing: Default::default(),
                 generation: 1,
                 modules: vec![module],

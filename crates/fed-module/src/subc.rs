@@ -9,7 +9,12 @@
 //!   admitted, canonicalized call onto the local tool provider through
 //!   `SubcConsumer` with the profile-authored BindIdentity (§8.4).
 
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use fed_core::catalog::{
     LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency, WireExecutionMode,
@@ -143,6 +148,7 @@ pub struct CatalogClient {
     pub(crate) deferred_providers: Arc<std::sync::RwLock<DeferredProviders>>,
     deferred_daemon: std::sync::atomic::AtomicBool,
     daemon_version: std::sync::RwLock<Option<String>>,
+    phone_declarations: Mutex<PhoneDeclarationCache>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -167,6 +173,134 @@ pub struct LocalCatalog {
     pub generation: u64,
     pub modules: Vec<LocalModule>,
     pub sharing: crate::sharing::Declarations,
+    /// Observations only, published with the live catalog they were checked against.
+    /// No exposure or admission path consumes these declarations yet.
+    pub phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PhoneAudience {
+    Phone,
+    Simulator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PhoneOperationSurface {
+    Management,
+    Tool,
+}
+
+pub type PhoneOperations = BTreeMap<(PhoneOperationSurface, String), BTreeSet<PhoneAudience>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModulePhoneDeclaration {
+    pub operations: PhoneOperations,
+    pub first_party: bool,
+    pub incarnation: Option<String>,
+    pub spawn: Option<u64>,
+    pub approved_digest: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct PhoneDeclarationCache {
+    provider: String,
+    generation: Option<u64>,
+    modules: BTreeMap<String, CachedPhoneDeclaration>,
+}
+
+#[derive(Clone)]
+struct CachedPhoneDeclaration {
+    raw: Option<serde_json::Map<String, serde_json::Value>>,
+    parsed: ModulePhoneDeclaration,
+}
+
+fn parse_phone_operations(
+    entry: &CatalogEntry,
+    declaration: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> (PhoneOperations, Option<&'static str>) {
+    let mut operations = PhoneOperations::new();
+    let Some(declaration) = declaration else {
+        return (operations, None);
+    };
+    if declaration
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        return (operations, Some("unsupported declaration version"));
+    }
+    if serde_json::to_vec(declaration).map_or(true, |bytes| {
+        bytes.len() > subc_protocol::provider_declarations::MAX_PROVIDER_DECLARATION_BYTES
+    }) {
+        return (operations, Some("declaration exceeds provider size limit"));
+    }
+    let Some(declared) = declaration
+        .get("phone_operations")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return (operations, Some("phone_operations is not an array"));
+    };
+    let mut ignored = false;
+    for operation in declared {
+        let surface = match operation.get("surface").and_then(serde_json::Value::as_str) {
+            Some("management") => PhoneOperationSurface::Management,
+            Some("tool") => PhoneOperationSurface::Tool,
+            _ => {
+                ignored = true;
+                continue;
+            }
+        };
+        let Some(name) = operation.get("name").and_then(serde_json::Value::as_str) else {
+            ignored = true;
+            continue;
+        };
+        let own_operation = entry.roles.iter().any(|role| match (surface, role) {
+            (PhoneOperationSurface::Tool, ProviderRole::ToolProvider { tools, .. }) => {
+                tools.iter().any(|tool| tool.name == name)
+            }
+            (
+                PhoneOperationSurface::Management,
+                ProviderRole::ManagementSurface { operations, .. },
+            ) => operations.iter().any(|operation| operation.name == name),
+            _ => false,
+        });
+        if !own_operation
+            || fed_core::profile::CONSUMED_SERVICES.contains(&entry.module_id.as_str())
+            || (surface == PhoneOperationSurface::Management
+                && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
+        {
+            ignored = true;
+            continue;
+        }
+        let Some(audiences) = operation
+            .get("audience")
+            .and_then(serde_json::Value::as_array)
+        else {
+            ignored = true;
+            continue;
+        };
+        let audiences: BTreeSet<_> = audiences
+            .iter()
+            .filter_map(|audience| match audience.as_str() {
+                Some("phone") => Some(PhoneAudience::Phone),
+                Some("simulator") => Some(PhoneAudience::Simulator),
+                _ => {
+                    ignored = true;
+                    None
+                }
+            })
+            .collect();
+        if !audiences.is_empty() {
+            operations
+                .entry((surface, name.to_owned()))
+                .or_default()
+                .extend(audiences);
+        }
+    }
+    (
+        operations,
+        ignored.then_some("ignored invalid phone operation entries"),
+    )
 }
 
 impl CatalogClient {
@@ -179,6 +313,7 @@ impl CatalogClient {
             deferred_providers: Default::default(),
             deferred_daemon: Default::default(),
             daemon_version: Default::default(),
+            phone_declarations: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -194,6 +329,7 @@ impl CatalogClient {
             deferred_providers: Default::default(),
             deferred_daemon: Default::default(),
             daemon_version: Default::default(),
+            phone_declarations: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -220,6 +356,13 @@ impl CatalogClient {
     /// dropped here: re-exporting a re-export would loop catalogs between
     /// peers, and §7.1 forbids `:` in snapshot module ids anyway.
     pub async fn list(&self) -> Result<LocalCatalog, CatalogClientError> {
+        self.list_for_provider("callosum").await
+    }
+
+    pub(crate) async fn list_for_provider(
+        &self,
+        provider: &str,
+    ) -> Result<LocalCatalog, CatalogClientError> {
         #[cfg(test)]
         if let Some(scripted) = self.scripted.as_ref() {
             scripted
@@ -239,17 +382,135 @@ impl CatalogClient {
                 }
             };
         }
-        self.list_with_timeout(CONTROL_TIMEOUT).await
+        self.list_for_provider_with_timeout(provider, CONTROL_TIMEOUT)
+            .await
     }
 
+    #[cfg(test)]
     async fn list_with_timeout(
         &self,
         control_timeout: Duration,
     ) -> Result<LocalCatalog, CatalogClientError> {
+        self.list_for_provider_with_timeout("callosum", control_timeout)
+            .await
+    }
+
+    async fn list_for_provider_with_timeout(
+        &self,
+        provider: &str,
+        control_timeout: Duration,
+    ) -> Result<LocalCatalog, CatalogClientError> {
+        // All changed-module reads share one budget, not one timeout per module.
+        let deadline = tokio::time::Instant::now() + control_timeout;
+        let mut cache = self.phone_declarations.lock().await;
+        let (generation, modules) = self.catalog_read(None, control_timeout).await?;
+        let mut next = if cache.provider == provider {
+            cache.clone()
+        } else {
+            PhoneDeclarationCache {
+                provider: provider.to_owned(),
+                ..Default::default()
+            }
+        };
+        let mut warnings = Vec::new();
+        next.modules
+            .retain(|id, _| modules.iter().any(|entry| &entry.module_id == id));
+        for entry in &modules {
+            if !fed_core::profile::valid_identifier(&entry.module_id) {
+                continue;
+            }
+            let previous = next.modules.get(&entry.module_id);
+            let changed_digest = previous.is_none_or(|previous| {
+                previous.parsed.approved_digest != entry.approved_declarations_digest
+            });
+            let raw = if changed_digest {
+                let remaining = deadline
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .ok_or(CatalogClientError::Timeout)?;
+                let (filtered_generation, filtered) =
+                    self.catalog_read(Some(&entry.module_id), remaining).await?;
+                let filtered = filtered
+                    .into_iter()
+                    .find(|filtered| filtered.module_id == entry.module_id);
+                let Some(filtered) = filtered.filter(|filtered| {
+                    filtered_generation == generation
+                        && filtered.approved_declarations_digest
+                            == entry.approved_declarations_digest
+                        && filtered.incarnation == entry.incarnation
+                        && filtered.spawn == entry.spawn
+                }) else {
+                    tracing::debug!(target: "subc", module = %entry.module_id, "catalog changed during declaration read; retrying next poll");
+                    return Err(CatalogClientError::CatalogChanged);
+                };
+                filtered
+                    .approved_declarations
+                    .and_then(|mut declarations| declarations.remove(provider))
+            } else {
+                previous.and_then(|previous| previous.raw.clone())
+            };
+            let (operations, warning) = parse_phone_operations(entry, raw.as_ref());
+            // Warnings describe the module once per catalog change, not every poll.
+            if let Some(warning) =
+                warning.filter(|_| changed_digest || cache.generation != Some(generation))
+            {
+                warnings.push((&entry.module_id, warning));
+            }
+            let parsed = ModulePhoneDeclaration {
+                operations,
+                first_party: entry.first_party.unwrap_or(false),
+                incarnation: entry.incarnation.clone(),
+                spawn: entry.spawn,
+                approved_digest: entry.approved_declarations_digest.clone(),
+            };
+            next.modules.insert(
+                entry.module_id.clone(),
+                CachedPhoneDeclaration { raw, parsed },
+            );
+        }
+        let phone_declarations = next
+            .modules
+            .iter()
+            .map(|(id, cached)| (id.clone(), cached.parsed.clone()))
+            .collect::<BTreeMap<_, _>>()
+            .into();
+        next.generation = Some(generation);
+        // Commit only after every filtered read succeeded, so churn cannot advance
+        // a digest or replace declarations beside a catalog we did not publish.
+        *cache = next;
+        for (module, warning) in warnings {
+            tracing::warn!(target: "subc", %module, "{warning}");
+        }
+        let sharing = crate::sharing::Declarations::from_catalog(&modules);
+        *self
+            .deferred_providers
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = deferred_provider_declarations(&modules);
+        *self
+            .federated_providers
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = federated_provider_principals(&modules);
+        Ok(LocalCatalog {
+            generation,
+            modules: modules
+                .into_iter()
+                .filter_map(local_module_from_catalog_entry)
+                .collect(),
+            sharing,
+            phone_declarations,
+        })
+    }
+
+    async fn catalog_read(
+        &self,
+        module_id: Option<&str>,
+        control_timeout: Duration,
+    ) -> Result<(u64, Vec<CatalogEntry>), CatalogClientError> {
         let mut guard = self.stream.lock().await;
         let corr = next_nonzero_corr(&self.next_corr);
-        let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
-            .expect("catalog.list serialization cannot fail");
+        let body = serde_json::to_vec(&ClientControlRequest::CatalogList {
+            module_id: module_id.map(str::to_owned),
+        })
+        .expect("catalog.list serialization cannot fail");
         // Channel 0 is the control channel; its reserved epoch is 0 (subc wire
         // v1-final: epochs are per-route, control never rebinds).
         let frame = Frame::build(
@@ -314,26 +575,7 @@ impl CatalogClient {
             ));
         };
 
-        let sharing = crate::sharing::Declarations::from_catalog(&modules);
-        *self
-            .deferred_providers
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = deferred_provider_declarations(&modules);
-        *self
-            .federated_providers
-            .write()
-            .unwrap_or_else(|p| p.into_inner()) = federated_provider_principals(&modules);
-        let mut local = Vec::new();
-        for entry in modules {
-            if let Some(module) = local_module_from_catalog_entry(entry) {
-                local.push(module);
-            }
-        }
-        Ok(LocalCatalog {
-            generation,
-            modules: local,
-            sharing,
-        })
+        Ok((generation, modules))
     }
 
     async fn connect(&self) -> Result<TcpStream, CatalogClientError> {
@@ -657,6 +899,7 @@ pub enum CatalogClientError {
     IncompatibleDaemon(String),
     Io(String),
     Timeout,
+    CatalogChanged,
     ConnectionClosed,
     Rejected(String),
     MissingCapability(String),
@@ -669,6 +912,7 @@ impl std::fmt::Display for CatalogClientError {
             Self::IncompatibleDaemon(e) => write!(f, "incompatible catalog daemon: {e}"),
             Self::Io(e) => write!(f, "catalog io: {e}"),
             Self::Timeout => f.write_str("catalog.list timed out"),
+            Self::CatalogChanged => f.write_str("catalog changed during declaration read"),
             Self::ConnectionClosed => f.write_str("catalog connection closed"),
             Self::Rejected(e) => write!(f, "catalog.list rejected: {e}"),
             Self::MissingCapability(capability) => {
@@ -4360,6 +4604,302 @@ mod tests {
         assert_eq!(next_nonzero_corr(&counter), u64::MAX);
         assert_eq!(next_nonzero_corr(&counter), 1);
         assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    fn phone_declaration_entry() -> CatalogEntry {
+        CatalogEntry::new(
+            "quota",
+            vec![tool_role(), management_role(Concurrency::Serial)],
+            vec![],
+        )
+    }
+
+    fn phone_declaration(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn phone_declaration_valid_v1() {
+        let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
+            {"surface": "tool", "name": "read", "audience": ["phone"]},
+            {"surface": "management", "name": "usage.get", "audience": ["simulator"]}
+        ]}));
+        let (operations, warning) =
+            parse_phone_operations(&phone_declaration_entry(), Some(&declaration));
+        assert_eq!(warning, None);
+        assert_eq!(
+            operations,
+            BTreeMap::from([
+                (
+                    (PhoneOperationSurface::Tool, "read".into()),
+                    BTreeSet::from([PhoneAudience::Phone])
+                ),
+                (
+                    (PhoneOperationSurface::Management, "usage.get".into()),
+                    BTreeSet::from([PhoneAudience::Simulator])
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn phone_declaration_wrong_version_ignores_whole() {
+        for version in [json!(2), json!(0), json!("1"), json!(1.0), json!(null)] {
+            let declaration = phone_declaration(json!({"version": version, "phone_operations": [
+                {"surface": "tool", "name": "read", "audience": ["phone"]}
+            ]}));
+            let (operations, warning) =
+                parse_phone_operations(&phone_declaration_entry(), Some(&declaration));
+            assert!(
+                operations.is_empty(),
+                "version {version} must ignore the whole declaration"
+            );
+            assert_eq!(warning, Some("unsupported declaration version"));
+        }
+    }
+
+    #[test]
+    fn phone_declaration_unknown_audience_is_ignored() {
+        let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
+            {"surface": "tool", "name": "read", "audience": ["future", "phone"]},
+            {"surface": "management", "name": "usage.get", "audience": ["computer"]}
+        ]}));
+        let (operations, _) =
+            parse_phone_operations(&phone_declaration_entry(), Some(&declaration));
+        assert_eq!(
+            operations,
+            BTreeMap::from([(
+                (PhoneOperationSurface::Tool, "read".into()),
+                BTreeSet::from([PhoneAudience::Phone])
+            ),])
+        );
+    }
+
+    #[test]
+    fn phone_declaration_duplicate_audiences_union() {
+        let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
+            {"surface": "tool", "name": "read", "audience": ["phone"]},
+            {"surface": "tool", "name": "read", "audience": ["simulator"]},
+            {"surface": "tool", "name": "read", "audience": ["phone"]}
+        ]}));
+        let (operations, _) =
+            parse_phone_operations(&phone_declaration_entry(), Some(&declaration));
+        assert_eq!(
+            operations,
+            BTreeMap::from([(
+                (PhoneOperationSurface::Tool, "read".into()),
+                BTreeSet::from([PhoneAudience::Phone, PhoneAudience::Simulator])
+            ),])
+        );
+    }
+
+    #[test]
+    fn phone_declaration_requires_own_live_surface() {
+        let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
+            {"surface": "tool", "name": "absent", "audience": ["phone"]},
+            {"surface": "management", "name": "read", "audience": ["phone"]},
+            {"surface": "tool", "name": "usage.get", "audience": ["phone"]}
+        ]}));
+        let (operations, warning) =
+            parse_phone_operations(&phone_declaration_entry(), Some(&declaration));
+        assert!(operations.is_empty());
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn phone_declaration_consumed_service_is_refused() {
+        let mut entry = phone_declaration_entry();
+        entry.module_id = "claustrum".into();
+        let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
+            {"surface": "tool", "name": "read", "audience": ["phone"]},
+            {"surface": "management", "name": "usage.get", "audience": ["simulator"]}
+        ]}));
+        let (operations, warning) = parse_phone_operations(&entry, Some(&declaration));
+        assert!(operations.is_empty());
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn phone_declaration_never_federate_is_refused() {
+        let names = crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS;
+        let mut role = management_role(Concurrency::Serial);
+        if let ProviderRole::ManagementSurface { operations, .. } = &mut role {
+            *operations = names
+                .iter()
+                .map(|name| ManagementOperation {
+                    name: (*name).into(),
+                    description: None,
+                    kind: ManagementOperationKind::Query,
+                })
+                .collect();
+        }
+        let entry = CatalogEntry::new("quota", vec![role], vec![]);
+        let declaration = phone_declaration(
+            json!({"version": 1, "phone_operations": names.iter().map(|name| {
+            json!({"surface": "management", "name": name, "audience": ["phone"]})
+        }).collect::<Vec<_>>()}),
+        );
+        let (operations, warning) = parse_phone_operations(&entry, Some(&declaration));
+        assert!(operations.is_empty());
+        assert!(warning.is_some());
+    }
+
+    async fn phone_catalog_script(
+        responses: Vec<(Option<&str>, u64, CatalogEntry)>,
+    ) -> (
+        CatalogClient,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CatalogClient::new(Path::new("unused-connector"));
+        *client.stream.lock().await = Some(
+            TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+        );
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        let responses: Vec<_> = responses
+            .into_iter()
+            .map(|(module, generation, entry)| (module.map(str::to_owned), generation, entry))
+            .collect();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for (module_id, generation, entry) in responses {
+                let request = timeout(Duration::from_secs(30), read_frame(&mut stream))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body, json!({"op": "catalog.list", "module_id": module_id}));
+                if module_id.is_some() {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                let reply = Frame::build(FrameType::Response, Flags::new(false, Priority::Passive, false), 0, 0, request.header.corr,
+                    serde_json::to_vec(&json!({"op": "catalog.list", "generation": generation, "modules": [entry], "subc_ops": []})).unwrap()).unwrap();
+                write_frame(&mut stream, &reply).await.unwrap();
+            }
+        });
+        (client, server, reads)
+    }
+
+    fn phone_catalog_entry(digest: &str) -> CatalogEntry {
+        let mut entry = phone_declaration_entry();
+        entry.first_party = Some(true);
+        entry.incarnation = Some("daemon-incarnation".into());
+        entry.spawn = Some(7);
+        entry.approved_declarations_digest = Some(digest.into());
+        entry
+    }
+
+    fn phone_catalog_filtered(mut entry: CatalogEntry) -> CatalogEntry {
+        entry.requested_declarations = Some(BTreeMap::from([(
+            "custom-callosum".into(),
+            phone_declaration(json!({
+                "version": 1, "phone_operations": [{"surface": "management", "name": "usage.reset", "audience": ["phone"]}]
+            })),
+        )]));
+        entry.approved_declarations = Some(BTreeMap::from([
+            (
+                "custom-callosum".into(),
+                phone_declaration(json!({"version": 1, "phone_operations": [
+                    {"surface": "tool", "name": "read", "audience": ["phone"]}
+                ]})),
+            ),
+            ("callosum".into(), phone_declaration(json!({"version": 9}))),
+        ]));
+        entry
+    }
+
+    #[tokio::test]
+    async fn phone_declaration_digest_fetches_once_then_reuses_approved_own_key() {
+        let first = phone_catalog_entry("first");
+        let second = phone_catalog_entry("second");
+        let (client, server, reads) = phone_catalog_script(vec![
+            (None, 1, first.clone()),
+            (Some("quota"), 1, phone_catalog_filtered(first.clone())),
+            (None, 1, first),
+            (None, 2, second.clone()),
+            (Some("quota"), 2, phone_catalog_filtered(second.clone())),
+            (None, 2, second),
+        ])
+        .await;
+        for (expected_reads, expected_digest) in
+            [(1, "first"), (1, "first"), (2, "second"), (2, "second")]
+        {
+            let catalog = client.list_for_provider("custom-callosum").await.unwrap();
+            assert_eq!(
+                reads.load(std::sync::atomic::Ordering::Relaxed),
+                expected_reads
+            );
+            let declaration = &catalog.phone_declarations["quota"];
+            assert_eq!(
+                declaration.approved_digest.as_deref(),
+                Some(expected_digest)
+            );
+            assert!(declaration.first_party);
+            assert_eq!(
+                declaration.incarnation.as_deref(),
+                Some("daemon-incarnation")
+            );
+            assert_eq!(declaration.spawn, Some(7));
+            assert_eq!(
+                declaration.operations,
+                BTreeMap::from([(
+                    (PhoneOperationSurface::Tool, "read".into()),
+                    BTreeSet::from([PhoneAudience::Phone])
+                ),])
+            );
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_declaration_race_keeps_cache_and_retries_unread_digest() {
+        for race in ["generation", "digest", "incarnation", "spawn"] {
+            let first = phone_catalog_entry("first");
+            let second = phone_catalog_entry("second");
+            let mut raced = phone_catalog_filtered(second.clone());
+            match race {
+                "digest" => raced.approved_declarations_digest = Some("raced".into()),
+                "incarnation" => raced.incarnation = Some("raced".into()),
+                "spawn" => raced.spawn = Some(8),
+                _ => {}
+            }
+            let (client, server, reads) = phone_catalog_script(vec![
+                (None, 1, first.clone()),
+                (Some("quota"), 1, phone_catalog_filtered(first)),
+                (None, 2, second.clone()),
+                (
+                    Some("quota"),
+                    if race == "generation" { 3 } else { 2 },
+                    raced,
+                ),
+                (None, 2, second.clone()),
+                (Some("quota"), 2, phone_catalog_filtered(second)),
+            ])
+            .await;
+            let initial = client.list_for_provider("custom-callosum").await.unwrap();
+            assert!(
+                client.list_for_provider("custom-callosum").await.is_err(),
+                "{race}"
+            );
+            assert_eq!(
+                client.phone_declarations.lock().await.modules["quota"].parsed,
+                initial.phone_declarations["quota"]
+            );
+            let retried = client.list_for_provider("custom-callosum").await.unwrap();
+            assert_eq!(
+                retried.phone_declarations["quota"]
+                    .approved_digest
+                    .as_deref(),
+                Some("second")
+            );
+            assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 3);
+            server.await.unwrap();
+        }
     }
 
     fn tool_role() -> ProviderRole {
