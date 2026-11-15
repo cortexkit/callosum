@@ -250,6 +250,7 @@ async fn deferred_tools_pass_shared_provider_conformance() {
                 Capability::ReplyCustodyRefusal,
                 Capability::ReplyCustodyCatalogChange,
                 Capability::SystemText,
+                Capability::SystemTextFacts,
                 Capability::CallModes,
                 Capability::ToolResultV1,
                 Capability::LegacyReply,

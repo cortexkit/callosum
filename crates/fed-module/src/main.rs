@@ -49,7 +49,7 @@ mod push_submit;
 mod push_targets;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
-use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
+use subc_client_rs::{serve_with_handle, ConnectionEnd, HandlerOutcome, ModuleHandler, RequestCtx};
 use subc_protocol::manifest::{
     build_provenance_from_source, BuildGitShaAbsenceReason, BuildGitShaSource, Concurrency,
     GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
@@ -190,8 +190,15 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("tokio runtime build");
-    match runtime.block_on(run_module()) {
-        Ok(Stop::Closed) => ExitCode::SUCCESS,
+    let (registration_teardown, connection_end) = RegistrationTeardown::new();
+    match runtime.block_on(run_module(
+        Arc::clone(&registration_teardown),
+        connection_end,
+    )) {
+        Ok(Stop::Closed) => {
+            finish_registration_teardown(_log_handle, &registration_teardown);
+            ExitCode::SUCCESS
+        }
         Ok(Stop::Signalled) => {
             // The teardown has run and been logged. Drop the runtime and the
             // logger so everything is flushed, then die of SIGTERM the way
@@ -208,6 +215,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn finish_registration_teardown(
+    log_handle: Option<cortexkit_log::Handle>,
+    registration_teardown: &RegistrationTeardown,
+) {
+    // The fleet logger writes synchronously. Release its handle only after
+    // teardown has logged completion, before the SDK hook can exit the process.
+    // SIGTERM and error exits never release that hook.
+    drop(log_handle);
+    registration_teardown.finished.cancel();
 }
 
 /// How serve mode ended without an error.
@@ -593,7 +611,10 @@ async fn open_boot_store_off_worker(
 #[path = "boot_store_tests.rs"]
 mod boot_store_tests;
 
-async fn run_module() -> Result<Stop, String> {
+async fn run_module(
+    registration_teardown: Arc<RegistrationTeardown>,
+    connection_end: tokio::sync::oneshot::Receiver<ConnectionEnd>,
+) -> Result<Stop, String> {
     // Read the supervisor's launch nonce before anything else in serve mode.
     // When the daemon passes it over a pipe, the descriptor stays inheritable
     // until this first read, so a child spawned earlier would inherit it. The
@@ -636,6 +657,7 @@ async fn run_module() -> Result<Stop, String> {
         local_pairing: std::sync::OnceLock::new(),
         cpair: std::sync::OnceLock::new(),
         module_handle: std::sync::OnceLock::new(),
+        registration_teardown,
         health: Arc::clone(&health),
     });
     let handler = FedModuleHandler {
@@ -993,6 +1015,12 @@ async fn run_module() -> Result<Stop, String> {
     // window costs less than that.
     let mut sigterm = sigterm_stream();
     let (cause, result) = tokio::select! {
+        // Remote closure exits inside the SDK after its lifecycle hook, so
+        // main must tear down before that hook returns, not after serve_task.
+        Ok(_end) = connection_end => (
+            "registration connection closed".to_string(),
+            Ok(Stop::Closed),
+        ),
         served = serve_task => match served {
             Ok(Ok(())) => ("registration connection closed".to_string(), Ok(Stop::Closed)),
             Ok(Err(e)) => {
@@ -1063,6 +1091,51 @@ async fn run_module() -> Result<Stop, String> {
 // Allow provider drains and the final WAN bye to finish, but never wait forever
 // on a broken transport or a background task that missed cancellation.
 const SERVE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Leave time for the SDK's writer drain before the daemon's stop deadline.
+const REGISTRATION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The owner connection requests main's teardown once, then waits for the
+/// successful exit path to flush its logs. Re-export handlers do not share it.
+struct RegistrationTeardown {
+    requested: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<ConnectionEnd>>>,
+    finished: CancellationToken,
+}
+
+impl RegistrationTeardown {
+    fn new() -> (Arc<Self>, tokio::sync::oneshot::Receiver<ConnectionEnd>) {
+        let (requested, connection_end) = tokio::sync::oneshot::channel();
+        (
+            Arc::new(Self {
+                requested: std::sync::Mutex::new(Some(requested)),
+                finished: CancellationToken::new(),
+            }),
+            connection_end,
+        )
+    }
+
+    async fn connection_ended(&self, end: ConnectionEnd) {
+        // Local closure returns the serve future normally. Waiting here would
+        // deadlock main's existing local-stop path on that future's return.
+        if matches!(end, ConnectionEnd::Closed) {
+            return;
+        }
+        let requested = self
+            .requested
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(requested) = requested {
+            let _ = requested.send(end);
+        }
+        if tokio::time::timeout(REGISTRATION_TEARDOWN_TIMEOUT, self.finished.cancelled())
+            .await
+            .is_err()
+        {
+            tracing::warn!(target: "callosum", "registration teardown did not finish within 20 s; allowing SDK exit");
+        }
+    }
+}
 
 fn spawn_wan_listener(
     listener: impl std::future::Future<Output = ()> + Send + 'static,
@@ -1227,6 +1300,7 @@ struct FedModuleHandlerState {
     /// router exists.
     cpair: std::sync::OnceLock<Arc<fed_module::cpair_runtime::CpairHub>>,
     module_handle: std::sync::OnceLock<subc_client_rs::ModuleHandle>,
+    registration_teardown: Arc<RegistrationTeardown>,
     health: Arc<HealthState>,
 }
 
@@ -1773,12 +1847,13 @@ impl ModuleHandler for FedModuleHandler {
             .remove(&(handle.channel, handle.epoch));
     }
 
-    async fn on_connection_end(&self, _end: subc_client_rs::ConnectionEnd) {
+    async fn on_connection_end(&self, end: ConnectionEnd) {
         self.state
             .push_callers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        self.state.registration_teardown.connection_ended(end).await;
     }
 
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
@@ -3090,6 +3165,7 @@ mod tests {
             local_pairing: std::sync::OnceLock::new(),
             cpair: std::sync::OnceLock::new(),
             module_handle: std::sync::OnceLock::new(),
+            registration_teardown: RegistrationTeardown::new().0,
             health: Arc::new(HealthState::default()),
         });
         let mut module = subc_client_rs::test_support::ModuleHarness::start(
@@ -3291,7 +3367,7 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
-    fn test_handler() -> FedModuleHandler {
+    pub(super) fn test_handler() -> FedModuleHandler {
         test_handler_with_consent_served(fed_module::config_consent::CONSENT_V1_SERVED)
     }
 
@@ -3315,6 +3391,7 @@ mod tests {
                 local_pairing: std::sync::OnceLock::new(),
                 cpair: std::sync::OnceLock::new(),
                 module_handle: std::sync::OnceLock::new(),
+                registration_teardown: RegistrationTeardown::new().0,
                 health: Arc::new(HealthState::default()),
             }),
         }

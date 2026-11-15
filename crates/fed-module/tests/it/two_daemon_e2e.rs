@@ -739,11 +739,10 @@ fn callosum_log(data_home: &Path) -> String {
 async fn wait_for_teardown_logged(data_home: &Path, cause: &str) {
     let started = format!("tearing down: {cause}");
     let completed = "teardown complete after";
-    // The teardown joins a few background tasks after the stop and the log
-    // writer flushes on exit; on this machine the pair lands well under a
-    // second after the stop, so 10 s only bounds how long a broken build takes
-    // to report.
-    let wait = Duration::from_secs(10);
+    // The connection-end hook allows main up to 20 s to tear down and flush
+    // its logs before the SDK exits. Bound the positive wait outside that
+    // budget so a stalled teardown still produces a named test failure.
+    let wait = Duration::from_secs(30);
     let deadline = Instant::now() + wait;
     loop {
         let log = callosum_log(data_home);

@@ -1,6 +1,140 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+fn registration_handler() -> (
+    Arc<FedModuleHandler>,
+    tokio::sync::oneshot::Receiver<ConnectionEnd>,
+) {
+    let mut handler = tests::test_handler();
+    let (teardown, connection_end) = RegistrationTeardown::new();
+    Arc::get_mut(&mut handler.state)
+        .unwrap()
+        .registration_teardown = teardown;
+    (Arc::new(handler), connection_end)
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_hook_requests_teardown_once_and_waits_for_completion() {
+    for end in [
+        ConnectionEnd::Eof,
+        ConnectionEnd::Reset,
+        ConnectionEnd::Goodbye,
+    ] {
+        let (handler, connection_end) = registration_handler();
+        let hook = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.on_connection_end(end).await }
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(30), connection_end)
+                .await
+                .expect("owner hook must request main's teardown")
+                .unwrap(),
+            end,
+        );
+        assert!(
+            !hook.is_finished(),
+            "hook returned before teardown finished"
+        );
+        // Neither a crossing local stop nor a repeated remote notification
+        // may send another teardown request or release the first hook.
+        handler.on_connection_end(ConnectionEnd::Closed).await;
+        let duplicate = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.on_connection_end(end).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!hook.is_finished());
+        assert!(!duplicate.is_finished());
+        finish_registration_teardown(None, &handler.state.registration_teardown);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            hook.await.unwrap();
+            duplicate.await.unwrap();
+        })
+        .await
+        .expect("all owner hooks must observe completed teardown");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_hook_returns_within_twenty_seconds_if_teardown_stalls() {
+    let (handler, connection_end) = registration_handler();
+    let hook = tokio::spawn({
+        let handler = Arc::clone(&handler);
+        async move { handler.on_connection_end(ConnectionEnd::Eof).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), connection_end)
+        .await
+        .expect("owner hook must request main's teardown")
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(21), hook)
+        .await
+        .expect("a stalled main must not hold the hook past its bound")
+        .unwrap();
+    assert_eq!(started.elapsed(), Duration::from_secs(20));
+    assert!(!handler.state.registration_teardown.finished.is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn registration_local_stop_returns_without_waiting_or_requesting_teardown() {
+    let (handler, mut connection_end) = registration_handler();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        handler.on_connection_end(ConnectionEnd::Closed),
+    )
+    .await
+    .expect("local stop must leave teardown to the returning serve future");
+    assert!(matches!(
+        connection_end.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn registration_hook_observes_flushed_teardown_logs_before_returning() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    let root = tests::temp_dir("registration-teardown-log");
+    let mut config = cortexkit_log::Config::in_dir("callosum", &root);
+    config.spec = Some("trace".into());
+    let (layer, log_handle) = cortexkit_log::layer(config).unwrap();
+    assert!(!log_handle.fallback_active());
+    let path = log_handle.path();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+    let (handler, connection_end) = registration_handler();
+    let hook = tokio::spawn(
+        {
+            let handler = Arc::clone(&handler);
+            async move {
+                handler.on_connection_end(ConnectionEnd::Goodbye).await;
+                let log = std::fs::read_to_string(path).unwrap();
+                assert!(log.contains("tearing down: registration connection closed"));
+                assert!(log.contains("teardown complete after"));
+            }
+        }
+        .with_subscriber(dispatch.clone()),
+    );
+    tokio::time::timeout(Duration::from_secs(30), connection_end)
+        .await
+        .expect("owner hook must request main's teardown")
+        .unwrap();
+    assert!(!hook.is_finished());
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!(target: "callosum", "tearing down: registration connection closed");
+        tracing::info!(target: "callosum", "teardown complete after 0 ms");
+    });
+    assert_eq!(log_handle.swallowed_writes(), 0);
+    finish_registration_teardown(Some(log_handle), &handler.state.registration_teardown);
+    tokio::time::timeout(Duration::from_secs(30), hook)
+        .await
+        .expect("hook must return after the completed teardown's log writes")
+        .unwrap();
+    drop(dispatch);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn listener_panic_requests_process_shutdown() {
     let shutdown = CancellationToken::new();
