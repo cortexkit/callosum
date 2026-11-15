@@ -23,11 +23,10 @@
 //!    to the card with `consent.report_unverified`, which reopens it so the
 //!    person can try again while time remains. Anything else is declined.
 //!
-//! [`ConsentHandler::serve_control_request`] is the shape the SDK's
-//! control-request hook calls. The SDK version callosum builds against does
-//! not yet let a module list extra HELLO `control_ops` or route a channel-0
-//! REQUEST and its CANCEL to the module, so nothing here is wired to the
-//! daemon connection yet.
+//! Callosum's own module handler connects the SDK's channel-0 control hook to
+//! [`ConsentHandler::serve_control_request`], including cancellation. Advertising
+//! and serving `consent/v1` stay gated by [`CONSENT_V1_SERVED`] until the card
+//! readers support reopened rounds.
 
 use std::sync::Arc;
 use std::time::Duration;

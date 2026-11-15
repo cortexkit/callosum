@@ -619,6 +619,8 @@ async fn run_module() -> Result<Stop, String> {
     let health = Arc::new(HealthState::default());
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
     let handler_state = Arc::new(FedModuleHandlerState {
+        consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
+        config_consent: std::sync::OnceLock::new(),
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
@@ -819,6 +821,18 @@ async fn run_module() -> Result<Stop, String> {
         .install_consent_keys(Arc::new(fed_module::consent_key::ConsentKeys::new(
             Arc::clone(&store),
         )));
+    let consent_client: Arc<dyn fed_module::subc::LocalManagementCall> = shared.dispatch.clone();
+    let _ = handler_state.config_consent.set(Arc::new(
+        fed_module::config_consent::ConsentHandler::new(
+            Arc::new(fed_module::config_consent::ManagementService::cingulate(
+                consent_client,
+            )),
+            Arc::new(fed_module::config_consent::StoreDirectory::new(Arc::clone(
+                &store,
+            ))),
+            keypair.public(),
+        ),
+    ));
     let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
     // Name the daemon's advisory route-lifecycle pushes in the log. With no
     // receiver registered the SDK discards each one and records only a count,
@@ -1187,6 +1201,8 @@ struct FedModuleHandler {
 }
 
 struct FedModuleHandlerState {
+    consent_served: bool,
+    config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
@@ -1270,6 +1286,37 @@ fn local_tool_operation(body: &[u8]) -> String {
 
 #[async_trait::async_trait]
 impl ModuleHandler for FedModuleHandler {
+    fn control_ops(&self) -> Vec<String> {
+        fed_module::config_consent::extra_control_ops(self.state.consent_served)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn on_control_request(
+        &self,
+        op: &str,
+        body: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> Result<serde_json::Value, subc_protocol::ErrorBody> {
+        if !self.state.consent_served || op != subc_protocol::consent::CONSENT_V1 {
+            return Err(subc_protocol::ErrorBody::new(
+                "unsupported_op",
+                "no control handler implemented",
+            ));
+        }
+        let consent = self.state.config_consent.get().ok_or_else(|| {
+            subc_protocol::ErrorBody::new(
+                fed_module::config_consent::SURFACE_UNAVAILABLE,
+                "the phone approval service is not ready yet",
+            )
+        })?;
+        consent
+            .serve_control_request(body, cancel)
+            .await
+            .map_err(|(code, message)| subc_protocol::ErrorBody::new(code, message))
+    }
+
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         // One DEBUG line per local call (see
         // `log_local_management_call`): whether a local module's call reached
@@ -3026,6 +3073,8 @@ mod tests {
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         let incarnation = store.incarnation().to_string();
         let state = Arc::new(FedModuleHandlerState {
+            consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
+            config_consent: std::sync::OnceLock::new(),
             storage_tx: std::sync::Mutex::new(None),
             store: std::sync::Mutex::new(Some(Arc::clone(&store))),
             push_device_reader: std::sync::Mutex::new(None),
@@ -3243,8 +3292,14 @@ mod tests {
     }
 
     fn test_handler() -> FedModuleHandler {
+        test_handler_with_consent_served(fed_module::config_consent::CONSENT_V1_SERVED)
+    }
+
+    fn test_handler_with_consent_served(consent_served: bool) -> FedModuleHandler {
         FedModuleHandler {
             state: Arc::new(FedModuleHandlerState {
+                consent_served,
+                config_consent: std::sync::OnceLock::new(),
                 storage_tx: std::sync::Mutex::new(None),
                 store: std::sync::Mutex::new(None),
                 push_device_reader: std::sync::Mutex::new(None),
@@ -3262,6 +3317,224 @@ mod tests {
                 module_handle: std::sync::OnceLock::new(),
                 health: Arc::new(HealthState::default()),
             }),
+        }
+    }
+
+    mod config_consent_control {
+        use super::*;
+        use fed_module::config_consent::{ConsentHandler, ModuleService, ServiceError};
+        use fed_module::consent_statement::{CurrentPhone, PhoneDirectory};
+        use subc_protocol::consent::{
+            ConsentDecision, ConsentRequest, ConsentResponse, CONSENT_V1,
+        };
+
+        struct Directory(bool);
+
+        impl PhoneDirectory for Directory {
+            fn current_phone(&self, _: &str) -> Option<CurrentPhone> {
+                panic!("a declined answer does not need phone verification")
+            }
+
+            fn consent_key(&self, _: fed_core::identity::PublicKey, _: &str) -> Option<[u8; 65]> {
+                panic!("a declined answer does not need a signature key")
+            }
+
+            fn any_current_key(&self) -> bool {
+                self.0
+            }
+        }
+
+        #[derive(Default)]
+        struct Cingulate {
+            calls: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+            awaiting: tokio::sync::Notify,
+            wait_for_cancel: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl ModuleService for Cingulate {
+            async fn call(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+                _: Duration,
+            ) -> Result<serde_json::Value, ServiceError> {
+                self.calls.lock().unwrap().push((method.into(), params));
+                match method {
+                    "consent.request" => Ok(serde_json::json!({"elicitation_id": "card-1"})),
+                    "consent.await" => {
+                        self.awaiting.notify_one();
+                        if self.wait_for_cancel {
+                            std::future::pending().await
+                        } else {
+                            Ok(serde_json::json!({
+                                "state": "answered", "answered_choice_id": "decline"
+                            }))
+                        }
+                    }
+                    "consent.withdraw" => Ok(serde_json::json!({})),
+                    other => panic!("unexpected Cingulate call: {other}"),
+                }
+            }
+        }
+
+        fn request() -> ConsentRequest {
+            let golden: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../test-vectors/consent-v1/consent_v1_request.json"
+            ))
+            .unwrap();
+            let mut plan = golden["plan"].clone();
+            // Cingulate requires a change row even though the daemon's golden plan is empty.
+            plan["changeset"]["fields"] = serde_json::json!([{
+                "module_id": "example-module", "project_id": "example-project",
+                "path": "/settings/enabled",
+                "old": {"kind": "value", "value": false},
+                "new": {"kind": "value", "value": true},
+                "old_source": "default", "new_source": "project",
+                "apply": "live", "reasons": []
+            }]);
+            ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()
+        }
+
+        fn handler(cingulate: Arc<Cingulate>, key: bool, served: bool) -> FedModuleHandler {
+            let handler = test_handler_with_consent_served(served);
+            let consent = ConsentHandler::new(
+                cingulate,
+                Arc::new(Directory(key)),
+                fed_core::identity::PublicKey::from_hex(&"01".repeat(32)).unwrap(),
+            );
+            assert!(handler.state.config_consent.set(Arc::new(consent)).is_ok());
+            handler
+        }
+
+        #[tokio::test]
+        async fn handler_serves_vendored_consent_request() {
+            let cingulate = Arc::new(Cingulate::default());
+            let handler = handler(Arc::clone(&cingulate), true, true);
+            assert_eq!(handler.control_ops(), vec![CONSENT_V1.to_string()]);
+            let request = request();
+            assert!(request.is_consistent());
+            let reply = handler
+                .on_control_request(
+                    CONSENT_V1,
+                    serde_json::to_value(&request).unwrap(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let response: ConsentResponse = serde_json::from_value(reply).unwrap();
+            assert_eq!(
+                response,
+                ConsentResponse::new(&request, ConsentDecision::Declined)
+            );
+            let calls = cingulate.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, "consent.request");
+            assert_eq!(calls[0].1["expires_in_ms"], 300_000);
+            assert_eq!(calls[1].0, "consent.await");
+        }
+
+        #[tokio::test]
+        async fn unadvertised_and_unknown_control_ops_are_refused() {
+            let production = test_handler();
+            assert!(production.control_ops().is_empty());
+            let cingulate = Arc::new(Cingulate::default());
+            for served in [false, true] {
+                let handler = handler(Arc::clone(&cingulate), true, served);
+                assert_eq!(handler.control_ops().is_empty(), !served);
+                let ops = if served {
+                    vec!["unknown/v1"]
+                } else {
+                    vec![CONSENT_V1, "unknown/v1"]
+                };
+                for op in ops {
+                    let error = handler
+                        .on_control_request(
+                            op,
+                            serde_json::to_value(request()).unwrap(),
+                            CancellationToken::new(),
+                        )
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code, "unsupported_op");
+                    assert_eq!(error.message, "no control handler implemented");
+                    assert!(error.detail.is_none());
+                }
+            }
+            assert!(cingulate.calls.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn control_request_errors_keep_the_wire_codes() {
+            let cingulate = Arc::new(Cingulate::default());
+            let handler = handler(Arc::clone(&cingulate), false, true);
+            let unavailable = handler
+                .on_control_request(
+                    CONSENT_V1,
+                    serde_json::to_value(request()).unwrap(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(unavailable.code, "approval_surface_unavailable");
+            let invalid = handler
+                .on_control_request(
+                    CONSENT_V1,
+                    serde_json::json!({"protocol": CONSENT_V1}),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(invalid.code, "invalid_request");
+            let starting = test_handler_with_consent_served(true)
+                .on_control_request(
+                    CONSENT_V1,
+                    serde_json::to_value(request()).unwrap(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(starting.code, "approval_surface_unavailable");
+            assert!(cingulate.calls.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn cancellation_withdraws_the_control_requests_card() {
+            let cingulate = Arc::new(Cingulate {
+                wait_for_cancel: true,
+                ..Default::default()
+            });
+            let handler = handler(Arc::clone(&cingulate), true, true);
+            let cancel = CancellationToken::new();
+            let request = request();
+            let task = tokio::spawn({
+                let cancel = cancel.clone();
+                let body = serde_json::to_value(&request).unwrap();
+                async move { handler.on_control_request(CONSENT_V1, body, cancel).await }
+            });
+            tokio::time::timeout(Duration::from_secs(30), cingulate.awaiting.notified())
+                .await
+                .expect("the handler must reach consent.await");
+            cancel.cancel();
+            let reply = tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: ConsentResponse = serde_json::from_value(reply).unwrap();
+            assert_eq!(
+                response,
+                ConsentResponse::new(&request, ConsentDecision::Declined)
+            );
+            let calls = cingulate.calls.lock().unwrap();
+            assert_eq!(calls.len(), 3);
+            assert_eq!(
+                calls[2],
+                (
+                    "consent.withdraw".into(),
+                    serde_json::json!({"elicitation_id": "card-1"})
+                )
+            );
         }
     }
 

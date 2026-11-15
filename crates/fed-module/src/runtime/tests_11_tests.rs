@@ -205,6 +205,15 @@
     }
     #[cfg(test)]
     #[tokio::test]
+    async fn reexport_handler_does_not_advertise_consent_control_ops() {
+        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let handler = reexport::DeferredProviderHandler(harness.provider_handler(300_000));
+        assert!(subc_client_rs::ModuleHandler::control_ops(&handler).is_empty());
+        harness.cleanup();
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
     async fn provider_drain_force_cancels_accepted_future_before_fresh_activation() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let handler = harness.provider_handler(300_000);
