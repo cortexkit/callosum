@@ -921,6 +921,10 @@ impl ExposureApplier for RendezvousRuntime {
 }
 
 impl RendezvousRuntime {
+    pub fn management_signals(&self) -> &crate::management_watch::Signals {
+        &self.shared.store.management_signals
+    }
+
     pub(super) fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
         Self {
             shared,
@@ -3756,6 +3760,9 @@ impl RendezvousRuntime {
     }
 
     fn publish_durable_roster_entry_blocking(&self, pubkey: PublicKey, entry: RosterEntry) -> bool {
+        // Pairing ceremonies can commit through a separate SQLite connection;
+        // publication must wake the local view as well as the peer runtime.
+        self.shared.store.management_signals.pairing_changed();
         self.shared.roster.publish(pubkey, entry.clone());
         if pubkey == self.shared.keypair.public() {
             let was_denied = !self.shared.local_membership.allows_new();

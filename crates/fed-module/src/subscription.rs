@@ -3152,6 +3152,31 @@ mod tests {
         fixture.cleanup();
     }
 
+    #[tokio::test]
+    async fn management_watches_are_never_federated_even_when_exposed() {
+        for op in [
+            crate::PAIRING_CANDIDATES_WATCH_OPERATION,
+            crate::device_approvals::WATCH,
+        ] {
+            let expose = vec![operation("callosum", op)];
+            let mut fixture = Fixture::session(
+                peer(&expose, 16),
+                SubscriptionLimits::new(),
+                ScriptedAuthority::verified(expose),
+                catalog(vec![module(
+                    "callosum",
+                    &[(op, Some("watch"))],
+                    WireConcurrency::ModuleManaged,
+                )]),
+            );
+            fixture.subscribe_to(1, "callosum", op, BODY).await;
+            fixture
+                .expect_refused_undispatched(1, FED_NOT_EXPOSED)
+                .await;
+            fixture.cleanup();
+        }
+    }
+
     // Admission check 7: an operation that is not a watch is refused, both a
     // unary one and one with an unknown delivery value.
     #[tokio::test]

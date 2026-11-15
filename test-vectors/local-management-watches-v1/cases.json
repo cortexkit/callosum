@@ -1,0 +1,58 @@
+{
+  "cases": [
+    {
+      "caller": "direct",
+      "id": "pairing_candidates_watch_registry_change",
+      "notices": [
+        {
+          "devices": [],
+          "registry": "synced"
+        },
+        {
+          "devices": [
+            {
+              "fingerprint": "02d449a31fbb267c8f352e9968a79e3e",
+              "name": "Build box",
+              "platform": "linux",
+              "state": "available"
+            }
+          ],
+          "registry": "synced"
+        }
+      ],
+      "request": {
+        "method": "callosum.pairing_candidates_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "device_approvals_watch_resolved",
+      "notices": [
+        {
+          "approvals": [
+            {
+              "activate_after_ms": "172801000",
+              "automatic_hold": "coverage_incomplete",
+              "created_at_ms": "1000",
+              "device_name": "Office computer",
+              "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+              "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+              "kind": "join",
+              "platform": "macos",
+              "predecessor": null
+            }
+          ]
+        },
+        {
+          "approvals": []
+        }
+      ],
+      "request": {
+        "method": "callosum.device_approvals_watch",
+        "params": {}
+      }
+    }
+  ],
+  "version": 1
+}

@@ -112,7 +112,10 @@ pub async fn handle_value(
     }
 }
 
-async fn candidates(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> HandlerOutcome {
+pub(crate) async fn candidates(
+    pairing: Option<&Arc<LocalPairing>>,
+    value: &Value,
+) -> HandlerOutcome {
     if !value["params"]
         .as_object()
         .is_some_and(|params| params.is_empty())

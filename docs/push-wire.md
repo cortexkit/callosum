@@ -1153,9 +1153,9 @@ empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. The query is local-only and
 is refused to federation peers even if an expose list names it.
 
-## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approval_answer`
+## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
-Both operations require the daemon-stamped **direct caller** and are **never
+These operations require the daemon-stamped **direct caller** and are **never
 federated**, including when a profile exposes callosum management. Desktop and
 terminal clients hold no device key or cloud credential and make no cloud calls.
 
@@ -1184,6 +1184,30 @@ Account merges are not answerable through these operations: the existing merge
 view and notices carry account identities, not device keys or an action
 challenge. Merge receipts remain receipts, not approval or cancellation. Merges
 are answered elsewhere; callosum invents no merge code or route.
+
+`callosum.device_approvals_watch` is a local management query with
+`delivery: "watch"` and empty object params. Its notices are full
+`device_approvals_read` bodies, with no envelope: the first snapshot as soon as
+available, then changed snapshots at most once per second. Identical snapshots
+send nothing. One shared refresher serves all subscribers, using the read's
+credential checks and renew-only-on-401-expired-token behavior. A subscriber
+joining an in-flight refresh waits for that refresh, never starting another.
+An existing cached snapshot is sent immediately. After the last subscriber
+leaves, no further cloud reads start; an already-started read may finish. The
+cache survives for 30 seconds for reconnects, then is discarded.
+
+Accepted pending or resolved device-approval, removal and merge control notices
+(rdv-wire §5.7), and card-relevant committed registry changes, invalidate the
+shared snapshot. Registry invalidation compares membership, display names and
+platforms, enrollment lineage/generation, and account/key bindings. Candidate
+addresses, presence timestamps, transport sequences and replayed registry or
+notice versions do not refetch. While subscribed, a five-minute
+backstop also refreshes it. A cloud failure logs a warning, retains the last
+snapshot and leaves the watch open; the next trigger or five-minute backstop
+retries. With no successful snapshot yet, the watch waits rather than inventing
+an empty list. Cancellation, route teardown, module draining or process shutdown
+ends the watch with `StreamEnd`. Production-generated notice sequences for both
+local inventory watches are in `test-vectors/local-management-watches-v1/`.
 
 `callosum.device_approval_answer` is a mutation taking
 `{"kind":"join"|"removal","id":"<ULID>","decision":"approve"|"cancel","code":"<12 digits>"}`.
@@ -1752,10 +1776,10 @@ CALLOSUM_OPERATOR_TEST_DAEMON="$(realpath ../subconscious/target/debug/ck-subc-u
 If `CARGO_TARGET_DIR` is set, use the actual daemon artifact path instead. Run
 without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 
-## Local computer pairing: `callosum.pairing_candidates_read`, `callosum.unpair`
+## Local computer pairing: `callosum.pairing_candidates_read`, `callosum.pairing_candidates_watch`, `callosum.unpair`
 
-Both operations require the daemon-stamped `Principal::Direct`; module,
-unverified and absent principals receive `fed_not_authorized`. Both are never
+These operations require the daemon-stamped `Principal::Direct`; module,
+unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
 bytes are pinned in `test-vectors/computer-pairing-ops-v1/`.
 
@@ -1770,6 +1794,18 @@ pending one), `paired` (effectively verified on the roster) or `unavailable`
 `waiting`, with no devices, until this computer holds a signed account device
 list for its selected credential. Other params receive `fed_bad_request`; a
 store failure receives `fed_target_unavailable`.
+
+`callosum.pairing_candidates_watch` is the same query with `delivery: "watch"`
+and `{}` params. The first notice is exactly the read's full snapshot; later
+notices are fresh full snapshots only when their body changes, at most once per
+second. Committed signed-registry, roster and tombstone changes wake the watch;
+it does not periodically reread the candidate list. To notice CLI writes from
+another process, an open watch additionally compares SQLite `data_version`
+every 10 seconds on the blocking pool, rereading only when that revision moves.
+This local backstop makes no cloud request and stops when the watch closes.
+Store errors use the read's typed refusal. Cancellation, route teardown, module
+draining and process shutdown end the watch with `StreamEnd`. Notice sequences
+are pinned in `test-vectors/local-management-watches-v1/`.
 
 `callosum.unpair` (mutate) takes `{"fingerprint": <32 lowercase hex>}` and
 replies `{}`. It removes that peer's entry from the live profile, written
@@ -1907,6 +1943,7 @@ peer exposure list names it.
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; peer key records with `vault_transfer_x25519` only for `reserved:claustrum` | Never federated |
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
@@ -1915,6 +1952,7 @@ peer exposure list names it.
 | `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.pairing_candidates_read` | Direct caller (SUBC terminal app, desktop app) | Never federated |
+| `callosum.pairing_candidates_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.unpair` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.pairing_computer_open` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.pairing_computer_watch` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |

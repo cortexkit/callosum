@@ -1,0 +1,400 @@
+//! Event-driven local snapshots for pairing candidates and pending approvals.
+
+use crate::{computer_pairing, device_approvals, runtime::RendezvousRuntime};
+use serde_json::{json, Value};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subc_client_rs::{HandlerOutcome, RequestCtx};
+use subc_protocol::Principal;
+use tokio::sync::{watch, Notify};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const BACKSTOP: Duration = Duration::from_secs(300);
+const CACHE_GRACE: Duration = Duration::from_secs(30);
+const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
+
+/// Revisions carry no account data. They only wake readers after a commit.
+#[derive(Default)]
+pub struct Signals {
+    candidates: watch::Sender<u64>,
+    approvals: watch::Sender<u64>,
+}
+impl Signals {
+    pub fn pairing_changed(&self) {
+        self.candidates
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn registry_changed(&self, cards_changed: bool) {
+        self.pairing_changed();
+        if cards_changed {
+            self.approvals_changed();
+        }
+    }
+    pub(crate) fn approvals_changed(&self) {
+        self.approvals
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
+pub async fn handle_value(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    pairing: Option<&Arc<computer_pairing::LocalPairing>>,
+    cloud: Option<&device_approvals::Cloud>,
+    caller: Option<&Principal>,
+    value: &Value,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    serve(
+        runtime,
+        pairing,
+        cloud,
+        caller,
+        value,
+        |body| async move { ctx.emit(body).await.is_ok() },
+        crate::devices_watch::until_ended(runtime, ctx),
+    )
+    .await
+}
+
+pub(crate) async fn serve<E, EF>(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    pairing: Option<&Arc<computer_pairing::LocalPairing>>,
+    cloud: Option<&device_approvals::Cloud>,
+    caller: Option<&Principal>,
+    value: &Value,
+    emit: E,
+    ended: impl Future<Output = ()>,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    if let Err(refusal) = device_approvals::authorize(caller) {
+        return refusal;
+    }
+    if !value["params"]
+        .as_object()
+        .is_some_and(|params| params.is_empty())
+    {
+        return error("fed_bad_request", "watch requires empty object params");
+    }
+    let Some(runtime) = runtime else {
+        return error("fed_not_ready", "local management watch is not ready");
+    };
+    match value["method"].as_str() {
+        Some(crate::PAIRING_CANDIDATES_WATCH_OPERATION) => {
+            let Some(pairing) = pairing else {
+                return error("fed_not_ready", "computer pairing is not ready yet");
+            };
+            candidates(
+                pairing,
+                runtime.management_signals().candidates.subscribe(),
+                emit,
+                ended,
+            )
+            .await
+        }
+        Some(device_approvals::WATCH) => {
+            let Some(cloud) = cloud else {
+                return error(
+                    "fed_not_ready",
+                    "device approval credential is not configured",
+                );
+            };
+            let reader = cloud.clone();
+            let subscription = cloud.watch.subscribe(
+                move || {
+                    let reader = reader.clone();
+                    async move { device_approvals::snapshot(&reader).await }
+                },
+                runtime.management_signals().approvals.subscribe(),
+                runtime.shutdown_signal(),
+            );
+            snapshots(subscription.snapshots.clone(), emit, ended).await
+        }
+        _ => error("fed_bad_request", "unknown local management watch"),
+    }
+}
+
+fn error(code: &str, message: &str) -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// Send only changed full snapshots, folding updates inside the notice interval.
+async fn snapshots<E, EF>(
+    mut updates: watch::Receiver<Option<Value>>,
+    mut emit: E,
+    ended: impl Future<Output = ()>,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    tokio::pin!(ended);
+    let mut last = None;
+    let mut next = Instant::now();
+    loop {
+        let snapshot = updates.borrow_and_update().clone();
+        if snapshot.is_some() && snapshot != last {
+            tokio::select! { biased; () = &mut ended => return HandlerOutcome::Streamed, () = tokio::time::sleep_until(next) => {} }
+            // Read after the wait so several changes become one current snapshot.
+            let current = updates.borrow_and_update().clone();
+            if current != last {
+                if let Some(ref snapshot) = current {
+                    let body =
+                        serde_json::to_vec(snapshot).expect("management snapshot serializes");
+                    let delivered = tokio::select! { biased; () = &mut ended => return HandlerOutcome::Streamed, result = emit(body) => result };
+                    if !delivered {
+                        return HandlerOutcome::Streamed;
+                    }
+                    next = Instant::now() + crate::devices_watch::NOTICE_INTERVAL;
+                    last = current;
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            () = &mut ended => return HandlerOutcome::Streamed,
+            result = updates.changed() => if result.is_err() { return HandlerOutcome::Streamed; },
+        }
+    }
+}
+
+async fn candidates<E, EF>(
+    pairing: &Arc<computer_pairing::LocalPairing>,
+    mut changes: watch::Receiver<u64>,
+    emit: E,
+    ended: impl Future<Output = ()>,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    let path = pairing.store_path().to_path_buf();
+    // data_version is connection-relative: retain one read-only connection for
+    // the entire watch so writes by CLI processes are visible between checks.
+    let connection = crate::blocking::run_blocking("candidate revision connection", move || {
+        let conn = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok::<_, rusqlite::Error>((conn, version))
+    })
+    .await;
+    let Ok(Ok((connection, mut version))) = connection else {
+        return error(
+            "fed_target_unavailable",
+            "could not read pairing candidates",
+        );
+    };
+    let connection = Arc::new(Mutex::new(connection));
+    let (snapshots_tx, snapshots_rx) = watch::channel(None);
+    let refresh = async {
+        loop {
+            changes.borrow_and_update();
+            let reply = computer_pairing::candidates(Some(pairing), &json!({"params":{}})).await;
+            match reply {
+                HandlerOutcome::Response(body) => {
+                    snapshots_tx
+                        .send_replace(Some(serde_json::from_slice(&body).expect("candidate JSON")));
+                }
+                refusal => return refusal,
+            }
+            loop {
+                tokio::select! {
+                    result = changes.changed() => { if result.is_err() { return HandlerOutcome::Streamed; } break; }
+                    () = tokio::time::sleep(LOCAL_BACKSTOP) => {
+                        let conn = Arc::clone(&connection);
+                        let current = crate::blocking::run_blocking("candidate revision", move || conn.lock().unwrap().query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))).await;
+                        if let Ok(Ok(current)) = current {
+                            if current != version { version = current; break; }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        outcome = refresh => outcome,
+        outcome = snapshots(snapshots_rx, emit, ended) => outcome,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ApprovalsHub {
+    state: Mutex<HubState>,
+    wake: Notify,
+}
+#[derive(Default)]
+struct HubState {
+    snapshots: watch::Sender<Option<Value>>,
+    subscribers: usize,
+    idle_since: Option<Instant>,
+    running: bool,
+    needs_refresh: bool,
+    in_flight: bool,
+}
+struct Subscription {
+    hub: Arc<ApprovalsHub>,
+    snapshots: watch::Receiver<Option<Value>>,
+}
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut state = self.hub.state.lock().unwrap();
+        state.subscribers -= 1;
+        if state.subscribers == 0 {
+            state.idle_since = Some(Instant::now());
+        }
+        self.hub.wake.notify_one();
+    }
+}
+
+impl ApprovalsHub {
+    fn subscribe<R, RF>(
+        self: &Arc<Self>,
+        read: R,
+        changes: watch::Receiver<u64>,
+        shutdown: CancellationToken,
+    ) -> Subscription
+    where
+        R: Fn() -> RF + Send + 'static,
+        RF: Future<Output = Result<Value, HandlerOutcome>> + Send,
+    {
+        let mut state = self.state.lock().unwrap();
+        if state.subscribers == 0
+            && state
+                .idle_since
+                .is_some_and(|idle| idle.elapsed() >= CACHE_GRACE)
+        {
+            state.snapshots.send_replace(None);
+        }
+        if state.subscribers == 0 && !state.in_flight && state.snapshots.borrow().is_none() {
+            state.needs_refresh = true;
+        }
+        state.subscribers += 1;
+        state.idle_since = None;
+        let snapshots = state.snapshots.subscribe();
+        if !state.running {
+            state.running = true;
+            let hub = Arc::clone(self);
+            tokio::spawn(async move {
+                hub.refresh(read, changes, shutdown).await;
+            });
+        }
+        self.wake.notify_one();
+        Subscription {
+            hub: Arc::clone(self),
+            snapshots,
+        }
+    }
+
+    async fn refresh<R, RF>(
+        self: Arc<Self>,
+        read: R,
+        mut changes: watch::Receiver<u64>,
+        shutdown: CancellationToken,
+    ) where
+        R: Fn() -> RF,
+        RF: Future<Output = Result<Value, HandlerOutcome>>,
+    {
+        changes.borrow_and_update();
+        let mut pending = std::mem::take(&mut self.state.lock().unwrap().needs_refresh);
+        let mut next = Instant::now() + BACKSTOP;
+        loop {
+            let wake = self.wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            let idle = self.state.lock().unwrap().idle_since;
+            if let Some(idle) = idle {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    () = &mut wake => {},
+                    () = tokio::time::sleep_until(idle + CACHE_GRACE) => {
+                        let mut state = self.state.lock().unwrap();
+                        if state.subscribers == 0 {
+                            state.snapshots.send_replace(None);
+                            state.running = false;
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            if pending {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if state.subscribers == 0 {
+                        continue;
+                    }
+                    state.needs_refresh = false;
+                    state.in_flight = true;
+                }
+                // One in-flight refresh belongs to the hub, not to any one
+                // subscriber. Joining it never starts another cloud request.
+                // A blocking HTTP request already started cannot be cancelled
+                // by dropping its future. Let it finish even if the last route
+                // leaves, so a reconnect cannot overlap it with another read.
+                let result = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => None,
+                    result = read() => Some(result),
+                };
+                self.state.lock().unwrap().in_flight = false;
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                if let Some(result) = result {
+                    match result {
+                        Ok(snapshot) => {
+                            self.state
+                                .lock()
+                                .unwrap()
+                                .snapshots
+                                .send_if_modified(|current| {
+                                    if current.as_ref() == Some(&snapshot) {
+                                        return false;
+                                    }
+                                    *current = Some(snapshot);
+                                    true
+                                });
+                        }
+                        Err(_) => {
+                            tracing::warn!(target: "management-watch", "device approvals watch refresh failed; retaining the last snapshot")
+                        }
+                    }
+                    pending = false;
+                    next = Instant::now() + BACKSTOP;
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = &mut wake => {
+                    pending |= std::mem::take(&mut self.state.lock().unwrap().needs_refresh);
+                }
+                result = changes.changed() => {
+                    if result.is_err() { break; }
+                    pending = true;
+                }
+                () = tokio::time::sleep_until(next) => pending = true,
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        state.snapshots.send_replace(None);
+        state.running = false;
+    }
+}
+
+#[cfg(test)]
+#[path = "management_watch_tests.rs"]
+mod tests;

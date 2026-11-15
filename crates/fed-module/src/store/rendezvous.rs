@@ -46,7 +46,7 @@ impl FedStore {
             StoreError::Backend("notice receipt time exceeds SQLite INTEGER".into())
         })?;
         let cutoff = received.saturating_sub(7 * 24 * 60 * 60 * 1000);
-        with_write_transaction(self, |tx| {
+        let changed = with_write_transaction(self, |tx| {
             tx.execute(
                 "DELETE FROM rdv_device_notice_seen WHERE received_at_ms < ?1",
                 [cutoff],
@@ -93,7 +93,11 @@ impl FedStore {
                 present();
             }
             Ok(inserted != 0)
-        })
+        })?;
+        if changed {
+            self.management_signals.approvals_changed();
+        }
+        Ok(changed)
     }
 
     /// Persist the rendezvous registry's cloud-reported peer device platform hint,
@@ -103,7 +107,7 @@ impl FedStore {
         peer: PublicKey,
         platform: &str,
     ) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| upsert_registry_platform_tx(tx, peer, platform))
+        with_registry_write_transaction(self, |tx| upsert_registry_platform_tx(tx, peer, platform))
     }
 
     /// Read the rendezvous registry's cloud-reported peer device platform hint;
@@ -194,7 +198,7 @@ impl FedStore {
         name: &str,
         binding: Option<&str>,
     ) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, |tx| {
             replace_own_registry_name_tx(tx, Some((own, name)), binding)
         })
     }
@@ -208,7 +212,7 @@ impl FedStore {
     /// still has a roster row is kept, whatever its trust state, because the
     /// snapshot purge keeps it too; an unrostered peer's hint row is deleted.
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, |tx| {
             let peer_hex = peer.to_hex();
             tx.execute(
                 "DELETE FROM rdv_own_registry_name WHERE own_pubkey_hex = ?1",
@@ -383,7 +387,7 @@ impl FedStore {
             )
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
-        with_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, |tx| {
             pairing::snapshot(tx, rows, names, binding)?;
             let own_name = own
                 .filter(|own| present.contains(own))
@@ -515,7 +519,7 @@ impl FedStore {
             enrollment_id,
             reenrolled_after_tombstone,
         )?;
-        with_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, |tx| {
             replace_candidate_row(tx, &candidate_row)?;
             pairing::registry_row(tx, peer, name, binding)?;
             if let Some(platform) = platform {
@@ -1278,7 +1282,7 @@ impl FedStore {
         }
 
         let created_ms = now_unix_ms();
-        with_maybe_write_transaction(self, |tx| {
+        let outcome = with_maybe_write_transaction(self, |tx| {
             self.insert_tombstone_tx(
                 tx,
                 record,
@@ -1286,7 +1290,9 @@ impl FedStore {
                 supersession_generation,
                 created_ms,
             )
-        })
+        })?;
+        self.management_signals.pairing_changed();
+        Ok(outcome)
     }
 
     /// The write-transaction half of [`Self::rdv_append_tombstone_classified`].
@@ -1539,7 +1545,7 @@ impl FedStore {
                 "authoritative supersession enrollment_id is empty".into(),
             ));
         }
-        with_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, |tx| {
             upsert_supersession_tx(
                 tx,
                 &pubkey.to_hex(),
@@ -1600,7 +1606,7 @@ impl FedStore {
         authoritative_supersession_generation: u64,
         authoritative_server_seq: u64,
     ) -> Result<bool, StoreError> {
-        with_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, |tx| {
             let tombstone_rows = load_tombstone_sql_rows(tx, &pubkey.to_hex())?;
             let mut latest = None;
             for (record_json, column_generation) in tombstone_rows {

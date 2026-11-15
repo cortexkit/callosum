@@ -149,6 +149,7 @@ impl FedStore {
 
         let result = Self {
             store,
+            management_signals: crate::management_watch::Signals::default(),
             read_summaries: std::sync::OnceLock::new(),
             share: ShareStoreState::default(),
             data_dir,
@@ -412,6 +413,57 @@ where
             .fetch_add(1, Ordering::SeqCst);
         Ok(value)
     })
+}
+
+/// Wake local views only after their durable input is visible to readers.
+pub(super) fn with_pairing_write_transaction<T>(
+    store: &FedStore,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    let result = with_write_transaction(store, f)?;
+    store.management_signals.pairing_changed();
+    Ok(result)
+}
+
+pub(super) fn with_registry_write_transaction<T>(
+    store: &FedStore,
+    f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    let (result, cards_changed) = with_write_transaction(store, |tx| {
+        let before = registry_card_facts(tx);
+        let result = f(tx)?;
+        let after = registry_card_facts(tx);
+        // A notification must not change whether the registry commit succeeds.
+        // If its projection cannot be read, conservatively refresh the cards.
+        let changed = match (before, after) {
+            (Ok(before), Ok(after)) => before != after,
+            _ => true,
+        };
+        Ok((result, changed))
+    })?;
+    store.management_signals.registry_changed(cards_changed);
+    Ok(result)
+}
+
+type RegistryCardFacts = Vec<Vec<Vec<rusqlite::types::Value>>>;
+
+/// Addresses, timestamps and transport sequence numbers cannot change a card.
+/// Compare only account membership, labels, lineage and key bindings so normal
+/// rendezvous presence traffic never becomes approval-list cloud traffic.
+fn registry_card_facts(conn: &rusqlite::Connection) -> rusqlite::Result<RegistryCardFacts> {
+    [
+        "SELECT peer_pubkey_hex, name FROM qr_account_devices ORDER BY peer_pubkey_hex",
+        "SELECT binding FROM qr_account_snapshot ORDER BY id",
+        "SELECT peer_pubkey_hex, registry_name, platform FROM rdv_registry_platform ORDER BY peer_pubkey_hex",
+        "SELECT peer_pubkey_hex, ed25519_pubkey_hex, binding FROM rdv_registry_approval_keys ORDER BY peer_pubkey_hex",
+        "SELECT peer_pubkey_hex, superseded_through_generation, reenrollment_enrollment_id FROM rdv_supersession ORDER BY peer_pubkey_hex",
+        "SELECT own_pubkey_hex, name, binding FROM rdv_own_registry_name ORDER BY id",
+    ].iter().map(|sql| {
+        let mut statement = conn.prepare(sql)?;
+        let columns = statement.column_count();
+        let rows = statement.query_map([], |row| (0..columns).map(|index| row.get(index)).collect::<rusqlite::Result<Vec<_>>>())?;
+        rows.collect()
+    }).collect()
 }
 
 /// Run one immediate transaction only when the operation finds durable work.

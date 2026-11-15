@@ -22,6 +22,8 @@ pub const PAIRING_QR_CONFIRM_OPERATION: &str = "callosum.pairing_qr_confirm";
 
 /// Local management query listing the account's computers this one could pair with.
 pub const PAIRING_CANDIDATES_READ_OPERATION: &str = "callosum.pairing_candidates_read";
+/// Local management watch over the same account computer candidates.
+pub const PAIRING_CANDIDATES_WATCH_OPERATION: &str = "callosum.pairing_candidates_watch";
 /// Local management mutation that removes a peer from the profile and the roster.
 pub const UNPAIR_OPERATION: &str = "callosum.unpair";
 /// Local management mutation that opens a computer pairing window (fed-wire §3.8).
@@ -62,6 +64,7 @@ pub mod forwarder;
 pub mod ledger;
 mod listener_rate;
 mod lock_poison;
+pub mod management_watch;
 pub mod paired_devices_read;
 pub mod pairing_qr;
 mod profile_health;
@@ -112,6 +115,11 @@ mod logger_name_tests {
         ("forwarder.rs", include_str!("forwarder.rs"), "forwarder"),
         ("ledger.rs", include_str!("ledger.rs"), "ledger"),
         ("main.rs", include_str!("main.rs"), "callosum"),
+        (
+            "management_watch.rs",
+            include_str!("management_watch.rs"),
+            "management-watch",
+        ),
         (
             "rdv_control.rs",
             include_str!("rdv_control.rs"),

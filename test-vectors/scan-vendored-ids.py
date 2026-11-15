@@ -735,6 +735,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval management operations v1.2)",
         "source_path": "crates/fed-module/src/device_approvals_tests.rs",
     },
+    "test-vectors/local-management-watches-v1/cases.json": {
+        "sha256": "9d599c359a0110f1ca2d8b062e7a138967a8b1e9cc7df8c4e4125bcd7061f5c3",
+        "source_repo": "callosum (production-generated local management watch sequences v1)",
+        "source_path": "crates/fed-module/src/management_watch_tests.rs",
+    },
     "test-vectors/device-approval/rendezvous.json": {
         "sha256": "931da5aefc104993d21d66f674caf1b41fa62c0c97c6f7a49bf783c942e2ddf0",
         "source_repo": "callosum (production-generated device-approval vectors v1.1, CLOUD design r3.2 §14)",

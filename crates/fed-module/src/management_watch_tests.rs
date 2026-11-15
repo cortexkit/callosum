@@ -1,0 +1,700 @@
+use super::*;
+use crate::device_approvals::{Backend, Pending};
+use crate::runtime::qr_pairing_tests::Fixture;
+use fed_core::{identity::PublicKey, rdv::approval_wire::EnrollmentView};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tokio::sync::mpsc;
+
+#[derive(Default)]
+struct CloudFixture {
+    reads: AtomicUsize,
+    renewals: AtomicUsize,
+    fail: AtomicBool,
+    empty: AtomicBool,
+    expired: AtomicBool,
+}
+fn pending() -> Pending {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-approval/responses.json"
+    ))
+    .unwrap();
+    let row: EnrollmentView =
+        serde_json::from_value(fixture["pending"]["enrollment"].clone()).unwrap();
+    Pending::Join(row)
+}
+impl Backend for CloudFixture {
+    async fn renew(&self) -> Result<(), HandlerOutcome> {
+        self.renewals.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.expired.swap(false, Ordering::SeqCst) {
+            return Err(HandlerOutcome::ErrorWithDetail {
+                code: "fed_device_approval_refused".into(),
+                message: "expired".into(),
+                detail: json!({"http_status":401,"cloud_code":"device_token_expired"}),
+            });
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(error("fed_target_unavailable", "offline"));
+        }
+        Ok(if self.empty.load(Ordering::SeqCst) {
+            vec![]
+        } else {
+            vec![pending()]
+        })
+    }
+    async fn submit(&self, _: Pending, _: bool) -> Result<Pending, HandlerOutcome> {
+        unreachable!()
+    }
+}
+fn subscribe(
+    hub: &Arc<ApprovalsHub>,
+    cloud: &Arc<CloudFixture>,
+    signals: &Signals,
+    shutdown: &CancellationToken,
+) -> Subscription {
+    let cloud = Arc::clone(cloud);
+    hub.subscribe(
+        move || {
+            let cloud = Arc::clone(&cloud);
+            async move { device_approvals::snapshot(cloud.as_ref()).await }
+        },
+        signals.approvals.subscribe(),
+        shutdown.clone(),
+    )
+}
+fn watch_snapshots(
+    subscription: &Subscription,
+) -> (
+    mpsc::UnboundedReceiver<Value>,
+    CancellationToken,
+    tokio::task::JoinHandle<HandlerOutcome>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let end = CancellationToken::new();
+    let ended = end.clone();
+    let updates = subscription.snapshots.clone();
+    let task = tokio::spawn(async move {
+        snapshots(
+            updates,
+            move |body| {
+                let delivered = tx.send(serde_json::from_slice(&body).unwrap()).is_ok();
+                async move { delivered }
+            },
+            ended.cancelled_owned(),
+        )
+        .await
+    });
+    (rx, end, task)
+}
+async fn next(rx: &mut mpsc::UnboundedReceiver<Value>) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+async fn settle() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn approvals_share_refreshes_keep_cache_and_stop_when_idle() {
+    let hub = Arc::new(ApprovalsHub::default());
+    let cloud = Arc::new(CloudFixture::default());
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    let mut subscriptions = Vec::new();
+    for _ in 0..5 {
+        subscriptions.push(subscribe(&hub, &cloud, &signals, &shutdown));
+    }
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        1,
+        "five subscribers share the first read"
+    );
+    let first = subscriptions[0].snapshots.borrow().clone().unwrap();
+    assert!(first["approvals"][0].get("code").is_none());
+    assert_eq!(cloud.renewals.load(Ordering::SeqCst), 0);
+    signals.approvals_changed();
+    settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), 2);
+    tokio::time::advance(BACKSTOP - Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        2,
+        "backstop is not faster than five minutes"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), 3);
+    subscriptions.clear();
+    settle().await;
+    signals.approvals_changed();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        3,
+        "no cloud reads without a watcher"
+    );
+    let reconnected = subscribe(&hub, &cloud, &signals, &shutdown);
+    assert_eq!(
+        reconnected.snapshots.borrow().as_ref(),
+        Some(&first),
+        "short reconnect gets cache immediately"
+    );
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        4,
+        "the notice received while idle is refreshed once on reconnect"
+    );
+    drop(reconnected);
+    settle().await;
+    tokio::time::advance(CACHE_GRACE).await;
+    settle().await;
+    let fresh = subscribe(&hub, &cloud, &signals, &shutdown);
+    assert!(
+        fresh.snapshots.borrow().is_none(),
+        "expired cache is not presented as current"
+    );
+    settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), 5);
+    drop(fresh);
+    shutdown.cancel();
+    settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn approvals_failure_retains_snapshot_and_retries_only_on_trigger() {
+    let hub = Arc::new(ApprovalsHub::default());
+    let cloud = Arc::new(CloudFixture::default());
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    let subscription = subscribe(&hub, &cloud, &signals, &shutdown);
+    let (mut rx, ended, task) = watch_snapshots(&subscription);
+    let first = next(&mut rx).await;
+    assert_eq!(
+        first,
+        device_approvals::snapshot(cloud.as_ref()).await.unwrap(),
+        "first notice uses the read's production card builder"
+    );
+    cloud.fail.store(true, Ordering::SeqCst);
+    signals.approvals_changed();
+    settle().await;
+    assert_eq!(subscription.snapshots.borrow().as_ref(), Some(&first));
+    let reads = cloud.reads.load(Ordering::SeqCst);
+    let joined = subscribe(&hub, &cloud, &signals, &shutdown);
+    tokio::time::advance(Duration::from_secs(299)).await;
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        reads,
+        "neither a new subscriber nor failure retries early"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "failure and unchanged snapshots send no notice"
+    );
+    cloud.fail.store(false, Ordering::SeqCst);
+    cloud.empty.store(true, Ordering::SeqCst);
+    cloud.expired.store(true, Ordering::SeqCst);
+    signals.approvals_changed();
+    assert_eq!(next(&mut rx).await, json!({"approvals":[]}));
+    assert_eq!(
+        cloud.renewals.load(Ordering::SeqCst),
+        1,
+        "only a 401 expired-token refusal renews"
+    );
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    drop(joined);
+    drop(subscription);
+    shutdown.cancel();
+    settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshots_are_throttled_coalesced_and_never_repeated() {
+    let (tx, rx) = watch::channel(Some(json!({"approvals":[]})));
+    let (out, mut notices) = mpsc::unbounded_channel();
+    let ended = CancellationToken::new();
+    let stop = ended.clone();
+    let task = tokio::spawn(async move {
+        snapshots(
+            rx,
+            move |body| {
+                out.send((
+                    Instant::now(),
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                ))
+                .unwrap();
+                async { true }
+            },
+            stop.cancelled_owned(),
+        )
+        .await
+    });
+    let first = notices.recv().await.unwrap();
+    tx.send_replace(Some(json!({"approvals":[1]})));
+    settle().await;
+    tokio::time::advance(Duration::from_millis(400)).await;
+    tx.send_replace(Some(json!({"approvals":[2]})));
+    settle().await;
+    assert!(notices.try_recv().is_err());
+    tokio::time::advance(Duration::from_millis(600)).await;
+    let changed = notices.recv().await.unwrap();
+    assert!(changed.0 - first.0 >= crate::devices_watch::NOTICE_INTERVAL);
+    assert_eq!(changed.1, json!({"approvals":[2]}));
+    tx.send_replace(Some(changed.1));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
+    assert!(notices.try_recv().is_err());
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+fn registry(f: &Fixture, peer: PublicKey, name: &str) {
+    let own = f.local.public();
+    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+        .unwrap()
+        .unwrap();
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[
+                (own, &[], None, None, false),
+                (peer, &[], None, None, false),
+            ],
+            2,
+            &[(own, "macos"), (peer, "linux")],
+            &[(own, "This computer"), (peer, name)],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+}
+fn start_candidates(
+    f: &Fixture,
+    pairing: Arc<computer_pairing::LocalPairing>,
+) -> (
+    mpsc::UnboundedReceiver<Value>,
+    CancellationToken,
+    tokio::task::JoinHandle<HandlerOutcome>,
+) {
+    let changes = f.store.management_signals.candidates.subscribe();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let ended = CancellationToken::new();
+    let stop = ended.clone();
+    let task = tokio::spawn(async move {
+        candidates(
+            &pairing,
+            changes,
+            move |body| {
+                let delivered = tx.send(serde_json::from_slice(&body).unwrap()).is_ok();
+                async move { delivered }
+            },
+            stop.cancelled_owned(),
+        )
+        .await
+    });
+    (rx, ended, task)
+}
+
+#[tokio::test]
+async fn candidates_follow_registry_roster_and_external_connection_changes() {
+    let f = Fixture::new();
+    let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();
+    let pairing = computer_pairing::LocalPairing::new(
+        f.dir.join("profile.json"),
+        f.path.clone(),
+        f.local.public(),
+    );
+    let (mut rx, ended, task) = start_candidates(&f, Arc::clone(&pairing));
+    let first = next(&mut rx).await;
+    assert_eq!(first, json!({"registry":"synced","devices":[]}));
+    let HandlerOutcome::Response(read) =
+        computer_pairing::candidates(Some(&pairing), &json!({"params":{}})).await
+    else {
+        panic!("read refused")
+    };
+    assert_eq!(serde_json::to_vec(&first).unwrap(), read);
+    registry(&f, peer, "Build box");
+    let available = next(&mut rx).await;
+    assert_eq!(available["devices"][0]["state"], "available");
+    f.store
+        .roster_upsert(
+            peer,
+            crate::roster::RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    assert_eq!(next(&mut rx).await["devices"][0]["state"], "paired");
+    let conn = rusqlite::Connection::open(&f.path).unwrap();
+    conn.execute(
+        "UPDATE roster SET provenance = 'local_revoked' WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+    )
+    .unwrap();
+    assert_eq!(
+        next(&mut rx).await["devices"][0]["state"],
+        "unavailable",
+        "a separate connection is found by the local revision backstop"
+    );
+    assert!(tokio::time::timeout(Duration::from_millis(1200), rx.recv())
+        .await
+        .is_err());
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+#[tokio::test]
+async fn watches_refuse_non_direct_callers_and_bad_params_before_notices() {
+    for method in [
+        crate::PAIRING_CANDIDATES_WATCH_OPERATION,
+        device_approvals::WATCH,
+    ] {
+        for caller in [
+            None,
+            Some(Principal::Unverified),
+            Some(Principal::Reserved {
+                module_id: "prefrontal-core".into(),
+            }),
+            Some(Principal::Reserved {
+                module_id: "ck".into(),
+            }),
+        ] {
+            let result = serve(
+                None,
+                None,
+                None,
+                caller.as_ref(),
+                &json!({"method":method,"params":{}}),
+                |_| async { panic!("notice before authorization") },
+                std::future::pending(),
+            )
+            .await;
+            assert!(
+                matches!(result, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+            );
+        }
+        for params in [Value::Null, json!([]), json!({"extra":true})] {
+            let result = serve(
+                None,
+                None,
+                None,
+                Some(&Principal::Direct),
+                &json!({"method":method,"params":params}),
+                |_| async { panic!("notice with bad params") },
+                std::future::pending(),
+            )
+            .await;
+            assert!(
+                matches!(result, HandlerOutcome::Error { code, .. } if code == "fed_bad_request")
+            );
+        }
+    }
+}
+
+#[test]
+fn committed_registry_and_all_notice_families_invalidate_approvals() {
+    use fed_core::rdv::{NoticeContext, NoticeFamily};
+    let f = Fixture::new();
+    let mut changes = f.store.management_signals.approvals.subscribe();
+    let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();
+    registry(&f, peer, "Build box");
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    for (index, family) in [
+        NoticeFamily::Approval,
+        NoticeFamily::Removal,
+        NoticeFamily::Merge,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for resolved in [false, true] {
+            let notice_id = format!("notice-{index}");
+            let notice = NoticeContext {
+                family,
+                notice_id: &notice_id,
+                operation_id: "operation",
+                state_version: if resolved { "2" } else { "1" },
+                resolved,
+            };
+            assert!(f
+                .store
+                .rdv_record_device_notice("account", notice, 100)
+                .unwrap());
+            assert!(
+                changes.has_changed().unwrap(),
+                "each accepted pending/resolved notice wakes the shared refresher"
+            );
+            changes.borrow_and_update();
+            assert!(!f
+                .store
+                .rdv_record_device_notice("account", notice, 100)
+                .unwrap());
+            assert!(
+                !changes.has_changed().unwrap(),
+                "replayed notices do not multiply cloud traffic"
+            );
+        }
+    }
+    f.store
+        .roster_upsert(
+            peer,
+            crate::roster::RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    assert!(
+        !changes.has_changed().unwrap(),
+        "a local roster edit does not cause a cloud fetch"
+    );
+}
+
+#[tokio::test]
+async fn published_management_watch_vectors_match_production() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();
+    let pairing = computer_pairing::LocalPairing::new(
+        f.dir.join("profile.json"),
+        f.path.clone(),
+        f.local.public(),
+    );
+    let (mut candidates_rx, ended, task) = start_candidates(&f, pairing);
+    let candidates_first = next(&mut candidates_rx).await;
+    registry(&f, peer, "Build box");
+    let candidates_changed = next(&mut candidates_rx).await;
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+
+    let hub = Arc::new(ApprovalsHub::default());
+    let cloud = Arc::new(CloudFixture::default());
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    let subscription = subscribe(&hub, &cloud, &signals, &shutdown);
+    let (mut approvals_rx, ended, task) = watch_snapshots(&subscription);
+    let approvals_first = next(&mut approvals_rx).await;
+    cloud.empty.store(true, Ordering::SeqCst);
+    signals.approvals_changed();
+    let approvals_changed = next(&mut approvals_rx).await;
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    drop(subscription);
+    shutdown.cancel();
+    settle().await;
+
+    let cases = json!({"version":1,"cases":[
+        {"id":"pairing_candidates_watch_registry_change","caller":"direct","request":{"method":crate::PAIRING_CANDIDATES_WATCH_OPERATION,"params":{}},"notices":[candidates_first,candidates_changed]},
+        {"id":"device_approvals_watch_resolved","caller":"direct","request":{"method":device_approvals::WATCH,"params":{}},"notices":[approvals_first,approvals_changed]}
+    ]});
+    let mut bytes = serde_json::to_vec_pretty(&cases).unwrap();
+    bytes.push(b'\n');
+    let sums = format!("{:x}  cases.json\n", Sha256::digest(&bytes));
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/local-management-watches-v1");
+    if std::env::var_os("UPDATE_MANAGEMENT_WATCH_VECTORS").is_some() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cases.json"), &bytes).unwrap();
+        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+    }
+    assert_eq!(std::fs::read(dir.join("cases.json")).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+        sums
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn approvals_subscribers_join_one_in_flight_read_even_after_reconnect() {
+    let hub = Arc::new(ApprovalsHub::default());
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let open = || {
+        let reads = Arc::clone(&reads);
+        let gate = Arc::clone(&gate);
+        hub.subscribe(
+            move || {
+                let reads = Arc::clone(&reads);
+                let gate = Arc::clone(&gate);
+                async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    gate.acquire().await.unwrap().forget();
+                    Ok(json!({"approvals":[]}))
+                }
+            },
+            signals.approvals.subscribe(),
+            shutdown.clone(),
+        )
+    };
+    let first = open();
+    settle().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let others: Vec<_> = (0..5).map(|_| open()).collect();
+    settle().await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    drop(first);
+    drop(others);
+    settle().await;
+    let reconnected = open();
+    settle().await;
+    assert!(reconnected.snapshots.borrow().is_none());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    gate.add_permits(1);
+    settle().await;
+    assert_eq!(
+        reconnected.snapshots.borrow().as_ref(),
+        Some(&json!({"approvals":[]}))
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    drop(reconnected);
+    shutdown.cancel();
+    settle().await;
+}
+
+#[tokio::test]
+async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_facts() {
+    use fed_core::rdv::{Candidate, CandidateKind, CandidateProvenance, DecimalString};
+    let f = Fixture::new();
+    let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();
+    let own = f.local.public();
+    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+        .unwrap()
+        .unwrap();
+    let hub = Arc::new(ApprovalsHub::default());
+    let cloud = Arc::new(CloudFixture::default());
+    let shutdown = CancellationToken::new();
+    let subscription = subscribe(&hub, &cloud, &f.store.management_signals, &shutdown);
+    settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), 1);
+    registry(&f, peer, "Build box");
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        2,
+        "added membership refreshes once"
+    );
+    registry(&f, peer, "Build box");
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        2,
+        "replayed snapshot sends no cloud request"
+    );
+    let mut candidates = f.store.management_signals.candidates.subscribe();
+    let addresses = [Candidate {
+        kind: CandidateKind::Public,
+        provenance: CandidateProvenance::Observed,
+        addr: Some("198.51.100.11:7841".into()),
+        generation: DecimalString::from(1),
+        observed_at_ms: DecimalString::from(1),
+        expires_at_ms: DecimalString::from(9999999999999u64),
+    }];
+    f.store
+        .rdv_apply_authoritative_registry_row_bound(
+            (peer, &addresses, None, None, false),
+            3,
+            Some("linux"),
+            Some("Build box"),
+            Some(&binding),
+            None,
+        )
+        .unwrap();
+    settle().await;
+    assert!(
+        candidates.has_changed().unwrap(),
+        "address commits still wake candidates"
+    );
+    candidates.borrow_and_update();
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        2,
+        "addresses and updated_ms do not change cards"
+    );
+    f.store
+        .rdv_apply_authoritative_registry_row_bound(
+            (peer, &addresses, None, None, false),
+            4,
+            Some("linux"),
+            Some("Renamed box"),
+            Some(&binding),
+            None,
+        )
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        3,
+        "display name changes refresh cards"
+    );
+    let Pending::Join(row) = pending() else {
+        unreachable!()
+    };
+    f.store
+        .rdv_apply_authoritative_registry_row_bound(
+            (peer, &addresses, None, None, false),
+            5,
+            Some("linux"),
+            Some("Renamed box"),
+            Some(&binding),
+            Some(&row.ed25519_pubkey_hex),
+        )
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        4,
+        "key binding changes refresh cards"
+    );
+    for (seq, generation, expected) in [(6, 1, 5), (7, 1, 5), (8, 2, 6)] {
+        f.store
+            .rdv_apply_authoritative_registry_row_bound(
+                (
+                    peer,
+                    &addresses,
+                    Some(generation),
+                    Some("enrollment-a"),
+                    false,
+                ),
+                seq,
+                Some("linux"),
+                Some("Renamed box"),
+                Some(&binding),
+                Some(&row.ed25519_pubkey_hex),
+            )
+            .unwrap();
+        settle().await;
+        assert_eq!(
+            cloud.reads.load(Ordering::SeqCst),
+            expected,
+            "lineage changes refresh, but a transport-sequence advance alone does not"
+        );
+    }
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[(own, &[], None, None, false)],
+            9,
+            &[(own, "macos")],
+            &[(own, "This computer")],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        7,
+        "removed membership refreshes once"
+    );
+    drop(subscription);
+    shutdown.cancel();
+    settle().await;
+}

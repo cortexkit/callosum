@@ -1197,7 +1197,7 @@ impl FedStore {
     }
 
     pub fn qr_select_credential(&self, path: Option<&Path>, now: u64) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| select_credential(tx, path, now))
+        with_registry_write_transaction(self, |tx| select_credential(tx, path, now))
     }
 
     #[cfg(test)]

@@ -60,6 +60,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.account_read", "any local caller"),
         ("callosum.peer_keys_read", "any local caller"),
         ("callosum.device_approvals_read", "direct caller"),
+        ("callosum.device_approvals_watch", "direct caller"),
         ("callosum.device_approval_answer", "direct caller"),
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
@@ -68,6 +69,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_qr_watch", "direct caller"),
         ("callosum.pairing_qr_confirm", "direct caller"),
         ("callosum.pairing_candidates_read", "direct caller"),
+        ("callosum.pairing_candidates_watch", "direct caller"),
         ("callosum.unpair", "direct caller"),
         ("callosum.pairing_computer_open", "direct caller"),
         ("callosum.pairing_computer_watch", "direct caller"),
@@ -128,6 +130,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("pairing_qr::authorize(")
                 || body.contains("devices_read::handle_value(")
                 || body.contains("devices_watch::handle_value(")
+                || body.contains("management_watch::handle_value(")
                 || body.contains("sharing::handle(")
                 || body.contains("computer_pairing::handle_value(")
                 // The ceremony operations each authorize the caller first
@@ -158,6 +161,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
                 "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
                 "device_approvals::READ" => "callosum.device_approvals_read",
+                "device_approvals::WATCH" => "callosum.device_approvals_watch",
                 "device_approvals::ANSWER" => "callosum.device_approval_answer",
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",
@@ -166,6 +170,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_QR_WATCH_OPERATION" => "callosum.pairing_qr_watch",
                 "PAIRING_QR_CONFIRM_OPERATION" => "callosum.pairing_qr_confirm",
                 "PAIRING_CANDIDATES_READ_OPERATION" => "callosum.pairing_candidates_read",
+                "PAIRING_CANDIDATES_WATCH_OPERATION" => "callosum.pairing_candidates_watch",
                 "UNPAIR_OPERATION" => "callosum.unpair",
                 "PAIRING_COMPUTER_OPEN_OPERATION" => "callosum.pairing_computer_open",
                 "PAIRING_COMPUTER_WATCH_OPERATION" => "callosum.pairing_computer_watch",

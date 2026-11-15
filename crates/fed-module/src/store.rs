@@ -1440,6 +1440,7 @@ mod read_summary;
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     store: SqliteStore,
+    pub(crate) management_signals: crate::management_watch::Signals,
     read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,
     share: ShareStoreState,
     data_dir: std::path::PathBuf,

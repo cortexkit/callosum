@@ -287,7 +287,9 @@ impl FedStore {
             )?;
             delete_peer_projections_conn(&transaction, &peer.to_hex())?;
             transaction.commit()
-        })
+        })?;
+        self.management_signals.pairing_changed();
+        Ok(())
     }
 
     /// The row's `ceremony_counter`, which the session path captures before it
@@ -705,7 +707,7 @@ impl FedStore {
         }
         let peer_hex = peer.to_hex();
         let encoded = encode_provenance(entry.provenance);
-        let result = with_write_transaction(self, |tx| {
+        let result = with_pairing_write_transaction(self, |tx| {
             // The class is never written here (see `write_roster_entry_conn`);
             // return the stored one so the caller sees what the row holds.
             entry.device_class = roster_entry_conn(tx, &peer_hex)?.and_then(|row| row.device_class);
@@ -805,7 +807,7 @@ impl FedStore {
             ));
         }
         let peer_hex = peer.to_hex();
-        with_write_transaction(self, |tx| {
+        with_pairing_write_transaction(self, |tx| {
             let current = roster_entry_conn(tx, &peer_hex)?;
             entry.device_class = current.as_ref().and_then(|row| row.device_class);
             let next = current.as_ref().map_or(Ok(1), |current| {
@@ -837,7 +839,7 @@ impl FedStore {
             ));
         }
         let peer_hex = peer.to_hex();
-        with_write_transaction(self, |tx| {
+        with_pairing_write_transaction(self, |tx| {
             let current = roster_entry_conn(tx, &peer_hex)?;
             if current.as_ref() != expected_predecessor {
                 return Ok(RosterCasCommit::Superseded { current });
@@ -910,7 +912,7 @@ impl FedStore {
         new_entry.roster_version = next_version;
         new_entry.reenrollment_enrollment_id = Some(expected_enrollment_id.to_string());
         let encoded = encode_provenance(new_entry.provenance);
-        with_write_transaction(self, |tx| {
+        with_pairing_write_transaction(self, |tx| {
             let current: Option<(Option<String>, i64)> = tx
                 .query_row(
                     "SELECT reenrollment_enrollment_id, roster_version
@@ -1179,7 +1181,7 @@ impl FedStore {
         peers: &[(PublicKey, bool)],
     ) -> Result<bool, StoreError> {
         const MARKER: &str = "profile_verified_to_roster_v1";
-        with_write_transaction(self, |tx| {
+        with_pairing_write_transaction(self, |tx| {
             let already_applied: Option<String> = tx
                 .query_row(
                     "SELECT name FROM fed_migration_markers WHERE name = ?1",

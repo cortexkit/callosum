@@ -8,6 +8,7 @@ use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use subc_protocol::Principal;
 
 pub const READ: &str = "callosum.device_approvals_read";
+pub const WATCH: &str = "callosum.device_approvals_watch";
 pub const ANSWER: &str = "callosum.device_approval_answer";
 
 fn error(code: &str, message: &str) -> HandlerOutcome {
@@ -179,14 +180,21 @@ async fn read_with<B: Backend>(
             "device approval credential is not configured",
         );
     };
-    match pending_with_renewal(backend).await.and_then(|rows| {
-        rows.iter()
-            .map(Pending::card)
-            .collect::<Result<Vec<_>, _>>()
-    }) {
-        Ok(cards) => response(json!({"approvals":cards})),
+    match snapshot(backend).await {
+        Ok(snapshot) => response(snapshot),
         Err(e) => e,
     }
+}
+
+pub(crate) async fn snapshot<B: Backend>(backend: &B) -> Result<Value, HandlerOutcome> {
+    pending_with_renewal(backend)
+        .await
+        .and_then(|rows| {
+            rows.iter()
+                .map(Pending::card)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map(|cards| json!({"approvals":cards}))
 }
 
 pub async fn answer<F, Fut>(
@@ -331,6 +339,7 @@ where
 
 #[derive(Clone)]
 pub struct Cloud {
+    pub(crate) watch: Arc<crate::management_watch::ApprovalsHub>,
     credential: PathBuf,
     control: String,
     device: Arc<DeviceKeypair>,
@@ -344,6 +353,7 @@ impl Cloud {
         renewal: Arc<crate::rdv_renew::Renewal>,
     ) -> Self {
         Self {
+            watch: Arc::new(crate::management_watch::ApprovalsHub::default()),
             credential,
             control,
             device,
