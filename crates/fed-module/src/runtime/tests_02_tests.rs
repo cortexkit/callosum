@@ -1,4 +1,3 @@
-
 #[cfg(test)]
 fn mark_domain_fixture_fresh(authority: &AuthorityDomains, device_present: bool) {
     assert!(authority.mark_local_fresh(DOMAIN_TEST_ORG, DOMAIN_TEST_LOCAL_GENERATION));
@@ -560,6 +559,279 @@ fn catalog_test_shared(label: &str, results: Vec<ScriptedCatalogResult>) -> (Pat
             ..Shared::for_test(keypair, profile, store, &root)
         }),
     )
+}
+
+#[cfg(test)]
+async fn catalog_watch_test_shared(
+    label: &str,
+    results: Vec<ScriptedCatalogResult>,
+) -> (
+    PathBuf,
+    Arc<Shared>,
+    crate::subc::scripted_daemon::ScriptedDaemon,
+) {
+    let (root, mut shared) = catalog_test_shared(label, results);
+    let (dispatch, daemon) = crate::subc::scripted_daemon::start(label).await;
+    Arc::get_mut(&mut shared).unwrap().dispatch = dispatch;
+    let mut peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+    peer.keepalive_interval_ms = 1_000;
+    shared.register_active_peer(&peer);
+    seed_catalog_hub(&shared).await.unwrap();
+    (root, shared, daemon)
+}
+
+#[cfg(test)]
+async fn next_catalog_watch(daemon: &mut crate::subc::scripted_daemon::ScriptedDaemon) -> u64 {
+    let frame = daemon.next_of(subc_protocol::FrameType::Request).await;
+    assert_eq!(frame.header.channel, 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["op"],
+        "catalog.watch"
+    );
+    frame.header.corr
+}
+
+#[cfg(test)]
+fn push_catalog_generation(
+    daemon: &crate::subc::scripted_daemon::ScriptedDaemon,
+    corr: u64,
+    generation: u64,
+) {
+    daemon.send(crate::subc::scripted_daemon::reply(
+        subc_protocol::FrameType::StreamData,
+        0,
+        0,
+        corr,
+        serde_json::to_vec(&subc_control::CatalogWatchResponse::new(generation)).unwrap(),
+    ));
+}
+
+#[cfg(test)]
+async fn wait_for_catalog_condition(mut condition: impl FnMut() -> bool) {
+    // Keep paused time fixed while the real socket and blocking store work run.
+    let started = std::time::Instant::now();
+    while !condition() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "catalog hub made no progress"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn catalog_hub_watch_generation_triggers_one_read_and_fans_out() {
+    let (root, shared, mut daemon) = catalog_watch_test_shared(
+        "catalog-watch-push",
+        vec![
+            ScriptedCatalogResult::Catalog(local_catalog(1)),
+            ScriptedCatalogResult::Catalog(local_catalog(2)),
+        ],
+    )
+    .await;
+    let mut first = shared.catalog_tx.subscribe();
+    let mut second = shared.catalog_tx.subscribe();
+    let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+    let corr = next_catalog_watch(&mut daemon).await;
+    push_catalog_generation(&daemon, corr, 1);
+    wait_for_catalog_condition(|| shared.catalog.watch_generation() == 1).await;
+    assert_eq!(
+        shared.catalog.poll_count(),
+        1,
+        "the seeded generation needs no reread"
+    );
+    push_catalog_generation(&daemon, corr, 2);
+    wait_for_catalog_condition(
+        || matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 2),
+    )
+    .await;
+    assert_eq!(shared.catalog.poll_count(), 2);
+    assert!(first.has_changed().unwrap());
+    assert!(second.has_changed().unwrap());
+    assert_eq!(
+        first
+            .borrow_and_update()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .generation,
+        2
+    );
+    assert_eq!(
+        second
+            .borrow_and_update()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .generation,
+        2
+    );
+    push_catalog_generation(&daemon, corr, 2);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    wait_for_catalog_condition(|| shared.catalog.watch_updates() == 3).await;
+    assert_eq!(
+        shared.catalog.poll_count(),
+        2,
+        "duplicate generations must not reread"
+    );
+    shared.shutdown.cancel();
+    hub.await.unwrap();
+    drop((shared, first, second, daemon));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn catalog_hub_watch_burst_queues_at_most_one_followup_read() {
+    let gate = Arc::new(Semaphore::new(0));
+    let (root, shared, mut daemon) = catalog_watch_test_shared(
+        "catalog-watch-burst",
+        vec![
+            ScriptedCatalogResult::Catalog(local_catalog(1)),
+            ScriptedCatalogResult::Blocked(local_catalog(2), Arc::clone(&gate)),
+            ScriptedCatalogResult::Catalog(local_catalog(20)),
+        ],
+    )
+    .await;
+    let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+    let corr = next_catalog_watch(&mut daemon).await;
+    push_catalog_generation(&daemon, corr, 2);
+    wait_for_catalog_condition(|| shared.catalog.poll_count() == 2).await;
+    for generation in 3..=20 {
+        push_catalog_generation(&daemon, corr, generation);
+    }
+    wait_for_catalog_condition(|| shared.catalog.watch_generation() == 20).await;
+    assert_eq!(
+        shared.catalog.poll_count(),
+        2,
+        "only one read may be in flight"
+    );
+    gate.add_permits(1);
+    wait_for_catalog_condition(
+        || matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 20),
+    )
+    .await;
+    assert_eq!(
+        shared.catalog.poll_count(),
+        3,
+        "the burst needs only one follow-up read"
+    );
+    shared.shutdown.cancel();
+    hub.await.unwrap();
+    drop((shared, daemon));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn catalog_hub_watch_stays_idle_until_five_minute_backstop() {
+    let (root, shared, mut daemon) = catalog_watch_test_shared(
+        "catalog-watch-backstop",
+        vec![
+            ScriptedCatalogResult::Catalog(local_catalog(1)),
+            ScriptedCatalogResult::Catalog(local_catalog(2)),
+        ],
+    )
+    .await;
+    let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+    let corr = next_catalog_watch(&mut daemon).await;
+    push_catalog_generation(&daemon, corr, 1);
+    wait_for_catalog_condition(|| shared.catalog.watch_generation() == 1).await;
+    tokio::time::advance(Duration::from_secs(299)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        shared.catalog.poll_count(),
+        1,
+        "keepalives must not read while the watch is live"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    wait_for_catalog_condition(
+        || matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 2),
+    )
+    .await;
+    assert_eq!(shared.catalog.poll_count(), 2);
+    shared.shutdown.cancel();
+    hub.await.unwrap();
+    drop((shared, daemon));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn catalog_hub_watch_refusal_keeps_keepalive_cadence() {
+    let (root, shared, mut daemon) = catalog_watch_test_shared(
+        "catalog-watch-refused",
+        vec![
+            ScriptedCatalogResult::Catalog(local_catalog(1)),
+            ScriptedCatalogResult::Catalog(local_catalog(2)),
+            ScriptedCatalogResult::Catalog(local_catalog(3)),
+        ],
+    )
+    .await;
+    let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+    let corr = next_catalog_watch(&mut daemon).await;
+    daemon.send(crate::subc::scripted_daemon::reply(
+        subc_protocol::FrameType::Error,
+        0,
+        0,
+        corr,
+        br#"{"code":"unknown_op","message":"catalog.watch unavailable"}"#.to_vec(),
+    ));
+    // The first retry is jittered between 0.8 and 1.2 seconds. A refused
+    // watch must not postpone the independent one-second fallback read.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    wait_for_catalog_condition(
+        || matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 2),
+    )
+    .await;
+    assert_eq!(shared.catalog.poll_count(), 2);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    wait_for_catalog_condition(
+        || matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 3),
+    )
+    .await;
+    assert_eq!(shared.catalog.poll_count(), 3);
+    shared.shutdown.cancel();
+    hub.await.unwrap();
+    drop((shared, daemon));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn catalog_hub_watch_resubscribes_after_close_and_refreshes_same_generation() {
+    let (root, shared, mut daemon) = catalog_watch_test_shared(
+        "catalog-watch-reopen",
+        vec![
+            ScriptedCatalogResult::Catalog(local_catalog(1)),
+            ScriptedCatalogResult::Catalog(local_catalog(1)),
+        ],
+    )
+    .await;
+    let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+    let corr = next_catalog_watch(&mut daemon).await;
+    push_catalog_generation(&daemon, corr, 1);
+    wait_for_catalog_condition(|| shared.catalog.watch_generation() == 1).await;
+    daemon.send(crate::subc::scripted_daemon::reply(
+        subc_protocol::FrameType::StreamEnd,
+        0,
+        0,
+        corr,
+        Vec::new(),
+    ));
+    // Use the default keepalive so no fallback read races the retry backoff.
+    shared.active_peers.lock().unwrap().clear();
+    let reopened = next_catalog_watch(&mut daemon).await;
+    assert_ne!(corr, reopened);
+    push_catalog_generation(&daemon, reopened, 1);
+    wait_for_catalog_condition(|| shared.catalog.poll_count() == 2).await;
+    shared.shutdown.cancel();
+    hub.await.unwrap();
+    drop((shared, daemon));
+    std::fs::remove_dir_all(root).unwrap();
 }
 #[cfg(test)]
 #[tokio::test(start_paused = true)]

@@ -157,6 +157,7 @@ pub struct CatalogClient {
 #[cfg(test)]
 pub(crate) enum ScriptedCatalogResult {
     Catalog(LocalCatalog),
+    Blocked(LocalCatalog, Arc<tokio::sync::Semaphore>),
     Transient(String),
     Incompatible(String),
 }
@@ -165,6 +166,8 @@ pub(crate) enum ScriptedCatalogResult {
 struct ScriptedCatalog {
     results: std::sync::Mutex<std::collections::VecDeque<ScriptedCatalogResult>>,
     poll_count: std::sync::atomic::AtomicUsize,
+    watch_generation: std::sync::atomic::AtomicU64,
+    watch_updates: std::sync::atomic::AtomicUsize,
 }
 
 /// One `catalog.list` result: the daemon's own generation counter plus the
@@ -340,6 +343,8 @@ impl CatalogClient {
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
+                watch_generation: std::sync::atomic::AtomicU64::new(0),
+                watch_updates: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -354,6 +359,36 @@ impl CatalogClient {
                     .load(std::sync::atomic::Ordering::Relaxed)
             })
             .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_watch_generation(&self, generation: u64) {
+        if let Some(scripted) = &self.scripted {
+            scripted
+                .watch_generation
+                .store(generation, std::sync::atomic::Ordering::Relaxed);
+            scripted
+                .watch_updates
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_generation(&self) -> u64 {
+        self.scripted
+            .as_ref()
+            .unwrap()
+            .watch_generation
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_updates(&self) -> usize {
+        self.scripted
+            .as_ref()
+            .unwrap()
+            .watch_updates
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `catalog.list` → generation + modules with any federatable surface.
@@ -383,6 +418,13 @@ impl CatalogClient {
                 .expect("scripted catalog client exhausted");
             return match result {
                 ScriptedCatalogResult::Catalog(catalog) => Ok(catalog),
+                ScriptedCatalogResult::Blocked(catalog, gate) => {
+                    gate.acquire()
+                        .await
+                        .expect("catalog read gate closed")
+                        .forget();
+                    Ok(catalog)
+                }
                 ScriptedCatalogResult::Transient(message) => Err(CatalogClientError::Io(message)),
                 ScriptedCatalogResult::Incompatible(message) => {
                     Err(CatalogClientError::IncompatibleDaemon(message))
@@ -1428,11 +1470,11 @@ impl DroppedFrameCounts {
     }
 }
 
-/// Samples the dropped-frame counters once per catalog poll and sorts the
+/// Samples the dropped-frame counters once per catalog read and sorts the
 /// route-frame drops into the ones a route ending explains and the rest.
 ///
 /// The SDK does not say which channel a dropped frame was on, so the match
-/// is by time: a route frame dropped in a poll period in which, or right
+/// is by time: a route frame dropped in a sampling period in which, or right
 /// after which, a route ended is taken to be a frame that was still in
 /// flight when that route closed. The previous period counts too, because a
 /// frame sent just before a route closed can arrive after the next sample.
@@ -1444,7 +1486,7 @@ pub struct DroppedFrameWatch {
     endings_last_period: u64,
 }
 
-/// One poll period's dropped frames, sorted by what callosum can say about
+/// One sampling period's dropped frames, sorted by what callosum can say about
 /// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DroppedFrameReport {
@@ -1508,7 +1550,7 @@ impl DroppedFrameReport {
                 format!(
                     "subc dropped {} frame(s) for routes it had already let go, while {} route \
                      ending(s) by callosum or the daemon happened in this or the previous catalog \
-                     poll period. Frames still in flight when a route closes, such as a module's \
+                     read period. Frames still in flight when a route closes, such as a module's \
                      answer to the cancel of a subscription callosum ended, are dropped this way; \
                      the calls and subscriptions on those routes had already ended.",
                     self.late_route_frames, self.route_endings
@@ -1520,7 +1562,7 @@ impl DroppedFrameReport {
                 tracing::Level::WARN,
                 format!(
                     "subc dropped {} frame(s) for routes it no longer holds, and neither callosum \
-                     nor the daemon ended a route in this or the previous catalog poll period, so \
+                     nor the daemon ended a route in this or the previous catalog read period, so \
                      where they came from is not known. A request still waiting on such a route \
                      ends with an error; no call returns a success with these frames missing.",
                     self.unexplained_route_frames
@@ -1531,7 +1573,7 @@ impl DroppedFrameReport {
             lines.push((
                 tracing::Level::WARN,
                 format!(
-                    "subc dropped pushes since the last catalog poll: {} module push(es) with \
+                    "subc dropped pushes since the last catalog read: {} module push(es) with \
                      no receiver, {} module push(es) with a full receiver, {} daemon control \
                      push(es) the control-push log did not take in time. Callosum relays no \
                      module pushes, so a federated call whose module pushed returned without \
@@ -1885,6 +1927,17 @@ impl ConsumerDispatchShared {
             pushes_receiver_full: consumer.pushes_dropped_receiver_full(),
             control_pushes: consumer.control_pushes_dropped(),
         }
+    }
+
+    /// Follow daemon catalog changes on the shared consumer connection.
+    pub(crate) async fn catalog_watch(
+        &self,
+    ) -> Result<subc_client_rs::CatalogSubscription, String> {
+        let consumer = self.consumer().ok_or(CONSUMER_NOT_CONNECTED)?;
+        consumer
+            .catalog_watch()
+            .await
+            .map_err(|error| error.to_string())
     }
 
     /// Open an admitted org route through the SDK's unmanaged one-shot API.
