@@ -1029,6 +1029,7 @@ fn filing_vectors_match_production() {
         "plain-change",
         "change-all-sections",
         "program-only",
+        "layer-file-only",
         "rollback",
         "unknown-transition",
     ]

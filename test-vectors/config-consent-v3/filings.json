@@ -492,6 +492,95 @@
             "example-project"
           ],
           "apply_plan": {
+            "module_transitions": {},
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "fields": [],
+          "launch_manifests": {},
+          "policy_changes": [
+            {
+              "kind": "layer_file",
+              "layer": "user",
+              "module_id": "example-module",
+              "new": {
+                "absent": true
+              },
+              "old": {
+                "bytes": 42,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "layer-file-only",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:d9980837dd4d594164c6ca74519fbb7ea5382025ab61b8ad4bbda23583fc0b05"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [],
+          "plan_digest": "sha256:d9980837dd4d594164c6ca74519fbb7ea5382025ab61b8ad4bbda23583fc0b05",
+          "policy_changes": [
+            {
+              "kind": "layer_file",
+              "layer": "user",
+              "module_id": "example-module",
+              "new": {
+                "absent": true
+              },
+              "old": {
+                "bytes": 42,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
             "module_transitions": {
               "example-module": {
                 "deferred_live_fields": [

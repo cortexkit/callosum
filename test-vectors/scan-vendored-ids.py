@@ -286,17 +286,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/config-plan-v2/wrong-filer.json",
     },
     "test-vectors/config-consent-v3/README.md": {
-        "sha256": "e0c42362f4c03e460042d32a4c9c1fe07a90d39b1dc5dd58548d34dce96fd2bc",
+        "sha256": "df47edaba167f4fe42c498e7956a5da5f25bbea6f62f21f8a5d9717ad12e9236",
         "source_repo": "callosum (production-generated config-consent-v3 vectors)",
         "source_path": "test-vectors/config-consent-v3/README.md",
     },
     "test-vectors/config-consent-v3/SHA256SUMS": {
-        "sha256": "62163b3aec6d3fda5ae9ccd58c018c2a3181c96852203bc65a0fe681f0189adf",
+        "sha256": "139c022cd61dab9bb931ad75193b09d8559fc01f97b2ef232c02291a89553272",
         "source_repo": "callosum (production-generated config-consent-v3 vectors)",
         "source_path": "crates/fed-module/src/consent_statement.rs",
     },
     "test-vectors/config-consent-v3/filings.json": {
-        "sha256": "eab3981d14bae4bb92c1d91c170eb44eb6a25715e7c72b62b91f49740aa528d1",
+        "sha256": "2f41c428a4726bc14e4e6d947f4f760428a0c9988ddec944407335c9c01233cf",
         "source_repo": "callosum (production-generated config-consent-v3 vectors)",
         "source_path": "crates/fed-module/src/config_consent.rs",
     },

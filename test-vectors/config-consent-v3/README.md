@@ -50,7 +50,7 @@ Neither operation needs to return a card round; that belongs to the card.
 
 `filings.json` contains exact `consent.request` params from production
 `filing_params` over daemon-shaped inputs, alongside each input `daemon_plan`:
-one plain change, every typed section, program-only, rollback, and an unknown
+one plain change, every typed section, program-only, layer-file-only, rollback, and an unknown
 transition. Inputs use recorded values, path-tagged policies, map-keyed program
 inputs, and the daemon's map of module transitions. Commit material (`previous`,
 `snapshot`, `reviewed_programs`, `rollback_programs`) binds the daemon plan digest
