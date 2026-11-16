@@ -2084,7 +2084,7 @@ Callosum opens a leaf bridge to that computer (fed-wire §3.9) and answers
 
 only after the hub computer has connected its leaf port and sent `bridge_ready`.
 ck-bus dials its leaf link at `127.0.0.1:<port>`; the hub's TLS runs end to end
-inside, so its SPKI pin still holds. The listener binds `127.0.0.1` only, accepts
+inside, so ck-bus's pin of the hub's TLS public key still holds. The listener binds `127.0.0.1` only, accepts
 exactly one connection within 10 s and then closes, so no other local program can
 reuse the port; with no connection in 10 s the bridge closes. When the bridge
 closes for any cause, callosum closes ck-bus's connection at once, and ck-bus

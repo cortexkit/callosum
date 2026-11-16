@@ -3,7 +3,8 @@
 //! computer, when the hub's leaf port cannot be reached directly.
 //!
 //! Two roles take part. The bridging computer is the one whose local ck-bus
-//! asked for the bridge; the hub computer is the one the hub row names, and
+//! asked for the bridge; the hub computer is the one the account's current hub
+//! choice names (the hello's `hub` field, fed-wire §6), and
 //! it connects the bridge to its own NATS leaf port. These roles are separate
 //! from the Noise roles: either computer may dial, under the ordinary dial
 //! rules, and the bridge works the same way once both hellos are exchanged.
