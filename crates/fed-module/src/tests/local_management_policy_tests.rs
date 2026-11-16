@@ -58,6 +58,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("fed.effect_status", "any local caller"),
         ("callosum.identity_read", "any local caller"),
         ("callosum.account_read", "any local caller"),
+        ("callosum.account_pin_read", "reserved:ckbus"),
+        ("callosum.hub_read", "reserved:ckbus"),
+        ("callosum.hub_watch", "reserved:ckbus"),
+        ("callosum.hub_set", "direct caller"),
         ("callosum.peer_keys_read", "any local caller"),
         ("callosum.device_approvals_read", "direct caller"),
         ("callosum.device_approvals_watch", "direct caller"),
@@ -132,6 +136,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("devices_watch::handle_value(")
                 || body.contains("management_watch::handle_value(")
                 || body.contains("sharing::handle(")
+                || body.contains("hub::read(")
+                || body.contains("hub::watch(")
+                || body.contains("hub::set(")
+                || body.contains("hub::account_pin_read(")
                 || body.contains("computer_pairing::handle_value(")
                 // The ceremony operations each authorize the caller first
                 // (computer_pairing::open, watch, confirm and cancel).
@@ -159,6 +167,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "\"fed.effect_status\"" => "fed.effect_status",
                 "IDENTITY_READ_OPERATION" => "callosum.identity_read",
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
+                "ACCOUNT_PIN_READ_OPERATION" => "callosum.account_pin_read",
+                "HUB_READ_OPERATION" => "callosum.hub_read",
+                "HUB_WATCH_OPERATION" => "callosum.hub_watch",
+                "HUB_SET_OPERATION" => "callosum.hub_set",
                 "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
                 "device_approvals::READ" => "callosum.device_approvals_read",
                 "device_approvals::WATCH" => "callosum.device_approvals_watch",

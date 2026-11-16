@@ -58,6 +58,9 @@ pub use cpair::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow};
 #[path = "store/sharing.rs"]
 mod sharing;
 
+#[path = "store/hub.rs"]
+mod hub;
+
 #[path = "store/consent_key.rs"]
 mod consent_key;
 pub(crate) use consent_key::{pairing_id, ConsentKeyRegistration};
@@ -347,6 +350,8 @@ const DERIVED_TABLES: &[&str] = &[
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
+    // Learned from paired computers again after a trust import.
+    "hub",
     // Catalogs are local observations, not pairing authority restored by import.
     "peer_catalogs",
     // Ceremony evidence is local observation, never restored trust authority.
@@ -1642,6 +1647,7 @@ pub enum SessionFactsOutcome {
         /// What happened to each kind the hello announced. A kind the hello
         /// did not name is absent here and was left as stored.
         keys: BTreeMap<String, KeyOutcome>,
+        hub_changed: bool,
     },
 }
 
@@ -1922,6 +1928,7 @@ source_files!(
         "store/cpair.rs",
         "store/deferred.rs",
         "store/ledger.rs",
+        "store/hub.rs",
         "store/migrations.rs",
         "store/pairing.rs",
         "store/pairing_cli.rs",

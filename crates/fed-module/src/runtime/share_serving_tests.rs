@@ -229,6 +229,7 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
             fed_core::frame::VersionedKey::new(impostor.to_hex(), 99),
         )]).unwrap()),
         key_record_seen: Some(fed_core::frame::KeyRecordSeen::new([("msgsig_ed25519".into(), 99)]).unwrap()),
+        hub: None,
     };
     let hello = params("reserved:claustrum fed-computer:impostor callosum-self", INC_B, &[FEATURE_MGMT_V1], 1000);
     let raw = encode_frame(&fed_core::session::encode_hello(&hello, &claims), &[]).unwrap();

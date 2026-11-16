@@ -75,6 +75,10 @@ pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
 /// reports this machine's origin-side effect state. The peer expose list is not
 /// trusted for any of them, so accidental entries cannot widen access.
 pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
+    crate::ACCOUNT_PIN_READ_OPERATION,
+    crate::HUB_READ_OPERATION,
+    crate::HUB_WATCH_OPERATION,
+    crate::HUB_SET_OPERATION,
     crate::SHARING_SET_OPERATION,
     "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,

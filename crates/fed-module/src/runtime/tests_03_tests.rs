@@ -90,6 +90,7 @@
             .insert(
                 peer.public_key,
                 RendezvousPeerEntry {
+                    hub_live_candidates: Vec::new(),
                     admission,
                     control: PeerControlHandle { tx: control_tx },
                     origin: PeerOrigin::StaticProfile,

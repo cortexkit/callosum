@@ -38,6 +38,7 @@ impl PairOps for FakeOps {
             "callosum.pairing_candidates_read" | "callosum.devices_read" => serde_json::json!({
                 "registry": "synced",
                 "devices": self.devices,
+                "self": {"fingerprint": "33".repeat(16), "account_name": "This computer"},
             }),
             "callosum.pairing_computer_open" => {
                 serde_json::json!({"window_id": 4294967297_i64, "expires_at_ms": 1})
@@ -64,6 +65,54 @@ impl PairOps for FakeOps {
         });
         Ok(receiver)
     }
+}
+
+#[tokio::test]
+async fn hub_cli_uses_direct_inventory_and_resolves_fingerprints_before_names() {
+    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        {"name": "build", "fingerprint": "11".repeat(16)},
+        {"name": "11".repeat(16), "fingerprint": "22".repeat(16)}
+    ]));
+    hub_command(&ops, "set", Some(&"11".repeat(16)))
+        .await
+        .unwrap();
+    assert_eq!(
+        ops.calls.lock().unwrap().last().unwrap(),
+        &(
+            "callosum.hub_set".into(),
+            serde_json::json!({"fingerprint": "11".repeat(16)})
+        )
+    );
+    hub_command(&ops, "set", Some("self")).await.unwrap();
+    assert_eq!(
+        ops.calls.lock().unwrap().last().unwrap().1,
+        serde_json::json!({"self": true})
+    );
+    hub_command(&ops, "set", Some(&"33".repeat(16)))
+        .await
+        .unwrap();
+    assert_eq!(
+        ops.calls.lock().unwrap().last().unwrap().1,
+        serde_json::json!({"fingerprint": "33".repeat(16)})
+    );
+    hub_command(&ops, "clear", None).await.unwrap();
+    assert_eq!(
+        ops.calls.lock().unwrap().last().unwrap().1,
+        serde_json::json!({"clear": true})
+    );
+    assert_eq!(
+        hub_command(&ops, "show", None).await.unwrap(),
+        serde_json::json!({"hub": null})
+    );
+    let ambiguous = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        {"name": "build", "fingerprint": "11".repeat(16)},
+        {"name": "build", "fingerprint": "22".repeat(16)}
+    ]));
+    let error = hub_command(&ambiguous, "set", Some("build"))
+        .await
+        .unwrap_err();
+    assert!(error.message.contains(&"11".repeat(16)) && error.message.contains(&"22".repeat(16)));
+    assert_eq!(ambiguous.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

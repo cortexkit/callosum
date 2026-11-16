@@ -226,6 +226,20 @@ pub(crate) fn error(code: &str, message: &str) -> subc_client_rs::HandlerOutcome
     }
 }
 
+/// On platforms without a daemon prompt, the trusted direct app's own
+/// confirmation is the operator act. All other prompt failures stay closed.
+pub(crate) fn direct_confirmation(
+    answer: Result<(), subc_client_rs::OperatorConfirmError>,
+) -> Result<(), subc_client_rs::OperatorConfirmError> {
+    match answer {
+        Err(error) if crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) => {
+            tracing::info!(target: "runtime", "operator act confirmed by the direct caller: this platform has no operator prompt");
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Params {
@@ -302,15 +316,7 @@ where
         // On a platform the daemon says has no operator prompt (Linux today),
         // the direct caller's own "on" counts as the operator act, as for
         // computer pairing. Every other refusal fails closed.
-        let answer = match confirm(summary).await {
-            Err(error)
-                if crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) =>
-            {
-                tracing::info!(target: "runtime", "sharing switch confirmed by the direct caller: this platform has no operator prompt");
-                Ok(())
-            }
-            other => other,
-        };
+        let answer = direct_confirmation(confirm(summary).await);
         if let Err(refusal) = answer {
             return match refusal {
                 subc_client_rs::OperatorConfirmError::Backoff {

@@ -4666,6 +4666,22 @@ pub fn account_id_from_credential_file(path: &Path) -> Result<Option<String>, St
     decode_device_token_account_id(&credential.device_token).map(Some)
 }
 
+/// Read both enrollment pins from one credential snapshot, never from a refresh.
+pub fn account_pin_from_credential_file(path: &Path) -> Result<Option<serde_json::Value>, String> {
+    let credential = match load_credential_file(path) {
+        Ok(credential) => credential,
+        Err(CredentialFileError::NotFound(_)) => return Ok(None),
+        Err(CredentialFileError::Invalid(error)) => return Err(error),
+    };
+    if credential.device_token.trim().is_empty() {
+        return Ok(None);
+    }
+    let account_id = decode_device_token_account_id(&credential.device_token)?;
+    Ok(Some(
+        serde_json::json!({"account_id": account_id, "account_signing_key": credential.account_signing_key}),
+    ))
+}
+
 pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
     let _writer = credential_writer(path)?;
     write_credential_locked(path, credential)

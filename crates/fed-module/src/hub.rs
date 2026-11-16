@@ -1,0 +1,245 @@
+//! Local hub projection and operator-confirmed account-wide choice.
+use crate::runtime::RendezvousRuntime;
+use fed_core::frame::{valid_machine_id, HubAnnouncement};
+use serde_json::{json, Value};
+use std::{path::PathBuf, sync::Arc};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use subc_protocol::Principal;
+
+pub fn read_body(hub: &HubAnnouncement, is_self: bool, candidates: Vec<Value>) -> Value {
+    match (&hub.choice.fingerprint, &hub.pin) {
+        (Some(fingerprint), Some(pin)) if hub.choice.kind == "computer" => json!({"hub": {
+            "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
+            "spki_sha256": pin.spki_sha256, "generation": hub.choice.generation.to_string(),
+            "candidates": if is_self { Vec::new() } else { candidates },
+        }}),
+        _ => json!({"hub": null}),
+    }
+}
+
+fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutcome> {
+    if if direct {
+        matches!(caller, Some(Principal::Direct))
+    } else {
+        matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "ckbus")
+    } {
+        Ok(())
+    } else {
+        Err(crate::sharing::error(
+            "fed_not_authorized",
+            "caller may not access the hub operation",
+        ))
+    }
+}
+
+fn empty_params(value: &Value) -> Result<(), HandlerOutcome> {
+    if value["params"]
+        .as_object()
+        .is_some_and(|params| params.is_empty())
+    {
+        Ok(())
+    } else {
+        Err(crate::sharing::error(
+            "fed_bad_request",
+            "empty object params required",
+        ))
+    }
+}
+
+pub(crate) async fn read_reply(
+    runtime: Option<Arc<RendezvousRuntime>>,
+) -> Result<Value, HandlerOutcome> {
+    let runtime = runtime
+        .ok_or_else(|| crate::sharing::error("fed_not_ready", "hub inventory is not ready"))?;
+    match crate::blocking::run_blocking("hub read", move || runtime.hub_read()).await {
+        Ok(Ok(body)) => Ok(body),
+        _ => Err(crate::sharing::error(
+            "fed_target_unavailable",
+            "could not read hub inventory",
+        )),
+    }
+}
+
+pub async fn read(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    if let Err(refusal) = authorize(caller, false).and_then(|()| empty_params(value)) {
+        return refusal;
+    }
+    match read_reply(runtime).await {
+        Ok(body) => HandlerOutcome::Response(serde_json::to_vec(&body).expect("hub reply")),
+        Err(refusal) => refusal,
+    }
+}
+
+pub async fn watch(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let ended = crate::devices_watch::until_ended(runtime.as_ref(), ctx);
+    serve(
+        runtime.clone(),
+        caller,
+        value,
+        |body| async move { ctx.emit(body).await.is_ok() },
+        ended,
+    )
+    .await
+}
+
+pub(crate) async fn serve<E, EF>(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    emit: E,
+    ended: impl std::future::Future<Output = ()>,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> EF,
+    EF: std::future::Future<Output = bool>,
+{
+    if let Err(refusal) = authorize(caller, false).and_then(|()| empty_params(value)) {
+        return refusal;
+    }
+    crate::devices_watch::run(
+        || read_reply(runtime.clone()),
+        emit,
+        ended,
+        crate::devices_watch::NOTICE_INTERVAL,
+    )
+    .await
+}
+
+pub async fn account_pin_read(
+    path: Option<PathBuf>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    if let Err(refusal) = authorize(caller, false).and_then(|()| empty_params(value)) {
+        return refusal;
+    }
+    let read = crate::blocking::run_blocking("account pin read", move || {
+        let Some(path) = path else {
+            return Err(crate::sharing::error(
+                "fed_not_ready",
+                "computer is not enrolled",
+            ));
+        };
+        crate::rdv_control::account_pin_from_credential_file(&path)
+            .map_err(|_| {
+                crate::sharing::error("fed_target_unavailable", "could not read enrollment")
+            })?
+            .ok_or_else(|| crate::sharing::error("fed_not_ready", "computer is not enrolled"))
+    })
+    .await;
+    match read {
+        Ok(Ok(body)) => {
+            HandlerOutcome::Response(serde_json::to_vec(&body).expect("account pin reply"))
+        }
+        Ok(Err(refusal)) => refusal,
+        Err(_) => crate::sharing::error("fed_target_unavailable", "could not read enrollment"),
+    }
+}
+
+pub async fn set(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    handle: &ModuleHandle,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let route = ctx.route_handle();
+    set_with(runtime, caller, value, |summary| async move {
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+            answer = handle.confirm_enrollment(&summary, &route) => answer,
+        }
+    })
+    .await
+}
+
+pub(crate) async fn set_with<F, Fut>(
+    runtime: Option<Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    confirm: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if let Err(refusal) = authorize(caller, true) {
+        return refusal;
+    }
+    let Some(params) = value["params"]
+        .as_object()
+        .filter(|params| params.len() == 1)
+    else {
+        return crate::sharing::error("fed_bad_request", "choose exactly one hub selector");
+    };
+    let Some(runtime) = runtime else {
+        return crate::sharing::error("fed_not_ready", "hub choice is not ready");
+    };
+    let fingerprint = if params.get("clear") == Some(&json!(true)) {
+        None
+    } else if params.get("self") == Some(&json!(true)) {
+        Some(runtime.own_fingerprint())
+    } else if let Some(fingerprint) = params
+        .get("fingerprint")
+        .and_then(Value::as_str)
+        .filter(|fp| valid_machine_id(fp))
+    {
+        Some(fingerprint.into())
+    } else {
+        return crate::sharing::error("fed_bad_request", "invalid hub selector");
+    };
+    let lookup = Arc::clone(&runtime);
+    let target = match crate::blocking::run_blocking("hub target lookup", move || {
+        lookup.hub_target(fingerprint)
+    })
+    .await
+    {
+        Ok(Ok(target)) => target,
+        Ok(Err(refusal)) => return refusal,
+        Err(_) => {
+            return crate::sharing::error("fed_target_unavailable", "could not read hub target")
+        }
+    };
+    let summary = if target.fingerprint.is_none() {
+        "Stop using a hub for your computers?".into()
+    } else {
+        format!(
+            "Make \"{}\" the hub for all your computers?",
+            fed_core::pairing::display_safe(&target.name)
+        )
+    };
+    let answer = crate::sharing::direct_confirmation(confirm(summary).await);
+    if let Err(error) = answer {
+        return match error {
+            OperatorConfirmError::Backoff {
+                retry_after_ms: Some(ms),
+            } => HandlerOutcome::ErrorWithDetail {
+                code: "fed_operator_confirmation_backoff".into(),
+                message: "hub choice unchanged".into(),
+                detail: json!({"retry_after_ms": ms}),
+            },
+            OperatorConfirmError::Backoff {
+                retry_after_ms: None,
+            } => crate::sharing::error("fed_operator_confirmation_backoff", "hub choice unchanged"),
+            _ => crate::sharing::error(
+                "fed_operator_confirmation_refused",
+                "operator confirmation declined or unavailable; hub unchanged",
+            ),
+        };
+    }
+    runtime.hub_commit(target).await
+}
+
+#[cfg(test)]
+#[path = "hub_tests.rs"]
+mod tests;

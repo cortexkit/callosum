@@ -1,0 +1,359 @@
+use super::*;
+use fed_core::frame::HubPin;
+use serde_json::{json, Value};
+
+pub(crate) struct HubTarget {
+    pub fingerprint: Option<String>,
+    pub name: String,
+    peer: Option<(PublicKey, RosterEntry)>,
+}
+
+pub async fn read_hub_identity(
+    client: &dyn crate::subc::LocalManagementCall,
+) -> Result<Option<HubPin>, String> {
+    let body = client
+        .call_management(
+            "ckbus",
+            br#"{"method":"ckbus.hub_identity_read","params":{}}"#.to_vec(),
+            Duration::from_secs(10),
+        )
+        .await?;
+    let value: Value =
+        serde_json::from_slice(&body).map_err(|_| "invalid ckbus hub identity reply")?;
+    if value == json!({"hub": null}) {
+        return Ok(None);
+    }
+    HubPin::from_wire(&value)
+        .map(Some)
+        .ok_or_else(|| "invalid ckbus hub identity reply".into())
+}
+
+pub(crate) async fn refresh_hub_identity(
+    shared: &Shared,
+    client: &dyn crate::subc::LocalManagementCall,
+) -> Result<(), String> {
+    // Failed reads never replace a known authority. Explicit hub:null is a
+    // successful read and therefore withdraws the stored pin.
+    let pin = read_hub_identity(client).await?;
+    let store = Arc::clone(&shared.store);
+    let own = shared.keypair.public().fingerprint();
+    let changed = crate::blocking::run_blocking("local hub pin publication", move || {
+        store.hub_update_local_pin(&own, pin)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if changed {
+        shared.health.own_record_sessions().record_changed();
+    }
+    Ok(())
+}
+
+/// The catalog can change independently of the hub choice. Polling the local
+/// choice also notices a self assignment learned from a peer's hello.
+pub fn spawn_hub_pin_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    let client: Arc<dyn crate::subc::LocalManagementCall> = shared.dispatch.clone();
+    tokio::spawn(run_hub_pin_refresh(shared, client))
+}
+
+pub(crate) async fn run_hub_pin_refresh(
+    shared: Arc<Shared>,
+    client: Arc<dyn crate::subc::LocalManagementCall>,
+) {
+    let mut catalog = shared.catalog_tx.subscribe();
+    let mut previous_choice = None;
+    let mut next_read = tokio::time::Instant::now();
+    let mut unavailable_logged = false;
+    let mut catalog_changed = true;
+    loop {
+        let store = Arc::clone(&shared.store);
+        let hub =
+            crate::blocking::run_blocking("local hub pin state", move || store.hub_read()).await;
+        let hub = match hub {
+            Ok(Ok(hub)) => hub,
+            _ => None,
+        };
+        let choice = hub.as_ref().map(|hub| hub.choice.clone());
+        let is_self = choice
+            .as_ref()
+            .and_then(|choice| choice.fingerprint.as_deref())
+            == Some(&shared.keypair.public().fingerprint());
+        let missing = hub.as_ref().is_none_or(|hub| hub.pin.is_none());
+        if is_self
+            && (catalog_changed
+                || choice != previous_choice
+                || (missing && tokio::time::Instant::now() >= next_read))
+        {
+            let read = tokio::select! {
+                () = shared.shutdown.cancelled() => return,
+                read = refresh_hub_identity(&shared, client.as_ref()) => read,
+            };
+            if read.is_err() && !unavailable_logged {
+                tracing::info!(target: "runtime", "ckbus hub identity is unavailable; keeping the last known pin, if any");
+                unavailable_logged = true;
+            }
+            next_read = tokio::time::Instant::now() + Duration::from_secs(60);
+        }
+        previous_choice = choice;
+        catalog_changed = false;
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            changed = catalog.changed() => {
+                if changed.is_err() { return; }
+                catalog_changed = true;
+            }
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+impl RendezvousRuntime {
+    pub(crate) fn own_fingerprint(&self) -> String {
+        self.shared.keypair.public().fingerprint()
+    }
+    pub fn hub_read(&self) -> Result<Value, StoreError> {
+        let Some(hub) = self.shared.store.hub_read()? else {
+            return Ok(json!({"hub": null}));
+        };
+        let Some(fingerprint) = hub.choice.fingerprint.as_deref() else {
+            return Ok(json!({"hub": null}));
+        };
+        let Some(pin) = hub.pin.as_ref() else {
+            return Ok(json!({"hub": null}));
+        };
+        let own = self.shared.keypair.public();
+        let is_self = fingerprint == own.fingerprint();
+        let key = if is_self {
+            own
+        } else {
+            let Some((key, _)) = self
+                .shared
+                .roster
+                .entries()
+                .into_iter()
+                .find(|(key, entry)| {
+                    key.fingerprint() == fingerprint
+                        && entry.effective_verified()
+                        && entry.device_class == Some(DeviceClass::Computer)
+                })
+            else {
+                return Ok(json!({"hub": null}));
+            };
+            if !self.shared.store.roster_entry(key)?.is_some_and(|entry| {
+                entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+            }) {
+                return Ok(json!({"hub": null}));
+            }
+            key
+        };
+        if self.router.transiently_tombstoned(key) || self.shared.store.rdv_is_tombstoned(key)? {
+            return Ok(json!({"hub": null}));
+        }
+        let candidates = if is_self {
+            Vec::new()
+        } else {
+            self.hub_candidates(key, pin.leaf_port)?
+        };
+        Ok(crate::hub::read_body(&hub, is_self, candidates))
+    }
+
+    fn hub_candidates(&self, key: PublicKey, port: u16) -> Result<Vec<Value>, StoreError> {
+        let mut fresh: Vec<_> = self
+            .shared
+            .store
+            .rdv_candidates_with_timing(key)?
+            .into_iter()
+            .filter(|(candidate, received)| {
+                dial::candidate_is_fresh(candidate, *received, unix_now_ms())
+            })
+            .map(|(candidate, _)| candidate)
+            .collect();
+        let mut sources = vec![CandidateSource::PersistedDiscovery; fresh.len()];
+        if let Some(entry) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            let now = tokio::time::Instant::now();
+            for offer in &entry.hub_live_candidates {
+                let age_ms = now
+                    .saturating_duration_since(offer.received_at)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                if dial::candidate_is_fresh(&offer.candidate, 0, age_ms) {
+                    fresh.push(offer.candidate.clone());
+                    sources.push(CandidateSource::LiveOffer);
+                }
+            }
+        }
+        let mut direct = dial::plan_rendezvous_candidates(&fresh, &sources, true);
+        if let Some(peer) = self.shared.profile.peer_by_key(&key) {
+            direct.insert(
+                0,
+                DirectCandidate {
+                    addr: peer.address.clone(),
+                    kind: DirectCandidateKind::StaticProfile,
+                    provenance: None,
+                    source: CandidateSource::StaticProfile,
+                },
+            );
+        }
+        let candidates = dial::filter_dialable_candidates(&CandidateSet { direct }, true, None);
+        let mut seen = BTreeSet::new();
+        Ok(candidates
+            .into_iter()
+            .filter_map(|candidate| {
+                let addr = candidate.addr?;
+                let (host, _) = addr.rsplit_once(':')?;
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                if !seen.insert(host.to_string()) {
+                    return None;
+                }
+                let kind = if tailnet_host(host) {
+                    "tailnet"
+                } else {
+                    match candidate.kind {
+                        DirectCandidateKind::Rendezvous(CandidateKind::Lan) => "lan",
+                        DirectCandidateKind::Rendezvous(CandidateKind::Public) => "public",
+                        _ if host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                            std::net::IpAddr::V4(ip) => {
+                                ip.is_private() || ip.is_loopback() || ip.is_link_local()
+                            }
+                            std::net::IpAddr::V6(ip) => {
+                                ip.is_unique_local()
+                                    || ip.is_loopback()
+                                    || ip.is_unicast_link_local()
+                            }
+                        }) =>
+                        {
+                            "lan"
+                        }
+                        _ => "public",
+                    }
+                };
+                Some(json!({"host": host, "port": port, "kind": kind}))
+            })
+            .collect())
+    }
+
+    pub(crate) fn hub_target(
+        &self,
+        fingerprint: Option<String>,
+    ) -> Result<HubTarget, subc_client_rs::HandlerOutcome> {
+        let own = self.shared.keypair.public();
+        let Some(fingerprint) = fingerprint else {
+            return Ok(HubTarget {
+                fingerprint: None,
+                name: String::new(),
+                peer: None,
+            });
+        };
+        if fingerprint == own.fingerprint() {
+            let name = self
+                .shared
+                .store
+                .rdv_own_registry_name(own)
+                .ok()
+                .flatten()
+                .unwrap_or_else(session_preparation::hostname);
+            return Ok(HubTarget {
+                fingerprint: Some(fingerprint),
+                name,
+                peer: None,
+            });
+        }
+        let (key, entry) = self
+            .shared
+            .roster
+            .entries()
+            .into_iter()
+            .find(|(key, entry)| {
+                key.fingerprint() == fingerprint
+                    && entry.effective_verified()
+                    && entry.device_class == Some(DeviceClass::Computer)
+            })
+            .ok_or_else(|| {
+                crate::sharing::error("fed_not_paired", "hub must be a paired computer")
+            })?;
+        if self.router.transiently_tombstoned(key)
+            || self.shared.store.rdv_is_tombstoned(key).unwrap_or(true)
+        {
+            return Err(crate::sharing::error(
+                "fed_not_paired",
+                "hub must be a paired computer",
+            ));
+        }
+        let name = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .and_then(|peer| {
+                peer.admission
+                    .health
+                    .as_ref()
+                    .map(|(_, _, name)| name.clone())
+            })
+            .or_else(|| {
+                self.shared
+                    .profile
+                    .peer_by_key(&key)
+                    .map(|peer| peer.name.clone())
+            })
+            .unwrap_or_else(|| fingerprint.clone());
+        Ok(HubTarget {
+            fingerprint: Some(fingerprint),
+            name,
+            peer: Some((key, entry)),
+        })
+    }
+
+    pub(crate) async fn hub_commit(&self, target: HubTarget) -> subc_client_rs::HandlerOutcome {
+        let runtime = self.clone();
+        let peer = target.peer.as_ref().map(|(peer, _)| *peer);
+        let work = move || {
+            if target.peer.as_ref().is_some_and(|(peer, entry)| {
+                runtime.shared.roster.entry(*peer).as_ref() != Some(entry)
+            }) {
+                return crate::sharing::error(
+                    "fed_not_paired",
+                    "pairing changed during confirmation",
+                );
+            }
+            match runtime.shared.store.hub_set(
+                target.fingerprint.as_deref(),
+                &runtime.shared.keypair.public().fingerprint(),
+                target.peer.as_ref().map(|(key, _)| *key),
+            ) {
+                Ok(true) => {
+                    runtime.shared.health.own_record_sessions().record_changed();
+                    subc_client_rs::HandlerOutcome::Response(b"{}".to_vec())
+                }
+                Ok(false) => crate::sharing::error("fed_not_paired", "hub is no longer paired"),
+                Err(_) => {
+                    crate::sharing::error("fed_target_unavailable", "could not save hub choice")
+                }
+            }
+        };
+        let outcome = if let Some(peer) = peer {
+            self.run_peer_publication(peer, "hub choice publication", work)
+                .await
+        } else {
+            crate::blocking::run_blocking("hub choice publication", work).await
+        };
+        outcome.unwrap_or_else(|_| {
+            crate::sharing::error("fed_target_unavailable", "could not save hub choice")
+        })
+    }
+}
+
+fn tailnet_host(host: &str) -> bool {
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])
+        }
+        Ok(std::net::IpAddr::V6(ip)) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+        _ => false,
+    }
+}

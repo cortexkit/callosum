@@ -36,8 +36,9 @@ use fed_module::runtime::{
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
-    cli, computer_pairing, paired_devices_read, ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION,
-    DEVICES_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION,
+    cli, computer_pairing, paired_devices_read, ACCOUNT_PIN_READ_OPERATION, ACCOUNT_READ_OPERATION,
+    DEVICES_READ_OPERATION, DEVICES_WATCH_OPERATION, HUB_READ_OPERATION, HUB_SET_OPERATION,
+    HUB_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION,
     PAIRED_DEVICES_WATCH_OPERATION, PAIRING_CANCEL_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
     PAIRING_CANDIDATES_WATCH_OPERATION, PAIRING_COMPUTER_CONFIRM_OPERATION,
     PAIRING_COMPUTER_OPEN_OPERATION, PAIRING_COMPUTER_WATCH_OPERATION,
@@ -396,6 +397,26 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: ACCOUNT_PIN_READ_OPERATION.to_string(),
+                    description: Some("Reads this computer's enrollment pins; reserved:ckbus only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: HUB_READ_OPERATION.to_string(),
+                    description: Some("Reads the chosen hub and TLS pin; reserved:ckbus only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: HUB_WATCH_OPERATION.to_string(),
+                    description: Some("Watches the chosen hub and TLS pin; reserved:ckbus only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: HUB_SET_OPERATION.to_string(),
+                    description: Some("Chooses or clears the hub with direct operator confirmation.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: PEER_KEYS_READ_OPERATION.to_string(),
                     description: Some("Returns each paired peer this device will name or seal to right now, with the machine id bound at pairing and the peer's public key record; local only, never served to a remote peer.".to_string()),
                     kind: ManagementOperationKind::Query,
@@ -520,6 +541,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     ])
     .build();
     for watch in [
+        HUB_WATCH_OPERATION,
         PAIRING_QR_WATCH_OPERATION,
         DEVICES_WATCH_OPERATION,
         PAIRING_CANDIDATES_WATCH_OPERATION,
@@ -881,6 +903,7 @@ async fn run_module(
     // on the shutdown token.
     let _own_key_record_refresh =
         fed_module::runtime::spawn_own_key_record_refresh(Arc::clone(&shared));
+    let hub_pin_refresh = fed_module::runtime::spawn_hub_pin_refresh(Arc::clone(&shared));
 
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
@@ -1075,6 +1098,7 @@ async fn run_module(
             ("exposure recovery", exposure_recovery),
             ("catalog hub", catalog_hub_supervisor),
             ("audit retention", audit_retention_task),
+            ("hub pin refresh", hub_pin_refresh),
         ],
     };
     finish_teardown_or_sigterm(&mut sigterm, async {
@@ -1498,6 +1522,55 @@ impl ModuleHandler for FedModuleHandler {
         };
         let operation = request.method.clone();
         let outcome = match request.method.as_str() {
+            HUB_READ_OPERATION | HUB_WATCH_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if request.method == HUB_READ_OPERATION {
+                    fed_module::hub::read(runtime, caller.as_ref(), &request.value).await
+                } else {
+                    fed_module::hub::watch(runtime, caller.as_ref(), &request.value, &ctx).await
+                }
+            }
+            ACCOUNT_PIN_READ_OPERATION => {
+                let path = self
+                    .state
+                    .account_credential_path
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                fed_module::hub::account_pin_read(path, caller.as_ref(), &request.value).await
+            }
+            HUB_SET_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if !matches!(caller, Some(subc_protocol::Principal::Direct)) {
+                    finish!(
+                        operation.clone(),
+                        HandlerOutcome::Error {
+                            code: "fed_not_authorized".into(),
+                            message: "hub choice requires a direct caller".into()
+                        }
+                    );
+                }
+                let Some(handle) = self.state.module_handle.get() else {
+                    finish!(
+                        operation.clone(),
+                        HandlerOutcome::Error {
+                            code: "fed_not_ready".into(),
+                            message: "operator confirmation is not ready".into()
+                        }
+                    );
+                };
+                fed_module::hub::set(runtime, caller.as_ref(), &request.value, handle, &ctx).await
+            }
             SHARING_SET_OPERATION => {
                 let runtime = self
                     .state

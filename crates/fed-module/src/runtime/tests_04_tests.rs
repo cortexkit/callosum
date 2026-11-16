@@ -1248,6 +1248,7 @@
         let peers = Arc::new(StdMutex::new(HashMap::from([(
             harness.peer_public,
             RendezvousPeerEntry {
+                hub_live_candidates: Vec::new(),
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
@@ -1391,6 +1392,7 @@
         let peers = Arc::new(StdMutex::new(HashMap::from([(
             harness.peer_public,
             RendezvousPeerEntry {
+                hub_live_candidates: Vec::new(),
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,

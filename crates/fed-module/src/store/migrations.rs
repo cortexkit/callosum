@@ -1338,4 +1338,22 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 69,
+        statements: "
+            CREATE TABLE hub (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                kind TEXT NOT NULL CHECK (kind IN ('computer', 'none')),
+                fingerprint TEXT,
+                generation INTEGER NOT NULL CHECK (generation >= 0),
+                set_by TEXT NOT NULL CHECK (length(set_by) = 32),
+                spki_sha256 TEXT,
+                leaf_port INTEGER CHECK (leaf_port BETWEEN 1 AND 65535),
+                CHECK ((kind = 'computer' AND length(fingerprint) = 32)
+                    OR (kind = 'none' AND fingerprint IS NULL)),
+                CHECK ((spki_sha256 IS NULL AND leaf_port IS NULL)
+                    OR (length(spki_sha256) = 64 AND leaf_port IS NOT NULL))
+            );
+        ",
+    },
 ];

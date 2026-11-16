@@ -380,6 +380,8 @@ pub struct HelloHeader {
     pub key_record: Option<Value>,
     /// fed-wire r6.6 optional `key_record_seen`, exactly as received (see `machine_id`).
     pub key_record_seen: Option<Value>,
+    /// Kept raw so malformed hub announcements receive `fed_limits_unsupported`.
+    pub hub: Option<Value>,
     /// fed-wire §6 optional `session_kind`, exactly as received (see
     /// `machine_id`); read it through [`HelloHeader::session_kind`].
     pub session_kind: Option<Value>,
@@ -705,6 +707,120 @@ pub fn valid_machine_id(text: &str) -> bool {
     text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// An account's convergent hub choice. Hosted hubs are reserved, not applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubChoice {
+    pub kind: String,
+    pub fingerprint: Option<String>,
+    pub generation: u64,
+    pub set_by: String,
+}
+
+impl HubChoice {
+    pub fn supersedes(&self, other: &Self) -> bool {
+        self.generation > other.generation
+            || (self.generation == other.generation && self.set_by < other.set_by)
+    }
+
+    pub fn to_wire(&self) -> Value {
+        let mut value = serde_json::json!({
+            "kind": self.kind, "generation": self.generation.to_string(), "set_by": self.set_by
+        });
+        if let Some(fingerprint) = &self.fingerprint {
+            value["fingerprint"] = Value::String(fingerprint.clone());
+        }
+        value
+    }
+}
+
+/// The TLS authority and leaf port, vouched for only by the hub's own session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubPin {
+    pub spki_sha256: String,
+    pub leaf_port: u16,
+}
+
+impl HubPin {
+    pub fn from_wire(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if object.len() != 2 {
+            return None;
+        }
+        let spki_sha256 = object.get("spki_sha256")?.as_str()?;
+        if spki_sha256.len() != 64
+            || !spki_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let leaf_port = u16::try_from(object.get("leaf_port")?.as_u64()?).ok()?;
+        (leaf_port != 0).then(|| Self {
+            spki_sha256: spki_sha256.into(),
+            leaf_port,
+        })
+    }
+
+    pub fn to_wire(&self) -> Value {
+        serde_json::json!({"spki_sha256": self.spki_sha256, "leaf_port": self.leaf_port})
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubAnnouncement {
+    pub choice: HubChoice,
+    pub pin: Option<HubPin>,
+}
+
+impl HubAnnouncement {
+    /// Closed objects keep malformed known fields from being silently ignored.
+    pub fn from_wire(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        if object.len() != 1 + usize::from(object.contains_key("pin")) {
+            return None;
+        }
+        let choice = object.get("choice")?.as_object()?;
+        let kind = choice.get("kind")?.as_str()?;
+        let fingerprint = match kind {
+            "computer" => {
+                let fingerprint = choice.get("fingerprint")?.as_str()?;
+                if !valid_machine_id(fingerprint) || choice.len() != 4 {
+                    return None;
+                }
+                Some(fingerprint.to_string())
+            }
+            "none" | "hosted" if choice.len() == 3 => None,
+            _ => return None,
+        };
+        let generation = parse_decimal_version(choice.get("generation")?)?;
+        let set_by = choice.get("set_by")?.as_str()?;
+        if !valid_machine_id(set_by) {
+            return None;
+        }
+        let pin = match object.get("pin") {
+            Some(value) => Some(HubPin::from_wire(value)?),
+            None => None,
+        };
+        Some(Self {
+            choice: HubChoice {
+                kind: kind.into(),
+                fingerprint,
+                generation,
+                set_by: set_by.into(),
+            },
+            pin,
+        })
+    }
+
+    pub fn to_wire(&self) -> Value {
+        let mut value = serde_json::json!({"choice": self.choice.to_wire()});
+        if let Some(pin) = &self.pin {
+            value["pin"] = pin.to_wire();
+        }
+        value
+    }
+}
+
 /// The identity fields of a hello (r6.5 `machine_id`, r6.6 `key_record` and
 /// `key_record_seen`), validated. Absent means exactly what a peer that
 /// predates the field means.
@@ -714,6 +830,7 @@ pub struct HelloAnnouncement {
     pub key_record: Option<KeyRecord>,
     /// The versions the sender holds of the RECEIVER's keys, per kind.
     pub key_record_seen: Option<KeyRecordSeen>,
+    pub hub: Option<HubAnnouncement>,
 }
 
 /// The inner protocol version this implementation speaks. Production code
@@ -829,6 +946,12 @@ impl HelloHeader {
             machine_id,
             key_record,
             key_record_seen,
+            hub: match &self.hub {
+                Some(value) => {
+                    Some(HubAnnouncement::from_wire(value).ok_or(HelloRangeError::BadHub)?)
+                }
+                None => None,
+            },
         })
     }
 
@@ -872,6 +995,7 @@ pub enum HelloRangeError {
     BadMachineId,
     BadKeyRecord(KeyRecordError),
     BadKeyRecordSeen(KeyRecordError),
+    BadHub,
     BadSessionKind,
     ShareWithAttemptId,
 }
@@ -905,6 +1029,7 @@ impl fmt::Display for HelloRangeError {
             }
             Self::BadKeyRecord(error) => write!(f, "hello key_record: {error}"),
             Self::BadKeyRecordSeen(error) => write!(f, "hello key_record_seen: {error}"),
+            Self::BadHub => write!(f, "hello hub is outside the accepted bounds"),
             Self::BadSessionKind => write!(f, "hello session_kind is not \"share\""),
             Self::ShareWithAttemptId => {
                 write!(f, "share hello carries connection_attempt_id")
@@ -970,6 +1095,7 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
             machine_id: obj.get("machine_id").cloned(),
             key_record: obj.get("key_record").cloned(),
             key_record_seen: obj.get("key_record_seen").cloned(),
+            hub: obj.get("hub").cloned(),
             session_kind: obj.get("session_kind").cloned(),
         }),
         "share_ready" | "share_call" | "share_result" => {
@@ -2914,6 +3040,7 @@ mod tests {
             machine_id: None,
             key_record: None,
             key_record_seen: None,
+            hub: None,
             session_kind: None,
         };
         hello.validate_ranges().expect("baseline valid");
