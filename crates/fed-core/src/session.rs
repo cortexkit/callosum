@@ -83,6 +83,16 @@ pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
 /// it only while the share serving startup gates are open.
 pub const FEATURE_SHARE_V1: &str = "share-v1";
 pub const FEATURE_SHARE_V2: &str = "share-v2";
+/// Leaf bridges (fed-wire §3.9). Not in [`SUPPORTED_FEATURES`]: only
+/// computers list it, and only in hellos to computers.
+pub use crate::bridge::FEATURE_LEAF_BRIDGE_V1;
+
+/// Both hellos must list the feature for either side to open a bridge.
+pub fn leaf_bridge_negotiated(ours: &[String], theirs: &[String]) -> bool {
+    [ours, theirs]
+        .iter()
+        .all(|features| features.iter().any(|f| f == FEATURE_LEAF_BRIDGE_V1))
+}
 
 /// Share framing is independent of ordinary framed-call negotiation.
 pub fn share_v2_negotiated(ours: &[String], theirs: &[String]) -> bool {
@@ -155,9 +165,21 @@ pub struct NegotiatedSession {
     /// initiator may ask for a share session; [`exchange_hello`] refuses a
     /// responder that does.
     pub peer_session_kind: SessionKind,
+    /// The `bridge_id` a leaf bridge hello carried (fed-wire §3.9): present
+    /// only when the hub computer dialed the bridge on the bridging
+    /// computer's request.
+    pub peer_bridge_id: Option<String>,
 }
 
 impl NegotiatedSession {
+    /// Whether this ordinary computer session negotiated leaf bridges. The
+    /// feature is kept in `peer_features` only when both hellos listed it.
+    pub fn peer_supports_leaf_bridge(&self) -> bool {
+        self.peer_features
+            .iter()
+            .any(|feature| feature == FEATURE_LEAF_BRIDGE_V1)
+    }
+
     pub fn peer_supports_deferred(&self) -> bool {
         deferred_negotiated(&self.peer_features, &self.peer_features)
     }
@@ -216,6 +238,31 @@ pub fn encode_share_hello(params: &HelloParams, announce: &HelloAnnouncement) ->
     let mut hello: serde_json::Value =
         serde_json::from_slice(&params.encode_with(announce)).expect("our hello is JSON");
     hello["session_kind"] = serde_json::Value::String(SESSION_KIND_SHARE.to_string());
+    serde_json::to_vec(&hello).expect("hello serialization cannot fail")
+}
+
+/// Build a leaf bridge hello (fed-wire §3.9): an ordinary hello plus
+/// `session_kind: "leaf_bridge"`, and `bridge_id` when the hub computer dials
+/// on the bridging computer's request. Like a share hello it never carries
+/// `connection_attempt_id`, and it announces no identity fields, because the
+/// receiver never reads them from a bridge hello.
+pub fn encode_leaf_bridge_hello(params: &HelloParams, bridge_id: Option<&str>) -> Vec<u8> {
+    assert!(
+        params.connection_attempt_id.is_none(),
+        "a leaf bridge hello must not carry connection_attempt_id"
+    );
+    let mut hello: serde_json::Value =
+        serde_json::from_slice(&params.encode_with(&HelloAnnouncement::default()))
+            .expect("our hello is JSON");
+    hello["session_kind"] =
+        serde_json::Value::String(crate::bridge::SESSION_KIND_LEAF_BRIDGE.to_string());
+    if let Some(bridge_id) = bridge_id {
+        assert!(
+            crate::bridge::valid_bridge_id(bridge_id),
+            "bridge_id must be 32 lowercase hex characters"
+        );
+        hello["bridge_id"] = serde_json::Value::String(bridge_id.to_string());
+    }
     serde_json::to_vec(&hello).expect("hello serialization cannot fail")
 }
 
@@ -842,6 +889,35 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     announce: &HelloAnnouncement,
 ) -> Result<NegotiatedSession, HelloError> {
+    exchange_encoded_hello(stream, noise, ours, encode_hello(ours, announce)).await
+}
+
+/// The hello exchange of the computer that dials a leaf bridge (fed-wire
+/// §3.9): it sends [`encode_leaf_bridge_hello`] and reads the other side's
+/// ordinary hello under the same rules and deadline as any hello.
+pub async fn exchange_leaf_bridge_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    bridge_id: Option<&str>,
+) -> Result<NegotiatedSession, HelloError> {
+    exchange_encoded_hello(
+        stream,
+        noise,
+        ours,
+        encode_leaf_bridge_hello(ours, bridge_id),
+    )
+    .await
+}
+
+/// Send `our_hello` and read the peer's: the one hello exchange every
+/// session kind runs.
+async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    our_hello: Vec<u8>,
+) -> Result<NegotiatedSession, HelloError> {
     // One deadline bounds the whole exchange: sending our hello as well as
     // reading theirs, so a peer that never reads cannot stall the send. A
     // refusal carries it, so its bye is held to the same budget.
@@ -850,8 +926,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     let limits = |what: String| HelloError::LimitsUnsupported { what, deadline };
 
     // Send our hello as one fed-frame.
-    let hello_frame =
-        encode_frame(&encode_hello(ours, announce), &[]).map_err(HelloError::Encode)?;
+    let hello_frame = encode_frame(&our_hello, &[]).map_err(HelloError::Encode)?;
     match tokio::time::timeout_at(deadline, send_plaintext(stream, noise, &hello_frame)).await {
         Ok(sent) => sent?,
         Err(_) => return Err(HelloError::Timeout),
@@ -882,11 +957,18 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(HelloError::VersionUnsupported { deadline });
         };
         let peer_session_kind = theirs.session_kind().map_err(|e| limits(e.to_string()))?;
-        if peer_session_kind == SessionKind::Share && noise.is_initiator() {
-            // Only the phone, which dials, opens a share session.
-            return Err(protocol("share hello from the Noise responder".to_string()));
+        let peer_bridge_id = theirs.bridge_id().map_err(|e| limits(e.to_string()))?;
+        if peer_session_kind.initiator_only() && noise.is_initiator() {
+            // Only the side that dials opens a share session (the phone) or a
+            // leaf bridge (fed-wire §3.7, §3.9).
+            return Err(protocol(format!(
+                "{} hello from the Noise responder",
+                peer_session_kind.wire_value().unwrap_or("ordinary")
+            )));
         }
-        let peer_announcement = if peer_session_kind == SessionKind::Share {
+        // A share or bridge hello's identity fields are never read, so they
+        // can never be stored (fed-wire §3.7, §3.9).
+        let peer_announcement = if peer_session_kind != SessionKind::Ordinary {
             HelloAnnouncement::default()
         } else {
             theirs
@@ -924,6 +1006,8 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
                         && (*feature != FEATURE_EFFECTS_V2
                             || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
                                 && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
+                        && (*feature != FEATURE_LEAF_BRIDGE_V1
+                            || leaf_bridge_negotiated(&ours.features, &theirs.features))
                 })
                 .cloned()
                 .collect(),
@@ -931,6 +1015,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
             peer_connection_attempt_id: theirs.connection_attempt_id,
             peer_announcement,
             peer_session_kind,
+            peer_bridge_id,
         });
     }
 }
@@ -1045,6 +1130,25 @@ pub async fn send_bye_bounded<S: AsyncRead + AsyncWrite + Unpin>(
     #[cfg(debug_assertions)]
     debug_assert_header_valid(&header);
     let frame = encode_frame(&header, &[]).map_err(ByeSendError::Encode)?;
+    match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ByeSendError::Transport(e)),
+        Err(_) => Err(ByeSendError::Timeout),
+    }
+}
+
+/// Send a leaf bridge's `bridge_ready` (fed-wire §3.9) as a Noise record of
+/// its own, under the same fixed write timeout as a pre-driver bye. A bridge
+/// never starts a session driver; once this frame is written, every later
+/// record from this side carries raw leaf bytes, so nothing may share its
+/// record.
+pub async fn send_bridge_ready_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+) -> Result<(), ByeSendError> {
+    let frame =
+        encode_frame(&crate::bridge::bridge_ready_header(), &[]).map_err(ByeSendError::Encode)?;
+    debug_assert!(frame.len() <= crate::transport::MAX_PLAINTEXT);
     match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(ByeSendError::Transport(e)),
@@ -2115,6 +2219,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     what: "share frame on ordinary session".into(),
                 })
             }
+            // `bridge_ready` exists only on a leaf bridge, which never runs
+            // this driver (fed-wire §3.9, §12).
+            FedHeader::BridgeReady => Dispatch::Close(CloseReason::Violation {
+                what: "bridge_ready on ordinary session".into(),
+            }),
+            FedHeader::BridgeRequest { .. } | FedHeader::BridgeRefused { .. }
+                if !self.negotiated.peer_supports_leaf_bridge() =>
+            {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "bridge frame without leaf-bridge-v1".into(),
+                })
+            }
             FedHeader::Unknown { type_name } if type_name == "pairing_result" => {
                 // A pairing grant has no meaning on an ordinary session. Unlike
                 // additive unknown types, it must not be silently discarded.
@@ -2746,6 +2862,7 @@ mod tests {
     include!("session_notice_tests.rs");
     include!("session_send_permit_tests.rs");
     include!("session_share_tests.rs");
+    include!("session_bridge_tests.rs");
     include!("session_assertion_tests.rs");
     include!("session_close_tests.rs");
     use super::*;
@@ -2852,7 +2969,8 @@ mod tests {
     ///
     /// - `advance_write` is polled only as a pump arm beside the fence and
     ///   current shared staleness deadline; it never suspends an arm body.
-    /// - `exchange_hello_announcing` sends our hello under the hello deadline.
+    /// - `exchange_encoded_hello` sends our hello, of any session kind, under
+    ///   the hello deadline.
     /// - `send_bye_bounded` sends a bye under `BYE_WRITE_TIMEOUT`.
     #[test]
     fn every_raw_session_write_is_bounded() {
@@ -2874,7 +2992,8 @@ mod tests {
         let expected = vec![
             "advance_write: .flush(".to_string(),
             "advance_write: .write(".to_string(),
-            "exchange_hello_announcing: send_plaintext(".to_string(),
+            "exchange_encoded_hello: send_plaintext(".to_string(),
+            "send_bridge_ready_bounded: send_plaintext(".to_string(),
             "send_bye_bounded: send_plaintext(".to_string(),
             // Pairing never starts a driver; its single result has the
             // same fixed write timeout as a pre-driver refusal.
@@ -2902,6 +3021,31 @@ mod tests {
         assert!(
             refusal.contains("send_bye_bounded("),
             "hello refusal must route through the bounded pre-driver writer"
+        );
+
+        // A leaf bridge runs no driver after `bridge_ready`. Its one pump
+        // function writes both ways, each write raced against a progress
+        // deadline in the same `select!`, and its closing shutdowns are under
+        // a fixed timeout.
+        let bridge_sites = production_raw_write_sites(include_str!("bridge.rs"));
+        assert_eq!(
+            bridge_sites,
+            vec![
+                "pump_bridge: .flush(".to_string(),
+                "pump_bridge: .flush(".to_string(),
+                "pump_bridge: .write(".to_string(),
+                "pump_bridge: .write(".to_string(),
+            ],
+            "the raw bridge write set changed: found {bridge_sites:?}. Every bridge write \
+             must stay a `pump_bridge` select arm raced against its progress deadline."
+        );
+        let pump = include_str!("bridge.rs")
+            .split("pub async fn pump_bridge<")
+            .nth(1)
+            .expect("bridge.rs defines pump_bridge");
+        assert!(
+            pump.contains("sleep_until(stall_at"),
+            "the bridge pump must race its writes against a progress deadline"
         );
     }
 

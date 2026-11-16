@@ -6465,6 +6465,7 @@ mod tests {
             catalog_credit_pool: crate::runtime::new_catalog_credit_pool(),
             catalog_parse_permits: crate::runtime::new_catalog_parse_permits(),
             startup_buffer_budget: crate::runtime::new_startup_buffer_budget(),
+            leaf_bridges: Default::default(),
         });
         let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
         if let Some((public_key, verified)) = peer {

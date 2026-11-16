@@ -1945,6 +1945,7 @@ peer exposure list names it.
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_watch` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_set` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
+| `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus` and `reserved:claustrum` | Never federated |
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
@@ -2070,6 +2071,41 @@ failure. A failed read retains the last known pin, if any; only an explicit
 pinned by this computer's verified enrollment, never a newly fetched key.
 Without enrollment it refuses `fed_not_ready`. All four operations above are
 local-only; other callers receive `fed_not_authorized` before params are parsed.
+
+### Leaf bridges: `callosum.leaf_bridge_open`
+
+When ck-bus cannot reach the hub computer's NATS leaf port directly,
+`reserved:ckbus` calls `callosum.leaf_bridge_open {"fingerprint":"<32 hex>"}`.
+Callosum opens a leaf bridge to that computer (fed-wire §3.9) and answers
+
+```json
+{"port":49152}
+```
+
+only after the hub computer has connected its leaf port and sent `bridge_ready`.
+ck-bus dials its leaf link at `127.0.0.1:<port>`; the hub's TLS runs end to end
+inside, so ck-bus's pin of the hub's TLS public key still holds. The listener binds `127.0.0.1` only, accepts
+exactly one connection within 10 s and then closes, so no other local program can
+reuse the port; with no connection in 10 s the bridge closes. When the bridge
+closes for any cause, callosum closes ck-bus's connection at once, and ck-bus
+opens a new bridge.
+
+A refused or failed bridge is a typed error and leaves no port listening:
+
+| code | meaning |
+| --- | --- |
+| `fed_not_authorized` | the caller is not `reserved:ckbus` (checked before params) |
+| `fed_bad_request` | params are not exactly `{"fingerprint":"<32 lowercase hex>"}` |
+| `fed_not_ready` | peer runtimes are not ready |
+| `fed_not_hub` | the fingerprint is not this computer's current `peer` hub (`hub_read`) |
+| `fed_bridge_unsupported` | the ordinary session with the hub is down or did not negotiate `leaf-bridge-v1` |
+| `fed_bridge_unavailable` | the hub refused, every dial failed, or `bridge_ready` did not arrive |
+| `fed_busy` | the hub already carries two bridges for this computer |
+
+Callosum tries the hub's direct candidates first, then a relay pipe: it opens the
+pipe itself when its key is the lower one, and otherwise asks the hub computer,
+over their ordinary session, to open it (fed-wire §3.9). The
+`test-vectors/leaf-bridge-v1/ops.json` vectors pin these bodies.
 
 ## Local pairing identity discovery: `callosum.paired_devices_read`
 

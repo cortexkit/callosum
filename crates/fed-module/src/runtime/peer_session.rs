@@ -2107,6 +2107,30 @@ impl PeerSession {
             FedHeader::ShareReady | FedHeader::ShareCall { .. } | FedHeader::ShareResult { .. } => {
                 return self.begin_protocol_close().await;
             }
+            // The session driver closes an ordinary session that receives
+            // `bridge_ready`, which belongs only to a leaf bridge (fed-wire
+            // §3.9); should one get here, it is still a violation.
+            FedHeader::BridgeReady => return self.begin_protocol_close().await,
+            // The driver delivers these two only when the hellos negotiated
+            // leaf-bridge-v1.
+            FedHeader::BridgeRequest { bridge_id } => {
+                let peer = self.peer();
+                leaf_bridge::on_request(
+                    Arc::clone(&self.shared),
+                    Arc::clone(&self.link.admission),
+                    leaf_bridge::BridgePeer {
+                        public_key: peer.public_key,
+                        name: peer.name.clone(),
+                    },
+                    bridge_id,
+                    self.handle.clone(),
+                );
+            }
+            FedHeader::BridgeRefused { bridge_id, code } => {
+                self.shared
+                    .leaf_bridges
+                    .refuse_request(&bridge_id, self.peer().public_key, code);
+            }
         }
         PeerSessionState::Active
     }

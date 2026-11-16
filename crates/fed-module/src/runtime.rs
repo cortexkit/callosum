@@ -318,6 +318,8 @@ pub struct Shared {
     /// Aggregate retained frame-body budget for every session waiting on startup
     /// recovery. Per-session limits alone do not bound simultaneous reconnects.
     pub startup_buffer_budget: Arc<StartupBufferBudget>,
+    /// Leaf bridges (fed-wire §3.9) to and from every peer.
+    pub leaf_bridges: Arc<LeafBridges>,
 }
 
 #[path = "runtime/share_serving.rs"]
@@ -2299,8 +2301,10 @@ use health::*;
 
 mod hub;
 pub use hub::spawn_hub_pin_refresh;
+mod leaf_bridge;
 #[cfg(test)]
 pub(crate) use hub::{read_hub_identity, refresh_hub_identity, run_hub_pin_refresh_with_idle};
+pub use leaf_bridge::{LeafBridgeRefusal, LeafBridges};
 
 mod listener;
 pub(crate) use listener::inspect_listener_stream;
@@ -2380,6 +2384,7 @@ source_files!(
         "runtime/dial.rs",
         "runtime/health.rs",
         "runtime/hub.rs",
+        "runtime/leaf_bridge.rs",
         "runtime/listener.rs",
         "runtime/own_key.rs",
         "runtime/peer_link.rs",
@@ -2409,6 +2414,7 @@ source_files!(
         "runtime/join_error_tests.rs",
         "runtime/n1_identity_tests_01_tests.rs",
         "runtime/hub_announcement_tests.rs",
+        "runtime/leaf_bridge_tests.rs",
         "runtime/own_key_watch_tests_01_tests.rs",
         "runtime/peer_dial_liveness_tests.rs",
         "runtime/peer_key_reads_tests.rs",

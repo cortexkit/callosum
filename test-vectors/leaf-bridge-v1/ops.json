@@ -1,0 +1,42 @@
+{
+  "description": "callosum.leaf_bridge_open (fed-wire §3.9, push-wire local management). The request is {\"fingerprint\": \"<32 lowercase hex>\"} from reserved:ckbus only. The reply comes only after bridge_ready; every refusal is a typed error and leaves no port listening.",
+  "refusals": [
+    {
+      "code": "fed_not_authorized",
+      "message": "caller may not open a leaf bridge"
+    },
+    {
+      "code": "fed_bad_request",
+      "message": "params must be exactly {\"fingerprint\": \"<32 lowercase hex>\"}"
+    },
+    {
+      "code": "fed_not_ready",
+      "message": "peer runtimes are not ready"
+    },
+    {
+      "code": "fed_not_hub",
+      "message": "the fingerprint is not this computer's current peer hub"
+    },
+    {
+      "code": "fed_bridge_unsupported",
+      "message": "the session with the hub computer does not support leaf bridges"
+    },
+    {
+      "code": "fed_bridge_unavailable",
+      "message": "the hub computer could not open a leaf bridge"
+    },
+    {
+      "code": "fed_busy",
+      "message": "the hub computer already carries the most bridges for this computer"
+    }
+  ],
+  "reply": {
+    "port": 49152
+  },
+  "request": {
+    "method": "callosum.leaf_bridge_open",
+    "params": {
+      "fingerprint": "0123456789abcdef0123456789abcdef"
+    }
+  }
+}

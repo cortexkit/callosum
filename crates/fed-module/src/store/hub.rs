@@ -67,6 +67,8 @@ pub(super) fn merge(
 
 impl FedStore {
     pub fn hub_read(&self) -> Result<Option<HubAnnouncement>, StoreError> {
+        #[cfg(test)]
+        self.fault_hooks.check(crate::store::FaultPoint::HubRead);
         self.store.with_conn(read)
     }
 

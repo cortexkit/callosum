@@ -364,6 +364,7 @@
                 peer_connection_attempt_id: None,
                 peer_announcement: HelloAnnouncement::default(),
                 peer_session_kind: Default::default(),
+                peer_bridge_id: None,
             },
             demand_gate,
         };

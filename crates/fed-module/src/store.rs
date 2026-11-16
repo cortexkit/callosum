@@ -1806,6 +1806,10 @@ pub enum FaultPoint {
     AuthorityAfterAccountBeforeOrgFloor,
     AuthorityAfterLocalBeforeOrgFloor,
     AuthorityAfterRegressionBeforeCommit,
+    /// Run a test callback before the hub row is read, so a test can make
+    /// that read slow.
+    #[cfg(test)]
+    HubRead,
 }
 
 #[cfg(feature = "fault-hooks")]

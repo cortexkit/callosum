@@ -1,0 +1,953 @@
+//! Leaf bridges (fed-wire §3.9): callosum carries the bytes of a NATS leaf
+//! link between this computer and the hub computer inside a paired Noise
+//! session, when ck-bus cannot reach the hub's leaf port directly.
+//!
+//! Both roles live here. The hub computer admits a bridge, connects it to its
+//! own leaf port and sends `bridge_ready`. The bridging computer opens the
+//! bridge for `callosum.leaf_bridge_open`, then gives ck-bus a loopback port
+//! that accepts one connection. Which computer dials follows the ordinary
+//! dial rules: a direct candidate from the bridging computer first; then a
+//! relay pipe, which only the lower-key computer may open, so a higher-key
+//! bridging computer asks the hub computer to dial it with `bridge_request`.
+//!
+//! A bridge touches no call, ledger, catalog or subscription state, and
+//! counts toward none of their limits.
+
+use super::*;
+use fed_core::{
+    bridge::{
+        await_bridge_ready, bridge_refused_header, bridge_request_header, hub_pre_ready,
+        mint_bridge_id, pump_bridge, BridgeClosed, BridgeEnd, BridgeRole, BridgeSetupError,
+        BRIDGES_PER_PEER_MAX, BRIDGE_ACCEPT_WINDOW, BRIDGE_LEAF_CONNECT, BRIDGE_READY_WAIT,
+        BRIDGE_REQUEST_TTL, BYE_BRIDGE_UNAVAILABLE, BYE_BUSY, FEATURE_LEAF_BRIDGE_V1,
+    },
+    session::{exchange_leaf_bridge_hello, send_bridge_ready_bounded},
+    transport::RecordReader,
+};
+use std::future::Future;
+
+/// The bridging computer's refusal of `callosum.leaf_bridge_open`. Each code
+/// is answered to ck-bus as a typed error; a refused bridge never leaves a
+/// listening port behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafBridgeRefusal {
+    /// The fingerprint is not this computer's current peer hub.
+    NotHub,
+    /// The ordinary session with the hub computer is down or did not
+    /// negotiate `leaf-bridge-v1`.
+    Unsupported,
+    /// The hub computer refused, every dial failed, or `bridge_ready` never
+    /// came.
+    Unavailable,
+    /// The hub computer already carries the most bridges for this computer.
+    Busy,
+}
+
+impl LeafBridgeRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::NotHub => "fed_not_hub",
+            Self::Unsupported => "fed_bridge_unsupported",
+            Self::Unavailable => BYE_BRIDGE_UNAVAILABLE,
+            Self::Busy => BYE_BUSY,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NotHub => "the fingerprint is not this computer's current peer hub",
+            Self::Unsupported => "the session with the hub computer does not support leaf bridges",
+            Self::Unavailable => "the hub computer could not open a leaf bridge",
+            Self::Busy => "the hub computer already carries the most bridges for this computer",
+        }
+    }
+
+    /// Map the hub computer's `bye` or `bridge_refused` code.
+    fn from_code(code: &str) -> Self {
+        if code == BYE_BUSY {
+            Self::Busy
+        } else {
+            Self::Unavailable
+        }
+    }
+}
+
+/// The peer a bridge connects to: its key, and its name for logs.
+#[derive(Clone)]
+pub(super) struct BridgePeer {
+    pub(super) public_key: PublicKey,
+    pub(super) name: String,
+}
+
+/// A dialed, handshaken connection handed to a waiting
+/// `leaf_bridge_open`: the hub computer dialed it on our request.
+struct DialedBridge {
+    stream: BoxedSessionStream,
+    noise: NoiseSession,
+}
+
+enum RequestAnswer {
+    Dialed(Box<DialedBridge>),
+    Refused(String),
+}
+
+struct PendingRequest {
+    peer: PublicKey,
+    expires_at: tokio::time::Instant,
+    answer: oneshot::Sender<RequestAnswer>,
+}
+
+/// A test stand-in for opening a relay pipe: it returns the dialing side's
+/// handshaken connection to `peer`.
+#[cfg(test)]
+pub(super) type TestRelayDial = Arc<
+    dyn Fn(PublicKey) -> std::pin::Pin<Box<dyn Future<Output = Option<RawConnection>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Default)]
+struct BridgeState {
+    /// Bridges this hub computer carries, per peer.
+    serving: HashMap<PublicKey, usize>,
+    /// This computer's outstanding `bridge_request`s, by `bridge_id`.
+    pending: HashMap<String, PendingRequest>,
+    /// The ordinary session to each peer whose hellos negotiated
+    /// `leaf-bridge-v1`, used to send `bridge_request`.
+    ordinary: HashMap<PublicKey, SessionHandle>,
+    /// Cancelled when a peer is unpaired, removed or withdrawn, ending every
+    /// bridge to it.
+    stops: HashMap<PublicKey, CancellationToken>,
+}
+
+/// Process-wide leaf bridge bookkeeping, shared by every peer.
+#[derive(Default)]
+pub struct LeafBridges {
+    state: StdMutex<BridgeState>,
+    #[cfg(test)]
+    test_relay_dial: StdMutex<Option<TestRelayDial>>,
+}
+
+/// One of a peer's [`BRIDGES_PER_PEER_MAX`] slots on the hub computer,
+/// released when the bridge ends.
+pub(super) struct ServingSlot {
+    bridges: Arc<LeafBridges>,
+    peer: PublicKey,
+}
+
+impl Drop for ServingSlot {
+    fn drop(&mut self) {
+        let mut state = crate::lock_poison::lock(&self.bridges.state);
+        if let Some(count) = state.serving.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                state.serving.remove(&self.peer);
+            }
+        }
+    }
+}
+
+impl LeafBridges {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BridgeState> {
+        crate::lock_poison::lock(&self.state)
+    }
+
+    /// Record the ordinary session to `peer`, or its end. Only a session
+    /// whose hellos negotiated `leaf-bridge-v1` is kept.
+    pub(super) fn note_ordinary_session(
+        &self,
+        peer: PublicKey,
+        session: Option<(&SessionHandle, &NegotiatedSession)>,
+    ) {
+        let mut state = self.lock();
+        match session {
+            Some((handle, negotiated)) if negotiated.peer_supports_leaf_bridge() => {
+                state.ordinary.insert(peer, handle.clone());
+            }
+            _ => {
+                state.ordinary.remove(&peer);
+            }
+        }
+    }
+
+    fn ordinary_session(&self, peer: PublicKey) -> Option<SessionHandle> {
+        self.lock()
+            .ordinary
+            .get(&peer)
+            .filter(|handle| !handle.is_closed())
+            .cloned()
+    }
+
+    pub(super) fn serving_slot(self: &Arc<Self>, peer: PublicKey) -> Option<ServingSlot> {
+        let mut state = self.lock();
+        let count = state.serving.entry(peer).or_insert(0);
+        if *count >= BRIDGES_PER_PEER_MAX {
+            return None;
+        }
+        *count += 1;
+        Some(ServingSlot {
+            bridges: Arc::clone(self),
+            peer,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn serving_count(&self, peer: PublicKey) -> usize {
+        self.lock().serving.get(&peer).copied().unwrap_or(0)
+    }
+
+    fn register_request(
+        &self,
+        peer: PublicKey,
+        expires_at: tokio::time::Instant,
+    ) -> (String, oneshot::Receiver<RequestAnswer>) {
+        let (answer, receiver) = oneshot::channel();
+        let mut state = self.lock();
+        let now = tokio::time::Instant::now();
+        state.pending.retain(|_, pending| pending.expires_at > now);
+        let bridge_id = loop {
+            let id = mint_bridge_id();
+            if !state.pending.contains_key(&id) {
+                break id;
+            }
+        };
+        state.pending.insert(
+            bridge_id.clone(),
+            PendingRequest {
+                peer,
+                expires_at,
+                answer,
+            },
+        );
+        (bridge_id, receiver)
+    }
+
+    /// Take the request a requested bridge answers. A request is single use,
+    /// belongs to the one peer it was sent to, and expires.
+    fn claim_request(
+        &self,
+        bridge_id: &str,
+        peer: PublicKey,
+    ) -> Option<oneshot::Sender<RequestAnswer>> {
+        let mut state = self.lock();
+        let pending = state.pending.get(bridge_id)?;
+        if pending.peer != peer {
+            return None;
+        }
+        let pending = state.pending.remove(bridge_id)?;
+        (pending.expires_at > tokio::time::Instant::now()).then_some(pending.answer)
+    }
+
+    /// The hub computer refused our `bridge_request` before dialing.
+    pub(super) fn refuse_request(&self, bridge_id: &str, peer: PublicKey, code: String) {
+        if let Some(answer) = self.claim_request(bridge_id, peer) {
+            let _ = answer.send(RequestAnswer::Refused(code));
+        }
+    }
+
+    fn forget_request(&self, bridge_id: &str) {
+        self.lock().pending.remove(bridge_id);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_requests(&self) -> usize {
+        self.lock().pending.len()
+    }
+
+    fn stop_token(&self, peer: PublicKey) -> CancellationToken {
+        self.lock().stops.entry(peer).or_default().clone()
+    }
+
+    /// End every bridge to `peer`: it was unpaired, removed or withdrawn.
+    pub(super) fn close_peer(&self, peer: PublicKey) {
+        let token = {
+            let mut state = self.lock();
+            state.ordinary.remove(&peer);
+            state.pending.retain(|_, pending| pending.peer != peer);
+            state.stops.remove(&peer)
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_relay_dial(&self, dial: TestRelayDial) {
+        *crate::lock_poison::lock(&self.test_relay_dial) = Some(dial);
+    }
+}
+
+/// Resolves when a bridge to `peer` must end: shutdown, the peer's tombstone
+/// or membership loss, or its unpairing or withdrawal.
+fn bridge_stop(
+    shared: &Shared,
+    admission: &PeerAdmission,
+    peer: PublicKey,
+) -> impl Future<Output = ()> + Send + 'static {
+    let shutdown = shared.shutdown.clone();
+    let tombstone = admission.tombstone_token();
+    let membership = admission.membership_token();
+    let unpaired = shared.leaf_bridges.stop_token(peer);
+    async move {
+        tokio::select! {
+            () = shutdown.cancelled() => {}
+            () = tombstone.cancelled() => {}
+            () = membership.cancelled() => {}
+            () = unpaired.cancelled() => {}
+        }
+    }
+}
+
+/// The hello a bridge's dialer sends. A bridge carries no calls, so it
+/// announces the smallest legal limits and only the bridge feature.
+fn bridge_hello_params(shared: &Shared) -> HelloParams {
+    HelloParams {
+        max_body_bytes: fed_core::profile::MIN_MAX_BODY_BYTES,
+        max_in_flight: fed_core::profile::MIN_MAX_IN_FLIGHT,
+        max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
+        keepalive_interval_ms: fed_core::profile::MAX_KEEPALIVE_MS,
+        incarnation: shared.store.incarnation().to_string(),
+        ledger_epoch: shared.store.ledger_epoch().to_string(),
+        device_name: session_preparation::hostname(),
+        features: vec![FEATURE_LEAF_BRIDGE_V1.to_string()],
+        connection_attempt_id: None,
+    }
+}
+
+/// How long a bridge admission waits for the stored hub row before refusing.
+const HUB_ROW_READ_BOUND: Duration = Duration::from_secs(5);
+
+/// The stored hub choice, read on the blocking pool so a slow store never
+/// holds an async worker. A read that fails, or takes longer than
+/// [`HUB_ROW_READ_BOUND`], counts as no hub, which refuses the bridge.
+async fn stored_hub(shared: &Shared) -> Option<fed_core::frame::HubAnnouncement> {
+    let store = Arc::clone(&shared.store);
+    let read = run_blocking("leaf bridge hub row", move || store.hub_read());
+    match tokio::time::timeout(HUB_ROW_READ_BOUND, read).await {
+        Ok(Ok(Ok(hub))) => hub,
+        _ => None,
+    }
+}
+
+/// Whether this computer may carry a bridge for `peer` as the hub computer,
+/// and its leaf port if so: the peer is a verified, currently paired computer
+/// admitted for sessions, this computer (`own`) is the hub its stored hub
+/// choice `hub` names, and it knows its leaf port.
+fn hub_admission(
+    admission: &PeerAdmission,
+    own: &str,
+    hub: Option<&fed_core::frame::HubAnnouncement>,
+) -> Result<u16, &'static str> {
+    let computer = admission
+        .roster_entry()
+        .is_some_and(|entry| entry.device_class == Some(DeviceClass::Computer));
+    if !computer || !admission.new_session_allowed() || !admission.effective_verified() {
+        return Err(BYE_BRIDGE_UNAVAILABLE);
+    }
+    match hub {
+        Some(hub)
+            if hub.choice.kind == "computer" && hub.choice.fingerprint.as_deref() == Some(own) =>
+        {
+            hub.pin
+                .as_ref()
+                .map(|pin| pin.leaf_port)
+                .ok_or(BYE_BRIDGE_UNAVAILABLE)
+        }
+        _ => Err(BYE_BRIDGE_UNAVAILABLE),
+    }
+}
+
+/// Whether `peer` is the hub this computer's stored hub choice `hub` names.
+fn peer_is_hub(hub: Option<&fed_core::frame::HubAnnouncement>, peer: PublicKey) -> bool {
+    hub.is_some_and(|hub| {
+        hub.choice.kind == "computer"
+            && hub.choice.fingerprint.as_deref() == Some(peer.fingerprint().as_str())
+    })
+}
+
+/// Admit a bridge hello that arrived on an accepted or redeemed connection,
+/// after the hellos. With a `bridge_id`, the hub computer dialed on our
+/// request; without one, the peer asks this computer, as the hub, to carry
+/// its leaf link.
+pub(super) async fn prepare(
+    context: &SessionPreparation,
+    raw: RawConnection,
+    negotiated: NegotiatedSession,
+    ours: &HelloParams,
+) {
+    let RawConnection {
+        mut stream,
+        mut noise,
+        ..
+    } = raw;
+    let shared = Arc::clone(&context.shared);
+    let peer = context.peer.public_key;
+    let offered = ours
+        .features
+        .iter()
+        .any(|feature| feature == FEATURE_LEAF_BRIDGE_V1);
+    let hub = if offered {
+        stored_hub(&shared).await
+    } else {
+        None
+    };
+    if let Some(bridge_id) = negotiated.peer_bridge_id {
+        let answer =
+            (offered && context.admission.new_session_allowed() && peer_is_hub(hub.as_ref(), peer))
+                .then(|| shared.leaf_bridges.claim_request(&bridge_id, peer))
+                .flatten();
+        let refused = match answer {
+            Some(answer) => answer
+                .send(RequestAnswer::Dialed(Box::new(DialedBridge {
+                    stream,
+                    noise,
+                })))
+                .err()
+                .and_then(|unsent| match unsent {
+                    RequestAnswer::Dialed(dialed) => Some(*dialed),
+                    RequestAnswer::Refused(_) => None,
+                }),
+            None => Some(DialedBridge { stream, noise }),
+        };
+        if let Some(mut dialed) = refused {
+            let _ = send_bye_bounded(
+                &mut dialed.stream,
+                &mut dialed.noise,
+                BYE_BRIDGE_UNAVAILABLE,
+                "no matching bridge request",
+            )
+            .await;
+        }
+        return;
+    }
+    let own = shared.keypair.public().fingerprint();
+    let admitted = if offered {
+        hub_admission(&context.admission, &own, hub.as_ref()).and_then(|port| {
+            shared
+                .leaf_bridges
+                .serving_slot(peer)
+                .map(|slot| (port, slot))
+                .ok_or(BYE_BUSY)
+        })
+    } else {
+        Err(BYE_BRIDGE_UNAVAILABLE)
+    };
+    match admitted {
+        Ok((port, slot)) => {
+            let admission = Arc::clone(&context.admission);
+            tokio::spawn(serve_hub_bridge(
+                shared,
+                admission,
+                peer,
+                stream,
+                noise,
+                port,
+                slot,
+                mint_bridge_id(),
+            ));
+        }
+        Err(code) => {
+            let _ = send_bye_bounded(&mut stream, &mut noise, code, code).await;
+        }
+    }
+}
+
+/// The hub computer's side after admission: connect to the leaf port while
+/// watching the peer, then send `bridge_ready` and carry bytes.
+#[allow(clippy::too_many_arguments)] // The bridge's transport, identity and slot.
+async fn serve_hub_bridge(
+    shared: Arc<Shared>,
+    admission: Arc<PeerAdmission>,
+    peer: PublicKey,
+    mut stream: BoxedSessionStream,
+    mut noise: NoiseSession,
+    leaf_port: u16,
+    slot: ServingSlot,
+    bridge_id: String,
+) {
+    let mut reader = RecordReader::new();
+    let connect = tokio::time::timeout(
+        BRIDGE_LEAF_CONNECT,
+        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
+    );
+    let leaf = match hub_pre_ready(&mut stream, &mut noise, &mut reader, connect).await {
+        Ok(Ok(Ok(leaf))) => leaf,
+        Ok(_) => {
+            tracing::info!(target: "runtime",
+                "leaf bridge for {} refused: the leaf port did not accept a connection",
+                peer.fingerprint()
+            );
+            let _ = send_bye_bounded(
+                &mut stream,
+                &mut noise,
+                BYE_BRIDGE_UNAVAILABLE,
+                "the leaf port did not accept a connection",
+            )
+            .await;
+            return;
+        }
+        Err(BridgeSetupError::Violation(what)) => {
+            let _ =
+                send_bye_bounded(&mut stream, &mut noise, "fed_protocol_violation", &what).await;
+            return;
+        }
+        Err(_) => return,
+    };
+    let _ = leaf.set_nodelay(true);
+    if send_bridge_ready_bounded(&mut stream, &mut noise)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let stop = bridge_stop(&shared, &admission, peer);
+    run_bridge(
+        &shared,
+        peer,
+        BridgeRole::Hub,
+        &bridge_id,
+        stream,
+        noise,
+        reader,
+        Some(leaf),
+        stop,
+    )
+    .await;
+    drop(slot);
+}
+
+/// Record the bridge as opened, carry bytes until it ends, then record it as
+/// closed with its byte counts. `leaf` is `None` when the bridging computer's
+/// local listener got no connection in time.
+#[allow(clippy::too_many_arguments)] // The bridge's identity, transport and leaf.
+async fn run_bridge(
+    shared: &Arc<Shared>,
+    peer: PublicKey,
+    role: BridgeRole,
+    bridge_id: &str,
+    stream: BoxedSessionStream,
+    noise: NoiseSession,
+    reader: RecordReader,
+    leaf: Option<TcpStream>,
+    stop: impl Future<Output = ()>,
+) -> BridgeClosed {
+    let opened_at = tokio::time::Instant::now();
+    append_bridge_audit(shared, bridge_audit(peer, role, bridge_id, None)).await;
+    let closed = match leaf {
+        Some(leaf) => pump_bridge(stream, noise, reader, leaf, stop).await,
+        None => {
+            drop(stream);
+            BridgeClosed {
+                traffic: Default::default(),
+                end: BridgeEnd::LeafClosed,
+            }
+        }
+    };
+    let duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(target: "runtime",
+        "leaf bridge with {} closed ({}): {} bytes to the leaf, {} from it",
+        peer.fingerprint(),
+        closed.end.label(),
+        closed.traffic.to_leaf,
+        closed.traffic.from_leaf
+    );
+    append_bridge_audit(
+        shared,
+        bridge_audit(peer, role, bridge_id, Some((&closed, duration_ms))),
+    )
+    .await;
+    closed
+}
+
+/// The audit rows of one bridge: `bridge_opened` when bytes start to flow,
+/// and `bridge_closed` with the end and the bytes carried each way.
+fn bridge_audit(
+    peer: PublicKey,
+    role: BridgeRole,
+    bridge_id: &str,
+    closed: Option<(&BridgeClosed, u64)>,
+) -> crate::store::AuditEvent {
+    let role = match role {
+        BridgeRole::Bridging => "bridging",
+        BridgeRole::Hub => "hub",
+    };
+    crate::store::AuditEvent {
+        ts_unix_ms: unix_now_ms(),
+        peer_fingerprint: peer.fingerprint(),
+        incarnation: bridge_id.to_string(),
+        seq: 0,
+        module: "callosum".to_string(),
+        tool: "leaf_bridge".to_string(),
+        decision: if closed.is_some() {
+            "bridge_closed"
+        } else {
+            "bridge_opened"
+        }
+        .to_string(),
+        outcome: closed.map(|(closed, _)| closed.end.label().to_string()),
+        duration_ms: closed.map(|(_, duration_ms)| duration_ms),
+        detail: Some(
+            match closed {
+                Some((closed, _)) => serde_json::json!({
+                    "role": role,
+                    "to_leaf": closed.traffic.to_leaf,
+                    "from_leaf": closed.traffic.from_leaf,
+                }),
+                None => serde_json::json!({"role": role}),
+            }
+            .to_string(),
+        ),
+    }
+}
+
+/// Audit appends are bounded so a slow store never holds a bridge task.
+async fn append_bridge_audit(shared: &Arc<Shared>, event: crate::store::AuditEvent) {
+    let store = Arc::clone(&shared.store);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_blocking("leaf bridge audit", move || store.append_audit(&event)),
+    )
+    .await;
+}
+
+/// The hub computer's answer to `bridge_request` on an ordinary session: on
+/// admission it opens the relay pipe itself and dials the bridge, carrying
+/// the request's `bridge_id`; otherwise it answers `bridge_refused`. Only
+/// the lower-key computer may open a relay pipe, so a hub computer whose key
+/// is the higher one refuses.
+pub(super) fn on_request(
+    shared: Arc<Shared>,
+    admission: Arc<PeerAdmission>,
+    peer: BridgePeer,
+    bridge_id: String,
+    session: SessionHandle,
+) {
+    let own = shared.keypair.public();
+    let may_open_relay =
+        lower_pubkey_initiates(own, peer.public_key) && relay_dial_possible(&shared);
+    tokio::spawn(async move {
+        // Admission reads the hub row, so it runs here, off the session's
+        // frame loop, and the read itself goes to the blocking pool.
+        let admitted = if may_open_relay {
+            let hub = stored_hub(&shared).await;
+            hub_admission(&admission, &own.fingerprint(), hub.as_ref()).and_then(|port| {
+                shared
+                    .leaf_bridges
+                    .serving_slot(peer.public_key)
+                    .map(|slot| (port, slot))
+                    .ok_or(BYE_BUSY)
+            })
+        } else {
+            Err(BYE_BRIDGE_UNAVAILABLE)
+        };
+        let (port, slot) = match admitted {
+            Ok(admitted) => admitted,
+            Err(code) => {
+                send_refused(&session, &bridge_id, code).await;
+                return;
+            }
+        };
+        let dialed = dial_relay(&shared, Arc::clone(&admission), &peer).await;
+        let Some(mut raw) = dialed.filter(|raw| raw.noise.is_initiator()) else {
+            send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
+            return;
+        };
+        let hello = exchange_leaf_bridge_hello(
+            &mut raw.stream,
+            &mut raw.noise,
+            &bridge_hello_params(&shared),
+            Some(&bridge_id),
+        )
+        .await;
+        if let Err(error) = hello {
+            let _ = send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
+            send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
+            return;
+        }
+        serve_hub_bridge(
+            shared,
+            admission,
+            peer.public_key,
+            raw.stream,
+            raw.noise,
+            port,
+            slot,
+            bridge_id,
+        )
+        .await;
+    });
+}
+
+async fn send_refused(session: &SessionHandle, bridge_id: &str, code: &str) {
+    let Ok(header_json) = bridge_refused_header(bridge_id, code) else {
+        return;
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send(OutboundFrame {
+            header_json,
+            body: Vec::new(),
+        }),
+    )
+    .await;
+}
+
+fn relay_dial_possible(shared: &Shared) -> bool {
+    #[cfg(test)]
+    if crate::lock_poison::lock(&shared.leaf_bridges.test_relay_dial).is_some() {
+        return true;
+    }
+    shared.relay_control.is_some()
+}
+
+/// Open a relay pipe to `peer` as its opener, which makes this computer the
+/// Noise initiator. The caller has checked that this computer's key is the
+/// lower one, as only that side may open a relay pipe.
+async fn dial_relay(
+    shared: &Arc<Shared>,
+    admission: Arc<PeerAdmission>,
+    peer: &BridgePeer,
+) -> Option<RawConnection> {
+    #[cfg(test)]
+    {
+        let dial = crate::lock_poison::lock(&shared.leaf_bridges.test_relay_dial).clone();
+        if let Some(dial) = dial {
+            return dial(peer.public_key).await;
+        }
+    }
+    let control = shared.relay_control.clone()?;
+    let relay = DirectCandidate {
+        source: CandidateSource::PersistedDiscovery,
+        kind: DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+        provenance: None,
+        addr: None,
+    };
+    ConnectionManager::dial_candidates_with(
+        Arc::clone(&shared.keypair),
+        Arc::clone(&shared.store),
+        peer.public_key,
+        peer.name.clone(),
+        &[relay],
+        Some(control),
+        admission,
+    )
+    .await
+}
+
+impl RendezvousRuntime {
+    /// `callosum.leaf_bridge_open`: open a bridge to the current peer hub and
+    /// answer the loopback port ck-bus dials, only once the hub computer has
+    /// sent `bridge_ready`. The port accepts one connection within
+    /// [`BRIDGE_ACCEPT_WINDOW`] and then closes.
+    pub async fn leaf_bridge_open(&self, fingerprint: &str) -> Result<u16, LeafBridgeRefusal> {
+        let runtime = self.clone();
+        let target = fingerprint.to_string();
+        let resolved = run_blocking("leaf bridge target", move || {
+            runtime.leaf_bridge_target(&target)
+        })
+        .await
+        .map_err(|_| LeafBridgeRefusal::Unavailable)??;
+        let (peer, admission) = resolved;
+        let shared = Arc::clone(&self.shared);
+        let session = shared
+            .leaf_bridges
+            .ordinary_session(peer.public_key)
+            .ok_or(LeafBridgeRefusal::Unsupported)?;
+
+        let (stream, noise, reader) = self.dial_bridge(&peer, &admission, &session).await?;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|_| LeafBridgeRefusal::Unavailable)?;
+        let port = listener
+            .local_addr()
+            .map_err(|_| LeafBridgeRefusal::Unavailable)?
+            .port();
+        let stop = bridge_stop(&shared, &admission, peer.public_key);
+        let bridge_id = mint_bridge_id();
+        tokio::spawn(async move {
+            tokio::pin!(stop);
+            let accepted = tokio::select! {
+                accepted = tokio::time::timeout(BRIDGE_ACCEPT_WINDOW, listener.accept()) => {
+                    accepted.ok().and_then(Result::ok)
+                }
+                () = &mut stop => None,
+            };
+            // One connection only: no other local program may reuse the port.
+            drop(listener);
+            let leaf = accepted.map(|(leaf, _)| {
+                let _ = leaf.set_nodelay(true);
+                leaf
+            });
+            run_bridge(
+                &shared,
+                peer.public_key,
+                BridgeRole::Bridging,
+                &bridge_id,
+                stream,
+                noise,
+                reader,
+                leaf,
+                stop,
+            )
+            .await;
+        });
+        Ok(port)
+    }
+
+    /// The paired computer `fingerprint` names when it is this computer's
+    /// current peer hub, with its admission.
+    fn leaf_bridge_target(
+        &self,
+        fingerprint: &str,
+    ) -> Result<(BridgePeer, Arc<PeerAdmission>), LeafBridgeRefusal> {
+        let hub = self
+            .hub_read()
+            .map_err(|_| LeafBridgeRefusal::Unavailable)?;
+        if hub["hub"]["source"] != "peer" || hub["hub"]["fingerprint"] != fingerprint {
+            return Err(LeafBridgeRefusal::NotHub);
+        }
+        let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        let (key, entry) = peers
+            .iter()
+            .find(|(key, entry)| key.fingerprint() == fingerprint && !entry.withdrawing)
+            .ok_or(LeafBridgeRefusal::Unavailable)?;
+        let name = self
+            .shared
+            .profile
+            .peer_by_key(key)
+            .map_or_else(|| fingerprint.to_string(), |peer| peer.name.clone());
+        Ok((
+            BridgePeer {
+                public_key: *key,
+                name,
+            },
+            Arc::clone(&entry.admission),
+        ))
+    }
+
+    /// Reach the hub computer and wait for `bridge_ready`: a direct candidate
+    /// first, then a relay pipe this computer opens when its key is the
+    /// lower one, else a `bridge_request` the hub computer answers by
+    /// dialing.
+    async fn dial_bridge(
+        &self,
+        peer: &BridgePeer,
+        admission: &Arc<PeerAdmission>,
+        session: &SessionHandle,
+    ) -> Result<(BoxedSessionStream, NoiseSession, RecordReader), LeafBridgeRefusal> {
+        let shared = &self.shared;
+        let runtime = self.clone();
+        let key = peer.public_key;
+        let direct: Vec<DirectCandidate> = run_blocking("leaf bridge candidates", move || {
+            runtime.peer_direct_candidates(key)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|candidate| candidate.addr.is_some())
+        .collect();
+        let mut dialed = if direct.is_empty() {
+            None
+        } else {
+            ConnectionManager::dial_candidates_with(
+                Arc::clone(&shared.keypair),
+                Arc::clone(&shared.store),
+                peer.public_key,
+                peer.name.clone(),
+                &direct,
+                None,
+                Arc::clone(admission),
+            )
+            .await
+        };
+        let own = shared.keypair.public();
+        if dialed.is_none()
+            && lower_pubkey_initiates(own, peer.public_key)
+            && relay_dial_possible(shared)
+        {
+            dialed = dial_relay(shared, Arc::clone(admission), peer).await;
+        }
+        let (mut stream, mut noise) = match dialed {
+            Some(mut raw) if raw.noise.is_initiator() => {
+                let hello = exchange_leaf_bridge_hello(
+                    &mut raw.stream,
+                    &mut raw.noise,
+                    &bridge_hello_params(shared),
+                    None,
+                )
+                .await;
+                if let Err(error) = hello {
+                    let _ = send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
+                    return Err(LeafBridgeRefusal::Unavailable);
+                }
+                (raw.stream, raw.noise)
+            }
+            Some(_) => return Err(LeafBridgeRefusal::Unavailable),
+            None if lower_pubkey_initiates(own, peer.public_key) => {
+                return Err(LeafBridgeRefusal::Unavailable)
+            }
+            None => {
+                let dialed = self.request_bridge(peer.public_key, session).await?;
+                (dialed.stream, dialed.noise)
+            }
+        };
+        let mut reader = RecordReader::new();
+        let ready = await_bridge_ready(
+            &mut stream,
+            &mut noise,
+            &mut reader,
+            tokio::time::Instant::now() + BRIDGE_READY_WAIT,
+        )
+        .await;
+        match ready {
+            Ok(()) => Ok((stream, noise, reader)),
+            Err(BridgeSetupError::Bye(code)) => Err(LeafBridgeRefusal::from_code(&code)),
+            Err(BridgeSetupError::Violation(what)) => {
+                let _ = send_bye_bounded(&mut stream, &mut noise, "fed_protocol_violation", &what)
+                    .await;
+                Err(LeafBridgeRefusal::Unavailable)
+            }
+            Err(_) => Err(LeafBridgeRefusal::Unavailable),
+        }
+    }
+
+    /// Ask the hub computer to dial the bridge, and wait for its connection
+    /// or its refusal until the request expires.
+    async fn request_bridge(
+        &self,
+        peer: PublicKey,
+        session: &SessionHandle,
+    ) -> Result<DialedBridge, LeafBridgeRefusal> {
+        let bridges = &self.shared.leaf_bridges;
+        let expires_at = tokio::time::Instant::now() + BRIDGE_REQUEST_TTL;
+        let (bridge_id, answer) = bridges.register_request(peer, expires_at);
+        let header_json =
+            bridge_request_header(&bridge_id).map_err(|_| LeafBridgeRefusal::Unavailable)?;
+        let sent = tokio::time::timeout_at(
+            expires_at,
+            session.send(OutboundFrame {
+                header_json,
+                body: Vec::new(),
+            }),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            bridges.forget_request(&bridge_id);
+            return Err(LeafBridgeRefusal::Unavailable);
+        }
+        match tokio::time::timeout_at(expires_at, answer).await {
+            Ok(Ok(RequestAnswer::Dialed(dialed))) => Ok(*dialed),
+            Ok(Ok(RequestAnswer::Refused(code))) => Err(LeafBridgeRefusal::from_code(&code)),
+            _ => {
+                bridges.forget_request(&bridge_id);
+                Err(LeafBridgeRefusal::Unavailable)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "leaf_bridge_tests.rs"]
+mod tests;

@@ -262,6 +262,18 @@ impl SessionPreparation {
                     .into_iter()
                     .map(str::to_string),
                 )
+                // Only computers carry leaf links, so only a computer peer is
+                // offered leaf bridges.
+                .chain(
+                    (self
+                        .admission
+                        .roster_entry()
+                        .and_then(|entry| entry.device_class)
+                        == Some(DeviceClass::Computer))
+                    .then_some(fed_core::session::FEATURE_LEAF_BRIDGE_V1)
+                    .into_iter()
+                    .map(str::to_string),
+                )
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
         };
@@ -319,6 +331,12 @@ impl SessionPreparation {
 
         if negotiated.peer_session_kind == fed_core::share::SessionKind::Share {
             share_serving::prepare(self, raw, negotiated, ours).await;
+            return None;
+        }
+        // A leaf bridge is never arbitrated against the ordinary session and
+        // never becomes one (fed-wire §3.9).
+        if negotiated.peer_session_kind == fed_core::share::SessionKind::LeafBridge {
+            leaf_bridge::prepare(self, raw, negotiated, &ours).await;
             return None;
         }
 

@@ -145,6 +145,36 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/leaf-bridge-v1/README.md": {
+        "sha256": "abe6725475e6d01431cd6768ffd2b2a1f54f95877dcd1e4394a1a37b1690b8b6",
+        "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
+        "source_path": "test-vectors/leaf-bridge-v1/README.md",
+    },
+    "test-vectors/leaf-bridge-v1/SHA256SUMS": {
+        "sha256": "68d8c6492685a28b3b2ccd3fd5ba5d201a95a303498b3b5eaf4dd64cffa004a5",
+        "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
+        "source_path": "test-vectors/leaf-bridge-v1/SHA256SUMS",
+    },
+    "test-vectors/leaf-bridge-v1/frames.json": {
+        "sha256": "6dbabda022701aa7df19a4ec0a1e5d5842b229d62a80662900b428dc218cd200",
+        "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
+        "source_path": "crates/fed-core/src/session_bridge_tests.rs",
+    },
+    "test-vectors/leaf-bridge-v1/hellos.json": {
+        "sha256": "ac8eddf694d345aa6ac6c4c7223d76897b5d137d269619f917c4f9d1ede0cc28",
+        "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
+        "source_path": "crates/fed-core/src/session_bridge_tests.rs",
+    },
+    "test-vectors/leaf-bridge-v1/ops.json": {
+        "sha256": "b319da347d9a96a9b60c7e4a412c089330d724d85e70b2aa1f0e344dce9afec3",
+        "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
+        "source_path": "crates/fed-module/src/leaf_bridge_tests.rs",
+    },
+    "test-vectors/leaf-bridge-v1/pre_ready.json": {
+        "sha256": "fcb40f88911bef05eb891ebffe045630dbfc4d0fd6d97befffa7138cc013c630",
+        "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
+        "source_path": "crates/fed-core/src/session_bridge_tests.rs",
+    },
     "test-vectors/hub-v1/README.md": {
         "sha256": "c16fc202bf0476e7d868900f8bfe0a160a8aa1c53eea415b70a577f454d7b1eb",
         "source_repo": "callosum (production-generated hub-v1 vectors)",

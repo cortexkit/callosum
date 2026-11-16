@@ -62,6 +62,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.hub_read", "reserved:ckbus"),
         ("callosum.hub_watch", "reserved:ckbus"),
         ("callosum.hub_set", "direct caller"),
+        ("callosum.leaf_bridge_open", "reserved:ckbus"),
         ("callosum.peer_keys_read", "any local caller"),
         ("callosum.device_approvals_read", "direct caller"),
         ("callosum.device_approvals_watch", "direct caller"),
@@ -146,6 +147,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("hub::watch(")
                 || body.contains("hub::set(")
                 || body.contains("hub::account_pin_read(")
+                || body.contains("leaf_bridge::open(")
                 || body.contains("computer_pairing::handle_value(")
                 // The ceremony operations each authorize the caller first
                 // (computer_pairing::open, watch, confirm and cancel).
@@ -177,6 +179,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "HUB_READ_OPERATION" => "callosum.hub_read",
                 "HUB_WATCH_OPERATION" => "callosum.hub_watch",
                 "HUB_SET_OPERATION" => "callosum.hub_set",
+                "LEAF_BRIDGE_OPEN_OPERATION" => "callosum.leaf_bridge_open",
                 "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
                 "device_approvals::READ" => "callosum.device_approvals_read",
                 "device_approvals::WATCH" => "callosum.device_approvals_watch",

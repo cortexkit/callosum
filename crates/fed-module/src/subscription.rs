@@ -4294,6 +4294,7 @@ mod tests {
             peer_connection_attempt_id: None,
             peer_announcement: Default::default(),
             peer_session_kind: Default::default(),
+            peer_bridge_id: None,
         };
         let ours = HelloParams {
             max_body_bytes: PEER_MAX_BODY_BYTES,

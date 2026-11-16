@@ -190,6 +190,51 @@ impl RendezvousRuntime {
     }
 
     fn hub_candidates(&self, key: PublicKey, port: u16) -> Result<Vec<Value>, StoreError> {
+        let candidates = self.peer_direct_candidates(key)?;
+        let mut seen = BTreeSet::new();
+        Ok(candidates
+            .into_iter()
+            .filter_map(|candidate| {
+                let addr = candidate.addr?;
+                let (host, _) = addr.rsplit_once(':')?;
+                let host = host.trim_start_matches('[').trim_end_matches(']');
+                if !seen.insert(host.to_string()) {
+                    return None;
+                }
+                let kind = if tailnet_host(host) {
+                    "tailnet"
+                } else {
+                    match candidate.kind {
+                        DirectCandidateKind::Rendezvous(CandidateKind::Lan) => "lan",
+                        DirectCandidateKind::Rendezvous(CandidateKind::Public) => "public",
+                        _ if host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+                            std::net::IpAddr::V4(ip) => {
+                                ip.is_private() || ip.is_loopback() || ip.is_link_local()
+                            }
+                            std::net::IpAddr::V6(ip) => {
+                                ip.is_unique_local()
+                                    || ip.is_loopback()
+                                    || ip.is_unicast_link_local()
+                            }
+                        }) =>
+                        {
+                            "lan"
+                        }
+                        _ => "public",
+                    }
+                };
+                Some(json!({"host": host, "port": port, "kind": kind}))
+            })
+            .collect())
+    }
+
+    /// The peer's dialable candidates, best first: its profile address, then
+    /// fresh stored and live rendezvous candidates. Shared by the hub
+    /// projection and the leaf bridge's direct dial.
+    pub(super) fn peer_direct_candidates(
+        &self,
+        key: PublicKey,
+    ) -> Result<Vec<DirectCandidate>, StoreError> {
         let mut fresh: Vec<_> = self
             .shared
             .store
@@ -231,42 +276,11 @@ impl RendezvousRuntime {
                 },
             );
         }
-        let candidates = dial::filter_dialable_candidates(&CandidateSet { direct }, true, None);
-        let mut seen = BTreeSet::new();
-        Ok(candidates
-            .into_iter()
-            .filter_map(|candidate| {
-                let addr = candidate.addr?;
-                let (host, _) = addr.rsplit_once(':')?;
-                let host = host.trim_start_matches('[').trim_end_matches(']');
-                if !seen.insert(host.to_string()) {
-                    return None;
-                }
-                let kind = if tailnet_host(host) {
-                    "tailnet"
-                } else {
-                    match candidate.kind {
-                        DirectCandidateKind::Rendezvous(CandidateKind::Lan) => "lan",
-                        DirectCandidateKind::Rendezvous(CandidateKind::Public) => "public",
-                        _ if host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-                            std::net::IpAddr::V4(ip) => {
-                                ip.is_private() || ip.is_loopback() || ip.is_link_local()
-                            }
-                            std::net::IpAddr::V6(ip) => {
-                                ip.is_unique_local()
-                                    || ip.is_loopback()
-                                    || ip.is_unicast_link_local()
-                            }
-                        }) =>
-                        {
-                            "lan"
-                        }
-                        _ => "public",
-                    }
-                };
-                Some(json!({"host": host, "port": port, "kind": kind}))
-            })
-            .collect())
+        Ok(dial::filter_dialable_candidates(
+            &CandidateSet { direct },
+            true,
+            None,
+        ))
     }
 
     pub(crate) fn hub_target(

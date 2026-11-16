@@ -14,6 +14,10 @@ pub const HUB_READ_OPERATION: &str = "callosum.hub_read";
 pub const HUB_WATCH_OPERATION: &str = "callosum.hub_watch";
 pub const HUB_SET_OPERATION: &str = "callosum.hub_set";
 pub mod hub;
+/// Local management operation that opens a leaf bridge to the hub computer
+/// and answers the loopback port ck-bus dials (fed-wire §3.9).
+pub const LEAF_BRIDGE_OPEN_OPERATION: &str = "callosum.leaf_bridge_open";
+pub mod leaf_bridge;
 
 /// Local management inventory for the operator's Devices and Home screens.
 pub const DEVICES_READ_OPERATION: &str = "callosum.devices_read";

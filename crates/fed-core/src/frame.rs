@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, error::Error, fmt};
 use serde_json::Value;
 
 use crate::{
+    bridge::{valid_bridge_id, BRIDGE_REFUSAL_CODES, SESSION_KIND_LEAF_BRIDGE},
     share::{
         never_ran_allowed, valid_share_id, SessionKind, ShareResultKind, SESSION_KIND_SHARE,
         SHARE_CALL_BODY_MAX, SHARE_RESULT_BODY_MAX,
@@ -285,6 +286,22 @@ pub enum FedHeader {
     SessionAssertion {
         assertion: Option<Vec<u8>>,
     },
+    /// Leaf bridges (fed-wire §3.9): the hub computer reached its leaf port,
+    /// and every later Noise record on the bridge carries raw leaf bytes.
+    /// Header exactly `{"type":"bridge_ready"}`, no body.
+    BridgeReady,
+    /// On an ordinary computer session: the bridging computer asks the hub
+    /// computer to dial a leaf bridge to it, because only the hub may open the
+    /// relay pipe between them.
+    BridgeRequest {
+        bridge_id: String,
+    },
+    /// On an ordinary computer session: the hub computer refused a
+    /// `bridge_request` before dialing.
+    BridgeRefused {
+        bridge_id: String,
+        code: String,
+    },
     /// A type this implementation does not know. Ignored per §5/§11.
     Unknown {
         type_name: String,
@@ -385,6 +402,9 @@ pub struct HelloHeader {
     /// fed-wire §6 optional `session_kind`, exactly as received (see
     /// `machine_id`); read it through [`HelloHeader::session_kind`].
     pub session_kind: Option<Value>,
+    /// fed-wire §3.9 optional `bridge_id`, exactly as received (see
+    /// `machine_id`); read it through [`HelloHeader::bridge_id`].
+    pub bridge_id: Option<Value>,
 }
 
 /// At most this many kinds in a `key_record` or a `key_record_seen` (fed-wire
@@ -899,24 +919,49 @@ impl HelloHeader {
             return Err(HelloRangeError::EmptyLedgerEpoch);
         }
         self.session_kind()?;
+        self.bridge_id()?;
         self.announcement()
     }
 
     /// The session this hello asks for (fed-wire §6). Absent means an
-    /// ordinary session. Any value other than `"share"` is refused, and so is
-    /// a share hello that carries `connection_attempt_id`, because that id
-    /// exists only for duplicate-session arbitration, which share sessions
-    /// never enter. Both refusals answer `fed_limits_unsupported`.
+    /// ordinary session. Any value other than `"share"` or `"leaf_bridge"`
+    /// is refused, and so is a share or bridge hello that carries
+    /// `connection_attempt_id`, because that id exists only for
+    /// duplicate-session arbitration, which neither kind ever enters. Every
+    /// refusal answers `fed_limits_unsupported`.
     pub fn session_kind(&self) -> Result<SessionKind, HelloRangeError> {
         let kind = match &self.session_kind {
             None => return Ok(SessionKind::Ordinary),
             Some(value) if value.as_str() == Some(SESSION_KIND_SHARE) => SessionKind::Share,
+            Some(value) if value.as_str() == Some(SESSION_KIND_LEAF_BRIDGE) => {
+                SessionKind::LeafBridge
+            }
             Some(_) => return Err(HelloRangeError::BadSessionKind),
         };
         if self.connection_attempt_id.is_some() {
-            return Err(HelloRangeError::ShareWithAttemptId);
+            return Err(match kind {
+                SessionKind::LeafBridge => HelloRangeError::BridgeWithAttemptId,
+                _ => HelloRangeError::ShareWithAttemptId,
+            });
         }
         Ok(kind)
+    }
+
+    /// The bridge request this bridge hello answers (fed-wire §3.9), or `None`
+    /// when the hello carries no `bridge_id`. The member is legal only on a
+    /// `leaf_bridge` hello and only as 32 lowercase hex characters; anything
+    /// else answers `fed_limits_unsupported`.
+    pub fn bridge_id(&self) -> Result<Option<String>, HelloRangeError> {
+        let Some(value) = &self.bridge_id else {
+            return Ok(None);
+        };
+        if self.session_kind()? != SessionKind::LeafBridge {
+            return Err(HelloRangeError::BridgeIdOutsideBridge);
+        }
+        match value.as_str() {
+            Some(id) if valid_bridge_id(id) => Ok(Some(id.to_string())),
+            _ => Err(HelloRangeError::BadBridgeId),
+        }
     }
 
     /// The validated identity fields. Any value outside its bounds fails
@@ -998,6 +1043,9 @@ pub enum HelloRangeError {
     BadHub,
     BadSessionKind,
     ShareWithAttemptId,
+    BridgeWithAttemptId,
+    BridgeIdOutsideBridge,
+    BadBridgeId,
 }
 
 impl fmt::Display for HelloRangeError {
@@ -1030,10 +1078,19 @@ impl fmt::Display for HelloRangeError {
             Self::BadKeyRecord(error) => write!(f, "hello key_record: {error}"),
             Self::BadKeyRecordSeen(error) => write!(f, "hello key_record_seen: {error}"),
             Self::BadHub => write!(f, "hello hub is outside the accepted bounds"),
-            Self::BadSessionKind => write!(f, "hello session_kind is not \"share\""),
+            Self::BadSessionKind => {
+                write!(f, "hello session_kind is not \"share\" or \"leaf_bridge\"")
+            }
             Self::ShareWithAttemptId => {
                 write!(f, "share hello carries connection_attempt_id")
             }
+            Self::BridgeWithAttemptId => {
+                write!(f, "leaf_bridge hello carries connection_attempt_id")
+            }
+            Self::BridgeIdOutsideBridge => {
+                write!(f, "bridge_id on a hello that is not a leaf_bridge hello")
+            }
+            Self::BadBridgeId => write!(f, "hello bridge_id is not 32 lowercase hex characters"),
         }
     }
 }
@@ -1097,9 +1154,13 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
             key_record_seen: obj.get("key_record_seen").cloned(),
             hub: obj.get("hub").cloned(),
             session_kind: obj.get("session_kind").cloned(),
+            bridge_id: obj.get("bridge_id").cloned(),
         }),
         "share_ready" | "share_call" | "share_result" => {
             parse_share_header(type_name, obj, share_v2)?
+        }
+        "bridge_ready" | "bridge_request" | "bridge_refused" => {
+            parse_bridge_header(type_name, obj)?
         }
         "session_assertion" => FedHeader::SessionAssertion {
             assertion: parse_session_assertion(bytes.len(), obj),
@@ -1298,6 +1359,41 @@ fn parse_session_assertion(header_len: usize, obj: &Obj) -> Option<Vec<u8>> {
         .decode(obj.get("assertion")?.as_str()?)
         .ok()?;
     (!assertion.is_empty()).then_some(assertion)
+}
+
+/// The three bridge headers are closed (fed-wire §3.9): a missing member, an
+/// extra member, a `bridge_id` that is not 32 lowercase hex characters, or a
+/// refusal code outside the two §3.9 names is a header-schema violation.
+fn parse_bridge_header(type_name: &str, obj: &Obj) -> Result<FedHeader, HeaderError> {
+    let members: &[&str] = match type_name {
+        "bridge_ready" => &["type"],
+        "bridge_request" => &["type", "bridge_id"],
+        _ => &["type", "bridge_id", "code"],
+    };
+    if obj.keys().any(|key| !members.contains(&key.as_str())) {
+        return Err(HeaderError::FieldRange {
+            field: "header keys",
+        });
+    }
+    if type_name == "bridge_ready" {
+        return Ok(FedHeader::BridgeReady);
+    }
+    let bridge_id = require_str(obj, "bridge_id")?;
+    if !valid_bridge_id(bridge_id) {
+        return Err(HeaderError::FieldRange { field: "bridge_id" });
+    }
+    let bridge_id = bridge_id.to_string();
+    if type_name == "bridge_request" {
+        return Ok(FedHeader::BridgeRequest { bridge_id });
+    }
+    let code = require_str(obj, "code")?;
+    if !BRIDGE_REFUSAL_CODES.contains(&code) {
+        return Err(HeaderError::FieldRange { field: "code" });
+    }
+    Ok(FedHeader::BridgeRefused {
+        bridge_id,
+        code: code.to_string(),
+    })
 }
 
 /// The three share headers are closed (fed-wire §3.7): a missing member, an
@@ -2124,7 +2220,7 @@ fn reserve_for_received(buffer: &mut Vec<u8>, declared_len: usize, incoming_len:
     buffer.reserve_exact(target - buffer.len());
 }
 
-fn header_type_name(header: &FedHeader) -> String {
+pub(crate) fn header_type_name(header: &FedHeader) -> String {
     match header {
         FedHeader::Subscribe { .. } => "subscribe".into(),
         FedHeader::Open { .. } => "open".into(),
@@ -2147,6 +2243,9 @@ fn header_type_name(header: &FedHeader) -> String {
         FedHeader::ShareCall { .. } => "share_call".to_string(),
         FedHeader::ShareResult { .. } => "share_result".to_string(),
         FedHeader::SessionAssertion { .. } => "session_assertion".to_string(),
+        FedHeader::BridgeReady => "bridge_ready".to_string(),
+        FedHeader::BridgeRequest { .. } => "bridge_request".to_string(),
+        FedHeader::BridgeRefused { .. } => "bridge_refused".to_string(),
         FedHeader::Unknown { type_name } => type_name.clone(),
     }
 }
@@ -3042,6 +3141,7 @@ mod tests {
             key_record_seen: None,
             hub: None,
             session_kind: None,
+            bridge_id: None,
         };
         hello.validate_ranges().expect("baseline valid");
 
