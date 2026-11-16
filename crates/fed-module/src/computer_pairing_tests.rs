@@ -10,7 +10,7 @@ use crate::DEVICES_WATCH_OPERATION;
 use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v3";
@@ -402,6 +402,20 @@ async fn inventory_pairing_cases() -> Vec<Case> {
     let window = grant_inventory_peer(&source, peer);
     let entry = source.store.roster_entry(peer).unwrap().unwrap();
     f.runtime.publish_roster_entry_startup(peer, entry);
+    crate::sharing::tests::install(
+        &f,
+        &[
+            crate::sharing::tests::entry("claustrum", sharing::VAULT_OPERATIONS, None, true),
+            crate::sharing::tests::entry(
+                "ckbus",
+                &["ckbus.hub_leaf_issue"],
+                Some(crate::sharing::tests::hub_declaration(&[
+                    "ckbus.hub_leaf_issue",
+                ])),
+                true,
+            ),
+        ],
+    );
     source
         .store
         .rdv_upsert_registry_platform(peer, "li\u{200b}nux")
@@ -453,7 +467,13 @@ async fn devices_pairing_fields_preserve_shares_and_tunnel_time() {
     assert_eq!(granted["platform"], "linux");
     assert_eq!(granted["pairing"], "granted_here");
     assert_eq!(confirmed["pairing"], "confirmed_both");
-    assert_eq!(granted["shares"], json!([]));
+    assert_eq!(
+        granted["shares"],
+        json!([
+            {"module":"ckbus", "share":"hub", "label":"Sign up for this computer's hub", "enabled":true, "needs_review":false},
+            {"module":"claustrum", "share":"vault", "label":"Use this computer's vault", "enabled":true, "needs_review":false}
+        ])
+    );
     assert_eq!(granted["since_unix_ms"], 0);
     let mut normalized = confirmed.clone();
     normalized["pairing"] = json!("granted_here");
@@ -480,10 +500,41 @@ fn vault_default_cpair_enables_all_declared_operations() {
     grant_inventory_peer(&source, peer);
     assert_eq!(
         source.store.sharing_approvals(peer).unwrap(),
-        BTreeMap::from([(
-            ("claustrum".into(), "vault".into()),
-            sharing::Approval::AllDeclared
-        ),])
+        BTreeMap::from([
+            (
+                ("claustrum".into(), "vault".into()),
+                sharing::Approval::AllDeclared
+            ),
+            (
+                ("ckbus".into(), "hub".into()),
+                sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
+            )
+        ])
+    );
+}
+
+#[test]
+fn hub_default_cpair_reenables_signup_after_operator_switch_off() {
+    let source = Fixture::new();
+    synced_registry(&source);
+    let peer = available();
+    grant_inventory_peer(&source, peer);
+    assert!(source
+        .store
+        .sharing_set(peer, "ckbus", "hub", None)
+        .unwrap());
+    assert_eq!(
+        source.store.sharing_approvals(peer).unwrap()[&("ckbus".into(), "hub".into())],
+        sharing::Approval::Off
+    );
+    source
+        .store
+        .roster_upsert(peer, RosterEntry::local(LocalTrust::Pending, 1))
+        .unwrap();
+    grant_inventory_peer(&source, peer);
+    assert_eq!(
+        source.store.sharing_approvals(peer).unwrap()[&("ckbus".into(), "hub".into())],
+        sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
     );
 }
 
@@ -938,7 +989,15 @@ async fn sharing_cases() -> Vec<Case> {
     f.runtime.publish_roster_entry_startup(peer, roster);
     install(
         &f,
-        &[entry("claustrum", sharing::VAULT_OPERATIONS, None, true)],
+        &[
+            entry("claustrum", sharing::VAULT_OPERATIONS, None, true),
+            entry(
+                "ckbus",
+                &["ckbus.hub_leaf_issue"],
+                Some(sharing::tests::hub_declaration(&["ckbus.hub_leaf_issue"])),
+                true,
+            ),
+        ],
     );
     let mut cases = Vec::new();
     for (id, caller, request, approve) in [
@@ -993,12 +1052,20 @@ async fn sharing_cases() -> Vec<Case> {
     operations.push("federation.new_operation");
     install(
         &f,
-        &[entry(
-            "claustrum",
-            &operations,
-            Some(declaration(&operations)),
-            true,
-        )],
+        &[
+            entry(
+                "claustrum",
+                &operations,
+                Some(declaration(&operations)),
+                true,
+            ),
+            entry(
+                "ckbus",
+                &["ckbus.hub_leaf_issue"],
+                Some(sharing::tests::hub_declaration(&["ckbus.hub_leaf_issue"])),
+                true,
+            ),
+        ],
     );
     cases.push(
         run_devices_watch(
@@ -1253,6 +1320,13 @@ async fn vectors_match_production() {
         "9e12f8cd78676206e615dc6041f346707103d3624c691c0cfe07d996abaee566"
     );
     assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9 + 3);
+    // Pairing inventory bodies moved when ckbus/hub became an automatic share.
+    assert_eq!(
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&cases[cases.len() - 3..]).unwrap()
+        )),
+        "b1fbd49fa1b90657bee4c0b2073ced31ad8a0beb33e8d4fc5bb5a9b7a1e3944d"
+    );
     // Published cases never change: the ten published through
     // computer-pairing-ops-v1.1 come first, in their published order.
     let first: Vec<&str> = cases[..10]

@@ -665,11 +665,10 @@ fn prepared_trust_rows(
     Ok(prepared)
 }
 
-/// Old backups predate explicit opt-out. Give their verified computers the same
-/// one-time vault default as an upgraded store, before preparing and verifying
-/// the imported rows. New backups retain both their off rows and rollout marker.
+/// Backups made before an automatic share's rollout need the same one-time
+/// default as an upgraded store. Newer backups retain their off rows and marker.
 fn upgrade_trust_sharing(document: &mut TrustDocument) {
-    if document.schema_version >= 67 {
+    if document.schema_version as usize >= STORE_SCHEMA_VERSION {
         return;
     }
     let text = |value: &str| TrustSqlValue::Text(value.to_string());
@@ -682,42 +681,73 @@ fn upgrade_trust_sharing(document: &mut TrustDocument) {
         .filter_map(|row| row.get("peer_pubkey_hex").cloned())
         .collect();
     let rows = document.tables.entry("peer_sharing".into()).or_default();
-    for row in rows.iter_mut() {
-        let vault = row.get("module") == Some(&text("claustrum"))
-            && row.get("share") == Some(&text("vault"));
-        row.insert(
-            "approval_kind".into(),
-            text(if vault { "all_declared" } else { "snapshot" }),
-        );
-    }
-    for peer in peers {
-        if !rows.iter().any(|row| {
-            row.get("peer_pubkey_hex") == Some(&peer)
-                && row.get("module") == Some(&text("claustrum"))
-                && row.get("share") == Some(&text("vault"))
-        }) {
-            rows.push(TrustRow::from([
-                ("peer_pubkey_hex".into(), peer),
-                ("module".into(), text("claustrum")),
-                ("share".into(), text("vault")),
-                ("approved_operations".into(), text("[]")),
-                ("approved_digest".into(), text("")),
-                ("approval_kind".into(), text("all_declared")),
-            ]));
+    if document.schema_version < 67 {
+        for row in rows.iter_mut() {
+            let all_declared = match (row.get("module"), row.get("share")) {
+                (Some(TrustSqlValue::Text(module)), Some(TrustSqlValue::Text(share))) => {
+                    crate::sharing::automatic_share(module, share)
+                        .is_some_and(crate::sharing::AutomaticShare::follows_declaration)
+                }
+                _ => false,
+            };
+            row.insert(
+                "approval_kind".into(),
+                text(if all_declared {
+                    "all_declared"
+                } else {
+                    "snapshot"
+                }),
+            );
         }
+    }
+    let mut rollout_markers = Vec::new();
+    for automatic in crate::sharing::AUTOMATIC_SHARES {
+        if document.schema_version >= automatic.introduced_schema {
+            continue;
+        }
+        let (operations, digest, kind) = match automatic.approval() {
+            crate::sharing::Approval::AllDeclared => {
+                ("[]".to_string(), String::new(), "all_declared")
+            }
+            crate::sharing::Approval::Snapshot(ops) => (
+                serde_json::to_string(&ops).expect("operation set"),
+                crate::sharing::operation_digest(&ops),
+                "snapshot",
+            ),
+            crate::sharing::Approval::Off => unreachable!("automatic approval is enabled"),
+        };
+        for peer in &peers {
+            if !rows.iter().any(|row| {
+                row.get("peer_pubkey_hex") == Some(peer)
+                    && row.get("module") == Some(&text(automatic.module))
+                    && row.get("share") == Some(&text(automatic.share))
+            }) {
+                rows.push(TrustRow::from([
+                    ("peer_pubkey_hex".into(), peer.clone()),
+                    ("module".into(), text(automatic.module)),
+                    ("share".into(), text(automatic.share)),
+                    ("approved_operations".into(), text(&operations)),
+                    ("approved_digest".into(), text(&digest)),
+                    ("approval_kind".into(), text(kind)),
+                ]));
+            }
+        }
+        rollout_markers.push(automatic.rollout_marker);
     }
     let markers = document
         .tables
         .get_mut("fed_migration_markers")
         .expect("validated trust markers");
-    if !markers
-        .iter()
-        .any(|row| row.get("name") == Some(&text("peer_sharing_vault_default_v1")))
-    {
-        markers.push(TrustRow::from([
-            ("name".into(), text("peer_sharing_vault_default_v1")),
-            ("applied_ms".into(), TrustSqlValue::Integer(0)),
-        ]));
+    for marker in rollout_markers {
+        if !markers
+            .iter()
+            .any(|row| row.get("name") == Some(&text(marker)))
+        {
+            markers.push(TrustRow::from([
+                ("name".into(), text(marker)),
+                ("applied_ms".into(), TrustSqlValue::Integer(0)),
+            ]));
+        }
     }
 }
 

@@ -1366,4 +1366,21 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 71,
+        statements: "
+            -- Sign-up only: future hub operations still need operator approval.
+            -- Exclude pending, revoked and ended provenance as in the vault rollout.
+            INSERT OR IGNORE INTO peer_sharing
+                (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+                SELECT peer_pubkey_hex, 'ckbus', 'hub', '[\"ckbus.hub_leaf_issue\"]',
+                    '299f6e57526e27dbabbb8dc72a9a3754270f882025202b62f4ea39152f1cc2b9', 'snapshot'
+                FROM roster WHERE device_class = 'computer' AND provenance NOT IN (
+                    'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned')
+                AND NOT EXISTS (SELECT 1 FROM fed_migration_markers
+                    WHERE name = 'peer_sharing_hub_default_v1');
+            INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms)
+                VALUES ('peer_sharing_hub_default_v1', 0);
+        ",
+    },
 ];

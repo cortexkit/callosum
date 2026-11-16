@@ -1387,10 +1387,13 @@ whose `expose_profile` names it.
 
 ### Named sharing switches: `callosum.sharing_set` and `peer-sharing/v1`
 
-Pairing or re-pairing a computer turns on `claustrum/vault` in the same store
-transaction as its verified roster grant. Pairing already carries the operator's
-approval, so this default needs no separate Touch ID confirmation. Phone, sim and
-unknown-class pairing do not enable it, nor does a later class edit. No other
+Pairing or re-pairing a computer turns on the automatic shares `claustrum/vault`
+and `ckbus/hub` in the same store transaction as its verified roster grant.
+For ck-bus federation, the maintainer chose automatic hub sign-up at computer pairing, not
+automatic access to other hub operations: approval is limited to
+`ckbus.hub_leaf_issue`. Pairing already carries the operator's approval,
+so these defaults need no separate Touch ID confirmation. Phone, simulator and
+unknown-class pairing do not enable them, nor does a later class edit. No other
 sharing switch is enabled by pairing. The operator, through the `ck` command or
 the desktop app (the daemon's direct caller), can also enable a module-owned
 switch without editing `fed-profile.json`:
@@ -1452,7 +1455,8 @@ The first verified claustrum declaration, even malformed, durably retires this
 built-in. Missing declarations and downgrades never restore it, and the built-in
 and module declaration are never combined.
 
-For `claustrum/vault` only, an enabled switch persists an **all-declared** approval:
+Automatic shares carry an explicit automatic approval policy. For `claustrum/vault`,
+an enabled switch persists an **all-declared** approval:
 every operation in its current live declaration is effective immediately,
 including newly added watch operations, without a review hold. Removed operations
 stop immediately. The declaration's `peer_classes` gate still applies, as do the
@@ -1465,7 +1469,22 @@ applies the same one-time default to its verified computers. The vault separatel
 enforces its own opt-out (`ck auth federation sharing off`); callosum does not
 read that setting.
 
-Every other enabled switch persists the canonical approved operation set and its
+For `ckbus/hub`, pairing approves exactly `ckbus.hub_leaf_issue`, which issues a
+leaf credential for this computer's hub from the caller's leaf public key. The
+switch appears with the label from ck-bus's `peer-sharing/v1` declaration; there
+is no built-in hub declaration. Added operations are held with `needs_review`
+until the operator confirms re-approval through `callosum.sharing_set`, which
+approves the exact live operation set. Migration 71 enables this one-operation
+default once for already-paired verified computers; pre-71 trust imports apply
+the same default. Its rollout marker and explicit off rows travel with trust
+exports. Turning it off persists until re-pairing, just like the vault share.
+Automatic shares are available only to a peer whose current roster class is
+`computer`, even if a declaration also lists phone or simulator classes.
+Callosum relays arguments unchanged: the hub reads the caller fingerprint from
+the daemon-stamped `fed-computer:<fp>` harness and resolves its machine id through
+`callosum.peer_keys_read`.
+
+Every switch other than `claustrum/vault` persists the canonical approved operation set and its
 BLAKE3 digest. Its effective grant is the intersection of that approved set with
 the live declaration. Removed operations stop immediately; new operations stay
 held until the operator enables the switch again. Grants add to the peer's existing
@@ -1507,7 +1526,7 @@ built-in retirement is a trust-exported migration marker. Unpair removes approva
 rows with the other peer projections; journal replay also removes them, so an
 older backup cannot restore a retired peer's sharing authority.
 Every new pairing identity clears the peer's old switches in the pairing
-transaction, then enables `claustrum/vault` for a computer. An attest-only QR
+transaction, then enables the automatic shares for a computer. An attest-only QR
 window records release-build proof
 for an already paired phone without granting a new pairing; it keeps the pairing
 identity and its switches.
