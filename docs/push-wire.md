@@ -1968,8 +1968,8 @@ peer exposure list names it.
 | `federation_call_when_online` (tool) | Claimed source, except run claims; re-export principal checks and daemon route authorization | Never federated |
 | `federation_call_status` (tool) | Request namespace or Direct caller | Never federated |
 | `federation_call_cancel` (tool) | Request namespace or Direct caller | Never federated |
-| `callosum.paired_devices_read` | `reserved:claustrum` only; returns paired devices and this computer's serving static public key in `self` | Never federated |
-| `callosum.paired_devices_watch` | `reserved:claustrum` only; watches the same caller-scoped pairing inventory | Never federated |
+| `callosum.paired_devices_read` | reserved:claustrum or reserved:ckbus; returns caller-scoped paired devices, account tombstones and this computer's serving static public key in `self` | Never federated |
+| `callosum.paired_devices_watch` | reserved:claustrum or reserved:ckbus; watches the same caller-scoped pairing inventory | Never federated |
 
 Two operations are the reverse: they are served only to peers and to no local
 caller. A local call to either answers `fed_bad_request`, as an unknown method does.
@@ -2075,18 +2075,21 @@ local-only; other callers receive `fed_not_authorized` before params are parsed.
 
 The vault requests `{"method":"callosum.paired_devices_read","params":{}}`
 to read this computer's serving identity and paired-device identities. This local-only
-**query** accepts only the daemon-stamped `reserved:claustrum` principal. Other or
+**query** accepts the daemon-stamped `reserved:claustrum` and `reserved:ckbus` principals. Other or
 missing principals, including `reserved:occipital`, receive `fed_not_authorized`;
 missing, non-object or non-empty params
 receive `fed_bad_request`. Caller fields in JSON convey no authority. A peer
 call is refused with `fed_not_exposed`, even when the operation is exposed.
 
-The reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
+The vault's reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
 "devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
 "pairing_id":"<opaque string>","shares":[{"share":"<id>","enabled":false}]},...],
 "tombstones":[{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"},...]}`,
 with `devices` and `tombstones` sorted by fingerprint. Both arrays are always
 present, including when empty (`[]`).
+For ck-bus each device contains only `fingerprint` and `class`, never
+`pairing_id` or `shares`. Its `self` and `tombstones` fields are identical to
+the vault's. This view does not wait for ck-bus sharing declarations to load.
 `self.static_public_key_hex` is the X25519 Noise static public key served by
 this computer and pinned by peers at pairing. Its computer fingerprint is the
 first 16 bytes of SHA-256 over the decoded 32-byte key, encoded as 32 lowercase
@@ -2148,8 +2151,9 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v2/cases.json`. The earlier samples in
-`test-vectors/paired-devices/` remain unchanged.
+in `test-vectors/paired-devices-v3/cases.json`, including the ck-bus view.
+The earlier samples in `test-vectors/paired-devices/` and
+`test-vectors/paired-devices-v2/` remain unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -2158,7 +2162,7 @@ Subscribe to the local management query with
 is `watch` on the `module_managed` management surface, not `serial`. Caller
 authorization, params validation and refusals follow `paired_devices_read` in
 the same order: empty-object params are required, then only `reserved:claustrum`
-is admitted, then startup readiness and the inventory are checked. Federation
+or `reserved:ckbus` is admitted, then startup readiness and the inventory are checked. Federation
 always receives `fed_not_exposed`.
 
 The first notice is the complete `paired_devices_read` reply at once. A fresh
@@ -2175,6 +2179,31 @@ Unsubscribe, daemon drain and shutdown end the watch with `StreamEnd`, never
 A failed re-read ends with the same refusal as `paired_devices_read` so the vault
 can subscribe again. Generated initial snapshots and refusals are included in
 the paired-devices vectors.
+
+### Local bus account-removal event: `device_removed.v1`
+
+Callosum publishes `ck.{acct}.event.callosum.device_removed.v1` with exactly
+`{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"}` and
+`Nats-Msg-Id: <fingerprint>:<removal_id>`. The id uses the same payload-derived
+selection as the inventory's `tombstones`, not a hash of stored JSON.
+Samples are in `test-vectors/device-removed-v1/`.
+
+Migration 70 adds an ephemeral delivery outbox. An account tombstone and its
+outbox row commit in one transaction when the key is already a computer in
+the roster (any trust state), is currently banned, and its selected removal id
+changes. Non-selected history and replay add no row. A key that joins the
+roster after its tombstone adds no event; removal is about computers already
+known locally. Local unpairing produces no event. A superseded ban followed
+by a new ban emits the new selected identity.
+
+The background publisher drains at startup and wakes on committed outbox
+inserts. A 60 s backstop also picks up inserts from another process. It
+obtains its local credential through `cortexkit-bus-client` and ck-bus, never
+receiving a seed. It deletes a row only after the bus acknowledges the publish.
+An outage leaves the row intact, logs once, and retries with delays of 1 s,
+doubling to 60 s. Bus failures never block a store write, a local call or
+startup, and do not fail health. Retries reuse the same message id; consumers
+must deduplicate because broker deduplication has a bounded window.
 
 ## Local producer operation: `callosum.push_submit`
 

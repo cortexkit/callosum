@@ -2338,6 +2338,7 @@ mod session_preparation;
 #[cfg(test)]
 use session_preparation::*;
 
+pub(crate) mod device_removed;
 mod origin_subscriptions;
 mod subscriptions;
 use subscriptions::*;
@@ -2369,6 +2370,7 @@ source_files!(
         "runtime/deferred_catalog.rs",
         "runtime/deferred_activation.rs",
         "runtime/deferred_delivery.rs",
+        "runtime/device_removed.rs",
         "runtime/deferred_reducer.rs",
         "runtime/catalog.rs",
         "runtime/federated.rs",

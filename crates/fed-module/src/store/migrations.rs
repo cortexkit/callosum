@@ -1356,4 +1356,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 70,
+        statements: "
+            CREATE TABLE device_removed_outbox (
+                fingerprint TEXT NOT NULL,
+                removal_id TEXT NOT NULL,
+                PRIMARY KEY (fingerprint, removal_id)
+            );
+        ",
+    },
 ];

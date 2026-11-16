@@ -1030,6 +1030,7 @@ async fn run_module(
     let exposure_recovery = rendezvous_runtime.spawn_exposure_recovery();
     let deferred_activation = rendezvous_runtime.spawn_deferred_activation(handle.clone());
     let deferred_delivery = rendezvous_runtime.spawn_deferred_delivery();
+    let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
 
     // Three ways this process ends. The daemon closes the registration
     // connection, which is how the module supervisor stops or restarts it. The
@@ -1099,6 +1100,7 @@ async fn run_module(
             ("catalog hub", catalog_hub_supervisor),
             ("audit retention", audit_retention_task),
             ("hub pin refresh", hub_pin_refresh),
+            ("device removal publisher", device_removed_publisher),
         ],
     };
     finish_teardown_or_sigterm(&mut sigterm, async {

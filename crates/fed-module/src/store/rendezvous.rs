@@ -1282,7 +1282,7 @@ impl FedStore {
         }
 
         let created_ms = now_unix_ms();
-        let outcome = with_maybe_write_transaction(self, |tx| {
+        let (outcome, outbox_inserted) = with_maybe_write_transaction(self, |tx| {
             self.insert_tombstone_tx(
                 tx,
                 record,
@@ -1291,6 +1291,9 @@ impl FedStore {
                 created_ms,
             )
         })?;
+        if outbox_inserted {
+            self.management_signals.device_removed_changed();
+        }
         self.management_signals.pairing_changed();
         Ok(outcome)
     }
@@ -1298,6 +1301,8 @@ impl FedStore {
     /// The write-transaction half of [`Self::rdv_append_tombstone_classified`].
     /// The returned flag says whether the transaction must commit; it is false
     /// when a row was already stored and nothing was written.
+    /// The value also carries whether the outbox gained a row, so its revision
+    /// can be signalled only after the transaction has committed.
     pub(super) fn insert_tombstone_tx(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -1305,14 +1310,24 @@ impl FedStore {
         record_json: &str,
         supersession_generation: Option<u64>,
         created_ms: u64,
-    ) -> rusqlite::Result<(TombstoneAppend, bool)> {
+    ) -> rusqlite::Result<((TombstoneAppend, bool), bool)> {
         // Re-check inside the write lock: another writer may have stored this
         // public-key generation since the fast path looked. Both checks go
         // through one helper, so a conflict is classified the same way
         // whichever of them finds it.
         if let Some(outcome) = stored_tombstone_outcome(tx, record)? {
-            return Ok((outcome, false));
+            return Ok(((outcome, false), false));
         }
+        let known_computer: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1 AND device_class = 'computer')",
+            [&record.x25519_pubkey_hex],
+            |row| row.get(0),
+        )?;
+        let previous = if known_computer {
+            current_account_tombstone_conn(tx, &record.x25519_pubkey_hex)?
+        } else {
+            None
+        };
         tx.execute(
             "INSERT INTO rdv_tombstones
                  (x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
@@ -1335,11 +1350,61 @@ impl FedStore {
         self.fault_hooks
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
+        let mut outbox_inserted = false;
+        if known_computer {
+            if let Some(current) = current_account_tombstone_conn(tx, &record.x25519_pubkey_hex)? {
+                let key = PublicKey::from_hex(&record.x25519_pubkey_hex)
+                    .map_err(|error| domain_error(StoreDomain::Tombstone, &error.to_string()))?;
+                let event = crate::paired_devices_read::PairedTombstone::from_record(key, &current);
+                let previous = previous.as_ref().map(|record| {
+                    crate::paired_devices_read::PairedTombstone::from_record(key, record)
+                });
+                // Computers can receive history in different orders. Emit the
+                // selected identity when it changes so they converge on the
+                // same final message id; non-selected history adds no noise.
+                if previous.as_ref() != Some(&event) {
+                    outbox_inserted = tx.execute(
+                        "INSERT OR IGNORE INTO device_removed_outbox (fingerprint, removal_id) VALUES (?1, ?2)",
+                        rusqlite::params![event.fingerprint, event.removal_id],
+                    )? != 0;
+                }
+            }
+        }
         tx.execute(
             "DELETE FROM rdv_registry_approval_keys WHERE peer_pubkey_hex = ?1",
             [&record.x25519_pubkey_hex],
         )?;
-        Ok((TombstoneAppend::Stored, true))
+        Ok(((TombstoneAppend::Stored, outbox_inserted), true))
+    }
+
+    pub(crate) fn device_removed_outbox(
+        &self,
+    ) -> Result<Vec<crate::paired_devices_read::PairedTombstone>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT fingerprint, removal_id FROM device_removed_outbox ORDER BY fingerprint, removal_id LIMIT 64",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok(crate::paired_devices_read::PairedTombstone {
+                    fingerprint: row.get(0)?,
+                    removal_id: row.get(1)?,
+                })
+            })?.collect();
+            rows
+        })
+    }
+
+    pub(crate) fn device_removed_acked(
+        &self,
+        event: &crate::paired_devices_read::PairedTombstone,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            tx.execute(
+                "DELETE FROM device_removed_outbox WHERE fingerprint = ?1 AND removal_id = ?2",
+                rusqlite::params![event.fingerprint, event.removal_id],
+            )?;
+            Ok(())
+        })
     }
 
     /// Latest local tombstone for a pubkey, if any.
@@ -1739,56 +1804,66 @@ pub(super) fn current_account_tombstones_conn(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut tombstones = Vec::new();
     for key_hex in keys {
-        if !rdv_is_tombstoned_conn(conn, &key_hex)? {
-            continue;
+        if let Some(record) = current_account_tombstone_conn(conn, &key_hex)? {
+            let invalid = |reason: String| domain_error(StoreDomain::Tombstone, &reason);
+            let key = PublicKey::from_hex(&key_hex)
+                .map_err(|error| invalid(format!("tombstone public key is invalid: {error}")))?;
+            tombstones.push((key, record));
         }
-        let invalid = |reason: String| domain_error(StoreDomain::Tombstone, &reason);
-        let key = PublicKey::from_hex(&key_hex)
-            .map_err(|error| invalid(format!("tombstone public key is invalid: {error}")))?;
-        let mut records = Vec::new();
-        for (raw, column_generation) in load_tombstone_sql_rows(conn, &key_hex)? {
-            let record: LocalTombstoneRecord = serde_json::from_str(&raw)
-                .map_err(|error| invalid(format!("tombstone deserialization: {error}")))?;
-            if record.x25519_pubkey_hex != key_hex
-                || record_generation_text(&record) != column_generation.as_deref()
-            {
-                return Err(invalid(
-                    "tombstone payload disagrees with its durable columns".into(),
-                ));
-            }
-            let supersession = record
-                .supersession_generation
-                .as_ref()
-                .map(DecimalString::parse_u64)
-                .transpose()
-                .map_err(|error| invalid(format!("tombstone supersession is invalid: {error}")))?;
-            let issued = record
-                .issued_at_ms
-                .parse_u64()
-                .map_err(|error| invalid(format!("tombstone issue time is invalid: {error}")))?;
-            let generation = record
-                .generation
-                .parse_u64()
-                .map_err(|error| invalid(format!("tombstone generation is invalid: {error}")))?;
-            // A permanent removal dominates generational history. Otherwise
-            // the highest supersession generation controls the key; issue time
-            // and revoke generation break ties independently of insertion order.
-            let rank = (
-                supersession.is_some(),
-                std::cmp::Reverse(supersession.unwrap_or(0)),
-                issued,
-                generation,
-            );
-            records.push((rank, record));
-        }
-        records.sort_by_key(|(rank, _)| *rank);
-        let (_, record) = records
-            .into_iter()
-            .next()
-            .ok_or_else(|| invalid("tombstoned key has no durable removal payload".into()))?;
-        tombstones.push((key, record));
     }
     Ok(tombstones)
+}
+
+fn current_account_tombstone_conn(
+    conn: &rusqlite::Connection,
+    key_hex: &str,
+) -> rusqlite::Result<Option<LocalTombstoneRecord>> {
+    if !rdv_is_tombstoned_conn(conn, key_hex)? {
+        return Ok(None);
+    }
+    let invalid = |reason: String| domain_error(StoreDomain::Tombstone, &reason);
+    let mut records = Vec::new();
+    for (raw, column_generation) in load_tombstone_sql_rows(conn, key_hex)? {
+        let record: LocalTombstoneRecord = serde_json::from_str(&raw)
+            .map_err(|error| invalid(format!("tombstone deserialization: {error}")))?;
+        if record.x25519_pubkey_hex != key_hex
+            || record_generation_text(&record) != column_generation.as_deref()
+        {
+            return Err(invalid(
+                "tombstone payload disagrees with its durable columns".into(),
+            ));
+        }
+        let supersession = record
+            .supersession_generation
+            .as_ref()
+            .map(DecimalString::parse_u64)
+            .transpose()
+            .map_err(|error| invalid(format!("tombstone supersession is invalid: {error}")))?;
+        let issued = record
+            .issued_at_ms
+            .parse_u64()
+            .map_err(|error| invalid(format!("tombstone issue time is invalid: {error}")))?;
+        let generation = record
+            .generation
+            .parse_u64()
+            .map_err(|error| invalid(format!("tombstone generation is invalid: {error}")))?;
+        // A permanent removal dominates generational history. Otherwise
+        // the highest supersession generation controls the key; issue time
+        // and revoke generation break ties independently of insertion order.
+        let rank = (
+            supersession.is_some(),
+            std::cmp::Reverse(supersession.unwrap_or(0)),
+            issued,
+            generation,
+        );
+        records.push((rank, record));
+    }
+    records.sort_by_key(|(rank, _)| *rank);
+    let (_, record) = records
+        .into_iter()
+        .next()
+        .ok_or_else(|| invalid("tombstoned key has no durable removal payload".into()))?;
+    Ok(Some(record))
 }
 
 fn replace_own_registry_name_tx(

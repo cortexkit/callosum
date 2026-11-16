@@ -1,0 +1,34 @@
+{
+  "cases": [
+    {
+      "body": {
+        "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+        "removal_id": "100:permanent:7"
+      },
+      "msg_id": "72cd6e8422c407fb6d098690f1130b7d:100:permanent:7",
+      "name": "permanent",
+      "tombstone_record": {
+        "enrollment_id": "enrollment-7",
+        "generation": "7",
+        "issued_at_ms": "100",
+        "x25519_pubkey_hex": "0101010101010101010101010101010101010101010101010101010101010101"
+      }
+    },
+    {
+      "body": {
+        "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "removal_id": "200:9:8"
+      },
+      "msg_id": "75877bb41d393b5fb8455ce60ecd8dda:200:9:8",
+      "name": "supersession",
+      "tombstone_record": {
+        "enrollment_id": "enrollment-8",
+        "generation": "8",
+        "issued_at_ms": "200",
+        "supersession_generation": "9",
+        "x25519_pubkey_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+      }
+    }
+  ],
+  "version": 1
+}

@@ -45,6 +45,7 @@ cortexkit-log = { workspace = true }
 cortexkit-lease = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
 cortexkit-claustrum-client = { workspace = true }
+cortexkit-bus-client = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
