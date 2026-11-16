@@ -1,4 +1,62 @@
 use super::*;
+
+#[test]
+fn hub_default_pre71_trust_import_and_current_opt_out_roundtrip() {
+    let source = temp_dir("hub-default-old-trust");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let [computer, phone] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    store.store.with_conn(|conn| {
+        for (peer, class) in [(computer, "computer"), (phone, "phone")] {
+            conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, 'local_verified', 1, '0', ?2)", rusqlite::params![peer.to_hex(), class])?;
+        }
+        Ok(())
+    }).unwrap();
+    drop(store);
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    document.schema_version = 70;
+    document
+        .tables
+        .get_mut("fed_migration_markers")
+        .unwrap()
+        .retain(|row| {
+            row.get("name") != Some(&TrustSqlValue::Text("peer_sharing_hub_default_v1".into()))
+        });
+    document.digest = trust_digest(&document).unwrap();
+    let target = temp_dir("hub-default-old-restored");
+    import_trust_document(&serde_json::to_vec(&document).unwrap(), &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    let hub = ("ckbus".into(), "hub".into());
+    assert_eq!(
+        restored.sharing_approvals(computer).unwrap()[&hub],
+        crate::sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
+    );
+    assert!(!restored
+        .sharing_approvals(phone)
+        .unwrap()
+        .contains_key(&hub));
+    restored
+        .sharing_set(computer, "ckbus", "hub", None)
+        .unwrap();
+    drop(restored);
+    let artifact = export_trust_document(&target.join("store.db")).unwrap();
+    let document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    assert!(document.tables["fed_migration_markers"]
+        .iter()
+        .any(|row| row.get("name")
+            == Some(&TrustSqlValue::Text("peer_sharing_hub_default_v1".into()))));
+    let roundtrip = temp_dir("hub-default-off-restored");
+    import_trust_document(&artifact.bytes, &roundtrip, None).unwrap();
+    let restored = FedStore::open(&descriptor(&roundtrip)).unwrap();
+    assert_eq!(
+        restored.sharing_approvals(computer).unwrap()[&hub],
+        crate::sharing::Approval::Off
+    );
+    drop(restored);
+    for dir in [source, target, roundtrip] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
 use std::{sync::mpsc, thread, time::Duration};
 
 #[test]

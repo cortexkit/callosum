@@ -1,6 +1,6 @@
 //! Module-owned named sharing switches. Declarations never confer authority
-//! until approved for one peer. Computer pairing approves all declared vault
-//! operations; other shares require approval of their exact operation set.
+//! until approved for one peer. Computer pairing enables automatic shares with
+//! their own approval policies; other shares require an exact operation set.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use subc_control::CatalogEntry;
@@ -8,12 +8,59 @@ use subc_control::CatalogEntry;
 pub const OPERATION: &str = "callosum.sharing_set";
 pub const ROLE: &str = "peer-sharing/v1";
 
-pub fn is_vault_share(module: &str, share: &str) -> bool {
-    module == "claustrum" && share == "vault"
+pub enum AutomaticOperations {
+    AllDeclared,
+    Fixed(&'static [&'static str]),
 }
 
-/// Vault approval follows its declaration, so adding an operation cannot leave
-/// a stale snapshot behind. Explicit off rows distinguish opt-out from unset.
+pub struct AutomaticShare {
+    pub module: &'static str,
+    pub share: &'static str,
+    pub operations: AutomaticOperations,
+    pub introduced_schema: u32,
+    pub rollout_marker: &'static str,
+}
+
+pub const AUTOMATIC_SHARES: &[AutomaticShare] = &[
+    AutomaticShare {
+        module: "claustrum",
+        share: "vault",
+        operations: AutomaticOperations::AllDeclared,
+        introduced_schema: 67,
+        rollout_marker: "peer_sharing_vault_default_v1",
+    },
+    AutomaticShare {
+        module: "ckbus",
+        share: "hub",
+        operations: AutomaticOperations::Fixed(&["ckbus.hub_leaf_issue"]),
+        introduced_schema: 71,
+        rollout_marker: "peer_sharing_hub_default_v1",
+    },
+];
+
+pub fn automatic_share(module: &str, share: &str) -> Option<&'static AutomaticShare> {
+    AUTOMATIC_SHARES
+        .iter()
+        .find(|automatic| automatic.module == module && automatic.share == share)
+}
+
+impl AutomaticShare {
+    pub fn follows_declaration(&self) -> bool {
+        matches!(self.operations, AutomaticOperations::AllDeclared)
+    }
+
+    pub fn approval(&self) -> Approval {
+        match self.operations {
+            AutomaticOperations::AllDeclared => Approval::AllDeclared,
+            AutomaticOperations::Fixed(ops) => {
+                Approval::Snapshot(ops.iter().map(|op| (*op).into()).collect())
+            }
+        }
+    }
+}
+
+/// Automatic shares may follow all declarations or approve only a fixed set.
+/// Explicit off rows distinguish opt-out from unset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approval {
     Snapshot(BTreeSet<String>),
@@ -39,10 +86,16 @@ impl Approval {
     }
 
     pub fn on(module: &str, share: &Share) -> Self {
-        if is_vault_share(module, &share.id) {
+        Self::snapshot(module, &share.id, share.operations.clone())
+    }
+
+    /// Operator confirmation approves the live set. Only an all-declared
+    /// automatic policy also approves operations that may be declared later.
+    pub fn snapshot(module: &str, share: &str, operations: BTreeSet<String>) -> Self {
+        if automatic_share(module, share).is_some_and(AutomaticShare::follows_declaration) {
             Self::AllDeclared
         } else {
-            Self::Snapshot(share.operations.clone())
+            Self::Snapshot(operations)
         }
     }
 }
@@ -62,6 +115,23 @@ pub struct Share {
     pub label: String,
     pub operations: BTreeSet<String>,
     pub peer_classes: BTreeSet<String>,
+}
+
+impl Share {
+    pub fn allows_class(&self, module: &str, class: &str) -> bool {
+        self.peer_classes.contains(class)
+            && (automatic_share(module, &self.id).is_none() || class == "computer")
+    }
+
+    /// Automatic approval belongs to computers, even if a declaration lists
+    /// other classes. Admission checks these ceilings against the current roster.
+    pub fn effective_peer_classes(&self, module: &str) -> BTreeSet<String> {
+        self.peer_classes
+            .iter()
+            .filter(|class| self.allows_class(module, class))
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]

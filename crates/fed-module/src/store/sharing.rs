@@ -37,15 +37,11 @@ impl FedStore {
                 let (module, share, json, digest, kind) = row?;
                 let approval = match kind.as_str() {
                     "off" => Some(crate::sharing::Approval::Off),
-                    "all_declared" if crate::sharing::is_vault_share(&module, &share) => Some(crate::sharing::Approval::AllDeclared),
+                    "all_declared" if crate::sharing::automatic_share(&module, &share).is_some_and(crate::sharing::AutomaticShare::follows_declaration) => Some(crate::sharing::Approval::AllDeclared),
                     // A corrupt or inconsistent snapshot never grants authority.
                     "snapshot" => serde_json::from_str::<BTreeSet<String>>(&json).ok()
                         .filter(|ops| crate::sharing::operation_digest(ops) == digest)
-                        .map(|ops| if crate::sharing::is_vault_share(&module, &share) {
-                            crate::sharing::Approval::AllDeclared
-                        } else {
-                            crate::sharing::Approval::Snapshot(ops)
-                        }),
+                        .map(|ops| crate::sharing::Approval::snapshot(&module, &share, ops)),
                     _ => None,
                 };
                 if let Some(approval) = approval {
@@ -71,7 +67,7 @@ impl FedStore {
             }
             let kind = match operations {
                 None => "off",
-                Some(_) if crate::sharing::is_vault_share(module, share) => "all_declared",
+                Some(_) if crate::sharing::automatic_share(module, share).is_some_and(crate::sharing::AutomaticShare::follows_declaration) => "all_declared",
                 Some(_) => "snapshot",
             };
             let empty = BTreeSet::new();
@@ -85,17 +81,29 @@ impl FedStore {
     }
 }
 
-/// Pairing approval includes vault sharing, even before the vault is installed.
+/// Pairing approves automatic shares even before their modules are installed.
 /// Call after `roster_cli_compare_and_grant_tx` clears the previous switches.
-pub(super) fn enable_paired_vault_tx(
+pub(super) fn enable_paired_automatic_shares_tx(
     tx: &rusqlite::Transaction<'_>,
     peer: &str,
 ) -> rusqlite::Result<()> {
-    tx.execute(
+    for automatic in crate::sharing::AUTOMATIC_SHARES {
+        let (operations, kind) = match automatic.approval() {
+            crate::sharing::Approval::AllDeclared => (BTreeSet::new(), "all_declared"),
+            crate::sharing::Approval::Snapshot(ops) => (ops, "snapshot"),
+            crate::sharing::Approval::Off => unreachable!("automatic approval is enabled"),
+        };
+        let digest = if kind == "all_declared" {
+            String::new()
+        } else {
+            crate::sharing::operation_digest(&operations)
+        };
+        tx.execute(
         "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
-         VALUES (?1, 'claustrum', 'vault', '[]', '', 'all_declared')
-         ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET approval_kind = 'all_declared', approved_operations = '[]', approved_digest = ''",
-        [peer],
-    )?;
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET approval_kind = excluded.approval_kind, approved_operations = excluded.approved_operations, approved_digest = excluded.approved_digest",
+        rusqlite::params![peer, automatic.module, automatic.share, serde_json::to_string(&operations).expect("operation set"), digest, kind],
+        )?;
+    }
     Ok(())
 }

@@ -1,6 +1,109 @@
 use super::*;
 
 #[test]
+fn hub_default_backfill_runs_once_and_only_for_verified_computers() {
+    let dir = temp_dir("hub-default-upgrade");
+    let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+    legacy.migrate("fed", &MIGRATIONS[..70]).unwrap();
+    let [computer, off, pending, revoked, suspended, dissolved, tombstoned, phone, sim, unknown] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    legacy.with_conn(|conn| {
+        for (peer, class, provenance) in [
+            (computer, Some("computer"), "local_verified"),
+            (off, Some("computer"), "org_member"),
+            (pending, Some("computer"), "local_pending"),
+            (revoked, Some("computer"), "local_revoked"),
+            (suspended, Some("computer"), "org_suspended"),
+            (dissolved, Some("computer"), "org_dissolved"),
+            (tombstoned, Some("computer"), "org_tombstoned"),
+            (phone, Some("phone"), "local_verified"),
+            (sim, Some("sim"), "local_verified"),
+            (unknown, None, "local_verified"),
+        ] {
+            conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, ?2, 1, '0', ?3)", rusqlite::params![peer.to_hex(), provenance, class])?;
+        }
+        conn.execute("INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind) VALUES (?1, 'ckbus', 'hub', '[]', '', 'off')", [off.to_hex()])?;
+        Ok(())
+    }).unwrap();
+    drop(legacy);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let hub = ("ckbus".into(), "hub".into());
+    assert_eq!(
+        store.sharing_approvals(computer).unwrap()[&hub],
+        crate::sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
+    );
+    assert_eq!(
+        store.sharing_approvals(off).unwrap()[&hub],
+        crate::sharing::Approval::Off
+    );
+    for peer in [
+        pending, revoked, suspended, dissolved, tombstoned, phone, sim, unknown,
+    ] {
+        assert!(!store.sharing_approvals(peer).unwrap().contains_key(&hub));
+    }
+    store.sharing_set(computer, "ckbus", "hub", None).unwrap();
+    let later = DeviceKeypair::generate().unwrap().public();
+    store.store.with_conn(|conn| {
+        conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, 'local_verified', 1, '0', 'computer')", [later.to_hex()])?;
+        conn.execute_batch(MIGRATIONS.last().unwrap().statements)?;
+        let markers: i64 = conn.query_row("SELECT COUNT(*) FROM fed_migration_markers WHERE name = 'peer_sharing_hub_default_v1'", [], |row| row.get(0))?;
+        assert_eq!(markers, 1);
+        Ok(())
+    }).unwrap();
+    drop(store);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(
+        store.sharing_approvals(computer).unwrap()[&hub],
+        crate::sharing::Approval::Off
+    );
+    assert!(!store.sharing_approvals(later).unwrap().contains_key(&hub));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hub_default_legacy_pair_and_repair_but_not_phone_sim_or_reclass() {
+    let dir = temp_dir("hub-default-legacy-pair");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [computer, phone, sim, unknown] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let pair = |peer, class| {
+        rdv_cli_begin_pairing_ceremony(&path, peer, now_unix_ms() + 30_000).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, class).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    };
+    for (peer, class) in [(computer, "computer"), (phone, "phone"), (sim, "sim")] {
+        pair(peer, class);
+    }
+    rdv_cli_begin_pairing_ceremony(&path, unknown, now_unix_ms() + 30_000).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony(&path, unknown).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let hub = ("ckbus".into(), "hub".into());
+    let expected =
+        crate::sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]));
+    assert_eq!(store.sharing_approvals(computer).unwrap()[&hub], expected);
+    for peer in [phone, sim, unknown] {
+        assert!(store.sharing_approvals(peer).unwrap().is_empty());
+    }
+    let row = store.roster_entry(unknown).unwrap().unwrap();
+    roster_cli_set_class(&path, unknown, row.roster_version, None, "computer").unwrap();
+    assert!(store.sharing_approvals(unknown).unwrap().is_empty());
+    store.sharing_set(computer, "ckbus", "hub", None).unwrap();
+    drop(store);
+    pair(computer, "computer");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(store.sharing_approvals(computer).unwrap()[&hub], expected);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn vault_default_backfill_runs_once_and_preserves_explicit_off() {
     let dir = temp_dir("vault-default-upgrade");
     let legacy = open_sqlite(&descriptor(&dir)).unwrap();

@@ -422,11 +422,10 @@ pub(super) fn rdv_cli_confirm_pairing_ceremony_with_clock(
                         false
                     };
                     if paired_computer {
-                        sharing::enable_paired_vault_tx(&transaction, peer_pubkey_hex).map_err(
-                            |error| {
-                                StoreError::Backend(format!("enable paired vault share: {error}"))
-                            },
-                        )?;
+                        sharing::enable_paired_automatic_shares_tx(&transaction, peer_pubkey_hex)
+                            .map_err(|error| {
+                            StoreError::Backend(format!("enable paired automatic shares: {error}"))
+                        })?;
                     }
                     RdvPairingConfirmationOutcome::Granted
                 } else {
@@ -842,7 +841,7 @@ pub(super) fn roster_cli_compare_and_grant_tx(
     };
     if changed == 1 {
         // Clear the previous pairing's switches. Computer pairing enables the
-        // vault after recording the newly confirmed class, in this transaction.
+        // automatic shares after recording the confirmed class, in this transaction.
         if table_exists(transaction, "peer_sharing")
             .map_err(|error| StoreError::Backend(format!("inspect peer sharing table: {error}")))?
         {

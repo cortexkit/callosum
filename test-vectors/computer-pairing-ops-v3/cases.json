@@ -672,6 +672,13 @@
               "release_build": false,
               "shares": [
                 {
+                  "enabled": false,
+                  "label": "Sign up for this computer's hub",
+                  "module": "ckbus",
+                  "needs_review": false,
+                  "share": "hub"
+                },
+                {
                   "enabled": true,
                   "label": "Use this computer's vault",
                   "module": "claustrum",
@@ -731,6 +738,13 @@
               "name": "af834b2357bae6ad7eccd35c0a050538",
               "release_build": false,
               "shares": [
+                {
+                  "enabled": false,
+                  "label": "Sign up for this computer's hub",
+                  "module": "ckbus",
+                  "needs_review": false,
+                  "share": "hub"
+                },
                 {
                   "enabled": true,
                   "label": "Use this computer's vault",
@@ -820,7 +834,22 @@
               "pairing": "granted_here",
               "platform": "linux",
               "release_build": false,
-              "shares": [],
+              "shares": [
+                {
+                  "enabled": true,
+                  "label": "Sign up for this computer's hub",
+                  "module": "ckbus",
+                  "needs_review": false,
+                  "share": "hub"
+                },
+                {
+                  "enabled": true,
+                  "label": "Use this computer's vault",
+                  "module": "claustrum",
+                  "needs_review": false,
+                  "share": "vault"
+                }
+              ],
               "since_unix_ms": 0,
               "subscriptions_live": 0,
               "trust": "verified",
@@ -874,7 +903,22 @@
               "pairing": "confirmed_both",
               "platform": "linux",
               "release_build": false,
-              "shares": [],
+              "shares": [
+                {
+                  "enabled": true,
+                  "label": "Sign up for this computer's hub",
+                  "module": "ckbus",
+                  "needs_review": false,
+                  "share": "hub"
+                },
+                {
+                  "enabled": true,
+                  "label": "Use this computer's vault",
+                  "module": "claustrum",
+                  "needs_review": false,
+                  "share": "vault"
+                }
+              ],
               "since_unix_ms": 0,
               "subscriptions_live": 0,
               "trust": "verified",
@@ -928,7 +972,22 @@
               "pairing": "confirmed_both",
               "platform": "linux",
               "release_build": false,
-              "shares": [],
+              "shares": [
+                {
+                  "enabled": true,
+                  "label": "Sign up for this computer's hub",
+                  "module": "ckbus",
+                  "needs_review": false,
+                  "share": "hub"
+                },
+                {
+                  "enabled": true,
+                  "label": "Use this computer's vault",
+                  "module": "claustrum",
+                  "needs_review": false,
+                  "share": "vault"
+                }
+              ],
               "since_unix_ms": 0,
               "subscriptions_live": 0,
               "trust": "verified",
@@ -941,7 +1000,22 @@
               "last_seen_unix_ms": null,
               "name": "fc19aa9fbfd2a861d1e58c290f4ccf06",
               "release_build": false,
-              "shares": [],
+              "shares": [
+                {
+                  "enabled": false,
+                  "label": "Sign up for this computer's hub",
+                  "module": "ckbus",
+                  "needs_review": false,
+                  "share": "hub"
+                },
+                {
+                  "enabled": false,
+                  "label": "Use this computer's vault",
+                  "module": "claustrum",
+                  "needs_review": false,
+                  "share": "vault"
+                }
+              ],
               "since_unix_ms": 0,
               "subscriptions_live": 0,
               "trust": "verified",

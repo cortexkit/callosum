@@ -50,6 +50,42 @@ pub(crate) fn declaration(operations: &[&str]) -> Value {
     json!({"shares":[{"id":"vault", "label":"Use this computer's vault", "operations":operations, "peer_classes":["computer"]}]})
 }
 
+pub(crate) fn hub_declaration(operations: &[&str]) -> Value {
+    json!({"shares":[{"id":"hub", "label":"Sign up for this computer's hub", "operations":operations, "peer_classes":["computer"]}]})
+}
+
+#[test]
+fn hub_automatic_approval_is_fixed_to_signup() {
+    let automatic = automatic_share("ckbus", "hub").unwrap();
+    let approval = automatic.approval();
+    let expected = BTreeSet::from(["ckbus.hub_leaf_issue".into()]);
+    assert_eq!(approval, Approval::Snapshot(expected.clone()));
+    assert_eq!(
+        operation_digest(&expected),
+        "299f6e57526e27dbabbb8dc72a9a3754270f882025202b62f4ea39152f1cc2b9"
+    );
+}
+
+#[test]
+fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
+    for (module, id) in [("claustrum", "vault"), ("ckbus", "hub")] {
+        let share = Share {
+            id: id.into(),
+            label: "Share".into(),
+            operations: BTreeSet::new(),
+            peer_classes: BTreeSet::from(["computer".into(), "phone".into(), "sim".into()]),
+        };
+        assert!(share.allows_class(module, "computer"));
+        assert!(!share.allows_class(module, "phone"));
+        assert!(!share.allows_class(module, "sim"));
+        assert_eq!(
+            share.effective_peer_classes(module),
+            BTreeSet::from(["computer".into()])
+        );
+        assert_eq!(share.effective_peer_classes("another"), share.peer_classes);
+    }
+}
+
 pub(crate) fn setup(peer: PublicKey) -> InventoryFixture {
     let fixture = InventoryFixture::new("sharing-switch", peer);
     let mut roster = RosterEntry::local(LocalTrust::Verified, 1);

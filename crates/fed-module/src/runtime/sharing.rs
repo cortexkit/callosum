@@ -35,7 +35,7 @@ fn grants(declarations: &BTreeMap<(String, String), Share>, approvals: &Approval
             let approved = approvals.get(&(module.clone(), id.clone()))?;
             Some(Grant {
                 module: module.clone(),
-                peer_classes: share.peer_classes.clone(),
+                peer_classes: share.effective_peer_classes(module),
                 operations: approved.effective_operations(share),
             })
         })
@@ -250,8 +250,8 @@ impl SharingRegistry {
         Ok(state
             .declarations
             .iter()
-            .filter(|(_, share)| {
-                class.is_some_and(|class| share.peer_classes.contains(class.as_str()))
+            .filter(|((module, _), share)| {
+                class.is_some_and(|class| share.allows_class(module, class.as_str()))
             })
             .filter_map(|((module, id), share)| {
                 let approved = approvals.get(&(module.clone(), id.clone()));
@@ -351,7 +351,7 @@ impl RendezvousRuntime {
             .filter(|share| {
                 roster
                     .device_class
-                    .is_some_and(|class| share.peer_classes.contains(class.as_str()))
+                    .is_some_and(|class| share.allows_class(module, class.as_str()))
             })
             .cloned()
             .ok_or_else(|| {
