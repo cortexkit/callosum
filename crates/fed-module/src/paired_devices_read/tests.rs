@@ -777,7 +777,7 @@ fn pairing_id_changes_on_repair_and_survives_reopen() {
 }
 
 #[test]
-fn cli_repair_clears_only_that_peers_other_switches_and_enables_vault() {
+fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares() {
     let fixture = Fixture::new();
     let peer = key(17);
     let other = key(18);
@@ -798,17 +798,26 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_vault() {
     let before = fixture.store.roster_ceremony_counter(peer).unwrap();
     fixture.pair(peer, Some(DeviceClass::Computer));
     assert_ne!(fixture.store.roster_ceremony_counter(peer).unwrap(), before);
+    // Re-pairing keeps only the two automatic shares, each with its own policy.
     let approvals = fixture.store.sharing_approvals(peer).unwrap();
     assert_eq!(
         approvals.len(),
-        1,
+        2,
         "other switches must not survive re-pairing"
     );
+    assert!(!approvals.contains_key(&("other".into(), "files".into())));
     assert_eq!(
         approvals[&("claustrum".into(), "vault".into())],
         crate::sharing::Approval::AllDeclared
     );
-    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 2);
+    assert_eq!(
+        approvals[&("ckbus".into(), "hub".into())],
+        crate::sharing::Approval::Snapshot(
+            ["ckbus.hub_leaf_issue".to_string()].into_iter().collect()
+        )
+    );
+    // The other computer keeps vault, hub and its own files switch.
+    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 3);
 }
 
 #[test]
