@@ -65,6 +65,14 @@ fn manifest(id: &str, declares: bool) -> ModuleManifest {
 pub(super) fn fixture() -> PathBuf {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let target = root.join("target/federated-scope-fixture");
+    // Several daemon suites run in parallel processes and each builds this
+    // example into the same target dir. Cargo replaces the example binary by
+    // unlinking and relinking it, so one suite could copy it in the instant
+    // another suite's rebuild had removed it. Holding one lock across the
+    // build and the copy closes that window.
+    std::fs::create_dir_all(&target).unwrap();
+    let lock = std::fs::File::create(target.join("build.lock")).unwrap();
+    lock.lock().unwrap();
     let status = Command::new(env!("CARGO"))
         .current_dir(&root)
         .args([
@@ -82,7 +90,9 @@ pub(super) fn fixture() -> PathBuf {
         .status()
         .unwrap();
     assert!(status.success(), "federated scope fixture must build");
-    ckdev_binary(target.join("debug/examples/federated_scope_fixture"))
+    let published = ckdev_binary(target.join("debug/examples/federated_scope_fixture"));
+    drop(lock);
+    published
 }
 
 async fn rig() -> (ServingPeerRig, PathBuf) {
