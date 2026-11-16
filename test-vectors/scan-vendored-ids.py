@@ -770,6 +770,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "cortexkit-cloud@35b818d (real PUT /v1/device/capabilities replies)",
         "source_path": "test-vectors/rdv-wire/capabilities-put-replies.json",
     },
+    "test-vectors/rdv-wire/hub-descriptor.jsonl": {
+        "sha256": "0fc296023c900764ac2d28e6b81ac193646924a08233636fe9c27b9a219b6a61",
+        "source_repo": "cortexkit-cloud (TypeScript-produced hub descriptor fixtures)",
+        "source_path": "workers/rendezvous/test/vectors/hub-descriptor.jsonl",
+    },
     "test-vectors/rdv-wire/device-approval-notices.jsonl": {
         "sha256": "b42af5617e6f3fdd0db4d1d5a7bb2e1544265be418a5af6e1119cd153dc30ecb",
         "source_repo": "callosum (production-generated device-approval notices, CLOUD design r3.2)",

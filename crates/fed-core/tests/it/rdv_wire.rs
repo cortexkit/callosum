@@ -10,16 +10,17 @@ use fed_core::{
         parse_epoch_push_jws, parse_json, parse_server_message, prove_enroll_context,
         prove_hello_context, prove_relay_context, verify_device_record,
         verify_device_record_for_account, verify_payload_signature, AccountSigningKeyPair,
-        Candidate, CandidateDisposition, CandidateKind, CandidateProvenance, CandidateRejectReason,
-        CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept, ConnectAccepted,
-        ConnectOffer, ConnectRequest, DecimalString, DeviceEpochCheck, DeviceJoined,
-        DeviceJoinedReceipt, DialPlan, EnrollChallengeRequest, EnrollPopContext, EnrollRequest,
-        EnrollmentResponse, EnvelopeVerificationError, Hello, HelloChallenge, HelloPopContext,
-        LocalTombstoneRecord, PipeSide, PipeToken, PrivateSubnet, PublicCandidate, Refusal,
-        RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot, RelayChallenge, RelayGrant,
-        RelayHello, RelayOpen, RelayPopContext, RelayReady, ResyncRequired, ServerMessage,
-        SessionCandidate, SessionWinner, SignedEnvelope, SignedPayload, Tombstone, TombstoneAck,
-        A4_TTL_MS, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES, MAX_RELAY_CANDIDATES,
+        AccountSigningKeyPin, Candidate, CandidateDisposition, CandidateKind, CandidateProvenance,
+        CandidateRejectReason, CandidateUpdate, ChallengeBody, ClientMessage, ConnectAccept,
+        ConnectAccepted, ConnectOffer, ConnectRequest, DecimalString, DeviceEpochCheck,
+        DeviceJoined, DeviceJoinedReceipt, DialPlan, EnrollChallengeRequest, EnrollPopContext,
+        EnrollRequest, EnrollmentResponse, EnvelopeVerificationError, Hello, HelloChallenge,
+        HelloPopContext, LocalTombstoneRecord, PipeSide, PipeToken, PrivateSubnet, PublicCandidate,
+        RawSignedEnvelope, Refusal, RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot,
+        RelayChallenge, RelayGrant, RelayHello, RelayOpen, RelayPopContext, RelayReady,
+        ResyncRequired, ServerMessage, SessionCandidate, SessionWinner, SignedEnvelope,
+        SignedPayload, Tombstone, TombstoneAck, A4_TTL_MS, MAX_LAN_CANDIDATES,
+        MAX_PUBLIC_CANDIDATES, MAX_RELAY_CANDIDATES,
     },
 };
 use serde::Deserialize;
@@ -685,6 +686,66 @@ fn rust_and_ts_signed_fixtures_verify() {
             verify_payload_signature(&pin, &fixture.key_id, &fixture.payload, &fixture.sig_hex)
                 .unwrap_or_else(|e| panic!("fixture {} failed verification: {e}", fixture.name));
         }
+    }
+}
+
+#[test]
+fn hub_descriptor_fixture_vectors_match_ordered_refusals() {
+    #[derive(Deserialize)]
+    struct HubDescriptorVector {
+        name: String,
+        account_signing_key: AccountSigningKeyPin,
+        reader_account_ulid: String,
+        now_ms: String,
+        envelope: Value,
+        expect: Value,
+    }
+
+    let fixtures = fs::read_to_string(vectors_dir().join("hub-descriptor.jsonl")).unwrap();
+    assert_eq!(
+        fixtures.lines().count(),
+        6,
+        "all hub descriptor cases must be present"
+    );
+    for line in fixtures.lines() {
+        let vector: HubDescriptorVector = serde_json::from_str(line).unwrap();
+        assert_eq!(vector.envelope["type"], "signed", "{}", vector.name);
+        let envelope: RawSignedEnvelope = serde_json::from_value(vector.envelope).unwrap();
+
+        // Use the same key-id and signature checks as RawSignedEnvelope::verify,
+        // but keep ck-bus-only payload checks here rather than in callosum's parser.
+        let actual = match verify_payload_signature(
+            &vector.account_signing_key,
+            &envelope.key_id,
+            &envelope.payload,
+            &envelope.sig_hex,
+        ) {
+            Err(EnvelopeVerificationError::AccountKeyMismatch { .. }) => {
+                json!({"refuse": "wrong_key"})
+            }
+            Err(EnvelopeVerificationError::BadSignature) => json!({"refuse": "bad_signature"}),
+            Err(error) => panic!("{}: unexpected envelope error: {error}", vector.name),
+            Ok(()) => {
+                if envelope.payload["type"] != "hub_descriptor" {
+                    json!({"refuse": "wrong_type"})
+                } else if envelope.payload["account_ulid"] != vector.reader_account_ulid {
+                    json!({"refuse": "wrong_account"})
+                } else {
+                    let now_ms: u64 = vector.now_ms.parse().unwrap();
+                    let exp_ms: u64 = envelope.payload["exp_ms"]
+                        .as_str()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if now_ms < exp_ms {
+                        json!("accept")
+                    } else {
+                        json!({"refuse": "expired"})
+                    }
+                }
+            }
+        };
+        assert_eq!(actual, vector.expect, "{}", vector.name);
     }
 }
 
