@@ -204,6 +204,44 @@
         (source, shutdown, task)
     }
     #[cfg(test)]
+    #[tokio::test]
+    async fn bus_seal_key_is_announced_with_vault_generation_and_not_found_is_silent() {
+        let vault = ScriptVault::default();
+        let source = Arc::new(VaultOwnKeyRecord::default());
+        let health = HealthState::default();
+        health.set_own_key_record_source(source.clone());
+        vault
+            .optional_keys
+            .lock()
+            .unwrap()
+            .insert("kem:bus-seal:1".into(), ("0011".into(), 17));
+        vault.full_read("abcd", 7);
+        source.refresh(&vault).await;
+        assert_eq!(
+            health.own_key_record(),
+            Some(
+                KeyRecord::new([
+                    (
+                        "msgsig_ed25519".into(),
+                        fed_core::frame::VersionedKey::new("abcd", 7)
+                    ),
+                    (
+                        "bus_seal_x25519".into(),
+                        fed_core::frame::VersionedKey::new("0011", 17)
+                    ),
+                ])
+                .unwrap()
+            )
+        );
+        vault.optional_keys.lock().unwrap().clear();
+        vault.full_read("abcd", 7);
+        source.refresh(&vault).await;
+        assert_eq!(health.own_key_record(), Some(record("abcd", 7)));
+        assert_eq!(*source.last_bus_seal_failure.lock().unwrap(), None);
+        assert!(vault.replies.lock().unwrap().is_empty());
+    }
+
+    #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn fleet_keys_follow_watch_refresh_and_absence_is_silent() {
         let vault = Arc::new(ScriptVault::default());

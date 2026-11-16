@@ -1941,7 +1941,7 @@ peer exposure list names it.
 | `fed.effect_status` | Any local caller (local effect-status consumers) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
-| `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum` | Never federated |
+| `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus` and `reserved:claustrum` | Never federated |
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
@@ -2007,7 +2007,9 @@ the opener as `reserved:claustrum`. That caller also receives `class`
 using the same class and opaque `<incarnation>:<ceremony counter>` pairing
 identity as `callosum.paired_devices_read`. These values and the key records
 come from the same store snapshot, so a re-pair cannot mix their identities.
-Other callers receive neither member. Other key kinds, including
+Other callers receive neither member. The NATS bus seal public key,
+`bus_seal_x25519`, is visible only to `reserved:ckbus` and `reserved:claustrum`
+and comes from the vault's `kem:bus-seal:1`. Other key kinds, including
 `msgsig_ed25519`, `fleet_record_ed25519` and unknown future kinds, retain their
 existing visibility for all local callers. The fleet epoch-wrap public key
 comes from the vault's `kem:fleet-epoch-wrap:1`; the fleet-record verification
@@ -2016,8 +2018,8 @@ its decimal-string `version` in hello. A key not yet minted is omitted, and
 omission never clears a key already stored for a peer.
 If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
 Generated responses and the not-ready refusal live in
-`test-vectors/peer-keys-v2/cases.json`; the original `peer-keys/` samples remain
-published unchanged.
+`test-vectors/peer-keys-v3/cases.json`; the `peer-keys/` and `peer-keys-v2/`
+samples remain published unchanged.
 
 ## Local pairing identity discovery: `callosum.paired_devices_read`
 

@@ -423,6 +423,7 @@ pub const MSGSIG_KIND: &str = "msgsig_ed25519";
 pub const VAULT_TRANSFER_KIND: &str = "vault_transfer_x25519";
 pub const FLEET_EPOCH_WRAP_KIND: &str = "fleet_epoch_wrap_x25519";
 pub const FLEET_RECORD_KIND: &str = "fleet_record_ed25519";
+pub const BUS_SEAL_KIND: &str = "bus_seal_x25519";
 
 /// How often this machine re-reads its own keys when a watch is unavailable.
 ///
@@ -451,6 +452,7 @@ pub struct VaultOwnKeyRecord {
     last_transfer_failure: std::sync::Mutex<Option<String>>,
     last_epoch_wrap_failure: std::sync::Mutex<Option<String>>,
     last_fleet_record_failure: std::sync::Mutex<Option<String>>,
+    last_bus_seal_failure: std::sync::Mutex<Option<String>>,
     /// The sessions told when the record changes, so a peer learns of the
     /// change without waiting for its next ordinary reconnect.
     sessions: Arc<OwnRecordSessions>,

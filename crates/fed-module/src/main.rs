@@ -2193,10 +2193,15 @@ fn handle_local_peer_keys_read(
 /// its own version. A field is omitted when the
 /// accessor serves none for that peer, never sent empty.
 fn peer_keys_response(peers: &[PeerKeys], caller: Option<&subc_protocol::Principal>) -> Value {
-    const VAULT_ONLY_KINDS: &[&str] = &[
-        fed_module::runtime::VAULT_TRANSFER_KIND,
-        fed_module::runtime::FLEET_EPOCH_WRAP_KIND,
+    const RESTRICTED_KINDS: &[(&str, &[&str])] = &[
+        (fed_module::runtime::VAULT_TRANSFER_KIND, &["claustrum"]),
+        (fed_module::runtime::FLEET_EPOCH_WRAP_KIND, &["claustrum"]),
+        (fed_module::runtime::BUS_SEAL_KIND, &["ckbus", "claustrum"]),
     ];
+    let reserved_module = match caller {
+        Some(subc_protocol::Principal::Reserved { module_id }) => Some(module_id.as_str()),
+        _ => None,
+    };
     let vault = matches!(caller, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "claustrum");
     let peers: Vec<Value> = peers
         .iter()
@@ -2212,12 +2217,14 @@ fn peer_keys_response(peers: &[PeerKeys], caller: Option<&subc_protocol::Princip
             }
             if let Some(record) = &peer.key_record {
                 let mut record = record.to_wire();
-                if !vault {
+                {
                     let keys = record["keys"]
                         .as_object_mut()
                         .expect("key record keys are an object");
-                    for kind in VAULT_ONLY_KINDS {
-                        keys.remove(*kind);
+                    for (kind, allowed) in RESTRICTED_KINDS {
+                        if !reserved_module.is_some_and(|module| allowed.contains(&module)) {
+                            keys.remove(*kind);
+                        }
                     }
                 }
                 if record["keys"]
@@ -3910,6 +3917,9 @@ mod tests {
                 module_id: "callosum".into(),
             }),
             Some(subc_protocol::Principal::Reserved {
+                module_id: "ckbus".into(),
+            }),
+            Some(subc_protocol::Principal::Reserved {
                 module_id: "claustrum".into(),
             }),
         ] {
@@ -3937,6 +3947,76 @@ mod tests {
             assert!(peer_keys_response(&only_vault_key, None)["peers"][0]
                 .get("key_record")
                 .is_none());
+        }
+    }
+
+    #[test]
+    fn bus_seal_peer_keys_are_visible_only_to_ckbus_and_claustrum() {
+        use fed_core::frame::{KeyRecord, VersionedKey};
+        use subc_protocol::Principal;
+        let peers = [PeerKeys {
+            public_key: DeviceKeypair::generate().unwrap().public(),
+            device_class: Some(fed_module::roster::DeviceClass::Computer),
+            pairing_id: "test-incarnation:1".into(),
+            machine_id: None,
+            registry_platform: None,
+            key_record: Some(
+                KeyRecord::new([("bus_seal_x25519".into(), VersionedKey::new("aa01", 17))])
+                    .unwrap(),
+            ),
+        }];
+        for (caller, sees_bus, sees_pairing) in [
+            (None, false, false),
+            (Some(Principal::Direct), false, false),
+            (Some(Principal::Unverified), false, false),
+            (
+                Some(Principal::Reserved {
+                    module_id: "occipital".into(),
+                }),
+                false,
+                false,
+            ),
+            (
+                Some(Principal::Reserved {
+                    module_id: "callosum".into(),
+                }),
+                false,
+                false,
+            ),
+            (
+                Some(Principal::Reserved {
+                    module_id: "reserved:ckbus".into(),
+                }),
+                false,
+                false,
+            ),
+            (
+                Some(Principal::Reserved {
+                    module_id: "ckbus".into(),
+                }),
+                true,
+                false,
+            ),
+            (
+                Some(Principal::Reserved {
+                    module_id: "claustrum".into(),
+                }),
+                true,
+                true,
+            ),
+        ] {
+            let response = peer_keys_response(&peers, caller.as_ref());
+            let mut expected = json!({"fingerprint": peers[0].public_key.fingerprint()});
+            if sees_bus {
+                expected["key_record"] = json!({"keys": {
+                    "bus_seal_x25519": {"pub": "aa01", "version": "17"},
+                }});
+            }
+            if sees_pairing {
+                expected["class"] = json!("computer");
+                expected["pairing_id"] = json!("test-incarnation:1");
+            }
+            assert_eq!(response, json!({"peers": [expected]}), "{caller:?}");
         }
     }
 

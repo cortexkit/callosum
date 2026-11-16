@@ -1122,6 +1122,7 @@ mod relay_manager_progress {
                     crate::subc::FLEET_RECORD_CREDENTIAL_ID => {
                         self.fleet_record.lock().unwrap().clone()
                     }
+                    crate::subc::BUS_SEAL_CREDENTIAL_ID => None,
                     other => panic!("unexpected credential {other}"),
                 };
                 let result = match (request["method"].as_str().unwrap(), key) {

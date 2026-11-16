@@ -52,6 +52,11 @@ impl VaultOwnKeyRecord {
                 crate::subc::FLEET_RECORD_CREDENTIAL_ID,
                 &self.last_fleet_record_failure,
             ),
+            (
+                BUS_SEAL_KIND,
+                crate::subc::BUS_SEAL_CREDENTIAL_ID,
+                &self.last_bus_seal_failure,
+            ),
         ] {
             if let Some(entry) = self
                 .read_optional_key(vault, kind, credential_id, last_failure)

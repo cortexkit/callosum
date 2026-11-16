@@ -12,6 +12,9 @@ fn cases() -> Vec<Value> {
     let non_vault = subc_protocol::Principal::Reserved {
         module_id: "occipital".into(),
     };
+    let ckbus = subc_protocol::Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
     let peer = PeerKeys {
         public_key: PublicKey::from_hex(
             "0101010101010101010101010101010101010101010101010101010101010101",
@@ -60,6 +63,18 @@ fn cases() -> Vec<Value> {
         ),
         ..peer.clone()
     };
+    let mut bus_keys = fleet_peer.key_record.as_ref().unwrap().keys().clone();
+    bus_keys.insert("bus_seal_x25519".into(), VersionedKey::new("ff06", 17));
+    let bus_peer = PeerKeys {
+        key_record: Some(KeyRecord::new(bus_keys).unwrap()),
+        ..fleet_peer.clone()
+    };
+    let only_bus = PeerKeys {
+        key_record: Some(
+            KeyRecord::new([("bus_seal_x25519".into(), VersionedKey::new("ff06", 17))]).unwrap(),
+        ),
+        ..peer.clone()
+    };
     let request = json!({"method": PEER_KEYS_READ_OPERATION, "params": {}});
     let mut cases = Vec::new();
     for (name, peers, caller, caller_name) in [
@@ -97,6 +112,30 @@ fn cases() -> Vec<Value> {
         (
             "non_vault_sees_only_verification_keys",
             vec![fleet_peer],
+            &non_vault,
+            "reserved:occipital",
+        ),
+        (
+            "vault_sees_bus_and_fleet_keys",
+            vec![bus_peer.clone()],
+            &vault,
+            "reserved:claustrum",
+        ),
+        (
+            "ckbus_sees_bus_and_verification_keys",
+            vec![bus_peer.clone()],
+            &ckbus,
+            "reserved:ckbus",
+        ),
+        (
+            "other_caller_filters_bus_and_vault_keys",
+            vec![bus_peer],
+            &non_vault,
+            "reserved:occipital",
+        ),
+        (
+            "other_caller_omits_bus_only_record",
+            vec![only_bus],
             &non_vault,
             "reserved:occipital",
         ),
@@ -157,17 +196,38 @@ fn non_vault_replies_match_published_v1_bytes() {
 }
 
 #[test]
+fn existing_replies_match_published_v2_bytes() {
+    let legacy: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/peer-keys-v2/cases.json"
+    ))
+    .unwrap();
+    let generated = cases();
+    for published in legacy["cases"].as_array().unwrap() {
+        let case = generated
+            .iter()
+            .find(|case| case["name"] == published["name"])
+            .expect("every published case must remain covered");
+        assert_eq!(
+            serde_json::to_vec(&case["reply"]).unwrap(),
+            serde_json::to_vec(&published["reply"]).unwrap(),
+            "{}",
+            published["name"],
+        );
+    }
+}
+
+#[test]
 fn vectors_match_production() {
     let generated = format!(
         "{}\n",
-        serde_json::to_string_pretty(&json!({"version": 2, "cases": cases()})).unwrap()
+        serde_json::to_string_pretty(&json!({"version": 3, "cases": cases()})).unwrap()
     );
     let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/peer-keys-v2/cases.json");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/peer-keys-v3/cases.json");
     if std::env::var_os("UPDATE_PEER_KEYS_VECTORS").is_some() {
         std::fs::write(&path, &generated).unwrap();
         println!("{generated}");
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), generated,
-        "regenerate with UPDATE_PEER_KEYS_VECTORS=1 cargo test -p fed-module --bin ck-callosum peer_keys_vectors_tests::vectors_match_production -- --exact --nocapture");
+        "regenerate with UPDATE_PEER_KEYS_VECTORS=1 cargo test --locked -p fed-module --bin ck-callosum peer_keys_vectors_tests::vectors_match_production -- --exact --nocapture");
 }
