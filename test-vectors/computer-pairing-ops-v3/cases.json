@@ -144,6 +144,7 @@
               "tunnel": "closed:not_running"
             }
           ],
+          "hub": null,
           "self": {
             "account_name": "This Mac",
             "expose_profiles": [
@@ -684,6 +685,7 @@
               "tunnel": "closed:not_running"
             }
           ],
+          "hub": null,
           "self": {
             "account_name": null,
             "expose_profiles": [
@@ -743,6 +745,7 @@
               "tunnel": "closed:not_running"
             }
           ],
+          "hub": null,
           "self": {
             "account_name": null,
             "expose_profiles": [
@@ -824,6 +827,7 @@
               "tunnel": "closed:not_running"
             }
           ],
+          "hub": null,
           "self": {
             "account_name": null,
             "expose_profiles": [
@@ -877,6 +881,7 @@
               "tunnel": "closed:not_running"
             }
           ],
+          "hub": null,
           "self": {
             "account_name": null,
             "expose_profiles": [
@@ -943,6 +948,7 @@
               "tunnel": "closed:not_running"
             }
           ],
+          "hub": null,
           "self": {
             "account_name": null,
             "expose_profiles": [

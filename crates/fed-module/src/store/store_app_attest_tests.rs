@@ -56,6 +56,8 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_row_count;
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_reserved_bytes;
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_settled_bytes;
+             DROP TABLE hub;
+             DROP TABLE device_removed_outbox;
              DELETE FROM sqlite_sequence WHERE name = 'cpair_windows';
              DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 52;"
         )?;

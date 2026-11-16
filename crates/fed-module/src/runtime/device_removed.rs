@@ -37,7 +37,7 @@ impl RemovalPublisher for LocalBus {
             let receipt = self.bus.as_ref().unwrap()
                 .publish_event("device_removed", 1, None, &msg_id, body)
                 .await.map_err(|error| error.to_string())?;
-            tracing::debug!(target: "callosum", duplicate = receipt.duplicate(), "device removal acknowledged by local bus");
+            tracing::debug!(target: "runtime", duplicate = receipt.duplicate(), "device removal acknowledged by local bus");
             Ok(())
         }).await.unwrap_or_else(|_| Err("local bus publish timed out".into()));
         if result.is_err() {
@@ -128,7 +128,7 @@ pub(crate) async fn run(
             }
             Err(error) => {
                 if !warned {
-                    tracing::warn!(target: "callosum", "device removal bus delivery unavailable; retaining outbox and retrying: {error}");
+                    tracing::warn!(target: "runtime", "device removal bus delivery unavailable; retaining outbox and retrying: {error}");
                     warned = true;
                 }
                 let delay = backoff;

@@ -1245,9 +1245,12 @@ async fn vectors_match_production() {
         )),
         "98a4f20c00b6f47283f8e3482b7229b0b408f5cffdaa1131d7068d4f19150035"
     );
+    // Pins this version's inventory bodies. It moved once, in
+    // computer-pairing-ops-v3.1, when devices_read/devices_watch gained the
+    // additive `hub` member; a change here must be such a deliberate wire change.
     assert_eq!(
         hex::encode(Sha256::digest(serde_json::to_vec(&cases[..34]).unwrap())),
-        "8e78d46aa430f75415432a24db8076145a02023468472c785416a8d875667f09"
+        "9e12f8cd78676206e615dc6041f346707103d3624c691c0cfe07d996abaee566"
     );
     assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9 + 3);
     // Published cases never change: the ten published through
