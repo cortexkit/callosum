@@ -21,8 +21,9 @@ impl SessionPreparation {
     /// This machine's hello identity fields toward this peer: its machine id
     /// when the daemon supplied one, the version it holds of each of the
     /// peer's kinds (read through the one accessor), and its own keys, less
-    /// each kind this peer has echoed at a version above the one served (N1
-    /// design §3.3). Only a computer peer receives the key maps.
+    /// each kind this peer has echoed at a version above the one served, since
+    /// that peer already holds a newer key than this vault can produce. Only a
+    /// computer peer receives the key maps.
     pub(super) async fn local_announcement(
         &self,
     ) -> Result<HelloAnnouncement, crate::blocking::BlockingTaskFailed> {
