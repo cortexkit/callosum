@@ -1389,8 +1389,8 @@ whose `expose_profile` names it.
 
 Pairing or re-pairing a computer turns on the automatic shares `claustrum/vault`
 and `ckbus/hub` in the same store transaction as its verified roster grant.
-For ck-bus federation, the maintainer chose automatic hub sign-up at computer pairing, not
-automatic access to other hub operations: approval is limited to
+For ck-bus federation, computer pairing turns on hub sign-up automatically,
+but not access to other hub operations: approval is limited to
 `ckbus.hub_leaf_issue`. Pairing already carries the operator's approval,
 so these defaults need no separate Touch ID confirmation. Phone, simulator and
 unknown-class pairing do not enable them, nor does a later class edit. No other
