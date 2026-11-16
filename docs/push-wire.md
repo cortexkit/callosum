@@ -2053,8 +2053,11 @@ unpair is reflected on the next call. No result is cached.
 local unpair only removes a device from `devices`; it does not create an account
 tombstone. The tombstone list is independent of device class, pairing eligibility
 and presence in the roster. It includes one entry for every public key the
-store's admission predicate currently considers tombstoned, excluding keys whose
-removal was superseded by a later authoritative re-enrollment. Roster eligibility
+store's admission predicate currently considers tombstoned. A key drops out
+once a rendezvous-signed re-enrollment (`docs/rdv-wire.md`) raises the key's
+supersession watermark above the highest supersession generation among its
+tombstones; a key with a tombstone that has no supersession generation never
+drops out. Roster eligibility
 and account tombstones are read from the same fresh store snapshot.
 
 `removal_id` is built only from immutable tombstone payload fields:
