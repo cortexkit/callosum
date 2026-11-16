@@ -1465,6 +1465,7 @@ async fn ckbus_inventory_omits_pairing_and_shares_even_without_catalog() {
 #[test]
 fn device_removed_outbox_commits_atomically_with_known_computer_tombstone() {
     let fixture = Fixture::new();
+    let mut changes = fixture.store.management_signals.device_removed_changes();
     let peer = key(1);
     fixture.pair(peer, Some(DeviceClass::Computer));
     let conn = rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
@@ -1474,10 +1475,19 @@ fn device_removed_outbox_commits_atomically_with_known_computer_tombstone() {
     assert!(fixture.store.rdv_tombstones(peer).unwrap().is_empty());
     assert!(!fixture.store.rdv_is_tombstoned(peer).unwrap());
     assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+    assert!(
+        !changes.has_changed().unwrap(),
+        "a rolled-back insert must not wake the publisher"
+    );
     conn.execute_batch("DROP TRIGGER fail_removed_outbox")
         .unwrap();
     let before = fixture.store.durable_transaction_commit_count();
     fixture.store.rdv_append_tombstone(&record).unwrap();
+    assert!(
+        changes.has_changed().unwrap(),
+        "a committed outbox insert must wake the publisher"
+    );
+    changes.borrow_and_update();
     assert_eq!(fixture.store.durable_transaction_commit_count(), before + 1);
     assert!(fixture.store.rdv_is_tombstoned(peer).unwrap());
     let event = PairedTombstone::from_record(peer, &record);
@@ -1486,6 +1496,10 @@ fn device_removed_outbox_commits_atomically_with_known_computer_tombstone() {
         vec![event.clone()]
     );
     fixture.store.rdv_append_tombstone(&record).unwrap();
+    assert!(
+        !changes.has_changed().unwrap(),
+        "a replay must not wake the publisher"
+    );
     assert_eq!(fixture.store.durable_transaction_commit_count(), before + 1);
     assert_eq!(
         fixture.store.device_removed_outbox().unwrap(),
@@ -1725,4 +1739,67 @@ fn device_removed_event_vectors_match_production() {
             );
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn device_removed_commit_wakes_publisher_before_backstop() {
+    use crate::runtime::device_removed::{run, RemovalPublisher};
+    struct Bus {
+        published: tokio::sync::mpsc::UnboundedSender<(PairedTombstone, tokio::time::Instant)>,
+        first_release: Arc<tokio::sync::Notify>,
+        first: bool,
+    }
+    #[async_trait::async_trait]
+    impl RemovalPublisher for Bus {
+        async fn publish(&mut self, event: &PairedTombstone) -> Result<(), String> {
+            self.published
+                .send((event.clone(), tokio::time::Instant::now()))
+                .unwrap();
+            if self.first {
+                self.first = false;
+                self.first_release.notified().await;
+            }
+            Ok(())
+        }
+    }
+    let fixture = Fixture::new();
+    fixture.pair(key(1), Some(DeviceClass::Computer));
+    fixture.pair(key(2), Some(DeviceClass::Computer));
+    fixture
+        .store
+        .rdv_append_tombstone(&tombstone(key(1), 1, None, 100))
+        .unwrap();
+    let (published, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(run(
+        Arc::clone(&fixture.store),
+        Bus {
+            published,
+            first_release: Arc::clone(&first_release),
+            first: true,
+        },
+        shutdown.clone(),
+    ));
+    let (first, started) = tokio::time::timeout(Duration::from_secs(30), receive.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.fingerprint, key(1).fingerprint());
+    // The first page has already been read. Commit during its publish so the
+    // second row needs a revision wake, not the initial scan or a full page.
+    let record = tombstone(key(2), 2, None, 200);
+    fixture.store.rdv_append_tombstone(&record).unwrap();
+    first_release.notify_one();
+    let second = tokio::time::timeout(Duration::from_secs(30), receive.recv()).await;
+    shutdown.cancel();
+    task.await.unwrap();
+    let (second, published_at) = second
+        .expect("commit must wake before the 60 s backstop")
+        .unwrap();
+    assert_eq!(second, PairedTombstone::from_record(key(2), &record));
+    assert_eq!(
+        published_at, started,
+        "a commit wake must not advance the paused clock"
+    );
 }

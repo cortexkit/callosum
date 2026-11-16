@@ -22,6 +22,7 @@ const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
 pub struct Signals {
     candidates: watch::Sender<u64>,
     approvals: watch::Sender<u64>,
+    device_removed: watch::Sender<u64>,
 }
 impl Signals {
     pub fn pairing_changed(&self) {
@@ -37,6 +38,13 @@ impl Signals {
     pub(crate) fn approvals_changed(&self) {
         self.approvals
             .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn device_removed_changed(&self) {
+        self.device_removed
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn device_removed_changes(&self) -> watch::Receiver<u64> {
+        self.device_removed.subscribe()
     }
 }
 

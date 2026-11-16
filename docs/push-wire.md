@@ -2146,7 +2146,8 @@ roster after its tombstone adds no event; removal is about computers already
 known locally. Local unpairing produces no event. A superseded ban followed
 by a new ban emits the new selected identity.
 
-The background publisher drains at startup and polls for later facts. It
+The background publisher drains at startup and wakes on committed outbox
+inserts. A 60 s backstop also picks up inserts from another process. It
 obtains its local credential through `cortexkit-bus-client` and ck-bus, never
 receiving a seed. It deletes a row only after the bus acknowledges the publish.
 An outage leaves the row intact, logs once, and retries with delays of 1 s,

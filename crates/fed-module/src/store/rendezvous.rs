@@ -1282,7 +1282,7 @@ impl FedStore {
         }
 
         let created_ms = now_unix_ms();
-        let outcome = with_maybe_write_transaction(self, |tx| {
+        let (outcome, outbox_inserted) = with_maybe_write_transaction(self, |tx| {
             self.insert_tombstone_tx(
                 tx,
                 record,
@@ -1291,6 +1291,9 @@ impl FedStore {
                 created_ms,
             )
         })?;
+        if outbox_inserted {
+            self.management_signals.device_removed_changed();
+        }
         self.management_signals.pairing_changed();
         Ok(outcome)
     }
@@ -1298,6 +1301,8 @@ impl FedStore {
     /// The write-transaction half of [`Self::rdv_append_tombstone_classified`].
     /// The returned flag says whether the transaction must commit; it is false
     /// when a row was already stored and nothing was written.
+    /// The value also carries whether the outbox gained a row, so its revision
+    /// can be signalled only after the transaction has committed.
     pub(super) fn insert_tombstone_tx(
         &self,
         tx: &rusqlite::Transaction<'_>,
@@ -1305,13 +1310,13 @@ impl FedStore {
         record_json: &str,
         supersession_generation: Option<u64>,
         created_ms: u64,
-    ) -> rusqlite::Result<(TombstoneAppend, bool)> {
+    ) -> rusqlite::Result<((TombstoneAppend, bool), bool)> {
         // Re-check inside the write lock: another writer may have stored this
         // public-key generation since the fast path looked. Both checks go
         // through one helper, so a conflict is classified the same way
         // whichever of them finds it.
         if let Some(outcome) = stored_tombstone_outcome(tx, record)? {
-            return Ok((outcome, false));
+            return Ok(((outcome, false), false));
         }
         let known_computer: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1 AND device_class = 'computer')",
@@ -1345,6 +1350,7 @@ impl FedStore {
         self.fault_hooks
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
+        let mut outbox_inserted = false;
         if known_computer {
             if let Some(current) = current_account_tombstone_conn(tx, &record.x25519_pubkey_hex)? {
                 let key = PublicKey::from_hex(&record.x25519_pubkey_hex)
@@ -1357,10 +1363,10 @@ impl FedStore {
                 // selected identity when it changes so they converge on the
                 // same final message id; non-selected history adds no noise.
                 if previous.as_ref() != Some(&event) {
-                    tx.execute(
+                    outbox_inserted = tx.execute(
                         "INSERT OR IGNORE INTO device_removed_outbox (fingerprint, removal_id) VALUES (?1, ?2)",
                         rusqlite::params![event.fingerprint, event.removal_id],
-                    )?;
+                    )? != 0;
                 }
             }
         }
@@ -1368,7 +1374,7 @@ impl FedStore {
             "DELETE FROM rdv_registry_approval_keys WHERE peer_pubkey_hex = ?1",
             [&record.x25519_pubkey_hex],
         )?;
-        Ok((TombstoneAppend::Stored, true))
+        Ok(((TombstoneAppend::Stored, outbox_inserted), true))
     }
 
     pub(crate) fn device_removed_outbox(

@@ -100,9 +100,13 @@ pub(crate) async fn run(
     mut publisher: impl RemovalPublisher,
     shutdown: CancellationToken,
 ) {
+    let mut changes = store.management_signals.device_removed_changes();
     let mut backoff = Duration::from_secs(1);
     let mut warned = false;
     loop {
+        // Mark revisions before reading so a commit during the drain remains
+        // unseen and wakes the next read instead of waiting for the backstop.
+        changes.borrow_and_update();
         let result = tokio::select! {
             biased;
             () = shutdown.cancelled() => return,
@@ -112,10 +116,15 @@ pub(crate) async fn run(
             Ok(count) => {
                 backoff = Duration::from_secs(1);
                 if count == 64 {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(1)
+                    continue;
                 }
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    _ = changes.changed() => {},
+                    // Another process cannot bump this store handle's revision.
+                    () = tokio::time::sleep(Duration::from_secs(60)) => {},
+                }
+                continue;
             }
             Err(error) => {
                 if !warned {

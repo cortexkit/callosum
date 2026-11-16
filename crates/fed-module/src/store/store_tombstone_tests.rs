@@ -132,6 +132,13 @@ fn write_transaction_recheck_classifies_like_the_fast_path() {
         with_maybe_write_transaction(&store, |tx| {
             store.insert_tombstone_tx(tx, record, &record_json, Some(7), 1)
         })
+        .map(|(outcome, outbox_inserted)| {
+            assert!(
+                !outbox_inserted,
+                "a replay or conflict must not enqueue a removal"
+            );
+            outcome
+        })
     };
     let commits = store.durable_transaction_commit_count();
     assert_eq!(
