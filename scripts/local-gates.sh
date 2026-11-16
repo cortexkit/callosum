@@ -18,6 +18,7 @@ if [[ "${CALLOSUM_IN_JOB:-}" != 1 && "${CALLOSUM_LOCAL:-}" == 1 ]]; then
 fi
 source scripts/lib/gates.sh
 init_gates || exit 1
+run_gate file-size bash scripts/check-file-size.sh || :
 
 # Scanners do not compile Rust, so they can overlap the single cargo lane.
 run_scans &
