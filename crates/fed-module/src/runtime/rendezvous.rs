@@ -1251,6 +1251,7 @@ impl RendezvousRuntime {
         self.peers.lock().unwrap_or_else(|p| p.into_inner()).insert(
             peer.public_key,
             RendezvousPeerEntry {
+                hub_live_candidates: Vec::new(),
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
@@ -1635,7 +1636,7 @@ impl RendezvousRuntime {
                 .sum();
             own["watch_ops_offered"] = serde_json::json!(count);
         }
-        Ok(serde_json::json!({"devices": devices, "self": own}))
+        Ok(serde_json::json!({"devices": devices, "self": own, "hub": self.hub_read()?["hub"]}))
     }
 
     /// Cancelled when the process starts shutting down, so a long-held local
@@ -2540,6 +2541,7 @@ impl RendezvousRuntime {
                 .iter_mut()
                 .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
                 .map(|(pubkey, entry)| {
+                    entry.hub_live_candidates.clear();
                     if entry.origin == PeerOrigin::RendezvousDiscovered {
                         entry.withdrawing = true;
                     }
@@ -2573,8 +2575,18 @@ impl RendezvousRuntime {
             .peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| entry.control.clone());
+            .get_mut(&pubkey)
+            .map(|entry| {
+                entry.hub_live_candidates = candidates
+                    .iter()
+                    .cloned()
+                    .map(|candidate| LiveOffer {
+                        candidate,
+                        received_at: tokio::time::Instant::now(),
+                    })
+                    .collect();
+                entry.control.clone()
+            });
         if let Some(control) = control {
             #[cfg(test)]
             self.live_candidate_applications

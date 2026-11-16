@@ -775,6 +775,9 @@ struct RendezvousPeerEntry {
     origin: PeerOrigin,
     withdrawing: bool,
     retired: CancellationToken,
+    /// Advisory live addresses also served to local hub consumers. Dialing
+    /// remains owned by the peer's connection manager.
+    hub_live_candidates: Vec<LiveOffer>,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.
@@ -2294,6 +2297,11 @@ use dial::*;
 mod health;
 use health::*;
 
+mod hub;
+pub use hub::spawn_hub_pin_refresh;
+#[cfg(test)]
+pub(crate) use hub::{read_hub_identity, refresh_hub_identity, run_hub_pin_refresh_with_idle};
+
 mod listener;
 pub(crate) use listener::inspect_listener_stream;
 pub use listener::run_listener;
@@ -2369,6 +2377,7 @@ source_files!(
         "runtime/cpair_dial.rs",
         "runtime/dial.rs",
         "runtime/health.rs",
+        "runtime/hub.rs",
         "runtime/listener.rs",
         "runtime/own_key.rs",
         "runtime/peer_link.rs",
@@ -2397,6 +2406,7 @@ source_files!(
         "runtime/health_keyed_tests.rs",
         "runtime/join_error_tests.rs",
         "runtime/n1_identity_tests_01_tests.rs",
+        "runtime/hub_announcement_tests.rs",
         "runtime/own_key_watch_tests_01_tests.rs",
         "runtime/peer_dial_liveness_tests.rs",
         "runtime/peer_key_reads_tests.rs",

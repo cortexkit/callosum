@@ -79,6 +79,7 @@ fn announcing(record: Option<KeyRecord>) -> HelloAnnouncement {
         machine_id: None,
         key_record: record,
         key_record_seen: None,
+        hub: None,
     }
 }
 
@@ -163,6 +164,7 @@ impl VerifiedPeer {
 fn applied(outcomes: &[(&str, KeyOutcome)]) -> SessionFactsOutcome {
     SessionFactsOutcome::Applied {
         name_conflict: None,
+        hub_changed: false,
         keys: outcomes
             .iter()
             .map(|(kind, outcome)| (kind.to_string(), *outcome))
@@ -436,6 +438,7 @@ fn withheld_name_survives_a_dropped_key() {
         machine_id: Some("11111111111111111111111111111111".to_string()),
         key_record: Some(record(&[(SEAL, SEAL_A, 3)])),
         key_record_seen: None,
+        hub: None,
     };
     assert_eq!(
         store
@@ -446,6 +449,7 @@ fn withheld_name_survives_a_dropped_key() {
                 bound: bound.as_str().to_string(),
                 announced: "11111111111111111111111111111111".to_string(),
             }),
+            hub_changed: false,
             keys: [(SEAL.to_string(), KeyOutcome::Stored)]
                 .into_iter()
                 .collect(),
@@ -650,6 +654,7 @@ fn t13_non_verified_peers_get_nothing_stored_or_served() {
                     machine_id: Some("0123456789abcdef0123456789abcdef".to_string()),
                     key_record: Some(record(&[(SEAL, SEAL_A, 1)])),
                     key_record_seen: None,
+                    hub: None,
                 },
                 now_ms(),
             )

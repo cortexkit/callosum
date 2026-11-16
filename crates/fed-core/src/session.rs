@@ -284,6 +284,9 @@ impl HelloParams {
         if let Some(seen) = &announce.key_record_seen {
             hello["key_record_seen"] = seen.to_wire();
         }
+        if let Some(hub) = &announce.hub {
+            hello["hub"] = hub.to_wire();
+        }
         serde_json::to_vec(&hello).expect("hello serialization cannot fail")
     }
 }
@@ -7242,6 +7245,58 @@ mod tests {
         "ab".repeat(chars / 2) + if chars % 2 == 1 { "a" } else { "" }
     }
 
+    #[tokio::test]
+    async fn hello_hub_strict_fields_receive_limits_unsupported() {
+        let hub = serde_json::json!({"choice": {"kind": "computer",
+            "fingerprint": "11".repeat(16), "generation": "3", "set_by": "22".repeat(16)},
+            "pin": {"spki_sha256": "ab".repeat(32), "leaf_port": 7422}});
+        let received = accepted("hub", hub.clone()).await;
+        assert_eq!(received.hub.unwrap().to_wire(), hub);
+        for generation in [
+            serde_json::json!("00"),
+            serde_json::json!(3),
+            serde_json::json!("9223372036854775808"),
+            serde_json::json!("-1"),
+        ] {
+            let mut bad = hub.clone();
+            bad["choice"]["generation"] = generation;
+            assert_refused("hub", bad).await;
+        }
+        for (field, value) in [
+            ("fingerprint", serde_json::json!("AB".repeat(16))),
+            ("set_by", serde_json::json!("bad")),
+            ("kind", serde_json::json!("peer")),
+            ("extra", serde_json::json!(true)),
+        ] {
+            let mut bad = hub.clone();
+            bad["choice"][field] = value;
+            assert_refused("hub", bad).await;
+        }
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({"choice": {}}),
+        ] {
+            assert_refused("hub", value).await;
+        }
+        for port in [
+            serde_json::json!(0),
+            serde_json::json!(65536),
+            serde_json::json!("7422"),
+        ] {
+            let mut bad = hub.clone();
+            bad["pin"]["leaf_port"] = port;
+            assert_refused("hub", bad).await;
+        }
+        for kind in ["none", "hosted"] {
+            let value = serde_json::json!({"choice": {"kind": kind, "generation": "0", "set_by": "11".repeat(16)}});
+            assert_eq!(
+                accepted("hub", value.clone()).await.hub.unwrap().to_wire(),
+                value
+            );
+        }
+    }
+
     /// One r6.6 entry: `{"pub": ..., "version": ...}`.
     fn entry(public: &str, version: &str) -> serde_json::Value {
         serde_json::json!({"pub": public, "version": version})
@@ -7637,6 +7692,7 @@ mod tests {
                     machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
                     key_record: Some(vector_record()),
                     key_record_seen: Some(vector_seen()),
+                    hub: None,
                 },
             ),
             (

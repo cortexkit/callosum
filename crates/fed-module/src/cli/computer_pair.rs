@@ -431,6 +431,14 @@ pub(crate) async fn set_share(
         .await
         .map_err(ops_error)?;
     let devices = inventory["devices"].as_array().cloned().unwrap_or_default();
+    let device = resolve_paired_device(&devices, wanted)?;
+    ops.call("callosum.sharing_set", serde_json::json!({
+        "fingerprint": device["fingerprint"], "module": module, "share": share, "enabled": enabled
+    })).await.map_err(ops_error)?;
+    Ok(())
+}
+
+fn resolve_paired_device<'a>(devices: &'a [Value], wanted: &str) -> Result<&'a Value, CliError> {
     // A name can itself look like another peer's fingerprint. Resolve the
     // stable identifier first so a mutable name cannot shadow it.
     let fingerprint_match = devices
@@ -470,10 +478,85 @@ pub(crate) async fn set_share(
             }
         }
     };
-    ops.call("callosum.sharing_set", serde_json::json!({
-        "fingerprint": device["fingerprint"], "module": module, "share": share, "enabled": enabled
-    })).await.map_err(ops_error)?;
-    Ok(())
+    Ok(device)
+}
+
+pub(crate) async fn hub_command(
+    ops: &impl PairOps,
+    action: &str,
+    wanted: Option<&str>,
+) -> Result<Value, CliError> {
+    let params = match (action, wanted) {
+        ("show", None) => {
+            let inventory = ops
+                .call("callosum.devices_read", serde_json::json!({}))
+                .await
+                .map_err(ops_error)?;
+            return Ok(serde_json::json!({"hub": inventory["hub"]}));
+        }
+        ("clear", None) => serde_json::json!({"clear": true}),
+        ("set", Some("self")) => serde_json::json!({"self": true}),
+        ("set", Some(wanted)) => {
+            let inventory = ops
+                .call("callosum.devices_read", serde_json::json!({}))
+                .await
+                .map_err(ops_error)?;
+            let mut devices = inventory["devices"].as_array().cloned().unwrap_or_default();
+            if inventory["self"]["fingerprint"].as_str().is_some() {
+                devices.push(
+                    serde_json::json!({"fingerprint": inventory["self"]["fingerprint"],
+                    "name": inventory["self"]["account_name"]}),
+                );
+            }
+            let device = resolve_paired_device(&devices, wanted)?;
+            serde_json::json!({"fingerprint": device["fingerprint"]})
+        }
+        _ => {
+            return Err(CliError::usage(
+                "usage: ck callosum hub show|set <name or fingerprint|self>|clear",
+            ))
+        }
+    };
+    ops.call("callosum.hub_set", params)
+        .await
+        .map_err(ops_error)
+}
+
+pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
+    let (action, wanted) = match args {
+        [action] => (string_arg(action, "hub action")?, None),
+        [action, wanted] => (
+            string_arg(action, "hub action")?,
+            Some(string_arg(wanted, "computer")?),
+        ),
+        _ => {
+            return Err(CliError::usage(
+                "usage: ck callosum hub show|set <name or fingerprint|self>|clear",
+            ))
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not start: {error}")))?;
+    runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not reach the subc daemon: {error}"),
+            )
+        })?;
+        let reply = hub_command(&DaemonOps { consumer }, &action, wanted.as_deref()).await?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reply).expect("hub reply")
+        );
+        Ok(())
+    })
 }
 
 pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {

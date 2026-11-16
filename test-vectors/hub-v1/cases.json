@@ -1,0 +1,235 @@
+{
+  "hello_hub": [
+    {
+      "accepted": true,
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "3",
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": true,
+      "input": {
+        "choice": {
+          "generation": "4",
+          "kind": "none",
+          "set_by": "11111111111111111111111111111111"
+        }
+      }
+    },
+    {
+      "accepted": true,
+      "input": {
+        "choice": {
+          "generation": "4",
+          "kind": "hosted",
+          "set_by": "11111111111111111111111111111111"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "01",
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": 3,
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "9223372036854775808",
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "generation": "3",
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "3",
+          "kind": "computer",
+          "set_by": "short"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "3",
+          "kind": "peer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "3",
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 0,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "3",
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 65536,
+          "spki_sha256": "abababababababababababababababababababababababababababababababab"
+        }
+      }
+    },
+    {
+      "accepted": false,
+      "bye": "fed_limits_unsupported",
+      "input": {
+        "choice": {
+          "fingerprint": "11111111111111111111111111111111",
+          "generation": "3",
+          "kind": "computer",
+          "set_by": "22222222222222222222222222222222"
+        },
+        "pin": {
+          "leaf_port": 7422,
+          "spki_sha256": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"
+        }
+      }
+    }
+  ],
+  "hub_read": {
+    "none": {
+      "hub": null
+    },
+    "peer": {
+      "hub": {
+        "candidates": [
+          {
+            "host": "192.168.1.46",
+            "kind": "lan",
+            "port": 7422
+          }
+        ],
+        "fingerprint": "11111111111111111111111111111111",
+        "generation": "3",
+        "source": "peer",
+        "spki_sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    "self": {
+      "hub": {
+        "candidates": [],
+        "fingerprint": "11111111111111111111111111111111",
+        "generation": "3",
+        "source": "self",
+        "spki_sha256": "abababababababababababababababababababababababababababababababab"
+      }
+    }
+  },
+  "tie_break": {
+    "choices": [
+      {
+        "fingerprint": "11111111111111111111111111111111",
+        "generation": "3",
+        "kind": "computer",
+        "set_by": "22222222222222222222222222222222"
+      },
+      {
+        "fingerprint": "22222222222222222222222222222222",
+        "generation": "3",
+        "kind": "computer",
+        "set_by": "11111111111111111111111111111111"
+      }
+    ],
+    "winner": {
+      "fingerprint": "22222222222222222222222222222222",
+      "generation": "3",
+      "kind": "computer",
+      "set_by": "11111111111111111111111111111111"
+    }
+  },
+  "version": "hub-v1"
+}

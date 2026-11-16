@@ -9,6 +9,11 @@ pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";
 
 /// Local management operation that reads the enrolled CortexKit account id.
 pub const ACCOUNT_READ_OPERATION: &str = "callosum.account_read";
+pub const ACCOUNT_PIN_READ_OPERATION: &str = "callosum.account_pin_read";
+pub const HUB_READ_OPERATION: &str = "callosum.hub_read";
+pub const HUB_WATCH_OPERATION: &str = "callosum.hub_watch";
+pub const HUB_SET_OPERATION: &str = "callosum.hub_set";
+pub mod hub;
 
 /// Local management inventory for the operator's Devices and Home screens.
 pub const DEVICES_READ_OPERATION: &str = "callosum.devices_read";

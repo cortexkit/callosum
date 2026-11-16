@@ -1941,6 +1941,10 @@ peer exposure list names it.
 | `fed.effect_status` | Any local caller (local effect-status consumers) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
+| `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
+| `callosum.hub_read` | `reserved:ckbus` only | Never federated |
+| `callosum.hub_watch` | `reserved:ckbus` only | Never federated |
+| `callosum.hub_set` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus` and `reserved:claustrum` | Never federated |
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
@@ -2020,6 +2024,52 @@ If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
 Generated responses and the not-ready refusal live in
 `test-vectors/peer-keys-v3/cases.json`; the `peer-keys/` and `peer-keys-v2/`
 samples remain published unchanged.
+
+## Local hub discovery and choice
+
+`reserved:ckbus` calls `callosum.hub_read {}` or opens `callosum.hub_watch {}`.
+The watch emits a complete body on open and whenever the projection changes:
+
+```json
+{"hub":null}
+{"hub":{"source":"peer","fingerprint":"0123456789abcdef0123456789abcdef","spki_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","generation":"3","candidates":[{"host":"192.168.1.46","port":7422,"kind":"lan"}]}}
+```
+
+The hub is null if no choice or a cleared choice is held, the chosen computer is
+unpaired here or removed from the account by an account-signed tombstone, or its
+pin is not known. For this computer,
+`source` is `self` and `candidates` is empty. For a peer, current candidate
+addresses are best first and use the announced leaf port. Addresses are advisory;
+the hub's TLS public-key pin (the SHA-256 of its SubjectPublicKeyInfo) is the
+authority. `devices_read` and `devices_watch` include the same
+`hub` member so the desktop can display it.
+
+Direct callers choose with `callosum.hub_set {"fingerprint":"<32 hex>"}`,
+`{"self":true}` or `{"clear":true}` (exactly one selector). A target must be this
+computer or a currently paired computer-class peer. The operator must confirm
+`Make "<computer name>" the hub for all your computers?`, or
+`Stop using a hub for your computers?` for clear, using the same prompt and typed
+confirmation fallback as sharing: when the daemon reports that this platform
+has no prompt, the trusted Direct app's own confirmation counts as the operator
+act. There is no confirmation token in the request. A refusal leaves the choice unchanged. An
+accepted change writes the next generation with this computer as setter and
+rotates computer sessions to propagate it. Hosted hubs cannot be set locally.
+The CLI is `ck callosum hub show`, `hub set <name or fingerprint|self>` or
+`hub clear`; exact fingerprints take precedence and ambiguous names list matches.
+
+While this computer is hub, callosum queries the local ckbus module's management
+operation `ckbus.hub_identity_read {}` at start, on ckbus catalog changes and
+every 60 seconds while its pin is missing. It expects `{spki_sha256, leaf_port}`
+or `{"hub":null}`. An absent module or operation means no pin yet, not a health
+failure. A failed read retains the last known pin, if any; only an explicit
+`{"hub":null}` withdraws it. The hub announces its pin in its authenticated hello
+(§6 of fed-wire), and only its own session can withdraw the pin held by a peer.
+
+`reserved:ckbus` also calls `callosum.account_pin_read {}` to obtain
+`{"account_id":"…","account_signing_key":"…"}`: the account and signing key
+pinned by this computer's verified enrollment, never a newly fetched key.
+Without enrollment it refuses `fed_not_ready`. All four operations above are
+local-only; other callers receive `fed_not_authorized` before params are parsed.
 
 ## Local pairing identity discovery: `callosum.paired_devices_read`
 

@@ -67,7 +67,7 @@ pub fn run_from_env() -> ExitCode {
 /// prints exactly one non-empty line.
 const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
 
-const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|withdraw|login|devices|pair|share|roster|trust|audit> ...";
+const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|withdraw|login|devices|pair|share|hub|roster|trust|audit> ...";
 
 /// The one line `ck-callosum --version` prints: the crate version and the
 /// first 12 hex digits of the commit `build.rs` stamped into the binary. A copy
@@ -115,10 +115,11 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "devices" => cmd_devices(&args[1..]),
         "pair" => cmd_pair(&args[1..]),
         "share" => computer_pair::run_share(&args[1..]),
+        "hub" => computer_pair::run_hub(&args[1..]),
         "roster" => cmd_roster(&args[1..]),
         "trust" => cmd_trust(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, peer, expose, verify-code, enroll, login, devices, pair, share, roster, or trust)"
+            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, peer, expose, verify-code, enroll, login, devices, pair, share, hub, roster, or trust)"
         ))),
     }
 }

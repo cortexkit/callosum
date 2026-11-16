@@ -145,6 +145,21 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/hub-v1/README.md": {
+        "sha256": "c16fc202bf0476e7d868900f8bfe0a160a8aa1c53eea415b70a577f454d7b1eb",
+        "source_repo": "callosum (production-generated hub-v1 vectors)",
+        "source_path": "test-vectors/hub-v1/README.md",
+    },
+    "test-vectors/hub-v1/SHA256SUMS": {
+        "sha256": "0e084f1f28e28174586cdb765a5f114e4f177cb6355d616fa17e157c9a708a2b",
+        "source_repo": "callosum (production-generated hub-v1 vectors)",
+        "source_path": "test-vectors/hub-v1/SHA256SUMS",
+    },
+    "test-vectors/hub-v1/cases.json": {
+        "sha256": "5c54c11821614b0b57264d2aff5dc5dbbd3619635dcd42701b08a77770b82546",
+        "source_repo": "callosum (production-generated hub-v1 vectors)",
+        "source_path": "crates/fed-module/src/hub_tests.rs",
+    },
     "test-vectors/config-consent-v4/README.md": {
         "sha256": "fd56a403a727618ff290ceec0c559a2150b1e7c5e095d81c914c5b1734320704",
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",

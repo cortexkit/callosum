@@ -88,6 +88,14 @@ impl SessionPreparation {
             machine_id,
             key_record,
             key_record_seen,
+            hub: shared.store.hub_read().ok().flatten().map(|mut hub| {
+                // Only the hub computer vouches for its own TLS identity.
+                if hub.choice.fingerprint.as_deref() != Some(&shared.keypair.public().fingerprint())
+                {
+                    hub.pin = None;
+                }
+                hub
+            }),
         }
     }
 
@@ -163,7 +171,11 @@ impl SessionPreparation {
             Ok(SessionFactsOutcome::Applied {
                 name_conflict,
                 keys,
+                hub_changed,
             }) => {
+                if hub_changed {
+                    shared.health.own_record_sessions().record_changed();
+                }
                 if let Some(conflict) = &name_conflict {
                     tracing::warn!(target: "runtime",
                         "peer {} ({fingerprint}) announced machine id {} but was paired as {}; \

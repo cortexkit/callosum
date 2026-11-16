@@ -438,6 +438,7 @@
             machine_id: machine_id.map(str::to_string),
             key_record,
             key_record_seen: seen,
+            hub: None,
         }
     }
     // -----------------------------------------------------------------------
@@ -1743,4 +1744,9 @@
     #[cfg(test)]
     mod peer_key_reads {
         include!("peer_key_reads_tests.rs");
+    }
+
+    #[cfg(test)]
+    mod hub_announcements {
+        include!("hub_announcement_tests.rs");
     }

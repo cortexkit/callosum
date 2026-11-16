@@ -194,6 +194,7 @@ mod tests {
         assert_eq!(
             reply,
             serde_json::json!({
+                "hub": null,
                 "devices": [{"name":"phone", "fingerprint":peer.fingerprint(), "device_class":"phone", "trust":"verified",
                     "tunnel":"dialing", "since_unix_ms":source["peers"]["phone"]["since_unix_ms"], "last_seen_unix_ms":null, "away_since_ms":null, "subscriptions_live":0, "release_build":false, "shares":[]}],
                 "self": {"listen_addr":"127.0.0.1:7841", "lan_addrs":["192.168.1.2:7841"], "rendezvous":"connected",

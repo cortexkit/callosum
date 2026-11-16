@@ -22,8 +22,18 @@ const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
 pub struct Signals {
     candidates: watch::Sender<u64>,
     approvals: watch::Sender<u64>,
+    hub: watch::Sender<u64>,
 }
 impl Signals {
+    pub(crate) fn hub_changed(&self) {
+        self.hub
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_hub(&self) -> watch::Receiver<u64> {
+        self.hub.subscribe()
+    }
+
     pub fn pairing_changed(&self) {
         self.candidates
             .send_modify(|revision| *revision = revision.wrapping_add(1));
