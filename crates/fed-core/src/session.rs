@@ -7302,19 +7302,18 @@ mod tests {
         );
     }
 
-    /// fed-wire r6.6: at most 4 kinds, in both maps. 3 and 4 pass, 5 is
-    /// refused.
+    /// Both hello maps accept up to eight kinds; the ninth is a limits refusal.
     #[tokio::test]
-    async fn hello_key_record_kind_count_is_bounded_at_four() {
-        assert_eq!(KEY_RECORD_MAX_KINDS, 4);
-        for kinds in [3, 4] {
+    async fn hello_key_record_kind_count_is_bounded_at_eight() {
+        for kinds in [3, 4, 5, 8] {
             let announced = accepted("key_record", record_with_kinds(kinds)).await;
             assert_eq!(announced.key_record.unwrap().keys().len(), kinds);
             let announced = accepted("key_record_seen", seen_with_kinds(kinds)).await;
             assert_eq!(announced.key_record_seen.unwrap().versions().len(), kinds);
         }
-        assert_refused("key_record", record_with_kinds(5)).await;
-        assert_refused("key_record_seen", seen_with_kinds(5)).await;
+        assert_refused("key_record", record_with_kinds(9)).await;
+        assert_refused("key_record_seen", seen_with_kinds(9)).await;
+        assert_eq!(KEY_RECORD_MAX_KINDS, 8);
     }
 
     /// Both maps carry at least one kind: one passes, an empty map is refused,
@@ -7572,7 +7571,8 @@ mod tests {
         }
     }
 
-    const HELLO_IDENTITY_VECTORS: &str = "../../test-vectors/fed-wire/hello-identity.jsonl";
+    const HELLO_IDENTITY_VECTORS: &str =
+        "../../test-vectors/hello-identity-v2/hello-identity.jsonl";
 
     /// The fixed hello parameters every vector is built on.
     fn vector_params() -> HelloParams {
@@ -7639,6 +7639,24 @@ mod tests {
                     key_record_seen: Some(vector_seen()),
                 },
             ),
+            (
+                "hello_key_maps_five_kinds",
+                "both maps accept a fifth kind after the reader limit was raised",
+                HelloAnnouncement {
+                    key_record: Some(KeyRecord::from_wire(&record_with_kinds(5)).unwrap()),
+                    key_record_seen: Some(KeyRecordSeen::from_wire(&seen_with_kinds(5)).unwrap()),
+                    ..HelloAnnouncement::default()
+                },
+            ),
+            (
+                "hello_key_maps_eight_kinds",
+                "both maps accept the inclusive eight-kind reader limit",
+                HelloAnnouncement {
+                    key_record: Some(KeyRecord::from_wire(&record_with_kinds(8)).unwrap()),
+                    key_record_seen: Some(KeyRecordSeen::from_wire(&seen_with_kinds(8)).unwrap()),
+                    ..HelloAnnouncement::default()
+                },
+            ),
         ]
     }
 
@@ -7656,10 +7674,10 @@ mod tests {
                 serde_json::json!("853ECDB6E1681C3DC8C1C578D14C23A2"),
             ),
             (
-                "refuse_key_record_five_kinds",
-                "at most 4 kinds",
+                "refuse_key_record_nine_kinds",
+                "at most 8 kinds",
                 "key_record",
-                record_with_kinds(5),
+                record_with_kinds(9),
             ),
             (
                 "refuse_key_record_empty_keys",
@@ -7752,10 +7770,10 @@ mod tests {
                 serde_json::json!({"generation": "3", "keys": {"msgsig_ed25519": entry("00", "3")}}),
             ),
             (
-                "refuse_key_record_seen_five_kinds",
-                "key_record_seen has at most 4 kinds",
+                "refuse_key_record_seen_nine_kinds",
+                "key_record_seen has at most 8 kinds",
                 "key_record_seen",
-                seen_with_kinds(5),
+                seen_with_kinds(9),
             ),
             (
                 "refuse_key_record_seen_empty",
@@ -7803,7 +7821,10 @@ mod tests {
                 serde_json::from_slice(&encode_hello(&vector_params(), &announce)).unwrap();
             rows.push(serde_json::json!({"name": name, "note": note, "header": header}));
         }
-        let (_, _, all) = accepted_vector_inputs().pop().unwrap();
+        let (_, _, all) = accepted_vector_inputs()
+            .into_iter()
+            .find(|(name, _, _)| *name == "hello_all_identity_fields")
+            .unwrap();
         for (name, note, field, value) in refused_vector_inputs() {
             let mut header: serde_json::Value =
                 serde_json::from_slice(&encode_hello(&vector_params(), &all)).unwrap();
@@ -7832,10 +7853,20 @@ mod tests {
     /// rows fail it with `fed_limits_unsupported`.
     #[tokio::test]
     async fn hello_identity_vectors_match_the_production_builder() {
+        if std::env::var_os("UPDATE_HELLO_IDENTITY_VECTORS").is_some() {
+            let path =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(HELLO_IDENTITY_VECTORS);
+            let mut output = String::new();
+            for row in generated_vector_rows() {
+                output.push_str(&serde_json::to_string(&row).unwrap());
+                output.push('\n');
+            }
+            std::fs::write(path, output).unwrap();
+        }
         let committed = committed_hello_identity_vectors();
         assert_eq!(
             committed.len(),
-            27,
+            29,
             "a truncated vector file must fail loudly"
         );
         assert_eq!(committed, generated_vector_rows());

@@ -387,11 +387,12 @@ pub struct HelloHeader {
 
 /// At most this many kinds in a `key_record` or a `key_record_seen` (fed-wire
 /// §6 r6.6).
-/// Callosum's vault-backed hello uses all four slots: `msgsig_ed25519`,
+/// Callosum's readers accept eight kinds. Its vault-backed hello still sends
+/// only four: `msgsig_ed25519`,
 /// `vault_transfer_x25519`, `fleet_epoch_wrap_x25519` and `fleet_record_ed25519`.
-/// A fifth kind needs this bound raised on every reader before any sender
-/// announces it.
-pub const KEY_RECORD_MAX_KINDS: usize = 4;
+/// Senders must not send more than four kinds to a computer whose callosum
+/// predates this reader-bound increase.
+pub const KEY_RECORD_MAX_KINDS: usize = 8;
 /// A `key_record` kind name is 1 to this many bytes of `[a-z0-9_]`.
 pub const KEY_RECORD_MAX_KIND_BYTES: usize = 32;
 /// A key's `pub` is 1 to this many lowercase hex characters, and of even
@@ -509,7 +510,7 @@ fn check_kind(kind: &str) -> Result<(), KeyRecordError> {
 }
 
 /// Collect kind-keyed entries into a bounded map, refusing the whole set on
-/// any bound: 1 to 4 kinds, valid names, no kind twice.
+/// any bound: 1 to `KEY_RECORD_MAX_KINDS` kinds, valid names, no kind twice.
 fn bounded_kinds<T>(
     entries: impl IntoIterator<Item = (String, T)>,
 ) -> Result<BTreeMap<String, T>, KeyRecordError> {
