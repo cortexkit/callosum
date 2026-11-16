@@ -1,0 +1,89 @@
+{
+  "cases": [
+    {
+      "expect": "ready",
+      "id": "bridging_reads_bridge_ready",
+      "receiver": "bridging_computer",
+      "records_hex": [
+        "170000007b2274797065223a226272696467655f7265616479227d00000000"
+      ]
+    },
+    {
+      "expect": {
+        "bye_received": "fed_bridge_unavailable"
+      },
+      "id": "bridging_reads_bye",
+      "receiver": "bridging_computer",
+      "records_hex": [
+        "3b0000007b22636f6465223a226665645f6272696467655f756e617661696c61626c65222c226d657373616765223a22222c2274797065223a22627965227d00000000"
+      ]
+    },
+    {
+      "expect": "violation",
+      "id": "bridging_refuses_keepalive",
+      "receiver": "bridging_computer",
+      "records_hex": [
+        "140000007b2274797065223a226b656570616c697665227d00000000"
+      ]
+    },
+    {
+      "expect": "violation",
+      "id": "bridging_refuses_frame_behind_ready",
+      "receiver": "bridging_computer",
+      "records_hex": [
+        "170000007b2274797065223a226272696467655f7265616479227d00000000140000007b2274797065223a226b656570616c697665227d00000000"
+      ]
+    },
+    {
+      "expect": "violation",
+      "id": "bridging_refuses_partial_frame_behind_ready",
+      "receiver": "bridging_computer",
+      "records_hex": [
+        "170000007b2274797065223a226272696467655f7265616479227d00000000140000"
+      ]
+    },
+    {
+      "expect": "violation",
+      "id": "bridging_refuses_bridge_request",
+      "receiver": "bridging_computer",
+      "records_hex": [
+        "480000007b2274797065223a226272696467655f72657175657374222c226272696467655f6964223a223466316332623761396533643566363037313832393361346235633664376538227d00000000"
+      ]
+    },
+    {
+      "expect": {
+        "bye_received": "fed_bridge_unavailable"
+      },
+      "id": "hub_reads_bye",
+      "receiver": "hub_computer",
+      "records_hex": [
+        "3b0000007b22636f6465223a226665645f6272696467655f756e617661696c61626c65222c226d657373616765223a22222c2274797065223a22627965227d00000000"
+      ]
+    },
+    {
+      "expect": "violation",
+      "id": "hub_refuses_keepalive",
+      "receiver": "hub_computer",
+      "records_hex": [
+        "140000007b2274797065223a226b656570616c697665227d00000000"
+      ]
+    },
+    {
+      "expect": "violation",
+      "id": "hub_refuses_bridge_ready",
+      "receiver": "hub_computer",
+      "records_hex": [
+        "170000007b2274797065223a226272696467655f7265616479227d00000000"
+      ]
+    },
+    {
+      "expect": "violation",
+      "id": "hub_refuses_bridge_request",
+      "receiver": "hub_computer",
+      "records_hex": [
+        "480000007b2274797065223a226272696467655f72657175657374222c226272696467655f6964223a223466316332623761396533643566363037313832393361346235633664376538227d00000000"
+      ]
+    }
+  ],
+  "description": "leaf-bridge-v1 frames before bridge_ready (fed-wire §3.9). Each entry of records_hex is the plaintext of one Noise transport record. ready: the receiver switches to raw leaf bytes from the next record; violation: it closes with fed_protocol_violation; bye_received: the peer closed with that code."
+}

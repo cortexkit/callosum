@@ -519,6 +519,7 @@ mod share {
                     row["session_kind"] = json!(match negotiated.peer_session_kind {
                         SessionKind::Ordinary => "ordinary",
                         SessionKind::Share => "share",
+                        SessionKind::LeafBridge => "leaf_bridge",
                     });
                 }
                 Err(error) => {

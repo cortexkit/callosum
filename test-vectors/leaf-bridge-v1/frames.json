@@ -1,0 +1,75 @@
+{
+  "cases": [
+    {
+      "expect": "valid",
+      "frame_hex": "170000007b2274797065223a226272696467655f7265616479227d00000000",
+      "id": "bridge_ready",
+      "note": "hub computer to bridging computer, once, the last frame of its Noise record",
+      "type": "bridge_ready"
+    },
+    {
+      "expect": "valid",
+      "frame_hex": "480000007b2274797065223a226272696467655f72657175657374222c226272696467655f6964223a223466316332623761396533643566363037313832393361346235633664376538227d00000000",
+      "id": "bridge_request",
+      "note": "bridging computer to hub computer on an ordinary session that negotiated leaf-bridge-v1",
+      "type": "bridge_request"
+    },
+    {
+      "expect": "valid",
+      "frame_hex": "680000007b2274797065223a226272696467655f72656675736564222c226272696467655f6964223a223466316332623761396533643566363037313832393361346235633664376538222c22636f6465223a226665645f6272696467655f756e617661696c61626c65227d00000000",
+      "id": "bridge_refused_unavailable",
+      "note": "hub computer to bridging computer: refused before dialing",
+      "type": "bridge_refused"
+    },
+    {
+      "expect": "valid",
+      "frame_hex": "5a0000007b2274797065223a226272696467655f72656675736564222c226272696467655f6964223a223466316332623761396533643566363037313832393361346235633664376538222c22636f6465223a226665645f62757379227d00000000",
+      "id": "bridge_refused_busy",
+      "note": "hub computer to bridging computer: two bridges already open for this peer",
+      "type": "bridge_refused"
+    },
+    {
+      "expect": "violation",
+      "frame_hex": "230000007b2274797065223a226272696467655f7265616479222c22706f7274223a373432327d00000000",
+      "id": "bridge_ready_extra_member",
+      "note": "headers are closed",
+      "violation": "field_range:header keys"
+    },
+    {
+      "expect": "violation",
+      "frame_hex": "170000007b2274797065223a226272696467655f7265616479227d020000007b7d",
+      "id": "bridge_ready_with_body",
+      "note": "bridge_ready has no body",
+      "violation": "unexpected_body"
+    },
+    {
+      "expect": "violation",
+      "frame_hex": "190000007b2274797065223a226272696467655f72657175657374227d00000000",
+      "id": "bridge_request_missing_id",
+      "note": "bridge_id is required",
+      "violation": "missing_field:bridge_id"
+    },
+    {
+      "expect": "violation",
+      "frame_hex": "480000007b2274797065223a226272696467655f72657175657374222c226272696467655f6964223a223446314332423741394533443546363037313832393341344235433644374538227d00000000",
+      "id": "bridge_request_bad_id",
+      "note": "bridge_id is 32 lowercase hex characters",
+      "violation": "field_range:bridge_id"
+    },
+    {
+      "expect": "violation",
+      "frame_hex": "5d0000007b2274797065223a226272696467655f72656675736564222c226272696467655f6964223a223466316332623761396533643566363037313832393361346235633664376538222c22636f6465223a226665645f676f6f64627965227d00000000",
+      "id": "bridge_refused_unknown_code",
+      "note": "only fed_bridge_unavailable and fed_busy",
+      "violation": "field_range:code"
+    },
+    {
+      "expect": "violation",
+      "frame_hex": "680000007b2274797065223a226272696467655f72656675736564222c226272696467655f6964223a223466316332623761396533643566363037313832393361346235633664376538222c22636f6465223a226665645f62757379222c226d657373616765223a2278227d00000000",
+      "id": "bridge_refused_extra_member",
+      "note": "headers are closed",
+      "violation": "field_range:header keys"
+    }
+  ],
+  "description": "leaf-bridge-v1 frames (fed-wire §3.9). Valid rows decode to the named type; violation rows close the session with fed_protocol_violation."
+}

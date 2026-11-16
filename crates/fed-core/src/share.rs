@@ -29,6 +29,9 @@ pub enum SessionKind {
     #[default]
     Ordinary,
     Share,
+    /// A leaf bridge (fed-wire §3.9): a second computer session that carries
+    /// a NATS leaf link's bytes. See [`crate::bridge`].
+    LeafBridge,
 }
 
 impl SessionKind {
@@ -38,7 +41,15 @@ impl SessionKind {
         match self {
             Self::Ordinary => None,
             Self::Share => Some(SESSION_KIND_SHARE),
+            Self::LeafBridge => Some(crate::bridge::SESSION_KIND_LEAF_BRIDGE),
         }
+    }
+
+    /// Whether a hello asking for this kind may come only from the Noise
+    /// initiator. Every session kind other than an ordinary one is opened by
+    /// the side that dials.
+    pub fn initiator_only(self) -> bool {
+        self != Self::Ordinary
     }
 }
 

@@ -13,6 +13,7 @@
 pub mod app_attest;
 pub mod atomic_file;
 pub mod authority_digest;
+pub mod bridge;
 pub mod catalog;
 pub mod cpair;
 pub mod frame;
