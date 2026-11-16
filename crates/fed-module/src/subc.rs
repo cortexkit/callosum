@@ -1996,6 +1996,11 @@ impl ConsumerDispatchShared {
     fn consumer(&self) -> Option<&SubcConsumer> {
         self.consumer.as_deref()
     }
+
+    /// Share the authenticated local consumer with credential-maintaining clients.
+    pub(crate) fn bus_consumer(&self) -> Option<Arc<SubcConsumer>> {
+        self.consumer.clone()
+    }
 }
 
 /// The message of every "not sent" answer given for a missing consumer.

@@ -970,6 +970,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated paired-devices-v2 vectors)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },
+    "test-vectors/paired-devices-v3/README.md": {
+        "sha256": "a8858480c711b9afa5546e3a61f77f6a95701ab59bb226d77c2510b717c8e03d",
+        "source_repo": "callosum (production-generated paired-devices-v3 vectors)",
+        "source_path": "test-vectors/paired-devices-v3/README.md",
+    },
+    "test-vectors/paired-devices-v3/SHA256SUMS": {
+        "sha256": "aa8ad1d5632b098b9c1aaf9591c2cd2bec4e734bcde4022e21a7a323942f107e",
+        "source_repo": "callosum (production-generated paired-devices-v3 vectors)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/paired-devices-v3/cases.json": {
+        "sha256": "c8d21ca184a881b9db2a8ed3631ae0b7d1ce84cd7f143a7a499f33419ca81f7e",
+        "source_repo": "callosum (production-generated paired-devices-v3 vectors)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/device-removed-v1/README.md": {
+        "sha256": "1dc996e46600e94c0101c6200c1cd1b96dfc4c023b08fbeddd307998c2b85082",
+        "source_repo": "callosum (production-generated device-removed-v1 vectors)",
+        "source_path": "test-vectors/device-removed-v1/README.md",
+    },
+    "test-vectors/device-removed-v1/SHA256SUMS": {
+        "sha256": "86214345b04e205756248d02c7dcea437f9ecc3e8ac1f09ebdf4473a5d81fecc",
+        "source_repo": "callosum (production-generated device-removed-v1 vectors)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/device-removed-v1/cases.json": {
+        "sha256": "bc7662f66ccb01a0cb6f6782ced56c02c7f89061d7a3c9930f578863139e4917",
+        "source_repo": "callosum (production-generated device-removed-v1 vectors)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
     "test-vectors/hello-identity-v2/README.md": {
         "sha256": "4a2d9be4a1dbea7074bc7825da2dfe183d924f2ec49fd8c4de111bbb0532dd56",
         "source_repo": "callosum (production-generated hello-identity-v2 vectors)",

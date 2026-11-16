@@ -14,8 +14,10 @@ use subc_protocol::Principal;
 pub(crate) struct PairedDevice {
     fingerprint: String,
     class: &'static str,
-    pairing_id: String,
-    shares: Vec<PairedShare>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pairing_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shares: Option<Vec<PairedShare>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,13 +32,33 @@ pub(crate) struct PairedDevices {
     tombstones: Vec<PairedTombstone>,
 }
 
-#[derive(Debug, Serialize)]
-struct PairedTombstone {
-    fingerprint: String,
-    removal_id: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PairedTombstone {
+    pub(crate) fingerprint: String,
+    pub(crate) removal_id: String,
 }
 
-/// Only the daemon-attested vault module may read pairing identities.
+impl PairedTombstone {
+    pub(crate) fn from_record(
+        key: PublicKey,
+        record: &fed_core::rdv::LocalTombstoneRecord,
+    ) -> Self {
+        Self {
+            fingerprint: key.fingerprint(),
+            removal_id: format!(
+                "{}:{}:{}",
+                record.issued_at_ms.as_str(),
+                record
+                    .supersession_generation
+                    .as_ref()
+                    .map_or("permanent", fed_core::rdv::DecimalString::as_str),
+                record.generation.as_str()
+            ),
+        }
+    }
+}
+
+/// The vault reads pairing identities; ck-bus reads only membership facts.
 pub async fn handle_value(
     runtime: Option<&Arc<RendezvousRuntime>>,
     keypair: Option<&DeviceKeypair>,
@@ -69,10 +91,14 @@ fn check_request<'a>(
         });
     }
     match caller {
-        Some(Principal::Reserved { module_id }) if module_id == "claustrum" => Ok(module_id),
+        Some(Principal::Reserved { module_id })
+            if matches!(module_id.as_str(), "claustrum" | "ckbus") =>
+        {
+            Ok(module_id)
+        }
         _ => Err(HandlerOutcome::Error {
             code: "fed_not_authorized".into(),
-            message: format!("{operation} requires reserved:claustrum"),
+            message: format!("{operation} requires reserved:claustrum or reserved:ckbus"),
         }),
     }
 }
@@ -129,8 +155,8 @@ async fn read_reply(
     }
 }
 
-/// Watch the vault's caller-scoped inventory with the operator inventory's
-/// cadence, coalescing and cancellation behavior.
+/// Watch the caller-scoped inventory with the cadence, coalescing and
+/// cancellation behavior of `devices_watch`.
 pub async fn handle_watch_value(
     runtime: Option<&Arc<RendezvousRuntime>>,
     keypair: Option<&DeviceKeypair>,
@@ -196,15 +222,22 @@ pub(crate) fn read_devices(
         devices.push(PairedDevice {
             fingerprint,
             class,
-            pairing_id: format!("{}:{}", store.incarnation(), state.ceremony_counter),
-            shares: match sharing.module_switches(
-                store,
-                state.key,
-                state.entry.device_class,
-                module_id,
-            )? {
-                Some(shares) => shares,
-                None => return Ok(None),
+            pairing_id: (module_id != "ckbus")
+                .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
+            shares: if module_id == "ckbus" {
+                None
+            } else {
+                Some(
+                    match sharing.module_switches(
+                        store,
+                        state.key,
+                        state.entry.device_class,
+                        module_id,
+                    )? {
+                        Some(shares) => shares,
+                        None => return Ok(None),
+                    },
+                )
             },
         });
     }
@@ -212,18 +245,7 @@ pub(crate) fn read_devices(
     let mut tombstones: Vec<_> = snapshot
         .tombstones
         .into_iter()
-        .map(|(key, record)| PairedTombstone {
-            fingerprint: key.fingerprint(),
-            removal_id: format!(
-                "{}:{}:{}",
-                record.issued_at_ms.as_str(),
-                record
-                    .supersession_generation
-                    .as_ref()
-                    .map_or("permanent", fed_core::rdv::DecimalString::as_str),
-                record.generation.as_str()
-            ),
-        })
+        .map(|(key, record)| PairedTombstone::from_record(key, &record))
         .collect();
     tombstones.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
     Ok(Some(PairedDevices {

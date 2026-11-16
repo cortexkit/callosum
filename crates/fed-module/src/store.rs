@@ -360,6 +360,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "rdv_registry_platform",
     "rdv_own_registry_name",
     "rdv_ack_outbox",
+    "device_removed_outbox",
     "rdv_join_notices",
     "rdv_pairing_windows",
     "rdv_pairing_ceremonies",

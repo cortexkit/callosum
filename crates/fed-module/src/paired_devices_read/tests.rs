@@ -560,7 +560,7 @@ async fn missing_serving_identity_refuses_the_whole_reply() {
 }
 
 #[tokio::test]
-async fn only_daemon_stamped_claustrum_is_allowed() {
+async fn only_daemon_stamped_inventory_readers_are_allowed() {
     let fixture = Fixture::new();
     let runtime = fixture.runtime();
     assert_eq!(
@@ -754,7 +754,7 @@ fn pairing_id_changes_on_repair_and_survives_reopen() {
     let peer = key(13);
     fixture.pair(peer, None);
     let first = fixture.devices()[0].pairing_id.clone();
-    assert_eq!(first, format!("{}:1", fixture.store.incarnation()));
+    assert_eq!(first, Some(format!("{}:1", fixture.store.incarnation())));
     let entry = fixture.store.roster_entry(peer).unwrap().unwrap();
     fixture.store.roster_commit(peer, entry).unwrap();
     assert_eq!(fixture.devices()[0].pairing_id, first);
@@ -1152,12 +1152,33 @@ async fn watch_observes_tombstone_append_and_supersession_without_roster_changes
 
 #[tokio::test]
 async fn vectors_match_production() {
+    fn unchanged_response(outcome: HandlerOutcome, name: &str) -> Value {
+        let published: Value = serde_json::from_str(include_str!(
+            "../../../../test-vectors/paired-devices-v2/cases.json"
+        ))
+        .unwrap();
+        let expected = &published["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == name)
+            .unwrap()["reply"];
+        let HandlerOutcome::Response(bytes) = &outcome else {
+            panic!("claustrum reply failed: {outcome:?}");
+        };
+        assert_eq!(
+            bytes,
+            &serde_json::to_vec(expected).unwrap(),
+            "claustrum reply bytes changed: {name}"
+        );
+        response(outcome)
+    }
     let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
     let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
     let mut cases = Vec::new();
     cases.push(json!({
         "name": "empty", "request": request(),
-        "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await),
+        "reply": unchanged_response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await, "empty"),
     }));
     let mut peers = Vec::new();
     for (byte, class) in [
@@ -1180,7 +1201,7 @@ async fn vectors_match_production() {
     approve(&fixture, key(3), "other", "files", "files_read");
     cases.push(json!({
         "name": "all_classes", "request": request(), "peers": peers,
-        "reply": response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await),
+        "reply": unchanged_response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await, "all_classes"),
     }));
     let occipital = Principal::Reserved {
         module_id: "occipital".into(),
@@ -1256,18 +1277,45 @@ async fn vectors_match_production() {
         fixture.store.rdv_append_tombstone(record).unwrap();
     }
     cases.push(json!({"name":"tombstones", "request":request(), "tombstone_records":records,
-        "reply":response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await)}));
+        "reply":unchanged_response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await, "tombstones")}));
     cases.push(json!({"name":"watch_tombstones", "request":watch_request(),
         "reply":watch_once(&fixture, Some(&runtime), Some(&caller()), &watch_request()).await}));
+    let previous: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/paired-devices-v2/cases.json"
+    ))
+    .unwrap();
+    for old in previous["cases"].as_array().unwrap() {
+        if old["reply"].get("code").is_none() {
+            let current = cases
+                .iter()
+                .find(|case| case["name"] == old["name"])
+                .unwrap();
+            assert_eq!(
+                serde_json::to_vec(&current["reply"]).unwrap(),
+                serde_json::to_vec(&old["reply"]).unwrap(),
+                "claustrum success bytes must remain unchanged: {}",
+                old["name"]
+            );
+        }
+    }
+    let ckbus = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    cases.push(json!({"name":"ckbus_read", "caller":"reserved:ckbus", "request":request(),
+        "reply":response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&ckbus), &request()).await)}));
+    cases.push(
+        json!({"name":"ckbus_watch", "caller":"reserved:ckbus", "request":watch_request(),
+        "reply":watch_once(&fixture, Some(&runtime), Some(&ckbus), &watch_request()).await}),
+    );
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(
-            &json!({"version":2, "caller":"reserved:claustrum", "cases":cases})
+            &json!({"version":3, "caller":"reserved:claustrum", "cases":cases})
         )
         .unwrap()
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/paired-devices-v2/cases.json");
+        .join("../../test-vectors/paired-devices-v3/cases.json");
     if std::env::var_os("UPDATE_PAIRED_DEVICES_VECTORS").is_some() {
         use sha2::{Digest, Sha256};
         // Build checkouts keep tracked files read-only; return generated bytes
@@ -1294,7 +1342,7 @@ async fn vectors_match_production() {
 fn vector_checksums() {
     use sha2::{Digest, Sha256};
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/paired-devices-v2");
+        .join("../../test-vectors/paired-devices-v3");
     let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
     let mut names = Vec::new();
     for line in sums.lines() {
@@ -1375,5 +1423,306 @@ fn assert_not_ready(outcome: HandlerOutcome) {
     match outcome {
         HandlerOutcome::Error { code, .. } => assert_eq!(code, "fed_not_ready"),
         other => panic!("expected fed_not_ready, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ckbus_inventory_omits_pairing_and_shares_even_without_catalog() {
+    let fixture = Fixture::new();
+    fixture.pair(key(1), Some(DeviceClass::Computer));
+    fixture.pair(key(2), Some(DeviceClass::Phone));
+    fixture
+        .store
+        .rdv_append_tombstone(&tombstone(key(2), 1, None, 100))
+        .unwrap();
+    let runtime = fixture.runtime_with_sharing(Default::default());
+    let ckbus = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    let reply = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&ckbus),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        reply,
+        json!({
+            "devices": [{"fingerprint":key(1).fingerprint(), "class":"computer"}],
+            "tombstones": [{"fingerprint":key(2).fingerprint(), "removal_id":"100:permanent:1"}],
+            "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}
+        })
+    );
+    assert_eq!(
+        watch_once(&fixture, Some(&runtime), Some(&ckbus), &watch_request()).await,
+        json!({"notices":[reply]})
+    );
+}
+
+#[test]
+fn device_removed_outbox_commits_atomically_with_known_computer_tombstone() {
+    let fixture = Fixture::new();
+    let peer = key(1);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    let conn = rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_removed_outbox BEFORE INSERT ON device_removed_outbox BEGIN SELECT RAISE(ABORT, 'outbox insert fault'); END").unwrap();
+    let record = tombstone(peer, 1, None, 100);
+    assert!(fixture.store.rdv_append_tombstone(&record).is_err());
+    assert!(fixture.store.rdv_tombstones(peer).unwrap().is_empty());
+    assert!(!fixture.store.rdv_is_tombstoned(peer).unwrap());
+    assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+    conn.execute_batch("DROP TRIGGER fail_removed_outbox")
+        .unwrap();
+    let before = fixture.store.durable_transaction_commit_count();
+    fixture.store.rdv_append_tombstone(&record).unwrap();
+    assert_eq!(fixture.store.durable_transaction_commit_count(), before + 1);
+    assert!(fixture.store.rdv_is_tombstoned(peer).unwrap());
+    let event = PairedTombstone::from_record(peer, &record);
+    assert_eq!(
+        fixture.store.device_removed_outbox().unwrap(),
+        vec![event.clone()]
+    );
+    fixture.store.rdv_append_tombstone(&record).unwrap();
+    assert_eq!(fixture.store.durable_transaction_commit_count(), before + 1);
+    assert_eq!(
+        fixture.store.device_removed_outbox().unwrap(),
+        vec![event.clone()]
+    );
+    fixture.store.device_removed_acked(&event).unwrap();
+    fixture.store.rdv_append_tombstone(&record).unwrap();
+    assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+}
+
+#[test]
+fn device_removed_outbox_only_for_already_known_computers_regardless_of_trust() {
+    let fixture = Fixture::new();
+    for (byte, class) in [
+        (1, Some(DeviceClass::Computer)),
+        (2, Some(DeviceClass::Phone)),
+        (3, Some(DeviceClass::Sim)),
+        (4, None),
+    ] {
+        fixture.pair(key(byte), class);
+    }
+    let mut entry = fixture.store.roster_entry(key(1)).unwrap().unwrap();
+    entry.provenance = Provenance::Local(LocalTrust::Pending);
+    fixture.store.roster_commit(key(1), entry).unwrap();
+    for byte in 1..=5 {
+        fixture
+            .store
+            .rdv_append_tombstone(&tombstone(key(byte), byte as u64, None, 100))
+            .unwrap();
+    }
+    assert_eq!(
+        fixture.store.device_removed_outbox().unwrap(),
+        vec![PairedTombstone::from_record(
+            key(1),
+            &tombstone(key(1), 1, None, 100)
+        )]
+    );
+    let mut entry = RosterEntry::local(LocalTrust::Pending, 0);
+    entry.device_class = Some(DeviceClass::Computer);
+    fixture.store.roster_commit(key(5), entry).unwrap();
+    fixture
+        .store
+        .rdv_append_tombstone(&tombstone(key(5), 5, None, 100))
+        .unwrap();
+    assert_eq!(
+        fixture.store.device_removed_outbox().unwrap().len(),
+        1,
+        "a previously stored tombstone must not emit when its key later joins the roster"
+    );
+}
+
+#[test]
+fn device_removed_outbox_follows_selected_identity_and_reban() {
+    let fixture = Fixture::new();
+    let peer = key(1);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    let first = tombstone(peer, 1, Some(2), 100);
+    fixture.store.rdv_append_tombstone(&first).unwrap();
+    fixture
+        .store
+        .device_removed_acked(&PairedTombstone::from_record(peer, &first))
+        .unwrap();
+    let history = tombstone(peer, 2, Some(1), 50);
+    fixture.store.rdv_append_tombstone(&history).unwrap();
+    assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+    let selected = tombstone(peer, 3, Some(2), 90);
+    fixture.store.rdv_append_tombstone(&selected).unwrap();
+    fixture.store.rdv_append_tombstone(&selected).unwrap();
+    assert_eq!(
+        fixture.store.device_removed_outbox().unwrap(),
+        vec![PairedTombstone::from_record(peer, &selected)]
+    );
+    fixture
+        .store
+        .device_removed_acked(&PairedTombstone::from_record(peer, &selected))
+        .unwrap();
+    fixture
+        .store
+        .rdv_record_supersession(peer, 3, "re-enrolled", 1)
+        .unwrap();
+    assert!(!fixture.store.rdv_is_tombstoned(peer).unwrap());
+    assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+    let obsolete = tombstone(peer, 4, Some(2), 80);
+    fixture.store.rdv_append_tombstone(&obsolete).unwrap();
+    assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+    let rebanned = tombstone(peer, 5, Some(3), 200);
+    fixture.store.rdv_append_tombstone(&rebanned).unwrap();
+    assert!(fixture.store.rdv_is_tombstoned(peer).unwrap());
+    assert_eq!(
+        fixture.store.device_removed_outbox().unwrap(),
+        vec![PairedTombstone::from_record(peer, &rebanned)]
+    );
+}
+
+#[tokio::test]
+async fn device_removed_outbox_survives_outage_and_restart_then_publishes_once() {
+    use crate::runtime::device_removed::{drain, RemovalPublisher};
+    struct Bus {
+        offline: bool,
+        published: Vec<PairedTombstone>,
+    }
+    #[async_trait::async_trait]
+    impl RemovalPublisher for Bus {
+        async fn publish(&mut self, event: &PairedTombstone) -> Result<(), String> {
+            if self.offline {
+                return Err("bus unavailable".into());
+            }
+            self.published.push(event.clone());
+            Ok(())
+        }
+    }
+    let mut fixture = Fixture::new();
+    fixture.pair(key(1), Some(DeviceClass::Computer));
+    let record = tombstone(key(1), 7, None, 100);
+    fixture.store.rdv_append_tombstone(&record).unwrap();
+    let expected = PairedTombstone::from_record(key(1), &record);
+    let mut bus = Bus {
+        offline: true,
+        published: Vec::new(),
+    };
+    assert!(drain(&fixture.store, &mut bus).await.is_err());
+    assert_eq!(
+        fixture.store.device_removed_outbox().unwrap(),
+        vec![expected.clone()]
+    );
+    fixture = fixture.reopen();
+    bus.offline = false;
+    assert_eq!(drain(&fixture.store, &mut bus).await.unwrap(), 1);
+    assert_eq!(drain(&fixture.store, &mut bus).await.unwrap(), 0);
+    assert_eq!(bus.published, vec![expected]);
+    assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn device_removed_publisher_retries_one_to_sixty_seconds_and_cancels() {
+    use crate::runtime::device_removed::{run, RemovalPublisher};
+    struct OfflineBus(tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>);
+    #[async_trait::async_trait]
+    impl RemovalPublisher for OfflineBus {
+        async fn publish(&mut self, _: &PairedTombstone) -> Result<(), String> {
+            self.0.send(tokio::time::Instant::now()).unwrap();
+            Err("bus unavailable".into())
+        }
+    }
+    let fixture = Fixture::new();
+    fixture.pair(key(1), Some(DeviceClass::Computer));
+    fixture
+        .store
+        .rdv_append_tombstone(&tombstone(key(1), 1, None, 100))
+        .unwrap();
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(run(
+        Arc::clone(&fixture.store),
+        OfflineBus(send),
+        shutdown.clone(),
+    ));
+    let mut previous = receive.recv().await.unwrap();
+    for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+        let attempt = receive.recv().await.unwrap();
+        assert_eq!(
+            attempt.duration_since(previous),
+            Duration::from_secs(seconds)
+        );
+        previous = attempt;
+    }
+    shutdown.cancel();
+    task.await.unwrap();
+    assert_eq!(fixture.store.device_removed_outbox().unwrap().len(), 1);
+}
+
+#[test]
+fn device_removed_event_vectors_match_production() {
+    use crate::runtime::device_removed::event_message;
+    use sha2::{Digest, Sha256};
+    let mut cases = Vec::new();
+    for (name, record, expected) in [
+        (
+            "permanent",
+            tombstone(key(1), 7, None, 100),
+            "100:permanent:7",
+        ),
+        (
+            "supersession",
+            tombstone(key(2), 8, Some(9), 200),
+            "200:9:8",
+        ),
+    ] {
+        let key = PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap();
+        let event = PairedTombstone::from_record(key, &record);
+        let (msg_id, body) = event_message(&event);
+        assert_eq!(event.removal_id, expected);
+        assert_eq!(msg_id, format!("{}:{expected}", key.fingerprint()));
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            format!(
+                "{{\"fingerprint\":\"{}\",\"removal_id\":\"{expected}\"}}",
+                key.fingerprint()
+            )
+        );
+        cases.push(
+            json!({"name":name, "tombstone_record":record, "msg_id":msg_id,
+            "body":serde_json::from_slice::<Value>(&body).unwrap()}),
+        );
+    }
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version":1, "cases":cases})).unwrap()
+    );
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/device-removed-v1");
+    if let Some(output) = std::env::var_os("DEVICE_REMOVED_VECTOR_OUTPUT_DIR") {
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &generated).unwrap();
+        let readme = std::fs::read(root.join("README.md")).unwrap();
+        std::fs::write(
+            output.join("SHA256SUMS"),
+            format!(
+                "{}  README.md\n{}  cases.json\n",
+                hex::encode(Sha256::digest(readme)),
+                hex::encode(Sha256::digest(&generated))
+            ),
+        )
+        .unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(root.join("cases.json")).unwrap(),
+            generated
+        );
+        let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
+        for line in sums.lines() {
+            let (digest, name) = line.split_once("  ").unwrap();
+            assert_eq!(
+                hex::encode(Sha256::digest(std::fs::read(root.join(name)).unwrap())),
+                digest
+            );
+        }
     }
 }
