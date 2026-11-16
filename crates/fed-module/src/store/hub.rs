@@ -76,7 +76,7 @@ impl FedStore {
         set_by: &str,
         peer: Option<PublicKey>,
     ) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| {
+        let changed = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if let Some(peer) = peer {
                 let Some(entry) = super::roster::roster_entry_conn(&tx, &peer.to_hex())? else {
@@ -120,11 +120,15 @@ impl FedStore {
             )?;
             tx.commit()?;
             Ok(true)
-        })
+        })?;
+        if changed {
+            self.management_signals.hub_changed();
+        }
+        Ok(changed)
     }
 
     pub fn hub_update_local_pin(&self, own: &str, pin: Option<HubPin>) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| {
+        let changed = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let Some(mut hub) = read(&tx)? else {
                 return Ok(false);
@@ -136,6 +140,10 @@ impl FedStore {
             write(&tx, &hub)?;
             tx.commit()?;
             Ok(true)
-        })
+        })?;
+        if changed {
+            self.management_signals.hub_changed();
+        }
+        Ok(changed)
     }
 }

@@ -2300,7 +2300,7 @@ use health::*;
 mod hub;
 pub use hub::spawn_hub_pin_refresh;
 #[cfg(test)]
-pub(crate) use hub::{read_hub_identity, refresh_hub_identity};
+pub(crate) use hub::{read_hub_identity, refresh_hub_identity, run_hub_pin_refresh_with_idle};
 
 mod listener;
 pub(crate) use listener::inspect_listener_stream;

@@ -453,7 +453,7 @@ impl FedStore {
         before_transaction();
         let peer_hex = peer.to_hex();
         let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        with_write_transaction(self, |tx| {
+        let outcome = with_write_transaction(self, |tx| {
             let Some(entry) = roster_entry_conn(tx, &peer_hex)? else {
                 return Ok(SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent));
             };
@@ -583,7 +583,17 @@ impl FedStore {
                     _ => false,
                 },
             })
-        })
+        })?;
+        if matches!(
+            &outcome,
+            SessionFactsOutcome::Applied {
+                hub_changed: true,
+                ..
+            }
+        ) {
+            self.management_signals.hub_changed();
+        }
+        Ok(outcome)
     }
 
     /// Load the durable exposure projection for one peer. The absence of a row

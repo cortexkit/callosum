@@ -485,6 +485,187 @@ async fn hub_watch_opens_with_the_read_body_and_emits_a_changed_pin() {
 
 struct CkbusFake(Result<Value, String>);
 
+struct CkbusProbe {
+    calls: tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>,
+    reply: Value,
+}
+
+#[async_trait::async_trait]
+impl crate::subc::LocalManagementCall for CkbusProbe {
+    async fn call_management(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        deadline: std::time::Duration,
+    ) -> Result<Vec<u8>, String> {
+        self.calls.send(tokio::time::Instant::now()).unwrap();
+        crate::subc::LocalManagementCall::call_management(
+            &CkbusFake(Ok(self.reply.clone())),
+            module,
+            body,
+            deadline,
+        )
+        .await
+    }
+}
+
+fn start_hub_refresh(
+    f: &crate::devices_read::fixture::InventoryFixture,
+    reply: Value,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (calls, reads) = tokio::sync::mpsc::unbounded_channel();
+    let (idle, waits) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(crate::runtime::run_hub_pin_refresh_with_idle(
+        Arc::clone(&f.shared),
+        Arc::new(CkbusProbe { calls, reply }),
+        move || {
+            let _ = idle.send(());
+        },
+    ));
+    (task, reads, waits)
+}
+
+async fn next_hub_event<T>(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(30), receiver.recv())
+        .await
+        .expect("hub refresh did not make progress")
+        .expect("hub refresh ended")
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_peer_hello_assignment_wakes_identity_refresh_without_polling() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let (task, mut reads, mut waits) = start_hub_refresh(&f, pin().to_wire());
+    // Startup has read an empty hub row and is now waiting. Committing the
+    // hello afterwards proves the read was triggered by its revision wake.
+    next_hub_event(&mut waits).await;
+    let started = tokio::time::Instant::now();
+    let own = f.shared.keypair.public().fingerprint();
+    let outcome = receive(&f, peer, announcement(&own, 1, B));
+    assert!(matches!(
+        outcome,
+        crate::store::SessionFactsOutcome::Applied {
+            hub_changed: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        next_hub_event(&mut reads).await,
+        started,
+        "a learned self assignment must not wait for a polling timer"
+    );
+    next_hub_event(&mut waits).await;
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_missing_self_pin_retries_at_sixty_seconds_and_on_ckbus_restart() {
+    let f = crate::sharing::tests::setup(peer());
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    let (task, mut reads, mut waits) = start_hub_refresh(&f, json!({"hub": null}));
+    let started = next_hub_event(&mut reads).await;
+    next_hub_event(&mut waits).await;
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    assert!(matches!(
+        reads.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        next_hub_event(&mut reads).await,
+        started + std::time::Duration::from_secs(60)
+    );
+    next_hub_event(&mut waits).await;
+    let mut catalog = (**f
+        .shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap())
+    .clone();
+    Arc::make_mut(&mut catalog.phone_declarations).insert(
+        "ckbus".into(),
+        crate::subc::ModulePhoneDeclaration {
+            operations: Default::default(),
+            first_party: true,
+            incarnation: Some("daemon".into()),
+            spawn: Some(2),
+            approved_digest: None,
+        },
+    );
+    let restart = tokio::time::Instant::now();
+    f.shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(catalog))));
+    assert_eq!(next_hub_event(&mut reads).await, restart);
+    next_hub_event(&mut waits).await;
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[test]
+fn hub_revision_follows_commits_and_ignores_failed_or_unchanged_writes() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let mut revision = f.shared.store.management_signals.subscribe_hub();
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    assert_eq!(*revision.borrow_and_update(), 1);
+    assert_eq!(
+        f.shared
+            .store
+            .hub_read()
+            .unwrap()
+            .unwrap()
+            .choice
+            .fingerprint
+            .as_deref(),
+        Some(own.as_str())
+    );
+    f.shared
+        .store
+        .hub_update_local_pin(&own, Some(pin()))
+        .unwrap();
+    assert_eq!(*revision.borrow_and_update(), 2);
+    assert_eq!(f.shared.store.hub_read().unwrap().unwrap().pin, Some(pin()));
+    assert!(!f
+        .shared
+        .store
+        .hub_update_local_pin(&own, Some(pin()))
+        .unwrap());
+    assert!(!revision.has_changed().unwrap());
+    assert!(f
+        .shared
+        .store
+        .hub_set(Some("invalid fingerprint"), &own, None)
+        .is_err());
+    assert!(!revision.has_changed().unwrap());
+    receive(&f, peer, announcement(A, 2, B));
+    assert_eq!(*revision.borrow_and_update(), 3);
+    assert_eq!(
+        f.shared
+            .store
+            .hub_read()
+            .unwrap()
+            .unwrap()
+            .choice
+            .fingerprint
+            .as_deref(),
+        Some(A)
+    );
+    receive(&f, peer, announcement(B, 1, A));
+    assert!(!revision.has_changed().unwrap());
+}
+
 #[async_trait::async_trait]
 impl crate::subc::LocalManagementCall for CkbusFake {
     async fn call_management(

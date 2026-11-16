@@ -49,8 +49,8 @@ pub(crate) async fn refresh_hub_identity(
     Ok(())
 }
 
-/// The catalog can change independently of the hub choice. Polling the local
-/// choice also notices a self assignment learned from a peer's hello.
+/// Store commits wake the refresh when a local choice or a peer's hello changes
+/// the hub. Computers without a missing self-hub pin need no periodic work.
 pub fn spawn_hub_pin_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let client: Arc<dyn crate::subc::LocalManagementCall> = shared.dispatch.clone();
     tokio::spawn(run_hub_pin_refresh(shared, client))
@@ -60,12 +60,27 @@ pub(crate) async fn run_hub_pin_refresh(
     shared: Arc<Shared>,
     client: Arc<dyn crate::subc::LocalManagementCall>,
 ) {
+    run_hub_pin_refresh_with_idle(shared, client, || {}).await;
+}
+
+/// The idle observer lets tests wait until the initial store read has finished
+/// before committing a choice, rather than racing startup against that commit.
+pub(crate) async fn run_hub_pin_refresh_with_idle(
+    shared: Arc<Shared>,
+    client: Arc<dyn crate::subc::LocalManagementCall>,
+    mut before_wait: impl FnMut(),
+) {
     let mut catalog = shared.catalog_tx.subscribe();
+    let mut ckbus = ckbus_registration(&catalog.borrow_and_update());
+    let mut hub_updates = shared.store.management_signals.subscribe_hub();
     let mut previous_choice = None;
     let mut next_read = tokio::time::Instant::now();
     let mut unavailable_logged = false;
     let mut catalog_changed = true;
     loop {
+        // Mark revisions seen before reading: a commit racing the read must
+        // remain an unseen wake and cannot leave the task asleep on stale state.
+        hub_updates.borrow_and_update();
         let store = Arc::clone(&shared.store);
         let hub =
             crate::blocking::run_blocking("local hub pin state", move || store.hub_read()).await;
@@ -96,15 +111,32 @@ pub(crate) async fn run_hub_pin_refresh(
         }
         previous_choice = choice;
         catalog_changed = false;
+        before_wait();
         tokio::select! {
             () = shared.shutdown.cancelled() => return,
-            changed = catalog.changed() => {
-                if changed.is_err() { return; }
+            changed = async {
+                catalog.wait_for(|value| ckbus_registration(value) != ckbus).await.is_ok()
+            } => {
+                if !changed { return; }
+                ckbus = ckbus_registration(&catalog.borrow());
                 catalog_changed = true;
             }
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            changed = hub_updates.changed() => {
+                if changed.is_err() { return; }
+            }
+            () = tokio::time::sleep_until(next_read), if is_self && missing => {}
         }
     }
+}
+
+fn ckbus_registration(catalog: &CatalogWatchValue) -> Option<crate::subc::ModulePhoneDeclaration> {
+    // The observation includes registration identity for every module, even
+    // modules that declare no phone operations, so restarts wake the read too.
+    catalog
+        .as_ref()
+        .and_then(|value| value.as_ref().ok())
+        .and_then(|catalog| catalog.phone_declarations.get("ckbus"))
+        .cloned()
 }
 
 impl RendezvousRuntime {
