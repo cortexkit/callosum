@@ -1,6 +1,7 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r4 — adds the ck-bus hub descriptor (§6.4.2). GATED amendment batch at r5 (round 4, oracle
+**Status:** r4 adds the account-signed hub descriptor that ck-bus reads (§6.4.2).
+Earlier status, kept for history: GATED amendment batch at r5 (round 4, oracle
 bg_3129e794: generation/rollover/bounding/receipt/plan folds all PASS;
 one clustered MAJOR folded here — evidence rows store the FULL original
 device_joined payload (identity-only fields could not recreate the
@@ -1393,7 +1394,7 @@ never grounds to widen or reset local trust.
 
 ### 6.4.2 `hub_descriptor` payload (normative)
 
-The rendezvous service's AccountDO signer produces an account-signed
+The rendezvous service's per-account signer (its AccountDO) produces an account-signed
 descriptor telling a computer's ck-bus where a CortexKit-hosted NATS hub is.
 It uses the usual signed envelope
 `{type: "signed", key_id, payload, sig_hex}` (§5.1), with the strict JSON

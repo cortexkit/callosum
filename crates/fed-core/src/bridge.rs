@@ -3,6 +3,7 @@
 //! computer, when the hub's leaf port cannot be reached directly.
 //!
 //! Two roles take part. The bridging computer is the one whose local ck-bus
+//! (the module that runs this computer's NATS server and its leaf link)
 //! asked for the bridge; the hub computer is the one the account's current hub
 //! choice names (the hello's `hub` field, fed-wire §6), and
 //! it connects the bridge to its own NATS leaf port. These roles are separate
