@@ -889,6 +889,35 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     announce: &HelloAnnouncement,
 ) -> Result<NegotiatedSession, HelloError> {
+    exchange_encoded_hello(stream, noise, ours, encode_hello(ours, announce)).await
+}
+
+/// The hello exchange of the computer that dials a leaf bridge (fed-wire
+/// §3.9): it sends [`encode_leaf_bridge_hello`] and reads the other side's
+/// ordinary hello under the same rules and deadline as any hello.
+pub async fn exchange_leaf_bridge_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    bridge_id: Option<&str>,
+) -> Result<NegotiatedSession, HelloError> {
+    exchange_encoded_hello(
+        stream,
+        noise,
+        ours,
+        encode_leaf_bridge_hello(ours, bridge_id),
+    )
+    .await
+}
+
+/// Send `our_hello` and read the peer's: the one hello exchange every
+/// session kind runs.
+async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    our_hello: Vec<u8>,
+) -> Result<NegotiatedSession, HelloError> {
     // One deadline bounds the whole exchange: sending our hello as well as
     // reading theirs, so a peer that never reads cannot stall the send. A
     // refusal carries it, so its bye is held to the same budget.
@@ -897,8 +926,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     let limits = |what: String| HelloError::LimitsUnsupported { what, deadline };
 
     // Send our hello as one fed-frame.
-    let hello_frame =
-        encode_frame(&encode_hello(ours, announce), &[]).map_err(HelloError::Encode)?;
+    let hello_frame = encode_frame(&our_hello, &[]).map_err(HelloError::Encode)?;
     match tokio::time::timeout_at(deadline, send_plaintext(stream, noise, &hello_frame)).await {
         Ok(sent) => sent?,
         Err(_) => return Err(HelloError::Timeout),
@@ -2941,7 +2969,8 @@ mod tests {
     ///
     /// - `advance_write` is polled only as a pump arm beside the fence and
     ///   current shared staleness deadline; it never suspends an arm body.
-    /// - `exchange_hello_announcing` sends our hello under the hello deadline.
+    /// - `exchange_encoded_hello` sends our hello, of any session kind, under
+    ///   the hello deadline.
     /// - `send_bye_bounded` sends a bye under `BYE_WRITE_TIMEOUT`.
     #[test]
     fn every_raw_session_write_is_bounded() {
@@ -2963,7 +2992,7 @@ mod tests {
         let expected = vec![
             "advance_write: .flush(".to_string(),
             "advance_write: .write(".to_string(),
-            "exchange_hello_announcing: send_plaintext(".to_string(),
+            "exchange_encoded_hello: send_plaintext(".to_string(),
             "send_bridge_ready_bounded: send_plaintext(".to_string(),
             "send_bye_bounded: send_plaintext(".to_string(),
             // Pairing never starts a driver; its single result has the

@@ -1,0 +1,833 @@
+//! Leaf bridges between two in-process callosum runtimes, with a local TCP
+//! listener standing in for the hub computer's NATS leaf port. Each runtime
+//! has its own store, roster, hub row and connection manager; the tests
+//! connect them through the same code paths the listener and the relay use.
+use super::*;
+use crate::roster::{LocalTrust, RosterEntry};
+use fed_core::bridge::{BYE_BRIDGE_UNAVAILABLE, BYE_BUSY, FEATURE_LEAF_BRIDGE_V1};
+use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
+use fed_core::session::{exchange_hello, SessionDriver};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// A hang guard for waits on something that should happen.
+const WAIT: Duration = Duration::from_secs(30);
+
+fn temp_root(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("leaf-bridge-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+/// One callosum process paired with one other computer.
+struct Computer {
+    root: PathBuf,
+    keypair: Arc<DeviceKeypair>,
+    shared: Arc<Shared>,
+    runtime: Arc<RendezvousRuntime>,
+    /// Hands accepted or redeemed connections to the peer's connection
+    /// manager, which runs the real hello and bridge admission.
+    prepare: mpsc::UnboundedSender<RawConnection>,
+}
+
+impl Drop for Computer {
+    fn drop(&mut self) {
+        self.shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Computer {
+    /// Build the process. `peer_address` is the peer's profile address, the
+    /// only direct candidate the bridge dials. `peer_class` is the class
+    /// the roster records for the peer.
+    fn start(
+        tag: &str,
+        keypair: Arc<DeviceKeypair>,
+        peer: PublicKey,
+        peer_address: Option<SocketAddr>,
+        peer_class: Option<&str>,
+    ) -> Self {
+        let root = temp_root(tag);
+        let store = Arc::new(
+            FedStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "callosum".to_string(),
+                storage_namespace: "default".to_string(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: root.join("store.db").to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        let mut peer_entry = serde_json::json!({
+            "name": "other",
+            "public_key_hex": peer.to_hex(),
+            "expose_profile": "none",
+            "bind_identity": {"project_root": ".", "session": "s"},
+        });
+        if let Some(address) = peer_address {
+            peer_entry["address"] = serde_json::json!(address.to_string());
+        }
+        let profile = Profile::parse(
+            &serde_json::json!({
+                "device_key_path": "/tmp/leaf-bridge.key",
+                "expose_profiles": {"none": {"expose": []}},
+                "peers": [peer_entry],
+            })
+            .to_string(),
+            keypair.public(),
+        )
+        .unwrap();
+        let shared = Arc::new(Shared::for_test(
+            Arc::clone(&keypair),
+            profile,
+            store,
+            &root,
+        ));
+        let (mut runtimes, _router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        if peer_class == Some("computer") {
+            entry.device_class = Some(DeviceClass::Computer);
+        }
+        let entry = shared.store.roster_upsert(peer, entry).unwrap();
+        if let Some(class) = peer_class {
+            crate::store::roster_cli_set_class(
+                &root.join("store.db"),
+                peer,
+                entry.roster_version,
+                None,
+                class,
+            )
+            .unwrap();
+        }
+        let entry = shared.store.roster_entry(peer).unwrap().unwrap();
+        runtime.publish_roster_entry_startup(peer, entry);
+        let manager = ConnectionManager::new(runtimes.remove(0));
+        let (prepare, mut connections) = mpsc::unbounded_channel::<RawConnection>();
+        tokio::spawn(async move {
+            while let Some(raw) = connections.recv().await {
+                // A bridge hello never becomes an ordinary session.
+                assert!(manager.prepare_session(raw).await.is_none());
+            }
+        });
+        Self {
+            root,
+            keypair,
+            shared,
+            runtime,
+            prepare,
+        }
+    }
+
+    fn key(&self) -> PublicKey {
+        self.keypair.public()
+    }
+
+    fn admission(&self, peer: PublicKey) -> Arc<PeerAdmission> {
+        Arc::clone(
+            &self
+                .runtime
+                .peers
+                .lock()
+                .unwrap()
+                .get(&peer)
+                .expect("peer admission")
+                .admission,
+        )
+    }
+
+    /// Make this computer the hub, with `leaf_port` as its leaf port.
+    fn be_hub(&self, leaf_port: Option<u16>) {
+        let own = self.key().fingerprint();
+        self.shared.store.hub_set(Some(&own), &own, None).unwrap();
+        self.shared
+            .store
+            .hub_update_local_pin(&own, leaf_port.map(pin))
+            .unwrap();
+    }
+
+    /// Learn from `hub`'s hello that it is the hub.
+    fn follow_hub(&self, hub: PublicKey) {
+        let captured = self
+            .shared
+            .store
+            .roster_ceremony_counter(hub)
+            .unwrap()
+            .unwrap();
+        let announcement = HubAnnouncement {
+            choice: HubChoice {
+                kind: "computer".into(),
+                fingerprint: Some(hub.fingerprint()),
+                generation: 1,
+                set_by: hub.fingerprint(),
+            },
+            pin: Some(pin(7422)),
+        };
+        self.shared
+            .store
+            .record_session_facts(
+                hub,
+                captured,
+                &HelloAnnouncement {
+                    hub: Some(announcement),
+                    ..Default::default()
+                },
+                unix_now_ms(),
+            )
+            .unwrap();
+        assert_eq!(self.runtime.hub_read().unwrap()["hub"]["source"], "peer");
+    }
+
+    /// Hand `raw` to this computer's connection manager, as the listener or
+    /// a relay redemption does.
+    fn accept(&self, raw: RawConnection) {
+        self.prepare.send(raw).unwrap();
+    }
+}
+
+fn pin(leaf_port: u16) -> HubPin {
+    HubPin {
+        spki_sha256: "ab".repeat(32),
+        leaf_port,
+    }
+}
+
+/// Two keypairs ordered so that `lower_pubkey_initiates(first, second)`
+/// equals `first_lower`.
+fn ordered_keys(first_lower: bool) -> (Arc<DeviceKeypair>, Arc<DeviceKeypair>) {
+    loop {
+        let first = DeviceKeypair::generate().unwrap();
+        let second = DeviceKeypair::generate().unwrap();
+        if lower_pubkey_initiates(first.public(), second.public()) == first_lower {
+            return (Arc::new(first), Arc::new(second));
+        }
+    }
+}
+
+/// A Noise connection from `dialer` to `listener`: the dialer's end, and the
+/// listener's end as the connection its manager receives.
+async fn noise_pair(
+    dialer: &DeviceKeypair,
+    listener: &DeviceKeypair,
+    carrier: CarrierKind,
+) -> (RawConnection, RawConnection) {
+    let (mut a, mut b) = tokio::io::duplex(1 << 20);
+    let pinned = [dialer.public()];
+    let (dialed, accepted) = tokio::join!(
+        initiate(&mut a, dialer, listener.public()),
+        respond(&mut b, listener, &pinned),
+    );
+    let raw = |stream: tokio::io::DuplexStream, noise| RawConnection {
+        stream: Box::new(stream),
+        noise,
+        local_attempt_id: None,
+        source: CandidateSource::PersistedDiscovery,
+        carrier,
+        remote_endpoint: if carrier == CarrierKind::RelayWs {
+            RemoteEndpoint::Relay
+        } else {
+            RemoteEndpoint::Unknown
+        },
+    };
+    (raw(a, dialed.unwrap()), raw(b, accepted.unwrap()))
+}
+
+/// A relay stand-in: the dialing computer's end of a pipe whose other end
+/// its peer's connection manager redeems, as a relay grant would.
+fn relay_through(dialer: &Computer, peer: &Computer) -> TestRelayDial {
+    let keypair = Arc::clone(&dialer.keypair);
+    let peer_keypair = Arc::clone(&peer.keypair);
+    let prepare = peer.prepare.clone();
+    Arc::new(move |_| {
+        let keypair = Arc::clone(&keypair);
+        let peer_keypair = Arc::clone(&peer_keypair);
+        let prepare = prepare.clone();
+        Box::pin(async move {
+            let (dialed, accepted) =
+                noise_pair(&keypair, &peer_keypair, CarrierKind::RelayWs).await;
+            prepare.send(accepted).ok()?;
+            Some(dialed)
+        })
+    })
+}
+
+/// A listener on `127.0.0.1` that hands each connection to the test.
+async fn listen() -> (SocketAddr, mpsc::UnboundedReceiver<TcpStream>) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            if tx.send(stream).is_err() {
+                return;
+            }
+        }
+    });
+    (address, rx)
+}
+
+/// The hub computer's real listener, reduced to its Noise responder pinning
+/// `paired`: each accepted connection goes to the hub's connection manager.
+async fn hub_listener(hub: &Computer, paired: PublicKey) -> SocketAddr {
+    let (address, mut accepted) = listen().await;
+    let keypair = Arc::clone(&hub.keypair);
+    let prepare = hub.prepare.clone();
+    tokio::spawn(async move {
+        while let Some(mut stream) = accepted.recv().await {
+            let Ok(noise) = respond(&mut stream, &keypair, &[paired]).await else {
+                continue;
+            };
+            let _ = prepare.send(RawConnection {
+                stream: Box::new(stream),
+                noise,
+                local_attempt_id: None,
+                source: CandidateSource::StaticProfile,
+                carrier: CarrierKind::Tcp,
+                remote_endpoint: RemoteEndpoint::Unknown,
+            });
+        }
+    });
+    address
+}
+
+/// An ordinary session between the two computers that negotiated
+/// `leaf-bridge-v1`, registered on the bridging computer. The hub side's
+/// events are served by the same functions its peer session calls.
+async fn ordinary_session(bridging: &Computer, hub: &Computer) {
+    let params = |name: &str| HelloParams {
+        max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
+        max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
+        max_in_flight: 8,
+        keepalive_interval_ms: fed_core::profile::DEFAULT_KEEPALIVE_MS,
+        incarnation: uuid::Uuid::new_v4().to_string(),
+        ledger_epoch: format!("ledger-{name}"),
+        device_name: name.to_string(),
+        features: vec![
+            FEATURE_MGMT_V1.to_string(),
+            FEATURE_LEAF_BRIDGE_V1.to_string(),
+        ],
+        connection_attempt_id: None,
+    };
+    let (mut a, mut b) = noise_pair(&bridging.keypair, &hub.keypair, CarrierKind::Tcp).await;
+    let (ours_a, ours_b) = (params("bridging"), params("hub"));
+    let (na, nb) = tokio::join!(
+        exchange_hello(&mut a.stream, &mut a.noise, &ours_a),
+        exchange_hello(&mut b.stream, &mut b.noise, &ours_b),
+    );
+    let (na, nb) = (na.unwrap(), nb.unwrap());
+    assert!(na.peer_supports_leaf_bridge());
+    let (driver_a, handle_a, mut events_a) =
+        SessionDriver::new(a.stream, a.noise, na.clone(), ours_a);
+    let (driver_b, handle_b, mut events_b) = SessionDriver::new(b.stream, b.noise, nb, ours_b);
+    tokio::spawn(driver_a.run());
+    tokio::spawn(driver_b.run());
+    bridging
+        .shared
+        .leaf_bridges
+        .note_ordinary_session(hub.key(), Some((&handle_a, &na)));
+    let bridges = Arc::clone(&bridging.shared.leaf_bridges);
+    let hub_key = hub.key();
+    tokio::spawn(async move {
+        while let Some(event) = events_a.recv().await {
+            if let SessionEvent::Frame(frame) = event {
+                if let FedHeader::BridgeRefused { bridge_id, code } = frame.header {
+                    bridges.refuse_request(&bridge_id, hub_key, code);
+                }
+            }
+        }
+    });
+    let shared = Arc::clone(&hub.shared);
+    let admission = hub.admission(bridging.key());
+    let bridging_key = bridging.key();
+    tokio::spawn(async move {
+        while let Some(event) = events_b.recv().await {
+            if let SessionEvent::Frame(frame) = event {
+                if let FedHeader::BridgeRequest { bridge_id } = frame.header {
+                    on_request(
+                        Arc::clone(&shared),
+                        Arc::clone(&admission),
+                        BridgePeer {
+                            public_key: bridging_key,
+                            name: "bridging".into(),
+                        },
+                        bridge_id,
+                        handle_b.clone(),
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Two paired computers: the bridging one follows the hub, and the hub's
+/// leaf port is a local listener the test drives.
+struct Pair {
+    bridging: Computer,
+    hub: Computer,
+    leaf: mpsc::UnboundedReceiver<TcpStream>,
+}
+
+/// `direct`: the bridging computer can dial the hub's listener.
+/// `bridging_lower`: the bridging computer's key sorts first.
+async fn pair(tag: &str, direct: bool, bridging_lower: bool) -> Pair {
+    let (bridging_key, hub_key) = ordered_keys(bridging_lower);
+    let (leaf_address, leaf) = listen().await;
+    let hub = Computer::start(
+        &format!("{tag}-hub"),
+        hub_key,
+        bridging_key.public(),
+        None,
+        Some("computer"),
+    );
+    let hub_address = if direct {
+        Some(hub_listener(&hub, bridging_key.public()).await)
+    } else {
+        None
+    };
+    let bridging = Computer::start(
+        &format!("{tag}-bridging"),
+        bridging_key,
+        hub.key(),
+        hub_address,
+        Some("computer"),
+    );
+    hub.be_hub(Some(leaf_address.port()));
+    bridging.follow_hub(hub.key());
+    ordinary_session(&bridging, &hub).await;
+    Pair {
+        bridging,
+        hub,
+        leaf,
+    }
+}
+
+impl Pair {
+    async fn open(&self) -> Result<u16, LeafBridgeRefusal> {
+        tokio::time::timeout(
+            WAIT,
+            self.bridging
+                .runtime
+                .leaf_bridge_open(&self.hub.key().fingerprint()),
+        )
+        .await
+        .expect("leaf_bridge_open must answer")
+    }
+
+    /// Open a bridge and connect ck-bus's side: the bridging computer's
+    /// loopback connection and the hub's leaf connection.
+    async fn connected(&mut self) -> (u16, TcpStream, TcpStream) {
+        let port = self.open().await.expect("the bridge opens");
+        let ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let leaf = tokio::time::timeout(WAIT, self.leaf.recv())
+            .await
+            .expect("the hub connects its leaf port")
+            .unwrap();
+        (port, ckbus, leaf)
+    }
+}
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed))
+        .collect()
+}
+
+/// Send `body` in through `from` and read it out of `to`.
+async fn carry(from: &mut TcpStream, to: &mut TcpStream, body: &[u8]) {
+    let (mut read, mut write) = to.split();
+    let mut received = vec![0u8; body.len()];
+    let (sent, got) = tokio::join!(from.write_all(body), read.read_exact(&mut received));
+    sent.unwrap();
+    got.unwrap();
+    assert_eq!(received, body);
+    let _ = write.flush().await;
+}
+
+/// Wait for `stream` to see its peer close.
+async fn closes(stream: &mut TcpStream) {
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(WAIT, stream.read_to_end(&mut rest))
+        .await
+        .expect("the connection must close");
+    assert!(
+        read.is_err() || rest.is_empty(),
+        "unexpected bytes: {rest:?}"
+    );
+}
+
+async fn wait_until(mut condition: impl FnMut() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("condition must become true");
+}
+
+/// The audit decisions recorded for leaf bridges, in order.
+fn bridge_audit_rows(computer: &Computer) -> Vec<crate::store::AuditEvent> {
+    crate::store::audit_cli_rows(&computer.root.join("store.db"))
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.tool == "leaf_bridge")
+        .collect()
+}
+
+#[tokio::test]
+async fn direct_bridge_carries_bytes_both_ways_and_closes_with_ckbus() {
+    let mut pair = pair("direct", true, true).await;
+    let (port, mut ckbus, mut leaf) = pair.connected().await;
+    // Larger than one Noise record each way.
+    let up = pattern(3 * fed_core::transport::MAX_PLAINTEXT + 11, 1);
+    let down = pattern(2 * fed_core::transport::MAX_PLAINTEXT + 7, 5);
+    carry(&mut ckbus, &mut leaf, &up).await;
+    carry(&mut leaf, &mut ckbus, &down).await;
+
+    // The listener accepted its one connection and closed.
+    assert!(
+        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err(),
+        "a second connection to the bridge port must be refused"
+    );
+
+    drop(ckbus);
+    closes(&mut leaf).await;
+    wait_until(|| {
+        pair.hub
+            .shared
+            .leaf_bridges
+            .serving_count(pair.bridging.key())
+            == 0
+    })
+    .await;
+    for computer in [&pair.bridging, &pair.hub] {
+        let rows = bridge_audit_rows(computer);
+        let closed = rows
+            .iter()
+            .find(|row| row.decision == "bridge_closed")
+            .expect("a closed row");
+        assert!(rows.iter().any(|row| row.decision == "bridge_opened"));
+        let detail: serde_json::Value =
+            serde_json::from_str(closed.detail.as_deref().unwrap()).unwrap();
+        let (to_leaf, from_leaf) = if computer.key() == pair.hub.key() {
+            (up.len(), down.len())
+        } else {
+            (down.len(), up.len())
+        };
+        assert_eq!(detail["to_leaf"], to_leaf as u64, "{detail}");
+        assert_eq!(detail["from_leaf"], from_leaf as u64, "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn closing_the_hub_leaf_closes_ckbus_connection() {
+    let mut pair = pair("leaf-close", true, false).await;
+    let (_, mut ckbus, mut leaf) = pair.connected().await;
+    carry(&mut ckbus, &mut leaf, b"ping").await;
+    drop(leaf);
+    closes(&mut ckbus).await;
+}
+
+#[tokio::test]
+async fn lower_key_bridging_computer_opens_the_relay_itself() {
+    let mut pair = pair("relay-lower", false, true).await;
+    let dial = relay_through(&pair.bridging, &pair.hub);
+    pair.bridging.shared.leaf_bridges.set_test_relay_dial(dial);
+    let (_, mut ckbus, mut leaf) = pair.connected().await;
+    carry(&mut ckbus, &mut leaf, &pattern(70_000, 2)).await;
+    carry(&mut leaf, &mut ckbus, &pattern(9, 3)).await;
+}
+
+#[tokio::test]
+async fn higher_key_bridging_computer_asks_the_hub_to_dial() {
+    let mut pair = pair("relay-higher", false, false).await;
+    let dial = relay_through(&pair.hub, &pair.bridging);
+    pair.hub.shared.leaf_bridges.set_test_relay_dial(dial);
+    let (_, mut ckbus, mut leaf) = pair.connected().await;
+    carry(&mut ckbus, &mut leaf, &pattern(70_000, 4)).await;
+    carry(&mut leaf, &mut ckbus, &pattern(70_000, 6)).await;
+    assert_eq!(pair.bridging.shared.leaf_bridges.pending_requests(), 0);
+}
+
+#[tokio::test]
+async fn higher_key_bridging_computer_reports_the_hub_refusal() {
+    // The hub's own row does not name it, so it refuses before dialing.
+    let pair = pair("relay-refused", false, false).await;
+    let dial = relay_through(&pair.hub, &pair.bridging);
+    pair.hub.shared.leaf_bridges.set_test_relay_dial(dial);
+    pair.hub
+        .shared
+        .store
+        .hub_set(None, &pair.hub.key().fingerprint(), None)
+        .unwrap();
+    assert_eq!(pair.open().await, Err(LeafBridgeRefusal::Unavailable));
+    assert_eq!(pair.bridging.shared.leaf_bridges.pending_requests(), 0);
+}
+
+/// Dial the bridging computer as the hub would on a request, carrying
+/// `bridge_id`, and return the code it closes with.
+async fn requested_bridge_verdict(pair: &Pair, bridge_id: &str) -> String {
+    let (mut dialed, accepted) = noise_pair(
+        &pair.hub.keypair,
+        &pair.bridging.keypair,
+        CarrierKind::RelayWs,
+    )
+    .await;
+    pair.bridging.accept(accepted);
+    exchange_leaf_bridge_hello(
+        &mut dialed.stream,
+        &mut dialed.noise,
+        &bridge_hello_params(&pair.hub.shared),
+        Some(bridge_id),
+    )
+    .await
+    .unwrap();
+    let mut reader = RecordReader::new();
+    match await_bridge_ready(
+        &mut dialed.stream,
+        &mut dialed.noise,
+        &mut reader,
+        tokio::time::Instant::now() + WAIT,
+    )
+    .await
+    {
+        Err(BridgeSetupError::Bye(code)) => code,
+        other => panic!("expected a bye, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn requested_bridges_need_a_live_single_use_request_from_the_hub() {
+    let pair = pair("request-ids", false, false).await;
+    let bridges = &pair.bridging.shared.leaf_bridges;
+
+    // Never requested.
+    assert_eq!(
+        requested_bridge_verdict(&pair, &mint_bridge_id()).await,
+        BYE_BRIDGE_UNAVAILABLE
+    );
+
+    // Expired.
+    let (expired, _answer) = bridges.register_request(
+        pair.hub.key(),
+        tokio::time::Instant::now() - Duration::from_secs(1),
+    );
+    assert_eq!(
+        requested_bridge_verdict(&pair, &expired).await,
+        BYE_BRIDGE_UNAVAILABLE
+    );
+
+    // Claimed once, then replayed.
+    let (id, answer) = bridges.register_request(
+        pair.hub.key(),
+        tokio::time::Instant::now() + BRIDGE_REQUEST_TTL,
+    );
+    let (mut dialed, accepted) = noise_pair(
+        &pair.hub.keypair,
+        &pair.bridging.keypair,
+        CarrierKind::RelayWs,
+    )
+    .await;
+    pair.bridging.accept(accepted);
+    exchange_leaf_bridge_hello(
+        &mut dialed.stream,
+        &mut dialed.noise,
+        &bridge_hello_params(&pair.hub.shared),
+        Some(&id),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(WAIT, answer).await.unwrap(),
+        Ok(RequestAnswer::Dialed(_))
+    ));
+    assert_eq!(
+        requested_bridge_verdict(&pair, &id).await,
+        BYE_BRIDGE_UNAVAILABLE
+    );
+
+    // A request sent to one peer cannot be answered by another.
+    let other = DeviceKeypair::generate().unwrap().public();
+    let (foreign, _answer) =
+        bridges.register_request(other, tokio::time::Instant::now() + BRIDGE_REQUEST_TTL);
+    assert!(bridges.claim_request(&foreign, pair.hub.key()).is_none());
+
+    // A live request, but the dialer is no longer this computer's hub.
+    let (live, _answer) = bridges.register_request(
+        pair.hub.key(),
+        tokio::time::Instant::now() + BRIDGE_REQUEST_TTL,
+    );
+    let own = pair.bridging.key().fingerprint();
+    pair.bridging
+        .shared
+        .store
+        .hub_set(Some(&own), &own, None)
+        .unwrap();
+    assert_eq!(
+        requested_bridge_verdict(&pair, &live).await,
+        BYE_BRIDGE_UNAVAILABLE
+    );
+}
+
+/// Dial the hub computer with a bridge hello and return how it answers:
+/// `Ok` for `bridge_ready`, else the `bye` code.
+async fn hub_verdict(bridging: &Computer, hub: &Computer) -> Result<(), String> {
+    let (mut dialed, accepted) =
+        noise_pair(&bridging.keypair, &hub.keypair, CarrierKind::Tcp).await;
+    hub.accept(accepted);
+    exchange_leaf_bridge_hello(
+        &mut dialed.stream,
+        &mut dialed.noise,
+        &bridge_hello_params(&bridging.shared),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut reader = RecordReader::new();
+    let verdict = await_bridge_ready(
+        &mut dialed.stream,
+        &mut dialed.noise,
+        &mut reader,
+        tokio::time::Instant::now() + WAIT,
+    )
+    .await;
+    match verdict {
+        Ok(()) => {
+            // Keep the bridge open for the caller's count of open bridges.
+            tokio::spawn(async move {
+                let _held = dialed;
+                std::future::pending::<()>().await;
+            });
+            Ok(())
+        }
+        Err(BridgeSetupError::Bye(code)) => Err(code),
+        Err(other) => panic!("unexpected bridge setup failure: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn hub_admission_refusals_answer_typed_byes() {
+    let mut pair = pair("admission", false, true).await;
+    let (bridging, hub) = (&pair.bridging, &pair.hub);
+
+    // Two bridges per peer, then busy.
+    assert_eq!(hub_verdict(bridging, hub).await, Ok(()));
+    assert_eq!(hub_verdict(bridging, hub).await, Ok(()));
+    assert_eq!(hub_verdict(bridging, hub).await, Err(BYE_BUSY.to_string()));
+    while pair.leaf.try_recv().is_ok() {}
+
+    // The leaf port refuses connections.
+    let closed_port = {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (bridging, hub) = (&pair.bridging, &pair.hub);
+    hub.shared.leaf_bridges.close_peer(bridging.key());
+    wait_until(|| hub.shared.leaf_bridges.serving_count(bridging.key()) == 0).await;
+    hub.be_hub(Some(closed_port));
+    assert_eq!(
+        hub_verdict(bridging, hub).await,
+        Err(BYE_BRIDGE_UNAVAILABLE.to_string())
+    );
+
+    // The hub does not know its leaf port.
+    hub.be_hub(None);
+    assert_eq!(
+        hub_verdict(bridging, hub).await,
+        Err(BYE_BRIDGE_UNAVAILABLE.to_string())
+    );
+
+    // This computer is not the hub.
+    hub.shared
+        .store
+        .hub_set(None, &hub.key().fingerprint(), None)
+        .unwrap();
+    assert_eq!(
+        hub_verdict(bridging, hub).await,
+        Err(BYE_BRIDGE_UNAVAILABLE.to_string())
+    );
+}
+
+#[tokio::test]
+async fn hub_refuses_a_peer_that_is_not_a_computer() {
+    let (bridging_key, hub_key) = ordered_keys(true);
+    let (leaf_address, _leaf) = listen().await;
+    let hub = Computer::start(
+        "not-computer-hub",
+        hub_key,
+        bridging_key.public(),
+        None,
+        None,
+    );
+    let bridging = Computer::start(
+        "not-computer-bridging",
+        bridging_key,
+        hub.key(),
+        None,
+        Some("computer"),
+    );
+    hub.be_hub(Some(leaf_address.port()));
+    assert_eq!(
+        hub_verdict(&bridging, &hub).await,
+        Err(BYE_BRIDGE_UNAVAILABLE.to_string())
+    );
+}
+
+#[tokio::test]
+async fn bridge_open_needs_a_negotiated_ordinary_session_to_the_hub() {
+    let pair = pair("no-session", true, true).await;
+    pair.bridging
+        .shared
+        .leaf_bridges
+        .note_ordinary_session(pair.hub.key(), None);
+    assert_eq!(pair.open().await, Err(LeafBridgeRefusal::Unsupported));
+    let other = DeviceKeypair::generate().unwrap().public().fingerprint();
+    assert_eq!(
+        pair.bridging.runtime.leaf_bridge_open(&other).await,
+        Err(LeafBridgeRefusal::NotHub)
+    );
+}
+
+#[tokio::test]
+async fn unpairing_the_hub_closes_its_bridges() {
+    let mut pair = pair("unpair", true, true).await;
+    let (_, mut ckbus, mut leaf) = pair.connected().await;
+    carry(&mut ckbus, &mut leaf, b"x").await;
+    pair.bridging.shared.leaf_bridges.close_peer(pair.hub.key());
+    closes(&mut ckbus).await;
+    closes(&mut leaf).await;
+}
+
+#[tokio::test]
+async fn an_unused_bridge_port_closes_after_the_accept_window() {
+    let mut pair = pair("accept-window", true, true).await;
+    let port = pair.open().await.expect("the bridge opens");
+    let mut leaf = tokio::time::timeout(WAIT, pair.leaf.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::sleep(BRIDGE_ACCEPT_WINDOW + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    closes(&mut leaf).await;
+    assert!(
+        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+            .await
+            .is_err(),
+        "the port must be closed once its window passed"
+    );
+    wait_until(|| {
+        bridge_audit_rows(&pair.bridging)
+            .iter()
+            .any(|row| row.decision == "bridge_closed")
+    })
+    .await;
+}

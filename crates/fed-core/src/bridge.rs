@@ -182,27 +182,27 @@ pub(crate) fn pre_ready_record(
     let frames = assembler
         .feed(plaintext)
         .map_err(|error| BridgeSetupError::Violation(error.to_string()))?;
+    // Every legal pre-ready frame ends this phase, so only the first frame of
+    // the record is read; anything behind it is judged by that frame's rule.
     let count = frames.len();
-    for (index, frame) in frames.into_iter().enumerate() {
-        match frame.header {
-            FedHeader::Bye { code, .. } => return Err(BridgeSetupError::Bye(code)),
-            FedHeader::BridgeReady if role == BridgeRole::Bridging => {
-                if index + 1 != count || assembler.in_progress() {
-                    return Err(BridgeSetupError::Violation(
-                        "bytes follow bridge_ready in its record".into(),
-                    ));
-                }
-                return Ok(PreReady::Ready);
+    let Some(frame) = frames.into_iter().next() else {
+        return Ok(PreReady::Pending);
+    };
+    match frame.header {
+        FedHeader::Bye { code, .. } => Err(BridgeSetupError::Bye(code)),
+        FedHeader::BridgeReady if role == BridgeRole::Bridging => {
+            if count != 1 || assembler.in_progress() {
+                return Err(BridgeSetupError::Violation(
+                    "bytes follow bridge_ready in its record".into(),
+                ));
             }
-            other => {
-                return Err(BridgeSetupError::Violation(format!(
-                    "{} before bridge_ready",
-                    crate::frame::header_type_name(&other)
-                )))
-            }
+            Ok(PreReady::Ready)
         }
+        other => Err(BridgeSetupError::Violation(format!(
+            "{} before bridge_ready",
+            crate::frame::header_type_name(&other)
+        ))),
     }
-    Ok(PreReady::Pending)
 }
 
 /// The bridging computer's wait for `bridge_ready`, after both hellos. Bytes

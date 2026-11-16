@@ -38,13 +38,13 @@ use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::{
     cli, computer_pairing, paired_devices_read, ACCOUNT_PIN_READ_OPERATION, ACCOUNT_READ_OPERATION,
     DEVICES_READ_OPERATION, DEVICES_WATCH_OPERATION, HUB_READ_OPERATION, HUB_SET_OPERATION,
-    HUB_WATCH_OPERATION, IDENTITY_READ_OPERATION, PAIRED_DEVICES_READ_OPERATION,
-    PAIRED_DEVICES_WATCH_OPERATION, PAIRING_CANCEL_OPERATION, PAIRING_CANDIDATES_READ_OPERATION,
-    PAIRING_CANDIDATES_WATCH_OPERATION, PAIRING_COMPUTER_CONFIRM_OPERATION,
-    PAIRING_COMPUTER_OPEN_OPERATION, PAIRING_COMPUTER_WATCH_OPERATION,
-    PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION,
-    PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
-    SHARING_SET_OPERATION, UNPAIR_OPERATION,
+    HUB_WATCH_OPERATION, IDENTITY_READ_OPERATION, LEAF_BRIDGE_OPEN_OPERATION,
+    PAIRED_DEVICES_READ_OPERATION, PAIRED_DEVICES_WATCH_OPERATION, PAIRING_CANCEL_OPERATION,
+    PAIRING_CANDIDATES_READ_OPERATION, PAIRING_CANDIDATES_WATCH_OPERATION,
+    PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
+    PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
+    PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
+    PUSH_TARGETS_READ_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read};
 mod push_submit;
@@ -410,6 +410,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     name: HUB_WATCH_OPERATION.to_string(),
                     description: Some("Watches the chosen hub and TLS pin; reserved:ckbus only.".into()),
                     kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: LEAF_BRIDGE_OPEN_OPERATION.to_string(),
+                    description: Some("Opens a leaf bridge to the hub computer and returns a one-use loopback port; reserved:ckbus only.".into()),
+                    kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
                     name: HUB_SET_OPERATION.to_string(),
@@ -868,6 +873,7 @@ async fn run_module(
         catalog_credit_pool: fed_module::runtime::new_catalog_credit_pool(),
         catalog_parse_permits: fed_module::runtime::new_catalog_parse_permits(),
         startup_buffer_budget: fed_module::runtime::new_startup_buffer_budget(),
+        leaf_bridges: Default::default(),
     });
 
     seed_catalog_hub(&shared).await?;
@@ -1536,6 +1542,15 @@ impl ModuleHandler for FedModuleHandler {
                 } else {
                     fed_module::hub::watch(runtime, caller.as_ref(), &request.value, &ctx).await
                 }
+            }
+            LEAF_BRIDGE_OPEN_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                fed_module::leaf_bridge::open(runtime, caller.as_ref(), &request.value).await
             }
             ACCOUNT_PIN_READ_OPERATION => {
                 let path = self

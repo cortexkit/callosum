@@ -1834,6 +1834,10 @@ impl ConnectionManager {
             active.is_none(),
             "active session slot must be empty before install"
         );
+        self.runtime.shared.leaf_bridges.note_ordinary_session(
+            self.peer().public_key,
+            Some((&session.handle, &session.negotiated)),
+        );
         *active = Some(session);
         self.runtime.shared.register_active_peer(self.peer());
     }
@@ -1847,6 +1851,10 @@ impl ConnectionManager {
         let session = active.take();
         if session.is_some() {
             self.runtime.shared.unregister_active_peer(self.peer());
+            self.runtime
+                .shared
+                .leaf_bridges
+                .note_ordinary_session(self.peer().public_key, None);
         }
         session
     }
@@ -2536,6 +2544,10 @@ impl ConnectionManager {
             PeerControl::SnapshotWithdrawn => {
                 if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
                     self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
+                    self.runtime
+                        .shared
+                        .leaf_bridges
+                        .close_peer(self.peer().public_key);
                 }
                 self.cancel_pending_connections().await;
                 self.live_offers.clear();
@@ -2548,6 +2560,10 @@ impl ConnectionManager {
             PeerControl::ProfileWithdrawn(done) => {
                 self.link.forget_catalog().await;
                 self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
+                self.runtime
+                    .shared
+                    .leaf_bridges
+                    .close_peer(self.peer().public_key);
                 self.cancel_preparations().await;
                 self.cancel_pending_connections().await;
                 self.close_active_for_snapshot_withdrawal(active, dormant)
@@ -2644,6 +2660,10 @@ impl ConnectionManager {
         dormant: &mut Option<DormantPeerState>,
     ) {
         self.link.share_slot.close(FED_SUSPENDED_BYE);
+        self.runtime
+            .shared
+            .leaf_bridges
+            .close_peer(self.peer().public_key);
         if dormant.take().is_some() {
             self.link.teardown_reachable_close().await;
         }
@@ -2705,6 +2725,10 @@ impl ConnectionManager {
         self.link.machine_notice("unpaired");
         self.link.forget_catalog().await;
         self.link.share_slot.close(RECIPIENT_TOMBSTONED_BYE);
+        self.runtime
+            .shared
+            .leaf_bridges
+            .close_peer(self.peer().public_key);
         self.link
             .admission
             .close_session_admission(RECIPIENT_TOMBSTONED_BYE);

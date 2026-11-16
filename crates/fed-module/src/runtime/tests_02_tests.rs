@@ -534,6 +534,7 @@ impl Shared {
             catalog_credit_pool: new_catalog_credit_pool(),
             catalog_parse_permits: new_catalog_parse_permits(),
             startup_buffer_budget: new_startup_buffer_budget(),
+            leaf_bridges: Default::default(),
         }
     }
 }

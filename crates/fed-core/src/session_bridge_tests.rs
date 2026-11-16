@@ -127,7 +127,8 @@ mod leaf_bridge {
 
     #[tokio::test]
     async fn bridge_hello_refusals_answer_limits_unsupported() {
-        let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        type Edit = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<(&str, Edit)> = vec![
             (
                 "connection_attempt_id",
                 Box::new(|h| {

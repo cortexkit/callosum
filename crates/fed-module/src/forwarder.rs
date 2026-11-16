@@ -79,6 +79,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::HUB_READ_OPERATION,
     crate::HUB_WATCH_OPERATION,
     crate::HUB_SET_OPERATION,
+    crate::LEAF_BRIDGE_OPEN_OPERATION,
     crate::SHARING_SET_OPERATION,
     "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,
