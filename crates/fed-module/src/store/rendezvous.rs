@@ -1723,6 +1723,74 @@ pub(super) fn rdv_is_tombstoned_conn(
     Ok(maximum >= superseded_through)
 }
 
+/// Select a stable removal identity for each key admission currently bans.
+/// Selection uses payload fields, not arrival order, because cloud replay can
+/// deliver the same history in a different order on another computer.
+pub(super) fn current_account_tombstones_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<(PublicKey, LocalTombstoneRecord)>> {
+    let mut statement = conn.prepare(
+        "SELECT x25519_pubkey_hex FROM rdv_tombstones
+         UNION SELECT peer_pubkey_hex FROM rdv_tombstone_summary
+         UNION SELECT peer_pubkey_hex FROM rdv_tombstone_revision",
+    )?;
+    let keys = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut tombstones = Vec::new();
+    for key_hex in keys {
+        if !rdv_is_tombstoned_conn(conn, &key_hex)? {
+            continue;
+        }
+        let invalid = |reason: String| domain_error(StoreDomain::Tombstone, &reason);
+        let key = PublicKey::from_hex(&key_hex)
+            .map_err(|error| invalid(format!("tombstone public key is invalid: {error}")))?;
+        let mut records = Vec::new();
+        for (raw, column_generation) in load_tombstone_sql_rows(conn, &key_hex)? {
+            let record: LocalTombstoneRecord = serde_json::from_str(&raw)
+                .map_err(|error| invalid(format!("tombstone deserialization: {error}")))?;
+            if record.x25519_pubkey_hex != key_hex
+                || record_generation_text(&record) != column_generation.as_deref()
+            {
+                return Err(invalid(
+                    "tombstone payload disagrees with its durable columns".into(),
+                ));
+            }
+            let supersession = record
+                .supersession_generation
+                .as_ref()
+                .map(DecimalString::parse_u64)
+                .transpose()
+                .map_err(|error| invalid(format!("tombstone supersession is invalid: {error}")))?;
+            let issued = record
+                .issued_at_ms
+                .parse_u64()
+                .map_err(|error| invalid(format!("tombstone issue time is invalid: {error}")))?;
+            let generation = record
+                .generation
+                .parse_u64()
+                .map_err(|error| invalid(format!("tombstone generation is invalid: {error}")))?;
+            // A permanent removal dominates generational history. Otherwise
+            // the highest supersession generation controls the key; issue time
+            // and revoke generation break ties independently of insertion order.
+            let rank = (
+                supersession.is_some(),
+                std::cmp::Reverse(supersession.unwrap_or(0)),
+                issued,
+                generation,
+            );
+            records.push((rank, record));
+        }
+        records.sort_by_key(|(rank, _)| *rank);
+        let (_, record) = records
+            .into_iter()
+            .next()
+            .ok_or_else(|| invalid("tombstoned key has no durable removal payload".into()))?;
+        tombstones.push((key, record));
+    }
+    Ok(tombstones)
+}
+
 fn replace_own_registry_name_tx(
     tx: &rusqlite::Transaction<'_>,
     own_name: Option<(PublicKey, &str)>,

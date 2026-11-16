@@ -144,6 +144,19 @@ impl Fixture {
         read_devices(&self.store, &self.loaded_registry(), "claustrum", |_| false)
             .unwrap()
             .unwrap()
+            .devices
+    }
+
+    async fn read(&self) -> Value {
+        response(
+            handle_value(
+                Some(&self.runtime()),
+                Some(&self.keypair),
+                Some(&caller()),
+                &request(),
+            )
+            .await,
+        )
     }
 
     /// A registry whose installed catalog lists the vault with no switches.
@@ -186,6 +199,21 @@ fn descriptor(root: &std::path::Path) -> StorageDescriptor {
 
 fn key(byte: u8) -> PublicKey {
     PublicKey::from_hex(&hex::encode([byte; 32])).unwrap()
+}
+
+fn tombstone(
+    peer: PublicKey,
+    generation: u64,
+    supersession: Option<u64>,
+    issued_at_ms: u64,
+) -> LocalTombstoneRecord {
+    LocalTombstoneRecord {
+        x25519_pubkey_hex: peer.to_hex(),
+        enrollment_id: format!("enrollment-{generation}"),
+        generation: DecimalString::from(generation),
+        supersession_generation: supersession.map(DecimalString::from),
+        issued_at_ms: DecimalString::from(issued_at_ms),
+    }
 }
 
 fn caller() -> Principal {
@@ -545,7 +573,7 @@ async fn only_daemon_stamped_claustrum_is_allowed() {
             )
             .await
         ),
-        json!({"devices": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
+        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
     );
     for principal in [
         None,
@@ -595,7 +623,7 @@ async fn daemon_stamped_claustrum_can_read_pairing_identities() {
             )
             .await
         ),
-        json!({"devices": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}})
+        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}})
     );
 }
 
@@ -669,7 +697,8 @@ fn only_effectively_verified_non_tombstoned_peers_are_included() {
         |peer| peer == key(9),
     )
     .unwrap()
-    .unwrap();
+    .unwrap()
+    .devices;
     let mut expected = vec![key(1).fingerprint(), key(2).fingerprint()];
     expected.sort();
     assert_eq!(
@@ -900,7 +929,7 @@ async fn each_read_observes_unpair_and_repair_without_a_roster_poll() {
             )
             .await
         ),
-        json!({"devices": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
+        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
     );
     fixture.pair(peer, Some(DeviceClass::Computer));
     let second = response(
@@ -917,6 +946,208 @@ async fn each_read_observes_unpair_and_repair_without_a_roster_poll() {
         first["devices"][0]["pairing_id"],
         second["devices"][0]["pairing_id"]
     );
+}
+
+#[tokio::test]
+async fn tombstones_include_every_class_and_absent_roster_but_not_local_unpairs() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.read().await["tombstones"], json!([]));
+    for (byte, class) in [
+        (1, Some(DeviceClass::Computer)),
+        (2, Some(DeviceClass::Phone)),
+        (3, Some(DeviceClass::Sim)),
+        (4, None),
+        (5, Some(DeviceClass::Computer)),
+        (6, Some(DeviceClass::Computer)),
+    ] {
+        fixture.pair(key(byte), class);
+    }
+    fixture.store.roster_delete(key(5)).unwrap();
+    fixture.store.roster_delete(key(6)).unwrap();
+    assert_eq!(fixture.read().await["tombstones"], json!([]));
+    let records = [
+        tombstone(key(1), 7, None, 100),
+        tombstone(key(2), 8, Some(9), 200),
+        tombstone(key(3), 10, Some(11), 300),
+        tombstone(key(4), 12, Some(13), 400),
+        tombstone(key(6), 14, Some(15), 500),
+    ];
+    for record in &records {
+        fixture.store.rdv_append_tombstone(record).unwrap();
+    }
+    assert!(fixture.store.roster_entry(key(6)).unwrap().is_none());
+    let mut expected = vec![
+        json!({"fingerprint":key(1).fingerprint(), "removal_id":"100:permanent:7"}),
+        json!({"fingerprint":key(2).fingerprint(), "removal_id":"200:9:8"}),
+        json!({"fingerprint":key(3).fingerprint(), "removal_id":"300:11:10"}),
+        json!({"fingerprint":key(4).fingerprint(), "removal_id":"400:13:12"}),
+        json!({"fingerprint":key(6).fingerprint(), "removal_id":"500:15:14"}),
+    ];
+    expected.sort_by(|a, b| a["fingerprint"].as_str().cmp(&b["fingerprint"].as_str()));
+    let reply = fixture.read().await;
+    assert_eq!(reply["devices"], json!([]));
+    assert_eq!(reply["tombstones"], json!(expected));
+
+    fixture
+        .store
+        .rdv_record_supersession(key(2), 9, "equal", 1)
+        .unwrap();
+    assert!(fixture.store.rdv_is_tombstoned(key(2)).unwrap());
+    assert_eq!(fixture.read().await["tombstones"], json!(expected));
+    fixture
+        .store
+        .rdv_record_supersession(key(2), 10, "later", 2)
+        .unwrap();
+    fixture
+        .store
+        .rdv_record_supersession(key(1), 99, "later", 3)
+        .unwrap();
+    assert!(!fixture.store.rdv_is_tombstoned(key(2)).unwrap());
+    assert!(fixture.store.rdv_is_tombstoned(key(1)).unwrap());
+    expected.retain(|item| item["fingerprint"] != key(2).fingerprint());
+    assert_eq!(fixture.read().await["tombstones"], json!(expected));
+}
+
+#[tokio::test]
+async fn removal_id_uses_payload_fields_not_stored_serialization() {
+    let fixture = Fixture::new();
+    let record = tombstone(key(1), 41, Some(73), 101);
+    fixture.store.rdv_append_tombstone(&record).unwrap();
+    let before = fixture.read().await;
+    assert_eq!(
+        before["tombstones"],
+        json!([
+            {"fingerprint":key(1).fingerprint(), "removal_id":"101:73:41"}
+        ])
+    );
+    let compact = serde_json::to_string(&record).unwrap();
+    let replay = serde_json::to_string_pretty(&serde_json::to_value(&record).unwrap()).unwrap();
+    assert_ne!(compact, replay);
+    assert_eq!(
+        serde_json::from_str::<LocalTombstoneRecord>(&replay).unwrap(),
+        record
+    );
+    let conn = rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE rdv_tombstones SET record_json = ?1 WHERE x25519_pubkey_hex = ?2",
+            rusqlite::params![replay, key(1).to_hex()],
+        )
+        .unwrap(),
+        1
+    );
+    fixture.store.rdv_append_tombstone(&record).unwrap();
+    assert_eq!(fixture.read().await["tombstones"], before["tombstones"]);
+}
+
+#[tokio::test]
+async fn tombstone_selection_is_insertion_order_independent_and_ids_include_revoke_generation() {
+    let records = [
+        tombstone(key(1), 1, Some(100), 1),
+        tombstone(key(1), 2, None, 20),
+        tombstone(key(1), 3, None, 10),
+        tombstone(key(2), 4, Some(8), 1),
+        tombstone(key(2), 5, Some(9), 50),
+        tombstone(key(2), 6, Some(9), 40),
+        tombstone(key(2), 7, Some(9), 40),
+    ];
+    let forward = Fixture::new();
+    let reverse = Fixture::new();
+    for record in &records {
+        forward.store.rdv_append_tombstone(record).unwrap();
+    }
+    for record in records.iter().rev() {
+        reverse.store.rdv_append_tombstone(record).unwrap();
+    }
+    let mut expected = vec![
+        json!({"fingerprint":key(1).fingerprint(), "removal_id":"10:permanent:3"}),
+        json!({"fingerprint":key(2).fingerprint(), "removal_id":"40:9:6"}),
+    ];
+    expected.sort_by(|a, b| a["fingerprint"].as_str().cmp(&b["fingerprint"].as_str()));
+    assert_eq!(forward.read().await["tombstones"], json!(expected));
+    assert_eq!(reverse.read().await["tombstones"], json!(expected));
+
+    let shared_fields = Fixture::new();
+    shared_fields
+        .store
+        .rdv_append_tombstone(&records[6])
+        .unwrap();
+    assert_eq!(
+        shared_fields.read().await["tombstones"],
+        json!([
+            {"fingerprint":key(2).fingerprint(), "removal_id":"40:9:7"}
+        ])
+    );
+    shared_fields
+        .store
+        .rdv_append_tombstone(&records[5])
+        .unwrap();
+    assert_eq!(
+        shared_fields.read().await["tombstones"],
+        json!([
+            {"fingerprint":key(2).fingerprint(), "removal_id":"40:9:6"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn watch_observes_tombstone_append_and_supersession_without_roster_changes() {
+    use tokio_util::sync::CancellationToken;
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let serving = Arc::clone(&runtime);
+    let keypair = Arc::clone(&fixture.keypair);
+    let (send, mut received) = tokio::sync::mpsc::channel(8);
+    let ended = CancellationToken::new();
+    let cancel = ended.clone();
+    let task = tokio::spawn(async move {
+        serve_watch(
+            Some(&serving),
+            Some(&keypair),
+            Some(&caller()),
+            &watch_request(),
+            |bytes| {
+                std::future::ready(
+                    send.try_send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                        .is_ok(),
+                )
+            },
+            cancel.cancelled(),
+            Duration::from_millis(25),
+        )
+        .await
+    });
+    async fn next(received: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), received.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let initial = next(&mut received).await;
+    assert_eq!(initial["devices"], json!([]));
+    assert_eq!(initial["tombstones"], json!([]));
+    fixture
+        .store
+        .rdv_append_tombstone(&tombstone(key(1), 2, Some(3), 100))
+        .unwrap();
+    let removed = next(&mut received).await;
+    assert_eq!(removed["devices"], initial["devices"]);
+    assert_eq!(
+        removed["tombstones"],
+        json!([
+            {"fingerprint":key(1).fingerprint(), "removal_id":"100:3:2"}
+        ])
+    );
+    assert_eq!(removed, fixture.read().await);
+    fixture
+        .store
+        .rdv_record_supersession(key(1), 4, "new-enrollment", 1)
+        .unwrap();
+    assert_eq!(next(&mut received).await, initial);
+    assert!(!fixture.store.rdv_is_tombstoned(key(1)).unwrap());
+    assert!(fixture.store.roster_entry(key(1)).unwrap().is_none());
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
 }
 
 #[tokio::test]
@@ -1014,15 +1245,29 @@ async fn vectors_match_production() {
     }
     cases.push(json!({"name":"watch_not_ready", "request":watch_request(),
         "reply":watch_once(&fixture, None, Some(&caller()), &watch_request()).await}));
+    fixture.pair(key(5), Some(DeviceClass::Computer));
+    fixture.store.roster_delete(key(5)).unwrap();
+    let records = [
+        tombstone(key(1), 2, None, 1000),
+        tombstone(key(2), 3, Some(5), 2000),
+        tombstone(key(5), 4, Some(7), 3000),
+    ];
+    for record in &records {
+        fixture.store.rdv_append_tombstone(record).unwrap();
+    }
+    cases.push(json!({"name":"tombstones", "request":request(), "tombstone_records":records,
+        "reply":response(handle_value(Some(&runtime), Some(&fixture.keypair), Some(&caller()), &request()).await)}));
+    cases.push(json!({"name":"watch_tombstones", "request":watch_request(),
+        "reply":watch_once(&fixture, Some(&runtime), Some(&caller()), &watch_request()).await}));
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(
-            &json!({"version":1, "caller":"reserved:claustrum", "cases":cases})
+            &json!({"version":2, "caller":"reserved:claustrum", "cases":cases})
         )
         .unwrap()
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/paired-devices/cases.json");
+        .join("../../test-vectors/paired-devices-v2/cases.json");
     if std::env::var_os("UPDATE_PAIRED_DEVICES_VECTORS").is_some() {
         use sha2::{Digest, Sha256};
         // Build checkouts keep tracked files read-only; return generated bytes
@@ -1048,8 +1293,8 @@ async fn vectors_match_production() {
 #[test]
 fn vector_checksums() {
     use sha2::{Digest, Sha256};
-    let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/paired-devices");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/paired-devices-v2");
     let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
     let mut names = Vec::new();
     for line in sums.lines() {

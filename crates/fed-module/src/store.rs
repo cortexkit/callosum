@@ -1484,6 +1484,11 @@ pub(crate) struct PairedDeviceState {
     pub tombstoned: bool,
 }
 
+pub(crate) struct PairedDevicesSnapshot {
+    pub devices: Vec<PairedDeviceState>,
+    pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
+}
+
 /// In-memory face of a block-reserved counter.
 ///
 /// Invariant: a value may be minted only while `next < reserved`, and

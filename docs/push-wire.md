@@ -2031,8 +2031,10 @@ call is refused with `fed_not_exposed`, even when the operation is exposed.
 
 The reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
 "devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
-"pairing_id":"<opaque string>","shares":[{"share":"<id>","enabled":false}]},...]}`,
-with devices sorted by fingerprint.
+"pairing_id":"<opaque string>","shares":[{"share":"<id>","enabled":false}]},...],
+"tombstones":[{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"},...]}`,
+with `devices` and `tombstones` sorted by fingerprint. Both arrays are always
+present, including when empty (`[]`).
 `self.static_public_key_hex` is the X25519 Noise static public key served by
 this computer and pinned by peers at pairing. Its computer fingerprint is the
 first 16 bytes of SHA-256 over the decoded 32-byte key, encoded as 32 lowercase
@@ -2046,6 +2048,25 @@ dissolved and tombstoned peers are excluded, including durable and transient
 tombstones. Roster eligibility, class and pairing stamp are read from a fresh
 store snapshot on every request, without waiting for the roster poller; an
 unpair is reflected on the next call. No result is cached.
+
+`tombstones` is the vault's source of account removals for epoch rotation. A
+local unpair only removes a device from `devices`; it does not create an account
+tombstone. The tombstone list is independent of device class, pairing eligibility
+and presence in the roster. It includes one entry for every public key the
+store's admission predicate currently considers tombstoned, excluding keys whose
+removal was superseded by a later authoritative re-enrollment. Roster eligibility
+and account tombstones are read from the same fresh store snapshot.
+
+`removal_id` is built only from immutable tombstone payload fields:
+`<issued_at_ms>:<supersession_generation>:<generation>`, where the last field
+is the revoke generation. A tombstone without a supersession generation uses
+`<issued_at_ms>:permanent:<generation>`. It never depends on stored JSON bytes,
+arrival order or a local timestamp, so replay serialization cannot change it.
+When a key has multiple tombstones, a permanent tombstone controls if any exists,
+choosing the lowest `issued_at_ms`. Otherwise the highest supersession generation
+controls, choosing the lowest `issued_at_ms` among ties. The lowest numeric revoke
+generation breaks any remaining tie. Admission remains the sole authority for
+whether the key appears; selecting a record does not reinterpret supersession.
 
 Each device's `shares` lists only the caller module's live switches available
 to the device's current class, ordered by share id, including disabled switches.
@@ -2072,7 +2093,8 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices/cases.json`.
+in `test-vectors/paired-devices-v2/cases.json`. The earlier samples in
+`test-vectors/paired-devices/` remain unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -2086,7 +2108,8 @@ always receives `fed_not_exposed`.
 
 The first notice is the complete `paired_devices_read` reply at once. A fresh
 full snapshot follows when a device is added or removed, its `pairing_id` or
-class changes, or its caller-scoped `shares` change. A serving identity change
+class changes, its caller-scoped `shares` change, or the current account tombstone
+set changes (including a new removal or its supersession). A serving identity change
 also produces a snapshot. As with `devices_watch`, the inventory is re-read
 off the async workers once a second while the watch is open; notices are at
 least one second apart, changes coalesce, and identical snapshots are suppressed.

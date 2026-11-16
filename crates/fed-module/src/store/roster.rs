@@ -14,6 +14,26 @@ pub struct RosterAttestation {
     pub build_class: Option<BuildClass>,
 }
 
+fn paired_devices_snapshot_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<PairedDeviceState>> {
+    let mut devices = Vec::new();
+    for (key, entry) in roster_entries_conn(conn)? {
+        let ceremony_counter = conn.query_row(
+            "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![key.to_hex()],
+            |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
+        )?;
+        devices.push(PairedDeviceState {
+            key,
+            entry,
+            ceremony_counter,
+            tombstoned: rdv_is_tombstoned_conn(conn, &key.to_hex())?,
+        });
+    }
+    Ok(devices)
+}
+
 impl FedStore {
     /// Publish only observations of the still-verified computer incarnation.
     /// The version check prevents an in-flight catalog resurrecting revoked data.
@@ -311,22 +331,26 @@ impl FedStore {
     pub(crate) fn paired_devices_snapshot(&self) -> Result<Vec<PairedDeviceState>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let mut devices = Vec::new();
-            for (key, entry) in roster_entries_conn(&tx)? {
-                let ceremony_counter = tx.query_row(
-                    "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
-                    rusqlite::params![key.to_hex()],
-                    |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
-                )?;
-                devices.push(PairedDeviceState {
-                    key,
-                    entry,
-                    ceremony_counter,
-                    tombstoned: rdv_is_tombstoned_conn(&tx, &key.to_hex())?,
-                });
-            }
+            let devices = paired_devices_snapshot_conn(&tx)?;
             tx.commit()?;
             Ok(devices)
+        })
+    }
+
+    /// Read account removals alongside pairing eligibility so a concurrent
+    /// tombstone commit cannot make the two parts of the vault snapshot disagree.
+    pub(crate) fn paired_devices_account_snapshot(
+        &self,
+    ) -> Result<PairedDevicesSnapshot, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let devices = paired_devices_snapshot_conn(&tx)?;
+            let tombstones = rendezvous::current_account_tombstones_conn(&tx)?;
+            tx.commit()?;
+            Ok(PairedDevicesSnapshot {
+                devices,
+                tombstones,
+            })
         })
     }
 

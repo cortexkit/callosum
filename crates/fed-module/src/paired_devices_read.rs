@@ -24,6 +24,18 @@ pub(crate) struct PairedShare {
     pub(crate) enabled: bool,
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct PairedDevices {
+    devices: Vec<PairedDevice>,
+    tombstones: Vec<PairedTombstone>,
+}
+
+#[derive(Debug, Serialize)]
+struct PairedTombstone {
+    fingerprint: String,
+    removal_id: String,
+}
+
 /// Only the daemon-attested vault module may read pairing identities.
 pub async fn handle_value(
     runtime: Option<&Arc<RendezvousRuntime>>,
@@ -105,8 +117,9 @@ async fn read_reply(
         }
     };
     match read {
-        Ok(devices) => Ok(serde_json::json!({
-            "devices": devices,
+        Ok(snapshot) => Ok(serde_json::json!({
+            "devices": snapshot.devices,
+            "tombstones": snapshot.tombstones,
             "self": {"static_public_key_hex": keypair.public().to_hex()},
         })),
         Err(()) => Err(HandlerOutcome::Error {
@@ -168,9 +181,10 @@ pub(crate) fn read_devices(
     sharing: &crate::runtime::SharingRegistry,
     module_id: &str,
     transiently_tombstoned: impl Fn(PublicKey) -> bool,
-) -> Result<Option<Vec<PairedDevice>>, StoreError> {
+) -> Result<Option<PairedDevices>, StoreError> {
+    let snapshot = store.paired_devices_account_snapshot()?;
     let mut devices = Vec::new();
-    for state in store.paired_devices_snapshot()? {
+    for state in snapshot.devices {
         if !state.entry.effective_verified()
             || state.tombstoned
             || transiently_tombstoned(state.key)
@@ -195,7 +209,27 @@ pub(crate) fn read_devices(
         });
     }
     devices.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
-    Ok(Some(devices))
+    let mut tombstones: Vec<_> = snapshot
+        .tombstones
+        .into_iter()
+        .map(|(key, record)| PairedTombstone {
+            fingerprint: key.fingerprint(),
+            removal_id: format!(
+                "{}:{}:{}",
+                record.issued_at_ms.as_str(),
+                record
+                    .supersession_generation
+                    .as_ref()
+                    .map_or("permanent", fed_core::rdv::DecimalString::as_str),
+                record.generation.as_str()
+            ),
+        })
+        .collect();
+    tombstones.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    Ok(Some(PairedDevices {
+        devices,
+        tombstones,
+    }))
 }
 
 #[cfg(test)]
