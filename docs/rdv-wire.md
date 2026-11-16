@@ -1,6 +1,6 @@
 # rdv-wire — the CortexKit rendezvous & relay protocol (v1 draft)
 
-**Status:** r3 — GATED amendment batch at r5 (round 4, oracle
+**Status:** r4 — adds the ck-bus hub descriptor (§6.4.2). GATED amendment batch at r5 (round 4, oracle
 bg_3129e794: generation/rollover/bounding/receipt/plan folds all PASS;
 one clustered MAJOR folded here — evidence rows store the FULL original
 device_joined payload (identity-only fields could not recreate the
@@ -903,6 +903,8 @@ unsigned resync would let a MITM force clients into snapshot churn),
 carries; §6.4.1), `device_approval_pending`, `device_approval_resolved`,
 `device_removal_pending`, `device_removal_resolved`, `device_merge_pending`,
 `device_merge_resolved` (assert current operation state; §5.7).
+The ck-bus-only `hub_descriptor` (§6.4.2) uses the same signed envelope;
+callosum never verifies or forwards it.
 **Plain types** (no account-state assertion): `hello_challenge`,
 `relay_grant` (integrity: the grant is only usable with the device's
 own PoP; a forged grant fails at the relay), `refusal`, pongs.
@@ -1388,6 +1390,59 @@ An epoch push is a membership-authority change for the RECEIVING
 device's own org — not a peer registry update. A device with no
 membership in the named org treats it as a logged no-op, and receipt is
 never grounds to widen or reset local trust.
+
+### 6.4.2 `hub_descriptor` payload (normative)
+
+The rendezvous service's AccountDO signer produces an account-signed
+descriptor telling a computer's ck-bus where a CortexKit-hosted NATS hub is.
+It uses the usual signed envelope
+`{type: "signed", key_id, payload, sig_hex}` (§5.1), with the strict JSON
+and canonical-signature rules of §1.2. The payload members, shown in order,
+are:
+
+```json
+{
+  "type": "hub_descriptor",
+  "account_ulid": "01K00000000000000000000070",
+  "endpoints": ["hub-1.example.test:7422", "hub-2.example.test:7422"],
+  "ca_spki_sha256": "abababababababababababababababababababababababababababababababab",
+  "nats_account": "AAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB776S",
+  "iat_ms": "1800000000000",
+  "exp_ms": "1807776000000"
+}
+```
+
+- `type` MUST be the literal string `"hub_descriptor"`.
+- `account_ulid` is the account's ULID string.
+- `endpoints` is an array of hub endpoint strings in `host:port` form,
+  without a URL scheme.
+- `ca_spki_sha256` is the SHA-256 digest of the hub CA's SubjectPublicKeyInfo,
+  encoded as 64 lowercase hexadecimal characters.
+- `nats_account` is the NATS account public NKey string (the uppercase
+  base32 account key beginning with `A`, not a seed or credential).
+- `iat_ms` and `exp_ms` are the issue and expiry times in milliseconds since
+  epoch, encoded as §1.2 decimal strings, never JSON numbers.
+
+ck-bus is the reader. It MUST use the account signing key pinned by callosum
+at enrollment and served through `callosum.account_pin_read`, with no key
+fetch. Callosum itself MUST NOT verify or forward hub descriptors.
+
+A reader MUST apply these checks in order, stopping at the first refusal:
+
+1. The envelope's `key_id` MUST match the pinned account signing key's
+   `key_id`; otherwise refuse `wrong_key`.
+2. Verify the envelope signature over the raw payload using that pinned
+   key and the §1.2 rules; otherwise refuse `bad_signature`.
+3. The payload's `type` MUST equal `"hub_descriptor"`; otherwise refuse
+   `wrong_type`.
+4. The payload's `account_ulid` MUST equal the reader's account; otherwise
+   refuse `wrong_account`.
+5. `now_ms` MUST be strictly less than `exp_ms`; otherwise refuse `expired`
+   (equality is expired).
+
+The order is fixed so every reader names the same refusal for the same bytes.
+The shared TypeScript-produced cases are in
+`test-vectors/rdv-wire/hub-descriptor.jsonl`.
 
 ### 6.5 Initiator rule (signaling layer only; normative here)
 
