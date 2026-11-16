@@ -756,6 +756,68 @@ async fn hub_admission_refusals_answer_typed_byes() {
     );
 }
 
+/// Make every hub-row read on `store` take `delay` while `slow` is set,
+/// counting the reads in `reads`. The hook re-arms itself, because each
+/// armed callback fires once.
+fn slow_hub_reads(
+    store: Arc<FedStore>,
+    slow: Arc<std::sync::atomic::AtomicBool>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+    delay: Duration,
+) {
+    let hooks = Arc::clone(&store);
+    hooks
+        .fault_hooks()
+        .arm_callback(crate::store::FaultPoint::HubRead, move || {
+            if slow.load(std::sync::atomic::Ordering::SeqCst) {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(delay);
+                slow_hub_reads(store, slow, reads, delay);
+            }
+        });
+}
+
+#[tokio::test]
+async fn a_slow_hub_row_read_never_holds_the_async_runtime() {
+    // The test runtime has one thread. A hub-row read made on it would stop
+    // every task, the ticker below included, for the read's whole delay.
+    const DELAY: Duration = Duration::from_millis(500);
+    let pair = pair("slow-store", false, true).await;
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    slow_hub_reads(
+        Arc::clone(&pair.hub.shared.store),
+        Arc::clone(&slow),
+        Arc::clone(&reads),
+        DELAY,
+    );
+    let verdict = hub_verdict(&pair.bridging, &pair.hub);
+    tokio::pin!(verdict);
+    let mut longest_gap = Duration::ZERO;
+    let mut last = std::time::Instant::now();
+    let verdict = tokio::time::timeout(WAIT, async {
+        loop {
+            tokio::select! {
+                verdict = &mut verdict => break verdict,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                    longest_gap = longest_gap.max(last.elapsed());
+                    last = std::time::Instant::now();
+                }
+            }
+        }
+    })
+    .await
+    .expect("admission must answer while the store is slow");
+    slow.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(verdict, Ok(()), "a slow store still admits the bridge");
+    // The hello's own announcement read and the admission read were slow.
+    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert!(
+        longest_gap < DELAY / 2,
+        "the runtime stalled for {longest_gap:?} during a hub-row read"
+    );
+}
+
 #[tokio::test]
 async fn hub_refuses_a_peer_that_is_not_a_computer() {
     let (bridging_key, hub_key) = ordered_keys(true);

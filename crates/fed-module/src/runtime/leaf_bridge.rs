@@ -314,24 +314,42 @@ fn bridge_hello_params(shared: &Shared) -> HelloParams {
     }
 }
 
+/// How long a bridge admission waits for the stored hub row before refusing.
+const HUB_ROW_READ_BOUND: Duration = Duration::from_secs(5);
+
+/// The stored hub choice, read on the blocking pool so a slow store never
+/// holds an async worker. A read that fails, or takes longer than
+/// [`HUB_ROW_READ_BOUND`], counts as no hub, which refuses the bridge.
+async fn stored_hub(shared: &Shared) -> Option<fed_core::frame::HubAnnouncement> {
+    let store = Arc::clone(&shared.store);
+    let read = run_blocking("leaf bridge hub row", move || store.hub_read());
+    match tokio::time::timeout(HUB_ROW_READ_BOUND, read).await {
+        Ok(Ok(Ok(hub))) => hub,
+        _ => None,
+    }
+}
+
 /// Whether this computer may carry a bridge for `peer` as the hub computer,
 /// and its leaf port if so: the peer is a verified, currently paired computer
-/// admitted for sessions, this computer is the hub its own hub row names, and
-/// it knows its leaf port.
-fn hub_admission(shared: &Shared, admission: &PeerAdmission) -> Result<u16, &'static str> {
+/// admitted for sessions, this computer (`own`) is the hub its stored hub
+/// choice `hub` names, and it knows its leaf port.
+fn hub_admission(
+    admission: &PeerAdmission,
+    own: &str,
+    hub: Option<&fed_core::frame::HubAnnouncement>,
+) -> Result<u16, &'static str> {
     let computer = admission
         .roster_entry()
         .is_some_and(|entry| entry.device_class == Some(DeviceClass::Computer));
     if !computer || !admission.new_session_allowed() || !admission.effective_verified() {
         return Err(BYE_BRIDGE_UNAVAILABLE);
     }
-    let own = shared.keypair.public().fingerprint();
-    match shared.store.hub_read() {
-        Ok(Some(hub))
-            if hub.choice.kind == "computer"
-                && hub.choice.fingerprint.as_deref() == Some(own.as_str()) =>
+    match hub {
+        Some(hub)
+            if hub.choice.kind == "computer" && hub.choice.fingerprint.as_deref() == Some(own) =>
         {
             hub.pin
+                .as_ref()
                 .map(|pin| pin.leaf_port)
                 .ok_or(BYE_BRIDGE_UNAVAILABLE)
         }
@@ -339,9 +357,9 @@ fn hub_admission(shared: &Shared, admission: &PeerAdmission) -> Result<u16, &'st
     }
 }
 
-/// Whether `peer` is the hub this computer's own hub row names.
-fn peer_is_hub(shared: &Shared, peer: PublicKey) -> bool {
-    shared.store.hub_read().ok().flatten().is_some_and(|hub| {
+/// Whether `peer` is the hub this computer's stored hub choice `hub` names.
+fn peer_is_hub(hub: Option<&fed_core::frame::HubAnnouncement>, peer: PublicKey) -> bool {
+    hub.is_some_and(|hub| {
         hub.choice.kind == "computer"
             && hub.choice.fingerprint.as_deref() == Some(peer.fingerprint().as_str())
     })
@@ -368,9 +386,14 @@ pub(super) async fn prepare(
         .features
         .iter()
         .any(|feature| feature == FEATURE_LEAF_BRIDGE_V1);
+    let hub = if offered {
+        stored_hub(&shared).await
+    } else {
+        None
+    };
     if let Some(bridge_id) = negotiated.peer_bridge_id {
         let answer =
-            (offered && context.admission.new_session_allowed() && peer_is_hub(&shared, peer))
+            (offered && context.admission.new_session_allowed() && peer_is_hub(hub.as_ref(), peer))
                 .then(|| shared.leaf_bridges.claim_request(&bridge_id, peer))
                 .flatten();
         let refused = match answer {
@@ -397,8 +420,9 @@ pub(super) async fn prepare(
         }
         return;
     }
+    let own = shared.keypair.public().fingerprint();
     let admitted = if offered {
-        hub_admission(&shared, &context.admission).and_then(|port| {
+        hub_admission(&context.admission, &own, hub.as_ref()).and_then(|port| {
             shared
                 .leaf_bridges
                 .serving_slot(peer)
@@ -601,18 +625,21 @@ pub(super) fn on_request(
     let own = shared.keypair.public();
     let may_open_relay =
         lower_pubkey_initiates(own, peer.public_key) && relay_dial_possible(&shared);
-    let admitted = if may_open_relay {
-        hub_admission(&shared, &admission).and_then(|port| {
-            shared
-                .leaf_bridges
-                .serving_slot(peer.public_key)
-                .map(|slot| (port, slot))
-                .ok_or(BYE_BUSY)
-        })
-    } else {
-        Err(BYE_BRIDGE_UNAVAILABLE)
-    };
     tokio::spawn(async move {
+        // Admission reads the hub row, so it runs here, off the session's
+        // frame loop, and the read itself goes to the blocking pool.
+        let admitted = if may_open_relay {
+            let hub = stored_hub(&shared).await;
+            hub_admission(&admission, &own.fingerprint(), hub.as_ref()).and_then(|port| {
+                shared
+                    .leaf_bridges
+                    .serving_slot(peer.public_key)
+                    .map(|slot| (port, slot))
+                    .ok_or(BYE_BUSY)
+            })
+        } else {
+            Err(BYE_BRIDGE_UNAVAILABLE)
+        };
         let (port, slot) = match admitted {
             Ok(admitted) => admitted,
             Err(code) => {
