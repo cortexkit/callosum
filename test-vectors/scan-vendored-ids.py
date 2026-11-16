@@ -955,6 +955,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated paired-devices vectors)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },
+    "test-vectors/hello-identity-v2/README.md": {
+        "sha256": "4a2d9be4a1dbea7074bc7825da2dfe183d924f2ec49fd8c4de111bbb0532dd56",
+        "source_repo": "callosum (production-generated hello-identity-v2 vectors)",
+        "source_path": "test-vectors/hello-identity-v2/README.md",
+    },
+    "test-vectors/hello-identity-v2/SHA256SUMS": {
+        "sha256": "3fa4a3ddaf4f67a6636163c892062037575fbab6e41fcaa102599c4f28a6e6c5",
+        "source_repo": "callosum (production-generated hello-identity-v2 vectors)",
+        "source_path": "test-vectors/hello-identity-v2/SHA256SUMS",
+    },
+    "test-vectors/hello-identity-v2/hello-identity.jsonl": {
+        "sha256": "f04feed6dd677ee44eb7440555ea5bab93ea97cf8a1f01a05ac38757a1e5caf6",
+        "source_repo": "callosum (production-generated hello-identity-v2 vectors)",
+        "source_path": "crates/fed-core/src/session.rs",
+    },
     "test-vectors/peer-keys/cases.json": {
         "sha256": "8b23d3ab3a9827e4d83584ca441ea84201979ca61cbcbf1560be0fca320ef805",
         "source_repo": "callosum (production-generated peer-keys vectors)",

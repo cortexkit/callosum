@@ -182,6 +182,22 @@
                 .set_own_key_record_source(Arc::new(FixedRecord(own)));
         }
 
+        fn set_class(&self, peer: PublicKey, class: DeviceClass) {
+            let store = &self.shared.store;
+            let entry = store.roster_entry(peer).unwrap().unwrap();
+            let facts = store.learned_facts_read(peer).unwrap().unwrap();
+            crate::store::roster_cli_set_class(
+                &store_path(&self.root),
+                peer,
+                entry.roster_version,
+                facts.bound_machine_id.as_deref(),
+                class.as_str(),
+            )
+            .unwrap();
+            self.admission(peer)
+                .publish_roster_entry(store.roster_entry(peer).unwrap().unwrap());
+        }
+
         /// Whether the `peer_facts` row exists, read from the table itself.
         fn has_facts_row(&self, peer: PublicKey) -> bool {
             rusqlite::Connection::open(store_path(&self.root))
@@ -473,12 +489,110 @@
         );
         node.stop();
     }
-    /// An r6.6 record with five kinds, one more than a record may carry.
+    /// Both key maps are useful only to computers. A class assigned after
+    /// manager creation must be reflected in its outgoing hello.
     #[cfg(test)]
-    fn five_kind_record() -> serde_json::Value {
+    #[tokio::test]
+    async fn emitted_hello_key_maps_follow_the_current_roster_class() {
+        let record = KeyRecord::new([
+            (MSGSIG_KIND.to_string(), VersionedKey::new("0011", 1)),
+            (
+                VAULT_TRANSFER_KIND.to_string(),
+                VersionedKey::new("2233", 2),
+            ),
+            (
+                FLEET_EPOCH_WRAP_KIND.to_string(),
+                VersionedKey::new("4455", 3),
+            ),
+            (FLEET_RECORD_KIND.to_string(), VersionedKey::new("6677", 4)),
+        ])
+        .unwrap();
+        for class in [
+            Some(DeviceClass::Phone),
+            Some(DeviceClass::Sim),
+            None,
+            Some(DeviceClass::Computer),
+        ] {
+            let remote = DeviceKeypair::generate().unwrap();
+            let tag = format!("emit-key-{}", class.map_or("unknown", DeviceClass::as_str));
+            let mut node = node(&tag, Some(ID_LOCAL), &[(remote.public(), None)]);
+            node.set_own_record(Some(record.clone()));
+            node.shared
+                .store
+                .record_session_facts(
+                    remote.public(),
+                    1,
+                    &announce(None, Some(record.clone()), None),
+                    unix_now_ms(),
+                )
+                .unwrap();
+            let manager = node.manager_for(remote.public());
+            if let Some(class) = class {
+                node.set_class(remote.public(), class);
+            }
+            let (prepared, heard) = session(
+                &manager,
+                &node.keypair,
+                &remote,
+                RemoteHello::Announce(HelloAnnouncement::default()),
+            )
+            .await;
+            assert!(prepared, "class {class:?}");
+            let emitted = heard.unwrap().unwrap().peer_announcement;
+            assert_eq!(emitted.machine_id.as_deref(), Some(ID_LOCAL));
+            if class == Some(DeviceClass::Computer) {
+                assert_eq!(emitted.key_record.as_ref().unwrap().keys().len(), 4);
+                assert_eq!(emitted.key_record, Some(record.clone()));
+                assert_eq!(
+                    emitted.key_record_seen,
+                    Some(seen(&[
+                        (MSGSIG_KIND, 1),
+                        (VAULT_TRANSFER_KIND, 2),
+                        (FLEET_EPOCH_WRAP_KIND, 3),
+                        (FLEET_RECORD_KIND, 4),
+                    ]))
+                );
+            } else {
+                assert_eq!(emitted.key_record, None, "class {class:?}");
+                assert_eq!(emitted.key_record_seen, None, "class {class:?}");
+            }
+            node.stop();
+        }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn eight_kind_hello_is_parsed_and_stored() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("eight-kinds", None, &[(remote.public(), None)]);
+        let manager = node.manager_for(remote.public());
+        let record =
+            KeyRecord::new((0..8).map(|index| (format!("kind_{index}"), VersionedKey::new("aabb", 1))))
+                .unwrap();
+        let (prepared, _) = session(
+            &manager,
+            &node.keypair,
+            &remote,
+            RemoteHello::Announce(announce(None, Some(record.clone()), None)),
+        )
+        .await;
+        assert!(prepared);
+        assert_eq!(
+            node.runtime.peer_keys(remote.public()).unwrap().key_record,
+            Some(record)
+        );
+        node.stop();
+    }
+
+    /// Nine kinds exceed the reader bound, even though each kind is valid.
+    #[cfg(test)]
+    fn nine_kind_record() -> serde_json::Value {
         let entry = serde_json::json!({"pub": "00", "version": "1"});
         serde_json::json!({
-            "keys": { "a": entry, "b": entry, "c": entry, "d": entry, "e": entry },
+            "keys": {
+                "a": entry, "b": entry, "c": entry, "d": entry, "e": entry,
+                "f": entry, "g": entry, "h": entry, "i": entry
+            },
         })
     }
     /// A record over its bound fails the hello with `fed_limits_unsupported`
@@ -493,7 +607,7 @@
             &fed_core::session::encode_hello(&remote_params(), &announce(Some(ID_Y), None, None)),
         )
         .unwrap();
-        header["key_record"] = five_kind_record();
+        header["key_record"] = nine_kind_record();
         let (prepared, _) = session(
             &manager,
             &node.keypair,
@@ -521,7 +635,7 @@
     // Typed bye on a refused hello (fed-wire §6)
     // -----------------------------------------------------------------------
 
-    /// A remote whose hello carries a key record with five kinds, one more
+    /// A remote whose hello carries a key record with nine kinds, one more
     /// than the record allows.
     #[cfg(test)]
     fn over_bound_hello() -> Vec<u8> {
@@ -529,7 +643,7 @@
             &fed_core::session::encode_hello(&remote_params(), &announce(None, None, None)),
         )
         .unwrap();
-        header["key_record"] = five_kind_record();
+        header["key_record"] = nine_kind_record();
         serde_json::to_vec(&header).unwrap()
     }
     /// Noise-connect a pipe of `capacity` bytes per direction: the local end
@@ -871,6 +985,8 @@
             &[(first.public(), None), (second.public(), None)],
         );
         let own = record(2, "a1a1");
+        node.set_class(first.public(), DeviceClass::Computer);
+        node.set_class(second.public(), DeviceClass::Computer);
         node.set_own_record(Some(own.clone()));
         let first_manager = node.manager_for(first.public());
         let second_manager = node.manager_for(second.public());
@@ -959,6 +1075,7 @@
     async fn echo_above_one_kind_withholds_that_kind_only() {
         let peer = DeviceKeypair::generate().unwrap();
         let mut node = node("echo-per-kind", Some(ID_LOCAL), &[(peer.public(), None)]);
+        node.set_class(peer.public(), DeviceClass::Computer);
         let own = record(2, "a1a1");
         node.set_own_record(Some(own.clone()));
         let manager = node.manager_for(peer.public());
@@ -1122,6 +1239,7 @@
     async fn fleet_keys_are_announced_stored_and_omitted_independently() {
         let peer = DeviceKeypair::generate().unwrap();
         let mut node = node("fleet-keys", Some(ID_LOCAL), &[(peer.public(), None)]);
+        node.set_class(peer.public(), DeviceClass::Computer);
         let source = Arc::new(VaultOwnKeyRecord::default());
         node.shared.health.set_own_key_record_source(source.clone());
         let manager = node.manager_for(peer.public());
@@ -1239,6 +1357,7 @@
     async fn own_transfer_key_is_announced_rotated_and_omitted_independently() {
         let peer = DeviceKeypair::generate().unwrap();
         let mut node = node("own-transfer", Some(ID_LOCAL), &[(peer.public(), None)]);
+        node.set_class(peer.public(), DeviceClass::Computer);
         let source = Arc::new(VaultOwnKeyRecord::default());
         node.shared.health.set_own_key_record_source(source.clone());
         let manager = node.manager_for(peer.public());
@@ -1287,6 +1406,7 @@
     async fn own_record_follows_the_vault_and_announces_nothing_after_a_failed_read() {
         let peer = DeviceKeypair::generate().unwrap();
         let mut node = node("own-vault", Some(ID_LOCAL), &[(peer.public(), None)]);
+        node.set_class(peer.public(), DeviceClass::Computer);
         let source = Arc::new(VaultOwnKeyRecord::default());
         node.shared
             .health
@@ -1556,6 +1676,8 @@
         }
         let mut node_a = Node::start(&root_a, Arc::clone(&key_a), &[key_b.public()]);
         let mut node_b = Node::start(&root_b, Arc::clone(&key_b), &[key_a.public()]);
+        node_a.set_class(key_b.public(), DeviceClass::Computer);
+        node_b.set_class(key_a.public(), DeviceClass::Computer);
         let (record_a, record_b) = (record(1, "a0a0"), record(4, "b0b0"));
         node_a.set_own_record(Some(record_a.clone()));
         node_b.set_own_record(Some(record_b.clone()));
@@ -1585,7 +1707,7 @@
 
         let expect_b = PeerKeys {
             public_key: key_b.public(),
-            device_class: None,
+            device_class: Some(DeviceClass::Computer),
             pairing_id: format!("{}:1", node_a.shared.store.incarnation()),
             machine_id: Some(ID_B.to_string()),
             key_record: Some(record_b),
@@ -1593,7 +1715,7 @@
         };
         let expect_a = PeerKeys {
             public_key: key_a.public(),
-            device_class: None,
+            device_class: Some(DeviceClass::Computer),
             pairing_id: format!("{}:1", node_b.shared.store.incarnation()),
             machine_id: Some(ID_A.to_string()),
             key_record: Some(record_a),

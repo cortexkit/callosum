@@ -372,7 +372,7 @@ fn t6_absent_record_never_clears() {
 }
 
 /// A peer never holds more kinds than a record may carry: a new kind
-/// announced while four are held is refused and warned about, and a held
+/// announced while eight are held is refused and warned about, and a held
 /// kind is still updated in the same hello.
 #[test]
 fn t6_a_new_kind_past_the_kind_limit_is_not_stored() {
@@ -384,12 +384,18 @@ fn t6_a_new_kind_past_the_kind_limit_is_not_stored() {
         ("d", "04", 1),
     ]);
     peer.announce(Some(four));
-    let outcome = peer.announce(Some(record(&[("a", "0a", 2), ("e", "05", 1)])));
+    peer.announce(Some(record(&[
+        ("e", "05", 1),
+        ("f", "06", 1),
+        ("g", "07", 1),
+        ("h", "08", 1),
+    ])));
+    let outcome = peer.announce(Some(record(&[("a", "0a", 2), ("i", "09", 1)])));
     assert_eq!(
         outcome,
         applied(&[
             ("a", KeyOutcome::Replaced),
-            ("e", KeyOutcome::RefusedOverKindLimit)
+            ("i", KeyOutcome::RefusedOverKindLimit)
         ])
     );
     assert!(KeyOutcome::RefusedOverKindLimit.warns());
@@ -399,7 +405,11 @@ fn t6_a_new_kind_past_the_kind_limit_is_not_stored() {
             ("a", "0a", 2),
             ("b", "02", 1),
             ("c", "03", 1),
-            ("d", "04", 1)
+            ("d", "04", 1),
+            ("e", "05", 1),
+            ("f", "06", 1),
+            ("g", "07", 1),
+            ("h", "08", 1)
         ]))
     );
 }

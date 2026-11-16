@@ -22,7 +22,7 @@ impl SessionPreparation {
     /// when the daemon supplied one, the version it holds of each of the
     /// peer's kinds (read through the one accessor), and its own keys, less
     /// each kind this peer has echoed at a version above the one served (N1
-    /// design §3.3).
+    /// design §3.3). Only a computer peer receives the key maps.
     pub(super) async fn local_announcement(
         &self,
     ) -> Result<HelloAnnouncement, crate::blocking::BlockingTaskFailed> {
@@ -50,6 +50,18 @@ impl SessionPreparation {
                 None
             }
         };
+        // Phones do not read key records. Use the session's current roster
+        // snapshot, as session rotation does, without another store lookup.
+        if admission
+            .roster_entry()
+            .and_then(|entry| entry.device_class)
+            != Some(DeviceClass::Computer)
+        {
+            return HelloAnnouncement {
+                machine_id,
+                ..HelloAnnouncement::default()
+            };
+        }
         // The stored record is bounded exactly as a hello's is, so its kinds
         // and versions always fit a `key_record_seen`.
         let key_record_seen = serve_peer_keys(&shared.store, peer.public_key, admission)

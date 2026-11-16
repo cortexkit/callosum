@@ -1673,7 +1673,7 @@ pub enum KeyOutcome {
     KeptStored { keys_differ: bool },
     /// A kind not held yet, while the peer already has the most kinds a
     /// record may carry stored: it is not stored. Without this a peer could
-    /// grow its stored record without bound, four new kinds per session,
+    /// grow its stored record without bound, adding new kinds every session,
     /// because a stored kind is never cleared by omission.
     RefusedOverKindLimit,
 }
