@@ -84,6 +84,12 @@ needs no question. Everything under "Ask first" does.
   running daemon, anything under `/Volumes`.
 - **Tracked files under `.cortexkit/`:** never commit one other than this file.
 
+## Source size
+
+Hand-written source files stay under 5,000 lines (tests exempt); the gate's
+file-size check enforces it. Don't grow a file on its exceptions list; split by
+area instead.
+
 ## Comments
 
 A comment explains the reason to a reader with no context. Never name task ids,

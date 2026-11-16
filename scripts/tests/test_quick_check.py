@@ -174,6 +174,18 @@ if name == "cargo" and "--ignored" in args:
         self.assertNotIn("all gates passed", result.stdout)
         self.assertIn(["cargo", "test", "--locked", "--workspace"], self.calls())
 
+    def test_file_size_failure_reaches_both_gate_verdicts(self):
+        self.env["CALLOSUM_IN_JOB"] = "1"
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "--allow-empty", "-qm", "base"], cwd=self.root, check=True)
+        for script, args in (("local-gates.sh", ()), ("quick-check.sh", ("HEAD",))):
+            with self.subTest(script=script):
+                result = self.run_gate(script, *args, fail="bash scripts/check-file-size.sh")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("gates FAILED: file-size", result.stdout)
+                self.assertIn(["bash", "scripts/check-file-size.sh"], self.calls())
+
     def test_background_scan_failure_reaches_verdict(self):
         result = self.run_gate("local-gates.sh", fail="scripts/check-path-deps.py")
         self.assertNotEqual(result.returncode, 0, result.stdout)

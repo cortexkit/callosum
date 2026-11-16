@@ -20,6 +20,7 @@ elif [[ "${CALLOSUM_LOCAL:-}" == 1 ]]; then
 fi
 source scripts/lib/gates.sh
 init_gates || exit 1
+run_gate file-size bash scripts/check-file-size.sh || :
 python3 scripts/lib/quick_check.py "$base" >"$log_dir/plan" || exit 1
 run_scans &
 scans_pid=$!
