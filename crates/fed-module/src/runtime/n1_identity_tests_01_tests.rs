@@ -1169,6 +1169,7 @@
         transfer: std::sync::Mutex<Option<(String, serde_json::Value)>>,
         epoch_wrap: std::sync::Mutex<Option<(String, serde_json::Value)>>,
         fleet_record: std::sync::Mutex<Option<(String, serde_json::Value)>>,
+        bus_seal: std::sync::Mutex<Option<(String, serde_json::Value)>>,
     }
     #[cfg(test)]
     impl FakeVault {
@@ -1178,6 +1179,7 @@
                 transfer: std::sync::Mutex::new(None),
                 epoch_wrap: std::sync::Mutex::new(None),
                 fleet_record: std::sync::Mutex::new(None),
+                bus_seal: std::sync::Mutex::new(None),
             }
         }
 
@@ -1202,6 +1204,7 @@
                 "kem:vault-transfer:1" => &self.transfer,
                 "kem:fleet-epoch-wrap:1" => &self.epoch_wrap,
                 "signing:fleet-record:1" => &self.fleet_record,
+                "kem:bus-seal:1" => &self.bus_seal,
                 other => panic!("unexpected credential {other}"),
             };
             let Some((public, version)) = key.lock().unwrap().clone() else {
