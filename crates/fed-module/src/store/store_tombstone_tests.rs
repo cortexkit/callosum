@@ -6,6 +6,54 @@
 
 use super::*;
 
+#[tokio::test]
+async fn device_removed_outbox_pre_box_id_migration_publishes_old_shape() {
+    use crate::{
+        paired_devices_read::DeviceRemovedEvent,
+        runtime::device_removed::{drain, event_message, RemovalPublisher},
+    };
+    struct Bus(Vec<(String, Vec<u8>)>);
+    #[async_trait::async_trait]
+    impl RemovalPublisher for Bus {
+        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+            assert_eq!(event.box_id, None);
+            self.0.push(event_message(event));
+            Ok(())
+        }
+    }
+
+    let dir = temp_dir("device-removed-box-id-upgrade");
+    let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+    let migration = MIGRATIONS.iter().position(|m| m.version == 73).unwrap();
+    legacy.migrate("fed", &MIGRATIONS[..migration]).unwrap();
+    let fingerprint = "0123456789abcdef0123456789abcdef";
+    legacy
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO device_removed_outbox (fingerprint, removal_id) VALUES (?1, '100:permanent:7')",
+                [fingerprint],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(legacy);
+
+    let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+    let mut bus = Bus(Vec::new());
+    assert_eq!(drain(&store, &mut bus).await.unwrap(), 1);
+    assert_eq!(
+        bus.0,
+        vec![(
+            format!("{fingerprint}:100:permanent:7"),
+            format!("{{\"fingerprint\":\"{fingerprint}\",\"removal_id\":\"100:permanent:7\"}}")
+                .into_bytes(),
+        )]
+    );
+    assert!(store.device_removed_outbox().unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 fn stored_record_json(store: &FedStore, peer: PublicKey) -> Vec<String> {
     store
         .store

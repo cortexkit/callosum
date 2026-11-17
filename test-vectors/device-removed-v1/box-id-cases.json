@@ -1,0 +1,40 @@
+{
+  "cases": [
+    {
+      "body": {
+        "box_id": "0123456789abcdef0123456789abcdef",
+        "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+        "removal_id": "100:permanent:7"
+      },
+      "body_utf8": "{\"fingerprint\":\"72cd6e8422c407fb6d098690f1130b7d\",\"removal_id\":\"100:permanent:7\",\"box_id\":\"0123456789abcdef0123456789abcdef\"}",
+      "msg_id": "72cd6e8422c407fb6d098690f1130b7d:100:permanent:7",
+      "name": "permanent-with-box-id",
+      "roster_peer_machine_id": "0123456789abcdef0123456789abcdef",
+      "tombstone_record": {
+        "enrollment_id": "enrollment-7",
+        "generation": "7",
+        "issued_at_ms": "100",
+        "x25519_pubkey_hex": "0101010101010101010101010101010101010101010101010101010101010101"
+      }
+    },
+    {
+      "body": {
+        "box_id": "0123456789abcdef0123456789abcdef",
+        "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "removal_id": "200:9:8"
+      },
+      "body_utf8": "{\"fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"removal_id\":\"200:9:8\",\"box_id\":\"0123456789abcdef0123456789abcdef\"}",
+      "msg_id": "75877bb41d393b5fb8455ce60ecd8dda:200:9:8",
+      "name": "supersession-with-box-id",
+      "roster_peer_machine_id": "0123456789abcdef0123456789abcdef",
+      "tombstone_record": {
+        "enrollment_id": "enrollment-8",
+        "generation": "8",
+        "issued_at_ms": "200",
+        "supersession_generation": "9",
+        "x25519_pubkey_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+      }
+    }
+  ],
+  "version": 1
+}

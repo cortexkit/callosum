@@ -1394,4 +1394,13 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 73,
+        statements: "
+            ALTER TABLE device_removed_outbox ADD COLUMN box_id TEXT NULL
+                CHECK (box_id IS NULL
+                       OR (length(box_id) = 32
+                           AND box_id NOT GLOB '*[^0-9a-f]*'));
+        ",
+    },
 ];

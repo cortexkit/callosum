@@ -1473,6 +1473,68 @@ async fn ckbus_inventory_omits_pairing_and_shares_even_without_catalog() {
     );
 }
 
+fn removal_event(peer: PublicKey, record: &LocalTombstoneRecord) -> DeviceRemovedEvent {
+    DeviceRemovedEvent::new(PairedTombstone::from_record(peer, record), None)
+}
+
+#[tokio::test]
+async fn device_removed_outbox_preserves_pairing_box_id_and_publishes_optional_member() {
+    use crate::runtime::device_removed::{drain, event_message, RemovalPublisher};
+    struct Bus(Vec<(String, Vec<u8>)>);
+    #[async_trait::async_trait]
+    impl RemovalPublisher for Bus {
+        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+            self.0.push(event_message(event));
+            Ok(())
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let box_id = "0123456789abcdef0123456789abcdef";
+    let mut expected = Vec::new();
+    for (byte, paired_box_id) in [(1, Some(box_id)), (2, None)] {
+        let peer = key(byte);
+        fixture.pair(peer, Some(DeviceClass::Computer));
+        let conn = rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
+        conn.execute(
+            "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
+            rusqlite::params![paired_box_id, peer.to_hex()],
+        )
+        .unwrap();
+        let record = tombstone(peer, 7, None, 100);
+        fixture.store.rdv_append_tombstone(&record).unwrap();
+        let stored_box_id: Option<String> = conn
+            .query_row(
+                "SELECT box_id FROM device_removed_outbox WHERE fingerprint = ?1",
+                [peer.fingerprint()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_box_id.as_deref(), paired_box_id);
+        conn.execute(
+            "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
+            [peer.to_hex()],
+        )
+        .unwrap();
+        let extra = paired_box_id
+            .map(|id| format!(",\"box_id\":\"{id}\""))
+            .unwrap_or_default();
+        expected.push((
+            format!("{}:100:permanent:7", peer.fingerprint()),
+            format!(
+                "{{\"fingerprint\":\"{}\",\"removal_id\":\"100:permanent:7\"{extra}}}",
+                peer.fingerprint()
+            )
+            .into_bytes(),
+        ));
+    }
+    fixture = fixture.reopen();
+    let mut bus = Bus(Vec::new());
+    assert_eq!(drain(&fixture.store, &mut bus).await.unwrap(), 2);
+    assert_eq!(bus.0, expected);
+    assert!(fixture.store.device_removed_outbox().unwrap().is_empty());
+}
+
 #[test]
 fn device_removed_outbox_commits_atomically_with_known_computer_tombstone() {
     let fixture = Fixture::new();
@@ -1501,7 +1563,7 @@ fn device_removed_outbox_commits_atomically_with_known_computer_tombstone() {
     changes.borrow_and_update();
     assert_eq!(fixture.store.durable_transaction_commit_count(), before + 1);
     assert!(fixture.store.rdv_is_tombstoned(peer).unwrap());
-    let event = PairedTombstone::from_record(peer, &record);
+    let event = removal_event(peer, &record);
     assert_eq!(
         fixture.store.device_removed_outbox().unwrap(),
         vec![event.clone()]
@@ -1543,10 +1605,7 @@ fn device_removed_outbox_only_for_already_known_computers_regardless_of_trust() 
     }
     assert_eq!(
         fixture.store.device_removed_outbox().unwrap(),
-        vec![PairedTombstone::from_record(
-            key(1),
-            &tombstone(key(1), 1, None, 100)
-        )]
+        vec![removal_event(key(1), &tombstone(key(1), 1, None, 100))]
     );
     let mut entry = RosterEntry::local(LocalTrust::Pending, 0);
     entry.device_class = Some(DeviceClass::Computer);
@@ -1571,7 +1630,7 @@ fn device_removed_outbox_follows_selected_identity_and_reban() {
     fixture.store.rdv_append_tombstone(&first).unwrap();
     fixture
         .store
-        .device_removed_acked(&PairedTombstone::from_record(peer, &first))
+        .device_removed_acked(&removal_event(peer, &first))
         .unwrap();
     let history = tombstone(peer, 2, Some(1), 50);
     fixture.store.rdv_append_tombstone(&history).unwrap();
@@ -1581,11 +1640,11 @@ fn device_removed_outbox_follows_selected_identity_and_reban() {
     fixture.store.rdv_append_tombstone(&selected).unwrap();
     assert_eq!(
         fixture.store.device_removed_outbox().unwrap(),
-        vec![PairedTombstone::from_record(peer, &selected)]
+        vec![removal_event(peer, &selected)]
     );
     fixture
         .store
-        .device_removed_acked(&PairedTombstone::from_record(peer, &selected))
+        .device_removed_acked(&removal_event(peer, &selected))
         .unwrap();
     fixture
         .store
@@ -1601,7 +1660,7 @@ fn device_removed_outbox_follows_selected_identity_and_reban() {
     assert!(fixture.store.rdv_is_tombstoned(peer).unwrap());
     assert_eq!(
         fixture.store.device_removed_outbox().unwrap(),
-        vec![PairedTombstone::from_record(peer, &rebanned)]
+        vec![removal_event(peer, &rebanned)]
     );
 }
 
@@ -1610,11 +1669,11 @@ async fn device_removed_outbox_survives_outage_and_restart_then_publishes_once()
     use crate::runtime::device_removed::{drain, RemovalPublisher};
     struct Bus {
         offline: bool,
-        published: Vec<PairedTombstone>,
+        published: Vec<DeviceRemovedEvent>,
     }
     #[async_trait::async_trait]
     impl RemovalPublisher for Bus {
-        async fn publish(&mut self, event: &PairedTombstone) -> Result<(), String> {
+        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
             if self.offline {
                 return Err("bus unavailable".into());
             }
@@ -1626,7 +1685,7 @@ async fn device_removed_outbox_survives_outage_and_restart_then_publishes_once()
     fixture.pair(key(1), Some(DeviceClass::Computer));
     let record = tombstone(key(1), 7, None, 100);
     fixture.store.rdv_append_tombstone(&record).unwrap();
-    let expected = PairedTombstone::from_record(key(1), &record);
+    let expected = removal_event(key(1), &record);
     let mut bus = Bus {
         offline: true,
         published: Vec::new(),
@@ -1650,7 +1709,7 @@ async fn device_removed_publisher_retries_one_to_sixty_seconds_and_cancels() {
     struct OfflineBus(tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>);
     #[async_trait::async_trait]
     impl RemovalPublisher for OfflineBus {
-        async fn publish(&mut self, _: &PairedTombstone) -> Result<(), String> {
+        async fn publish(&mut self, _: &DeviceRemovedEvent) -> Result<(), String> {
             self.0.send(tokio::time::Instant::now()).unwrap();
             Err("bus unavailable".into())
         }
@@ -1687,6 +1746,7 @@ fn device_removed_event_vectors_match_production() {
     use crate::runtime::device_removed::event_message;
     use sha2::{Digest, Sha256};
     let mut cases = Vec::new();
+    let mut box_id_cases = Vec::new();
     for (name, record, expected) in [
         (
             "permanent",
@@ -1700,7 +1760,7 @@ fn device_removed_event_vectors_match_production() {
         ),
     ] {
         let key = PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap();
-        let event = PairedTombstone::from_record(key, &record);
+        let event = removal_event(key, &record);
         let (msg_id, body) = event_message(&event);
         assert_eq!(event.removal_id, expected);
         assert_eq!(msg_id, format!("{}:{expected}", key.fingerprint()));
@@ -1715,10 +1775,34 @@ fn device_removed_event_vectors_match_production() {
             json!({"name":name, "tombstone_record":record, "msg_id":msg_id,
             "body":serde_json::from_slice::<Value>(&body).unwrap()}),
         );
+        let box_id = "0123456789abcdef0123456789abcdef";
+        let event = DeviceRemovedEvent::new(
+            PairedTombstone::from_record(key, &record),
+            Some(box_id.into()),
+        );
+        let (box_msg_id, box_body) = event_message(&event);
+        assert_eq!(box_msg_id, msg_id);
+        let body_utf8 = std::str::from_utf8(&box_body).unwrap();
+        assert_eq!(
+            body_utf8,
+            format!(
+                "{{\"fingerprint\":\"{}\",\"removal_id\":\"{expected}\",\"box_id\":\"{box_id}\"}}",
+                key.fingerprint()
+            )
+        );
+        box_id_cases.push(json!({
+            "name":format!("{name}-with-box-id"), "tombstone_record":record,
+            "roster_peer_machine_id":box_id, "msg_id":box_msg_id,
+            "body":serde_json::from_slice::<Value>(&box_body).unwrap(), "body_utf8":body_utf8,
+        }));
     }
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1, "cases":cases})).unwrap()
+    );
+    let box_id_generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version":1, "cases":box_id_cases})).unwrap()
     );
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/device-removed-v1");
@@ -1726,13 +1810,17 @@ fn device_removed_event_vectors_match_production() {
         let output = PathBuf::from(output);
         std::fs::create_dir_all(&output).unwrap();
         std::fs::write(output.join("cases.json"), &generated).unwrap();
+        std::fs::write(output.join("box-id-cases.json"), &box_id_generated).unwrap();
         let readme = std::fs::read(root.join("README.md")).unwrap();
+        let box_id_readme = std::fs::read(root.join("box-id-README.md")).unwrap();
         std::fs::write(
             output.join("SHA256SUMS"),
             format!(
-                "{}  README.md\n{}  cases.json\n",
+                "{}  README.md\n{}  cases.json\n{}  box-id-README.md\n{}  box-id-cases.json\n",
                 hex::encode(Sha256::digest(readme)),
-                hex::encode(Sha256::digest(&generated))
+                hex::encode(Sha256::digest(&generated)),
+                hex::encode(Sha256::digest(box_id_readme)),
+                hex::encode(Sha256::digest(&box_id_generated))
             ),
         )
         .unwrap();
@@ -1740,6 +1828,10 @@ fn device_removed_event_vectors_match_production() {
         assert_eq!(
             std::fs::read_to_string(root.join("cases.json")).unwrap(),
             generated
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("box-id-cases.json")).unwrap(),
+            box_id_generated
         );
         let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
         for line in sums.lines() {
@@ -1756,13 +1848,13 @@ fn device_removed_event_vectors_match_production() {
 async fn device_removed_commit_wakes_publisher_before_backstop() {
     use crate::runtime::device_removed::{run, RemovalPublisher};
     struct Bus {
-        published: tokio::sync::mpsc::UnboundedSender<(PairedTombstone, tokio::time::Instant)>,
+        published: tokio::sync::mpsc::UnboundedSender<(DeviceRemovedEvent, tokio::time::Instant)>,
         first_release: Arc<tokio::sync::Notify>,
         first: bool,
     }
     #[async_trait::async_trait]
     impl RemovalPublisher for Bus {
-        async fn publish(&mut self, event: &PairedTombstone) -> Result<(), String> {
+        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
             self.published
                 .send((event.clone(), tokio::time::Instant::now()))
                 .unwrap();
@@ -1808,7 +1900,7 @@ async fn device_removed_commit_wakes_publisher_before_backstop() {
     let (second, published_at) = second
         .expect("commit must wake before the 60 s backstop")
         .unwrap();
-    assert_eq!(second, PairedTombstone::from_record(key(2), &record));
+    assert_eq!(second, removal_event(key(2), &record));
     assert_eq!(
         published_at, started,
         "a commit wake must not advance the paused clock"

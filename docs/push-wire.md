@@ -2269,11 +2269,17 @@ the paired-devices vectors.
 
 ### Local bus account-removal event: `device_removed.v1`
 
-Callosum publishes `ck.{acct}.event.callosum.device_removed.v1` with exactly
-`{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"}` and
-`Nats-Msg-Id: <fingerprint>:<removal_id>`. The id uses the same payload-derived
+Callosum publishes `ck.{acct}.event.callosum.device_removed.v1` with
+`{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"}` and an optional
+`"box_id":"<32 lowercase hex>"` member, in canonical member order
+`fingerprint, removal_id, box_id`. The box id is the computer identity bound at
+pairing (`roster.peer_machine_id`), copied into the outbox before the roster row
+can disappear. It is absent for computers paired before schema 33; readers must
+accept events with or without it. `Nats-Msg-Id: <fingerprint>:<removal_id>` stays
+the same whether or not `box_id` is present. The id uses the same payload-derived
 selection as the inventory's `tombstones`, not a hash of stored JSON.
-Samples are in `test-vectors/device-removed-v1/`.
+Samples are in `test-vectors/device-removed-v1/`: the original `cases.json`
+omits `box_id`, and `box-id-cases.json` includes it.
 
 Migration 70 adds an ephemeral delivery outbox. An account tombstone and its
 outbox row commit in one transaction when the key is already a computer in
@@ -2282,6 +2288,10 @@ changes. Non-selected history and replay add no row. A key that joins the
 roster after its tombstone adds no event; removal is about computers already
 known locally. Local unpairing produces no event. A superseded ban followed
 by a new ban emits the new selected identity.
+
+Migration 73 adds the nullable outbox `box_id` column. New rows copy the roster's
+pairing-bound id in the tombstone transaction; already queued rows remain null
+and publish the original two-member payload.
 
 The background publisher drains at startup and wakes on committed outbox
 inserts. A 60 s backstop also picks up inserts from another process. It
