@@ -4,7 +4,6 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -24,7 +23,6 @@ use tokio::time::{timeout, Instant};
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    rdv_control::load_credential,
     reachability::{ProbeWatch, PROBE_NONCE_BYTES},
     store::{FedStore, WanReachabilityVerdict, WanReachabilityVerdictRow},
 };
@@ -237,7 +235,7 @@ impl BlockingHook {
 /// the same path as the mapping under test.
 pub(crate) struct RendezvousAddressEcho<B = NativeSocketDeviceBinder> {
     url: reqwest::Url,
-    credential_path: PathBuf,
+    secrets: Arc<crate::secret_source::SecretSource>,
     binder: B,
     tls_config: Arc<ClientConfig>,
     #[cfg(test)]
@@ -247,9 +245,9 @@ pub(crate) struct RendezvousAddressEcho<B = NativeSocketDeviceBinder> {
 impl RendezvousAddressEcho {
     pub(crate) fn from_control_url(
         control_url: &str,
-        credential_path: &Path,
+        secrets: Arc<crate::secret_source::SecretSource>,
     ) -> Result<Self, String> {
-        Self::with_binder(control_url, credential_path, NativeSocketDeviceBinder)
+        Self::with_binder(control_url, secrets, NativeSocketDeviceBinder)
     }
 }
 
@@ -257,7 +255,11 @@ impl<B> RendezvousAddressEcho<B>
 where
     B: SocketDeviceBinder,
 {
-    fn with_binder(control_url: &str, credential_path: &Path, binder: B) -> Result<Self, String> {
+    fn with_binder(
+        control_url: &str,
+        secrets: Arc<crate::secret_source::SecretSource>,
+        binder: B,
+    ) -> Result<Self, String> {
         let mut url = reqwest::Url::parse(control_url)
             .map_err(|error| format!("invalid rendezvous URL: {error}"))?;
         match url.scheme() {
@@ -275,7 +277,7 @@ where
             .with_no_client_auth();
         Ok(Self {
             url,
-            credential_path: credential_path.to_path_buf(),
+            secrets,
             binder,
             tls_config: Arc::new(tls_config),
             #[cfg(test)]
@@ -290,16 +292,13 @@ where
         path: &str,
         body: Bytes,
     ) -> Result<Bytes, String> {
-        // The credential is a file read (stat, permission check, read, parse).
-        // Run it on the blocking pool so a slow disk cannot stall the async
-        // worker that also drives the listener and the control socket.
-        let credential_path = self.credential_path.clone();
+        let secrets = self.secrets.clone();
         #[cfg(test)]
         let blocking_hook = self.blocking_hook.clone();
         let credential = crate::blocking::run_blocking("WAN credential read", move || {
             #[cfg(test)]
             blocking_hook.run();
-            load_credential(&credential_path)
+            secrets.token()
         })
         .await
         .map_err(|error| format!("rendezvous credential read failed: {error}"))??;
@@ -351,10 +350,7 @@ where
             .method(method)
             .uri(path)
             .header(header::HOST, authority)
-            .header(
-                header::AUTHORIZATION,
-                format!("Bearer {}", credential.device_token),
-            )
+            .header(header::AUTHORIZATION, format!("Bearer {}", credential))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(body))
             .map_err(|error| format!("could not build rendezvous request: {error}"))?;
@@ -4174,7 +4170,11 @@ mod tests {
         let binder = Arc::new(RecordingBinder::default());
         let echo = RendezvousAddressEcho::with_binder(
             "wss://127.0.0.1/v1/ws",
-            &credential_path,
+            crate::secret_source::SecretSource::for_test(
+                &credential_path,
+                Arc::new(fed_core::identity::DeviceKeypair::generate().unwrap()),
+            )
+            .unwrap(),
             Arc::clone(&binder),
         )
         .unwrap();

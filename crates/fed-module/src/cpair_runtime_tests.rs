@@ -116,9 +116,14 @@ impl Computer {
             .map(|(key, _)| (*key, &[][..], None, None, false))
             .collect();
         let platforms: Vec<_> = devices.iter().map(|(key, _)| (*key, "linux")).collect();
-        let binding = crate::rdv_control::selected_qr_credential_binding(&credential)
-            .unwrap()
+        let keypair = Arc::new(keypair);
+        let secrets =
+            crate::secret_source::SecretSource::from_keypair(keypair.clone(), store.clone());
+        secrets.initialize_credential(&credential).unwrap();
+        store
+            .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
             .unwrap();
+        let binding = store.qr_account_binding().unwrap().unwrap();
         store
             .rdv_apply_authoritative_registry_snapshot_bound(
                 &rows,
@@ -131,7 +136,6 @@ impl Computer {
             .unwrap();
         let mid = MachineId::from_bytes([mid; 16]);
         store.record_machine_id(&mid).unwrap();
-        let keypair = Arc::new(keypair);
         let router = Arc::new(AcceptRouter::new(Arc::clone(&store)));
         let hub = router.cpair();
         hub.test_hooks.no_dial.store(true, Ordering::SeqCst);

@@ -65,6 +65,13 @@ mod hub;
 mod consent_key;
 pub(crate) use consent_key::{pairing_id, ConsentKeyRegistration};
 
+#[path = "store/enrollment.rs"]
+mod enrollment;
+pub(crate) use enrollment::account_binding_for_pin;
+pub use enrollment::{
+    enrollment_cli_account_binding, identity_cli_public_key, identity_cli_signing_key,
+};
+
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
@@ -168,6 +175,15 @@ struct TrustTableSpec {
 }
 
 const TRUST_TABLES: &[TrustTableSpec] = &[
+    // The account's public signing pin authenticates roster updates, so its
+    // account binding must travel with it. Tombstones use rdv_tombstones below.
+    // Legacy join/ack lists are already superseded
+    // by device_joined_notices and device_join_ack_outbox, so are not copied.
+    TrustTableSpec {
+        name: "fed_enrollment_state",
+        columns: &["name", "value_json"],
+        order_by: "name",
+    },
     TrustTableSpec {
         name: "roster",
         columns: &[
@@ -1830,6 +1846,7 @@ mod tests {
     include!("store/tests_06_tests.rs");
     include!("store/tests_07_tests.rs");
     include!("store/tests_08_tests.rs");
+    include!("store/enrollment_tests.rs");
 }
 
 mod audit;
@@ -1936,6 +1953,7 @@ source_files!(
         "store/hub.rs",
         "store/migrations.rs",
         "store/pairing.rs",
+        "store/enrollment.rs",
         "store/pairing_cli.rs",
         "store/rdv_cli.rs",
         "store/read_summary.rs",
@@ -1971,5 +1989,6 @@ source_files!(
         "store/tests_06_tests.rs",
         "store/tests_07_tests.rs",
         "store/tests_08_tests.rs",
+        "store/enrollment_tests.rs",
     ],
 );

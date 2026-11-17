@@ -1,0 +1,289 @@
+//! Direct local requests whose signatures and credentials belong to the daemon.
+use std::{path::PathBuf, sync::Arc};
+
+use fed_core::rdv::AccountSigningKeyPin;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use subc_client_rs::HandlerOutcome;
+use subc_protocol::Principal;
+
+use crate::{rdv_renew::Renewal, secret_source::SecretSource};
+
+pub const ENROLL: &str = "callosum.enroll";
+pub const LOGIN: &str = "callosum.login";
+pub const REMOVE: &str = "callosum.device_remove";
+pub const REMOVAL_CANCEL: &str = "callosum.device_removal_cancel";
+pub const WITHDRAW: &str = "callosum.withdraw";
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnrollParams {
+    #[serde(default)]
+    pub resume: bool,
+    #[serde(default)]
+    pub poll_errors: u32,
+    pub account_token: Option<String>,
+    pub signin_context: Option<String>,
+    pub control_url: Option<String>,
+    pub device_name: Option<String>,
+    pub platform: Option<String>,
+    pub dev_operator_secret: Option<String>,
+    #[serde(default)]
+    pub fake_verifier: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LoginParams {
+    pub device_token: String,
+    pub account_signing_key: AccountSigningKeyPin,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemovalParams {
+    pub target: Option<String>,
+    pub confirmed: Option<crate::cli::device_approval::ConfirmedTarget>,
+    pub removal_id: Option<String>,
+    pub account_token: Option<String>,
+    pub code: String,
+    #[serde(default)]
+    pub rotate_token: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyParams {}
+
+pub struct Context {
+    pub(crate) secrets: Arc<SecretSource>,
+    pub(crate) credential_path: PathBuf,
+    pub(crate) device_key_path: PathBuf,
+    pub(crate) control_url: String,
+    pub(crate) store_path: PathBuf,
+    renewal: Arc<Renewal>,
+    // Enrollment, login and withdrawal share staged state. Serialize local
+    // operations so one invocation cannot publish or delete another's journal.
+    writer: tokio::sync::Mutex<()>,
+}
+
+impl Context {
+    pub fn new(
+        secrets: Arc<SecretSource>,
+        device_key_path: PathBuf,
+        control_url: &str,
+        store_path: PathBuf,
+        renewal: Arc<Renewal>,
+    ) -> Result<Self, String> {
+        let mut base = reqwest::Url::parse(control_url).map_err(|error| error.to_string())?;
+        let scheme = match base.scheme() {
+            "wss" | "https" => "https",
+            "ws" | "http" => "http",
+            _ => return Err("unsupported rendezvous URL scheme".into()),
+        };
+        base.set_scheme(scheme)
+            .map_err(|_| "invalid rendezvous URL")?;
+        base.set_path("/");
+        base.set_query(None);
+        base.set_fragment(None);
+        let credential_path = secrets
+            .credential_path()
+            .ok_or("rendezvous is not configured")?;
+        Ok(Self {
+            secrets,
+            credential_path,
+            device_key_path,
+            control_url: base.to_string(),
+            store_path,
+            renewal,
+            writer: Default::default(),
+        })
+    }
+
+    pub async fn handle(
+        self: &Arc<Self>,
+        operation: &str,
+        caller: Option<&Principal>,
+        params: Value,
+    ) -> HandlerOutcome {
+        if let Err(refusal) = crate::device_approvals::authorize(caller) {
+            return refusal;
+        }
+        let _writer = self.writer.lock().await;
+        if matches!(operation, REMOVE | REMOVAL_CANCEL) {
+            let removal: RemovalParams = match serde_json::from_value(params.clone()) {
+                Ok(removal) => removal,
+                Err(_) => return error("fed_bad_request", "invalid removal parameters"),
+            };
+            if let Err(refusal) = crate::cli::device_approval::validate_daemon_removal(
+                self,
+                &removal,
+                operation == REMOVAL_CANCEL,
+            ) {
+                return error("fed_bad_request", &refusal.to_string());
+            }
+            let self_revoke = operation == REMOVE
+                && params["target"].as_str() == Some(&self.secrets.keypair().public().to_hex());
+            if !self_revoke
+                && self.renewal.check(true).await != crate::rdv_renew::CheckOutcome::Usable
+            {
+                return error(
+                    "fed_target_unavailable",
+                    "device credential possession renewal did not succeed; retry later",
+                );
+            }
+        }
+        let context = Arc::clone(self);
+        let operation = operation.to_owned();
+        let result = crate::blocking::run_blocking("local secret operation", move || {
+            context.execute(&operation, params)
+        })
+        .await;
+        match result {
+            Ok(Ok(value)) => {
+                HandlerOutcome::Response(serde_json::to_vec(&value).expect("local operation reply"))
+            }
+            Ok(Err(message)) => error("fed_operation_failed", &message),
+            Err(_) => error(
+                "fed_target_unavailable",
+                "local operation could not complete",
+            ),
+        }
+    }
+
+    fn execute(&self, operation: &str, params: Value) -> Result<Value, String> {
+        let decode =
+            |error: serde_json::Error| format!("invalid local operation parameters: {error}");
+        match operation {
+            ENROLL => {
+                let params: EnrollParams = serde_json::from_value(params).map_err(decode)?;
+                crate::cli::enrollment::start_or_poll(self, params)
+                    .map_err(|error| error.to_string())
+            }
+            LOGIN => {
+                let params: LoginParams = serde_json::from_value(params).map_err(decode)?;
+                if params.device_token.trim().is_empty() {
+                    return Err("device token is empty".into());
+                }
+                params
+                    .account_signing_key
+                    .verifying_key()
+                    .map_err(|error| error.to_string())?;
+                self.secrets
+                    .publish_sign_in(params.device_token, params.account_signing_key)?;
+                Ok(json!({"state":"active"}))
+            }
+            REMOVE | REMOVAL_CANCEL => {
+                let params: RemovalParams = serde_json::from_value(params).map_err(decode)?;
+                crate::cli::device_approval::daemon_remove(
+                    self,
+                    params,
+                    operation == REMOVAL_CANCEL,
+                )
+                .map_err(|error| error.to_string())
+            }
+            WITHDRAW => {
+                let _: EmptyParams = serde_json::from_value(params).map_err(decode)?;
+                crate::cli::device_approval::daemon_withdraw(self)
+                    .map_err(|error| error.to_string())
+            }
+            _ => Err("unknown local secret operation".into()),
+        }
+    }
+}
+
+fn error(code: &str, message: &str) -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// Authorize the caller before checking whether the daemon context is ready.
+pub async fn handle(
+    context: Option<Arc<Context>>,
+    operation: &str,
+    caller: Option<&Principal>,
+    params: Value,
+) -> HandlerOutcome {
+    if let Err(refusal) = crate::device_approvals::authorize(caller) {
+        return refusal;
+    }
+    let Some(context) = context else {
+        return error(
+            "fed_not_ready",
+            "rendezvous is not configured or the daemon is still starting",
+        );
+    };
+    let Some(params) = params.get("params").filter(|params| params.is_object()) else {
+        return error(
+            "fed_bad_request",
+            "local operation params must be an object",
+        );
+    };
+    context.handle(operation, caller, params.clone()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secret_operations_require_a_direct_caller_before_reading_params_or_secrets() {
+        for operation in [ENROLL, LOGIN, REMOVE, REMOVAL_CANCEL, WITHDRAW] {
+            for caller in [None, Some(Principal::Unverified)] {
+                let result = handle(
+                    None,
+                    operation,
+                    caller.as_ref(),
+                    json!({"account_token":"must-not-be-used"}),
+                )
+                .await;
+                assert!(
+                    matches!(result, HandlerOutcome::Error { ref code, .. } if code == "fed_not_authorized"),
+                    "{operation}"
+                );
+            }
+            assert!(
+                matches!(handle(None, operation, Some(&Principal::Direct), json!({})).await, HandlerOutcome::Error { ref code, .. } if code == "fed_not_ready")
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn daemon_login_publishes_token_and_pin_without_replacing_revocations() {
+        let h = crate::rdv_renew::tests::Harness::new(1);
+        let source = h.secrets.clone();
+        let context = Arc::new(
+            Context::new(
+                source.clone(),
+                h.path.with_extension("identity"),
+                "https://rdv.example/",
+                h.path.with_extension("store"),
+                h.renewal.clone(),
+            )
+            .unwrap(),
+        );
+        let token = crate::rdv_renew::tests::token(&h.keypair, 1_900_000_000_000);
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("new-pin", [8; 32]).pin();
+        let result = handle(
+            Some(context),
+            LOGIN,
+            Some(&Principal::Direct),
+            json!({"method":LOGIN,"params":{"device_token":token,"account_signing_key":pin}}),
+        )
+        .await;
+        assert!(matches!(result, HandlerOutcome::Response(_)));
+        assert_eq!(source.token().unwrap(), token);
+        let current = source.credential().unwrap();
+        assert_eq!(current.account_signing_key, pin);
+        assert_eq!(current.tombstones, h.original.tombstones);
+        let file: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
+        assert_eq!(file, json!({"device_token":token}));
+    }
+}

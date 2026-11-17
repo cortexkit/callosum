@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 #[test]
 fn failed_credential_write_removes_every_staging_file() {

@@ -147,7 +147,7 @@ fn a_removed_delta_keeps_a_rostered_peers_platform_hint_like_a_snapshot_does() {
 #[test]
 fn a_bound_snapshot_naming_a_key_twice_still_commits() {
     let f = crate::runtime::qr_pairing_tests::Fixture::new();
-    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+    let binding = f.store.qr_account_binding()
         .unwrap()
         .unwrap();
     let candidate = rdv_candidate("203.0.113.9:7841", 2, 1);

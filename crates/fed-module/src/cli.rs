@@ -27,11 +27,16 @@ use subc_protocol::MachineId;
 pub(crate) mod computer_pair;
 pub(crate) mod device_approval;
 mod device_approval_ops;
+pub(crate) mod enrollment;
+mod secret_ops;
+use enrollment::*;
 pub(crate) mod qr_pair;
 mod registry_pair;
 pub(crate) mod unpair;
 
-use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
+use crate::rdv_control::RendezvousCredential;
+#[cfg(test)]
+use crate::rdv_control::{write_credential, DeviceJoinedNotice};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
     export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
@@ -176,52 +181,30 @@ fn print_key_summary(public_key: PublicKey) {
 }
 
 fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
-    if args.len() != 1 {
-        return Err(CliError::usage(
-            "usage: ck callosum fingerprint <key-or-profile-path>",
-        ));
+    let usage = "fingerprint no longer accepts key or profile paths; use ck callosum fingerprint [--store <store-path>]";
+    let mut store = None;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "fingerprint argument")?.as_str() {
+            "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
+            _ => return Err(CliError::usage(usage)),
+        }
     }
-    let path = Path::new(&args[0]);
-    let fingerprint = fingerprint_for_path(path)?;
-    println!("{fingerprint}");
+    println!("{}", load_own_public_key(store)?.fingerprint());
     Ok(())
-}
-
-fn fingerprint_for_path(path: &Path) -> Result<String, CliError> {
-    let doc = read_json_object(path, "key or profile")?;
-    if doc.contains_key("device_key_path") {
-        return Ok(load_profile_public_key(path, &Value::Object(doc))?.fingerprint());
-    }
-    if doc.contains_key("private_key_hex") && doc.contains_key("public_key_hex") {
-        return Ok(DeviceKeypair::load(path)
-            .map_err(|e| {
-                CliError::new(
-                    EXIT_FAILURE,
-                    format!("could not load key file '{}': {e}", path.display()),
-                )
-            })?
-            .public()
-            .fingerprint());
-    }
-    Err(CliError::new(
-        EXIT_FAILURE,
-        format!(
-            "'{}' is neither a device key file nor a federation profile",
-            path.display()
-        ),
-    ))
 }
 
 fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>]",
+            "usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>] [--store <store-path>]",
         ));
     };
     let mut name = None;
     let mut pubkey = None;
     let mut address = None;
     let mut device_key = None;
+    let mut store = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -234,12 +217,13 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
             "--address" => {
                 address = Some(parse_string_flag(args, &mut i, "--address")?);
             }
+            "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
             "--device-key" => {
                 device_key = Some(parse_path_flag(args, &mut i, "--device-key")?);
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>])"
+                    "unexpected argument '{other}' (usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>] [--store <store-path>])"
                 )));
             }
         }
@@ -253,9 +237,10 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
         )
     })?;
 
+    let store = daemon_store_path(store);
     let profile_path = Path::new(profile_path);
     if profile_path.exists() {
-        let mut loaded = load_profile(profile_path)?;
+        let mut loaded = load_profile_at_store(profile_path, store.clone())?;
         validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
 
         if loaded.profile.peers.iter().any(|peer| peer.name == name) {
@@ -281,7 +266,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 
         let peers = peers_array_mut(&mut loaded.document)?;
         peers.push(new_peer_value(&name, public_key, address.as_deref())?);
-        write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)
+        write_loaded_profile(profile_path, &loaded)
     } else {
         let device_key_path = device_key.ok_or_else(|| {
             CliError::new(
@@ -292,21 +277,11 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
                 ),
             )
         })?;
-        let own_public_key = DeviceKeypair::load(&device_key_path)
-            .map_err(|e| {
-                CliError::new(
-                    EXIT_FAILURE,
-                    format!(
-                        "could not load device key '{}': {e}",
-                        device_key_path.display()
-                    ),
-                )
-            })?
-            .public();
-        let device_key_path = fs::canonicalize(&device_key_path).map_err(|e| {
+        let own_public_key = load_own_public_key(store.clone())?;
+        let device_key_path = std::path::absolute(&device_key_path).map_err(|error| {
             CliError::new(
                 EXIT_FAILURE,
-                format!("could not resolve device key path: {e}"),
+                format!("could not make device key configuration absolute: {error}"),
             )
         })?;
         let mut document = Value::Object(new_profile_document(&device_key_path));
@@ -321,7 +296,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
         }
         let peers = peers_array_mut(&mut document)?;
         peers.push(new_peer_value(&name, public_key, address.as_deref())?);
-        write_validated_profile(profile_path, &document, own_public_key)
+        write_validated_profile_at_store(profile_path, &document, own_public_key, store)
     }
 }
 
@@ -674,493 +649,11 @@ fn read_private_secret_file(path: &Path, flag: &str) -> Result<String, CliError>
 }
 
 fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
-    let Some(credential_path) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum enroll <credential-path> --key <device-key-path> [--resume] [--control-url <https-base> (--account <account-id-or-jwt> | --account-file <owner-only-human-token-file>)] [--signin-context-file <owner-only-login-context-file>] [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]; a new enrollment requires --control-url and an account bearer, while a saved enrollment resumes without them",
-        ));
-    };
-    let credential_path = Path::new(credential_path);
-    let mut device_key_path = None;
-    let mut control_url = None;
-    let mut account = None;
-    let mut account_file = None;
-    let mut device_name = None;
-    let mut platform = None;
-    let mut dev_secret = None;
-    let mut fake_verifier = false;
-    let mut resume = false;
-    let mut signin_context_file = None;
-    let mut i = 1;
-    while i < args.len() {
-        match string_arg(&args[i], "flag")?.as_str() {
-            "--key" => device_key_path = Some(parse_path_flag(args, &mut i, "--key")?),
-            "--control-url" => {
-                control_url = Some(parse_string_flag(args, &mut i, "--control-url")?)
-            }
-            "--account" => account = Some(parse_string_flag(args, &mut i, "--account")?),
-            "--account-file" => {
-                account_file = Some(parse_path_flag(args, &mut i, "--account-file")?)
-            }
-            "--signin-context-file" => {
-                signin_context_file = Some(parse_path_flag(args, &mut i, "--signin-context-file")?)
-            }
-            "--resume" => {
-                resume = true;
-                i += 1;
-            }
-            "--device-name" => {
-                device_name = Some(parse_string_flag(args, &mut i, "--device-name")?)
-            }
-            "--platform" => platform = Some(parse_string_flag(args, &mut i, "--platform")?),
-            "--dev-operator-secret" => {
-                dev_secret = Some(parse_string_flag(args, &mut i, "--dev-operator-secret")?)
-            }
-            "--fake-verifier" => {
-                fake_verifier = true;
-                i += 1;
-            }
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
-                )));
-            }
-        }
-    }
-
-    let device_key_path = require_flag(device_key_path, "--key")?;
-    recover_enrollment(credential_path, &device_key_path)?;
-    if let Some(pending) =
-        crate::rdv_pending::load(credential_path).map_err(|e| CliError::new(EXIT_FAILURE, e))?
-    {
-        if control_url
-            .as_ref()
-            .is_some_and(|url| url != &pending.control_url)
-        {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                "stored enrollment uses a different control URL",
-            ));
-        }
-        let device = DeviceKeypair::load(&device_key_path)
-            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-        return device_approval::wait(credential_path, &device_key_path, &device, pending, 0);
-    }
-    if resume {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            "no pending enrollment to resume",
-        ));
-    }
-    let control_url = require_flag(control_url, "--control-url")?;
-    let account = match (account, account_file) {
-        (Some(_), Some(_)) => {
-            return Err(CliError::usage(
-                "give either --account or --account-file, not both",
-            ))
-        }
-        (Some(account), None) => account,
-        (None, Some(path)) => read_account_file(&path)?,
-        (None, None) => {
-            return Err(CliError::usage(
-                "missing required --account or --account-file",
-            ))
-        }
-    };
-    let device_name = match device_name {
-        Some(name) => name,
-        None => default_enroll_device_name()?,
-    };
-    let platform = platform.unwrap_or_else(default_enroll_platform);
-    let dev_secret = parse_dev_operator_secret(dev_secret)?;
-    let auth = enrollment_auth(&account, fake_verifier)?;
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not build enroll client: {e}")))?;
-    let control_base = parse_control_base(&control_url)?;
-
-    let device = DeviceKeypair::load(&device_key_path).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not load device key '{}': {e}",
-                device_key_path.display()
-            ),
-        )
-    })?;
-    let cloud_signing = device.require_cloud_signing_key().map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "device key '{}' cannot enroll: {e}",
-                device_key_path.display()
-            ),
-        )
-    })?;
-    recover_enrollment(credential_path, &device_key_path)?;
-    let push_seal = PushSealKeypair::generate();
-    // Each attempt writes a fresh key to its own public-key-named file without
-    // replacing the active key. An unknown network outcome retains that file
-    // because the server may have recorded it. Only confirmed enrollment makes
-    // it active; fresh keys allow recovery from a leaked notification key.
-    let staged_key = enrollment_key_path(&device_key_path, &push_seal.public().to_hex());
-    push_seal.save(&staged_key).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not write push notification sealing key '{}': {e}",
-                staged_key.display()
-            ),
-        )
-    })?;
-    let push_seal_pubkey_hex = push_seal.public().to_hex();
-
-    let capabilities = vec!["fed-serve".to_string()];
-    let challenge_request = EnrollChallengeRequest {
-        x25519_pubkey_hex: device.public().to_hex(),
-        ed25519_pubkey_hex: cloud_signing.public_key_hex(),
-        push_seal_pubkey_hex: Some(push_seal_pubkey_hex.clone()),
-        device_name: device_name.clone(),
-        platform: platform.clone(),
-        capabilities: capabilities.clone(),
-        signin_context: signin_context_file
-            .as_deref()
-            .map(|path| read_private_secret_file(path, "--signin-context-file"))
-            .transpose()?,
-    };
-    let challenge: ChallengeBody = send_rendezvous_request(
-        &client,
-        control_base
-            .join("v1/device/enroll/challenge")
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("invalid control URL: {e}")))?,
-        &auth.bearer_token,
-        dev_secret.as_deref(),
-        &challenge_request,
-        parse_challenge_body,
-        "challenge",
-    )?;
-    let proof_context = EnrollPopContext::new(
-        &device,
-        auth.account_id.clone(),
-        &challenge,
-        &device_name,
-        &platform,
-        Some(push_seal_pubkey_hex),
-    )
-    .map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("could not build enrollment proof: {e}"),
-        )
-    })?
-    // The server binds the capabilities it stored from the challenge, so the
-    // proof must cover exactly the list this request sent.
-    .with_capabilities(capabilities);
-    let pop = prove_enroll_context(&device, &proof_context)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not prove enrollment: {e}")))?;
-    let enroll_request = EnrollRequest {
-        challenge_id: challenge.challenge_id,
-        ed25519_sig_hex: pop.ed25519_sig_hex,
-        x25519_proof_hex: pop.x25519_proof_hex,
-        rotation_sig_hex: None,
-    };
-    let (enrollment, response_retry) = device_approval::enroll(
-        &client,
-        control_base
-            .join("v1/device/enroll")
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("invalid control URL: {e}")))?,
-        &auth.bearer_token,
-        dev_secret.as_deref(),
-        &enroll_request,
-    )?;
-
-    use fed_core::rdv::approval_wire::EnrollmentSuccess;
-    match enrollment {
-        EnrollmentSuccess::Active(active) => device_approval::install(
-            credential_path,
-            &device_key_path,
-            &device,
-            active.into_credential_response(),
-            &push_seal.public().to_hex(),
-        ),
-        EnrollmentSuccess::Pending {
-            enrollment,
-            enrollment_token,
-            retry_after_s: _,
-        } => {
-            let enrollment = *enrollment;
-            enrollment
-                .validate()
-                .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
-            if enrollment.account != auth.account_id
-                || enrollment.roster != "rendezvous"
-                || enrollment.device_id != device.public().to_hex()
-                || enrollment.ed25519_pubkey_hex != cloud_signing.public_key_hex()
-                || enrollment.state != "pending"
-                || enrollment_token.is_empty()
-            {
-                return Err(CliError::new(
-                    EXIT_FAILURE,
-                    "pending enrollment does not match this computer's request",
-                ));
-            }
-            let pending = crate::rdv_pending::PendingEnrollment {
-                enrollment,
-                enrollment_token,
-                control_url,
-                push_seal_pubkey_hex: push_seal.public().to_hex(),
-            };
-            crate::rdv_pending::save(credential_path, &pending)
-                .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
-            device_approval::wait(
-                credential_path,
-                &device_key_path,
-                &device,
-                pending,
-                response_retry,
-            )
-        }
-    }
-}
-
-fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
-    device_key_path.with_extension("push-seal.key")
-}
-
-fn enrollment_key_path(device_key_path: &Path, public_hex: &str) -> PathBuf {
-    device_key_path.with_extension(format!("push-seal.{public_hex}.key"))
-}
-
-fn enrollment_transition_path(credential_path: &Path) -> PathBuf {
-    credential_path.with_extension("enroll-transition.json")
-}
-
-#[derive(Deserialize)]
-struct EnrollmentAccountClaims {
-    account_id: String,
-}
-
-fn enrollment_account(device_token: &str) -> Result<String, CliError> {
-    crate::rdv_renew::decode_token_claims::<EnrollmentAccountClaims>(device_token)
-        .map(|claims| claims.account_id)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment token account: {e}")))
-}
-
-fn check_enrollment_pin(
-    credential_path: &Path,
-    account: &str,
-    pin: &AccountSigningKeyPin,
-) -> Result<(), CliError> {
-    let Ok(current) = crate::rdv_control::load_credential(credential_path) else {
-        return Ok(());
-    };
-    let Ok(claims) =
-        crate::rdv_renew::decode_token_claims::<EnrollmentAccountClaims>(&current.device_token)
-    else {
-        return Ok(());
-    };
-    if claims.account_id == account && current.account_signing_key != *pin {
-        return Err(CliError::account_key_mismatch(
-            &current.account_signing_key.key_id,
-            &pin.key_id,
-        ));
-    }
-    Ok(())
-}
-
-fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<(), CliError> {
-    let journal = enrollment_transition_path(credential_path);
-    let raw = match fs::read(&journal) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                format!("read enrollment transition: {e}"),
-            ))
-        }
-    };
-    let transition: Value = serde_json::from_slice(&raw)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("parse enrollment transition: {e}")))?;
-    let public = transition["push_seal_pubkey_hex"]
-        .as_str()
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "enrollment transition has no sealing key"))?;
-    PublicKey::from_hex(public)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment transition key: {e}")))?;
-    let staged = PushSealKeypair::load(&enrollment_key_path(device_key_path, public))
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("load staged enrollment key: {e}")))?;
-    if staged.public().to_hex() != public {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            "staged enrollment key does not match confirmed key",
-        ));
-    }
-    let credential: RendezvousCredential = serde_json::from_value(transition["credential"].clone())
-        .map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!("enrollment transition credential: {e}"),
-            )
-        })?;
-    let account = enrollment_account(&credential.device_token)?;
-    check_enrollment_pin(credential_path, &account, &credential.account_signing_key)?;
-    let active_path = push_seal_key_path(device_key_path);
-    if active_path.exists() {
-        let old = PushSealKeypair::load(&active_path).map_err(|e| {
-            CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
-        })?;
-        let retained = enrollment_key_path(device_key_path, &old.public().to_hex());
-        if !retained.exists() {
-            old.save(&retained).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("retain previous enrollment key: {e}"))
-            })?;
-        }
-    }
-    // If publishing the credential file or active key is interrupted, the next
-    // enroll invocation finishes the switch recorded in this journal. The
-    // previously active key remains available throughout and after that switch.
-    publish_sign_in(
-        credential_path,
-        credential.device_token,
-        credential.account_signing_key,
-    )
-    .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
-    staged
-        .replace(&active_path)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("publish enrollment key: {e}")))?;
-    let previous = transition["previous_push_seal_pubkey_hex"].as_str();
-    let prefix = format!(
-        "{}.push-seal.",
-        device_key_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
-    let parent = device_key_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for entry in fs::read_dir(parent)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("list attempted enrollment keys: {e}")))?
-    {
-        let entry = entry.map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hex) = name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".key"))
-        else {
-            continue;
-        };
-        if PublicKey::from_hex(hex).is_ok() && hex != public && Some(hex) != previous {
-            fs::remove_file(entry.path()).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("prune attempted enrollment key: {e}"))
-            })?;
-        }
-    }
-    sync_parent_directory(&active_path)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment key cleanup: {e}")))?;
-    fs::remove_file(&journal)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("clear enrollment transition: {e}")))?;
-    sync_parent_directory(&journal)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment transition: {e}")))?;
-    Ok(())
-}
-
-/// Publish a newly issued device token and account-key pin to the credential
-/// at `path`. Only those two fields come from the new sign-in; a credential
-/// that is already readable keeps its three lists:
-/// - `tombstones`: the daemon replays these into its store at startup, so a
-///   device removal recorded here but not yet in the store would otherwise be
-///   forgotten, and the removed device could be trusted again.
-/// - `device_joined` and `acked_device_fingerprints`: the daemon now keeps join
-///   notices and acknowledgements in its store and no longer uses these, so
-///   keeping them loses nothing an older daemon wrote and costs nothing.
-///
-/// A missing or unreadable credential, including the legacy plain-token file
-/// that `login` exists to repair, is replaced outright.
-fn publish_sign_in(
-    path: &Path,
-    device_token: String,
-    account_signing_key: AccountSigningKeyPin,
-) -> Result<(), String> {
-    if crate::rdv_control::load_credential(path).is_err() {
-        return write_credential(
-            path,
-            &RendezvousCredential {
-                device_token,
-                account_signing_key,
-                device_joined: Vec::<DeviceJoinedNotice>::new(),
-                acked_device_fingerprints: Vec::new(),
-                tombstones: Vec::new(),
-            },
-        );
-    }
-    // The update re-reads the credential under the writer lock, so the lists
-    // kept are the ones on disk at the moment of writing, not this early probe.
-    crate::rdv_control::update_credential(path, |current| {
-        current.device_token = device_token;
-        current.account_signing_key = account_signing_key;
-        Ok(())
-    })
+    secret_ops::run("enroll", args)
 }
 
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
-    let Some(credential_path) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum login <credential-path> (--token <device-token> | --token-file <path>) --account-key-id <key-id> --account-key-pubkey <ed25519-hex>",
-        ));
-    };
-    let credential_path = Path::new(credential_path);
-    let mut token = None;
-    let mut token_file = None;
-    let mut key_id = None;
-    let mut account_pubkey = None;
-    let mut i = 1;
-    while i < args.len() {
-        match string_arg(&args[i], "flag")?.as_str() {
-            "--token" => token = Some(parse_string_flag(args, &mut i, "--token")?),
-            "--token-file" => token_file = Some(parse_path_flag(args, &mut i, "--token-file")?),
-            "--account-key-id" => {
-                key_id = Some(parse_string_flag(args, &mut i, "--account-key-id")?)
-            }
-            "--account-key-pubkey" => {
-                account_pubkey = Some(parse_string_flag(args, &mut i, "--account-key-pubkey")?)
-            }
-            "--dev-operator-secret" => {
-                return Err(CliError::usage(
-                    "--dev-operator-secret is not supported by login; use enroll for operator-authorized enrollment",
-                ));
-            }
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum login <credential-path> (--token <device-token> | --token-file <path>) --account-key-id <key-id> --account-key-pubkey <ed25519-hex>)"
-                )));
-            }
-        }
-    }
-    let token = match (token, token_file) {
-        (Some(_), Some(_)) => {
-            return Err(CliError::usage(
-                "give either --token or --token-file, not both",
-            ));
-        }
-        (Some(token), None) => token,
-        (None, Some(path)) => read_login_token_file(&path)?,
-        (None, None) => {
-            return Err(CliError::usage("missing required --token or --token-file"));
-        }
-    };
-    let pin = AccountSigningKeyPin {
-        key_id: require_flag(key_id, "--account-key-id")?,
-        ed25519_pubkey_hex: require_flag(account_pubkey, "--account-key-pubkey")?,
-    };
-    // Login deliberately replaces the pin because the operator explicitly supplies the account key.
-    publish_sign_in(credential_path, token, pin)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("login failed: {e}")))?;
-    println!("wrote rendezvous credential: {}", credential_path.display());
-    Ok(())
+    secret_ops::run("login", args)
 }
 
 fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
@@ -1963,8 +1456,8 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
 /// The store the daemon on this machine uses: an explicit `--store`, then
 /// `FED_STORE_PATH`, then `<data home>/cortexkit/callosum/store.db`. The
 /// interactive, QR pairing, audit and roster (`list`, `retire`, `set-class`)
-/// flows fall back to that last default; the other commands, including
-/// `pair <profile>`, need `--store` or `FED_STORE_PATH`.
+/// flows and public identity reads fall back to that last default. Typed
+/// `pair <profile>` still requires --store or FED_STORE_PATH for its ceremony.
 fn daemon_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     resolve_store_path(explicit).or_else(|| {
         data_home().map(|path| path.join("cortexkit").join("callosum").join("store.db"))
@@ -2072,7 +1565,7 @@ fn computer_peers(
 }
 
 fn load_profile_at_store(path: &Path, store: Option<PathBuf>) -> Result<LoadedProfile, CliError> {
-    let store = resolve_store_path(store);
+    let store = daemon_store_path(store);
     let mut loaded =
         load_profile_with_reader_at_store(path, |path| fs::read_to_string(path), store.clone())?;
     loaded.store_path = store;
@@ -2108,14 +1601,6 @@ fn parse_profile_at_store(
         .map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
-fn load_profile_with_reader<R>(path: &Path, mut read: R) -> Result<LoadedProfile, CliError>
-where
-    R: FnMut(&Path) -> std::io::Result<String>,
-{
-    load_profile_with_reader_at_store(path, &mut read, None)
-}
-
 fn load_profile_with_reader_at_store<R>(
     path: &Path,
     mut read: R,
@@ -2133,7 +1618,7 @@ where
     // Keep the editable document and typed profile on one snapshot so operator
     // confirmation cannot verify a peer key swapped in through the same path.
     let document = Value::Object(parse_json_object(&raw, path, "profile")?);
-    let own_public_key = load_profile_public_key(path, &document)?;
+    let own_public_key = load_own_public_key(store.clone())?;
     let profile = parse_profile_at_store(&raw, own_public_key, store).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
@@ -2148,20 +1633,9 @@ where
     })
 }
 
-fn load_profile_public_key(path: &Path, document: &Value) -> Result<PublicKey, CliError> {
-    let device_key_path = profile_device_key_path(document)?;
-    Ok(DeviceKeypair::load(&device_key_path)
-        .map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!(
-                    "could not load device key '{}' referenced by '{}': {e}",
-                    device_key_path.display(),
-                    path.display()
-                ),
-            )
-        })?
-        .public())
+fn load_own_public_key(store: Option<PathBuf>) -> Result<PublicKey, CliError> {
+    let store = daemon_store_path(store).ok_or_else(|| CliError::new(EXIT_FAILURE, "could not resolve the daemon store; pass --store or set FED_STORE_PATH and start callosum once"))?;
+    crate::store::identity_cli_public_key(&store).map_err(|error| CliError::new(EXIT_FAILURE, format!("could not read this computer's public identity from '{}': {error}; start callosum once or select its store with --store/FED_STORE_PATH", store.display())))
 }
 
 fn validate_profile_peer_shape(document: &mut Value, profile: &Profile) -> Result<(), CliError> {
@@ -2173,14 +1647,6 @@ fn validate_profile_peer_shape(document: &mut Value, profile: &Profile) -> Resul
         ));
     }
     Ok(())
-}
-
-fn write_validated_profile(
-    path: &Path,
-    document: &Value,
-    own_public_key: PublicKey,
-) -> Result<(), CliError> {
-    write_validated_profile_at_store(path, document, own_public_key, None)
 }
 
 fn write_loaded_profile(path: &Path, loaded: &LoadedProfile) -> Result<(), CliError> {
@@ -2315,16 +1781,6 @@ fn resolve_symlink_target(path: &Path) -> Result<PathBuf, CliError> {
     ))
 }
 
-fn read_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
-    let raw = fs::read_to_string(path).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("could not read {label} '{}': {e}", path.display()),
-        )
-    })?;
-    parse_json_object(&raw, path, label)
-}
-
 fn parse_json_object(raw: &str, path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
     let value: Value = serde_json::from_str(raw).map_err(|e| {
         CliError::new(
@@ -2338,19 +1794,6 @@ fn parse_json_object(raw: &str, path: &Path, label: &str) -> Result<Map<String, 
             format!("{} '{}' must be a JSON object", label, path.display()),
         )
     })
-}
-
-fn profile_device_key_path(document: &Value) -> Result<PathBuf, CliError> {
-    let device_key_path = document
-        .get("device_key_path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CliError::new(
-                EXIT_FAILURE,
-                "profile is missing string field 'device_key_path'".to_string(),
-            )
-        })?;
-    Ok(PathBuf::from(device_key_path))
 }
 
 fn peers_array_mut(document: &mut Value) -> Result<&mut Vec<Value>, CliError> {
@@ -2764,6 +2207,79 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn record_test_public_identity(path: &Path, identity: &DeviceKeypair) {
+        let store = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
+            module_id: "cli-public-tests".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: path.to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        store
+            .record_public_key(identity.public(), identity.cloud_signing_public_hex())
+            .unwrap();
+    }
+
+    #[test]
+    fn public_identity_commands_work_without_any_private_key_file() {
+        let root = std::env::temp_dir().join(format!("cli-public-only-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let identity = DeviceKeypair::generate().unwrap();
+        let store = root.join("store.db");
+        record_test_public_identity(&store, &identity);
+        let absent_key = root.join("not-a-private-key-file.json");
+        let profile = root.join("profile.json");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        cmd_add_peer(&[
+            profile.clone().into_os_string(),
+            "--device-key".into(),
+            absent_key.clone().into_os_string(),
+            "--name".into(),
+            "peer".into(),
+            "--pubkey".into(),
+            peer.to_hex().into(),
+            "--store".into(),
+            store.clone().into_os_string(),
+        ])
+        .unwrap();
+        assert!(
+            !absent_key.exists(),
+            "profile configuration must not create or open a key backend"
+        );
+        let loaded = load_profile_at_store(&profile, Some(store.clone())).unwrap();
+        assert_eq!(loaded.own_public_key, identity.public());
+        assert_eq!(
+            loaded.document["device_key_path"],
+            std::path::absolute(&absent_key)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(
+            load_own_public_key(Some(store.clone())).unwrap(),
+            identity.public()
+        );
+        cmd_fingerprint(&["--store".into(), store.into_os_string()]).unwrap();
+        let error = cmd_fingerprint(&[absent_key.into_os_string()]).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("fingerprint [--store <store-path>]"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn public_identity_read_does_not_create_or_fall_back_from_a_missing_store() {
+        let root =
+            std::env::temp_dir().join(format!("cli-public-missing-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("absent.db");
+        let error = load_own_public_key(Some(path.clone())).unwrap_err();
+        assert!(error.to_string().contains("start callosum once"));
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn expose_consumed_operations_uses_explicit_store_class_for_load_and_save() {
@@ -2772,7 +2288,10 @@ mod tests {
             let store = fixture.dir.join("store.db");
             let own = DeviceKeypair::generate().unwrap();
             let key_path = fixture.dir.join("device.key");
-            own.save(&key_path).unwrap();
+            fixture
+                .store
+                .record_public_key(own.public(), own.cloud_signing_public_hex())
+                .unwrap();
             let peer = DeviceKeypair::generate().unwrap().public();
             crate::store::rdv_cli_begin_pairing_ceremony(&store, peer, i64::MAX as u64).unwrap();
             match class {
@@ -2859,6 +2378,11 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let device = dir.join("device.key");
         let credential = dir.join("credential.json");
+        let secrets = crate::secret_source::SecretSource::for_test(
+            &credential,
+            std::sync::Arc::new(DeviceKeypair::generate().unwrap()),
+        )
+        .unwrap();
         let old = PushSealKeypair::generate();
         old.save(&push_seal_key_path(&device)).unwrap();
         let abandoned = PushSealKeypair::generate();
@@ -2880,7 +2404,7 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&journal).unwrap();
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&credential, &device).unwrap();
+        recover_enrollment(&secrets, &credential, &device).unwrap();
         assert_eq!(
             PushSealKeypair::load(&push_seal_key_path(&device))
                 .unwrap()
@@ -2891,14 +2415,9 @@ mod tests {
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
         assert!(!enrollment_transition_path(&credential).exists());
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&credential, &device).unwrap();
+        recover_enrollment(&secrets, &credential, &device).unwrap();
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
-        assert_eq!(
-            crate::rdv_control::load_credential(&credential)
-                .unwrap()
-                .device_token,
-            token
-        );
+        assert_eq!(secrets.credential().unwrap().device_token, token);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2982,7 +2501,7 @@ mod tests {
         fs::create_dir_all(&temp).unwrap();
         let zed = "de9edb7d7b7dc1b4d35b61c2ece43537bf8343c85b78674dadfc7e146f882b4f";
         let alice = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
-        // The committed template contains only public peer identities; private keys live in temp files.
+        // Identity paths are configuration only; the store supplies the public key.
         let template = serde_json::json!({
             "device_key_path": "REPLACE_WITH_TEMP_KEY",
             "expose_profiles": {"shared": {"expose": [
@@ -2996,14 +2515,16 @@ mod tests {
             ]
         });
         let expected = format!("alice {alice}\nzed {zed}\n  alpha operation sync\n  alpha tool read\n  zeta tool write\n");
+        let identity = DeviceKeypair::generate().unwrap();
+        let public_store = temp.join("store.db");
+        record_test_public_identity(&public_store, &identity);
         for index in 0..2 {
             let key = temp.join(format!("device-{index}.key"));
-            DeviceKeypair::generate().unwrap().save(&key).unwrap();
             let mut document = template.clone();
             document["device_key_path"] = Value::String(key.to_string_lossy().into_owned());
             let path = temp.join(format!("profile-{index}.json"));
             fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-            let loaded = load_profile(&path).unwrap();
+            let loaded = load_profile_at_store(&path, Some(public_store.clone())).unwrap();
             assert_eq!(
                 render_exposures(&loaded.profile).as_bytes(),
                 expected.as_bytes()
@@ -3011,7 +2532,11 @@ mod tests {
             let mut invalid = document;
             invalid["peers"][0]["expose"] = serde_json::json!([]);
             fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-            assert!(load_profile(&path).err().unwrap().message.contains("zed"));
+            assert!(load_profile_at_store(&path, Some(public_store.clone()))
+                .err()
+                .unwrap()
+                .message
+                .contains("zed"));
         }
         fs::remove_dir_all(temp).unwrap();
     }
@@ -3028,10 +2553,9 @@ mod tests {
         ));
         fs::create_dir_all(&temp_dir).unwrap();
         let device_key_path = temp_dir.join("device.key");
-        DeviceKeypair::generate()
-            .unwrap()
-            .save(&device_key_path)
-            .unwrap();
+        let identity = DeviceKeypair::generate().unwrap();
+        let public_store = temp_dir.join("store.db");
+        record_test_public_identity(&public_store, &identity);
 
         let first_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
         let second_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
@@ -3055,11 +2579,15 @@ mod tests {
         let snapshots = [snapshot(&first_peer_key), snapshot(&second_peer_key)];
         let mut read_count = 0;
 
-        let loaded = load_profile_with_reader(&temp_dir.join("profile.json"), |_| {
-            let raw = snapshots[read_count].clone();
-            read_count += 1;
-            Ok(raw)
-        })
+        let loaded = load_profile_with_reader_at_store(
+            &temp_dir.join("profile.json"),
+            |_| {
+                let raw = snapshots[read_count].clone();
+                read_count += 1;
+                Ok(raw)
+            },
+            Some(public_store),
+        )
         .unwrap();
 
         let typed_key = loaded.profile.peers[0].public_key.to_hex();

@@ -3,7 +3,7 @@
 use fed_core::{identity::DeviceKeypair, pairing::display_safe, rdv::approval_wire::*};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{future::Future, sync::Arc};
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use subc_protocol::Principal;
 
@@ -340,23 +340,22 @@ where
 #[derive(Clone)]
 pub struct Cloud {
     pub(crate) watch: Arc<crate::management_watch::ApprovalsHub>,
-    credential: PathBuf,
+    secrets: Arc<crate::secret_source::SecretSource>,
     control: String,
     device: Arc<DeviceKeypair>,
     renewal: Arc<crate::rdv_renew::Renewal>,
 }
 impl Cloud {
     pub fn new(
-        credential: PathBuf,
+        secrets: Arc<crate::secret_source::SecretSource>,
         control: String,
-        device: Arc<DeviceKeypair>,
         renewal: Arc<crate::rdv_renew::Renewal>,
     ) -> Self {
         Self {
             watch: Arc::new(crate::management_watch::ApprovalsHub::default()),
-            credential,
+            device: secrets.keypair(),
+            secrets,
             control,
-            device,
             renewal,
         }
     }

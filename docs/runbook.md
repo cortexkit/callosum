@@ -65,10 +65,43 @@ ck callosum keygen /etc/fed/device.key
 The key file is written `0600`. Losing it is identity loss: peers pin the
 public key, so a new key means re-exchanging profiles.
 
+`keygen` and `key upgrade` are offline first-setup tools. Complete setup before
+starting callosum; a running daemon keeps its identity in memory. Other CLI
+commands never open this private-key file. To print the running computer's
+recorded fingerprint, use:
+
+```sh
+ck callosum fingerprint
+# For a non-default managed store:
+ck callosum fingerprint --store /path/to/callosum/store.db
+```
+
+The old `fingerprint <key-or-profile-path>` form is refused without opening the
+path. The public identity must first have been recorded by the daemon.
+
 ## 3. Profiles + manual verification
 
 `ck callosum` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
+
+**Bootstrap the daemon before using public-key/profile commands.** On each
+computer, create a minimal profile manually, using that computer's absolute
+identity-key path, for example:
+
+```json
+{
+  "device_key_path": "/absolute/path/to/device.key",
+  "listen_addr": "0.0.0.0:7841",
+  "peers": []
+}
+```
+
+Configure managed storage and `FED_PROFILE` as in §4, then start the supervised
+daemon once. It records the X25519 and public Ed25519 identity halves in its
+store. `fingerprint`, `add-peer`, `expose`, `peer set-profile`, `verify-code`,
+pairing and roster profile lookups use that public state, never the key file.
+For a non-default store, pass `--store` where supported or set `FED_STORE_PATH`
+to the daemon's managed `store.db`; the CLI does not create or migrate it.
 
 Share-v1 currently refuses peers with `OrgGrant` roster provenance or a required org transport gate (`bye fed_share_unavailable` at the share hello, `fed_not_exposed` at call authorization); org transport admission for share sessions is not wired up yet.
 
@@ -117,27 +150,29 @@ machine id; use the explicit v2 ceremony below when that binding is needed.
 
 ### Pair a manually configured peer (existing `--peer` form)
 
-1. Create the serving profile on the serving machine. The first `add-peer` on a
-   missing profile needs `--device-key`; when `--address` is omitted, the CLI
-   seeds `listen_addr: 0.0.0.0:7841` so this side can accept inbound sessions.
+1. Bootstrap the serving daemon with its serving profile as above, then add the
+   laptop. The serving profile listens on `0.0.0.0:7841`.
 
 ```sh
 ck callosum add-peer /etc/fed/serving-profile.json \
-  --device-key /etc/fed/device.key \
   --name laptop \
   --pubkey <laptop public_key_hex>
 ```
 
-2. Create the origin profile on the dialing machine. Supplying `--address`
-   makes this profile dial the serving side.
+2. Bootstrap the dialing computer with its own origin profile, then add the
+   serving computer. Supplying `--address` makes this profile dial that side.
 
 ```sh
 ck callosum add-peer ~/.config/fed/origin-profile.json \
-  --device-key ~/.config/fed/device.key \
   --name box \
   --pubkey <box public_key_hex> \
   --address <box public IPv4>:7841
 ```
+
+After a daemon has recorded this computer's public identity, `add-peer` can also
+create another profile with `--device-key <path>`. That flag only records profile
+configuration; it never reads the private file. A new profile without `--address`
+gets the default listening address.
 
 3. Compare the verification code out of band on BOTH machines. The two commands
    must print the same 6×5-digit code.
@@ -155,9 +190,9 @@ operators resolve the mismatch.
    machine before confirming. Every confirmation is bound to the enrollment ID
    and roster version captured by that ceremony; a raced re-enrollment makes the
    confirmation stale instead of restoring trust to the replacement lineage.
-   These commands default to the daemon store (`--store`, else `FED_STORE_PATH`,
-   else the daemon's data-home path), so setting `FED_STORE_PATH` is optional
-   when the daemon store is in its usual place.
+   Typed `pair <profile>` requires `--store` or `FED_STORE_PATH` for its ceremony.
+   Set `FED_STORE_PATH` to the managed store on each computer before the examples
+   below; public-only lookups can otherwise use the daemon's usual data-home path.
 
    **The daemon must have run once on each machine first.** Only the daemon
    creates and migrates the store. `pair`, `verify-code --confirm` and
@@ -348,7 +383,33 @@ which needs a fresh human sign-in by the account holder. The rendezvous refuses
 machine-key tokens here on purpose: adding a device to the account's dialable
 roster must not be possible with a stolen machine key. Pass the sign-in token in
 an owner-only file (`--account-file`), never on the command line, where other
-local users could read it with `ps`.
+local users could read it with `ps`. The running callosum daemon owns the identity
+key and device token; start it with the intended profile before enrolling. The
+CLI sends the sign-in token to that local daemon, which never stores it.
+
+Before enrollment, configure the profile's `rendezvous` block with the deployment's
+`control_url`, `relay_base_url` and `device_token_path`, then restart callosum to
+load it. The token file may be absent: the daemon creates it on first enrollment.
+`enroll`, `login`, `devices remove`, `devices removal-cancel` and `withdraw` all
+require the running daemon. They accept neither `--key` nor `--credential`, and
+no positional path to the daemon's device-token file. `--account-file` and
+`login --token-file` are temporary request inputs, not daemon configuration.
+
+At startup, the account server's pinned public signing key and readable device
+revocations are copied into the store before the device token is validated.
+Missing files and old plain-token files still allow startup
+so `login` can repair them. Malformed structured JSON stops startup instead of
+silently losing revocations; the error names the file and tells the operator to
+move it aside, restart callosum, then run `ck callosum login`. Keep the moved file
+owner-only and recover any needed revocation history from a trusted backup before
+discarding it.
+
+For a repairable local token/pin error, `health.check` includes
+`rendezvous_credential_error: "local_device_credential_invalid"` alongside the
+existing rendezvous status. The field is `null` after the next successful local
+credential check; it never exposes a token or file path. See
+[rendezvous credential health](push-wire.md#rendezvous-credential-health-in-healthcheck)
+for the desktop/terminal reader contract.
 
 On an account with new-device approval enforced, enrollment also needs the
 sign-in context the account service returns with that login (`--signin-context-file`).
@@ -358,22 +419,46 @@ challenge is refused with 403 `signin_context_required`; sign in again. The new
 computer then waits for approval from one of your existing devices.
 
 ```sh
-# 1. Sign in (add --no-browser on a headless machine; approve on any device).
-ck account human-token --output ~/.local/state/cortexkit/account/enroll.jwt \
-  --signin-context-output ~/.local/state/cortexkit/account/enroll.context
+# 1. Save a fresh sign-in to temporary, owner-only files.
+# Add --no-browser on a headless machine; approve on any device.
+enroll_dir=$(mktemp -d)
+chmod 700 "$enroll_dir"
+trap 'rm -rf "$enroll_dir"' EXIT HUP INT TERM
+ck account human-token --output "$enroll_dir/account.jwt" \
+  --signin-context-output "$enroll_dir/signin.context"
+chmod 600 "$enroll_dir/account.jwt" "$enroll_dir/signin.context"
 
 # 2. Enroll within five minutes.
-ck callosum enroll <device-token-path> --key <device-key-path> \
+ck callosum enroll \
   --control-url https://rdv.cortexkit.io \
-  --account-file ~/.local/state/cortexkit/account/enroll.jwt \
-  --signin-context-file ~/.local/state/cortexkit/account/enroll.context \
+  --account-file "$enroll_dir/account.jwt" \
+  --signin-context-file "$enroll_dir/signin.context" \
   --device-name "<name the phone shows>" --platform <linux|macos|windows>
+
+# 3. Delete the human sign-in token and context immediately afterwards.
+rm -rf "$enroll_dir"
+trap - EXIT HUP INT TERM
 ```
 
-The profile's `rendezvous` block must point `device_token_path` at the same
-file the enroll writes. After the next control connection, the log shows
+The daemon uses the profile's `rendezvous.device_token_path`; the CLI does not
+accept a credential or identity-key path. The daemon creates the credential on
+first enrollment. After the next control connection, the log shows
 `rendezvous lists this device's capabilities: ["fed-serve"]`, which is what
 makes the computer appear in the phone's "Add a computer" list.
+
+Pending enrollment displays its verification code immediately and polls through
+the daemon. If interrupted, delete the temporary human sign-in files as above;
+`ck callosum enroll --resume` resumes the saved pending enrollment without them.
+`ck callosum withdraw` withdraws that pending enrollment through the daemon.
+
+`ck callosum login` is the repair/import command for an already-issued device
+token, not human sign-in. It sends `--token-file <temporary-owner-only-file>`
+and `--account-key-id` / `--account-key-pubkey` to the local daemon. Delete that
+temporary input after a successful import. If import fails, keep it owner-only
+for retry until the daemon confirms storage; it may be the only durable copy of
+the issued device token.
+Neither `login` nor `enroll` accepts `--key`. `keygen` and `key upgrade` remain
+offline first-setup tools; ordinary enrollment and renewal never use them.
 
 ## 4. Daemon config
 

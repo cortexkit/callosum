@@ -262,21 +262,37 @@ fn retry_delay(error: &Failure, errors: &mut u32) -> Option<Duration> {
     }
 }
 
-pub(super) fn wait(
+pub(super) fn pending_card(
+    pending: &PendingEnrollment,
+    retry: u64,
+    errors: u32,
+) -> Result<Value, CliError> {
+    let code = pending.enrollment.validate().map_err(cli_error)?;
+    Ok(
+        json!({"state":"pending", "enrollment":pending.enrollment, "code":code, "retry_after_s":retry.max(1), "poll_errors":errors}),
+    )
+}
+
+pub(super) fn poll(
+    secrets: &crate::secret_source::SecretSource,
     credential: &Path,
     key: &Path,
     device: &DeviceKeypair,
-    pending: PendingEnrollment,
-    retry: u64,
-) -> Result<(), CliError> {
-    wait_with(
+    mut pending: PendingEnrollment,
+    mut errors: u32,
+) -> Result<Value, CliError> {
+    owner_matches(&pending, device).map_err(Failure::into_cli_error)?;
+    let http = Http::new(&pending.control_url).map_err(Failure::into_cli_error)?;
+    let mut refreshed = Instant::now();
+    let result = poll_status(
+        &http,
         credential,
         device,
-        pending,
-        retry,
-        std::thread::sleep,
-        |active, pending| {
+        &mut pending,
+        &mut refreshed,
+        &mut |active, pending| {
             install(
+                secrets,
                 credential,
                 key,
                 device,
@@ -284,10 +300,93 @@ pub(super) fn wait(
                 &pending.push_seal_pubkey_hex,
             )
         },
-    )
-    .map_err(Failure::into_cli_error)
+    );
+    match result {
+        Ok(None) => Ok(json!({"state":"active"})),
+        Ok(Some(next)) => pending_card(&pending, next.as_secs(), 0),
+        Err(error) => match retry_delay(&error, &mut errors) {
+            Some(next) => pending_card(&pending, next.as_secs(), errors),
+            None => {
+                if matches!(error, Failure::Refusal { .. }) {
+                    rdv_pending::delete(credential).map_err(cli_error)?;
+                }
+                Err(error.into_cli_error())
+            }
+        },
+    }
 }
 
+fn poll_status(
+    http: &Http,
+    credential: &Path,
+    device: &DeviceKeypair,
+    pending: &mut PendingEnrollment,
+    refreshed_at: &mut Instant,
+    install: &mut impl FnMut(ActiveEnrollment, &PendingEnrollment) -> Result<(), CliError>,
+) -> Result<Option<Duration>, Failure> {
+    if refreshed_at.elapsed() >= Duration::from_secs(6 * 24 * 3600) {
+        refresh(http, credential, pending, device)?;
+        *refreshed_at = Instant::now();
+    }
+    let path = format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id);
+    let status: Reply<EnrollmentStatus> =
+        match http.request(&path, Some(&pending.enrollment_token), None) {
+            Err(Failure::Refusal {
+                status: 401,
+                ref code,
+                ..
+            }) if code == "auth_failed" => {
+                refresh(http, credential, pending, device)?;
+                *refreshed_at = Instant::now();
+                http.request(&path, Some(&pending.enrollment_token), None)?
+            }
+            other => other?,
+        };
+    status.value.enrollment.validate().map_err(invalid)?;
+    let view = status.value.enrollment;
+    if view.account != pending.enrollment.account
+        || view.enrollment_id != pending.enrollment.enrollment_id
+        || view.fingerprint != pending.enrollment.fingerprint
+        || view.predecessor != pending.enrollment.predecessor
+    {
+        return Err(invalid("status changed enrollment identity"));
+    }
+    pending.enrollment = view;
+    owner_matches(pending, device)?;
+    if pending.enrollment.state == "cancelled" {
+        rdv_pending::delete(credential).map_err(invalid)?;
+        return Err(Failure::Terminal(
+            "enrollment cancelled; this computer was not enrolled".into(),
+        ));
+    }
+    if let Some(reason) = &pending.enrollment.projection_failure {
+        let reason = reason.clone();
+        rdv_pending::delete(credential).map_err(invalid)?;
+        return Err(Failure::Terminal(format!("enrollment refused: {reason}")));
+    }
+    rdv_pending::save(credential, pending).map_err(invalid)?;
+    if pending.enrollment.state == "active" && pending.enrollment.access_ready {
+        let active: EnrollmentSuccess =
+            possession(http, pending, device, "collect", "collect")?.value;
+        let EnrollmentSuccess::Active(active) = active else {
+            return Err(invalid(
+                "collect returned pending instead of an active credential",
+            ));
+        };
+        if active.enrollment_id != pending.enrollment.enrollment_id
+            || active.device_token.is_empty()
+        {
+            return Err(invalid(
+                "collect returned another enrollment or an empty device token",
+            ));
+        }
+        install(active, pending).map_err(Failure::Install)?;
+        rdv_pending::delete(credential).map_err(invalid)?;
+        return Ok(None);
+    }
+    Ok(Some(delay(0, status.retry, jitter())))
+}
+#[cfg(test)]
 fn wait_with(
     credential: &Path,
     device: &DeviceKeypair,
@@ -309,69 +408,14 @@ fn wait_with(
     let mut refreshed_at = Instant::now();
     loop {
         sleep(next);
-        let result = (|| {
-            if refreshed_at.elapsed() >= Duration::from_secs(6 * 24 * 3600) {
-                refresh(&http, credential, &mut pending, device)?;
-                refreshed_at = Instant::now();
-            }
-            let path = format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id);
-            let status: Reply<EnrollmentStatus> =
-                match http.request(&path, Some(&pending.enrollment_token), None) {
-                    Err(Failure::Refusal {
-                        status: 401,
-                        ref code,
-                        ..
-                    }) if code == "auth_failed" => {
-                        refresh(&http, credential, &mut pending, device)?;
-                        refreshed_at = Instant::now();
-                        http.request(&path, Some(&pending.enrollment_token), None)?
-                    }
-                    other => other?,
-                };
-            status.value.enrollment.validate().map_err(invalid)?;
-            let view = status.value.enrollment;
-            if view.account != pending.enrollment.account
-                || view.enrollment_id != pending.enrollment.enrollment_id
-                || view.fingerprint != pending.enrollment.fingerprint
-                || view.predecessor != pending.enrollment.predecessor
-            {
-                return Err(invalid("status changed enrollment identity"));
-            }
-            pending.enrollment = view;
-            owner_matches(&pending, device)?;
-            if pending.enrollment.state == "cancelled" {
-                rdv_pending::delete(credential).map_err(invalid)?;
-                return Err(Failure::Terminal(
-                    "enrollment cancelled; this computer was not enrolled".into(),
-                ));
-            }
-            if let Some(reason) = &pending.enrollment.projection_failure {
-                let reason = reason.clone();
-                rdv_pending::delete(credential).map_err(invalid)?;
-                return Err(Failure::Terminal(format!("enrollment refused: {reason}")));
-            }
-            rdv_pending::save(credential, &pending).map_err(invalid)?;
-            if pending.enrollment.state == "active" && pending.enrollment.access_ready {
-                let active: EnrollmentSuccess =
-                    possession(&http, &pending, device, "collect", "collect")?.value;
-                let EnrollmentSuccess::Active(active) = active else {
-                    return Err(invalid(
-                        "collect returned pending instead of an active credential",
-                    ));
-                };
-                if active.enrollment_id != pending.enrollment.enrollment_id
-                    || active.device_token.is_empty()
-                {
-                    return Err(invalid(
-                        "collect returned another enrollment or an empty device token",
-                    ));
-                }
-                install(active, &pending).map_err(Failure::Install)?;
-                rdv_pending::delete(credential).map_err(invalid)?;
-                return Ok(None);
-            }
-            Ok(Some(delay(0, status.retry, jitter())))
-        })();
+        let result = poll_status(
+            &http,
+            credential,
+            device,
+            &mut pending,
+            &mut refreshed_at,
+            &mut install,
+        );
         match result {
             Ok(None) => return Ok(()),
             Ok(Some(d)) => {
@@ -392,8 +436,8 @@ fn wait_with(
         }
     }
 }
-
 pub(super) fn install(
+    secrets: &crate::secret_source::SecretSource,
     credential_path: &Path,
     device_key_path: &Path,
     device: &DeviceKeypair,
@@ -401,7 +445,7 @@ pub(super) fn install(
     public: &str,
 ) -> Result<(), CliError> {
     let account = enrollment_account(&enrollment.device_token)?;
-    check_enrollment_pin(credential_path, &account, &enrollment.account_signing_key)?;
+    check_enrollment_pin(secrets, &account, &enrollment.account_signing_key)?;
     let snapshot = &enrollment.registry_snapshot;
     // HTTP snapshots have no account field; the reply's account key authenticates their origin.
     fed_core::rdv::verify_payload_signature(
@@ -434,7 +478,7 @@ pub(super) fn install(
         &enrollment_transition_path(credential_path),
         &serde_json::to_vec(&transition).map_err(cli_error)?,
     )?;
-    recover_enrollment(credential_path, device_key_path)?;
+    recover_enrollment(secrets, credential_path, device_key_path)?;
     println!("wrote rendezvous credential: {}", credential_path.display());
     println!(
         "account_signing_key_id: {}",
@@ -444,6 +488,7 @@ pub(super) fn install(
     Ok(())
 }
 
+#[cfg(test)]
 fn show_enrollment(v: &EnrollmentView) -> Result<(), String> {
     // The person approving must compare against the code shown on the
     // joining device itself, so this card never displays a code. This
@@ -615,13 +660,16 @@ pub(crate) fn submit_removal_action(
     unreachable!()
 }
 
-struct ConfirmedTarget {
-    id: String,
-    ed25519: String,
-    fingerprint: String,
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConfirmedTarget {
+    pub(crate) id: String,
+    pub(crate) ed25519: String,
+    pub(crate) fingerprint: String,
 }
 
-fn confirm_registry_card(
+#[cfg(test)]
+pub(super) fn confirm_registry_card(
     card: crate::store::RegistryRemovalCard,
     input: impl std::io::BufRead,
 ) -> Result<ConfirmedTarget, Failure> {
@@ -642,6 +690,7 @@ fn confirm_registry_card(
     })
 }
 
+#[cfg(test)]
 fn confirm_registry_target(
     store: &Path,
     credential: &Path,
@@ -653,7 +702,8 @@ fn confirm_registry_target(
             "not in this computer's copy of the account's device list; let the daemon sync first",
         )
     };
-    let binding = crate::rdv_control::selected_qr_credential_binding(credential)
+    let _ = credential;
+    let binding = crate::store::enrollment_cli_account_binding(store)
         .map_err(|_| missing())?
         .ok_or_else(missing)?;
     let peer = PublicKey::from_hex(target).map_err(cli_error)?;
@@ -788,194 +838,17 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     {
         return super::device_approval_ops::run(args);
     }
-    let command = args
-        .first()
-        .map(|s| string_arg(s, "device action"))
-        .transpose()?
-        .ok_or_else(|| CliError::usage(USAGE))?;
-    let mut credential = None;
-    let mut key = None;
-    let mut control = None;
-    let mut human = None;
-    let mut store = None;
-    let mut removal_id = None;
-    let mut rotate = false;
-    let mut target = None;
-    let mut i = 1;
-    while i < args.len() {
-        match string_arg(&args[i], "flag")?.as_str() {
-            "--credential" => credential = Some(parse_path_flag(args, &mut i, "--credential")?),
-            "--key" => key = Some(parse_path_flag(args, &mut i, "--key")?),
-            "--control-url" => control = Some(parse_string_flag(args, &mut i, "--control-url")?),
-            "--account-file" => human = Some(parse_path_flag(args, &mut i, "--account-file")?),
-            "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
-            "--removal" => removal_id = Some(parse_string_flag(args, &mut i, "--removal")?),
-            "--rotate-token" => {
-                rotate = true;
-                i += 1;
-            }
-            word if !word.starts_with('-') && target.is_none() => {
-                target = Some(word.to_string());
-                i += 1;
-            }
-            _ => return Err(CliError::usage(USAGE)),
-        }
-    }
-    let credential = require_flag(credential, "--credential")?;
-    let key = require_flag(key, "--key")?;
-    let control = require_flag(control, "--control-url")?;
-    let device = DeviceKeypair::load(&key).map_err(cli_error)?;
-    device.require_cloud_signing_key().map_err(cli_error)?;
-    if command == "remove" && removal_id.is_none() {
-        let target = target.as_deref().ok_or_else(|| CliError::usage(USAGE))?;
-        target
-            .parse::<fed_core::rdv::device_approval::X25519PublicKey>()
-            .map_err(cli_error)?;
-        if target != device.public().to_hex() && human.is_none() {
-            return Err(CliError::usage(format!("other-computer removal requires --account-file; sign in and save the human account JWT in an owner-only file, as for enroll. {USAGE}")));
-        }
-    }
-    if removal_id.is_some()
-        && (command != "remove" || target.is_some() || rotate || human.is_some())
-    {
-        return Err(CliError::usage(USAGE));
-    }
-    if command != "remove" && (rotate || human.is_some()) {
-        return Err(CliError::usage(USAGE));
-    }
-    if !matches!(command.as_str(), "remove" | "removal-cancel") {
-        return Err(CliError::usage(USAGE));
-    }
-    if command == "removal-cancel" {
-        target
-            .as_deref()
-            .ok_or_else(|| CliError::usage(USAGE))?
-            .parse::<fed_core::rdv::device_approval::Ulid>()
-            .map_err(cli_error)?;
-    }
-    let current = crate::rdv_control::load_credential(&credential).map_err(cli_error)?;
-    #[derive(Deserialize)]
-    struct Identity {
-        account_id: String,
-        x25519_pubkey_hex: String,
-    }
-    let identity: Identity =
-        crate::rdv_renew::decode_token_claims(&current.device_token).map_err(cli_error)?;
-    identity
-        .account_id
-        .parse::<fed_core::rdv::device_approval::Ulid>()
-        .map_err(cli_error)?;
-    if identity.x25519_pubkey_hex != device.public().to_hex() {
-        return Err(cli_error(
-            "credential does not belong to this computer's keys",
-        ));
-    }
-    let is_self_revoke = command == "remove"
-        && removal_id.is_none()
-        && target.as_deref() == Some(&device.public().to_hex());
-    let human_token = human.as_deref().map(read_account_file).transpose()?;
-    let confirmed = if command == "remove" && removal_id.is_none() && !is_self_revoke {
-        let store = daemon_store_path(store).ok_or_else(|| {
-            cli_error("set --store or FED_STORE_PATH and let the daemon sync first")
-        })?;
-        Some(confirm_registry_target(
-            &store,
-            &credential,
-            target.as_deref().expect("validated target"),
-            std::io::stdin().lock(),
-        )?)
-    } else {
-        None
-    };
-    let current = if is_self_revoke {
-        current
-    } else {
-        // Active-device routes require an unexpired bearer. Reuse possession
-        // renewal, not human re-enrollment, and let the service judge expiry.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(cli_error)?;
-        let outcome = runtime.block_on(async {
-            let renewal = crate::rdv_renew::Renewal::production(
-                credential.clone(),
-                &control,
-                std::sync::Arc::new(DeviceKeypair::load(&key).map_err(cli_error)?),
-            );
-            Ok::<_, CliError>(renewal.check(true).await)
-        })?;
-        if outcome != crate::rdv_renew::CheckOutcome::Usable {
-            return Err(cli_error("device credential possession renewal did not succeed; retry later (no human re-enrollment is needed)"));
-        }
-        crate::rdv_control::load_credential(&credential).map_err(cli_error)?
-    };
-    let http = Http::new(&control).map_err(cli_error)?;
-    let token = &current.device_token;
-    let input = std::io::stdin();
-    match command.as_str() {
-        "remove"
-            if removal_id.is_none() && target.as_deref() == Some(&device.public().to_hex()) =>
-        {
-            if rotate {
-                return Err(cli_error("self rotation needs another active device or the protected wait; self-revoke does not rotate tokens"));
-            }
-            let result = self_revoke(&http, &device, &identity.account_id, input.lock())
-                .map_err(cli_error)?;
-            show_removal(&result).map_err(cli_error)?;
-        }
-        "remove" | "removal-cancel" => {
-            if let Some(confirmed) = &confirmed {
-                if let Some(view) = initiate_removal(
-                    &http,
-                    human_token.as_deref().expect("validated human bearer"),
-                    token,
-                    &device,
-                    &identity.account_id,
-                    confirmed,
-                    rotate,
-                )
-                .map_err(cli_error)?
-                {
-                    show_removal(&view).map_err(cli_error)?;
-                }
-                return Ok(());
-            }
-            let view = {
-                let id = removal_id
-                    .or(target)
-                    .ok_or_else(|| CliError::usage(USAGE))?;
-                id.parse::<fed_core::rdv::device_approval::Ulid>()
-                    .map_err(cli_error)?;
-                removal_list(&http, token)
-                    .map_err(cli_error)?
-                    .into_iter()
-                    .find(|v| v.removal_id == id)
-                    .ok_or_else(|| cli_error("removal not found; refresh devices list"))?
-            };
-            if view.account != identity.account_id {
-                return Err(cli_error("removal belongs to another account"));
-            }
-            let action = if command == "remove" {
-                "authorize"
-            } else {
-                "cancel"
-            };
-            let result = removal_action(&http, token, &device, &view, action, input.lock())
-                .map_err(cli_error)?;
-            show_removal(&result).map_err(cli_error)?;
-        }
-        _ => return Err(CliError::usage(USAGE)),
-    }
-    Ok(())
+    let (command, rest) = args.split_first().ok_or_else(|| CliError::usage(USAGE))?;
+    super::secret_ops::run(&string_arg(command, "device action")?, rest)
 }
 
 pub(super) fn withdraw(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum withdraw <credential-path> --key <device-key-path>";
-    if args.len() != 3 || args[1] != "--key" {
-        return Err(CliError::usage(usage));
-    }
-    let credential = Path::new(&args[0]);
-    let device = DeviceKeypair::load(Path::new(&args[2])).map_err(cli_error)?;
+    super::secret_ops::run("withdraw", args)
+}
+
+pub(crate) fn daemon_withdraw(context: &crate::secret_ops::Context) -> Result<Value, CliError> {
+    let credential = &context.credential_path;
+    let device = context.secrets.keypair();
     let mut pending = rdv_pending::load(credential)
         .map_err(cli_error)?
         .ok_or_else(|| cli_error("no pending enrollment to withdraw"))?;
@@ -1032,9 +905,145 @@ pub(super) fn withdraw(args: &[OsString]) -> Result<(), CliError> {
     }
     rdv_pending::delete(credential).map_err(cli_error)?;
     println!("Enrollment withdrawn; this computer was not enrolled.");
-    Ok(())
+    Ok(serde_json::json!({"state":"withdrawn"}))
 }
 
 #[cfg(test)]
 #[path = "device_approval_tests.rs"]
 mod tests;
+
+pub(crate) fn validate_daemon_removal(
+    context: &crate::secret_ops::Context,
+    params: &crate::secret_ops::RemovalParams,
+    cancel: bool,
+) -> Result<(), CliError> {
+    let code = params.code.replace('-', "");
+    if code.len() != 12 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(cli_error(
+            "removal requires the target's retyped 12-digit code",
+        ));
+    }
+    if let Some(id) = &params.removal_id {
+        id.parse::<fed_core::rdv::device_approval::Ulid>()
+            .map_err(cli_error)?;
+        if params.target.is_some()
+            || params.confirmed.is_some()
+            || params.rotate_token
+            || params.account_token.is_some()
+        {
+            return Err(cli_error(
+                "a pending removal cannot change its target or authorization",
+            ));
+        }
+        return Ok(());
+    }
+    if cancel {
+        return Err(cli_error("removal-cancel requires a removal id"));
+    }
+    let target = params
+        .target
+        .as_deref()
+        .ok_or_else(|| cli_error("removal target is missing"))?;
+    let public = PublicKey::from_hex(target).map_err(cli_error)?;
+    let device = context.secrets.keypair();
+    let ed25519 = if public == device.public() {
+        if params.rotate_token {
+            return Err(cli_error("self-revoke does not rotate tokens"));
+        }
+        device
+            .require_cloud_signing_key()
+            .map_err(cli_error)?
+            .public_key_hex()
+    } else {
+        if params.account_token.as_deref().is_none_or(str::is_empty) {
+            return Err(cli_error("other-computer removal requires --account-file"));
+        }
+        let binding = crate::store::enrollment_cli_account_binding(&context.store_path)
+            .map_err(cli_error)?
+            .ok_or_else(|| cli_error("let the daemon sync the account device list first"))?;
+        crate::store::rdv_cli_registry_removal_card(&context.store_path, public, &binding)
+            .map_err(cli_error)?
+            .ok_or_else(|| cli_error("target is no longer in the account device list"))?
+            .ed25519_pubkey_hex
+    };
+    let (fingerprint, expected) =
+        fingerprint_code("rendezvous", target, &ed25519, Some(target)).map_err(cli_error)?;
+    let expected_target = ConfirmedTarget {
+        id: target.into(),
+        ed25519,
+        fingerprint,
+    };
+    if params.confirmed.as_ref() != Some(&expected_target) || expected.replace('-', "") != code {
+        return Err(cli_error(
+            "removal keys/code changed; refresh and confirm the target again",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn daemon_remove(
+    context: &crate::secret_ops::Context,
+    params: crate::secret_ops::RemovalParams,
+    cancel: bool,
+) -> Result<Value, CliError> {
+    validate_daemon_removal(context, &params, cancel)?;
+    let device = context.secrets.keypair();
+    let token = context.secrets.token().map_err(cli_error)?;
+    #[derive(Deserialize)]
+    struct Identity {
+        account_id: String,
+        x25519_pubkey_hex: String,
+    }
+    let identity: Identity = crate::rdv_renew::decode_token_claims(&token).map_err(cli_error)?;
+    identity
+        .account_id
+        .parse::<fed_core::rdv::device_approval::Ulid>()
+        .map_err(cli_error)?;
+    if identity.x25519_pubkey_hex != device.public().to_hex() {
+        return Err(cli_error(
+            "credential does not belong to this computer's keys",
+        ));
+    }
+    let http = Http::new(&context.control_url).map_err(cli_error)?;
+    let input = std::io::Cursor::new(format!("{}\n", params.code));
+    let view = if let Some(id) = params.removal_id {
+        let view = removal_list(&http, &token)
+            .map_err(cli_error)?
+            .into_iter()
+            .find(|view| view.removal_id == id)
+            .ok_or_else(|| cli_error("removal not found; refresh devices list"))?;
+        if view.account != identity.account_id {
+            return Err(cli_error("removal belongs to another account"));
+        }
+        removal_action(
+            &http,
+            &token,
+            &device,
+            &view,
+            if cancel { "cancel" } else { "authorize" },
+            input,
+        )
+        .map_err(cli_error)?
+    } else if params.target.as_deref() == Some(&device.public().to_hex()) {
+        self_revoke(&http, &device, &identity.account_id, input).map_err(cli_error)?
+    } else {
+        let view = initiate_removal(
+            &http,
+            params
+                .account_token
+                .as_deref()
+                .expect("validated human proof"),
+            &token,
+            &device,
+            &identity.account_id,
+            params.confirmed.as_ref().expect("validated target"),
+            params.rotate_token,
+        )
+        .map_err(cli_error)?;
+        let Some(view) = view else {
+            return Ok(json!({"ok":true}));
+        };
+        view
+    };
+    serde_json::to_value(view).map_err(cli_error)
+}

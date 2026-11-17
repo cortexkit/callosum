@@ -1609,6 +1609,30 @@ above). Every status other than `current` makes health Degraded; the profile
 status alone never makes it Failing. Consumers should treat a status they do
 not know as degraded.
 
+### Rendezvous credential health in `health.check`
+
+The metrics payload also carries `rendezvous_credential_error`, either `null` or
+the fixed string `local_device_credential_invalid`. It identifies a local
+device-token/public-pin error detected at startup or by the control client, including a
+missing token, an invalid token shape or a token bound to another identity.
+It never contains token bytes, file paths or raw decoder errors:
+
+```json
+{"rendezvous":"refused","rendezvous_credential_error":"local_device_credential_invalid"}
+```
+
+The existing `rendezvous` status values and their severity rules are unchanged.
+The diagnostic can appear while the status is still `unreachable`, before a
+repeated local failure reaches `refused`. Missing/legacy credentials and readable
+JSON with a missing or non-string token allow the daemon to run for repair through
+`ck callosum login`; readable public pins and revocations are imported first.
+
+The diagnostic clears when the next local authentication snapshot and identity
+checks succeed, or when rendezvous is connected, disabled or waiting for device
+approval. `null` does not prove the cloud connection is up. Detailed errors stay
+in local diagnostics; desktop and terminal readers should display this reason
+without using it as an authorization decision. Older builds omit the field.
+
 ## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
 
 These operations let the `ck` terminal pair a phone without spawning the
@@ -1972,6 +1996,11 @@ peer exposure list names it.
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.enroll` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.login` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.device_remove` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.device_removal_cancel` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.withdraw` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |

@@ -1322,6 +1322,7 @@
         let shutdown = CancellationToken::new();
         let health = Arc::new(HealthState::default());
         let shared = Arc::new(Shared {
+            secrets: Default::default(),
             health,
             shutdown: shutdown.clone(),
             ..Shared::for_test(local_key, profile, Arc::clone(&store), &root)

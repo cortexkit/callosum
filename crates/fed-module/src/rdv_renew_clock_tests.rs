@@ -21,16 +21,13 @@ impl RenewalClock for SkewedClock {
 }
 
 fn skewed(h: &Harness, skew_ms: i64) -> Arc<Renewal> {
-    isolated_renewal(Renewal::new(
-        h.path.clone(),
-        "wss://rdv.example/v1/ws",
-        Arc::clone(&h.keypair),
-        h.http.clone(),
-        Arc::new(SkewedClock {
+    isolated_renewal(Renewal::new(h.secrets.clone(),
+"wss://rdv.example/v1/ws",
+h.http.clone(),
+Arc::new(SkewedClock {
             origin: Instant::now(),
             skew_ms,
-        }),
-    ))
+        })))
 }
 
 /// Queues what the service sends when it accepts a renewal at time NOW: a
@@ -70,7 +67,7 @@ async fn device_clock_ahead_of_challenge_life_still_renews() {
     );
     assert_eq!(h.http.count(), 2, "one challenge and one renew POST");
     assert!(sent_renew_post(&h), "the proof must reach the service");
-    assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+    assert_eq!(h.secrets.credential().unwrap().device_token, replacement);
 }
 
 #[tokio::test(start_paused = true)]
@@ -86,7 +83,7 @@ async fn device_clock_past_the_new_expiry_still_accepts_the_service_reply() {
         CheckOutcome::Usable,
         "the service's reply decides, not the device clock"
     );
-    assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+    assert_eq!(h.secrets.credential().unwrap().device_token, replacement);
 }
 
 #[tokio::test(start_paused = true)]
@@ -135,7 +132,7 @@ async fn oversized_retry_after_is_capped_at_one_hour_for_forced_recovery() {
         CheckOutcome::Usable,
         "recovery must ask the service again once the capped delay ends"
     );
-    assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+    assert_eq!(h.secrets.credential().unwrap().device_token, replacement);
 }
 
 /// Runs a forced check that must stop on a local cause, then checks that it
@@ -177,14 +174,14 @@ async fn token_bound_to_another_key_stops_renewal_until_the_credential_changes()
     let mark = crate::rdv_control::install_test_logger();
     let mut h = Harness::new(-1);
     h.original.device_token = token(&DeviceKeypair::generate().unwrap(), NOW - 1);
-    write_credential(&h.path, &h.original).unwrap();
+    h.secrets.replace_for_test(h.original.clone()).unwrap();
     assert_local_terminal(&h, mark, "exchange.keypair_mismatch").await;
     // Re-enrollment replaces the token; renewal is evaluated again.
     h.original.device_token = token(&h.keypair, NOW - 1);
-    write_credential(&h.path, &h.original).unwrap();
+    h.secrets.replace_for_test(h.original.clone()).unwrap();
     let replacement = h.success();
     assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
-    assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+    assert_eq!(h.secrets.credential().unwrap().device_token, replacement);
 }
 
 #[tokio::test(start_paused = true)]

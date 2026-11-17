@@ -1,5 +1,6 @@
 //! The pairing commands parse the peer key once, at the profile boundary, so a
-//! hand-written or corrupted key is refused there and never reaches the store.
+//! hand-written or corrupted key never reaches a pairing-store write. The
+//! computer's own public identity must already be present in the store.
 
 use super::*;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
@@ -50,11 +51,25 @@ fn pair_args(profile: &Path, store: &Path) -> Vec<OsString> {
     .collect()
 }
 
+fn record_identity(store: &Path, profile: &Path) {
+    let identity = DeviceKeypair::load(&profile.parent().unwrap().join("device.key")).unwrap();
+    let database = crate::store::FedStore::open(&StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: store.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    database
+        .record_public_key(identity.public(), identity.cloud_signing_public_hex())
+        .unwrap();
+}
+
 #[test]
-fn a_peer_key_that_is_not_hex_is_still_refused_before_the_store() {
+fn a_nonhex_peer_key_cannot_create_a_store_or_open_a_pairing_window() {
     let good = peer_hex();
-    // Non-hex characters and a short key are refused while the profile is
-    // parsed, before any command reaches the store.
     for (tag, hex) in [
         ("nonhex", "zz".repeat(32)),
         ("short", good[..60].to_string()),
@@ -63,14 +78,30 @@ fn a_peer_key_that_is_not_hex_is_still_refused_before_the_store() {
         let store = dir.join("store.db");
         let error = cmd_pair(&pair_args(&profile, &store)).unwrap_err();
         assert!(
-            error.message.contains("profile"),
+            error.message.contains("public identity"),
             "{tag}: {}",
             error.message
         );
         assert!(
             !store.exists(),
-            "{tag}: the pairing store must not be created"
+            "a public identity lookup must not create the pairing store"
         );
+        record_identity(&store, &profile);
+        fs::remove_file(dir.join("device.key")).unwrap();
+        let error = cmd_pair(&pair_args(&profile, &store)).unwrap_err();
+        assert!(
+            error.message.contains("profile"),
+            "{tag}: {}",
+            error.message
+        );
+        let conn = rusqlite::Connection::open(&store).unwrap();
+        let windows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM rdv_pairing_windows", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(windows, 0, "a malformed peer must never obtain a window");
+        drop(conn);
         fs::remove_dir_all(dir).ok();
     }
 }
@@ -80,17 +111,8 @@ fn a_valid_peer_key_opens_the_window_under_its_own_lowercase_hex() {
     let hex = peer_hex();
     let (dir, profile) = profile_with_peer_key("valid", &hex);
     let store = dir.join("store.db");
-    drop(
-        crate::store::FedStore::open(&StorageDescriptor {
-            module_id: "callosum".to_string(),
-            storage_namespace: "default".to_string(),
-            isolation: Isolation::Module,
-            backend: StorageBackend::Sqlite {
-                path: store.to_string_lossy().into_owned(),
-            },
-        })
-        .unwrap(),
-    );
+    record_identity(&store, &profile);
+    fs::remove_file(dir.join("device.key")).unwrap();
 
     cmd_pair(&pair_args(&profile, &store)).unwrap();
 

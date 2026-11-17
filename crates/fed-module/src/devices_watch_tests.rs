@@ -151,9 +151,7 @@ async fn a_new_account_name_for_this_computer_sends_a_notice() {
         Value::Null
     );
     let own = f.local.public();
-    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
-        .unwrap()
-        .unwrap();
+    let binding = f.store.qr_account_binding().unwrap().unwrap();
     f.store
         .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
             &[(own, &[][..], None, None, false)],

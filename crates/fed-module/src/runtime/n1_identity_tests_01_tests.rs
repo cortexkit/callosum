@@ -139,6 +139,7 @@
             )
             .unwrap();
             let shared = Arc::new(Shared {
+                secrets: Default::default(),
                 catalog: CatalogClient::scripted(Vec::new()),
                 connection_file: root.join("unused-connection.json"),
                 own_module_id: "fed-n1-identity".to_string(),

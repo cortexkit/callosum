@@ -54,7 +54,11 @@ fn pair_confirmation_ignores_spacing_and_dashes_in_the_typed_code() {
     keygen(&local_key).unwrap();
     let profile = root.join("profile.json");
     let store_path = root.join("store.db");
-    drop(open_store(&store_path));
+    let identity = DeviceKeypair::load(&local_key).unwrap();
+    open_store(&store_path)
+        .record_public_key(identity.public(), identity.cloud_signing_public_hex())
+        .unwrap();
+    fs::remove_file(&local_key).unwrap();
     let profile_text = profile.to_str().unwrap();
     let store_text = store_path.to_str().unwrap();
     let mut peers = Vec::new();
@@ -69,11 +73,15 @@ fn pair_confirmation_ignores_spacing_and_dashes_in_the_typed_code() {
             name,
             "--pubkey",
             &key.to_hex(),
+            "--store",
+            store_text,
         ]))
         .unwrap();
         peers.push((name, key));
     }
-    let own = load_profile(&profile).unwrap().own_public_key;
+    let own = load_profile_at_store(&profile, Some(store_path.clone()))
+        .unwrap()
+        .own_public_key;
     let local_id = read_local_machine_id();
 
     for (name, key) in peers {
@@ -188,11 +196,10 @@ fn tombstone() -> LocalTombstoneRecord {
     }
 }
 
-/// Signing in again replaces the token and the account-key pin and keeps
-/// the lists the credential already carried, above all its tombstones, which
-/// the daemon replays into its store at startup.
+/// Replacing a daemon-owned token and pin must not remove stored revocations.
+/// Legacy join and acknowledgement lists are discarded during the startup copy.
 #[test]
-fn login_keeps_the_lists_of_an_existing_credential() {
+fn daemon_login_keeps_store_tombstones_and_replaces_the_token_and_pin() {
     let root = temp_root("login-merge");
     let path = root.join("credential.json");
     write_credential(
@@ -216,59 +223,49 @@ fn login_keeps_the_lists_of_an_existing_credential() {
     )
     .unwrap();
 
-    let new_pubkey = "bb".repeat(32);
-    run(args(&[
-        "login",
-        path.to_str().unwrap(),
-        "--token",
-        "new-token",
-        "--account-key-id",
-        "new-key",
-        "--account-key-pubkey",
-        &new_pubkey,
-    ]))
+    let source = crate::secret_source::SecretSource::for_test(
+        &path,
+        std::sync::Arc::new(DeviceKeypair::generate().unwrap()),
+    )
     .unwrap();
-
-    let current = crate::rdv_control::load_credential(&path).unwrap();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("new-key", [7; 32]).pin();
+    source
+        .publish_sign_in("new-token".into(), pin.clone())
+        .unwrap();
+    let current = source.credential().unwrap();
     assert_eq!(current.device_token, "new-token");
-    assert_eq!(current.account_signing_key.key_id, "new-key");
-    assert_eq!(current.account_signing_key.ed25519_pubkey_hex, new_pubkey);
+    assert_eq!(current.account_signing_key, pin);
     assert_eq!(
-        current
-            .tombstones
-            .iter()
-            .map(|record| record.x25519_pubkey_hex.clone())
-            .collect::<Vec<_>>(),
-        vec![tombstone().x25519_pubkey_hex],
-        "signing in again dropped the credential's tombstones"
+        current.tombstones,
+        vec![tombstone()],
+        "signing in again dropped stored revocations"
     );
-    assert_eq!(current.device_joined.len(), 1);
-    assert_eq!(current.acked_device_fingerprints, vec!["acked".to_string()]);
+    assert!(current.device_joined.is_empty());
+    assert!(current.acked_device_fingerprints.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+        serde_json::json!({"device_token":"new-token"})
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
-/// With no credential yet, or one that cannot be read, signing in writes a
-/// fresh credential as before.
+/// A missing or legacy credential backend can be repaired by the daemon without
+/// requiring the CLI to open or overwrite that backend.
 #[test]
-fn login_writes_a_fresh_credential_when_none_is_readable() {
+fn daemon_login_repairs_a_missing_or_legacy_credential() {
     let root = temp_root("login-fresh");
     let path = root.join("credential.json");
     for _ in 0..2 {
-        run(args(&[
-            "login",
-            path.to_str().unwrap(),
-            "--token",
-            "token",
-            "--account-key-id",
-            "key",
-            "--account-key-pubkey",
-            &"cc".repeat(32),
-        ]))
+        let source = crate::secret_source::SecretSource::for_test(
+            &path,
+            std::sync::Arc::new(DeviceKeypair::generate().unwrap()),
+        )
         .unwrap();
-        let current = crate::rdv_control::load_credential(&path).unwrap();
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("key", [6; 32]).pin();
+        source.publish_sign_in("token".into(), pin).unwrap();
+        let current = source.credential().unwrap();
         assert_eq!(current.device_token, "token");
         assert!(current.tombstones.is_empty());
-        // The legacy plain-token form that `login` exists to repair.
         fs::write(&path, "legacy-token\n").unwrap();
     }
     fs::remove_dir_all(root).unwrap();

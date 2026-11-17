@@ -446,7 +446,8 @@ mod tests {
             let mut document = Value::Object(new_profile_document(&key_path));
             document["expose_profiles"] = serde_json::json!({"reader": {"expose": []}, "full": {"expose": [{"module": "stub", "tool": "stub_echo"}]}});
             fs::write(&profile, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
-            let own = load_profile(&profile).unwrap().own_public_key;
+            let identity = DeviceKeypair::load(&key_path).unwrap();
+            let own = identity.public();
             let store_path = root.join("store.db");
             let store = FedStore::open(&StorageDescriptor {
                 module_id: "registry-pair-test".into(),
@@ -457,6 +458,10 @@ mod tests {
                 },
             })
             .unwrap();
+            store
+                .record_public_key(own, identity.cloud_signing_public_hex())
+                .unwrap();
+            fs::remove_file(&key_path).unwrap();
             let phone = DeviceKeypair::generate().unwrap().public();
             let fixture = Self {
                 root,
@@ -537,11 +542,13 @@ mod tests {
         }
 
         fn assert_empty(&self) {
-            assert!(load_profile(&self.profile)
-                .unwrap()
-                .profile
-                .peers
-                .is_empty());
+            assert!(
+                load_profile_at_store(&self.profile, Some(self.store_path.clone()))
+                    .unwrap()
+                    .profile
+                    .peers
+                    .is_empty()
+            );
             assert!(self.store().roster_entry(self.phone).unwrap().is_none());
             assert!(rdv_cli_pairing_ceremony(&self.store_path, self.phone)
                 .unwrap()
@@ -574,13 +581,20 @@ mod tests {
             f.store().roster_entry(f.phone).unwrap().is_none(),
             "registry hints must not grant trust"
         );
-        assert_eq!(load_profile(&f.profile).unwrap().profile.peers.len(), 1);
+        assert_eq!(
+            load_profile_at_store(&f.profile, Some(f.store_path.clone()))
+                .unwrap()
+                .profile
+                .peers
+                .len(),
+            1
+        );
         let code = output.lines().next().unwrap();
         assert_eq!(code, verification_code(f.own, f.phone));
         let (confirmed, success) = f.confirm(&code.replace('-', " \t"));
         confirmed.unwrap();
         assert_eq!(success, "Paired Alice’s phone.\n");
-        let profile = load_profile(&f.profile).unwrap();
+        let profile = load_profile_at_store(&f.profile, Some(f.store_path.clone())).unwrap();
         assert_eq!(profile.profile.peers[0].name, "Alice’s phone");
         assert_eq!(profile.profile.peers[0].public_key, f.phone);
         assert_eq!(profile.document["peers"][0]["expose_profile"], "reader");
@@ -627,11 +641,11 @@ mod tests {
         let dead = DeviceKeypair::generate().unwrap().public();
         f.row(dead, "DEAD", "ios");
         f.tombstone(dead);
-        let mut loaded = load_profile(&f.profile).unwrap();
+        let mut loaded = load_profile_at_store(&f.profile, Some(f.store_path.clone())).unwrap();
         peers_array_mut(&mut loaded.document)
             .unwrap()
             .push(new_peer_value("old", old, None).unwrap());
-        write_validated_profile(&f.profile, &loaded.document, f.own).unwrap();
+        write_loaded_profile(&f.profile, &loaded).unwrap();
         let (result, output) = f.run(Options::default(), "", true);
         assert!(result.is_err());
         assert!(output.contains("1. Alice’s phone (ios)"));
@@ -657,7 +671,14 @@ mod tests {
             f.store().roster_entry(f.phone).unwrap().unwrap().provenance,
             Provenance::Local(LocalTrust::Verified)
         );
-        assert_eq!(load_profile(&f.profile).unwrap().profile.peers.len(), 1);
+        assert_eq!(
+            load_profile_at_store(&f.profile, Some(f.store_path.clone()))
+                .unwrap()
+                .profile
+                .peers
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -698,19 +719,19 @@ mod tests {
     fn peer_names_are_unique_and_class_is_operator_selected() {
         for class in ["phone", "sim", "computer"] {
             let f = Fixture::new();
-            let mut loaded = load_profile(&f.profile).unwrap();
+            let mut loaded = load_profile_at_store(&f.profile, Some(f.store_path.clone())).unwrap();
             for name in ["Alice’s phone", "Alice’s phone-2"] {
                 peers_array_mut(&mut loaded.document).unwrap().push(
                     new_peer_value(name, DeviceKeypair::generate().unwrap().public(), None)
                         .unwrap(),
                 );
             }
-            write_validated_profile(&f.profile, &loaded.document, f.own).unwrap();
+            write_loaded_profile(&f.profile, &loaded).unwrap();
             let mut options = f.options();
             options.class = Some(class.into());
             f.run(options, "", false).0.unwrap();
             f.confirm(&verification_code(f.own, f.phone)).0.unwrap();
-            let loaded = load_profile(&f.profile).unwrap();
+            let loaded = load_profile_at_store(&f.profile, Some(f.store_path.clone())).unwrap();
             assert_eq!(loaded.profile.peers[2].name, "Alice’s phone-3");
             let conn = rusqlite::Connection::open(&f.store_path).unwrap();
             let stored: String = conn
@@ -799,7 +820,13 @@ mod tests {
             .unwrap_err()
             .message
             .contains("revoked or tombstoned"));
-        assert!(load_profile(&f.profile).unwrap().profile.peers.is_empty());
+        assert!(
+            load_profile_at_store(&f.profile, Some(f.store_path.clone()))
+                .unwrap()
+                .profile
+                .peers
+                .is_empty()
+        );
     }
 
     #[test]

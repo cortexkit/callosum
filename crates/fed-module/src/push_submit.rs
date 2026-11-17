@@ -283,7 +283,7 @@ async fn submit(reader: Option<&PushDeviceReader>, request: &Value) -> HandlerOu
     let Some(reader) = reader else {
         return unavailable();
     };
-    match load_push_credential(reader.credential_path.clone()).await {
+    match load_push_credential(reader.secrets.clone()).await {
         Err(_) => unavailable(),
         Ok(credential) => {
             let url = reader.base_url.join("/v1/push/submit").unwrap();
@@ -659,7 +659,13 @@ mod tests {
         task.await.unwrap();
         for reader in [
             None,
-            Some(PushDeviceReader::from_control_url(&url, &root.join("absent")).unwrap()),
+            Some(
+                PushDeviceReader::from_control_url(
+                    &url,
+                    crate::tests::test_secret_source(&root.join("absent")),
+                )
+                .unwrap(),
+            ),
         ] {
             assert!(
                 matches!(handle(reader.as_ref(),Some(&caller()),&body(params())).await,HandlerOutcome::Error { code,.. } if code=="fed_target_unavailable")

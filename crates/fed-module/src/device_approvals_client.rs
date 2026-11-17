@@ -26,7 +26,7 @@ fn cloud_failure(e: Failure) -> HandlerOutcome {
 }
 impl Cloud {
     fn session(&self) -> Result<(Http, String, String), HandlerOutcome> {
-        let credential = crate::rdv_control::load_credential(&self.credential).map_err(failure)?;
+        let credential = self.secrets.authentication_credential().map_err(failure)?;
         #[derive(Deserialize)]
         struct Identity {
             account_id: String,

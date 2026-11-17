@@ -572,7 +572,11 @@ async fn echo_credential_read_runs_off_the_async_worker() {
     let echo = Arc::new(
         RendezvousAddressEcho::with_binder(
             "wss://127.0.0.1/v1/ws",
-            &missing,
+            crate::secret_source::SecretSource::for_test(
+                &missing,
+                Arc::new(fed_core::identity::DeviceKeypair::generate().unwrap()),
+            )
+            .unwrap(),
             Arc::new(RecordingBinder::default()),
         )
         .unwrap(),

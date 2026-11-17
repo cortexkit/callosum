@@ -4,9 +4,7 @@ use crate::runtime::qr_pairing_tests::Fixture;
 const ED: &str = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
 
 fn binding(f: &Fixture) -> String {
-    crate::rdv_control::selected_qr_credential_binding(&f.credential)
-        .unwrap()
-        .unwrap()
+    f.store.qr_account_binding().unwrap().unwrap()
 }
 
 fn snapshot(f: &Fixture, binding: Option<&str>) {

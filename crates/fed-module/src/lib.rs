@@ -90,6 +90,8 @@ pub mod recovery;
 pub mod reexport;
 pub mod roster;
 pub mod runtime;
+pub mod secret_ops;
+pub mod secret_source;
 pub const CALL_WHEN_ONLINE_TOOL: &str = "federation_call_when_online";
 pub const CALL_STATUS_TOOL: &str = "federation_call_status";
 pub const CALL_CANCEL_TOOL: &str = "federation_call_cancel";
@@ -139,6 +141,11 @@ mod logger_name_tests {
             "rdv-control",
         ),
         ("rdv_renew.rs", include_str!("rdv_renew.rs"), "rdv-renew"),
+        (
+            "secret_source.rs",
+            include_str!("secret_source.rs"),
+            "secret-source",
+        ),
         (
             "reachability.rs",
             include_str!("reachability.rs"),

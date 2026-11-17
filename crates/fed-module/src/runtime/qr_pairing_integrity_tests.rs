@@ -35,12 +35,12 @@ async fn source_limiter_does_not_spend_window_trials() {
 }
 
 #[test]
-fn credential_errors_preserve_windows_and_account_devices() {
+fn public_binding_errors_preserve_windows_and_account_devices() {
     let f = Fixture::new();
     let id = f.open();
-    std::fs::write(&f.credential, "{corrupt credential").unwrap();
+    f.store.set_enrollment_field("account_signing_key", &serde_json::json!("corrupt public pin")).unwrap();
     assert!(qr_cli_window(&f.path, id, now_ms()).is_err(),
-        "invalid credentials must propagate, not invalidate account state");
+        "invalid public binding state must propagate, not erase account state");
     assert!(f.store.qr_trial_window(now_ms()).is_err());
     let conn = rusqlite::Connection::open(&f.path).unwrap();
     let state: (String, Vec<u8>) = conn.query_row(
@@ -51,12 +51,12 @@ fn credential_errors_preserve_windows_and_account_devices() {
     assert_ne!(state.1, vec![0; 32]);
     for table in ["qr_account_snapshot", "qr_account_devices"] {
         let count: i64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap();
-        assert_eq!(count, 1, "credential failure must preserve {table}");
+        assert_eq!(count, 1, "public binding failure must preserve {table}");
     }
     f.change_account("account-a", "11");
     assert_eq!(f.row(id).state, "open");
-    std::fs::remove_file(&f.credential).unwrap();
-    assert_eq!(f.row(id).state, "expired", "missing credentials still unbind");
+    f.clear_account_binding();
+    assert_eq!(f.row(id).state, "expired", "a missing public account binding still unbinds");
 }
 
 #[tokio::test]

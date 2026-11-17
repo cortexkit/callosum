@@ -279,6 +279,7 @@ pub struct AuthorityDomains {
 /// Everything shared by all peers of one fed-module process.
 pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
+    pub secrets: std::sync::OnceLock<Arc<crate::secret_source::SecretSource>>,
     pub profile: Profile,
     pub store: Arc<FedStore>,
     /// Live roster projection shared by every peer runtime and control path.
@@ -371,6 +372,7 @@ pub struct HealthState {
     #[cfg(test)]
     before_profile_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
+    rendezvous_credential_error: AtomicBool,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     /// The mapping state and the last reachability verdict, written together
     /// from the same mapping-controller step.

@@ -226,9 +226,7 @@ mod tests {
         // The signed list names only the phone, so this computer has no name.
         assert_eq!(read()["account_name"], Value::Null);
 
-        let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
-            .unwrap()
-            .unwrap();
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
         f.store
             .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
                 &[(own, &[][..], None, None, false)],
@@ -385,6 +383,7 @@ pub(crate) mod fixture {
                 }],
             }))));
             let shared = Arc::new(Shared {
+                secrets: Default::default(),
                 keypair,
                 profile,
                 roster: RosterAuthority::new(),

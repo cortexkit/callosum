@@ -1,0 +1,292 @@
+//! The daemon's single owner of the identity and current rendezvous bearer.
+//!
+//! The file backend is temporary: callers consume memory and public store state,
+//! so replacing the backend with the vault does not add vault work per request.
+pub(crate) mod files;
+#[cfg(any(test, feature = "fault-hooks"))]
+mod test_support;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use fed_core::{identity::DeviceKeypair, rdv::AccountSigningKeyPin};
+use serde_json::{json, Value};
+
+use crate::{rdv_control::RendezvousCredential, store::FedStore};
+
+struct TokenState {
+    path: Option<PathBuf>,
+    token: Result<Option<String>, String>,
+    dirty: bool,
+}
+
+pub struct SecretSource {
+    keypair: Arc<DeviceKeypair>,
+    store: Arc<FedStore>,
+    token: Mutex<TokenState>,
+}
+
+impl SecretSource {
+    pub fn load_identity(path: &Path, store: Arc<FedStore>) -> Result<Self, String> {
+        let keypair = Arc::new(DeviceKeypair::load(path).map_err(|e| format!("device key: {e}"))?);
+        store
+            .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
+            .map_err(|e| e.to_string())?;
+        Ok(Self::from_keypair(keypair, store))
+    }
+
+    pub fn from_keypair(keypair: Arc<DeviceKeypair>, store: Arc<FedStore>) -> Self {
+        Self {
+            keypair,
+            store,
+            token: Mutex::new(TokenState {
+                path: None,
+                token: Ok(None),
+                dirty: false,
+            }),
+        }
+    }
+
+    pub fn keypair(&self) -> Arc<DeviceKeypair> {
+        Arc::clone(&self.keypair)
+    }
+
+    pub fn credential_path(&self) -> Option<PathBuf> {
+        self.token
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path
+            .clone()
+    }
+
+    /// Copy public fields before stripping the old file. A crash between the
+    /// store commit and the rewrite simply repeats this idempotent import.
+    pub fn initialize_credential(&self, path: &Path) -> Result<(), String> {
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        state.path = Some(path.to_owned());
+        match fs::metadata(path) {
+            Ok(_) => files::check_secret_file_permissions(path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                state.token = Ok(None);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("stat device credential: {e}")),
+        }
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                state.token = Ok(None);
+                return Ok(());
+            }
+            Err(e) => return Err(format!("read device credential: {e}")),
+        };
+        // Legacy bearers contain no JSON object/array delimiters. Structured
+        // input may hold revocations, so a parse failure must stop startup.
+        if !raw.contains(['{', '[']) {
+            state.token = Err(format!(
+                "legacy device token file '{}'; repair it with ck callosum login",
+                path.display()
+            ));
+            return Ok(());
+        }
+        let malformed = |detail: &str| {
+            format!(
+            "rendezvous credential '{}' has malformed structured JSON ({detail}); move '{}' aside, restart callosum, then run ck callosum login",
+            path.display(), path.display(),
+        )
+        };
+        let document: Value =
+            serde_json::from_str(&raw).map_err(|error| malformed(&error.to_string()))?;
+        if !document.is_object() {
+            return Err(malformed("expected a JSON object"));
+        }
+        let token = document.get("device_token").and_then(Value::as_str);
+        let mut fields = Vec::new();
+        if let Some(value) = document.get("account_signing_key") {
+            fields.push(("account_signing_key".to_owned(), value.clone()));
+        }
+        if !fields.is_empty() {
+            if let Some(account) = token
+                .and_then(|token| crate::rdv_control::decode_device_token_account_id(token).ok())
+            {
+                fields.push(("account_id".into(), json!(account)));
+            }
+        }
+        let conflicts = self
+            .store
+            .import_enrollment_fields(&fields)
+            .map_err(|e| e.to_string())?;
+        for name in conflicts {
+            tracing::warn!(target: "secret-source", field = name, "credential file differs from public store state; keeping the store value");
+        }
+        if let Some(value) = document.get("tombstones") {
+            let tombstones: Vec<fed_core::rdv::LocalTombstoneRecord> =
+                serde_json::from_value(value.clone())
+                    .map_err(|error| format!("legacy tombstones: {error}"))?;
+            let before = self
+                .store
+                .enrollment_tombstones()
+                .map_err(|error| error.to_string())?
+                .len();
+            for (index, record) in tombstones.iter().enumerate() {
+                match self
+                    .store
+                    .rdv_append_tombstone_classified(record)
+                    .map_err(|error| error.to_string())?
+                {
+                    crate::store::TombstoneAppend::Stored => {}
+                    crate::store::TombstoneAppend::Refused(refusal) => {
+                        tracing::warn!(target: "secret-source", index, ?refusal, "legacy tombstone replay refused; keeping the store's history")
+                    }
+                }
+            }
+            let after = self
+                .store
+                .enrollment_tombstones()
+                .map_err(|error| error.to_string())?
+                .len();
+            tracing::info!(target: "secret-source", new_tombstones = after.saturating_sub(before), "replayed legacy credential tombstones into the store");
+        }
+        let Some(token) = token else {
+            state.token = Err(format!("device credential '{}' has no string device_token; repair it with ck callosum login", path.display()));
+            return Ok(());
+        };
+        state.token = Ok(Some(token.to_owned()));
+        // Join notices and acknowledgements already have authoritative store
+        // tables. The unused legacy lists are deliberately discarded here.
+        if document.as_object().is_some_and(|object| object.len() != 1) {
+            files::write_token_file(path, token)?;
+        }
+        Ok(())
+    }
+
+    pub fn token(&self) -> Result<String, String> {
+        self.token
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .token
+            .clone()?
+            .ok_or_else(|| "this computer is not enrolled; run ck callosum enroll".into())
+    }
+
+    /// Authentication needs the current token and public pin, not a scan of
+    /// revocation history on every bearer request.
+    pub fn authentication_credential(&self) -> Result<RendezvousCredential, String> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(test)]
+        if let Some(path) = &state.path {
+            files::record_credential_load_thread(path);
+        }
+        let device_token = state
+            .token
+            .clone()?
+            .ok_or("this computer is not enrolled")?;
+        let account_signing_key = self
+            .store
+            .enrollment_field("account_signing_key")
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "account signing pin is missing; run ck callosum login".to_string())?;
+        Ok(RendezvousCredential {
+            device_token,
+            account_signing_key: serde_json::from_value(account_signing_key)
+                .map_err(|e| e.to_string())?,
+            tombstones: Vec::new(),
+            device_joined: Vec::new(),
+            acked_device_fingerprints: Vec::new(),
+        })
+    }
+
+    /// One writer updates memory first, then persists the exact current token.
+    /// The expected token also protects an in-flight renewal from a local login.
+    pub fn renew_token(&self, expected: &str, renewed: String) -> Result<bool, String> {
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        if state.token.as_ref().ok().and_then(|token| token.as_deref()) != Some(expected) {
+            return Ok(false);
+        }
+        state.token = Ok(Some(renewed.clone()));
+        state.dirty = true;
+        Self::persist_locked(&mut state)?;
+        Ok(true)
+    }
+
+    fn persist_locked(state: &mut TokenState) -> Result<(), String> {
+        if state.dirty {
+            let path = state
+                .path
+                .as_deref()
+                .ok_or("rendezvous is not configured")?;
+            let token = state
+                .token
+                .as_ref()
+                .map_err(Clone::clone)?
+                .as_deref()
+                .ok_or("no device token")?;
+            files::write_token_file(path, token)?;
+            state.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Retry a failed backend write without asking the cloud to issue another token.
+    pub fn persist(&self) -> Result<(), String> {
+        Self::persist_locked(&mut self.token.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), String> {
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        if state.path.is_none() {
+            return Err("rendezvous is not configured".into());
+        }
+        let account = crate::rdv_control::decode_device_token_account_id(&token).ok();
+        self.store
+            .set_enrollment_fields(&[
+                ("account_signing_key", json!(pin)),
+                ("account_id", json!(account)),
+            ])
+            .map_err(|e| e.to_string())?;
+        state.token = Ok(Some(token.clone()));
+        state.dirty = true;
+        Self::persist_locked(&mut state)
+    }
+
+    pub fn account_id(&self) -> Result<Option<String>, String> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        match &state.token {
+            Ok(None) => Ok(None),
+            Ok(Some(token)) if token.trim().is_empty() => Ok(None),
+            Ok(Some(token)) => crate::rdv_control::decode_device_token_account_id(token).map(Some),
+            Err(error) => Err(error.clone()),
+        }
+    }
+
+    pub fn account_pin(&self) -> Result<Option<Value>, String> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(token) = state.token.as_ref().map_err(Clone::clone)? else {
+            return Ok(None);
+        };
+        if token.trim().is_empty() {
+            return Ok(None);
+        }
+        let account_id = crate::rdv_control::decode_device_token_account_id(token)?;
+        let pin = self
+            .store
+            .enrollment_field("account_signing_key")
+            .map_err(|e| e.to_string())?
+            .ok_or("account signing pin is missing")?;
+        Ok(Some(
+            json!({"account_id": account_id, "account_signing_key": pin}),
+        ))
+    }
+}
+
+impl crate::runtime::Shared {
+    pub fn secrets(&self) -> Result<Arc<SecretSource>, String> {
+        self.secrets
+            .get()
+            .cloned()
+            .ok_or_else(|| "daemon secrets are not ready".into())
+    }
+}

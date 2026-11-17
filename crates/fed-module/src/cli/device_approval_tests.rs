@@ -1,5 +1,4 @@
 use super::*;
-use crate::rdv_control::load_credential;
 use ed25519_dalek::{Signature, VerifyingKey};
 use fed_core::rdv::{AccountSigningKeyPair, DecimalString, RawSignedEnvelope};
 use std::{
@@ -45,7 +44,10 @@ const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
 const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-struct Dir(PathBuf);
+struct Dir(
+    PathBuf,
+    std::sync::OnceLock<Arc<crate::secret_source::SecretSource>>,
+);
 impl Dir {
     fn new() -> Self {
         let path = std::env::current_dir()
@@ -53,7 +55,21 @@ impl Dir {
             .join("target/scratch")
             .join(format!("approval-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(path, Default::default())
+    }
+    fn source_with(&self, device: Arc<DeviceKeypair>) -> Arc<crate::secret_source::SecretSource> {
+        self.1
+            .get_or_init(|| {
+                crate::secret_source::SecretSource::for_test(&self.credential(), device).unwrap()
+            })
+            .clone()
+    }
+    fn secrets(&self) -> Arc<crate::secret_source::SecretSource> {
+        if let Some(source) = self.1.get() {
+            return source.clone();
+        }
+        let device = DeviceKeypair::load(&self.0.join("device.key")).unwrap();
+        self.source_with(Arc::new(device))
     }
     fn credential(&self) -> PathBuf {
         self.0.join("credential.json")
@@ -324,6 +340,7 @@ fn install_keys(dir: &Dir) -> (DeviceKeypair, PathBuf, String) {
     let device = DeviceKeypair::generate().unwrap();
     let path = dir.0.join("device.key");
     device.save(&path).unwrap();
+    dir.source_with(Arc::new(DeviceKeypair::load(&path).unwrap()));
     let seal = PushSealKeypair::generate();
     let public = seal.public().to_hex();
     seal.save(&enrollment_key_path(&path, &public)).unwrap();
@@ -331,26 +348,29 @@ fn install_keys(dir: &Dir) -> (DeviceKeypair, PathBuf, String) {
 }
 
 fn write_enrollment_credential(dir: &Dir, account: &str, pin: AccountSigningKeyPin) {
-    write_credential(
-        &dir.credential(),
-        &RendezvousCredential {
+    dir.secrets()
+        .replace_for_test(RendezvousCredential {
             device_token: enrollment_token(account, "previous"),
             account_signing_key: pin,
             device_joined: Vec::new(),
             acked_device_fingerprints: Vec::new(),
             tombstones: Vec::new(),
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
 }
 
 fn install_file_bytes(dir: &Dir) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     fs::read_dir(&dir.0)
         .unwrap()
-        .map(|entry| {
+        .filter_map(|entry| {
             let path = entry.unwrap().path();
+            // Compare credential, journal and key bytes; the managed test
+            // database is stored separately in a subdirectory.
+            if !path.is_file() {
+                return None;
+            }
             let bytes = fs::read(&path).unwrap();
-            (path, bytes)
+            Some((path, bytes))
         })
         .collect()
 }
@@ -375,7 +395,15 @@ fn enrollment_refuses_changed_account_pin_without_writes() {
         )
         .unwrap();
         let before = install_file_bytes(&dir);
-        let error = install(&dir.credential(), &path, &device, reply.clone(), &public).unwrap_err();
+        let error = install(
+            dir.secrets().as_ref(),
+            &dir.credential(),
+            &path,
+            &device,
+            reply.clone(),
+            &public,
+        )
+        .unwrap_err();
         assert_eq!(error.kind, CliErrorKind::AccountKeyMismatch);
         let message = error.to_string();
         assert!(message.contains("account_key_mismatch"));
@@ -398,8 +426,16 @@ fn enrollment_accepts_same_account_and_same_pin() {
     let (device, path, public) = install_keys(&dir);
     let reply = active().into_credential_response();
     write_enrollment_credential(&dir, ACCOUNT, reply.account_signing_key.clone());
-    install(&dir.credential(), &path, &device, reply.clone(), &public).unwrap();
-    let credential = crate::rdv_control::load_credential(&dir.credential()).unwrap();
+    install(
+        dir.secrets().as_ref(),
+        &dir.credential(),
+        &path,
+        &device,
+        reply.clone(),
+        &public,
+    )
+    .unwrap();
+    let credential = dir.secrets().credential().unwrap();
     assert_eq!(credential.device_token, reply.device_token);
     assert_eq!(credential.account_signing_key, reply.account_signing_key);
     assert!(!enrollment_transition_path(&dir.credential()).exists());
@@ -422,8 +458,16 @@ fn enrollment_pins_fresh_for_a_different_account() {
         ID,
         AccountSigningKeyPair::from_seed("other-account", [8; 32]).pin(),
     );
-    install(&dir.credential(), &path, &device, reply.clone(), &public).unwrap();
-    let credential = crate::rdv_control::load_credential(&dir.credential()).unwrap();
+    install(
+        dir.secrets().as_ref(),
+        &dir.credential(),
+        &path,
+        &device,
+        reply.clone(),
+        &public,
+    )
+    .unwrap();
+    let credential = dir.secrets().credential().unwrap();
     assert_eq!(credential.device_token, reply.device_token);
     assert_eq!(credential.account_signing_key, reply.account_signing_key);
 }
@@ -441,8 +485,16 @@ fn enrollment_pins_fresh_without_a_readable_account_credential() {
             fs::write(dir.credential(), bytes).unwrap();
         }
         let reply = active().into_credential_response();
-        install(&dir.credential(), &path, &device, reply.clone(), &public).unwrap();
-        let credential = crate::rdv_control::load_credential(&dir.credential()).unwrap();
+        install(
+            dir.secrets().as_ref(),
+            &dir.credential(),
+            &path,
+            &device,
+            reply.clone(),
+            &public,
+        )
+        .unwrap();
+        let credential = dir.secrets().credential().unwrap();
         assert_eq!(credential.account_signing_key, reply.account_signing_key);
     }
 }
@@ -463,7 +515,15 @@ fn enrollment_refuses_bad_snapshot_signature_without_writes() {
         }
         reply.registry_snapshot.sig_hex = "00".repeat(64);
         let before = install_file_bytes(&dir);
-        let error = install(&dir.credential(), &path, &device, reply, &public).unwrap_err();
+        let error = install(
+            dir.secrets().as_ref(),
+            &dir.credential(),
+            &path,
+            &device,
+            reply,
+            &public,
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains(
                 "enrollment registry snapshot: signed payload signature verification failed"
@@ -487,17 +547,24 @@ fn enrollment_pins_fresh_when_previous_token_claims_are_unreadable() {
         ACCOUNT,
         AccountSigningKeyPair::from_seed("previous-key", [8; 32]).pin(),
     );
-    crate::rdv_control::update_credential(&dir.credential(), |credential| {
-        credential.device_token = "legacy-token".into();
-        Ok(())
-    })
-    .unwrap();
+    dir.secrets()
+        .update_for_test(|credential| {
+            credential.device_token = "legacy-token".into();
+            Ok(())
+        })
+        .unwrap();
     let reply = active().into_credential_response();
-    install(&dir.credential(), &path, &device, reply.clone(), &public).unwrap();
+    install(
+        dir.secrets().as_ref(),
+        &dir.credential(),
+        &path,
+        &device,
+        reply.clone(),
+        &public,
+    )
+    .unwrap();
     assert_eq!(
-        crate::rdv_control::load_credential(&dir.credential())
-            .unwrap()
-            .account_signing_key,
+        dir.secrets().credential().unwrap().account_signing_key,
         reply.account_signing_key
     );
 }
@@ -509,7 +576,15 @@ fn enrollment_refuses_unreadable_reply_account_without_writes() {
     let mut reply = active().into_credential_response();
     reply.device_token = "not-a-device-token".into();
     let before = install_file_bytes(&dir);
-    let error = install(&dir.credential(), &path, &device, reply, &public).unwrap_err();
+    let error = install(
+        dir.secrets().as_ref(),
+        &dir.credential(),
+        &path,
+        &device,
+        reply,
+        &public,
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("enrollment token account:"));
     assert_eq!(install_file_bytes(&dir), before);
 }
@@ -523,7 +598,15 @@ fn enrollment_refuses_snapshot_from_another_key_without_writes() {
         let other = AccountSigningKeyPair::from_seed(key_id, [9; 32]);
         reply.registry_snapshot = enrollment_snapshot(&other);
         let before = install_file_bytes(&dir);
-        let error = install(&dir.credential(), &path, &device, reply, &public).unwrap_err();
+        let error = install(
+            dir.secrets().as_ref(),
+            &dir.credential(),
+            &path,
+            &device,
+            reply,
+            &public,
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("enrollment registry snapshot:"),
             "{error}"
@@ -559,7 +642,7 @@ fn enrollment_recovery_refuses_changed_pin_on_disk_without_writes() {
         AccountSigningKeyPair::from_seed("new-local-pin", [8; 32]).pin(),
     );
     let before = install_file_bytes(&dir);
-    let error = recover_enrollment(&dir.credential(), &path).unwrap_err();
+    let error = recover_enrollment(dir.secrets().as_ref(), &dir.credential(), &path).unwrap_err();
     assert_eq!(error.kind, CliErrorKind::AccountKeyMismatch);
     assert_eq!(
         install_file_bytes(&dir),
@@ -627,6 +710,7 @@ fn pending_then_active_collects_with_verified_signature_and_installs_before_toke
                 "token must remain until credential installation succeeds"
             );
             install(
+                dir.secrets().as_ref(),
                 &dir.credential(),
                 &key,
                 &device,
@@ -637,9 +721,7 @@ fn pending_then_active_collects_with_verified_signature_and_installs_before_toke
     )
     .unwrap();
     assert_eq!(
-        crate::rdv_control::load_credential(&dir.credential())
-            .unwrap()
-            .device_token,
+        dir.secrets().credential().unwrap().device_token,
         enrollment_token(ACCOUNT, "installed")
     );
     assert!(!rdv_pending::pending_path(&dir.credential()).exists());
@@ -685,6 +767,7 @@ fn collect_preserves_typed_pin_mismatch_and_pending_token() {
         },
         |active, pending| {
             install(
+                dir.secrets().as_ref(),
                 &dir.credential(),
                 &key,
                 &device,
@@ -1240,12 +1323,16 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
         .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
     ]);
     rdv_pending::save(&dir.credential(), &pending(&server, &device)).unwrap();
-    withdraw(&[
-        dir.credential().into_os_string(),
-        "--key".into(),
-        key.into_os_string(),
-    ])
+    let source = dir.source_with(Arc::new(DeviceKeypair::load(&key).unwrap()));
+    let context = crate::secret_ops::Context::new(
+        source.clone(),
+        key,
+        &server.url,
+        dir.0.join("store.db"),
+        Arc::new(crate::rdv_renew::Renewal::production(source, &server.url)),
+    )
     .unwrap();
+    daemon_withdraw(&context).unwrap();
     assert!(!rdv_pending::pending_path(&dir.credential()).exists());
     assert!(!dir.credential().exists());
     assert_eq!(server.finish(), 3);
@@ -1596,25 +1683,17 @@ fn changed_admin_target_key_refuses_before_any_d_challenge() {
 
 #[test]
 fn removal_without_account_file_or_synced_full_keys_refuses_before_network() {
-    let dir = Dir::new();
-    let own = DeviceKeypair::generate().unwrap();
+    let f = crate::runtime::qr_pairing_tests::Fixture::new();
     let target = DeviceKeypair::generate().unwrap();
-    let key = dir.0.join("device.key");
-    own.save(&key).unwrap();
     let server = Server::new(vec![]);
     let args: Vec<OsString> = vec![
         "remove".into(),
         target.public().to_hex().into(),
-        "--credential".into(),
-        dir.credential().into_os_string(),
-        "--key".into(),
-        key.into_os_string(),
-        "--control-url".into(),
-        server.url.clone().into(),
+        "--store".into(),
+        f.path.clone().into_os_string(),
     ];
     let error = run(&args).unwrap_err();
     assert!(error.to_string().contains("requires --account-file"));
-    let f = crate::runtime::qr_pairing_tests::Fixture::new();
     let error = match confirm_registry_target(
         &f.path,
         &f.credential,
@@ -1679,13 +1758,11 @@ async fn daemon_bad_code_cannot_renew_sign_or_post_for_either_kind_or_decision()
                 .bearer(Some(bearer)),
             ]);
             let cloud = crate::device_approvals::Cloud::new(
-                dir.credential(),
+                dir.source_with(device.clone()),
                 server.url.clone(),
-                device.clone(),
                 Arc::new(crate::rdv_renew::Renewal::production(
-                    dir.credential(),
+                    dir.source_with(device.clone()),
                     &server.url,
-                    device.clone(),
                 )),
             );
             let result = crate::device_approvals::answer(
@@ -1713,12 +1790,7 @@ fn daemon_cloud(
     h: &crate::rdv_renew::tests::Harness,
     server: &Server,
 ) -> crate::device_approvals::Cloud {
-    crate::device_approvals::Cloud::new(
-        h.path.clone(),
-        server.url.clone(),
-        h.keypair.clone(),
-        h.renewal.clone(),
-    )
+    crate::device_approvals::Cloud::new(h.secrets.clone(), server.url.clone(), h.renewal.clone())
 }
 
 async fn daemon_read(cloud: &crate::device_approvals::Cloud) -> subc_client_rs::HandlerOutcome {
@@ -1756,7 +1828,7 @@ async fn daemon_repeated_valid_reads_make_zero_renewal_exchanges() {
     assert_eq!(server.finish(), 20);
     assert_eq!(h.http.count(), 0);
     assert_eq!(
-        load_credential(&h.path).unwrap().device_token,
+        h.secrets.credential().unwrap().device_token,
         h.original.device_token
     );
 }
@@ -1797,7 +1869,7 @@ async fn daemon_expired_read_renews_once_and_retries_once() {
         ));
         assert_eq!(server.finish(), if expire_removal_list { 4 } else { 3 });
         assert_eq!(h.http.count(), 2, "one renewal challenge and one proof");
-        assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+        assert_eq!(h.secrets.credential().unwrap().device_token, replacement);
     }
 }
 
@@ -1910,7 +1982,7 @@ async fn daemon_renewal_refusal_preserves_typed_delay_and_shared_backoff() {
                 "all paths honour the same renewal deadline"
             );
             assert_eq!(
-                load_credential(&h.path).unwrap().device_token,
+                h.secrets.credential().unwrap().device_token,
                 h.original.device_token
             );
         }

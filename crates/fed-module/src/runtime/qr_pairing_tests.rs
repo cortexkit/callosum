@@ -26,6 +26,7 @@ pub(crate) struct Fixture {
     pub path: PathBuf,
     pub credential: PathBuf,
     pub store: Arc<FedStore>,
+    pub secrets: Arc<crate::secret_source::SecretSource>,
     pub local: Arc<DeviceKeypair>,
     pub phone: PublicKey,
     pub secret: [u8; 32],
@@ -67,7 +68,16 @@ impl Fixture {
             .unwrap(),
         );
         let credential = dir.join("credential.json");
+        let secrets = Arc::new(crate::secret_source::SecretSource::from_keypair(
+            local.clone(),
+            store.clone(),
+        ));
+        secrets.initialize_credential(&credential).unwrap();
+        store
+            .record_public_key(local.public(), local.cloud_signing_public_hex())
+            .unwrap();
         let fixture = Self {
+            secrets,
             dir,
             path,
             credential,
@@ -87,13 +97,21 @@ impl Fixture {
 
     pub fn change_account(&self, account: &str, signing_byte: &str) {
         let body = URL_SAFE_NO_PAD.encode(serde_json::json!({"account_id":account,"x25519_pubkey_hex":self.local.public().to_hex(),"token_id":"test","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
-        std::fs::write(&self.credential, serde_json::json!({"device_token":format!("{body}.test"),"account_signing_key":{"key_id":account,"ed25519_pubkey_hex":signing_byte.repeat(32)}}).to_string()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.credential, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-        }
+        self.secrets
+            .publish_sign_in(
+                format!("{body}.test"),
+                fed_core::rdv::AccountSigningKeyPin {
+                    key_id: account.into(),
+                    ed25519_pubkey_hex: signing_byte.repeat(32),
+                },
+            )
+            .unwrap();
+    }
+
+    pub fn clear_account_binding(&self) {
+        rusqlite::Connection::open(&self.path).unwrap().execute(
+            "DELETE FROM fed_enrollment_state WHERE name IN ('account_id', 'account_signing_key')", [],
+        ).unwrap();
     }
 
     pub fn seed(&self, devices: &[PublicKey]) {
@@ -102,9 +120,7 @@ impl Fixture {
             .map(|key| (*key, &[][..], None, None, false))
             .collect();
         let names: Vec<_> = devices.iter().map(|key| (*key, "Test phone")).collect();
-        let binding = crate::rdv_control::selected_qr_credential_binding(&self.credential)
-            .unwrap()
-            .unwrap();
+        let binding = self.store.qr_account_binding().unwrap().unwrap();
         self.store
             .rdv_apply_authoritative_registry_snapshot_bound(
                 &rows,
@@ -667,7 +683,7 @@ async fn tombstoned_device_and_tombstone_lookup_error_refuse() {
 }
 
 #[tokio::test]
-async fn credential_rebinding_expires_pending_and_requires_fresh_snapshot() {
+async fn account_rebinding_expires_pending_and_requires_fresh_snapshot() {
     let fixture = Fixture::new();
     let id = fixture.open();
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
@@ -697,11 +713,11 @@ async fn credential_rebinding_expires_pending_and_requires_fresh_snapshot() {
         "open",
         "previous-account member is foreign after a fresh binding"
     );
-    std::fs::remove_file(&fixture.credential).unwrap();
+    fixture.clear_account_binding();
     assert_eq!(
         fixture.row(next).state,
         "expired",
-        "credential removal must expire the open window"
+        "removing the public account binding must expire the open window"
     );
     shutdown.cancel();
     task.await.unwrap();
@@ -734,7 +750,7 @@ fn words_match_only_after_normalization_and_mismatch_declines() {
 }
 
 #[test]
-fn credential_identity_changes_expire_every_active_window_state() {
+fn account_binding_identity_changes_expire_every_active_window_state() {
     for state in ["open", "claimed", "pending"] {
         for change in ["account", "key", "removed"] {
             let fixture = Fixture::new();
@@ -751,7 +767,7 @@ fn credential_identity_changes_expire_every_active_window_state() {
             match change {
                 "account" => fixture.change_account("account-b", "11"),
                 "key" => fixture.change_account("account-a", "22"),
-                _ => std::fs::remove_file(&fixture.credential).unwrap(),
+                _ => fixture.clear_account_binding(),
             }
             assert_eq!(
                 fixture.row(id).state,
@@ -945,7 +961,15 @@ fn trial_lookup_is_read_only_and_checks_expiry_and_binding() {
         open_reads,
         "expired trial must issue the same read"
     );
-    fixture.change_account("account-b", "22");
+    // A separate writer updates public account state; the observed connection
+    // remains read-only throughout the trial lookups.
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute(
+            "UPDATE fed_enrollment_state SET value_json = ?1 WHERE name = 'account_id'",
+            [serde_json::json!("account-b").to_string()],
+        )
+        .unwrap();
     assert!(fixture.store.qr_trial_window(now_ms()).unwrap().is_none());
     assert_eq!(
         reads.swap(0, Ordering::SeqCst),

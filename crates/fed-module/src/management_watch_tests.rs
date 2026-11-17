@@ -262,9 +262,7 @@ async fn snapshots_are_throttled_coalesced_and_never_repeated() {
 
 fn registry(f: &Fixture, peer: PublicKey, name: &str) {
     let own = f.local.public();
-    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
-        .unwrap()
-        .unwrap();
+    let binding = f.store.qr_account_binding().unwrap().unwrap();
     f.store
         .rdv_apply_authoritative_registry_snapshot_bound(
             &[
@@ -566,9 +564,7 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
     let f = Fixture::new();
     let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();
     let own = f.local.public();
-    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
-        .unwrap()
-        .unwrap();
+    let binding = f.store.qr_account_binding().unwrap().unwrap();
     let hub = Arc::new(ApprovalsHub::default());
     let cloud = Arc::new(CloudFixture::default());
     let shutdown = CancellationToken::new();

@@ -1383,4 +1383,15 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 VALUES ('peer_sharing_hub_default_v1', 0);
         ",
     },
+    Migration {
+        version: 72,
+        statements: "
+            ALTER TABLE fed_identity ADD COLUMN public_key_hex TEXT;
+            ALTER TABLE fed_identity ADD COLUMN ed25519_public_key_hex TEXT;
+            CREATE TABLE fed_enrollment_state (
+                name TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+        ",
+    },
 ];

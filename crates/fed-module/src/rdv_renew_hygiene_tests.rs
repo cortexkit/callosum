@@ -85,7 +85,7 @@ async fn signature_invalid_from_the_challenge_endpoint_is_retried() {
     tokio::time::advance(INITIAL_BACKOFF).await;
     let replacement = h.success();
     assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
-    assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+    assert_eq!(h.secrets.credential().unwrap().device_token, replacement);
 }
 
 #[tokio::test(start_paused = true)]
@@ -101,7 +101,7 @@ async fn a_warning_returns_after_a_successful_renewal() {
     assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
     // Later the credential again needs renewal and the same failure recurs.
     h.original.device_token = token(&h.keypair, NOW - 1);
-    write_credential(&h.path, &h.original).unwrap();
+    h.secrets.replace_for_test(h.original.clone()).unwrap();
     h.http.push(Err(TransportFailure::Connect));
     assert!(matches!(
         h.renewal.check(true).await,
@@ -232,7 +232,7 @@ fn custom_token(h: &Harness, version: &str, extra: &str, seal: &str) -> String {
 async fn token_version_with_a_pipe_renews() {
     let mut h = Harness::new(-1);
     h.original.device_token = custom_token(&h, "7|8", "", ".seal");
-    write_credential(&h.path, &h.original).unwrap();
+    h.secrets.replace_for_test(h.original.clone()).unwrap();
     let replacement = changed_token(
         &token(&h.keypair, NOW + 90 * DAY_MS),
         "token_version",
@@ -248,7 +248,7 @@ async fn token_version_with_a_pipe_renews() {
         CheckOutcome::Usable,
         "a token_version containing a pipe was refused"
     );
-    assert_eq!(load_credential(&h.path).unwrap().device_token, replacement);
+    assert_eq!(h.secrets.credential().unwrap().device_token, replacement);
 }
 
 #[tokio::test]
@@ -286,12 +286,9 @@ async fn renewal_and_control_read_device_tokens_alike() {
 async fn renewal_without_an_http_client_stops_instead_of_panicking() {
     let mark = crate::rdv_control::install_test_logger();
     let mut h = Harness::new(-1);
-    h.renewal = isolated_renewal(Renewal::with_client(
-        h.path.clone(),
-        "wss://rdv.example/v1/ws",
-        Arc::clone(&h.keypair),
-        Err::<reqwest::Client, _>("no TLS backend"),
-    ));
+    h.renewal = isolated_renewal(Renewal::with_client(h.secrets.clone(),
+"wss://rdv.example/v1/ws",
+Err::<reqwest::Client, _>("no TLS backend")));
     assert_eq!(
         h.renewal.check(true).await,
         CheckOutcome::Terminal,
@@ -307,12 +304,9 @@ async fn renewal_without_an_http_client_stops_instead_of_panicking() {
         .count();
     assert_eq!(errors, 1, "one ERROR must name the missing HTTP client");
 
-    let built = Renewal::with_client(
-        h.path.clone(),
-        "wss://rdv.example/v1/ws",
-        Arc::clone(&h.keypair),
-        Ok::<_, ()>(reqwest::Client::new()),
-    );
+    let built = Renewal::with_client(h.secrets.clone(),
+"wss://rdv.example/v1/ws",
+Ok::<_, ()>(reqwest::Client::new()));
     assert_eq!(
         built.base.as_ref().ok().map(String::as_str),
         Some("https://rdv.example/v1/device/token/renew")
