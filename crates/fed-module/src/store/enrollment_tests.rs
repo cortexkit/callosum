@@ -190,3 +190,155 @@ fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
     fs::remove_dir_all(restored).unwrap();
     fs::remove_dir_all(old).unwrap();
 }
+
+#[test]
+fn authentication_snapshot_never_reads_revocation_history() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let h = crate::rdv_renew::tests::Harness::new(1);
+    let store = h.secrets.store_for_test();
+    store
+        .store
+        .with_conn(|connection| {
+            connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "rdv_tombstones",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            Ok(())
+        })
+        .unwrap();
+    let authentication = h.secrets.authentication_credential().unwrap();
+    assert_eq!(authentication.device_token, h.original.device_token);
+    assert_eq!(
+        authentication.account_signing_key,
+        h.original.account_signing_key
+    );
+    assert!(authentication.tombstones.is_empty());
+    assert!(
+        h.secrets.credential().is_err(),
+        "the same guard must reject a full-state history scan"
+    );
+    store
+        .store
+        .with_conn(|connection| {
+            connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn secret_source_bad_token_still_imports_readable_revocations() {
+    use crate::secret_source::SecretSource;
+    for token in [
+        None,
+        Some(serde_json::json!(42)),
+        Some(serde_json::json!("not-a-device-token")),
+    ] {
+        let dir = temp_dir("secret-source-readable-revocations");
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        let h = crate::rdv_renew::tests::Harness::new(1);
+        let path = dir.join("credential.json");
+        let mut document = serde_json::to_value(&h.original).unwrap();
+        match token {
+            Some(token) => {
+                document["device_token"] = token;
+            }
+            None => {
+                document.as_object_mut().unwrap().remove("device_token");
+            }
+        }
+        crate::secret_source::files::write_credential_locked_with(
+            &path,
+            &document,
+            crate::secret_source::files::protect_credential_file,
+        )
+        .unwrap();
+        let source = SecretSource::from_keypair(h.keypair.clone(), store.clone());
+        source.initialize_credential(&path).unwrap();
+        let revoked = PublicKey::from_hex(&h.original.tombstones[0].x25519_pubkey_hex).unwrap();
+        assert!(
+            store.rdv_is_tombstoned(revoked).unwrap(),
+            "readable revocation must survive a malformed or missing token"
+        );
+        assert_eq!(
+            store.enrollment_field("account_signing_key").unwrap(),
+            Some(serde_json::json!(h.original.account_signing_key))
+        );
+        assert!(source.account_id().is_err());
+        drop(source);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn secret_source_missing_and_plain_token_files_start_and_allow_login_repair() {
+    use crate::secret_source::SecretSource;
+    for legacy in [false, true] {
+        let dir = temp_dir("secret-source-legacy-repair");
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        let h = crate::rdv_renew::tests::Harness::new(1);
+        let path = dir.join("credential.json");
+        if legacy {
+            fs::write(&path, "legacy-plain-token\n").unwrap();
+            cortexkit_lease::protect_file(&path).unwrap();
+        }
+        let source = SecretSource::from_keypair(h.keypair.clone(), store.clone());
+        source.initialize_credential(&path).unwrap();
+        assert!(source.token().is_err());
+        source
+            .publish_sign_in(
+                h.original.device_token.clone(),
+                h.original.account_signing_key.clone(),
+            )
+            .unwrap();
+        assert_eq!(source.token().unwrap(), h.original.device_token);
+        assert_eq!(
+            source
+                .authentication_credential()
+                .unwrap()
+                .account_signing_key,
+            h.original.account_signing_key
+        );
+        drop(source);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn secret_source_malformed_structured_json_refuses_startup_with_recovery() {
+    use crate::secret_source::SecretSource;
+    for bytes in [
+        b"{broken".as_slice(),
+        b"[{}]".as_slice(),
+        b"\xef\xbb\xbf{broken".as_slice(),
+    ] {
+        let dir = temp_dir("secret-source-structured-corruption");
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        let path = dir.join("credential.json");
+        fs::write(&path, bytes).unwrap();
+        cortexkit_lease::protect_file(&path).unwrap();
+        let identity = Arc::new(fed_core::identity::DeviceKeypair::generate().unwrap());
+        let source = SecretSource::from_keypair(identity, store.clone());
+        let error = source.initialize_credential(&path).unwrap_err();
+        for expected in [
+            path.to_str().unwrap(),
+            "malformed structured JSON",
+            "move",
+            "aside",
+            "restart callosum",
+            "ck callosum login",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(store.enrollment_tombstones().unwrap().is_empty());
+        drop(source);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

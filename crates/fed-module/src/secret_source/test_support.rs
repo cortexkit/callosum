@@ -2,6 +2,15 @@
 use super::*;
 
 impl SecretSource {
+    pub fn credential(&self) -> Result<RendezvousCredential, String> {
+        let mut credential = self.authentication_credential()?;
+        credential.tombstones = self
+            .store
+            .enrollment_tombstones()
+            .map_err(|error| error.to_string())?;
+        Ok(credential)
+    }
+
     pub fn store_for_test(&self) -> Arc<FedStore> {
         self.store.clone()
     }

@@ -22,6 +22,7 @@ impl Default for HealthState {
             audit_oldest_retained_ms: std::sync::Mutex::new(None),
             profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
+            rendezvous_credential_error: AtomicBool::new(false),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
             wan_port_mapping: std::sync::Mutex::new((
                 crate::wan_mapping::MappingState::Unsupported,
@@ -720,6 +721,21 @@ impl HealthState {
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
         *crate::lock_poison::lock(&self.rendezvous) = status;
+        if matches!(
+            status,
+            RendezvousHealth::Connected
+                | RendezvousHealth::Disabled
+                | RendezvousHealth::WaitingForApproval
+        ) {
+            self.set_rendezvous_credential_error(false);
+        }
+    }
+
+    /// Publish only a fixed diagnostic code: credential errors can contain file
+    /// paths, and must never become raw health payloads.
+    pub fn set_rendezvous_credential_error(&self, invalid: bool) {
+        self.rendezvous_credential_error
+            .store(invalid, Ordering::Relaxed);
     }
 
     pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
@@ -996,6 +1012,10 @@ impl HealthState {
             .into();
         let peers = self.serialized_peers();
         let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
+        let rendezvous_credential_error = self
+            .rendezvous_credential_error
+            .load(Ordering::Relaxed)
+            .then_some("local_device_credential_invalid");
         let candidate_publication = *self
             .candidate_publication
             .lock()
@@ -1018,6 +1038,7 @@ impl HealthState {
             "profile": profile,
             "audit": audit,
             "rendezvous": rendezvous,
+            "rendezvous_credential_error": rendezvous_credential_error,
             "candidate_publication": candidate_publication,
             "wan_port_mapping": wan_port_mapping,
             "wan_reachability": wan_reachability,
@@ -1137,6 +1158,33 @@ impl Drop for CatalogReservation {
             modules.insert(self.peer_fp.clone(), previous);
         } else {
             modules.remove(&self.peer_fp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod credential_health_tests {
+    use super::*;
+
+    #[test]
+    fn credential_health_reason_is_nullable_and_keeps_existing_status_values() {
+        let health = HealthState::default();
+        assert!(health.snapshot()["rendezvous_credential_error"].is_null());
+        for recovered in [
+            RendezvousHealth::Connected,
+            RendezvousHealth::Disabled,
+            RendezvousHealth::WaitingForApproval,
+        ] {
+            health.set_rendezvous(RendezvousHealth::Refused);
+            health.set_rendezvous_credential_error(true);
+            let snapshot = health.snapshot();
+            assert_eq!(snapshot["rendezvous"], "refused");
+            assert_eq!(
+                snapshot["rendezvous_credential_error"],
+                "local_device_credential_invalid"
+            );
+            health.set_rendezvous(recovered);
+            assert!(health.snapshot()["rendezvous_credential_error"].is_null());
         }
     }
 }

@@ -829,6 +829,9 @@ async fn run_module(
     } else {
         RendezvousHealth::Disabled
     });
+    health.set_rendezvous_credential_error(
+        profile.rendezvous.is_some() && !waiting_for_approval && secrets.token().is_err(),
+    );
     let renewal = profile.rendezvous.as_ref().map(|config| {
         Arc::new(fed_module::rdv_renew::Renewal::production(
             Arc::clone(&secrets),
@@ -2157,7 +2160,7 @@ const PUSH_CREDENTIAL_LOAD: &str = "credential load";
 async fn load_push_credential(
     secrets: Arc<fed_module::secret_source::SecretSource>,
 ) -> Result<fed_module::rdv_control::RendezvousCredential, String> {
-    load_push_credential_with(move || secrets.credential())
+    load_push_credential_with(move || secrets.authentication_credential())
         .await
         .and_then(|loaded| loaded)
 }

@@ -108,6 +108,12 @@ impl Fixture {
             .unwrap();
     }
 
+    pub fn clear_account_binding(&self) {
+        rusqlite::Connection::open(&self.path).unwrap().execute(
+            "DELETE FROM fed_enrollment_state WHERE name IN ('account_id', 'account_signing_key')", [],
+        ).unwrap();
+    }
+
     pub fn seed(&self, devices: &[PublicKey]) {
         let rows: Vec<_> = devices
             .iter()
@@ -677,7 +683,7 @@ async fn tombstoned_device_and_tombstone_lookup_error_refuse() {
 }
 
 #[tokio::test]
-async fn credential_rebinding_expires_pending_and_requires_fresh_snapshot() {
+async fn account_rebinding_expires_pending_and_requires_fresh_snapshot() {
     let fixture = Fixture::new();
     let id = fixture.open();
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
@@ -707,11 +713,11 @@ async fn credential_rebinding_expires_pending_and_requires_fresh_snapshot() {
         "open",
         "previous-account member is foreign after a fresh binding"
     );
-    std::fs::remove_file(&fixture.credential).unwrap();
+    fixture.clear_account_binding();
     assert_eq!(
         fixture.row(next).state,
         "expired",
-        "credential removal must expire the open window"
+        "removing the public account binding must expire the open window"
     );
     shutdown.cancel();
     task.await.unwrap();
@@ -744,7 +750,7 @@ fn words_match_only_after_normalization_and_mismatch_declines() {
 }
 
 #[test]
-fn credential_identity_changes_expire_every_active_window_state() {
+fn account_binding_identity_changes_expire_every_active_window_state() {
     for state in ["open", "claimed", "pending"] {
         for change in ["account", "key", "removed"] {
             let fixture = Fixture::new();
@@ -761,7 +767,7 @@ fn credential_identity_changes_expire_every_active_window_state() {
             match change {
                 "account" => fixture.change_account("account-b", "11"),
                 "key" => fixture.change_account("account-a", "22"),
-                _ => std::fs::remove_file(&fixture.credential).unwrap(),
+                _ => fixture.clear_account_binding(),
             }
             assert_eq!(
                 fixture.row(id).state,
@@ -955,7 +961,15 @@ fn trial_lookup_is_read_only_and_checks_expiry_and_binding() {
         open_reads,
         "expired trial must issue the same read"
     );
-    fixture.change_account("account-b", "22");
+    // A separate writer updates public account state; the observed connection
+    // remains read-only throughout the trial lookups.
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute(
+            "UPDATE fed_enrollment_state SET value_json = ?1 WHERE name = 'account_id'",
+            [serde_json::json!("account-b").to_string()],
+        )
+        .unwrap();
     assert!(fixture.store.qr_trial_window(now_ms()).unwrap().is_none());
     assert_eq!(
         reads.swap(0, Ordering::SeqCst),

@@ -216,7 +216,7 @@ pub(super) fn check_enrollment_pin(
     account: &str,
     pin: &AccountSigningKeyPin,
 ) -> Result<(), CliError> {
-    let Ok(current) = secrets.credential() else {
+    let Ok(current) = secrets.authentication_credential() else {
         return Ok(());
     };
     let Ok(claims) =

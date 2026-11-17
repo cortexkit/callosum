@@ -711,7 +711,7 @@ impl Renewal {
                 }
             }
             secrets.persist()?;
-            secrets.credential().map(Some)
+            secrets.authentication_credential().map(Some)
         })
         .await;
         let snapshot = match credential {

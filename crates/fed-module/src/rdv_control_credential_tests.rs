@@ -61,6 +61,7 @@ async fn locally_expired_credential_still_dials() {
         .unwrap(),
     );
     write_token(&shared, format!("{body}.sig"));
+    shared.health.set_rendezvous_credential_error(true);
     let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_sender, mut updates) = watch::channel(CandidateSet::empty());
     tokio::select! {
@@ -69,6 +70,8 @@ async fn locally_expired_credential_still_dials() {
         }
         accepted = listener.accept() => { accepted.unwrap(); }
     }
+    assert!(shared.health.snapshot()["rendezvous_credential_error"].is_null(),
+        "a usable local credential clears the repair diagnostic before dialing");
     shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
 }
@@ -482,4 +485,21 @@ fn failed_credential_write_leaves_no_temporary_file() {
         "a temporary file holding the bearer token must not survive a failed write"
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_credential_failures_publish_no_secret_or_path_in_health() {
+    let health = crate::runtime::HealthState::default();
+    let mut tracker = ConsecutiveDeterministicRefusal::default();
+    let error =
+        ControlError::LocalCredential("sensitive-device-token /private/token-file.json".into());
+    record_control_failure_health(&mut tracker, &health, &error);
+    let snapshot = health.snapshot();
+    assert_eq!(
+        snapshot["rendezvous_credential_error"],
+        "local_device_credential_invalid"
+    );
+    let serialized = snapshot.to_string();
+    assert!(!serialized.contains("sensitive-device-token"));
+    assert!(!serialized.contains("/private/token-file.json"));
 }

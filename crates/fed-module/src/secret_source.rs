@@ -83,25 +83,35 @@ impl SecretSource {
             }
             Err(e) => return Err(format!("read device credential: {e}")),
         };
-        let document: Value = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(_) => {
-                state.token =
-                    Err("device credential is invalid; repair it with ck callosum login".into());
-                return Ok(());
-            }
-        };
-        let Some(token) = document["device_token"].as_str() else {
-            state.token =
-                Err("device credential has no token; repair it with ck callosum login".into());
+        // Legacy bearers contain no JSON object/array delimiters. Structured
+        // input may hold revocations, so a parse failure must stop startup.
+        if !raw.contains(['{', '[']) {
+            state.token = Err(format!(
+                "legacy device token file '{}'; repair it with ck callosum login",
+                path.display()
+            ));
             return Ok(());
+        }
+        let malformed = |detail: &str| {
+            format!(
+            "rendezvous credential '{}' has malformed structured JSON ({detail}); move '{}' aside, restart callosum, then run ck callosum login",
+            path.display(), path.display(),
+        )
         };
+        let document: Value =
+            serde_json::from_str(&raw).map_err(|error| malformed(&error.to_string()))?;
+        if !document.is_object() {
+            return Err(malformed("expected a JSON object"));
+        }
+        let token = document.get("device_token").and_then(Value::as_str);
         let mut fields = Vec::new();
         if let Some(value) = document.get("account_signing_key") {
             fields.push(("account_signing_key".to_owned(), value.clone()));
         }
         if !fields.is_empty() {
-            if let Ok(account) = crate::rdv_control::decode_device_token_account_id(token) {
+            if let Some(account) = token
+                .and_then(|token| crate::rdv_control::decode_device_token_account_id(token).ok())
+            {
                 fields.push(("account_id".into(), json!(account)));
             }
         }
@@ -140,6 +150,10 @@ impl SecretSource {
                 .len();
             tracing::info!(target: "secret-source", new_tombstones = after.saturating_sub(before), "replayed legacy credential tombstones into the store");
         }
+        let Some(token) = token else {
+            state.token = Err(format!("device credential '{}' has no string device_token; repair it with ck callosum login", path.display()));
+            return Ok(());
+        };
         state.token = Ok(Some(token.to_owned()));
         // Join notices and acknowledgements already have authoritative store
         // tables. The unused legacy lists are deliberately discarded here.
@@ -158,7 +172,9 @@ impl SecretSource {
             .ok_or_else(|| "this computer is not enrolled; run ck callosum enroll".into())
     }
 
-    pub fn credential(&self) -> Result<RendezvousCredential, String> {
+    /// Authentication needs the current token and public pin, not a scan of
+    /// revocation history on every bearer request.
+    pub fn authentication_credential(&self) -> Result<RendezvousCredential, String> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(test)]
         if let Some(path) = &state.path {
@@ -173,15 +189,11 @@ impl SecretSource {
             .enrollment_field("account_signing_key")
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "account signing pin is missing; run ck callosum login".to_string())?;
-        let tombstones = self
-            .store
-            .enrollment_tombstones()
-            .map_err(|e| e.to_string())?;
         Ok(RendezvousCredential {
             device_token,
             account_signing_key: serde_json::from_value(account_signing_key)
                 .map_err(|e| e.to_string())?,
-            tombstones,
+            tombstones: Vec::new(),
             device_joined: Vec::new(),
             acked_device_fingerprints: Vec::new(),
         })

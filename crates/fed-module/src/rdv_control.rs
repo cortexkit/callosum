@@ -4,9 +4,6 @@
 //! add candidates or tombstone a peer, but a control-plane failure must not
 //! touch the data-plane SessionDriver or its staleness reaper.
 
-#[cfg(test)]
-use std::{fs, path::Path};
-
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
@@ -931,6 +928,9 @@ fn record_control_failure_health(
 ) -> bool {
     // Credential expiry never reaches here: the control loop handles it with
     // renewal before any other failure accounting.
+    if matches!(error, ControlError::LocalCredential(_)) {
+        health.set_rendezvous_credential_error(true);
+    }
     let deterministic = tracker.observe(error);
     health.set_rendezvous(if deterministic {
         RendezvousHealth::Refused
@@ -1240,10 +1240,12 @@ async fn run_control_session_with_health(
     let claims = decode_device_token_claims(&credential.device_token)?;
     let local_pubkey = shared.keypair.public();
     if claims.x25519_pubkey_hex != local_pubkey.to_hex() {
+        shared.health.set_rendezvous_credential_error(true);
         return Err(ControlError::Protocol(
             "device token is bound to a different X25519 public key".to_string(),
         ));
     }
+    shared.health.set_rendezvous_credential_error(false);
 
     let mut request = config
         .control_url
@@ -4521,7 +4523,7 @@ pub use crate::secret_source::files::{load_credential, update_credential, write_
 async fn load_credential_snapshot(
     secrets: Arc<crate::secret_source::SecretSource>,
 ) -> Result<RendezvousCredential, String> {
-    blocking_control_unit(move || secrets.credential())
+    blocking_control_unit(move || secrets.authentication_credential())
         .await
         .map_err(|error| error.to_string())?
 }
@@ -5025,8 +5027,9 @@ mod tests {
     use std::{
         cell::Cell,
         convert::Infallible,
+        fs,
         future::Future,
-        path::PathBuf,
+        path::{Path, PathBuf},
         pin::Pin,
         sync::atomic::{AtomicBool, Ordering},
         task::{Context, Poll},
