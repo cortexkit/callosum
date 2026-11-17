@@ -87,7 +87,7 @@ async fn unauthorized_caller_is_refused_before_its_params_are_validated() {
 #[tokio::test]
 async fn authorized_caller_still_gets_bad_request_for_malformed_params() {
     let caller = Principal::Reserved {
-        module_id: PUSH_SUBMIT_CALLER.into(),
+        module_id: crate::PREFRONTAL_MODULE_IDS[0].into(),
     };
     for request in malformed_requests() {
         assert_eq!(

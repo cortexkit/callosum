@@ -35,6 +35,7 @@ use fed_module::runtime::{
 };
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
+use fed_module::PREFRONTAL_MODULE_IDS;
 use fed_module::{
     cli, computer_pairing, paired_devices_read, ACCOUNT_PIN_READ_OPERATION, ACCOUNT_READ_OPERATION,
     DEVICES_READ_OPERATION, DEVICES_WATCH_OPERATION, HUB_READ_OPERATION, HUB_SET_OPERATION,
@@ -438,7 +439,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: PUSH_TARGETS_READ_OPERATION.to_string(),
-                    description: Some("Returns verified roster phones and their fresh hosted push state to prefrontal-core; local only.".to_string()),
+                    description: Some("Returns verified roster phones and their fresh hosted push state to prefrontal; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
@@ -876,6 +877,9 @@ async fn run_module(
         leaf_bridges: Default::default(),
     });
 
+    shared
+        .dispatch
+        .install_local_catalog(shared.catalog_tx.subscribe());
     seed_catalog_hub(&shared).await?;
     // Phones' consent-key operations are answered by callosum itself, from
     // its own store, on the peer dispatch path.

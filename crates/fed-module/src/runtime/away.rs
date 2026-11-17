@@ -24,7 +24,7 @@ impl MachineScopes {
     fn eligible(scope: &subc_protocol::scope::ScopeStamp) -> bool {
         use subc_protocol::{scope::ScopeKind, Principal};
         scope.owner_authorized
-            && matches!(&scope.owner, Principal::Reserved { module_id } if module_id == "prefrontal-core")
+            && matches!(&scope.owner, Principal::Reserved { module_id } if crate::PREFRONTAL_MODULE_IDS.contains(&module_id.as_str()))
             && matches!(scope.kind, ScopeKind::Head | ScopeKind::Worker)
             && scope.attributes.flow_id.is_none()
             && scope.attributes.run_id.is_none()
@@ -233,7 +233,7 @@ impl PeerAdmission {
                     }});
                     let result = client
                         .call_management_with_error(
-                            "prefrontal-core",
+                            client.prefrontal_module_id(),
                             body.to_string().into_bytes(),
                             Duration::from_secs(1),
                         )

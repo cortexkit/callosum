@@ -147,6 +147,21 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/push-targets/README.md": {
+        "sha256": "34dae1e578a1911eacc2c45d8815181bd8cc654849c8536164e32f1e0a94a111",
+        "source_repo": "callosum (production-generated push-targets vectors)",
+        "source_path": "test-vectors/push-targets/README.md",
+    },
+    "test-vectors/push-targets/SHA256SUMS": {
+        "sha256": "9df3c20e8aefe863491a0084b341a962571bf2a764d0861f7b8b35225734ce58",
+        "source_repo": "callosum (production-generated push-targets vectors)",
+        "source_path": "test-vectors/push-targets/SHA256SUMS",
+    },
+    "test-vectors/push-targets/cases.json": {
+        "sha256": "c0aba50ae6d8b1ebf65a7ec6a76964f842a17778880d9566f93b02f5d7825e24",
+        "source_repo": "callosum (production-generated push-targets vectors)",
+        "source_path": "crates/fed-module/src/push_targets.rs",
+    },
     "test-vectors/leaf-bridge-v1/README.md": {
         "sha256": "abe6725475e6d01431cd6768ffd2b2a1f54f95877dcd1e4394a1a37b1690b8b6",
         "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",

@@ -9,7 +9,6 @@ use base64::{
 };
 use subc_protocol::Principal;
 
-const PUSH_SUBMIT_CALLER: &str = "prefrontal-core";
 const PUSH_SUBMIT_REPLY_LIMIT: usize = 64 * 1024;
 /// Largest decoded version 2 frame: 2048 plaintext bytes plus the measured
 /// 49 bytes of sealing overhead and the 8-byte sender key id.
@@ -203,7 +202,7 @@ pub(super) fn authorize_caller(
     caller: Option<&Principal>,
     operation: &str,
 ) -> Result<(), HandlerOutcome> {
-    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == PUSH_SUBMIT_CALLER)
+    if !matches!(caller, Some(Principal::Reserved { module_id }) if crate::PREFRONTAL_MODULE_IDS.contains(&module_id.as_str()))
     {
         Err(HandlerOutcome::Error {
             code: "fed_not_authorized".into(),
@@ -333,7 +332,34 @@ mod tests {
     }
     fn caller() -> Principal {
         Principal::Reserved {
-            module_id: PUSH_SUBMIT_CALLER.into(),
+            module_id: crate::PREFRONTAL_MODULE_IDS[0].into(),
+        }
+    }
+    #[test]
+    fn push_prefrontal_callers_accept_both_ids_and_refuse_near_matches() {
+        for operation in [
+            PUSH_SUBMIT_OPERATION,
+            crate::PUSH_TARGETS_READ_OPERATION,
+            crate::PUSH_DEVICE_READ_OPERATION,
+        ] {
+            for (module, accepted) in [
+                ("prefrontal", true),
+                ("prefrontal-core", true),
+                ("prefrontalx", false),
+                ("prefrontal-corex", false),
+            ] {
+                let caller = Principal::Reserved {
+                    module_id: module.into(),
+                };
+                let result = authorize_caller(Some(&caller), operation);
+                if accepted {
+                    assert!(result.is_ok(), "{operation}: {module}");
+                } else {
+                    assert!(
+                        matches!(result, Err(HandlerOutcome::Error { code, .. }) if code == "fed_not_authorized")
+                    );
+                }
+            }
         }
     }
     fn invalid() -> Vec<Value> {

@@ -385,16 +385,25 @@ mod tests {
             ),
         ];
         replies.sort_by_key(|(target, _)| target.public_key.fingerprint());
-        let mixed = build_reply(replies);
+        let mixed = response_value(build_reply(replies));
         let mut bad_params = request();
         bad_params["params"] = json!({"unexpected":true});
         let other = Principal::Direct;
+        let renamed_caller = Principal::Reserved {
+            module_id: "prefrontal".into(),
+        };
+        assert!(super::super::push_submit::authorize_caller(
+            Some(&renamed_caller),
+            PUSH_TARGETS_READ_OPERATION
+        )
+        .is_ok());
         let value = json!({
             "cases":[
-                {"name":"ready-no-route-and-error", "request":request(), "caller":"reserved:prefrontal-core", "reply":response_value(mixed)},
+                {"name":"ready-no-route-and-error", "request":request(), "caller":"reserved:prefrontal-core", "reply":mixed},
                 {"name":"empty-roster", "request":request(), "caller":"reserved:prefrontal-core", "reply":response_value(build_reply(vec![]))},
                 {"name":"nonempty-params", "request":bad_params, "caller":"reserved:prefrontal-core", "refusal":refusal(handle_value(None, None, Some(&caller()), &bad_params).await)},
                 {"name":"wrong-caller", "request":request(), "caller":"direct", "refusal":refusal(handle_value(None, None, Some(&other), &request()).await)},
+                {"name":"ready-no-route-and-error-prefrontal", "request":request(), "caller":"reserved:prefrontal", "reply":mixed},
             ]
         });
         let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
