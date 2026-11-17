@@ -137,12 +137,22 @@ pub trait ModuleService: Send + Sync {
 /// lets file `config_plan` cards and Core lets post consent-key notices.
 pub struct ManagementService {
     client: Arc<dyn LocalManagementCall>,
-    module: &'static str,
+    module: Option<&'static str>,
 }
 
 impl ManagementService {
     pub fn new(client: Arc<dyn LocalManagementCall>, module: &'static str) -> Self {
-        Self { client, module }
+        Self {
+            client,
+            module: Some(module),
+        }
+    }
+
+    pub(crate) fn prefrontal(client: Arc<dyn LocalManagementCall>) -> Self {
+        Self {
+            client,
+            module: None,
+        }
     }
 
     /// The Cingulate card service.
@@ -168,7 +178,12 @@ impl ModuleService for ManagementService {
             })?;
         let reply = self
             .client
-            .call_management_with_error(self.module, body, timeout)
+            .call_management_with_error(
+                self.module
+                    .unwrap_or_else(|| self.client.prefrontal_module_id()),
+                body,
+                timeout,
+            )
             .await
             .map_err(|error| ServiceError {
                 code: error.code,

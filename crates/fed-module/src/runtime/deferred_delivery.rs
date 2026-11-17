@@ -19,7 +19,7 @@ const POST_DEADLINE: Duration = Duration::from_secs(2);
 pub(super) fn post_body(row: &DeferredDelivery) -> Result<Option<Vec<u8>>, serde_json::Error> {
     let source: Source = serde_json::from_str(&row.admission_context)?;
     if !matches!(source.expected.kind, ScopeKind::Head | ScopeKind::Worker)
-        || !matches!(&source.scope.owner, subc_protocol::Principal::Reserved { module_id } if module_id == "prefrontal-core")
+        || !matches!(&source.scope.owner, subc_protocol::Principal::Reserved { module_id } if crate::PREFRONTAL_MODULE_IDS.contains(&module_id.as_str()))
         || source.expected.flow_id.is_some()
         || source.expected.run_id.is_some()
     {
@@ -187,7 +187,7 @@ async fn deliver_one(
                     biased;
                     () = shutdown.cancelled() => return false,
                     result = tokio::time::timeout(POST_DEADLINE,
-                        client.call_management_with_error("prefrontal-core", body, POST_DEADLINE)) => result,
+                        client.call_management_with_error(client.prefrontal_module_id(), body, POST_DEADLINE)) => result,
                 };
                 let answer =
                     result.map_or(PostAnswer::Retry(Some("timed out".into())), post_answer);
@@ -318,8 +318,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_audit_notice_owner_is_part_of_destination() {
-        for owner in ["prefrontal-core", "another-owner"] {
+    async fn deferred_delivery_notice_owner_is_part_of_destination() {
+        for (owner, accepted) in [
+            ("prefrontal-core", true),
+            ("prefrontal", true),
+            ("prefrontal-corex", false),
+            ("prefrontalx", false),
+            ("another-owner", false),
+        ] {
             let f = Fixture::new();
             f.seed("same-ref", ScopeKind::Worker, ScopeAttributes::default());
             let mut row = f.row(NOW).unwrap();
@@ -338,7 +344,8 @@ mod tests {
             deliver_one(Arc::clone(&f.store), &core, NOW, &CancellationToken::new()).await;
             assert_eq!(
                 core.posts.lock().unwrap().len(),
-                usize::from(owner == "prefrontal-core")
+                usize::from(accepted),
+                "{owner}",
             );
             f.assert_readable();
         }

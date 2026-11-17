@@ -41,6 +41,17 @@ pub fn new_catalog_watch() -> watch::Sender<CatalogWatchValue> {
     watch::channel(None).0
 }
 
+pub(crate) fn prefrontal_module_id(catalog: &CatalogWatchValue) -> &'static str {
+    crate::PREFRONTAL_MODULE_IDS
+        .into_iter()
+        .find(|id| {
+            matches!(catalog, Some(Ok(catalog)) if catalog.modules.iter().any(|module| module.module_id == *id))
+        })
+        // Preserve each caller's unavailable-target handling before a catalog
+        // arrives or while neither module is registered.
+        .unwrap_or(crate::PREFRONTAL_MODULE_IDS[1])
+}
+
 impl Shared {
     fn catalog_poll_interval(&self) -> Duration {
         let keepalive_ms = self

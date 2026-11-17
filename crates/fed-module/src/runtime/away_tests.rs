@@ -513,6 +513,46 @@ fn away_health_is_neutral_but_poison_closed_gates_and_faults_stay_loud() {
 }
 
 #[tokio::test]
+async fn away_prefrontal_scope_admission_accepts_both_ids_and_refuses_near_matches() {
+    let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    harness
+        .admission
+        .publish_roster_entry(away_test_computer(&harness));
+    for (index, (owner, accepted)) in [
+        ("prefrontal", true),
+        ("prefrontal-core", true),
+        ("prefrontalx", false),
+        ("prefrontal-corex", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut scope = away_test_scope(index);
+        scope.owner = subc_protocol::Principal::Reserved {
+            module_id: owner.into(),
+        };
+        harness.admission.track_machine_route(
+            1,
+            subc_client_rs::RouteHandle::detached(index as u16, 1),
+            Some(&scope),
+        );
+        assert_eq!(
+            harness
+                .admission
+                .machine_scopes
+                .lock()
+                .unwrap()
+                .scopes
+                .iter()
+                .any(|tracked| tracked.scope_ref == scope.scope_ref),
+            accepted,
+            "{owner}",
+        );
+    }
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn away_tracker_is_lru_bounded_and_excludes_non_agent_scopes() {
     let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
     let mut entry = RosterEntry::local(LocalTrust::Verified, 1);

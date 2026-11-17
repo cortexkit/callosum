@@ -83,6 +83,53 @@
         "method": "callosum.push_targets_read",
         "params": {}
       }
+    },
+    {
+      "caller": "reserved:prefrontal",
+      "name": "ready-no-route-and-error-prefrontal",
+      "reply": {
+        "targets": [
+          {
+            "device_class": "phone",
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "name": "fixture-no-route-phone",
+            "push": {
+              "state": "no_route"
+            },
+            "target_x25519_pubkey_hex": "4242424242424242424242424242424242424242424242424242424242424242"
+          },
+          {
+            "device_class": "phone",
+            "fingerprint": "8a83665f3798727f14f92ad0e6c99fda",
+            "name": "fixture-ready-phone",
+            "push": {
+              "push_seal_pubkey": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+              "routes": [
+                {
+                  "environment": "sandbox",
+                  "platform_token": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2"
+                }
+              ],
+              "state": "ready"
+            },
+            "target_x25519_pubkey_hex": "3131313131313131313131313131313131313131313131313131313131313131"
+          },
+          {
+            "device_class": "phone",
+            "error": {
+              "code": "fed_target_unavailable",
+              "message": "could not read push device state"
+            },
+            "fingerprint": "c4ed6cc9444165adc1760e90422af0c0",
+            "name": "fixture-unavailable-phone",
+            "target_x25519_pubkey_hex": "5353535353535353535353535353535353535353535353535353535353535353"
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.push_targets_read",
+        "params": {}
+      }
     }
   ]
 }
