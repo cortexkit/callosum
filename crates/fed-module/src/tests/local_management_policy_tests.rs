@@ -96,6 +96,14 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "callosum.paired_devices_watch",
             "reserved:claustrum or reserved:ckbus",
         ),
+        (
+            "callosum.remote_providers_read",
+            "reserved:prefrontal or reserved:prefrontal-core",
+        ),
+        (
+            "callosum.remote_providers_watch",
+            "reserved:prefrontal or reserved:prefrontal-core",
+        ),
     ];
     let source = include_str!("../main.rs");
     let structure = super::super::source_scan::code(source);
@@ -166,6 +174,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("secret_ops::handle(")
                 || body.contains("paired_devices_read::handle_value(")
                 || body.contains("paired_devices_read::handle_watch_value(")
+                || body.contains("remote_providers::handle_value(")
+                || body.contains("remote_providers::handle_watch_value(")
                 || (body.contains("handle_local_push_device_read_value(")
                     && structure.contains(
                         "push_submit::authorize_caller(caller, PUSH_DEVICE_READ_OPERATION)",
@@ -214,6 +224,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PUSH_SUBMIT_OPERATION" => "callosum.push_submit",
                 "PAIRED_DEVICES_READ_OPERATION" => "callosum.paired_devices_read",
                 "PAIRED_DEVICES_WATCH_OPERATION" => "callosum.paired_devices_watch",
+                "REMOTE_PROVIDERS_READ_OPERATION" => "callosum.remote_providers_read",
+                "REMOTE_PROVIDERS_WATCH_OPERATION" => "callosum.remote_providers_watch",
                 other => panic!("management arm uses an unlisted operation pattern: {other}"),
             };
             found_operations.push(operation);

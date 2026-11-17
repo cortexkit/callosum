@@ -1,0 +1,219 @@
+use super::*;
+
+fn computer(fingerprint: &str, box_id: Option<&str>, name: &str, modules: &[&str]) -> Computer {
+    Computer {
+        fingerprint: fingerprint.into(),
+        box_id: box_id.map(str::to_owned),
+        name: name.into(),
+        reachable: false,
+        modules: modules.iter().map(|module| (*module).into()).collect(),
+    }
+}
+
+fn caller(module: &str) -> Principal {
+    Principal::Reserved {
+        module_id: module.into(),
+    }
+}
+
+fn request(operation: &str) -> Value {
+    json!({"method": operation, "params": {}})
+}
+
+fn refusal(outcome: HandlerOutcome) -> Value {
+    let HandlerOutcome::Error { code, message } = outcome else {
+        panic!("expected refusal, got {outcome:?}")
+    };
+    json!({"code": code, "message": message})
+}
+
+async fn next_snapshot(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) -> Value {
+    let body = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .expect("watch snapshot timed out")
+        .expect("watch ended");
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[test]
+fn remote_providers_snapshot_content_ordering_and_revision() {
+    let mut revision = Revision::default();
+    let snapshot = revision.snapshot(vec![
+        computer(
+            &"22".repeat(16),
+            None,
+            "Fixture laptop",
+            &["occipital", "aft", "aft"],
+        ),
+        computer(
+            &"11".repeat(16),
+            Some(&"aa".repeat(16)),
+            "Fixture desktop",
+            &["occipital"],
+        ),
+    ]);
+    assert_eq!(
+        snapshot,
+        json!({"version":"1", "computers":[
+            {"fingerprint":"11".repeat(16),"box_id":"aa".repeat(16),"name":"Fixture desktop","reachable":false,"modules":["occipital"]},
+            {"fingerprint":"22".repeat(16),"name":"Fixture laptop","reachable":false,"modules":["aft","occipital"]}
+        ]})
+    );
+    assert_eq!(
+        revision.snapshot(vec![]),
+        json!({"version":"2", "computers":[]})
+    );
+    assert_eq!(revision.snapshot(vec![])["version"], "2");
+}
+
+#[tokio::test]
+async fn remote_providers_refuses_non_prefrontal_before_params_or_runtime() {
+    for operation in [
+        REMOTE_PROVIDERS_READ_OPERATION,
+        REMOTE_PROVIDERS_WATCH_OPERATION,
+    ] {
+        assert!(crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&operation));
+    }
+    for principal in [
+        None,
+        Some(Principal::Direct),
+        Some(caller("claustrum")),
+        Some(caller("ckbus")),
+    ] {
+        for operation in [
+            REMOTE_PROVIDERS_READ_OPERATION,
+            REMOTE_PROVIDERS_WATCH_OPERATION,
+        ] {
+            let malformed = json!({"method": operation, "params": {"unexpected":true}});
+            let outcome = if operation == REMOTE_PROVIDERS_READ_OPERATION {
+                handle_value(None, principal.as_ref(), &malformed).await
+            } else {
+                serve_watch(
+                    None,
+                    principal.as_ref(),
+                    &malformed,
+                    |_| async { panic!("refused caller emitted") },
+                    std::future::pending(),
+                    Duration::ZERO,
+                )
+                .await
+            };
+            assert_eq!(refusal(outcome)["code"], "fed_not_authorized");
+        }
+    }
+    for module in crate::PREFRONTAL_MODULE_IDS {
+        assert_eq!(
+            refusal(
+                handle_value(
+                    None,
+                    Some(&caller(module)),
+                    &request(REMOTE_PROVIDERS_READ_OPERATION)
+                )
+                .await
+            )["code"],
+            "fed_not_ready"
+        );
+        assert_eq!(
+            refusal(
+                handle_value(
+                    None,
+                    Some(&caller(module)),
+                    &json!({"method":REMOTE_PROVIDERS_READ_OPERATION,"params":{"extra":1}})
+                )
+                .await
+            )["code"],
+            "fed_bad_request"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_providers_watch_tracks_reexports_and_rename_not_reachability() {
+    use std::sync::Mutex;
+    let revision = Arc::new(Mutex::new(Revision::default()));
+    let state = Arc::new(Mutex::new((vec!["aft"], "Fixture desktop", false)));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        let revision = Arc::clone(&revision);
+        let stop = stop.clone();
+        async move {
+            crate::devices_watch::run_with_key(
+                || {
+                    let (modules, name, reachable) = state.lock().unwrap().clone();
+                    let mut row = computer(&"11".repeat(16), None, name, &modules);
+                    row.reachable = reachable;
+                    let snapshot = revision.lock().unwrap().snapshot(vec![row]);
+                    async { Ok(snapshot) }
+                },
+                |body| {
+                    let sent = tx.send(body).is_ok();
+                    async move { sent }
+                },
+                stop.cancelled(),
+                crate::devices_watch::NOTICE_INTERVAL,
+                change_key,
+            )
+            .await
+        }
+    });
+    let first = next_snapshot(&mut rx).await;
+    assert_eq!(first["version"], "1");
+    state.lock().unwrap().2 = true;
+    tokio::time::advance(crate::devices_watch::NOTICE_INTERVAL * 2).await;
+    tokio::task::yield_now().await;
+    assert!(rx.try_recv().is_err(), "reachability alone must not emit");
+    assert_eq!(revision.lock().unwrap().version, 1);
+    state.lock().unwrap().0.push("occipital");
+    tokio::time::advance(crate::devices_watch::NOTICE_INTERVAL).await;
+    let added = next_snapshot(&mut rx).await;
+    assert_eq!(added["version"], "2");
+    assert_eq!(
+        added["computers"][0]["modules"],
+        json!(["aft", "occipital"])
+    );
+    assert_eq!(added["computers"][0]["reachable"], true);
+    state.lock().unwrap().0.remove(0);
+    tokio::time::advance(crate::devices_watch::NOTICE_INTERVAL).await;
+    let removed = next_snapshot(&mut rx).await;
+    assert_eq!(removed["version"], "3");
+    assert_eq!(removed["computers"][0]["modules"], json!(["occipital"]));
+    state.lock().unwrap().1 = "Fixture renamed desktop";
+    tokio::time::advance(crate::devices_watch::NOTICE_INTERVAL).await;
+    let renamed = next_snapshot(&mut rx).await;
+    assert_eq!(renamed["version"], "4");
+    assert_eq!(renamed["computers"][0]["name"], "Fixture renamed desktop");
+    tokio::time::advance(crate::devices_watch::NOTICE_INTERVAL).await;
+    tokio::task::yield_now().await;
+    assert!(
+        rx.try_recv().is_err(),
+        "unchanged inventory must not emit twice"
+    );
+    stop.cancel();
+    assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
+}
+
+#[tokio::test]
+async fn remote_providers_vectors() {
+    let request = request(REMOTE_PROVIDERS_READ_OPERATION);
+    let generated = json!({"cases":[
+        {"name":"empty", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![])},
+        {"name":"one-computer", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![computer(&"11".repeat(16), Some(&"aa".repeat(16)), "Fixture desktop", &["occipital","aft"])])},
+        {"name":"two-computers-one-unbound", "caller":"reserved:prefrontal-core", "request":request, "reply":Revision::default().snapshot(vec![computer(&"22".repeat(16), None, "Fixture laptop", &["aft"]),computer(&"11".repeat(16), Some(&"aa".repeat(16)), "Fixture desktop", &["occipital","aft"])])},
+        {"name":"refused-caller", "caller":"direct", "request":request, "refusal":refusal(handle_value(None, Some(&Principal::Direct), &request).await)}
+    ]});
+    let generated = format!("{}\n", serde_json::to_string_pretty(&generated).unwrap());
+    if let Some(root) = std::env::var_os("CK_REGENERATE_REMOTE_PROVIDERS_VECTORS") {
+        let root = std::path::PathBuf::from(root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("cases.json"), generated).unwrap();
+    } else {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/remote-providers-v1");
+        assert_eq!(
+            std::fs::read_to_string(root.join("cases.json")).unwrap(),
+            generated
+        );
+    }
+}

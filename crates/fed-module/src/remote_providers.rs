@@ -1,0 +1,168 @@
+//! Local remote-tool targets for prefrontal, backed by registered re-exports.
+
+use crate::{
+    runtime::RendezvousRuntime, REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{future::Future, sync::Arc, time::Duration};
+use subc_client_rs::{HandlerOutcome, RequestCtx};
+use subc_protocol::Principal;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Computer {
+    pub fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub box_id: Option<String>,
+    pub name: String,
+    pub reachable: bool,
+    pub modules: Vec<String>,
+}
+
+/// Shared by reads and watches for this process, not a count of store writes.
+#[derive(Default)]
+pub(crate) struct Revision {
+    version: u64,
+    last: Option<Value>,
+}
+
+impl Revision {
+    pub(crate) fn snapshot(&mut self, mut computers: Vec<Computer>) -> Value {
+        computers.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+        for computer in &mut computers {
+            computer.modules.sort();
+            computer.modules.dedup();
+        }
+        let mut snapshot = json!({"computers": computers});
+        let key = change_key(&snapshot);
+        if self.last.as_ref() != Some(&key) {
+            self.version = self
+                .version
+                .checked_add(1)
+                .expect("inventory revision exhausted");
+            self.last = Some(key);
+        }
+        snapshot["version"] = json!(self.version.to_string());
+        snapshot
+    }
+}
+
+pub(crate) fn change_key(snapshot: &Value) -> Value {
+    let mut key = snapshot.clone();
+    if let Some(computers) = key["computers"].as_array_mut() {
+        for computer in computers.iter_mut().filter_map(Value::as_object_mut) {
+            computer.remove("reachable");
+        }
+    }
+    key
+}
+
+fn check_request(
+    caller: Option<&Principal>,
+    value: &Value,
+    operation: &str,
+) -> Result<(), HandlerOutcome> {
+    authorize(caller)?;
+    if value["method"] != operation
+        || !value["params"]
+            .as_object()
+            .is_some_and(|params| params.is_empty())
+    {
+        return Err(error(
+            "fed_bad_request",
+            "remote providers require empty object params",
+        ));
+    }
+    Ok(())
+}
+
+pub fn authorize(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
+    // Only the daemon-stamped local reserved principal counts; request JSON
+    // cannot grant access. Refuse before parsing params or looking up runtime state.
+    if !matches!(caller, Some(Principal::Reserved { module_id }) if crate::PREFRONTAL_MODULE_IDS.contains(&module_id.as_str()))
+    {
+        return Err(error(
+            "fed_not_authorized",
+            "remote providers require reserved:prefrontal or reserved:prefrontal-core",
+        ));
+    }
+    Ok(())
+}
+
+fn error(code: &str, message: &str) -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+pub async fn handle_value(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    if let Err(refusal) = check_request(caller, value, REMOTE_PROVIDERS_READ_OPERATION) {
+        return refusal;
+    }
+    match read_reply(runtime).await {
+        Ok(reply) => HandlerOutcome::Response(serde_json::to_vec(&reply).expect("inventory JSON")),
+        Err(refusal) => refusal,
+    }
+}
+
+async fn read_reply(runtime: Option<&Arc<RendezvousRuntime>>) -> Result<Value, HandlerOutcome> {
+    let Some(runtime) = runtime.cloned() else {
+        return Err(error("fed_not_ready", "peer runtimes are not ready yet"));
+    };
+    match crate::blocking::run_blocking("remote providers read", move || {
+        runtime.remote_providers_read()
+    })
+    .await
+    {
+        Ok(Ok(reply)) => Ok(reply),
+        _ => Err(error(
+            "fed_target_unavailable",
+            "could not read remote providers",
+        )),
+    }
+}
+
+pub async fn handle_watch_value(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    serve_watch(
+        runtime,
+        caller,
+        value,
+        |notice| async move { ctx.emit(notice).await.is_ok() },
+        crate::devices_watch::until_ended(runtime, ctx),
+        crate::devices_watch::NOTICE_INTERVAL,
+    )
+    .await
+}
+
+pub(crate) async fn serve_watch<E, EF>(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    emit: E,
+    ended: impl Future<Output = ()>,
+    interval: Duration,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    if let Err(refusal) = check_request(caller, value, REMOTE_PROVIDERS_WATCH_OPERATION) {
+        return refusal;
+    }
+    crate::devices_watch::run_with_key(|| read_reply(runtime), emit, ended, interval, change_key)
+        .await
+}
+
+#[cfg(test)]
+#[path = "remote_providers_tests.rs"]
+mod tests;

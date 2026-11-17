@@ -1,0 +1,82 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:prefrontal",
+      "name": "empty",
+      "reply": {
+        "computers": [],
+        "version": "1"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:prefrontal",
+      "name": "one-computer",
+      "reply": {
+        "computers": [
+          {
+            "box_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fingerprint": "11111111111111111111111111111111",
+            "modules": [
+              "aft",
+              "occipital"
+            ],
+            "name": "Fixture desktop",
+            "reachable": false
+          }
+        ],
+        "version": "1"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:prefrontal-core",
+      "name": "two-computers-one-unbound",
+      "reply": {
+        "computers": [
+          {
+            "box_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fingerprint": "11111111111111111111111111111111",
+            "modules": [
+              "aft",
+              "occipital"
+            ],
+            "name": "Fixture desktop",
+            "reachable": false
+          },
+          {
+            "fingerprint": "22222222222222222222222222222222",
+            "modules": [
+              "aft"
+            ],
+            "name": "Fixture laptop",
+            "reachable": false
+          }
+        ],
+        "version": "1"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "refused-caller",
+      "refusal": {
+        "code": "fed_not_authorized",
+        "message": "remote providers require reserved:prefrontal or reserved:prefrontal-core"
+      },
+      "request": {
+        "method": "callosum.remote_providers_read",
+        "params": {}
+      }
+    }
+  ]
+}

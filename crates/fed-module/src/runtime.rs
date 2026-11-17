@@ -2154,6 +2154,7 @@ mod tests {
     include!("runtime/federated_claim_regression_tests.rs");
     include!("runtime/origin_watch_tests.rs");
     include!("runtime/away_tests.rs");
+    include!("runtime/remote_providers_tests.rs");
 
     mod catalog_device_class_tests {
         include!("runtime/catalog_device_class_tests.rs");
@@ -2334,6 +2335,7 @@ mod providers;
 use providers::*;
 
 mod reexport;
+mod remote_providers;
 #[cfg(test)]
 use reexport::*;
 
@@ -2395,6 +2397,7 @@ source_files!(
         "runtime/peer_session.rs",
         "runtime/providers.rs",
         "runtime/reexport.rs",
+        "runtime/remote_providers.rs",
         "runtime/rendezvous.rs",
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
@@ -2403,6 +2406,7 @@ source_files!(
     ],
     tests: [
         "runtime/away_tests.rs",
+        "runtime/remote_providers_tests.rs",
         "runtime/federated_tests.rs",
         "runtime/admission_accounting_tests.rs",
         "runtime/admission_internals_tests.rs",

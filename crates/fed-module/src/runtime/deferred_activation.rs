@@ -154,6 +154,7 @@ struct Endpoint {
 #[derive(Default)]
 pub(crate) struct Activation {
     endpoints: StdMutex<HashMap<(String, String), std::sync::Weak<Endpoint>>>,
+    pub(super) remote_providers_revision: StdMutex<crate::remote_providers::Revision>,
     catalogs: StdMutex<HashMap<String, Vec<RemoteModule>>>,
     wire: StdMutex<HashMap<EffectRef, (DeferredAttempt, ExactSession)>>,
     pure_slots: StdMutex<HashMap<String, Arc<Semaphore>>>,
@@ -199,6 +200,36 @@ impl PeerSchedule {
 }
 
 impl Activation {
+    pub(super) fn registered_modules(&self) -> HashMap<String, Vec<String>> {
+        let mut peers: HashMap<String, Vec<String>> = HashMap::new();
+        let endpoints: Vec<_> = crate::lock_poison::lock(&self.endpoints)
+            .iter()
+            .filter_map(|(key, endpoint)| {
+                endpoint.upgrade().map(|endpoint| (key.clone(), endpoint))
+            })
+            .collect();
+        for ((peer, module), endpoint) in endpoints {
+            // Dead registrations remain as weak entries until replaced. They no
+            // longer provide a route, even if the desired catalog still lists them.
+            if endpoint
+                .handler
+                .admission
+                .lock_state()
+                .providers
+                .get(&endpoint.handler.provider_generation)
+                .is_some_and(|provider| {
+                    matches!(
+                        provider.lifecycle,
+                        ProviderLifecycle::Active | ProviderLifecycle::Away
+                    )
+                })
+            {
+                peers.entry(peer).or_default().push(module);
+            }
+        }
+        peers
+    }
+
     pub(super) fn operation(&self, row: &DeferredQueued) -> Option<Option<(bool, bool)>> {
         let catalogs = match crate::lock_poison::lock_or_refuse(&self.catalogs) {
             Ok(catalogs) => catalogs,

@@ -1,0 +1,319 @@
+fn remote_providers_test_runtime(shared: Arc<Shared>) -> Arc<RendezvousRuntime> {
+    Arc::new(RendezvousRuntime::new(
+        Arc::clone(&shared),
+        AcceptRouter::new(Arc::clone(&shared.store)),
+    ))
+}
+
+async fn remote_providers_next(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> serde_json::Value {
+    let body = timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .expect("remote providers watch snapshot timed out")
+        .expect("watch ended");
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn remote_providers_runtime_filters_classes_trust_and_bound_id() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let computer = away_test_computer(&harness);
+    let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+    session
+        .shared
+        .roster
+        .publish(harness.peer_public, computer.clone());
+    let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    for (index, class, trust) in [
+        (1, Some(DeviceClass::Phone), LocalTrust::Verified),
+        (2, Some(DeviceClass::Sim), LocalTrust::Verified),
+        (3, None, LocalTrust::Verified),
+        (4, Some(DeviceClass::Computer), LocalTrust::Pending),
+    ] {
+        let key = PublicKey::from_hex(&format!("{index:02x}").repeat(32)).unwrap();
+        let mut entry = harness
+            .store
+            .roster_commit(key, RosterEntry::local(trust, 1))
+            .unwrap();
+        if let Some(class) = class {
+            crate::store::roster_cli_set_class(
+                &harness.root.join("store.db"),
+                key,
+                entry.roster_version,
+                None,
+                class.as_str(),
+            )
+            .unwrap();
+            entry = harness.store.roster_entry(key).unwrap().unwrap();
+        }
+        session.shared.roster.publish(key, entry);
+    }
+    let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    conn.execute(
+        "UPDATE roster SET peer_machine_id=?1 WHERE peer_pubkey_hex=?2",
+        rusqlite::params!["aa".repeat(16), harness.peer_public.to_hex()],
+    )
+    .unwrap();
+    drop(conn);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![
+        provider_catalog_module("occipital".into(), serde_json::json!({"type":"object"})),
+        provider_catalog_module("aft".into(), serde_json::json!({"type":"object"})),
+    ]);
+    link.process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    let reply = runtime.remote_providers_read().unwrap();
+    assert_eq!(
+        reply["computers"],
+        serde_json::json!([{
+            "fingerprint":harness.peer_public.fingerprint(), "box_id":"aa".repeat(16),
+            "name":session.shared.profile.peer_by_key(&harness.peer_public).unwrap().name,
+            "reachable":false, "modules":["aft","occipital"]
+        }])
+    );
+    session
+        .shared
+        .active_peers
+        .lock()
+        .unwrap()
+        .insert(harness.peer_public.fingerprint(), (0, 1000));
+    let reachable = runtime.remote_providers_read().unwrap();
+    assert_eq!(reachable["version"], reply["version"]);
+    assert_eq!(reachable["computers"][0]["reachable"], true);
+    let revoked = harness
+        .store
+        .roster_commit(
+            harness.peer_public,
+            RosterEntry::local(LocalTrust::Revoked, computer.roster_version + 1),
+        )
+        .unwrap();
+    session.shared.roster.publish(harness.peer_public, revoked);
+    assert_eq!(
+        runtime.remote_providers_read().unwrap()["computers"],
+        serde_json::json!([])
+    );
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn remote_providers_runtime_uses_registered_not_preflight_refused_catalog() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let computer = away_test_computer(&harness);
+    let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+    session.shared.roster.publish(harness.peer_public, computer);
+    let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    link.enable_fake_provider_spawn();
+    let generation = harness.admission.session_generation().unwrap();
+    let accepted = provider_catalog_body(vec![provider_catalog_module(
+        "aft".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    link.process_catalog(generation, 1, &accepted)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    let before = runtime.remote_providers_read().unwrap();
+    let refused = provider_catalog_body(vec![provider_catalog_module(
+        "refused".into(),
+        serde_json::json!({"type":"object", "padding":"x".repeat(CLASS_B_MANIFEST_BYTES_PER_PEER)}),
+    )]);
+    // Exercise manifest preflight without first hitting the durable catalog
+    // byte cap, which independently refuses oversized stored snapshots.
+    let modules = link
+        .translate_catalog(
+            &refused,
+            CatalogSource::Session(CatalogNegotiation {
+                subscriptions: false,
+                deferred_v1: false,
+            }),
+        )
+        .await
+        .unwrap();
+    link.enqueue_provider_reconcile(generation, 2, modules);
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(
+        link.provider_registration_attempts(),
+        1,
+        "preflight must refuse before registration"
+    );
+    assert!(
+        harness.health.peer_snapshot(harness.peer_public)["catalog_refusal_reason"]
+            .as_str()
+            .unwrap()
+            .contains("translated_manifest_bytes")
+    );
+    assert_eq!(
+        before["computers"][0]["modules"],
+        serde_json::json!(["aft"])
+    );
+    assert_eq!(
+        runtime.remote_providers_read().unwrap(),
+        before,
+        "desired-but-refused exports must not change inventory"
+    );
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn remote_providers_runtime_restores_asleep_computer_from_stored_catalog() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "aft".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    assert!(harness
+        .store
+        .save_peer_catalog(harness.peer_public, entry.roster_version, &body, 1234)
+        .unwrap());
+    let (session, _events, _dispatch, _live) = harness.peer_session(None, None);
+    session
+        .shared
+        .roster
+        .publish(harness.peer_public, entry.clone());
+    let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+        Arc::clone(&harness.store),
+        harness.peer_public,
+        Arc::clone(&harness.health),
+        "peer".into(),
+        DEFAULT_MAX_BODY_BYTES,
+    );
+    admission.publish_roster_entry(entry);
+    let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let peer = PeerRuntime {
+        shared: Arc::clone(&session.shared),
+        peer: Arc::clone(&session.peer),
+        origin: PeerOrigin::StaticProfile,
+        admission,
+        mutating_lane: Arc::new(Mutex::new(())),
+        accepted_rx,
+        control_rx,
+    };
+    let restarted = PeerLink::new(&peer);
+    restarted.enable_fake_provider_spawn();
+    restarted.restore_away_catalog().await.unwrap();
+    let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    let snapshot = runtime.remote_providers_read().unwrap();
+    assert_eq!(
+        snapshot["computers"][0]["modules"],
+        serde_json::json!(["aft"])
+    );
+    assert_eq!(snapshot["computers"][0]["reachable"], false);
+    assert!(snapshot["computers"][0].get("box_id").is_none());
+    restarted.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+    session.shared.roster.publish(harness.peer_public, entry);
+    let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    link.enable_fake_provider_spawn();
+    let generation = harness.admission.session_generation().unwrap();
+    let stop = CancellationToken::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        let stop = stop.clone();
+        async move {
+            crate::remote_providers::serve_watch(
+                Some(&runtime),
+                Some(&subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                }),
+                &serde_json::json!({"method":crate::REMOTE_PROVIDERS_WATCH_OPERATION,"params":{}}),
+                |body| {
+                    let sent = tx.send(body).is_ok();
+                    async move { sent }
+                },
+                stop.cancelled(),
+                Duration::from_millis(20),
+            )
+            .await
+        }
+    });
+    assert_eq!(
+        remote_providers_next(&mut rx).await["computers"][0]["modules"],
+        serde_json::json!([])
+    );
+    for (catalog_generation, modules) in [(1, vec!["aft", "occipital"]), (2, vec!["occipital"])] {
+        let body = provider_catalog_body(
+            modules
+                .iter()
+                .map(|module| {
+                    provider_catalog_module((*module).into(), serde_json::json!({"type":"object"}))
+                })
+                .collect(),
+        );
+        link.process_catalog(generation, catalog_generation, &body)
+            .await
+            .unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+        assert_eq!(
+            remote_providers_next(&mut rx).await["computers"][0]["modules"],
+            serde_json::json!(modules)
+        );
+    }
+    // Devices reads take names from the runtime's current peer entries.
+    let renamed = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+        Arc::clone(&harness.store),
+        harness.peer_public,
+        Arc::clone(&harness.health),
+        "Fixture renamed computer".into(),
+        DEFAULT_MAX_BODY_BYTES,
+    );
+    let (tx, _rx) = mpsc::channel(1);
+    runtime.peers.lock().unwrap().insert(
+        harness.peer_public,
+        RendezvousPeerEntry {
+            admission: renamed,
+            control: PeerControlHandle { tx },
+            origin: PeerOrigin::StaticProfile,
+            withdrawing: false,
+            retired: CancellationToken::new(),
+            hub_live_candidates: vec![],
+        },
+    );
+    let renamed = remote_providers_next(&mut rx).await;
+    assert_eq!(renamed["computers"][0]["name"], "Fixture renamed computer");
+    let read = crate::remote_providers::handle_value(
+        Some(&runtime),
+        Some(&subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        &serde_json::json!({"method":crate::REMOTE_PROVIDERS_READ_OPERATION,"params":{}}),
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Response(read) = read else {
+        panic!("read refused")
+    };
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&read).unwrap(),
+        renamed,
+        "read and watch share the revision"
+    );
+    session
+        .shared
+        .active_peers
+        .lock()
+        .unwrap()
+        .insert(harness.peer_public.fingerprint(), (0, 1000));
+    assert!(
+        timeout(Duration::from_millis(60), rx.recv()).await.is_err(),
+        "reachability alone must not emit"
+    );
+    stop.cancel();
+    assert!(matches!(
+        task.await.unwrap(),
+        subc_client_rs::HandlerOutcome::Streamed
+    ));
+    link.teardown_providers().await;
+    harness.cleanup();
+}

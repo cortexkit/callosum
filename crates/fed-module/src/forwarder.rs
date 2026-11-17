@@ -110,6 +110,8 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     PEER_KEYS_READ_OPERATION,
     crate::PAIRED_DEVICES_READ_OPERATION,
     crate::PAIRED_DEVICES_WATCH_OPERATION,
+    crate::REMOTE_PROVIDERS_READ_OPERATION,
+    crate::REMOTE_PROVIDERS_WATCH_OPERATION,
 ];
 
 /// Health-report key of the Busy gauge this module declares in its manifest.
