@@ -4,9 +4,12 @@
 //! add candidates or tombstone a peer, but a control-plane failure must not
 //! touch the data-plane SessionDriver or its staleness reaper.
 
+#[cfg(test)]
+use std::fs;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fmt, fs,
+    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     sync::{Arc, LazyLock},
@@ -4519,109 +4522,21 @@ fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Contro
     ControlError::Protocol(format!("websocket connect: {error}"))
 }
 
-enum CredentialFileError {
-    NotFound(String),
-    Invalid(String),
-}
+pub use crate::secret_source::files::{load_credential, update_credential, write_credential};
+use crate::secret_source::files::{load_credential_file, CredentialFileError};
 
-impl CredentialFileError {
-    fn into_string(self) -> String {
-        match self {
-            Self::NotFound(message) | Self::Invalid(message) => message,
-        }
-    }
-}
-
-fn load_credential_file(path: &Path) -> Result<RendezvousCredential, CredentialFileError> {
-    match fs::metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(CredentialFileError::NotFound(format!(
-                "could not stat rendezvous token '{}': {error}",
-                path.display()
-            )));
-        }
-        Err(error) => {
-            return Err(CredentialFileError::Invalid(format!(
-                "could not stat rendezvous token '{}': {error}",
-                path.display()
-            )));
-        }
-    }
-    check_secret_file_permissions(path).map_err(CredentialFileError::Invalid)?;
-    let raw = fs::read_to_string(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            CredentialFileError::NotFound(format!(
-                "could not read rendezvous token '{}': {error}",
-                path.display()
-            ))
-        } else {
-            CredentialFileError::Invalid(format!(
-                "could not read rendezvous token '{}': {error}",
-                path.display()
-            ))
-        }
-    })?;
-    parse_credential_file(path, &raw).map_err(CredentialFileError::Invalid)
-}
-
-fn parse_credential_file(path: &Path, raw: &str) -> Result<RendezvousCredential, String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed).map_err(|e| {
-            format!(
-                "rendezvous credential '{}' is invalid JSON: {e}",
-                path.display()
-            )
-        })
-    } else {
-        Err(format!(
-            "rendezvous token '{}' is missing account_signing_key; rerun ck callosum login",
-            path.display()
-        ))
-    }
-}
-
-pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
-    #[cfg(test)]
-    record_credential_load_thread(path);
-    load_credential_file(path).map_err(CredentialFileError::into_string)
-}
-
-/// Load the credential on the blocking pool. The load stats, permission-checks,
-/// reads and parses a file, so on an async worker a slow disk would also stall
-/// every other task scheduled there, including control-session heartbeats.
+/// Keep disk reads off the async worker while legacy consumers are converted.
 async fn load_credential_off_worker(path: &Path) -> Result<RendezvousCredential, String> {
     let path = path.to_path_buf();
     blocking_control_unit(move || load_credential(&path))
         .await
         .map_err(|error| error.to_string())?
 }
-
-/// Which thread each credential load ran on, keyed by path, so a test can tell
-/// whether a load ran on the async worker that awaited it.
 #[cfg(test)]
-static CREDENTIAL_LOAD_THREADS: std::sync::Mutex<Vec<(std::path::PathBuf, std::thread::ThreadId)>> =
-    std::sync::Mutex::new(Vec::new());
-
+use crate::secret_source::files::{credential_load_threads, write_credential_locked_with};
 #[cfg(test)]
-fn record_credential_load_thread(path: &Path) {
-    CREDENTIAL_LOAD_THREADS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push((path.to_path_buf(), std::thread::current().id()));
-}
-
-#[cfg(test)]
-fn credential_load_threads(path: &Path) -> Vec<std::thread::ThreadId> {
-    CREDENTIAL_LOAD_THREADS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .filter(|(loaded, _)| loaded == path)
-        .map(|(_, thread)| *thread)
-        .collect()
-}
+#[path = "rdv_control_shared_helpers_tests.rs"]
+mod shared_helpers_tests;
 
 pub(crate) fn selected_qr_credential_binding(path: &Path) -> Result<Option<String>, String> {
     match load_credential_file(path) {
@@ -4680,123 +4595,6 @@ pub fn account_pin_from_credential_file(path: &Path) -> Result<Option<serde_json
     Ok(Some(
         serde_json::json!({"account_id": account_id, "account_signing_key": credential.account_signing_key}),
     ))
-}
-
-pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
-    let _writer = credential_writer(path)?;
-    write_credential_locked(path, credential)
-}
-
-/// Mutate the latest credential rather than publishing a session's stale copy.
-/// The stable sidecar lock also serializes daemon renewal with operator writes
-/// across processes; locking the credential inode would not survive rename.
-pub fn update_credential<F>(path: &Path, update: F) -> Result<(), String>
-where
-    F: FnOnce(&mut RendezvousCredential) -> Result<(), String>,
-{
-    let _writer = credential_writer(path)?;
-    let mut current = load_credential(path)?;
-    update(&mut current)?;
-    write_credential_locked(path, &current)
-}
-
-fn credential_writer(path: &Path) -> Result<fs::File, String> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).map_err(|e| format!("credential directory: {e}"))?;
-    }
-    let mut name = path.as_os_str().to_os_string();
-    name.push(".lock");
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(name)
-        .map_err(|e| format!("credential writer lock: {e}"))?;
-    file.lock()
-        .map_err(|e| format!("credential writer lock: {e}"))?;
-    Ok(file)
-}
-
-fn write_credential_locked(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
-    write_credential_locked_with(path, credential, protect_credential_file)
-}
-
-#[cfg(test)]
-#[path = "rdv_control_shared_helpers_tests.rs"]
-mod shared_helpers_tests;
-
-fn write_credential_locked_with(
-    path: &Path,
-    credential: &RendezvousCredential,
-    protect: impl FnOnce(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let rendered = serde_json::to_vec_pretty(credential)
-        .map_err(|e| format!("rendezvous credential serialization failed: {e}"))?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create '{}': {e}", parent.display()))?;
-        }
-    }
-    use fed_core::atomic_file::{AtomicFile, FileMode};
-
-    let mut staged = AtomicFile::new(path, FileMode::OwnerOnly).map_err(|e| {
-        format!(
-            "could not create temporary credential for '{}': {e}",
-            path.display()
-        )
-    })?;
-    let temp = staged.temporary_path().to_owned();
-    protect(&temp)?;
-    staged
-        .write_all(&rendered)
-        .map_err(|e| format!("could not write '{}': {e}", temp.display()))?;
-    staged.publish(false).map_err(|e| {
-        format!(
-            "could not replace '{}' with '{}': {e}",
-            path.display(),
-            temp.display()
-        )
-    })
-}
-
-fn check_secret_file_permissions(path: &Path) -> Result<(), String> {
-    #[cfg(not(any(unix, windows)))]
-    let _ = path;
-    #[cfg(windows)]
-    protect_credential_file(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let metadata = fs::metadata(path)
-            .map_err(|e| format!("could not stat rendezvous token '{}': {e}", path.display()))?;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode != 0o600 {
-            return Err(format!(
-                "rendezvous token '{}' must have 0600 permissions (found {mode:o})",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn protect_credential_file(path: &Path) -> Result<(), String> {
-    // Restrict the empty temporary file before writing bearer credentials.
-    // On Windows the same primitive repairs inherited ACLs before a read.
-    cortexkit_lease::protect_file(path).map_err(|e| {
-        format!(
-            "could not protect rendezvous token '{}': {e}",
-            path.display()
-        )
-    })
 }
 
 fn parse_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
