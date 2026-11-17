@@ -946,12 +946,27 @@ impl Profile {
         Self::parse_with_computer_peers(raw, own_public_key, |_| false)
     }
 
+    /// Validate first-setup configuration before this computer's identity is
+    /// available. Only the self-peer check is deferred; daemon startup must use
+    /// `parse` with its real public key before serving the configuration.
+    pub fn validate_configuration(raw: &str) -> Result<(), ProfileError> {
+        Self::parse_document(raw, None, |_| false).map(|_| ())
+    }
+
     /// Roster classes are local authority, never profile or hello claims. Unknown
     /// peers fail closed when assigned consumed operations other than the phone
     /// allowlist. Phone operations retain their separate live phone-only gate.
     pub fn parse_with_computer_peers(
         raw: &str,
         own_public_key: PublicKey,
+        is_computer: impl Fn(PublicKey) -> bool,
+    ) -> Result<Self, ProfileError> {
+        Self::parse_document(raw, Some(own_public_key), is_computer)
+    }
+
+    fn parse_document(
+        raw: &str,
+        own_public_key: Option<PublicKey>,
         is_computer: impl Fn(PublicKey) -> bool,
     ) -> Result<Self, ProfileError> {
         let doc = crate::strict_json::parse(raw.as_bytes())
@@ -1047,7 +1062,7 @@ impl Profile {
 
             let public_key = PublicKey::from_hex(&peer.public_key_hex)
                 .map_err(|e| fail(PeerErrorKind::Key(e.to_string())))?;
-            if public_key == own_public_key {
+            if Some(public_key) == own_public_key {
                 return Err(fail(PeerErrorKind::SelfPeering));
             }
             if !seen_keys.insert(public_key) {
@@ -2410,6 +2425,39 @@ mod tests {
             result,
             Err(ProfileError::Peer {
                 kind: PeerErrorKind::LegacyVerified,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn configuration_validation_defers_only_unknown_self_identity() {
+        let own = own_key();
+        let raw = minimal_profile_json(&own.to_hex());
+        Profile::validate_configuration(&raw).unwrap();
+        assert!(matches!(
+            Profile::parse(&raw, own),
+            Err(ProfileError::Peer {
+                kind: PeerErrorKind::SelfPeering,
+                ..
+            })
+        ));
+        let mut document: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        document["peers"][0]["public_key_hex"] = serde_json::json!("not-hex");
+        assert!(matches!(
+            Profile::validate_configuration(&document.to_string()),
+            Err(ProfileError::Peer {
+                kind: PeerErrorKind::Key(_),
+                ..
+            })
+        ));
+        let mut document: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let duplicate = document["peers"][0].clone();
+        document["peers"].as_array_mut().unwrap().push(duplicate);
+        assert!(matches!(
+            Profile::validate_configuration(&document.to_string()),
+            Err(ProfileError::Peer {
+                kind: PeerErrorKind::DuplicateKey,
                 ..
             })
         ));

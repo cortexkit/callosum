@@ -938,9 +938,22 @@ fn machine(temp: &TempDir, name: &str, id: Option<&str>) -> Machine {
     }
     let key_path = root.join("device.key");
     run_ok(&data_home, &["keygen", key_path.to_str().unwrap()]);
-    let public_key = DeviceKeypair::load(&key_path).unwrap().public();
+    let identity = DeviceKeypair::load(&key_path).unwrap();
+    let public_key = identity.public();
+    let store = migrated_store(&root);
+    FedStore::open(&StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: store.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap()
+    .record_public_key(public_key, identity.cloud_signing_public_hex())
+    .unwrap();
     Machine {
-        store: migrated_store(&root),
+        store,
         profile: root.join("profile.json"),
         data_home,
         public_key,

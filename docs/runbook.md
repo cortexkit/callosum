@@ -84,22 +84,20 @@ path. The public identity must first have been recorded by the daemon.
 `ck callosum` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
 
-**Bootstrap the daemon before using public-key/profile commands.** On each
-computer, create a minimal profile manually, using that computer's absolute
-identity-key path, for example:
-
-```json
-{
-  "device_key_path": "/absolute/path/to/device.key",
-  "listen_addr": "0.0.0.0:7841",
-  "peers": []
-}
-```
+**First setup is `keygen`, then `add-peer --device-key`, then start the daemon.**
+`keygen` prints the public key and fingerprint, so computers can exchange public
+keys before any daemon or store exists. Creating a new profile with `add-peer`
+only writes configuration: `--device-key` records a path without opening the
+private file or requiring a store. All configuration checks run except the
+self-peer check, which needs this computer's identity. Daemon startup performs
+that check with the actual public key and refuses a profile that peers with itself.
 
 Configure managed storage and `FED_PROFILE` as in §4, then start the supervised
-daemon once. It records the X25519 and public Ed25519 identity halves in its
-store. `fingerprint`, `add-peer`, `expose`, `peer set-profile`, `verify-code`,
-pairing and roster profile lookups use that public state, never the key file.
+daemon. It records the X25519 and public Ed25519 identity halves in its store.
+After startup, `fingerprint`, existing-profile edits (`add-peer`, `expose`,
+`peer set-profile`), `verify-code`, pairing and roster profile lookups use that
+public state, never the key file. `key upgrade`, when needed for an old identity,
+also remains an offline first-setup command and needs no store.
 For a non-default store, pass `--store` where supported or set `FED_STORE_PATH`
 to the daemon's managed `store.db`; the CLI does not create or migrate it.
 
@@ -150,29 +148,31 @@ machine id; use the explicit v2 ceremony below when that binding is needed.
 
 ### Pair a manually configured peer (existing `--peer` form)
 
-1. Bootstrap the serving daemon with its serving profile as above, then add the
-   laptop. The serving profile listens on `0.0.0.0:7841`.
+1. Create the serving profile before starting the daemon. The first `add-peer`
+   on a missing profile needs `--device-key` and no store. Without `--address`,
+   this profile listens on `0.0.0.0:7841`.
 
 ```sh
 ck callosum add-peer /etc/fed/serving-profile.json \
+  --device-key /etc/fed/device.key \
   --name laptop \
   --pubkey <laptop public_key_hex>
 ```
 
-2. Bootstrap the dialing computer with its own origin profile, then add the
-   serving computer. Supplying `--address` makes this profile dial that side.
+2. Create the origin profile on the dialing computer. Supplying `--address`
+   makes this profile dial the serving side.
 
 ```sh
 ck callosum add-peer ~/.config/fed/origin-profile.json \
+  --device-key ~/.config/fed/device.key \
   --name box \
   --pubkey <box public_key_hex> \
   --address <box public IPv4>:7841
 ```
 
-After a daemon has recorded this computer's public identity, `add-peer` can also
-create another profile with `--device-key <path>`. That flag only records profile
-configuration; it never reads the private file. A new profile without `--address`
-gets the default listening address.
+Start the supervised daemon on each computer with its new profile before the
+verification/confirmation steps below. Existing-profile edits keep the strict
+self-peer check and require the daemon-recorded public identity.
 
 3. Compare the verification code out of band on BOTH machines. The two commands
    must print the same 6×5-digit code.

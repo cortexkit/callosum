@@ -277,7 +277,6 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
                 ),
             )
         })?;
-        let own_public_key = load_own_public_key(store.clone())?;
         let device_key_path = std::path::absolute(&device_key_path).map_err(|error| {
             CliError::new(
                 EXIT_FAILURE,
@@ -296,7 +295,9 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
         }
         let peers = peers_array_mut(&mut document)?;
         peers.push(new_peer_value(&name, public_key, address.as_deref())?);
-        write_validated_profile_at_store(profile_path, &document, own_public_key, store)
+        write_profile_with_validation(profile_path, &document, |raw| {
+            Profile::validate_configuration(raw).map_err(|error| error.to_string())
+        })
     }
 }
 
@@ -1664,10 +1665,20 @@ fn write_validated_profile_at_store(
     own_public_key: PublicKey,
     store: Option<PathBuf>,
 ) -> Result<(), CliError> {
+    write_profile_with_validation(path, document, |raw| {
+        parse_profile_at_store(raw, own_public_key, store).map(|_| ())
+    })
+}
+
+fn write_profile_with_validation(
+    path: &Path,
+    document: &Value,
+    validate: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), CliError> {
     let rendered = serde_json::to_string_pretty(document)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("profile serialization failed: {e}")))?
         + "\n";
-    parse_profile_at_store(&rendered, own_public_key, store).map_err(|e| {
+    validate(&rendered).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!(
@@ -2220,6 +2231,120 @@ mod tests {
         store
             .record_public_key(identity.public(), identity.cloud_signing_public_hex())
             .unwrap();
+    }
+
+    #[test]
+    fn add_peer_first_setup_creates_configuration_without_identity_or_store() {
+        let root = std::env::temp_dir().join(format!("cli-first-setup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let missing_store = root.join("not-yet-created.db");
+        let missing_key = root.join("identity-not-opened.json");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        for (name, address) in [("listener", None), ("origin", Some("127.0.0.1:7841"))] {
+            let profile = root.join(format!("{name}.json"));
+            let mut args = vec![
+                profile.clone().into_os_string(),
+                "--device-key".into(),
+                missing_key.clone().into_os_string(),
+                "--name".into(),
+                "peer".into(),
+                "--pubkey".into(),
+                peer.to_hex().into(),
+                "--store".into(),
+                missing_store.clone().into_os_string(),
+            ];
+            if let Some(address) = address {
+                args.extend(["--address".into(), address.into()]);
+            }
+            cmd_add_peer(&args).unwrap();
+            let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
+            assert_eq!(
+                document["device_key_path"],
+                std::path::absolute(&missing_key)
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_ref()
+            );
+            assert_eq!(document["peers"][0]["name"], "peer");
+            assert_eq!(document["peers"][0]["public_key_hex"], peer.to_hex());
+            if address.is_none() {
+                assert_eq!(document["listen_addr"], DEFAULT_LISTEN_ADDR);
+            }
+            assert!(
+                !missing_store.exists(),
+                "configuration creation must not create a store"
+            );
+            assert!(
+                !missing_key.exists(),
+                "configuration creation must not open an identity backend"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_setup_self_peer_is_refused_by_strict_daemon_startup_validation() {
+        let root =
+            std::env::temp_dir().join(format!("cli-bootstrap-self-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let profile = root.join("profile.json");
+        let identity = DeviceKeypair::generate().unwrap();
+        cmd_add_peer(&[
+            profile.clone().into_os_string(),
+            "--device-key".into(),
+            root.join("identity.json").into_os_string(),
+            "--name".into(),
+            "self".into(),
+            "--pubkey".into(),
+            identity.public().to_hex().into(),
+            "--store".into(),
+            root.join("missing.db").into_os_string(),
+        ])
+        .unwrap();
+        let raw = fs::read_to_string(&profile).unwrap();
+        for error in [
+            Profile::parse(&raw, identity.public()).unwrap_err(),
+            Profile::parse_with_computer_peers(&raw, identity.public(), |_| true).unwrap_err(),
+        ] {
+            assert!(
+                error
+                    .to_string()
+                    .contains("public key equals this device's own key"),
+                "{error}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn first_setup_configuration_still_refuses_invalid_peer_keys() {
+        let root =
+            std::env::temp_dir().join(format!("cli-bootstrap-invalid-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let profile = root.join("profile.json");
+        let error = cmd_add_peer(&[
+            profile.clone().into_os_string(),
+            "--device-key".into(),
+            root.join("identity.json").into_os_string(),
+            "--name".into(),
+            "peer".into(),
+            "--pubkey".into(),
+            "not-a-public-key".into(),
+            "--store".into(),
+            root.join("missing.db").into_os_string(),
+        ])
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("peer public key must be a real X25519 public key"),
+            "{error}"
+        );
+        assert!(
+            !profile.exists(),
+            "invalid configuration must never be published"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

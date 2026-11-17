@@ -46,7 +46,10 @@ impl Fixture {
             "peers": [{"name":"peer", "public_key_hex":peer.to_hex(), "bind_identity":{"project_root":root,"session":"s"}}]
         })).unwrap()).unwrap();
         let store = root.join("store.db");
-        drop(FedStore::open(&descriptor(&store)).unwrap());
+        FedStore::open(&descriptor(&store))
+            .unwrap()
+            .record_public_key(key.public(), key.cloud_signing_public_hex())
+            .unwrap();
         Self {
             root,
             profile,
@@ -183,7 +186,11 @@ fn backfill_existing_class_requires_repair() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("device_class already set to phone"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("device_class already set to phone"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(f.class().as_deref(), Some("phone"));
 }
 #[test]
@@ -203,7 +210,11 @@ fn backfill_requires_confirmation_answer() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("requires confirmation answer 'yes'"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("requires confirmation answer 'yes'"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains(&f.peer.fingerprint()));
     assert_eq!(f.class(), None);
     let mut child = f
