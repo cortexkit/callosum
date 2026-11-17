@@ -1810,6 +1810,12 @@
             vec![FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, on_behalf, deferred]
         );
         assert_eq!(with(&[deferred]), Vec::<&str>::new());
+        // A negotiated leaf bridge is listed, so the hello line shows it.
+        let leaf_bridge = fed_core::session::FEATURE_LEAF_BRIDGE_V1;
+        assert_eq!(
+            with(&[FEATURE_MGMT_V1, leaf_bridge]),
+            vec![FEATURE_MGMT_V1, leaf_bridge]
+        );
     }
     #[cfg(test)]
     #[test]

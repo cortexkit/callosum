@@ -147,6 +147,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_deferred() {
         features.push(fed_core::session::FEATURE_DEFERRED_V1);
     }
+    if negotiated.peer_supports_leaf_bridge() {
+        features.push(fed_core::session::FEATURE_LEAF_BRIDGE_V1);
+    }
     features
 }
 
