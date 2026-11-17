@@ -265,7 +265,7 @@ authority. A NULL class on a legacy row is stamped `fed-unknown:`.
 ### Enable a sharing switch
 
 Computer pairing and re-pairing turn on `claustrum/vault` automatically, with no
-separate Touch ID prompt. An upgrade enables it once for already-paired verified
+separate user-presence prompt. An upgrade enables it once for already-paired verified
 computers (including computers restored from a pre-67 trust backup). A later
 `off` survives restarts, trust restore and vault updates until the next re-pair.
 Phone, sim and unknown-class pairing, and later class edits, do not turn it on.
@@ -968,7 +968,7 @@ deploy preflight would refuse the next deploy.
 ## Dev peer provisioning errata (2026-07-25, live pair-today bring-up)
 
 Two version-drift traps in hand-authored dev profiles (both hit standing up
-the prod computer for the iOS companion; the e2e rigs author these correctly so
+the prod computer for the phone companion; the e2e rigs author these correctly so
 unit/integration coverage never surfaces them):
 
 1. `bind_identity` is REQUIRED on every peer entry since fed-wire §8.4
@@ -1185,8 +1185,8 @@ rebind it after a key change. That is a design cornerstone rather than a
 limitation to engineer around: an automatic rebind would be a system asserting
 something it cannot know.
 
-A device that regenerates its identity — an app reinstall clearing the iOS
-Keychain, a wiped store, a fresh keygen — becomes a **different peer**. Editing
+A device that regenerates its identity — for example, an app reinstall clearing
+the iOS Keychain, a wiped store, or a fresh keygen — becomes a **different peer**. Editing
 `public_key_hex` in the profile is necessary but not sufficient: the profile is
 not the trust authority, the `roster` table is, and the profile→roster migration
 is a one-shot that has already run. The daemon refuses the new key with:

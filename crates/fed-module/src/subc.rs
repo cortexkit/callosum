@@ -3320,7 +3320,7 @@ fn peer_route_permits_call(
     identity: &BindIdentity,
 ) -> bool {
     // The phone consent-key operations take the place of exposure with this
-    // caller rule: a phone session whose App Attest assertion verified.
+    // caller rule: a phone session whose release-build proof (App Attest on iOS) verified.
     if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
         return crate::consent_key::identity_admits(identity);
     }

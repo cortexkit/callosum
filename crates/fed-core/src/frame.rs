@@ -277,8 +277,8 @@ pub enum FedHeader {
         kind: ShareResultKind,
         never_ran: bool,
     },
-    /// The phone's optional App Attest assertion for this session (fed-wire
-    /// §3.6.1). `assertion` holds the decoded bytes, or `None` when the header
+    /// The phone's optional release-build proof (App Attest on iOS) for this
+    /// session (fed-wire §3.6.1). `assertion` holds the decoded bytes, or `None` when the header
     /// is malformed: a member other than `type` and `assertion`, an assertion
     /// that is not non-empty unpadded base64url, or a header over
     /// [`MAX_SESSION_ASSERTION_HEADER`]. A malformed one is ignored, never a

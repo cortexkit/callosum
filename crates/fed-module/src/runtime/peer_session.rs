@@ -516,7 +516,8 @@ pub(super) fn peer_bind_identity(
 
 /// The opener's release claim (fed-wire §3.6.1, subc-protocol
 /// `BindIdentity::build_class`): only a phone peer's stamped harness on a
-/// session whose own App Attest assertion verified stamps it. The flag belongs
+/// session whose own release-build proof (App Attest on iOS) verified stamps it.
+/// The flag belongs
 /// to that session alone (a new session starts unverified), and the class comes
 /// from the live roster entry through the stamped harness, so a
 /// reclassification away from phone stops stamping at once. Kept outside
@@ -1652,8 +1653,8 @@ impl PeerSession {
 
     /// What a sent snapshot depended on: the authority's catalog key, and
     /// whether this session is offered the phone consent-key operations.
-    /// The second part changes within a session when its App Attest
-    /// assertion verifies, so it is part of the deduplication key.
+    /// The second part changes within a session when its release-build
+    /// proof verifies, so it is part of the deduplication key.
     fn sent_catalog_key(
         &self,
         authority: &DispatchAuthoritySnapshot,

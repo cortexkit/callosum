@@ -318,7 +318,7 @@ fn confirmation_line(row: &QrWindow) -> String {
 }
 
 /// The operator's question for an attest-only window, which names the
-/// already-paired phone `key`. The Touch ID prompt shows it as is.
+/// already-paired phone `key`. The user-presence prompt shows it as is.
 pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
     let fingerprint = key.fingerprint();
     format!(

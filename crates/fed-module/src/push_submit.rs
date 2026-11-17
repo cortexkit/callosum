@@ -20,7 +20,8 @@ const SEALED_PAYLOAD_V2_KEY_ID_BYTES: usize = 8;
 /// layout and forwards the frame unchanged; it never opens it.
 const SEALED_PAYLOAD_V2_MIN_BYTES: usize = 1 + SEALED_PAYLOAD_V2_KEY_ID_BYTES + 1;
 const COLLAPSE_ID_MAX_BYTES: usize = 64;
-/// Every push kind the hosted worker builds an APNs payload for. The set is
+/// Every push kind the hosted worker builds a payload for the phone's push
+/// service. The set is
 /// closed because the worker, not the producer, writes each kind's alert text;
 /// a new kind ships here only after the worker knows it (docs/push-wire.md
 /// §4.3a). `retraction` and `resolved` are silent; the rest alert. New kinds go

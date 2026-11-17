@@ -1076,7 +1076,7 @@ runs the ladder atomically with the mutation it admits.
 
 **Optional per device, and a device that never sends one is conforming.**
 Publication is what makes a device DIALLABLE; a client that only ever dials has
-nothing to publish and correctly publishes nothing. The iOS client is exactly
+nothing to publish and correctly publishes nothing. The phone client is exactly
 that and sends no `candidate_update` at all — its address changes with every
 network it joins, it is unreachable from outside its NAT, and on cellular it has
 no useful LAN address, so a published value would be stale within hours and

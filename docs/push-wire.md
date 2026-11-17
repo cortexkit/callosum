@@ -53,7 +53,7 @@ so nothing in it is checkable at this surface.
 A device holding an unanswered question should learn about it without polling.
 That is the whole feature.
 
-**It matters more than it looks, because of who consumes it.** The iOS client is
+**It matters more than it looks, because of who consumes it.** The phone client is
 a deliberately lazy peer: it has no standing control connection, and on a home
 network it connects to its daemon directly and opens no cloud connection at all.
 So this endpoint is not an accelerant on an existing channel the way it would be
@@ -469,6 +469,7 @@ depend on the conditional half.
 ## 4. Submit
 
 Daemon-authenticated, rate-limited, size-capped. The payload is opaque.
+Only iOS delivery (APNs) exists today; Android delivery (FCM) is to come.
 
 ### 4.1 Size
 
@@ -804,7 +805,7 @@ the fixed string `Alfonso`. The body is fixed:
 
 `notice` carries one user notice and `notice_summary` the hourly attention
 summary. Their real title and text travel only inside the sealed payload, for the
-phone to show after opening it; the fixed body above is what APNs displays when
+phone to show after opening it; the fixed body above is what the phone's push service displays when
 the phone cannot open the payload. Both accept either interruption level.
 
 Alert JSON is `{"aps":{"alert":{"title":"Alfonso","body":"<fixed body>"},...}}`.
@@ -1063,7 +1064,7 @@ design.
 
 ### 7.1 The seal authenticates nothing at v1, and what that costs
 
-**Anyone holding a device's PUBLIC sealing key and an APNs route can mint a
+**Anyone holding a device's PUBLIC sealing key and a route to the phone's push service can mint a
 blob that opens cleanly on that device.** The seal is ephemeral-sender HPKE
 (`OpModeS::Base`), which gives confidentiality and integrity of the ciphertext
 but says NOTHING about who wrote it.
@@ -1344,7 +1345,7 @@ as away after restart and discarded on revocation or a catalog protocol violatio
 
 `release_build` is `true` only while the device's current session has proved a
 release build: its first frame after `hello` was a `session_assertion` (fed-wire
-§3.6.1) that verified against the App Attest key recorded for a `phone` row at
+§3.6.1) that verified against the App Attest key recorded for an iOS `phone` row at
 pairing, and the advanced assertion counter was stored durably before the
 session was marked. It is `false` for every other device and session: no
 recorded key, a class other than `phone`, no assertion or one that was not the
@@ -1392,7 +1393,7 @@ and `ckbus/hub` in the same store transaction as its verified roster grant.
 For ck-bus federation, computer pairing turns on hub sign-up automatically,
 but not access to other hub operations: approval is limited to
 `ckbus.hub_leaf_issue`. Pairing already carries the operator's approval,
-so these defaults need no separate Touch ID confirmation. Phone, simulator and
+so these defaults need no separate user-presence confirmation. Phone, simulator and
 unknown-class pairing do not enable them, nor does a later class edit. No other
 sharing switch is enabled by pairing. The operator, through the `ck` command or
 the desktop app (the daemon's direct caller), can also enable a module-owned
@@ -1996,7 +1997,7 @@ caller. A local call to either answers `fed_bad_request`, as an unknown method d
 
 | Operation | Local callers | Federation |
 | --- | --- | --- |
-| `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's App Attest assertion verified, without an exposure entry (fed-wire.md §8.3) |
+| `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's release-build proof (App Attest on iOS) verified, without an exposure entry (fed-wire.md §8.3) |
 | `callosum.consent_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_register` |
 
 Both consent-key operations include `computer` (this computer's static public

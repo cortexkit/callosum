@@ -1570,7 +1570,7 @@ impl RendezvousRuntime {
                 "away_since_ms": live["away_since_ms"],
                 "subscriptions_live": live["subscriptions_live"].as_u64().unwrap_or(0),
                 // True only while this device's current session proved a
-                // release build with an App Attest assertion (fed-wire §3.6.1).
+                // release build with a release-build proof (App Attest on iOS; fed-wire §3.6.1).
                 "release_build": self.shared.health.release_build_verified(key),
                 "shares": self.shared.sharing.available(&self.shared.store, key, entry.device_class)?,
             });

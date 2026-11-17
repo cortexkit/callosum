@@ -2,10 +2,10 @@
 //! callosum runs on it before it tells the daemon a person approved.
 //!
 //! The daemon's `consent/v1` reply carries only `approved` or `declined`, so
-//! callosum alone vouches that a paired production phone and a fresh Face ID
-//! or passcode stood behind an approval. Cingulate carries the phone's
-//! statement bytes and signature unchanged and checks neither; everything is
-//! checked here.
+//! callosum alone vouches that a paired production phone and a fresh user-presence
+//! check (biometric or device passcode) stood behind an approval. Cingulate
+//! carries the phone's statement bytes and signature unchanged and checks
+//! neither; everything is checked here.
 //!
 //! The statement is RFC 8785 (JCS) canonical JSON with exactly these members,
 //! every value a JSON string:

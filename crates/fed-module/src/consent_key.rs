@@ -6,10 +6,10 @@
 //! management operations a peer reaches without an entry in its exposure: the
 //! forwarder admits exactly [`PHONE_CONSENT_KEY_OPERATIONS`] on module
 //! `callosum` in place of the exposure check, and only from a current roster
-//! phone whose current session's App Attest assertion verified (the session's
-//! bind identity carries `build_class: production`). Every other peer,
+//! phone whose current session's release-build proof (App Attest on iOS) verified
+//! (the session's bind identity carries `build_class: production`). Every other peer,
 //! including a simulator paired as a phone and a phone session without a
-//! verified assertion, gets the refusal an unexposed operation gets. Both
+//! verified proof, gets the refusal an unexposed operation gets. Both
 //! operations are served here, in callosum, and never forwarded to the daemon.
 //! Local callers never reach them: callosum's local management surface does
 //! not serve them.
@@ -54,7 +54,7 @@ pub fn is_mutating(name: &str) -> bool {
 
 /// The caller rule, read from the bind identity callosum stamps for the peer's
 /// current session: a `fed-phone:` harness (the live roster class is phone)
-/// and `build_class: production` (this session's App Attest assertion
+/// and `build_class: production` (this session's release-build proof
 /// verified).
 pub fn identity_admits(identity: &subc_protocol::BindIdentity) -> bool {
     identity.harness.starts_with("fed-phone:")

@@ -1,5 +1,6 @@
 //! Offline Apple App Attest verification. Receipts and local-clock expiry checks
 //! are deliberately outside this verifier; callers decide how to use the proof.
+//! This is the iOS release-build proof verifier; there is no Android path yet.
 
 use ciborium::value::Value;
 use der::{

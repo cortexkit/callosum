@@ -1,7 +1,7 @@
 //! Phone config-approval keys (`consent_keys`).
 //!
 //! A phone that may approve this computer's settings changes registers the
-//! P-256 public key its Secure Enclave signs those approvals with. The key
+//! P-256 public key its hardware key store signs those approvals with. The key
 //! belongs to one pairing of the phone: the row is keyed by the peer's static
 //! key and the pairing id (`<store incarnation>:<ceremony counter>`), and the
 //! unpair, re-pair and roster-retirement transactions delete it together with
