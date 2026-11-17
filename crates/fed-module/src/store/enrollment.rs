@@ -157,7 +157,7 @@ pub fn enrollment_cli_account_binding(path: &Path) -> Result<Option<String>, Sto
 }
 
 /// The pin and account id are public state; a token renewal does not change
-/// this binding, and QR polling never opens the token backend.
+/// this binding, and QR polling never opens the device-token storage.
 pub(super) fn account_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     let (Some(account), Some(pin)) = (
         read_field(conn, "account_id")?,
