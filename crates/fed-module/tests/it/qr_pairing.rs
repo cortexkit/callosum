@@ -7,9 +7,8 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     pairing::{confirmation_words, derive_psk, granted_frame, PAIRING_PATTERN},
 };
-use fed_module::{
-    rdv_control::{decode_device_token_account_id, load_credential},
-    store::{qr_cli_confirm, qr_cli_open, RdvPairingConfirmationOutcome},
+use fed_module::store::{
+    enrollment_cli_account_binding, qr_cli_confirm, qr_cli_open, RdvPairingConfirmationOutcome,
 };
 use serde_json::json;
 use std::{
@@ -70,16 +69,9 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
     let phone =
         PublicKey::from_hex("8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f")
             .unwrap();
-    let cred = load_credential(&credential).unwrap();
-    let binding = blake3::hash(
-        &serde_json::to_vec(&(
-            decode_device_token_account_id(&cred.device_token).unwrap(),
-            &cred.account_signing_key,
-        ))
-        .unwrap(),
-    )
-    .to_hex()
-    .to_string();
+    let binding = enrollment_cli_account_binding(&store)
+        .unwrap()
+        .expect("daemon imported the public account binding");
     // Seed the projection that verified registry ingress commits, not a live
     // rendezvous server: this rig tests the daemon's actual TCP admission path.
     let mut conn = rusqlite::Connection::open(&store).unwrap();
@@ -206,16 +198,9 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     let phone =
         PublicKey::from_hex("8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f")
             .unwrap();
-    let cred = load_credential(&credential).unwrap();
-    let binding = blake3::hash(
-        &serde_json::to_vec(&(
-            decode_device_token_account_id(&cred.device_token).unwrap(),
-            &cred.account_signing_key,
-        ))
-        .unwrap(),
-    )
-    .to_hex()
-    .to_string();
+    let binding = enrollment_cli_account_binding(&store)
+        .unwrap()
+        .expect("daemon imported the public account binding");
     let conn = rusqlite::Connection::open(&store).unwrap();
     conn.execute("INSERT INTO qr_account_snapshot VALUES (1,?1)", [binding])
         .unwrap();

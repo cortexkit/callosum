@@ -189,7 +189,7 @@ operators resolve the mismatch.
 4. After the humans compare matching codes, open a pairing ceremony on each
    machine before confirming. Every confirmation is bound to the enrollment ID
    and roster version captured by that ceremony; a raced re-enrollment makes the
-   confirmation stale instead of restoring trust to the replacement lineage.
+   confirmation stale instead of restoring trust to the replacement enrollment.
    Typed `pair <profile>` requires `--store` or `FED_STORE_PATH` for its ceremony.
    Set `FED_STORE_PATH` to the managed store on each computer before the examples
    below; public-only lookups can otherwise use the daemon's usual data-home path.

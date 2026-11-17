@@ -45,7 +45,8 @@ fn hub_default_backfill_runs_once_and_only_for_verified_computers() {
     let later = DeviceKeypair::generate().unwrap().public();
     store.store.with_conn(|conn| {
         conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, 'local_verified', 1, '0', 'computer')", [later.to_hex()])?;
-        conn.execute_batch(MIGRATIONS.last().unwrap().statements)?;
+        // Rerun the hub-default backfill, not whichever migration is newest.
+        conn.execute_batch(MIGRATIONS.iter().find(|migration| migration.version == 71).unwrap().statements)?;
         let markers: i64 = conn.query_row("SELECT COUNT(*) FROM fed_migration_markers WHERE name = 'peer_sharing_hub_default_v1'", [], |row| row.get(0))?;
         assert_eq!(markers, 1);
         Ok(())

@@ -114,8 +114,9 @@ pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Resul
 }
 
 /// Mutate the latest credential rather than publishing a session's stale copy.
-/// The stable sidecar lock also serializes daemon renewal with operator writes
-/// across processes; locking the credential inode would not survive rename.
+/// A lock file kept separate from the credential serializes writes across
+/// processes: a lock on the credential file itself would not survive its atomic
+/// replacement by rename.
 #[cfg(any(test, feature = "fault-hooks"))]
 pub fn update_credential<F>(path: &Path, update: F) -> Result<(), String>
 where
@@ -214,7 +215,7 @@ pub(crate) fn check_secret_file_permissions(path: &Path) -> Result<(), String> {
 
 pub(crate) fn protect_credential_file(path: &Path) -> Result<(), String> {
     // Restrict the empty temporary file before writing bearer credentials.
-    // On Windows the same primitive repairs inherited ACLs before a read.
+    // On Windows the same primitive repairs inherited access-control lists before a read.
     cortexkit_lease::protect_file(path).map_err(|e| {
         format!(
             "could not protect rendezvous token '{}': {e}",
