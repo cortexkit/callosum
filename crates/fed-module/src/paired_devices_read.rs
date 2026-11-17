@@ -58,6 +58,24 @@ impl PairedTombstone {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct DeviceRemovedEvent {
+    pub(crate) fingerprint: String,
+    pub(crate) removal_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) box_id: Option<String>,
+}
+
+impl DeviceRemovedEvent {
+    pub(crate) fn new(tombstone: PairedTombstone, box_id: Option<String>) -> Self {
+        Self {
+            fingerprint: tombstone.fingerprint,
+            removal_id: tombstone.removal_id,
+            box_id,
+        }
+    }
+}
+
 /// The vault reads pairing identities; ck-bus reads only membership facts.
 pub async fn handle_value(
     runtime: Option<&Arc<RendezvousRuntime>>,

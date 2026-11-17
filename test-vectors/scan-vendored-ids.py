@@ -1058,12 +1058,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-removed-v1/README.md",
     },
     "test-vectors/device-removed-v1/SHA256SUMS": {
-        "sha256": "86214345b04e205756248d02c7dcea437f9ecc3e8ac1f09ebdf4473a5d81fecc",
+        "sha256": "e8e2d30f5d4c10ddd449a67a3db327145992851ae0f59e9ae8a866690dd80c91",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },
     "test-vectors/device-removed-v1/cases.json": {
         "sha256": "bc7662f66ccb01a0cb6f6782ced56c02c7f89061d7a3c9930f578863139e4917",
+        "source_repo": "callosum (production-generated device-removed-v1 vectors)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/device-removed-v1/box-id-README.md": {
+        "sha256": "9ba0fe998ca47bcfa052b20fb32403a174d4ca83daadde2f3021fa76f5c3af28",
+        "source_repo": "callosum (production-generated device-removed-v1 vectors)",
+        "source_path": "test-vectors/device-removed-v1/box-id-README.md",
+    },
+    "test-vectors/device-removed-v1/box-id-cases.json": {
+        "sha256": "1277db9c5ab72a0c0410f854bf8078aec9eb1b07a4949607d1e2788a81d4a04a",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },

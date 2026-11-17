@@ -1364,8 +1364,10 @@ impl FedStore {
                 // same final message id; non-selected history adds no noise.
                 if previous.as_ref() != Some(&event) {
                     outbox_inserted = tx.execute(
-                        "INSERT OR IGNORE INTO device_removed_outbox (fingerprint, removal_id) VALUES (?1, ?2)",
-                        rusqlite::params![event.fingerprint, event.removal_id],
+                        "INSERT OR IGNORE INTO device_removed_outbox (fingerprint, removal_id, box_id)
+                         VALUES (?1, ?2, (SELECT peer_machine_id FROM roster
+                             WHERE peer_pubkey_hex = ?3 AND device_class = 'computer'))",
+                        rusqlite::params![event.fingerprint, event.removal_id, record.x25519_pubkey_hex],
                     )? != 0;
                 }
             }
@@ -1379,16 +1381,19 @@ impl FedStore {
 
     pub(crate) fn device_removed_outbox(
         &self,
-    ) -> Result<Vec<crate::paired_devices_read::PairedTombstone>, StoreError> {
+    ) -> Result<Vec<crate::paired_devices_read::DeviceRemovedEvent>, StoreError> {
         self.store.with_conn(|conn| {
             let mut statement = conn.prepare(
-                "SELECT fingerprint, removal_id FROM device_removed_outbox ORDER BY fingerprint, removal_id LIMIT 64",
+                "SELECT fingerprint, removal_id, box_id FROM device_removed_outbox ORDER BY fingerprint, removal_id LIMIT 64",
             )?;
             let rows = statement.query_map([], |row| {
-                Ok(crate::paired_devices_read::PairedTombstone {
-                    fingerprint: row.get(0)?,
-                    removal_id: row.get(1)?,
-                })
+                Ok(crate::paired_devices_read::DeviceRemovedEvent::new(
+                    crate::paired_devices_read::PairedTombstone {
+                        fingerprint: row.get(0)?,
+                        removal_id: row.get(1)?,
+                    },
+                    row.get(2)?,
+                ))
             })?.collect();
             rows
         })
@@ -1396,7 +1401,7 @@ impl FedStore {
 
     pub(crate) fn device_removed_acked(
         &self,
-        event: &crate::paired_devices_read::PairedTombstone,
+        event: &crate::paired_devices_read::DeviceRemovedEvent,
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             tx.execute(

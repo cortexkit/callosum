@@ -1,14 +1,14 @@
 //! Account-removal facts are durable before the optional local bus is contacted.
 
 use super::RendezvousRuntime;
-use crate::{blocking::run_blocking, paired_devices_read::PairedTombstone, store::FedStore};
+use crate::{blocking::run_blocking, paired_devices_read::DeviceRemovedEvent, store::FedStore};
 use cortexkit_bus_client::{BusClient, BusClientOptions};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[async_trait::async_trait]
 pub(crate) trait RemovalPublisher: Send {
-    async fn publish(&mut self, event: &PairedTombstone) -> Result<(), String>;
+    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String>;
 }
 
 struct LocalBus {
@@ -16,7 +16,7 @@ struct LocalBus {
     bus: Option<BusClient>,
 }
 
-pub(crate) fn event_message(event: &PairedTombstone) -> (String, Vec<u8>) {
+pub(crate) fn event_message(event: &DeviceRemovedEvent) -> (String, Vec<u8>) {
     (
         format!("{}:{}", event.fingerprint, event.removal_id),
         serde_json::to_vec(event).expect("removal facts contain only strings"),
@@ -25,7 +25,7 @@ pub(crate) fn event_message(event: &PairedTombstone) -> (String, Vec<u8>) {
 
 #[async_trait::async_trait]
 impl RemovalPublisher for LocalBus {
-    async fn publish(&mut self, event: &PairedTombstone) -> Result<(), String> {
+    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             if self.bus.is_none() {
                 self.bus = Some(BusClient::connect(
