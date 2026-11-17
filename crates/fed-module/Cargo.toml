@@ -58,7 +58,7 @@ blake3 = { workspace = true }
 uuid = { workspace = true }
 hex = { workspace = true }
 # Config-change approvals from a phone: the phone signs an RFC 8785 (JCS)
-# canonical statement with a P-256 Secure Enclave key, and callosum checks
+# canonical statement with a hardware-backed P-256 key, and callosum checks
 # both the canonical bytes and the ECDSA signature. Both crates are already in
 # the lock (fed-core uses p256; the role-tool crates use serde_jcs).
 p256 = { workspace = true }

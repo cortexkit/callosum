@@ -341,7 +341,7 @@ impl ShareDisposition {
 
 /// Classify one attempt's answer. `newest_claim` says whether the attempt's
 /// claim is still the newest for its id when the answer is read; the caller
-/// checks it and acts under the same App Group lock (rule T).
+/// checks it and acts under the same shared-store lock (fed-wire §3.7, rule T).
 pub fn share_disposition(answer: ShareAnswer<'_>, newest_claim: bool) -> ShareDisposition {
     if !newest_claim {
         return ShareDisposition::Discarded;

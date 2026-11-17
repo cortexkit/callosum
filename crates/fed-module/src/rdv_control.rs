@@ -209,7 +209,7 @@ const REGISTRY_ROW_STALE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
 /// The relay candidate is minted by the rendezvous service itself, so a row
 /// carrying nothing else means the device contributed no addresses — there is
 /// no publication that could have expired, and the row is COMPLETE rather than
-/// degraded. The iOS client is exactly this by design: a mobile address changes
+/// degraded. The phone client is exactly this by design: a mobile address changes
 /// with every network, is unreachable outside its NAT, and is absent on
 /// cellular, so publishing one would store a value stale within hours and
 /// actionable by nobody.
@@ -2709,7 +2709,7 @@ where
     // reachability, only about absence. Below that age, empty means quiet.
     //
     // THIRD CASE, and the reason this warns rather than errors: a DIAL-ONLY
-    // client never publishes candidates at all. The iOS client sends no
+    // client never publishes candidates at all. The phone client sends no
     // candidate_update by design — a mobile device's address changes with every
     // network, is unreachable outside its NAT, and is absent on cellular — so
     // its row is COMPLETE at the one relay candidate the service mints. Such a

@@ -883,7 +883,7 @@ pub(crate) const LISTENER_SOURCE_HALF_OPEN_CAP: u32 = 5;
 /// How long an accepted connection may take to deliver its first 32 bytes
 /// (Noise msg1, or a reachability-probe preface) before it is closed
 /// unanswered. Dialers write msg1 as soon as their TCP connect completes
-/// (this crate's `initiate` in fed-core's transport; the iOS client within a
+/// (this crate's `initiate` in fed-core's transport; the phone client within a
 /// millisecond), so a legitimate first record arrives one network trip after
 /// accept. On a lossy cellular path a lost msg1 segment waits for TCP's
 /// retransmission timeout, which can approach a second; 3 s leaves room for
@@ -1796,7 +1796,8 @@ struct PeerSession {
     /// This session's final Noise handshake hash `h`, which the phone's
     /// session assertion is bound to (fed-wire §3.6.1).
     handshake_hash: [u8; 32],
-    /// Set only after this session's App Attest assertion verified and its
+    /// Set only after this session's release-build proof (App Attest on iOS)
+    /// verified and its
     /// counter was durably advanced. It belongs to this session alone: a new
     /// session starts with a fresh `false`, and health holds only a weak
     /// reference, so the mark ends when the session is dropped.

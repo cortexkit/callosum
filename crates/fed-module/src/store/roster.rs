@@ -1,6 +1,6 @@
 use super::*;
 
-/// Only a production App Attest proof can earn a build class.
+/// Only a production release-build proof (App Attest on iOS) can earn a build class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildClass {
     Production,
