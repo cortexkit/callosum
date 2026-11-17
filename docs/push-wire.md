@@ -1393,7 +1393,7 @@ and `ckbus/hub` in the same store transaction as its verified roster grant.
 For ck-bus federation, computer pairing turns on hub sign-up automatically,
 but not access to other hub operations: approval is limited to
 `ckbus.hub_leaf_issue`. Pairing already carries the operator's approval,
-so these defaults need no separate user-presence confirmation. Phone, simulator and
+so these defaults need no separate operator confirmation on the computer. Phone, simulator and
 unknown-class pairing do not enable them, nor does a later class edit. No other
 sharing switch is enabled by pairing. The operator, through the `ck` command or
 the desktop app (the daemon's direct caller), can also enable a module-owned

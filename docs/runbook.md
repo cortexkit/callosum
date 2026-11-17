@@ -265,7 +265,7 @@ authority. A NULL class on a legacy row is stamped `fed-unknown:`.
 ### Enable a sharing switch
 
 Computer pairing and re-pairing turn on `claustrum/vault` automatically, with no
-separate user-presence prompt. An upgrade enables it once for already-paired verified
+separate operator confirmation prompt. An upgrade enables it once for already-paired verified
 computers (including computers restored from a pre-67 trust backup). A later
 `off` survives restarts, trust restore and vault updates until the next re-pair.
 Phone, sim and unknown-class pairing, and later class edits, do not turn it on.
