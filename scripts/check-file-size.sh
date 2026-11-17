@@ -10,12 +10,7 @@ import subprocess
 import sys
 
 # Keep ceilings at the current count; lower them when an exception shrinks.
-EXCEPTIONS = {
-    "crates/fed-core/src/session.rs": (
-        8340,
-        "Noise session driver; split by area (hello, record pump, close) when next changed",
-    ),
-}
+EXCEPTIONS = {}
 
 if sys.argv[1:] not in ([], ["--counts"]):
     sys.exit("usage: scripts/check-file-size.sh [--counts]")
@@ -24,6 +19,50 @@ show_counts = sys.argv[1:] == ["--counts"]
 cfg_test = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*$")
 module = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
 generated = re.compile(r"^\s*//\s*(?:@generated\b|(?:automatically |auto-)?generated\b)", re.I)
+raw_string = re.compile(r'(?:br|r)(#*)"')
+char_literal = re.compile(r"'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n]))'")
+
+
+def code_braces(source):
+    """Yield structural braces, ignoring Rust comments and literal contents."""
+    i = 0
+    while i < len(source):
+        if source.startswith("//", i):
+            end = source.find("\n", i + 2)
+            i = len(source) if end == -1 else end + 1
+        elif source.startswith("/*", i):
+            depth = 1
+            i += 2
+            while i < len(source) and depth:
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+        elif source[i] in "br" and (match := raw_string.match(source, i)):
+            delimiter = '"' + match[1]
+            end = source.find(delimiter, match.end())
+            i = len(source) if end == -1 else end + len(delimiter)
+        elif source[i] == '"':
+            i += 1
+            while i < len(source):
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+        elif source[i] == "'" and (match := char_literal.match(source, i)):
+            # A lifetime has no closing quote; leave its following brace structural.
+            i = match.end()
+        else:
+            if source[i] in "{}":
+                yield i, source[i]
+            i += 1
 
 
 def production_lines(lines):
@@ -33,12 +72,14 @@ def production_lines(lines):
         if cfg_test.match(lines[i]) and i + 1 < len(lines) and module.match(lines[i + 1]):
             i += 1
             depth = 0
-            while i < len(lines):
-                # Braces in strings or comments are rare; they are counted as braces too.
-                depth += lines[i].count("{") - lines[i].count("}")
-                i += 1
-                if depth <= 0:
+            source = "\n".join(lines[i:])
+            for offset, brace in code_braces(source):
+                depth += 1 if brace == "{" else -1
+                if depth == 0:
+                    i += source.count("\n", 0, offset) + 1
                     break
+            else:
+                i = len(lines)
         else:
             count += 1
             i += 1
