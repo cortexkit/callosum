@@ -76,6 +76,8 @@ ALLOWED_MODULE_IDS = {
     "insula",
     # Live locally and exercised by this repository's own wire vectors.
     "aft",
+    # Remote-provider inventory samples name this live computer module.
+    "occipital",
     # Served by a peer rather than hosted locally, so neither appears in this
     # machine's module list. Peers register under these ids and this daemon's
     # audit rows record them, so a rename would have to reach the vectors that
@@ -147,6 +149,21 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/remote-providers-v1/README.md": {
+        "sha256": "07f32625eea67824d90222b02ac386da3e31d7a5444113a58e7ab3e1674e2962",
+        "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
+        "source_path": "test-vectors/remote-providers-v1/README.md",
+    },
+    "test-vectors/remote-providers-v1/SHA256SUMS": {
+        "sha256": "5f60e205c0b698cf394ac7b650f8a02e22bddb01a7190ed7ca56065e20968cc2",
+        "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
+        "source_path": "test-vectors/remote-providers-v1/SHA256SUMS",
+    },
+    "test-vectors/remote-providers-v1/cases.json": {
+        "sha256": "a38289224bee4a287c755661f434ed0e49f0d6a8c47c324bc374f7655efe88ba",
+        "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
+        "source_path": "crates/fed-module/src/remote_providers_tests.rs",
+    },
     "test-vectors/push-targets/README.md": {
         "sha256": "34dae1e578a1911eacc2c45d8815181bd8cc654849c8536164e32f1e0a94a111",
         "source_repo": "callosum (production-generated push-targets vectors)",
@@ -1237,6 +1254,11 @@ def module_ids_in(value: object) -> list[str]:
         for key, inner in value.items():
             if key in MODULE_KEYS and isinstance(inner, str):
                 found.append(inner)
+            elif key == "modules" and isinstance(inner, list):
+                # Remote-provider snapshots carry ids directly, while catalog
+                # snapshots carry objects with their own module_id fields.
+                found.extend(item for item in inner if isinstance(item, str))
+                found.extend(module_ids_in(inner))
             else:
                 found.extend(module_ids_in(inner))
     elif isinstance(value, list):
@@ -1336,6 +1358,8 @@ def build_self_test_tokens() -> tuple[str, str]:
 def run_self_test() -> list[str]:
     """Prove each mechanism finds its own planted carrier. Returns failures."""
     failures = share_v2_private_names_self_test()
+    if module_ids_in({"computers": [{"modules": [KNOWN_RETIRED_IDS[0]]}]}) != [KNOWN_RETIRED_IDS[0]]:
+        failures.append("self-test: remote-provider module list was not scanned")
     for corpus, probes in SCOPED_SCENARIO_IDS.items():
         for probe in probes:
             if unrecognized_module_ids(corpus, [probe]):

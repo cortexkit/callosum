@@ -150,10 +150,26 @@ fn check_request(caller: Option<&Principal>, value: &Value) -> Result<(), Handle
 /// `callosum.devices_read` would answer; the client can subscribe again.
 /// Every other end is `Streamed`, which the SDK turns into `StreamEnd`.
 pub(crate) async fn run<R, RF, E, EF>(
+    read: R,
+    emit: E,
+    ended: impl Future<Output = ()>,
+    interval: Duration,
+) -> HandlerOutcome
+where
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<Value, HandlerOutcome>>,
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    run_with_key(read, emit, ended, interval, change_key).await
+}
+
+pub(crate) async fn run_with_key<R, RF, E, EF>(
     mut read: R,
     mut emit: E,
     ended: impl Future<Output = ()>,
     interval: Duration,
+    change_key: impl Fn(&Value) -> Value,
 ) -> HandlerOutcome
 where
     R: FnMut() -> RF,

@@ -39,15 +39,16 @@ use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
 use fed_module::PREFRONTAL_MODULE_IDS;
 use fed_module::{
-    cli, computer_pairing, paired_devices_read, ACCOUNT_PIN_READ_OPERATION, ACCOUNT_READ_OPERATION,
-    DEVICES_READ_OPERATION, DEVICES_WATCH_OPERATION, HUB_READ_OPERATION, HUB_SET_OPERATION,
-    HUB_WATCH_OPERATION, IDENTITY_READ_OPERATION, LEAF_BRIDGE_OPEN_OPERATION,
+    cli, computer_pairing, paired_devices_read, remote_providers, ACCOUNT_PIN_READ_OPERATION,
+    ACCOUNT_READ_OPERATION, DEVICES_READ_OPERATION, DEVICES_WATCH_OPERATION, HUB_READ_OPERATION,
+    HUB_SET_OPERATION, HUB_WATCH_OPERATION, IDENTITY_READ_OPERATION, LEAF_BRIDGE_OPEN_OPERATION,
     PAIRED_DEVICES_READ_OPERATION, PAIRED_DEVICES_WATCH_OPERATION, PAIRING_CANCEL_OPERATION,
     PAIRING_CANDIDATES_READ_OPERATION, PAIRING_CANDIDATES_WATCH_OPERATION,
     PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
     PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
     PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
-    PUSH_TARGETS_READ_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
+    PUSH_TARGETS_READ_OPERATION, REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION,
+    SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read};
 mod push_submit;
@@ -455,6 +456,16 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: REMOTE_PROVIDERS_READ_OPERATION.to_string(),
+                    description: Some("Returns verified computers and their registered re-exports to prefrontal; local only.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: REMOTE_PROVIDERS_WATCH_OPERATION.to_string(),
+                    description: Some("Watches remote provider inventory changes for prefrontal; local only.".to_string()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: secret_ops::ENROLL.to_string(),
                     description: Some("Enrolls this computer using ephemeral human sign-in proof; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -580,6 +591,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         PAIRING_CANDIDATES_WATCH_OPERATION,
         device_approvals::WATCH,
         PAIRED_DEVICES_WATCH_OPERATION,
+        REMOTE_PROVIDERS_WATCH_OPERATION,
         PAIRING_COMPUTER_WATCH_OPERATION,
     ] {
         manifest.operation_delivery.insert(
@@ -1736,6 +1748,33 @@ impl ModuleHandler for FedModuleHandler {
                             .confirm(caller.as_ref(), &request.value, handle, &route, &ctx)
                             .await
                     }
+                }
+            }
+            REMOTE_PROVIDERS_READ_OPERATION | REMOTE_PROVIDERS_WATCH_OPERATION => {
+                if let Err(refusal) = remote_providers::authorize(caller.as_ref()) {
+                    return refusal;
+                }
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if request.method == REMOTE_PROVIDERS_WATCH_OPERATION {
+                    remote_providers::handle_watch_value(
+                        runtime.as_ref(),
+                        caller.as_ref(),
+                        &request.value,
+                        &ctx,
+                    )
+                    .await
+                } else {
+                    remote_providers::handle_value(
+                        runtime.as_ref(),
+                        caller.as_ref(),
+                        &request.value,
+                    )
+                    .await
                 }
             }
             PAIRED_DEVICES_WATCH_OPERATION => {
@@ -3287,6 +3326,33 @@ mod tests {
             "watch"
         );
         assert!(manifest.is_watch_operation(PAIRED_DEVICES_WATCH_OPERATION));
+        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
+    }
+
+    #[test]
+    fn remote_providers_manifest_declares_read_query_and_watch() {
+        let manifest = local_manifest("callosum");
+        let wire = serde_json::to_value(&manifest).unwrap();
+        for name in [
+            REMOTE_PROVIDERS_READ_OPERATION,
+            REMOTE_PROVIDERS_WATCH_OPERATION,
+        ] {
+            let operation = wire["provides"][0]["operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op["name"] == name)
+                .unwrap();
+            assert_eq!(operation["kind"], "query");
+            assert_eq!(
+                manifest.is_watch_operation(name),
+                name == REMOTE_PROVIDERS_WATCH_OPERATION
+            );
+        }
+        assert_eq!(
+            wire["operation_delivery"][REMOTE_PROVIDERS_WATCH_OPERATION],
+            "watch"
+        );
         assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
     }
 

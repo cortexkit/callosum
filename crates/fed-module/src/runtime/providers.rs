@@ -654,44 +654,6 @@ impl ProviderSet {
             probe.entered.fetch_add(1, Ordering::Relaxed);
             probe.release.acquire().await.unwrap().forget();
         }
-        #[cfg(test)]
-        if self
-            .fake_provider_spawn
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            let termination = ProviderTaskTermination {
-                admission: Arc::clone(&self.admission),
-                generation: authority_generation,
-            };
-            let task = tokio::spawn(ProviderServeTask::new(
-                std::future::pending::<()>(),
-                termination,
-            ));
-            registration.attach_task(&task);
-            self.wait_after_provider_attached().await;
-            if !self
-                .admission
-                .local_membership
-                .valid_for(local_membership_generation)
-            {
-                return Err("local membership changed during provider activation".to_string());
-            }
-            return Ok(SpawnedProvider {
-                entry: ProviderEntry {
-                    operation_delivery: module.operation_delivery.clone(),
-                    modules_hash: module_hash(module),
-                    module_version: registered_module_version.clone(),
-                    handle: Box::new(FakeProviderModuleHandle),
-                    task,
-                    concurrency: module.concurrency,
-                    tool_modes,
-                    ops_modes,
-                    authority_generation,
-                },
-                registration,
-            });
-        }
-
         let handler = Arc::new(ReexportHandler {
             session: self.session.clone(),
             admission: Arc::clone(&self.admission),
@@ -724,6 +686,46 @@ impl ProviderSet {
             .dispatch
             .deferred_activation
             .register(Arc::clone(&handler));
+        #[cfg(test)]
+        if self
+            .fake_provider_spawn
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let termination = ProviderTaskTermination {
+                admission: Arc::clone(&self.admission),
+                generation: authority_generation,
+            };
+            let task = tokio::spawn(ProviderServeTask::new(
+                async move {
+                    let _activation_endpoint = activation_endpoint;
+                    std::future::pending::<()>().await;
+                },
+                termination,
+            ));
+            registration.attach_task(&task);
+            self.wait_after_provider_attached().await;
+            if !self
+                .admission
+                .local_membership
+                .valid_for(local_membership_generation)
+            {
+                return Err("local membership changed during provider activation".to_string());
+            }
+            return Ok(SpawnedProvider {
+                entry: ProviderEntry {
+                    operation_delivery: module.operation_delivery.clone(),
+                    modules_hash: module_hash(module),
+                    module_version: registered_module_version.clone(),
+                    handle: Box::new(FakeProviderModuleHandle),
+                    task,
+                    concurrency: module.concurrency,
+                    tool_modes,
+                    ops_modes,
+                    authority_generation,
+                },
+                registration,
+            });
+        }
 
         let (handle, serve_future) = match serve_with_handle(
             &self.shared.connection_file,

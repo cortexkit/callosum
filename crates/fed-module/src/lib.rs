@@ -49,6 +49,8 @@ pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
 pub const PAIRED_DEVICES_READ_OPERATION: &str = "callosum.paired_devices_read";
 pub const PAIRED_DEVICES_WATCH_OPERATION: &str = "callosum.paired_devices_watch";
+pub const REMOTE_PROVIDERS_READ_OPERATION: &str = "callosum.remote_providers_read";
+pub const REMOTE_PROVIDERS_WATCH_OPERATION: &str = "callosum.remote_providers_watch";
 
 /// Local management operation that submits a sealed push through rendezvous.
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
@@ -88,6 +90,7 @@ pub mod rdv_renew;
 pub mod reachability;
 pub mod recovery;
 pub mod reexport;
+pub mod remote_providers;
 pub mod roster;
 pub mod runtime;
 pub mod secret_ops;
