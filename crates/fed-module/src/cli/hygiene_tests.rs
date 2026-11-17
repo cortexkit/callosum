@@ -54,7 +54,11 @@ fn pair_confirmation_ignores_spacing_and_dashes_in_the_typed_code() {
     keygen(&local_key).unwrap();
     let profile = root.join("profile.json");
     let store_path = root.join("store.db");
-    drop(open_store(&store_path));
+    let identity = DeviceKeypair::load(&local_key).unwrap();
+    open_store(&store_path)
+        .record_public_key(identity.public(), identity.cloud_signing_public_hex())
+        .unwrap();
+    fs::remove_file(&local_key).unwrap();
     let profile_text = profile.to_str().unwrap();
     let store_text = store_path.to_str().unwrap();
     let mut peers = Vec::new();
@@ -69,11 +73,15 @@ fn pair_confirmation_ignores_spacing_and_dashes_in_the_typed_code() {
             name,
             "--pubkey",
             &key.to_hex(),
+            "--store",
+            store_text,
         ]))
         .unwrap();
         peers.push((name, key));
     }
-    let own = load_profile(&profile).unwrap().own_public_key;
+    let own = load_profile_at_store(&profile, Some(store_path.clone()))
+        .unwrap()
+        .own_public_key;
     let local_id = read_local_machine_id();
 
     for (name, key) in peers {

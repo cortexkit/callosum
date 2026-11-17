@@ -71,3 +71,52 @@ impl SecretSource {
         self.token.lock().unwrap_or_else(|p| p.into_inner()).token = Err(message.into());
     }
 }
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn authentication_snapshot_keeps_token_and_pin_in_one_owner_read() {
+        let h = crate::rdv_renew::tests::Harness::new(1);
+        let observed = Arc::new(AtomicBool::new(false));
+        let checked = observed.clone();
+        let protected = Arc::new(AtomicBool::new(true));
+        let guarded = protected.clone();
+        let source = h.secrets.clone();
+        h.secrets
+            .store
+            .observe_sql_for_test(move |context| {
+                if matches!(
+                    context.action,
+                    AuthAction::Read {
+                        table_name: "fed_enrollment_state",
+                        ..
+                    }
+                ) {
+                    guarded.fetch_and(source.token.try_lock().is_err(), Ordering::SeqCst);
+                    checked.store(true, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            })
+            .unwrap();
+        let credential = h.secrets.authentication_credential().unwrap();
+        h.secrets
+            .store
+            .observe_sql_for_test(|_| Authorization::Allow)
+            .unwrap();
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "the guard must observe a real public-pin read"
+        );
+        assert!(protected.load(Ordering::SeqCst),
+            "publication must not replace the token/pin while an authentication snapshot reads its pin");
+        assert_eq!(credential.device_token, h.original.device_token);
+        assert_eq!(
+            credential.account_signing_key,
+            h.original.account_signing_key
+        );
+    }
+}

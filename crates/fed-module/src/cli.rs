@@ -181,52 +181,30 @@ fn print_key_summary(public_key: PublicKey) {
 }
 
 fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
-    if args.len() != 1 {
-        return Err(CliError::usage(
-            "usage: ck callosum fingerprint <key-or-profile-path>",
-        ));
+    let usage = "fingerprint no longer accepts key or profile paths; use ck callosum fingerprint [--store <store-path>]";
+    let mut store = None;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "fingerprint argument")?.as_str() {
+            "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
+            _ => return Err(CliError::usage(usage)),
+        }
     }
-    let path = Path::new(&args[0]);
-    let fingerprint = fingerprint_for_path(path)?;
-    println!("{fingerprint}");
+    println!("{}", load_own_public_key(store)?.fingerprint());
     Ok(())
-}
-
-fn fingerprint_for_path(path: &Path) -> Result<String, CliError> {
-    let doc = read_json_object(path, "key or profile")?;
-    if doc.contains_key("device_key_path") {
-        return Ok(load_profile_public_key(path, &Value::Object(doc))?.fingerprint());
-    }
-    if doc.contains_key("private_key_hex") && doc.contains_key("public_key_hex") {
-        return Ok(DeviceKeypair::load(path)
-            .map_err(|e| {
-                CliError::new(
-                    EXIT_FAILURE,
-                    format!("could not load key file '{}': {e}", path.display()),
-                )
-            })?
-            .public()
-            .fingerprint());
-    }
-    Err(CliError::new(
-        EXIT_FAILURE,
-        format!(
-            "'{}' is neither a device key file nor a federation profile",
-            path.display()
-        ),
-    ))
 }
 
 fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>]",
+            "usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>] [--store <store-path>]",
         ));
     };
     let mut name = None;
     let mut pubkey = None;
     let mut address = None;
     let mut device_key = None;
+    let mut store = None;
     let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -239,12 +217,13 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
             "--address" => {
                 address = Some(parse_string_flag(args, &mut i, "--address")?);
             }
+            "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
             "--device-key" => {
                 device_key = Some(parse_path_flag(args, &mut i, "--device-key")?);
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>])"
+                    "unexpected argument '{other}' (usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>] [--store <store-path>])"
                 )));
             }
         }
@@ -258,9 +237,10 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
         )
     })?;
 
+    let store = daemon_store_path(store);
     let profile_path = Path::new(profile_path);
     if profile_path.exists() {
-        let mut loaded = load_profile(profile_path)?;
+        let mut loaded = load_profile_at_store(profile_path, store.clone())?;
         validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
 
         if loaded.profile.peers.iter().any(|peer| peer.name == name) {
@@ -286,7 +266,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 
         let peers = peers_array_mut(&mut loaded.document)?;
         peers.push(new_peer_value(&name, public_key, address.as_deref())?);
-        write_validated_profile(profile_path, &loaded.document, loaded.own_public_key)
+        write_loaded_profile(profile_path, &loaded)
     } else {
         let device_key_path = device_key.ok_or_else(|| {
             CliError::new(
@@ -297,21 +277,11 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
                 ),
             )
         })?;
-        let own_public_key = DeviceKeypair::load(&device_key_path)
-            .map_err(|e| {
-                CliError::new(
-                    EXIT_FAILURE,
-                    format!(
-                        "could not load device key '{}': {e}",
-                        device_key_path.display()
-                    ),
-                )
-            })?
-            .public();
-        let device_key_path = fs::canonicalize(&device_key_path).map_err(|e| {
+        let own_public_key = load_own_public_key(store.clone())?;
+        let device_key_path = std::path::absolute(&device_key_path).map_err(|error| {
             CliError::new(
                 EXIT_FAILURE,
-                format!("could not resolve device key path: {e}"),
+                format!("could not make device key configuration absolute: {error}"),
             )
         })?;
         let mut document = Value::Object(new_profile_document(&device_key_path));
@@ -326,7 +296,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
         }
         let peers = peers_array_mut(&mut document)?;
         peers.push(new_peer_value(&name, public_key, address.as_deref())?);
-        write_validated_profile(profile_path, &document, own_public_key)
+        write_validated_profile_at_store(profile_path, &document, own_public_key, store)
     }
 }
 
@@ -1486,8 +1456,8 @@ fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
 /// The store the daemon on this machine uses: an explicit `--store`, then
 /// `FED_STORE_PATH`, then `<data home>/cortexkit/callosum/store.db`. The
 /// interactive, QR pairing, audit and roster (`list`, `retire`, `set-class`)
-/// flows fall back to that last default; the other commands, including
-/// `pair <profile>`, need `--store` or `FED_STORE_PATH`.
+/// flows and public identity reads fall back to that last default. Typed
+/// `pair <profile>` still requires --store or FED_STORE_PATH for its ceremony.
 fn daemon_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     resolve_store_path(explicit).or_else(|| {
         data_home().map(|path| path.join("cortexkit").join("callosum").join("store.db"))
@@ -1595,7 +1565,7 @@ fn computer_peers(
 }
 
 fn load_profile_at_store(path: &Path, store: Option<PathBuf>) -> Result<LoadedProfile, CliError> {
-    let store = resolve_store_path(store);
+    let store = daemon_store_path(store);
     let mut loaded =
         load_profile_with_reader_at_store(path, |path| fs::read_to_string(path), store.clone())?;
     loaded.store_path = store;
@@ -1631,14 +1601,6 @@ fn parse_profile_at_store(
         .map_err(|e| e.to_string())
 }
 
-#[cfg(test)]
-fn load_profile_with_reader<R>(path: &Path, mut read: R) -> Result<LoadedProfile, CliError>
-where
-    R: FnMut(&Path) -> std::io::Result<String>,
-{
-    load_profile_with_reader_at_store(path, &mut read, None)
-}
-
 fn load_profile_with_reader_at_store<R>(
     path: &Path,
     mut read: R,
@@ -1656,7 +1618,7 @@ where
     // Keep the editable document and typed profile on one snapshot so operator
     // confirmation cannot verify a peer key swapped in through the same path.
     let document = Value::Object(parse_json_object(&raw, path, "profile")?);
-    let own_public_key = load_profile_public_key(path, &document)?;
+    let own_public_key = load_own_public_key(store.clone())?;
     let profile = parse_profile_at_store(&raw, own_public_key, store).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
@@ -1671,20 +1633,9 @@ where
     })
 }
 
-fn load_profile_public_key(path: &Path, document: &Value) -> Result<PublicKey, CliError> {
-    let device_key_path = profile_device_key_path(document)?;
-    Ok(DeviceKeypair::load(&device_key_path)
-        .map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!(
-                    "could not load device key '{}' referenced by '{}': {e}",
-                    device_key_path.display(),
-                    path.display()
-                ),
-            )
-        })?
-        .public())
+fn load_own_public_key(store: Option<PathBuf>) -> Result<PublicKey, CliError> {
+    let store = daemon_store_path(store).ok_or_else(|| CliError::new(EXIT_FAILURE, "could not resolve the daemon store; pass --store or set FED_STORE_PATH and start callosum once"))?;
+    crate::store::identity_cli_public_key(&store).map_err(|error| CliError::new(EXIT_FAILURE, format!("could not read this computer's public identity from '{}': {error}; start callosum once or select its store with --store/FED_STORE_PATH", store.display())))
 }
 
 fn validate_profile_peer_shape(document: &mut Value, profile: &Profile) -> Result<(), CliError> {
@@ -1696,14 +1647,6 @@ fn validate_profile_peer_shape(document: &mut Value, profile: &Profile) -> Resul
         ));
     }
     Ok(())
-}
-
-fn write_validated_profile(
-    path: &Path,
-    document: &Value,
-    own_public_key: PublicKey,
-) -> Result<(), CliError> {
-    write_validated_profile_at_store(path, document, own_public_key, None)
 }
 
 fn write_loaded_profile(path: &Path, loaded: &LoadedProfile) -> Result<(), CliError> {
@@ -1838,16 +1781,6 @@ fn resolve_symlink_target(path: &Path) -> Result<PathBuf, CliError> {
     ))
 }
 
-fn read_json_object(path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
-    let raw = fs::read_to_string(path).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("could not read {label} '{}': {e}", path.display()),
-        )
-    })?;
-    parse_json_object(&raw, path, label)
-}
-
 fn parse_json_object(raw: &str, path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
     let value: Value = serde_json::from_str(raw).map_err(|e| {
         CliError::new(
@@ -1861,19 +1794,6 @@ fn parse_json_object(raw: &str, path: &Path, label: &str) -> Result<Map<String, 
             format!("{} '{}' must be a JSON object", label, path.display()),
         )
     })
-}
-
-fn profile_device_key_path(document: &Value) -> Result<PathBuf, CliError> {
-    let device_key_path = document
-        .get("device_key_path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            CliError::new(
-                EXIT_FAILURE,
-                "profile is missing string field 'device_key_path'".to_string(),
-            )
-        })?;
-    Ok(PathBuf::from(device_key_path))
 }
 
 fn peers_array_mut(document: &mut Value) -> Result<&mut Vec<Value>, CliError> {
@@ -2287,6 +2207,79 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn record_test_public_identity(path: &Path, identity: &DeviceKeypair) {
+        let store = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
+            module_id: "cli-public-tests".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: path.to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap();
+        store
+            .record_public_key(identity.public(), identity.cloud_signing_public_hex())
+            .unwrap();
+    }
+
+    #[test]
+    fn public_identity_commands_work_without_any_private_key_file() {
+        let root = std::env::temp_dir().join(format!("cli-public-only-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let identity = DeviceKeypair::generate().unwrap();
+        let store = root.join("store.db");
+        record_test_public_identity(&store, &identity);
+        let absent_key = root.join("not-a-private-key-file.json");
+        let profile = root.join("profile.json");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        cmd_add_peer(&[
+            profile.clone().into_os_string(),
+            "--device-key".into(),
+            absent_key.clone().into_os_string(),
+            "--name".into(),
+            "peer".into(),
+            "--pubkey".into(),
+            peer.to_hex().into(),
+            "--store".into(),
+            store.clone().into_os_string(),
+        ])
+        .unwrap();
+        assert!(
+            !absent_key.exists(),
+            "profile configuration must not create or open a key backend"
+        );
+        let loaded = load_profile_at_store(&profile, Some(store.clone())).unwrap();
+        assert_eq!(loaded.own_public_key, identity.public());
+        assert_eq!(
+            loaded.document["device_key_path"],
+            std::path::absolute(&absent_key)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(
+            load_own_public_key(Some(store.clone())).unwrap(),
+            identity.public()
+        );
+        cmd_fingerprint(&["--store".into(), store.into_os_string()]).unwrap();
+        let error = cmd_fingerprint(&[absent_key.into_os_string()]).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("fingerprint [--store <store-path>]"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn public_identity_read_does_not_create_or_fall_back_from_a_missing_store() {
+        let root =
+            std::env::temp_dir().join(format!("cli-public-missing-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("absent.db");
+        let error = load_own_public_key(Some(path.clone())).unwrap_err();
+        assert!(error.to_string().contains("start callosum once"));
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn expose_consumed_operations_uses_explicit_store_class_for_load_and_save() {
@@ -2295,7 +2288,10 @@ mod tests {
             let store = fixture.dir.join("store.db");
             let own = DeviceKeypair::generate().unwrap();
             let key_path = fixture.dir.join("device.key");
-            own.save(&key_path).unwrap();
+            fixture
+                .store
+                .record_public_key(own.public(), own.cloud_signing_public_hex())
+                .unwrap();
             let peer = DeviceKeypair::generate().unwrap().public();
             crate::store::rdv_cli_begin_pairing_ceremony(&store, peer, i64::MAX as u64).unwrap();
             match class {
@@ -2505,7 +2501,7 @@ mod tests {
         fs::create_dir_all(&temp).unwrap();
         let zed = "de9edb7d7b7dc1b4d35b61c2ece43537bf8343c85b78674dadfc7e146f882b4f";
         let alice = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
-        // The committed template contains only public peer identities; private keys live in temp files.
+        // Identity paths are configuration only; the store supplies the public key.
         let template = serde_json::json!({
             "device_key_path": "REPLACE_WITH_TEMP_KEY",
             "expose_profiles": {"shared": {"expose": [
@@ -2519,14 +2515,16 @@ mod tests {
             ]
         });
         let expected = format!("alice {alice}\nzed {zed}\n  alpha operation sync\n  alpha tool read\n  zeta tool write\n");
+        let identity = DeviceKeypair::generate().unwrap();
+        let public_store = temp.join("store.db");
+        record_test_public_identity(&public_store, &identity);
         for index in 0..2 {
             let key = temp.join(format!("device-{index}.key"));
-            DeviceKeypair::generate().unwrap().save(&key).unwrap();
             let mut document = template.clone();
             document["device_key_path"] = Value::String(key.to_string_lossy().into_owned());
             let path = temp.join(format!("profile-{index}.json"));
             fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-            let loaded = load_profile(&path).unwrap();
+            let loaded = load_profile_at_store(&path, Some(public_store.clone())).unwrap();
             assert_eq!(
                 render_exposures(&loaded.profile).as_bytes(),
                 expected.as_bytes()
@@ -2534,7 +2532,11 @@ mod tests {
             let mut invalid = document;
             invalid["peers"][0]["expose"] = serde_json::json!([]);
             fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-            assert!(load_profile(&path).err().unwrap().message.contains("zed"));
+            assert!(load_profile_at_store(&path, Some(public_store.clone()))
+                .err()
+                .unwrap()
+                .message
+                .contains("zed"));
         }
         fs::remove_dir_all(temp).unwrap();
     }
@@ -2551,10 +2553,9 @@ mod tests {
         ));
         fs::create_dir_all(&temp_dir).unwrap();
         let device_key_path = temp_dir.join("device.key");
-        DeviceKeypair::generate()
-            .unwrap()
-            .save(&device_key_path)
-            .unwrap();
+        let identity = DeviceKeypair::generate().unwrap();
+        let public_store = temp_dir.join("store.db");
+        record_test_public_identity(&public_store, &identity);
 
         let first_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
         let second_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
@@ -2578,11 +2579,15 @@ mod tests {
         let snapshots = [snapshot(&first_peer_key), snapshot(&second_peer_key)];
         let mut read_count = 0;
 
-        let loaded = load_profile_with_reader(&temp_dir.join("profile.json"), |_| {
-            let raw = snapshots[read_count].clone();
-            read_count += 1;
-            Ok(raw)
-        })
+        let loaded = load_profile_with_reader_at_store(
+            &temp_dir.join("profile.json"),
+            |_| {
+                let raw = snapshots[read_count].clone();
+                read_count += 1;
+                Ok(raw)
+            },
+            Some(public_store),
+        )
         .unwrap();
 
         let typed_key = loaded.profile.peers[0].public_key.to_hex();

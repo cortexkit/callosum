@@ -16,7 +16,6 @@ use fed_core::rdv::{
     AccountSigningKeyPair, ChallengeBody, DecimalString, EnrollPopContext, EnrollmentResponse,
     LocalTombstoneRecord, RawSignedEnvelope,
 };
-use fed_module::rdv_control::load_credential;
 use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
 use fed_module::store::FedStore;
 use serde_json::Value;
@@ -101,7 +100,6 @@ fn login_unused_operator_secret_is_not_accepted() {
     let credential = dir.path.join("credential.json");
     let output = run(&[
         "login",
-        credential.to_str().unwrap(),
         "--token",
         "dummy-token",
         "--account-key-id",
@@ -640,11 +638,21 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
     std::fs::create_dir_all(&source_directory).unwrap();
     let source_path = source_directory.join("store.db");
     let fixture = seed_full_trust_store(&source_path);
+    let public_pin = AccountSigningKeyPair::from_seed("portable-account-pin", [7; 32]).pin();
+    let source = FedStore::open(&trust_store_descriptor(&source_path)).unwrap();
+    source
+        .set_enrollment_fields(&[
+            ("account_id", serde_json::json!("account-a")),
+            ("account_signing_key", serde_json::json!(public_pin)),
+        ])
+        .unwrap();
+    drop(source);
     let document_path = temp.path.join("trust.json");
     let source_document = export_trust(&source_path, &document_path);
 
-    assert_eq!(source_document["tables"].as_object().unwrap().len(), 15);
+    assert_eq!(source_document["tables"].as_object().unwrap().len(), 16);
     for table in [
+        "fed_enrollment_state",
         "account_standing",
         "device_binding",
         "local_org_authority",
@@ -1979,6 +1987,7 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
             )
             .unwrap();
     }
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let command = || {
         let mut command = cli_command();
         command
@@ -2094,7 +2103,9 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     let (a_pub, a_fp) = keygen(&a_key);
     let (b_pub, _b_fp) = keygen(&b_key);
 
-    assert_eq!(fingerprint(&a_key), a_fp);
+    let refused = run(&["fingerprint", a_key.to_str().unwrap()]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("fingerprint [--store <store-path>]"));
 
     run_ok(&[
         "add-peer",
@@ -2142,7 +2153,9 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     ]);
     assert_eq!(code_a, code_b);
     initialize_store(&a_store);
+    record_fixture_identity_in_store(&a_profile, &a_store);
     initialize_store(&b_store);
+    record_fixture_identity_in_store(&b_profile, &b_store);
 
     run_ok(&[
         "expose",
@@ -2263,6 +2276,7 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     assert!(store.roster_entry(peer).unwrap().is_none());
@@ -2355,6 +2369,7 @@ fn open_pairing_fixture(tag: &str) -> (TempDir, PathBuf, PathBuf, String, String
         &peer,
     ]);
     initialize_store(&store);
+    record_fixture_identity_in_store(&profile, &store);
     let opened = stdout(&[
         "pair",
         profile.to_str().unwrap(),
@@ -2516,7 +2531,9 @@ fn relative_device_key_profile_survives_different_daemon_cwd() {
     let (public, _) = keygen(&key);
     let (peer, _) = keygen(&temp.path.join("peer.key"));
     let profile = temp.path.join("profile.json");
+    let public_store = fixture_public_store(&profile, Some(&key)).unwrap();
     let output = cli_command()
+        .env("FED_STORE_PATH", &public_store)
         .current_dir(&temp.path)
         .args([
             "add-peer",
@@ -2541,7 +2558,7 @@ fn relative_device_key_profile_survives_different_daemon_cwd() {
     std::fs::create_dir(&other).unwrap();
     let loaded = cli_command()
         .current_dir(&other)
-        .args(["fingerprint", stored_path])
+        .args(["fingerprint", "--store", public_store.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(loaded.status.success());
@@ -2573,6 +2590,7 @@ fn fed_cli_expired_pairing_ceremony_cannot_grant_trust() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
 
     let opened = stdout(&[
         "pair",
@@ -2631,6 +2649,7 @@ fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     store
@@ -2708,6 +2727,7 @@ fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     store
@@ -2773,6 +2793,7 @@ fn fed_cli_stale_null_ceremony_cannot_verify_a_reenrollment() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let code = stdout(&[
         "verify-code",
@@ -2858,6 +2879,7 @@ fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
 
     let missing = run_with_store(
         &[
@@ -2927,7 +2949,7 @@ fn signed_enrollment_response(key_id: &str) -> EnrollmentResponse {
 }
 
 #[test]
-fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
+fn daemon_enroll_generates_independent_push_seal_x25519_key() {
     let temp = TempDir::new("enroll");
     let key_path = temp.path.join("device.key");
     let (_, fingerprint) = keygen(&key_path);
@@ -2941,35 +2963,15 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
     let enrollment = signed_enrollment_response("acct-key-01");
     let (control_url, server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
     let credential_path = temp.path.join("rendezvous.json");
-    let secret_path = temp.path.join("dev-secret.txt");
-    std::fs::write(&secret_path, "topsecret\n").unwrap();
-
-    let output = run_ok(&[
-        "enroll",
-        credential_path.to_str().unwrap(),
-        "--key",
-        key_path.to_str().unwrap(),
-        "--control-url",
+    let (source, result) = daemon_enroll(
+        &credential_path,
+        &key_path,
         &control_url,
-        "--account",
-        "acct-example",
-        "--device-name",
-        "Alice Laptop",
-        "--platform",
-        "macos",
-        "--dev-operator-secret",
-        &format!("@{}", secret_path.display()),
-        "--fake-verifier",
-    ]);
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains(&format!(
-        "wrote rendezvous credential: {}",
-        credential_path.display()
-    )));
-    assert!(stdout.contains("account_signing_key_id: acct-key-01"));
-    assert!(stdout.contains(&format!("fingerprint:            {fingerprint}")));
-
-    let credential = load_credential(&credential_path).unwrap();
+        serde_json::json!({"device_name":"Alice Laptop","platform":"macos","dev_operator_secret":"topsecret"}),
+    );
+    assert_daemon_enrolled(result);
+    assert_eq!(source.keypair().public().fingerprint(), fingerprint);
+    let credential = source.credential().unwrap();
     assert_eq!(credential.device_token, enrollment.device_token);
     assert_eq!(
         credential.account_signing_key,
@@ -3067,7 +3069,7 @@ fn fed_cli_enroll_generates_independent_push_seal_x25519_key() {
 }
 
 #[test]
-fn fed_cli_reenrollment_mints_fresh_push_seal_key() {
+fn daemon_reenrollment_mints_fresh_push_seal_key() {
     let temp = TempDir::new("reenroll-push-seal");
     let key_path = temp.path.join("device.key");
     keygen(&key_path);
@@ -3101,7 +3103,7 @@ fn fed_cli_reenrollment_mints_fresh_push_seal_key() {
 }
 
 #[test]
-fn fed_cli_enrollment_replaces_existing_push_seal_key_on_disk() {
+fn daemon_enrollment_replaces_existing_push_seal_key_on_disk() {
     let temp = TempDir::new("replace-push-seal");
     let key_path = temp.path.join("device.key");
     keygen(&key_path);
@@ -3166,19 +3168,12 @@ fn failed_reenrollment_preserves_active_push_seal_key() {
         read_http_request(&mut stream);
         stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     });
-    let output = run(&[
-        "enroll",
-        credential.to_str().unwrap(),
-        "--key",
-        key.to_str().unwrap(),
-        "--control-url",
-        &url,
-        "--account",
-        "acct-example",
-        "--fake-verifier",
-    ]);
+    let (_, result) = daemon_enroll(&credential, &key, &url, serde_json::json!({}));
     server.join().unwrap();
-    assert!(!output.status.success());
+    assert!(matches!(
+        result,
+        subc_client_rs::HandlerOutcome::Error { .. }
+    ));
     assert_eq!(
         std::fs::read(&active).unwrap(),
         old_key,
@@ -3213,6 +3208,7 @@ fn cli_profile_edit_preserves_private_mode() {
     std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
     let store = temp.path.join("store.db");
     initialize_store(&store);
+    record_fixture_identity_in_store(&profile, &store);
     let output = Command::new("/bin/sh")
         .args(["-c", "umask 022; exec \"$@\"", "sh"])
         .arg(fed_cli())
@@ -3342,6 +3338,7 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
         &configured_peer_hex,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let configured_peer = PublicKey::from_hex(&configured_peer_hex).unwrap();
     let retired_peer = PublicKey::from_hex(&retired_peer_hex).unwrap();
@@ -3438,6 +3435,7 @@ fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
         &peer_pub,
     ]);
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
@@ -3568,7 +3566,8 @@ fn keygen(path: &Path) -> (String, String) {
 }
 
 fn fingerprint(path: &Path) -> String {
-    stdout(&["fingerprint", path.to_str().unwrap()])
+    let store = fixture_public_store(path, None).unwrap();
+    stdout(&["fingerprint", "--store", store.to_str().unwrap()])
 }
 
 fn load_profile(path: &Path) -> Profile {
@@ -3622,18 +3621,73 @@ fn stdout(args: &[&str]) -> String {
         .to_string()
 }
 
-fn run_fake_enroll(credential_path: &Path, key_path: &Path, control_url: &str) {
-    run_ok(&[
-        "enroll",
-        credential_path.to_str().unwrap(),
-        "--key",
-        key_path.to_str().unwrap(),
-        "--control-url",
+fn daemon_enroll(
+    credential: &Path,
+    key: &Path,
+    control_url: &str,
+    extra: Value,
+) -> (
+    std::sync::Arc<fed_module::secret_source::SecretSource>,
+    subc_client_rs::HandlerOutcome,
+) {
+    let data = credential.with_extension("daemon-state");
+    std::fs::create_dir_all(&data).unwrap();
+    let store =
+        std::sync::Arc::new(FedStore::open(&store_descriptor(&data.join("store.db"))).unwrap());
+    let source = std::sync::Arc::new(
+        fed_module::secret_source::SecretSource::load_identity(key, store).unwrap(),
+    );
+    source.initialize_credential(credential).unwrap();
+    let renewal = std::sync::Arc::new(fed_module::rdv_renew::Renewal::production(
+        source.clone(),
         control_url,
-        "--account",
-        "acct-example",
-        "--fake-verifier",
-    ]);
+    ));
+    let context = std::sync::Arc::new(
+        fed_module::secret_ops::Context::new(
+            source.clone(),
+            key.to_path_buf(),
+            control_url,
+            data.join("store.db"),
+            renewal,
+        )
+        .unwrap(),
+    );
+    let mut params = serde_json::json!({"account_token":"acct-example","fake_verifier":true});
+    params
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(fed_module::secret_ops::handle(
+        Some(context),
+        fed_module::secret_ops::ENROLL,
+        Some(&subc_protocol::Principal::Direct),
+        serde_json::json!({"method":fed_module::secret_ops::ENROLL,"params":params}),
+    ));
+    (source, result)
+}
+
+fn assert_daemon_enrolled(result: subc_client_rs::HandlerOutcome) {
+    let subc_client_rs::HandlerOutcome::Response(bytes) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        serde_json::json!({"state":"active"})
+    );
+}
+
+fn run_fake_enroll(credential_path: &Path, key_path: &Path, control_url: &str) {
+    let (_, result) = daemon_enroll(
+        credential_path,
+        key_path,
+        control_url,
+        serde_json::json!({}),
+    );
+    assert_daemon_enrolled(result);
 }
 
 fn run_ok(args: &[&str]) -> std::process::Output {
@@ -3648,14 +3702,112 @@ fn run_ok(args: &[&str]) -> std::process::Output {
     output
 }
 
+// A fixture simulates daemon startup by recording only public identity halves
+// before launching the CLI. The child never needs the fixture's private file.
+fn fixture_public_store(profile: &Path, configured_key: Option<&Path>) -> Option<PathBuf> {
+    let path = profile.with_extension("public-state").join("store.db");
+    if path.exists() {
+        return Some(path);
+    }
+    let key = configured_key.map(Path::to_path_buf).or_else(|| {
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(profile).ok()?).ok()?;
+        document["device_key_path"].as_str().map(PathBuf::from)
+    })?;
+    let identity = DeviceKeypair::load(&key).expect("fixture identity before daemon startup");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = FedStore::open(&store_descriptor(&path)).unwrap();
+    store
+        .record_public_key(identity.public(), identity.cloud_signing_public_hex())
+        .unwrap();
+    Some(path)
+}
+
+fn record_fixture_identity_in_store(profile: &Path, selected: &Path) {
+    let Some(public_store) = fixture_public_store(profile, None) else {
+        return;
+    };
+    if selected == public_store || !selected.exists() {
+        return;
+    }
+    let connection =
+        rusqlite::Connection::open_with_flags(selected, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let schema: Result<u32, _> = connection.query_row(
+        "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace = 'fed'",
+        [],
+        |row| row.get(0),
+    );
+    let identity: Result<Option<String>, _> = connection.query_row(
+        "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+        [],
+        |row| row.get(0),
+    );
+    if schema.ok() != Some(fed_module::store::STORE_SCHEMA_VERSION as u32)
+        || !matches!(identity, Ok(None))
+    {
+        return;
+    }
+    drop(connection);
+    let public = fed_module::store::identity_cli_public_key(&public_store).unwrap();
+    let signing = fed_module::store::identity_cli_signing_key(&public_store).ok();
+    FedStore::open(&store_descriptor(selected))
+        .unwrap()
+        .record_public_key(public, signing)
+        .unwrap();
+}
+
+fn profile_argument<'a>(args: &'a [&str]) -> Option<&'a Path> {
+    let path = match *args.first()? {
+        "add-peer" | "verify-code" => args.get(1),
+        "pair" if !args.get(1)?.starts_with('-') => args.get(1),
+        "expose" if matches!(args.get(1).copied(), Some("show" | "add" | "remove")) => args.get(2),
+        "expose" => args.get(1),
+        "peer" => args.get(2),
+        _ => None,
+    }?;
+    Some(Path::new(path))
+}
+
+fn public_cli_command(
+    args: &[&str],
+    explicit_store: Option<&Path>,
+    explicit_profile: Option<&Path>,
+) -> Command {
+    let mut command = cli_command();
+    let Some(profile) = explicit_profile.or_else(|| profile_argument(args)) else {
+        return command;
+    };
+    let key = args
+        .windows(2)
+        .find(|words| words[0] == "--device-key")
+        .map(|words| Path::new(words[1]));
+    let Some(public_store) = fixture_public_store(profile, key) else {
+        return command;
+    };
+    let store = explicit_store
+        .or_else(|| {
+            args.windows(2)
+                .filter(|words| words[0] == "--store")
+                .map(|words| Path::new(words[1]))
+                .next_back()
+        })
+        .unwrap_or(&public_store);
+    record_fixture_identity_in_store(profile, store);
+    command.env("FED_STORE_PATH", store);
+    command
+}
+
 fn run(args: &[&str]) -> std::process::Output {
-    cli_command().args(args).output().unwrap()
+    public_cli_command(args, None, None)
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn run_with_store(args: &[&str], store_path: &Path) -> std::process::Output {
-    cli_command()
+    public_cli_command(args, Some(store_path), None)
         .env("FED_STORE_PATH", store_path)
-        .env_remove("FED_PROFILE")
         .args(args)
         .output()
         .unwrap()
@@ -3666,7 +3818,7 @@ fn run_with_store_and_profile(
     store_path: &Path,
     profile_path: &Path,
 ) -> std::process::Output {
-    cli_command()
+    public_cli_command(args, Some(store_path), Some(profile_path))
         .env("FED_STORE_PATH", store_path)
         .env("FED_PROFILE", profile_path)
         .args(args)
@@ -3871,6 +4023,7 @@ fn cli_defaults_roster_list_accepts_vault_exposure_for_a_default_store_computer(
     )
     .unwrap();
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let computer = PublicKey::from_hex(&computer_hex).unwrap();
     let committed = store
@@ -3940,6 +4093,7 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
     )
     .unwrap();
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let configured = PublicKey::from_hex(&configured_hex).unwrap();
     let committed = store
@@ -3971,6 +4125,7 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
     // An explicit --store overrides the default store.
     let other_store = temp.path.join("other.db");
     initialize_store(&other_store);
+    record_fixture_identity_in_store(&profile_path, &other_store);
     let other_store_handle = FedStore::open(&store_descriptor(&other_store)).unwrap();
     let other = PublicKey::from_hex(&other_hex).unwrap();
     let other_committed = other_store_handle
@@ -4086,6 +4241,10 @@ fn cli_defaults_expose_show_uses_default_profile() {
     write_profile(&default_profile, "default-peer", &default_hex);
     let explicit_profile = temp.path.join("explicit.json");
     write_profile(&explicit_profile, "explicit-peer", &explicit_hex);
+    let public_store = data.join("cortexkit/callosum/store.db");
+    std::fs::create_dir_all(public_store.parent().unwrap()).unwrap();
+    initialize_store(&public_store);
+    record_fixture_identity_in_store(&default_profile, &public_store);
     // No file argument: the default profile applies.
     let output = cli_command()
         .env("HOME", &home)
@@ -4177,6 +4336,7 @@ fn cli_defaults_roster_retire_uses_daemon_paths() {
     )
     .unwrap();
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let keep = PublicKey::from_hex(&keep_hex).unwrap();
     let retire = PublicKey::from_hex(&retire_hex).unwrap();
@@ -4277,6 +4437,7 @@ fn cli_defaults_set_class_resolves_name_via_default_profile() {
     )
     .unwrap();
     initialize_store(&store_path);
+    record_fixture_identity_in_store(&profile_path, &store_path);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let peer = PublicKey::from_hex(&peer_hex).unwrap();
     store

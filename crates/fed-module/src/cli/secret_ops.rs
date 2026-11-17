@@ -80,6 +80,7 @@ pub(super) fn login_params(args: &[OsString]) -> Result<LoginParams, CliError> {
             "--account-key-pubkey" => {
                 public = Some(parse_string_flag(args, &mut i, "--account-key-pubkey")?)
             }
+            "--dev-operator-secret" => return Err(CliError::usage("--dev-operator-secret is not supported by login; use enroll for operator-authorized enrollment")),
             _ => return Err(CliError::usage(usage)),
         }
     }
@@ -444,6 +445,8 @@ mod tests {
         let context = fixture.dir.join("human.context");
         private_file(&token, "human.signin.token");
         private_file(&context, "human-signin-context");
+        let dev_secret = fixture.dir.join("operator.secret");
+        private_file(&dev_secret, "topsecret");
         let ops = Ops::new(vec![
             json!({"state":"pending","code":"123456789012","enrollment":{"state":"pending"},"retry_after_s":1}),
             json!({"state":"active"}),
@@ -453,6 +456,8 @@ mod tests {
             token.into_os_string(),
             "--signin-context-file".into(),
             context.into_os_string(),
+            "--dev-operator-secret".into(),
+            format!("@{}", dev_secret.display()).into(),
         ];
         let mut output = Vec::new();
         execute(&ops, "enroll", &args, &b""[..], &mut output)
@@ -463,6 +468,7 @@ mod tests {
         assert_eq!(calls[0].0, crate::secret_ops::ENROLL);
         assert_eq!(calls[0].1["account_token"], "human.signin.token");
         assert_eq!(calls[0].1["signin_context"], "human-signin-context");
+        assert_eq!(calls[0].1["dev_operator_secret"], "topsecret");
         assert_eq!(calls[1].0, crate::secret_ops::ENROLL);
         assert_eq!(calls[1].1["resume"], true);
         assert!(calls[1].1["account_token"].is_null());

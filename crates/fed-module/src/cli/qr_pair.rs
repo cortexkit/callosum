@@ -609,7 +609,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .effective_verified());
-        let loaded = load_profile(&profile).unwrap();
+        let loaded = load_profile_at_store(&profile, Some(fixture.path.clone())).unwrap();
         assert_eq!(
             loaded.profile.peers.len(),
             1,
@@ -660,7 +660,7 @@ mod tests {
                 &mut Vec::new(),
             )
             .unwrap();
-            let loaded = load_profile(&profile).unwrap();
+            let loaded = load_profile_at_store(&profile, Some(fixture.path.clone())).unwrap();
             if typed.starts_with("RIVER") {
                 assert_eq!(fixture.row(id).state, "granted");
                 assert_eq!(loaded.profile.peers.len(), 1);
