@@ -5,10 +5,10 @@
 // how often, and what it waits for.
 use super::*;
 
-fn write_session_token(config: &fed_core::profile::RendezvousConfig, token: &str) {
-    let mut credential = load_credential(&config.device_token_path).unwrap();
+fn write_session_token(shared: &Shared, token: &str) {
+    let mut credential = shared.secrets().unwrap().credential().unwrap();
     credential.device_token = token.to_string();
-    write_credential(&config.device_token_path, &credential).unwrap();
+    shared.secrets().unwrap().replace_for_test(credential).unwrap();
 }
 
 /// Credential loads for `path` recorded after the first `skip` entries.
@@ -30,7 +30,7 @@ async fn session_start_loads_the_credential_off_the_async_worker() {
     let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
     // A token that fails to decode ends the session right after the load,
     // before any network traffic.
-    write_session_token(&config, "not-a-token");
+    write_session_token(&shared, "not-a-token");
     let before = credential_load_threads(&config.device_token_path).len();
     let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_sender, mut updates) = watch::channel(CandidateSet::empty());
@@ -61,34 +61,28 @@ async fn session_start_loads_the_credential_off_the_async_worker() {
 }
 
 #[tokio::test]
-async fn expired_credential_wait_loads_the_credential_off_the_async_worker() {
+async fn expired_credential_wait_uses_memory_and_observes_shutdown() {
     use crate::rdv_renew::tests::Harness;
     let harness = Harness::new(-1);
-    // The wait asks for a renewal of the rejected token before it looks for a
-    // replacement. A retryable refusal keeps that attempt from succeeding, so
-    // the wait goes on to its own loads.
+    // Recovery observes the daemon-owned token even when its backend is gone.
+    // A retryable refusal must still leave shutdown responsive.
     for _ in 0..4 {
         harness.http.push(Ok(crate::rdv_renew::tests::reply(
             503,
             serde_json::json!({"code": "account_check_unavailable"}),
         )));
     }
+    std::fs::remove_file(&harness.path).unwrap();
+    assert_eq!(harness.secrets.token().unwrap(), harness.original.device_token);
     let before = credential_load_threads(&harness.path).len();
-    // Cancelled up front: the wait loads the rejected token, loads again to
-    // look for a replacement, finds none, and then observes the shutdown.
+    // Cancelled up front: a cached-token check cannot block shutdown on disk.
     let shutdown = tokio_util::sync::CancellationToken::new();
     shutdown.cancel();
 
-    let resumed = resume_after_credential_expired(&harness.renewal, &harness.path, &shutdown).await;
+    let resumed = resume_after_credential_expired(&harness.renewal, &harness.secrets, &shutdown).await;
 
     assert!(!resumed, "shutdown ends the wait without resuming");
     let loads = credential_loads_since(&harness.path, before);
-    // Two loads by the wait itself, plus any the renewal check makes.
-    assert!(
-        loads.len() >= 2,
-        "one load for the rejected token and one per iteration, got {}",
-        loads.len()
-    );
     let async_worker = std::thread::current().id();
     let on_worker = loads
         .iter()

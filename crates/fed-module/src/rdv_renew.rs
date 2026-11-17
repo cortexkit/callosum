@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashSet,
-    path::PathBuf,
     sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
@@ -16,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::rdv_control::{load_credential, update_credential, RendezvousCredential};
+use crate::{rdv_control::RendezvousCredential, secret_source::SecretSource};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const RENEW_WINDOW_MS: u64 = 30 * DAY_MS;
@@ -517,7 +516,7 @@ pub(crate) enum CheckOutcome {
 /// exchange prevents duplicate challenges and ensures all callers observe the
 /// same terminal refusal and retry deadline.
 pub struct Renewal {
-    path: PathBuf,
+    secrets: Arc<SecretSource>,
     base: Result<String, Failure>,
     keypair: Arc<DeviceKeypair>,
     http: Arc<dyn RenewalHttp>,
@@ -534,9 +533,8 @@ pub(crate) struct ApprovalRenewalRefusal {
 
 impl Renewal {
     pub(crate) fn new(
-        path: PathBuf,
+        secrets: Arc<SecretSource>,
         control_url: &str,
-        keypair: Arc<DeviceKeypair>,
         http: Arc<dyn RenewalHttp>,
         clock: Arc<dyn RenewalClock>,
     ) -> Self {
@@ -544,9 +542,9 @@ impl Renewal {
         // a successful renewal clears it.
         static WARNED: OnceLock<Arc<StdMutex<HashSet<RetryReason>>>> = OnceLock::new();
         Self {
-            path,
+            keypair: secrets.keypair(),
+            secrets,
             base: renewal_base(control_url),
-            keypair,
             http,
             clock,
             state: Mutex::new(State::default()),
@@ -556,12 +554,12 @@ impl Renewal {
         }
     }
 
-    pub fn production(path: PathBuf, control_url: &str, keypair: Arc<DeviceKeypair>) -> Self {
+    pub fn production(secrets: Arc<SecretSource>, control_url: &str) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build();
-        Self::with_client(path, control_url, keypair, client)
+        Self::with_client(secrets, control_url, client)
     }
 
     /// Builds the production renewal around `client`. A client that could not
@@ -570,23 +568,16 @@ impl Renewal {
     /// ERROR naming the cause and reports `Terminal` to credential-expired
     /// recovery, while the rest of the daemon keeps running.
     fn with_client<E>(
-        path: PathBuf,
+        secrets: Arc<SecretSource>,
         control_url: &str,
-        keypair: Arc<DeviceKeypair>,
         client: Result<reqwest::Client, E>,
     ) -> Self {
         let clock = Arc::new(WallClock);
         match client {
-            Ok(client) => Self::new(
-                path,
-                control_url,
-                keypair,
-                Arc::new(NativeHttp(client)),
-                clock,
-            ),
+            Ok(client) => Self::new(secrets, control_url, Arc::new(NativeHttp(client)), clock),
             Err(_) => Self {
                 base: Err(Failure::LocalTerminal("http_client.build")),
-                ..Self::new(path, control_url, keypair, Arc::new(NoHttpClient), clock)
+                ..Self::new(secrets, control_url, Arc::new(NoHttpClient), clock)
             },
         }
     }
@@ -712,13 +703,15 @@ impl Renewal {
     }
 
     async fn check_locked(&self, force: bool, state: &mut State) -> CheckOutcome {
-        let path = self.path.clone();
-        let keypair = Arc::clone(&self.keypair);
+        let secrets = Arc::clone(&self.secrets);
         let credential = crate::blocking::run_blocking("rendezvous renewal read", move || {
-            if crate::rdv_pending::waiting_for_approval(&path, &keypair)? {
-                return Ok(None);
+            if let Some(path) = secrets.credential_path() {
+                if crate::rdv_pending::waiting_for_approval(&path, &secrets.keypair())? {
+                    return Ok(None);
+                }
             }
-            load_credential(&path).map(Some)
+            secrets.persist()?;
+            secrets.credential().map(Some)
         })
         .await;
         let snapshot = match credential {
@@ -765,10 +758,10 @@ impl Renewal {
         }
         match self.exchange(&token, &old).await {
             Ok((new_token, expiry)) => {
-                let path = self.path.clone();
+                let secrets = Arc::clone(&self.secrets);
                 let replacement = new_token.clone();
                 let write = crate::blocking::run_blocking("rendezvous renewal write", move || {
-                    commit_renewal(&path, &snapshot, replacement)
+                    commit_renewal(&secrets, &snapshot, replacement)
                 })
                 .await;
                 match write {
@@ -874,23 +867,17 @@ impl Renewal {
 }
 
 fn commit_renewal(
-    path: &std::path::Path,
+    secrets: &SecretSource,
     snapshot: &RendezvousCredential,
     replacement: String,
 ) -> Result<(), String> {
-    update_credential(path, |current| {
-        // An operator may have enrolled another device while HTTP was
-        // in flight. Never overwrite that replacement with our reply.
-        if current.device_token != snapshot.device_token {
-            return Err("credential changed during renewal".into());
-        }
-        current.device_token = replacement;
+    if secrets.renew_token(&snapshot.device_token, replacement)? {
         Ok(())
-    })
+    } else {
+        Err("credential changed during renewal".into())
+    }
 }
 
-// Gregorian civil-date conversion keeps the success log human-readable without
-// a new time dependency. Only the public expiry is logged, never the credential.
 fn expiry_date(ms: u64) -> String {
     let days = (ms / DAY_MS) as i64 + 719468;
     let era = days / 146097;
@@ -947,6 +934,8 @@ pub(crate) mod tests {
     }
 
     type RecordedRequest = (String, String, Option<RenewRequest>);
+    use std::path::PathBuf;
+
     pub(crate) struct FakeHttp {
         replies: StdMutex<VecDeque<Result<HttpReply, TransportFailure>>>,
         requests: StdMutex<Vec<RecordedRequest>>,
@@ -1004,6 +993,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct Harness {
+        pub(crate) secrets: Arc<SecretSource>,
         root: PathBuf,
         pub(crate) path: PathBuf,
         pub(crate) keypair: Arc<DeviceKeypair>,
@@ -1017,7 +1007,7 @@ pub(crate) mod tests {
             let root = std::env::temp_dir().join(format!("rdv-renew-{}", uuid::Uuid::new_v4()));
             let path = root.join("fed-device-token.json");
             let keypair = Arc::new(DeviceKeypair::generate().unwrap());
-            let original = RendezvousCredential {
+            let mut original = RendezvousCredential {
                 device_token: token(&keypair, NOW.checked_add_signed(remaining_ms).unwrap()),
                 account_signing_key: AccountSigningKeyPair::from_seed("pin", [9; 32]).pin(),
                 device_joined: vec![DeviceJoinedNotice {
@@ -1038,16 +1028,19 @@ pub(crate) mod tests {
             };
             write_credential(&path, &original).unwrap();
             let http = Arc::new(FakeHttp::new());
+            let secrets = SecretSource::for_test(&path, Arc::clone(&keypair)).unwrap();
+            original.device_joined.clear();
+            original.acked_device_fingerprints.clear();
             let renewal = isolated_renewal(Renewal::new(
-                path.clone(),
+                Arc::clone(&secrets),
                 "wss://rdv.example/v1/ws?discard=1",
-                Arc::clone(&keypair),
                 http.clone(),
                 Arc::new(PausedClock {
                     origin: Instant::now(),
                 }),
             ));
             Self {
+                secrets,
                 root,
                 path,
                 keypair,
@@ -1132,7 +1125,7 @@ pub(crate) mod tests {
         let mut expected_file = serde_json::to_value(&harness.original).unwrap();
         expected_file["device_token"] = replacement.into();
         assert_eq!(
-            serde_json::to_value(load_credential(&harness.path).unwrap()).unwrap(),
+            serde_json::to_value(harness.secrets.credential().unwrap()).unwrap(),
             expected_file
         );
         assert_eq!(expiry_date(NOW + 90 * DAY_MS), "2027-04-15T08:00:00Z");
@@ -1189,7 +1182,7 @@ pub(crate) mod tests {
             assert_eq!(harness.http.count(), 4);
             assert!(harness.http.requests.lock().unwrap()[2].2.is_none());
             assert_eq!(
-                load_credential(&harness.path).unwrap().device_token,
+                harness.secrets.credential().unwrap().device_token,
                 replacement
             );
         }
@@ -1275,7 +1268,7 @@ pub(crate) mod tests {
             tokio::time::advance(INITIAL_BACKOFF).await;
             assert_eq!(harness.renewal.check(true).await, CheckOutcome::Usable);
             assert_eq!(
-                load_credential(&harness.path).unwrap().device_token,
+                harness.secrets.credential().unwrap().device_token,
                 replacement
             );
         }
@@ -1381,7 +1374,7 @@ pub(crate) mod tests {
         let replacement = harness.success();
         tokio::time::advance(Duration::from_secs(1)).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while load_credential(&harness.path).unwrap().device_token != replacement {
+        while harness.secrets.credential().unwrap().device_token != replacement {
             assert!(
                 std::time::Instant::now() < deadline,
                 "six-hour check must renew at the threshold"
@@ -1402,66 +1395,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn renewal_interleaves_metadata_writes_without_stale_token() {
+    async fn renewal_interleaves_public_store_writes_without_stale_token() {
         let harness = Harness::new(-1);
-        let snapshot = harness.original.clone();
-        let path = harness.path.clone();
+        let store = harness.secrets.store_for_test();
+        let during_pin = AccountSigningKeyPair::from_seed("during-http", [8; 32]).pin();
+        let mut extra = harness.original.tombstones[0].clone();
+        extra.x25519_pubkey_hex = DeviceKeypair::generate().unwrap().public().to_hex();
         *harness.http.on_renew.lock().unwrap() = Some(Box::new(move || {
-            update_credential(&path, |current| {
-                current.acked_device_fingerprints.push("during-http".into());
-                current
-                    .device_joined
-                    .push(snapshot.device_joined[0].clone());
-                current.tombstones.push(snapshot.tombstones[0].clone());
-                Ok(())
-            })
-            .unwrap();
+            store
+                .set_enrollment_field("account_signing_key", &serde_json::json!(during_pin))
+                .unwrap();
+            store.rdv_append_tombstone(&extra).unwrap();
         }));
         let replacement = harness.success();
         assert_eq!(harness.renewal.check(true).await, CheckOutcome::Usable);
-        // Metadata writers may retain a session projection, but must apply only
-        // their metadata change to the current file under the writer lock.
-        let stale_session = harness.original.clone();
-        update_credential(&harness.path, |current| {
-            current
-                .acked_device_fingerprints
-                .push(stale_session.device_joined[0].fingerprint.clone());
-            Ok(())
-        })
-        .unwrap();
-        let current = load_credential(&harness.path).unwrap();
+        let later_pin = AccountSigningKeyPair::from_seed("after-renewal", [7; 32]).pin();
+        harness
+            .secrets
+            .store_for_test()
+            .set_enrollment_field("account_signing_key", &serde_json::json!(later_pin))
+            .unwrap();
+        let current = harness.secrets.credential().unwrap();
         assert_eq!(
             current.device_token, replacement,
-            "a later metadata write must not republish the old token"
+            "public metadata cannot republish a stale bearer"
         );
-        assert_eq!(
-            current.acked_device_fingerprints,
-            ["acked", "during-http", "joined"],
-            "renewal must reread metadata committed during HTTP"
-        );
-        assert_eq!(current.device_joined.len(), 2);
+        assert_eq!(current.account_signing_key, later_pin);
         assert_eq!(current.tombstones.len(), 2);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&harness.bytes()).unwrap(),
+            serde_json::json!({"device_token": replacement})
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn operator_replacement_during_http_is_not_overwritten() {
         let harness = Harness::new(-1);
-        let path = harness.path.clone();
+        let secrets = harness.secrets.clone();
         let mut replacement = harness.original.clone();
         replacement.device_token = token(&harness.keypair, NOW + 80 * DAY_MS);
         let expected = replacement.device_token.clone();
         *harness.http.on_renew.lock().unwrap() = Some(Box::new(move || {
-            write_credential(&path, &replacement).unwrap()
+            secrets.replace_for_test(replacement).unwrap()
         }));
         harness.success();
         assert!(matches!(
             harness.renewal.check(true).await,
             CheckOutcome::RetryAt(_)
         ));
-        assert_eq!(
-            load_credential(&harness.path).unwrap().device_token,
-            expected
-        );
+        assert_eq!(harness.secrets.credential().unwrap().device_token, expected);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1472,14 +1454,16 @@ pub(crate) mod tests {
             let mut body: serde_json::Value =
                 serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
             body[field] = "invalid|field".into();
-            update_credential(&harness.path, |current| {
-                current.device_token = format!(
-                    "{}.seal",
-                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
-                );
-                Ok(())
-            })
-            .unwrap();
+            harness
+                .secrets
+                .update_for_test(|current| {
+                    current.device_token = format!(
+                        "{}.seal",
+                        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+                    );
+                    Ok(())
+                })
+                .unwrap();
             assert!(matches!(
                 harness.renewal.check(true).await,
                 CheckOutcome::RetryAt(_)
@@ -1666,7 +1650,7 @@ pub(crate) mod tests {
             let mark = crate::rdv_control::install_test_logger();
             let mut h = Harness::new(-1);
             h.original.device_token = token;
-            write_credential(&h.path, &h.original).unwrap();
+            h.secrets.replace_for_test(h.original.clone()).unwrap();
             assert_retry_log(&h, mark, reason, "http_status=None").await;
         }
         for (field, value, reason) in [
@@ -1680,7 +1664,7 @@ pub(crate) mod tests {
             let mark = crate::rdv_control::install_test_logger();
             let mut h = Harness::new(-1);
             h.original.device_token = changed_token(&h.original.device_token, field, value.into());
-            write_credential(&h.path, &h.original).unwrap();
+            h.secrets.replace_for_test(h.original.clone()).unwrap();
             assert_retry_log(&h, mark, reason, "http_status=None").await;
         }
     }
@@ -1689,18 +1673,20 @@ pub(crate) mod tests {
     async fn renewal_retry_storage_diagnostic_names_read_and_write() {
         let mark = crate::rdv_control::install_test_logger();
         let h = Harness::new(-1);
-        std::fs::remove_file(&h.path).unwrap();
+        h.secrets
+            .fail_read_for_test("unavailable credential source");
         assert_retry_log(&h, mark, "credential.read", "http_status=None").await;
         let mark = crate::rdv_control::install_test_logger();
         let h = Harness::new(-1);
         h.success();
-        let path = h.path.clone();
+        let secrets = h.secrets.clone();
         *h.http.on_renew.lock().unwrap() = Some(Box::new(move || {
-            update_credential(&path, |current| {
-                current.device_token = "operator replacement".into();
-                Ok(())
-            })
-            .unwrap();
+            secrets
+                .update_for_test(|current| {
+                    current.device_token = "operator replacement".into();
+                    Ok(())
+                })
+                .unwrap();
         }));
         assert_retry_log(&h, mark, "credential.write", "http_status=None").await;
     }
@@ -1793,7 +1779,7 @@ pub(crate) mod tests {
                 "not_extended" => {
                     let mut original = h.original.clone();
                     original.device_token = token(&h.keypair, NOW + 1);
-                    write_credential(&h.path, &original).unwrap();
+                    h.secrets.replace_for_test(original).unwrap();
                     expiry = (NOW + 1).to_string();
                     replacement = token(&h.keypair, NOW + 1);
                     "renew_reply.expiry_not_extended"
@@ -1883,16 +1869,14 @@ pub(crate) mod tests {
         let mark = crate::rdv_control::install_test_logger();
         let h = Harness::new(-1);
         let first = Renewal::new(
-            h.path.clone(),
+            h.secrets.clone(),
             "wss://rdv.example/v1/ws",
-            h.keypair.clone(),
             h.http.clone(),
             Arc::new(VectorClock),
         );
         let second = Renewal::new(
-            h.path.clone(),
+            h.secrets.clone(),
             "wss://rdv.example/v1/ws",
-            h.keypair.clone(),
             h.http.clone(),
             Arc::new(VectorClock),
         );
@@ -1907,12 +1891,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn renewal_retry_read_failure_is_counted_after_credential_becomes_readable() {
+    async fn renewal_retry_read_failure_is_counted_after_source_becomes_available() {
         let mark = crate::rdv_control::install_test_logger();
         let h = Harness::new(-1);
-        std::fs::remove_file(&h.path).unwrap();
+        h.secrets
+            .fail_read_for_test("unavailable credential source");
         assert_retry_log(&h, mark, "credential.read", "next attempt in 30s").await;
-        write_credential(&h.path, &h.original).unwrap();
+        h.secrets.replace_for_test(h.original.clone()).unwrap();
         h.success();
         assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
         assert!(retry_logs(&h, mark)
@@ -2072,10 +2057,14 @@ pub(crate) mod tests {
         h.keypair = Arc::new(DeviceKeypair::load(&key_path).unwrap());
         h.original.device_token = bearer.into();
         write_credential(&h.path, &h.original).unwrap();
-        h.renewal = isolated_renewal(Renewal::new(
-            h.path.clone(),
-            "wss://rdv.example/v1/ws?discard=1",
+        h.secrets = Arc::new(SecretSource::from_keypair(
             h.keypair.clone(),
+            h.secrets.store_for_test(),
+        ));
+        h.secrets.initialize_credential(&h.path).unwrap();
+        h.renewal = isolated_renewal(Renewal::new(
+            h.secrets.clone(),
+            "wss://rdv.example/v1/ws?discard=1",
             h.http.clone(),
             Arc::new(VectorClock),
         ));
@@ -2359,7 +2348,7 @@ pub(crate) mod tests {
                         .unwrap()
                         .into();
                     assert_eq!(
-                        serde_json::to_value(load_credential(&h.path).unwrap()).unwrap(),
+                        serde_json::to_value(h.secrets.credential().unwrap()).unwrap(),
                         serde_json::to_value(expected_credential).unwrap(),
                         "only token changes: {label}"
                     );

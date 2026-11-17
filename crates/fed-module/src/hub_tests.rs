@@ -419,7 +419,7 @@ async fn hub_account_pin_read_returns_the_enrollment_pins_and_follows_reenrollme
     for (account, byte) in [("account-a", "11"), ("account-b", "22")] {
         f.change_account(account, byte);
         let result = account_pin_read(
-            Some(f.credential.clone()),
+            Some(f.secrets.clone()),
             Some(&caller),
             &json!({"params": {}}),
         )
@@ -433,11 +433,19 @@ async fn hub_account_pin_read_returns_the_enrollment_pins_and_follows_reenrollme
             "account_signing_key": {"key_id": account, "ed25519_pubkey_hex": byte.repeat(32)}})
         );
     }
-    std::fs::remove_file(&f.credential).unwrap();
+    f.secrets
+        .publish_sign_in(
+            String::new(),
+            fed_core::rdv::AccountSigningKeyPin {
+                key_id: "account-b".into(),
+                ed25519_pubkey_hex: "22".repeat(32),
+            },
+        )
+        .unwrap();
     assert_eq!(
         code(
             account_pin_read(
-                Some(f.credential.clone()),
+                Some(f.secrets.clone()),
                 Some(&caller),
                 &json!({"params": {}})
             )

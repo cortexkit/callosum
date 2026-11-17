@@ -279,6 +279,7 @@ pub struct AuthorityDomains {
 /// Everything shared by all peers of one fed-module process.
 pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
+    pub secrets: std::sync::OnceLock<Arc<crate::secret_source::SecretSource>>,
     pub profile: Profile,
     pub store: Arc<FedStore>,
     /// Live roster projection shared by every peer runtime and control path.

@@ -668,15 +668,14 @@ async fn failures_are_not_empty_lists_and_fingerprint_is_checked() {
         v.fingerprint = "00".repeat(32);
     }
     assert!(rows[0].card().is_err());
-    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let h = crate::rdv_renew::tests::Harness::new(1);
+    h.secrets.fail_read_for_test("unavailable credential");
     let cloud = Cloud::new(
-        PathBuf::from("missing-approval-credential"),
+        h.secrets.clone(),
         "wss://example.invalid/v1/ws".into(),
-        device.clone(),
         Arc::new(crate::rdv_renew::Renewal::production(
-            PathBuf::from("missing-approval-credential"),
+            h.secrets.clone(),
             "wss://example.invalid/v1/ws",
-            device,
         )),
     );
     assert_eq!(
@@ -722,15 +721,14 @@ async fn malformed_answers_and_unsupported_merges_are_refused_before_cloud_acces
 
 #[test]
 fn self_rotation_can_be_cancelled_but_not_approved_here() {
-    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let h = crate::rdv_renew::tests::Harness::new(1);
+    let device = h.keypair.clone();
     let cloud = Cloud::new(
-        PathBuf::from("unused-credential"),
+        h.secrets.clone(),
         "wss://example.invalid/v1/ws".into(),
-        device.clone(),
         Arc::new(crate::rdv_renew::Renewal::production(
-            PathBuf::from("unused-credential"),
+            h.secrets.clone(),
             "wss://example.invalid/v1/ws",
-            device.clone(),
         )),
     );
     let mut row = rows().remove(1);

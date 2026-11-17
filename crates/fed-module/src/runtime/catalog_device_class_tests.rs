@@ -8,6 +8,7 @@ fn phone_declaration_shared(harness: &Harness, catalog: CatalogClient) -> Shared
     )
     .unwrap();
     Shared {
+        secrets: Default::default(),
         catalog,
         own_module_id: "custom-callosum".into(),
         ..Shared::for_test(keypair, profile, Arc::clone(&harness.store), &harness.root)

@@ -1,0 +1,624 @@
+//! The terminal handles ephemeral input and confirmations; the daemon owns secrets.
+use super::computer_pair::{DaemonOps, PairOps};
+use super::*;
+use crate::secret_ops::{EnrollParams, LoginParams, RemovalParams};
+use serde_json::json;
+use std::io::{BufRead, Write};
+
+fn ops_error((code, message): (String, String)) -> CliError {
+    CliError::new(EXIT_FAILURE, format!("{code}: {message}"))
+}
+
+fn print_reply(mut output: impl Write, reply: &Value) -> Result<(), CliError> {
+    writeln!(
+        output,
+        "{}",
+        serde_json::to_string_pretty(reply).expect("local reply")
+    )
+    .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
+}
+
+fn enroll_params(args: &[OsString]) -> Result<EnrollParams, CliError> {
+    let usage = "usage: ck callosum enroll [--resume] [--account-file <owner-only-human-token-file>] [--signin-context-file <owner-only-context-file>] [--control-url <https-base>] [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier] (through the running daemon; no key or credential path)";
+    let mut params = EnrollParams::default();
+    let mut account_file = None;
+    let mut context_file = None;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "enroll flag")?.as_str() {
+            "--resume" => {
+                params.resume = true;
+                i += 1;
+            }
+            "--account-file" => {
+                account_file = Some(parse_path_flag(args, &mut i, "--account-file")?)
+            }
+            "--signin-context-file" => {
+                context_file = Some(parse_path_flag(args, &mut i, "--signin-context-file")?)
+            }
+            "--control-url" => {
+                params.control_url = Some(parse_string_flag(args, &mut i, "--control-url")?)
+            }
+            "--device-name" => {
+                params.device_name = Some(parse_string_flag(args, &mut i, "--device-name")?)
+            }
+            "--platform" => params.platform = Some(parse_string_flag(args, &mut i, "--platform")?),
+            "--dev-operator-secret" => {
+                params.dev_operator_secret =
+                    Some(parse_string_flag(args, &mut i, "--dev-operator-secret")?)
+            }
+            "--fake-verifier" => {
+                params.fake_verifier = true;
+                i += 1;
+            }
+            _ => return Err(CliError::usage(usage)),
+        }
+    }
+    if !params.resume && account_file.is_none() {
+        return Err(CliError::usage(usage));
+    }
+    params.account_token = account_file.as_deref().map(read_account_file).transpose()?;
+    params.signin_context = context_file
+        .as_deref()
+        .map(|path| read_private_secret_file(path, "--signin-context-file"))
+        .transpose()?;
+    params.dev_operator_secret = parse_dev_operator_secret(params.dev_operator_secret)?;
+    Ok(params)
+}
+
+pub(super) fn login_params(args: &[OsString]) -> Result<LoginParams, CliError> {
+    let usage = "usage: ck callosum login (--token <device-token> | --token-file <owner-only-token-file>) --account-key-id <id> --account-key-pubkey <ed25519-hex> (through the running daemon; no key or credential path)";
+    let (mut token, mut file, mut key_id, mut public) = (None, None, None, None);
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "login flag")?.as_str() {
+            "--token" => token = Some(parse_string_flag(args, &mut i, "--token")?),
+            "--token-file" => file = Some(parse_path_flag(args, &mut i, "--token-file")?),
+            "--account-key-id" => {
+                key_id = Some(parse_string_flag(args, &mut i, "--account-key-id")?)
+            }
+            "--account-key-pubkey" => {
+                public = Some(parse_string_flag(args, &mut i, "--account-key-pubkey")?)
+            }
+            _ => return Err(CliError::usage(usage)),
+        }
+    }
+    let device_token = match (token, file) {
+        (Some(token), None) if !token.trim().is_empty() => token.trim().to_owned(),
+        (None, Some(file)) => read_login_token_file(&file)?,
+        _ => return Err(CliError::usage(usage)),
+    };
+    let pin = AccountSigningKeyPin {
+        key_id: require_flag(key_id, "--account-key-id")?,
+        ed25519_pubkey_hex: require_flag(public, "--account-key-pubkey")?,
+    };
+    pin.verifying_key()
+        .map_err(|error| CliError::usage(error.to_string()))?;
+    Ok(LoginParams {
+        device_token,
+        account_signing_key: pin,
+    })
+}
+
+fn typed_code(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    code: &str,
+) -> Result<String, CliError> {
+    writeln!(output, "Code: {code}")
+        .and_then(|_| write!(output, "Retype the target's 12-digit code: "))
+        .and_then(|_| output.flush())
+        .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+    let mut typed = String::new();
+    input
+        .read_line(&mut typed)
+        .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+    let typed = typed.trim().replace('-', "");
+    if typed.len() != 12
+        || !typed.bytes().all(|byte| byte.is_ascii_digit())
+        || typed != code.replace('-', "")
+    {
+        return Err(CliError::new(
+            EXIT_UNVERIFIED,
+            "device removal code does not match; nothing sent",
+        ));
+    }
+    Ok(typed)
+}
+
+async fn execute(
+    ops: &impl PairOps,
+    command: &str,
+    args: &[OsString],
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<(), CliError> {
+    match command {
+        "enroll" => {
+            let mut params = enroll_params(args)?;
+            loop {
+                let reply = ops
+                    .call(
+                        crate::secret_ops::ENROLL,
+                        serde_json::to_value(&params).expect("enroll request"),
+                    )
+                    .await
+                    .map_err(ops_error)?;
+                if reply["state"] == "active" {
+                    return print_reply(output, &reply);
+                }
+                if reply["state"] != "pending" {
+                    return Err(CliError::new(EXIT_FAILURE, "unreadable enrollment reply"));
+                }
+                writeln!(
+                    output,
+                    "Verification code: {}",
+                    reply["code"].as_str().ok_or_else(|| CliError::new(
+                        EXIT_FAILURE,
+                        "pending enrollment has no code"
+                    ))?
+                )
+                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+                print_reply(&mut output, &reply["enrollment"])?;
+                writeln!(output, "Waiting for approval on another device; Ctrl-C keeps the enrollment for --resume.").and_then(|_| output.flush())
+                    .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+                params = EnrollParams {
+                    resume: true,
+                    poll_errors: reply["poll_errors"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .min(u32::MAX as u64) as u32,
+                    ..Default::default()
+                };
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    reply["retry_after_s"].as_u64().unwrap_or(1).clamp(1, 3600),
+                ))
+                .await;
+            }
+        }
+        "login" => {
+            let reply = ops
+                .call(
+                    crate::secret_ops::LOGIN,
+                    serde_json::to_value(login_params(args)?).expect("login request"),
+                )
+                .await
+                .map_err(ops_error)?;
+            print_reply(output, &reply)
+        }
+        "withdraw" => {
+            if !args.is_empty() {
+                return Err(CliError::usage("usage: ck callosum withdraw (through the running daemon; no key or credential path)"));
+            }
+            let reply = ops
+                .call(crate::secret_ops::WITHDRAW, json!({}))
+                .await
+                .map_err(ops_error)?;
+            print_reply(output, &reply)
+        }
+        "remove" | "removal-cancel" => removal(ops, command, args, &mut input, &mut output).await,
+        _ => Err(CliError::usage("expected remove or removal-cancel")),
+    }
+}
+
+#[derive(Default)]
+struct LazyDaemonOps {
+    connection: tokio::sync::OnceCell<DaemonOps>,
+}
+
+impl PairOps for LazyDaemonOps {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+        let ops = self
+            .connection
+            .get_or_try_init(|| async {
+                let consumer = subc_client_rs::SubcConsumer::connect_default(
+                    subc_client_rs::ConsumerOptions::default(),
+                )
+                .await
+                .map_err(|error| {
+                    (
+                        "fed_target_unavailable".into(),
+                        format!("could not reach the subc daemon: {error}"),
+                    )
+                })?;
+                Ok::<_, (String, String)>(DaemonOps { consumer })
+            })
+            .await?;
+        ops.call(method, params).await
+    }
+    async fn watch(&self, _: i64) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+        Err((
+            "fed_bad_request".into(),
+            "secret operations do not open watches".into(),
+        ))
+    }
+}
+
+pub(super) fn run(command: &str, args: &[OsString]) -> Result<(), CliError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+    // Look up the target's full public keys and retype their 12-digit code
+    // before opening the daemon connection for an initial removal.
+    runtime.block_on(execute(
+        &LazyDaemonOps::default(),
+        command,
+        args,
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    ))
+}
+
+async fn removal(
+    ops: &impl PairOps,
+    command: &str,
+    args: &[OsString],
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<(), CliError> {
+    let usage = "usage: ck callosum devices remove <x25519-hex> [--rotate-token] [--account-file <owner-only-human-token-file>] [--store <daemon-store>] | remove --removal <id> | removal-cancel <id> (through the running daemon; no key or credential flags)";
+    let mut params = RemovalParams::default();
+    let mut account_file = None;
+    let mut store = None;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "removal argument")?.as_str() {
+            "--account-file" => {
+                account_file = Some(parse_path_flag(args, &mut i, "--account-file")?)
+            }
+            "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
+            "--removal" => params.removal_id = Some(parse_string_flag(args, &mut i, "--removal")?),
+            "--rotate-token" => {
+                params.rotate_token = true;
+                i += 1;
+            }
+            word if !word.starts_with('-') && params.target.is_none() => {
+                params.target = Some(word.into());
+                i += 1;
+            }
+            _ => return Err(CliError::usage(usage)),
+        }
+    }
+    if command == "removal-cancel" {
+        if params.removal_id.is_some() {
+            return Err(CliError::usage(usage));
+        }
+        params.removal_id = params.target.take();
+    }
+    if let Some(id) = &params.removal_id {
+        if params.target.is_some() || params.rotate_token || account_file.is_some() {
+            return Err(CliError::usage(usage));
+        }
+        id.parse::<fed_core::rdv::device_approval::Ulid>()
+            .map_err(|_| CliError::usage(usage))?;
+        let reply = ops
+            .call(crate::device_approvals::READ, json!({}))
+            .await
+            .map_err(ops_error)?;
+        let cards = reply["approvals"]
+            .as_array()
+            .ok_or_else(|| CliError::new(EXIT_FAILURE, "unreadable device approvals reply"))?;
+        let matching: Vec<_> = cards
+            .iter()
+            .filter(|card| card["kind"] == "removal" && card["id"].as_str() == Some(id))
+            .collect();
+        let [card] = matching.as_slice() else {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                "pending removal not found; refresh devices list",
+            ));
+        };
+        print_reply(&mut output, card)?;
+        params.code = typed_code(
+            &mut input,
+            &mut output,
+            card["code"]
+                .as_str()
+                .ok_or_else(|| CliError::new(EXIT_FAILURE, "removal has no code"))?,
+        )?;
+    } else {
+        if command != "remove" {
+            return Err(CliError::usage(usage));
+        }
+        let target = params
+            .target
+            .as_deref()
+            .ok_or_else(|| CliError::usage(usage))?;
+        let public =
+            PublicKey::from_hex(target).map_err(|error| CliError::usage(error.to_string()))?;
+        let store = daemon_store_path(store).ok_or_else(|| {
+            CliError::usage("set --store or FED_STORE_PATH and let the daemon sync first")
+        })?;
+        let own = crate::store::identity_cli_public_key(&store)
+            .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+        let ed25519 = if public == own {
+            if params.rotate_token {
+                return Err(CliError::usage("self-revoke does not rotate tokens"));
+            }
+            writeln!(output, "Remove this computer — {target}")
+                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+            crate::store::identity_cli_signing_key(&store)
+                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
+        } else {
+            if account_file.is_none() {
+                return Err(CliError::usage(
+                    "other-computer removal requires --account-file",
+                ));
+            }
+            let binding = crate::store::enrollment_cli_account_binding(&store)
+                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
+                .ok_or_else(|| {
+                    CliError::new(
+                        EXIT_FAILURE,
+                        "let the daemon sync the account device list first",
+                    )
+                })?;
+            let card = crate::store::rdv_cli_registry_removal_card(&store, public, &binding)
+                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
+                .ok_or_else(|| {
+                    CliError::new(EXIT_FAILURE, "target is not in the account device list")
+                })?;
+            writeln!(
+                output,
+                "Remove computer {target}\n  Name (untrusted): {:?}; platform: {:?}",
+                card.name, card.platform
+            )
+            .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+            card.ed25519_pubkey_hex
+        };
+        let (fingerprint, code) = fed_core::rdv::approval_wire::fingerprint_code(
+            "rendezvous",
+            target,
+            &ed25519,
+            Some(target),
+        )
+        .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+        params.code = typed_code(&mut input, &mut output, &code)?;
+        params.confirmed = Some(super::device_approval::ConfirmedTarget {
+            id: target.into(),
+            ed25519,
+            fingerprint,
+        });
+        params.account_token = account_file.as_deref().map(read_account_file).transpose()?;
+    }
+    let operation = if command == "remove" {
+        crate::secret_ops::REMOVE
+    } else {
+        crate::secret_ops::REMOVAL_CANCEL
+    };
+    let reply = ops
+        .call(
+            operation,
+            serde_json::to_value(params).expect("removal request"),
+        )
+        .await
+        .map_err(ops_error)?;
+    print_reply(output, &reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::VecDeque, sync::Mutex};
+
+    struct Ops {
+        calls: Mutex<Vec<(String, Value)>>,
+        replies: Mutex<VecDeque<Value>>,
+    }
+    impl Ops {
+        fn new(replies: Vec<Value>) -> Self {
+            Self {
+                calls: Default::default(),
+                replies: Mutex::new(replies.into()),
+            }
+        }
+    }
+    impl PairOps for Ops {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+            self.calls.lock().unwrap().push((method.into(), params));
+            Ok(self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected daemon request"))
+        }
+        async fn watch(
+            &self,
+            _: i64,
+        ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+            panic!("no watch")
+        }
+    }
+
+    fn private_file(path: &Path, contents: &str) {
+        fs::write(path, contents).unwrap();
+        cortexkit_lease::protect_file(path).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enroll_sends_ephemeral_human_proof_and_polls_only_through_daemon_op() {
+        let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+        let token = fixture.dir.join("human.jwt");
+        let context = fixture.dir.join("human.context");
+        private_file(&token, "human.signin.token");
+        private_file(&context, "human-signin-context");
+        let ops = Ops::new(vec![
+            json!({"state":"pending","code":"123456789012","enrollment":{"state":"pending"},"retry_after_s":1}),
+            json!({"state":"active"}),
+        ]);
+        let args = vec![
+            "--account-file".into(),
+            token.into_os_string(),
+            "--signin-context-file".into(),
+            context.into_os_string(),
+        ];
+        let mut output = Vec::new();
+        execute(&ops, "enroll", &args, &b""[..], &mut output)
+            .await
+            .unwrap();
+        let calls = ops.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, crate::secret_ops::ENROLL);
+        assert_eq!(calls[0].1["account_token"], "human.signin.token");
+        assert_eq!(calls[0].1["signin_context"], "human-signin-context");
+        assert_eq!(calls[1].0, crate::secret_ops::ENROLL);
+        assert_eq!(calls[1].1["resume"], true);
+        assert!(calls[1].1["account_token"].is_null());
+        assert!(calls[1].1["signin_context"].is_null());
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .contains("Verification code: 123456789012"));
+    }
+
+    #[tokio::test]
+    async fn login_imports_token_and_pin_only_through_daemon_op() {
+        let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+        let path = fixture.dir.join("import.token");
+        private_file(&path, "issued-device-token\n");
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("account", [7; 32]).pin();
+        let args = vec![
+            "--token-file".into(),
+            path.into_os_string(),
+            "--account-key-id".into(),
+            pin.key_id.clone().into(),
+            "--account-key-pubkey".into(),
+            pin.ed25519_pubkey_hex.clone().into(),
+        ];
+        let ops = Ops::new(vec![json!({"state":"active"})]);
+        execute(&ops, "login", &args, &b""[..], Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            *ops.calls.lock().unwrap(),
+            vec![(
+                crate::secret_ops::LOGIN.into(),
+                json!({"device_token":"issued-device-token","account_signing_key":pin})
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn withdraw_uses_daemon_op_without_key_or_credential_flags() {
+        let ops = Ops::new(vec![json!({"state":"withdrawn"})]);
+        execute(&ops, "withdraw", &[], &b""[..], Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            *ops.calls.lock().unwrap(),
+            vec![(crate::secret_ops::WITHDRAW.into(), json!({}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_removal_retypes_store_bound_code_before_any_daemon_request() {
+        let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+        let device = DeviceKeypair::generate().unwrap();
+        fixture
+            .store
+            .record_public_key(device.public(), device.cloud_signing_public_hex())
+            .unwrap();
+        let own = device.public().to_hex();
+        let ed = device.cloud_signing_public_hex().unwrap();
+        let (_, code) =
+            fed_core::rdv::approval_wire::fingerprint_code("rendezvous", &own, &ed, Some(&own))
+                .unwrap();
+        fs::remove_file(fixture.dir.join("key.json")).unwrap();
+        fs::remove_file(&fixture.credential).unwrap();
+        let args = vec![
+            own.clone().into(),
+            "--store".into(),
+            fixture.path.clone().into_os_string(),
+        ];
+        let ops = Ops::new(vec![json!({"ok":true})]);
+        execute(
+            &ops,
+            "remove",
+            &args,
+            format!("{code}\n").as_bytes(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        {
+            let calls = ops.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, crate::secret_ops::REMOVE);
+            assert_eq!(calls[0].1["target"], own);
+            assert_eq!(calls[0].1["confirmed"]["ed25519"], ed);
+            assert_eq!(calls[0].1["code"], code.replace('-', ""));
+        }
+
+        let refused = Ops::new(vec![]);
+        assert!(
+            execute(&refused, "remove", &args, &b"wrong\n"[..], Vec::new())
+                .await
+                .is_err()
+        );
+        assert!(refused.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_remove_and_removal_cancel_use_separate_daemon_mutations_after_retype() {
+        const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        for (command, args, operation) in [
+            (
+                "remove",
+                vec!["--removal".into(), ID.into()],
+                crate::secret_ops::REMOVE,
+            ),
+            (
+                "removal-cancel",
+                vec![ID.into()],
+                crate::secret_ops::REMOVAL_CANCEL,
+            ),
+        ] {
+            let card = json!({"approvals":[{"kind":"removal","id":ID,"code":"123456789012"}]});
+            let ops = Ops::new(vec![card.clone(), json!({"ok":true})]);
+            execute(&ops, command, &args, &b"123456789012\n"[..], Vec::new())
+                .await
+                .unwrap();
+            {
+                let calls = ops.calls.lock().unwrap();
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0], (crate::device_approvals::READ.into(), json!({})));
+                assert_eq!(calls[1].0, operation);
+                assert_eq!(calls[1].1["removal_id"], ID);
+                assert_eq!(calls[1].1["code"], "123456789012");
+            }
+
+            let refused = Ops::new(vec![card]);
+            assert!(
+                execute(&refused, command, &args, &b"wrong\n"[..], Vec::new())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                refused.calls.lock().unwrap().len(),
+                1,
+                "only the read-only lookup may precede confirmation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_commands_refuse_identity_key_flags_without_a_daemon_request() {
+        for command in ["enroll", "login", "remove", "removal-cancel", "withdraw"] {
+            let ops = Ops::new(vec![]);
+            assert!(
+                execute(
+                    &ops,
+                    command,
+                    &["--key".into(), "private-key".into()],
+                    &b""[..],
+                    Vec::new()
+                )
+                .await
+                .is_err(),
+                "{command}"
+            );
+            assert!(ops.calls.lock().unwrap().is_empty());
+        }
+    }
+}

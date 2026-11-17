@@ -1,12 +1,15 @@
+#[cfg(any(test, feature = "fault-hooks"))]
 use crate::rdv_control::RendezvousCredential;
 use serde::Serialize;
 use std::{fs, path::Path};
 
+#[cfg(any(test, feature = "fault-hooks"))]
 pub(crate) enum CredentialFileError {
     NotFound(String),
     Invalid(String),
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 impl CredentialFileError {
     pub(crate) fn into_string(self) -> String {
         match self {
@@ -15,6 +18,7 @@ impl CredentialFileError {
     }
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 pub(crate) fn load_credential_file(
     path: &Path,
 ) -> Result<RendezvousCredential, CredentialFileError> {
@@ -50,6 +54,7 @@ pub(crate) fn load_credential_file(
     parse_credential_file(path, &raw).map_err(CredentialFileError::Invalid)
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 pub(crate) fn parse_credential_file(
     path: &Path,
     raw: &str,
@@ -70,6 +75,7 @@ pub(crate) fn parse_credential_file(
     }
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 pub fn load_credential(path: &Path) -> Result<RendezvousCredential, String> {
     #[cfg(test)]
     record_credential_load_thread(path);
@@ -101,6 +107,7 @@ pub(crate) fn credential_load_threads(path: &Path) -> Vec<std::thread::ThreadId>
         .collect()
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
     let _writer = credential_writer(path)?;
     write_credential_locked(path, credential)
@@ -109,6 +116,7 @@ pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Resul
 /// Mutate the latest credential rather than publishing a session's stale copy.
 /// The stable sidecar lock also serializes daemon renewal with operator writes
 /// across processes; locking the credential inode would not survive rename.
+#[cfg(any(test, feature = "fault-hooks"))]
 pub fn update_credential<F>(path: &Path, update: F) -> Result<(), String>
 where
     F: FnOnce(&mut RendezvousCredential) -> Result<(), String>,
@@ -143,6 +151,7 @@ fn credential_writer(path: &Path) -> Result<fs::File, String> {
     Ok(file)
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 fn write_credential_locked(path: &Path, credential: &RendezvousCredential) -> Result<(), String> {
     write_credential_locked_with(path, credential, protect_credential_file)
 }

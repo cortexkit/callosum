@@ -2,7 +2,7 @@
 use crate::runtime::RendezvousRuntime;
 use fed_core::frame::{valid_machine_id, HubAnnouncement};
 use serde_json::{json, Value};
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
 use subc_protocol::Principal;
 
@@ -115,7 +115,7 @@ where
 }
 
 pub async fn account_pin_read(
-    path: Option<PathBuf>,
+    source: Option<Arc<crate::secret_source::SecretSource>>,
     caller: Option<&Principal>,
     value: &Value,
 ) -> HandlerOutcome {
@@ -123,13 +123,14 @@ pub async fn account_pin_read(
         return refusal;
     }
     let read = crate::blocking::run_blocking("account pin read", move || {
-        let Some(path) = path else {
+        let Some(source) = source else {
             return Err(crate::sharing::error(
                 "fed_not_ready",
                 "computer is not enrolled",
             ));
         };
-        crate::rdv_control::account_pin_from_credential_file(&path)
+        source
+            .account_pin()
             .map_err(|_| {
                 crate::sharing::error("fed_target_unavailable", "could not read enrollment")
             })?

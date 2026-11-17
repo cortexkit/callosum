@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+use fed_module::secret_ops;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -24,8 +26,8 @@ use fed_module::blocking::run_blocking;
 use fed_module::devices_watch;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::rdv_control::{
-    bind_candidate_listener, load_credential, spawn_control_client,
-    spawn_local_candidate_advertiser, ListenerFamilies,
+    bind_candidate_listener, spawn_control_client, spawn_local_candidate_advertiser,
+    ListenerFamilies,
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::{
@@ -453,6 +455,31 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: secret_ops::ENROLL.to_string(),
+                    description: Some("Enrolls this computer using ephemeral human sign-in proof; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: secret_ops::LOGIN.to_string(),
+                    description: Some("Imports a device token and account public pin into the daemon; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: secret_ops::REMOVE.to_string(),
+                    description: Some("Removes the confirmed device using daemon-owned keys; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: secret_ops::REMOVAL_CANCEL.to_string(),
+                    description: Some("Cancels a confirmed pending removal; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: secret_ops::WITHDRAW.to_string(),
+                    description: Some("Withdraws this computer from a pending enrollment; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: device_approvals::READ.to_string(),
                     description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -686,7 +713,7 @@ async fn run_module(
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
-        account_credential_path: std::sync::Mutex::new(None),
+        account_source: std::sync::Mutex::new(None),
         push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
         deferred_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
         candidate_updates: std::sync::OnceLock::new(),
@@ -695,6 +722,7 @@ async fn run_module(
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
         device_approvals: std::sync::OnceLock::new(),
+        secret_commands: std::sync::OnceLock::new(),
         local_pairing: std::sync::OnceLock::new(),
         cpair: std::sync::OnceLock::new(),
         module_handle: std::sync::OnceLock::new(),
@@ -732,8 +760,18 @@ async fn run_module(
 
     // Device identity + profile (validated against our own public key).
     let device_key_path = extract_device_key_path(&profile_raw)?;
-    let keypair =
-        Arc::new(DeviceKeypair::load(&device_key_path).map_err(|e| format!("device key: {e}"))?);
+    // Loading the identity and recording its public half can touch disk while
+    // local health requests are already being served.
+    let key_path = device_key_path.clone();
+    let identity_store = Arc::clone(&store);
+    let secrets = Arc::new(
+        run_blocking("daemon identity startup", move || {
+            fed_module::secret_source::SecretSource::load_identity(&key_path, identity_store)
+        })
+        .await
+        .map_err(|error| error.to_string())??,
+    );
+    let keypair = secrets.keypair();
     *handler_state
         .device_keypair
         .lock()
@@ -767,6 +805,15 @@ async fn run_module(
         keypair.public(),
         is_computer,
     );
+    if let Some(config) = &profile.rendezvous {
+        let source = Arc::clone(&secrets);
+        let path = config.device_token_path.clone();
+        run_blocking("credential state migration", move || {
+            source.initialize_credential(&path)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
     let waiting_for_approval = profile
         .rendezvous
         .as_ref()
@@ -784,40 +831,48 @@ async fn run_module(
     });
     let renewal = profile.rendezvous.as_ref().map(|config| {
         Arc::new(fed_module::rdv_renew::Renewal::production(
-            config.device_token_path.clone(),
+            Arc::clone(&secrets),
             &config.control_url,
-            Arc::clone(&keypair),
         ))
     });
     if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
         let _ = handler_state
             .device_approvals
             .set(device_approvals::Cloud::new(
-                config.device_token_path.clone(),
+                Arc::clone(&secrets),
                 config.control_url.clone(),
-                Arc::clone(&keypair),
                 Arc::clone(renewal),
             ));
+    }
+    if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
+        if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+            let context = secret_ops::Context::new(
+                Arc::clone(&secrets),
+                device_key_path.clone(),
+                &config.control_url,
+                PathBuf::from(path),
+                Arc::clone(renewal),
+            )?;
+            let _ = handler_state.secret_commands.set(Arc::new(context));
+        }
     }
     let push_device_reader = profile
         .rendezvous
         .as_ref()
-        .map(PushDeviceReader::from_rendezvous)
+        .map(|config| PushDeviceReader::from_rendezvous(config, Arc::clone(&secrets)))
         .transpose()?;
     *handler_state
-        .account_credential_path
+        .account_source
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = profile
-        .rendezvous
-        .as_ref()
-        .map(|config| config.device_token_path.clone());
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        profile.rendezvous.as_ref().map(|_| Arc::clone(&secrets));
     *handler_state
         .push_device_reader
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = push_device_reader;
     let startup_tombstones = match profile.rendezvous.as_ref() {
         Some(_) if waiting_for_approval => Vec::new(),
-        Some(config) => load_credential(&config.device_token_path)?.tombstones,
+        Some(_) => store.enrollment_tombstones().map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
     let shutdown = CancellationToken::new();
@@ -851,6 +906,7 @@ async fn run_module(
     let authority_domains = AuthorityDomains::reconstruct(&store);
     let probe_watch = fed_module::reachability::ProbeWatch::default();
     let shared = Arc::new(Shared {
+        secrets: std::sync::OnceLock::from(Arc::clone(&secrets)),
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
         catalog_tx: new_catalog_watch(),
@@ -1329,7 +1385,7 @@ struct FedModuleHandlerState {
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
-    account_credential_path: std::sync::Mutex<Option<PathBuf>>,
+    account_source: std::sync::Mutex<Option<Arc<fed_module::secret_source::SecretSource>>>,
     push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
     deferred_callers: std::sync::Mutex<
         std::collections::HashMap<(u16, u32), fed_module::runtime::deferred_tools::Caller>,
@@ -1343,6 +1399,7 @@ struct FedModuleHandlerState {
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
+    secret_commands: std::sync::OnceLock<Arc<secret_ops::Context>>,
     /// Computer pairing candidates and unpair, set once the profile and
     /// store paths are known.
     local_pairing: std::sync::OnceLock<Arc<computer_pairing::LocalPairing>>,
@@ -1559,7 +1616,7 @@ impl ModuleHandler for FedModuleHandler {
             ACCOUNT_PIN_READ_OPERATION => {
                 let path = self
                     .state
-                    .account_credential_path
+                    .account_source
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
@@ -1624,7 +1681,7 @@ impl ModuleHandler for FedModuleHandler {
             ACCOUNT_READ_OPERATION => {
                 let path = self
                     .state
-                    .account_credential_path
+                    .account_source
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
@@ -1887,6 +1944,19 @@ impl ModuleHandler for FedModuleHandler {
                         .await
                 }
             }
+            secret_ops::ENROLL
+            | secret_ops::LOGIN
+            | secret_ops::REMOVE
+            | secret_ops::REMOVAL_CANCEL
+            | secret_ops::WITHDRAW => {
+                secret_ops::handle(
+                    self.state.secret_commands.get().cloned(),
+                    &request.method,
+                    caller.as_ref(),
+                    request.value,
+                )
+                .await
+            }
             device_approvals::READ => {
                 device_approvals::read(
                     self.state.device_approvals.get(),
@@ -2068,7 +2138,7 @@ impl ModuleHandler for FedModuleHandler {
 struct PushDeviceReader {
     client: Client,
     base_url: Url,
-    credential_path: PathBuf,
+    secrets: Arc<fed_module::secret_source::SecretSource>,
 }
 
 /// A panicked load comes back as an ordinary load error, which the push device
@@ -2076,7 +2146,7 @@ struct PushDeviceReader {
 async fn load_push_credential_with<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    // Reload on every request so token rotation needs no cache invalidation.
+    // Store reads can touch disk, so keep them off the async worker.
     run_blocking(PUSH_CREDENTIAL_LOAD, load)
         .await
         .map_err(|failed| failed.to_string())
@@ -2085,19 +2155,25 @@ async fn load_push_credential_with<T: Send + 'static>(
 const PUSH_CREDENTIAL_LOAD: &str = "credential load";
 
 async fn load_push_credential(
-    path: PathBuf,
+    secrets: Arc<fed_module::secret_source::SecretSource>,
 ) -> Result<fed_module::rdv_control::RendezvousCredential, String> {
-    load_push_credential_with(move || load_credential(&path))
+    load_push_credential_with(move || secrets.credential())
         .await
         .and_then(|loaded| loaded)
 }
 
 impl PushDeviceReader {
-    fn from_rendezvous(config: &fed_core::profile::RendezvousConfig) -> Result<Self, String> {
-        Self::from_control_url(&config.control_url, &config.device_token_path)
+    fn from_rendezvous(
+        config: &fed_core::profile::RendezvousConfig,
+        secrets: Arc<fed_module::secret_source::SecretSource>,
+    ) -> Result<Self, String> {
+        Self::from_control_url(&config.control_url, secrets)
     }
 
-    fn from_control_url(control_url: &str, credential_path: &Path) -> Result<Self, String> {
+    fn from_control_url(
+        control_url: &str,
+        secrets: Arc<fed_module::secret_source::SecretSource>,
+    ) -> Result<Self, String> {
         let mut base_url =
             Url::parse(control_url).map_err(|error| format!("invalid rendezvous URL: {error}"))?;
         let scheme = match base_url.scheme() {
@@ -2118,13 +2194,13 @@ impl PushDeviceReader {
         Ok(Self {
             client,
             base_url,
-            credential_path: credential_path.to_path_buf(),
+            secrets,
         })
     }
 
     async fn read(&self, target_x25519_pubkey_hex: &str) -> Result<Vec<u8>, String> {
         validate_target_x25519_pubkey_hex(target_x25519_pubkey_hex)?;
-        let credential = load_push_credential(self.credential_path.clone()).await?;
+        let credential = load_push_credential(self.secrets.clone()).await?;
         let url = self
             .base_url
             .join(target_x25519_pubkey_hex)
@@ -2216,9 +2292,12 @@ async fn local_effect_status(store: Arc<FedStore>, value: Value) -> HandlerOutco
     .await
 }
 
-async fn local_account_read(value: Value, credential_path: Option<PathBuf>) -> HandlerOutcome {
+async fn local_account_read(
+    value: Value,
+    source: Option<Arc<fed_module::secret_source::SecretSource>>,
+) -> HandlerOutcome {
     blocking_management_read(ACCOUNT_CREDENTIAL_READ, move || {
-        handle_local_account_read_value(&value, credential_path.as_deref())
+        handle_local_account_read_value(&value, source.as_deref())
     })
     .await
 }
@@ -2235,7 +2314,7 @@ async fn local_peer_keys_read(
 
 fn handle_local_account_read_value(
     value: &Value,
-    credential_path: Option<&Path>,
+    source: Option<&fed_module::secret_source::SecretSource>,
 ) -> HandlerOutcome {
     if let Err(message) = validate_local_account_read(value) {
         return HandlerOutcome::Error {
@@ -2243,10 +2322,10 @@ fn handle_local_account_read_value(
             message,
         };
     }
-    let Some(credential_path) = credential_path else {
+    let Some(source) = source else {
         return local_account_not_enrolled();
     };
-    match fed_module::rdv_control::account_id_from_credential_file(credential_path) {
+    match source.account_id() {
         Ok(Some(account_id)) => HandlerOutcome::Response(
             serde_json::to_vec(&serde_json::json!({ "account_id": account_id }))
                 .expect("account read response serialization cannot fail"),
@@ -2665,16 +2744,12 @@ mod tests {
     async fn rotated_push_credential_is_loaded_on_the_next_request() {
         let root = temp_dir("push-token-rotation");
         let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
-        let first = load_push_credential(reader.credential_path.clone())
-            .await
-            .unwrap();
+        let first = load_push_credential(reader.secrets.clone()).await.unwrap();
         assert_eq!(first.device_token, "test-device-bearer");
         let mut rotated = first;
         rotated.device_token = "rotated-test-bearer".into();
-        fed_module::rdv_control::write_credential(&reader.credential_path, &rotated).unwrap();
-        let second = load_push_credential(reader.credential_path.clone())
-            .await
-            .unwrap();
+        reader.secrets.replace_for_test(rotated).unwrap();
+        let second = load_push_credential(reader.secrets.clone()).await.unwrap();
         assert_eq!(second.device_token, "rotated-test-bearer");
         std::fs::remove_dir_all(root).ok();
     }
@@ -2839,7 +2914,7 @@ mod tests {
         let root = temp_dir("join-error-push-credential");
         let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
         fault::arm_panic(PUSH_CREDENTIAL_LOAD);
-        let error = load_push_credential(reader.credential_path.clone())
+        let error = load_push_credential(reader.secrets.clone())
             .await
             .unwrap_err();
         assert_eq!(
@@ -3122,6 +3197,11 @@ mod tests {
             (device_approvals::READ, "query"),
             (device_approvals::WATCH, "query"),
             (device_approvals::ANSWER, "mutate"),
+            (secret_ops::ENROLL, "mutate"),
+            (secret_ops::LOGIN, "mutate"),
+            (secret_ops::REMOVE, "mutate"),
+            (secret_ops::REMOVAL_CANCEL, "mutate"),
+            (secret_ops::WITHDRAW, "mutate"),
         ] {
             assert_eq!(
                 operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
@@ -3329,7 +3409,7 @@ mod tests {
             storage_tx: std::sync::Mutex::new(None),
             store: std::sync::Mutex::new(Some(Arc::clone(&store))),
             push_device_reader: std::sync::Mutex::new(None),
-            account_credential_path: std::sync::Mutex::new(None),
+            account_source: std::sync::Mutex::new(None),
             push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
             deferred_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
             candidate_updates: std::sync::OnceLock::new(),
@@ -3338,6 +3418,7 @@ mod tests {
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
             device_approvals: std::sync::OnceLock::new(),
+            secret_commands: std::sync::OnceLock::new(),
             local_pairing: std::sync::OnceLock::new(),
             cpair: std::sync::OnceLock::new(),
             module_handle: std::sync::OnceLock::new(),
@@ -3555,7 +3636,7 @@ mod tests {
                 storage_tx: std::sync::Mutex::new(None),
                 store: std::sync::Mutex::new(None),
                 push_device_reader: std::sync::Mutex::new(None),
-                account_credential_path: std::sync::Mutex::new(None),
+                account_source: std::sync::Mutex::new(None),
                 push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 deferred_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 candidate_updates: std::sync::OnceLock::new(),
@@ -3564,6 +3645,7 @@ mod tests {
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
                 device_approvals: std::sync::OnceLock::new(),
+                secret_commands: std::sync::OnceLock::new(),
                 local_pairing: std::sync::OnceLock::new(),
                 cpair: std::sync::OnceLock::new(),
                 module_handle: std::sync::OnceLock::new(),
@@ -4326,6 +4408,14 @@ mod tests {
         .unwrap()
     }
 
+    pub(super) fn test_secret_source(path: &Path) -> Arc<fed_module::secret_source::SecretSource> {
+        fed_module::secret_source::SecretSource::for_test(
+            path,
+            Arc::new(DeviceKeypair::generate().unwrap()),
+        )
+        .unwrap()
+    }
+
     pub(super) fn test_push_device_reader(control_url: &str, root: &Path) -> PushDeviceReader {
         let credential_path = root.join("rendezvous-credential.json");
         fed_module::rdv_control::write_credential(
@@ -4342,7 +4432,8 @@ mod tests {
             },
         )
         .unwrap();
-        PushDeviceReader::from_control_url(control_url, &credential_path).unwrap()
+        PushDeviceReader::from_control_url(control_url, test_secret_source(&credential_path))
+            .unwrap()
     }
 
     pub(super) async fn push_device_stub(
@@ -4524,7 +4615,7 @@ mod tests {
 
         let response = response_value(handle_local_account_read_value(
             &account_read_request(json!({})),
-            Some(&path),
+            Some(test_secret_source(&path).as_ref()),
         ));
         assert_eq!(response, json!({"account_id": account_id}));
         assert_eq!(response.as_object().unwrap().len(), 1);
@@ -4538,7 +4629,7 @@ mod tests {
         assert_eq!(
             error_code(handle_local_account_read_value(
                 &account_read_request(json!({})),
-                Some(&missing_path),
+                Some(test_secret_source(&missing_path).as_ref()),
             )),
             "not_enrolled"
         );
@@ -4548,7 +4639,7 @@ mod tests {
         assert_eq!(
             error_code(handle_local_account_read_value(
                 &account_read_request(json!({})),
-                Some(&empty_token_path),
+                Some(test_secret_source(&empty_token_path).as_ref()),
             )),
             "not_enrolled"
         );
@@ -4575,7 +4666,7 @@ mod tests {
         assert_eq!(
             error_code(handle_local_account_read_value(
                 &account_read_request(json!({})),
-                Some(&path),
+                Some(test_secret_source(&path).as_ref()),
             )),
             "credential_invalid"
         );
@@ -4584,7 +4675,7 @@ mod tests {
         assert_eq!(
             error_code(handle_local_account_read_value(
                 &account_read_request(json!({})),
-                Some(&path),
+                Some(test_secret_source(&path).as_ref()),
             )),
             "credential_invalid"
         );
@@ -4663,7 +4754,7 @@ mod tests {
         let root = temp_dir("push-device-missing-credential");
         let reader = PushDeviceReader::from_control_url(
             "ws://127.0.0.1:9/v1/ws",
-            &root.join("missing-credential.json"),
+            test_secret_source(&root.join("missing-credential.json")),
         )
         .unwrap();
         assert_push_device_read_error(
@@ -4671,22 +4762,15 @@ mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let root = temp_dir("push-device-unreadable-credential");
-            let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
-            std::fs::set_permissions(
-                &reader.credential_path,
-                std::fs::Permissions::from_mode(0o644),
-            )
-            .unwrap();
-            assert_push_device_read_error(
-                handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
-            );
-            std::fs::remove_dir_all(root).unwrap();
-        }
+        let root = temp_dir("push-device-source-unavailable");
+        let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
+        reader
+            .secrets
+            .fail_read_for_test("unavailable credential source");
+        assert_push_device_read_error(
+            handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+        );
+        std::fs::remove_dir_all(root).unwrap();
 
         for status in ["401 Unauthorized", "403 Forbidden"] {
             let root = temp_dir("push-device-auth");

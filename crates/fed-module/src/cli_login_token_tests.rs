@@ -13,7 +13,6 @@ fn login_token_file_refuses_group_or_other_readable_permissions() {
 
     let login_args = || {
         vec![
-            credential_path.as_os_str().to_owned(),
             OsString::from("--token-file"),
             token_path.as_os_str().to_owned(),
             OsString::from("--account-key-id"),
@@ -22,7 +21,10 @@ fn login_token_file_refuses_group_or_other_readable_permissions() {
             OsString::from("01".repeat(32)),
         ]
     };
-    let error = cmd_login(&login_args()).unwrap_err();
+    let error = match super::secret_ops::login_params(&login_args()) {
+        Err(error) => error,
+        Ok(_) => panic!("readable-by-others token file was accepted"),
+    };
     assert!(
         error.message.contains("readable by other users"),
         "unexpected login error: {}",
@@ -34,10 +36,12 @@ fn login_token_file_refuses_group_or_other_readable_permissions() {
     );
 
     fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
-    cmd_login(&login_args()).unwrap();
-    let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(&credential_path).unwrap()).unwrap();
-    assert_eq!(saved["device_token"], "device-bearer-token");
+    let request = super::secret_ops::login_params(&login_args()).unwrap();
+    assert_eq!(request.device_token, "device-bearer-token");
+    assert!(
+        !credential_path.exists(),
+        "the CLI never writes the daemon's credential backend"
+    );
 
     fs::remove_dir_all(&root).unwrap();
 }

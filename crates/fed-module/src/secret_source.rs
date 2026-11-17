@@ -3,6 +3,8 @@
 //! The file backend is temporary: callers consume memory and public store state,
 //! so replacing the backend with the vault does not add vault work per request.
 pub(crate) mod files;
+#[cfg(any(test, feature = "fault-hooks"))]
+mod test_support;
 
 use std::{
     fs,
@@ -31,7 +33,7 @@ impl SecretSource {
     pub fn load_identity(path: &Path, store: Arc<FedStore>) -> Result<Self, String> {
         let keypair = Arc::new(DeviceKeypair::load(path).map_err(|e| format!("device key: {e}"))?);
         store
-            .record_public_key(keypair.public())
+            .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
             .map_err(|e| e.to_string())?;
         Ok(Self::from_keypair(keypair, store))
     }
@@ -95,14 +97,13 @@ impl SecretSource {
             return Ok(());
         };
         let mut fields = Vec::new();
-        for name in ["account_signing_key", "tombstones"] {
-            if let Some(value) = document.get(name) {
-                fields.push((name.to_owned(), value.clone()));
-            }
+        if let Some(value) = document.get("account_signing_key") {
+            fields.push(("account_signing_key".to_owned(), value.clone()));
         }
         if !fields.is_empty() {
-            let account = crate::rdv_control::decode_device_token_account_id(token)?;
-            fields.push(("account_id".into(), json!(account)));
+            if let Ok(account) = crate::rdv_control::decode_device_token_account_id(token) {
+                fields.push(("account_id".into(), json!(account)));
+            }
         }
         let conflicts = self
             .store
@@ -110,6 +111,34 @@ impl SecretSource {
             .map_err(|e| e.to_string())?;
         for name in conflicts {
             tracing::warn!(target: "secret-source", field = name, "credential file differs from public store state; keeping the store value");
+        }
+        if let Some(value) = document.get("tombstones") {
+            let tombstones: Vec<fed_core::rdv::LocalTombstoneRecord> =
+                serde_json::from_value(value.clone())
+                    .map_err(|error| format!("legacy tombstones: {error}"))?;
+            let before = self
+                .store
+                .enrollment_tombstones()
+                .map_err(|error| error.to_string())?
+                .len();
+            for (index, record) in tombstones.iter().enumerate() {
+                match self
+                    .store
+                    .rdv_append_tombstone_classified(record)
+                    .map_err(|error| error.to_string())?
+                {
+                    crate::store::TombstoneAppend::Stored => {}
+                    crate::store::TombstoneAppend::Refused(refusal) => {
+                        tracing::warn!(target: "secret-source", index, ?refusal, "legacy tombstone replay refused; keeping the store's history")
+                    }
+                }
+            }
+            let after = self
+                .store
+                .enrollment_tombstones()
+                .map_err(|error| error.to_string())?
+                .len();
+            tracing::info!(target: "secret-source", new_tombstones = after.saturating_sub(before), "replayed legacy credential tombstones into the store");
         }
         state.token = Ok(Some(token.to_owned()));
         // Join notices and acknowledgements already have authoritative store
@@ -131,6 +160,10 @@ impl SecretSource {
 
     pub fn credential(&self) -> Result<RendezvousCredential, String> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        #[cfg(test)]
+        if let Some(path) = &state.path {
+            files::record_credential_load_thread(path);
+        }
         let device_token = state
             .token
             .clone()?
@@ -142,14 +175,13 @@ impl SecretSource {
             .ok_or_else(|| "account signing pin is missing; run ck callosum login".to_string())?;
         let tombstones = self
             .store
-            .enrollment_field("tombstones")
-            .map_err(|e| e.to_string())?
-            .unwrap_or_else(|| json!([]));
+            .enrollment_tombstones()
+            .map_err(|e| e.to_string())?;
         Ok(RendezvousCredential {
             device_token,
             account_signing_key: serde_json::from_value(account_signing_key)
                 .map_err(|e| e.to_string())?,
-            tombstones: serde_json::from_value(tombstones).map_err(|e| e.to_string())?,
+            tombstones,
             device_joined: Vec::new(),
             acked_device_fingerprints: Vec::new(),
         })
@@ -196,7 +228,7 @@ impl SecretSource {
         if state.path.is_none() {
             return Err("rendezvous is not configured".into());
         }
-        let account = crate::rdv_control::decode_device_token_account_id(&token)?;
+        let account = crate::rdv_control::decode_device_token_account_id(&token).ok();
         self.store
             .set_enrollment_fields(&[
                 ("account_signing_key", json!(pin)),
@@ -235,5 +267,14 @@ impl SecretSource {
         Ok(Some(
             json!({"account_id": account_id, "account_signing_key": pin}),
         ))
+    }
+}
+
+impl crate::runtime::Shared {
+    pub fn secrets(&self) -> Result<Arc<SecretSource>, String> {
+        self.secrets
+            .get()
+            .cloned()
+            .ok_or_else(|| "daemon secrets are not ready".into())
     }
 }

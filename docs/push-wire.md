@@ -1972,6 +1972,11 @@ peer exposure list names it.
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.enroll` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.login` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.device_remove` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.device_removal_cancel` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.withdraw` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |

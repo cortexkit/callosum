@@ -2,16 +2,42 @@
 use super::*;
 
 impl FedStore {
+    pub fn enrollment_tombstones(&self) -> Result<Vec<LocalTombstoneRecord>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut statement =
+                conn.prepare("SELECT record_json FROM rdv_tombstones ORDER BY row_id")?;
+            let rows = statement.query_map([], |row| {
+                let raw: String = row.get(0)?;
+                serde_json::from_str(&raw).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     /// Record the public half of the process identity, never its private key.
     /// Identity is local to this database and intentionally absent from trust export.
-    pub fn record_public_key(&self, public: PublicKey) -> Result<(), StoreError> {
+    pub fn record_public_key(
+        &self,
+        public: PublicKey,
+        signing: Option<String>,
+    ) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
             conn.execute(
-                "UPDATE fed_identity SET public_key_hex = ?1 WHERE id = 0",
-                [public.to_hex()],
+                "UPDATE fed_identity SET public_key_hex = ?1, ed25519_public_key_hex = ?2 WHERE id = 0",
+                rusqlite::params![public.to_hex(), signing],
             )?;
             Ok(())
         })
+    }
+
+    pub fn qr_account_binding(&self) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(account_binding)
     }
 
     pub fn enrollment_field(&self, name: &str) -> Result<Option<serde_json::Value>, StoreError> {
@@ -106,4 +132,57 @@ pub fn identity_cli_public_key(path: &Path) -> Result<PublicKey, StoreError> {
         StoreError::Backend("identity is not recorded; start the callosum daemon first".into())
     })?)
     .map_err(|error| StoreError::Backend(format!("stored public identity: {error}")))
+}
+
+pub fn identity_cli_signing_key(path: &Path) -> Result<String, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    let public: Option<String> = conn
+        .query_row(
+            "SELECT ed25519_public_key_hex FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| StoreError::Backend(format!("read public signing identity: {error}")))?;
+    public.ok_or_else(|| {
+        StoreError::Backend(
+            "public signing identity is not recorded; start callosum after key upgrade".into(),
+        )
+    })
+}
+
+pub fn enrollment_cli_account_binding(path: &Path) -> Result<Option<String>, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    account_binding(&conn)
+        .map_err(|error| StoreError::Backend(format!("read account binding: {error}")))
+}
+
+/// The pin and account id are public state; a token renewal does not change
+/// this binding, and QR polling never opens the token backend.
+pub(super) fn account_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    let (Some(account), Some(pin)) = (
+        read_field(conn, "account_id")?,
+        read_field(conn, "account_signing_key")?,
+    ) else {
+        return Ok(None);
+    };
+    let account: String = serde_json::from_value(account).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let pin: fed_core::rdv::AccountSigningKeyPin =
+        serde_json::from_value(pin).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    Ok(Some(account_binding_for_pin(&account, &pin)))
+}
+
+pub(crate) fn account_binding_for_pin(
+    account: &str,
+    pin: &fed_core::rdv::AccountSigningKeyPin,
+) -> String {
+    let identity = serde_json::to_vec(&(account, pin)).expect("string tuple serializes");
+    blake3::hash(&identity).to_hex().to_string()
 }

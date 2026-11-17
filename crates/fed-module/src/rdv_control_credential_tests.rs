@@ -15,10 +15,10 @@ fn real_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn write_token(config: &fed_core::profile::RendezvousConfig, token: String) {
-    let mut credential = load_credential(&config.device_token_path).unwrap();
+fn write_token(shared: &Shared, token: String) {
+    let mut credential = shared.secrets().unwrap().credential().unwrap();
     credential.device_token = token;
-    write_credential(&config.device_token_path, &credential).unwrap();
+    shared.secrets().unwrap().replace_for_test(credential).unwrap();
 }
 
 /// Feeds `error` to a fresh tracker until the deterministic threshold and
@@ -60,7 +60,7 @@ async fn locally_expired_credential_still_dials() {
         }))
         .unwrap(),
     );
-    write_token(&config, format!("{body}.sig"));
+    write_token(&shared, format!("{body}.sig"));
     let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_sender, mut updates) = watch::channel(CandidateSet::empty());
     tokio::select! {
@@ -115,10 +115,10 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
     let key = AccountSigningKeyPair::from_seed("account-test", [18; 32]);
     let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
     write_token(
-        &config,
+        &shared,
         token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
     );
-    let credential = load_credential(&config.device_token_path).unwrap();
+    let credential = shared.secrets().unwrap().credential().unwrap();
     std::fs::remove_file(&config.device_token_path).unwrap();
     rdv_pending::save(
         &config.device_token_path,
@@ -129,15 +129,12 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
     let other = DeviceKeypair::generate().unwrap();
     let mut old_credential = credential.clone();
     old_credential.device_token = token(&other, real_now_ms() + 60 * 86_400_000);
-    write_credential(&config.device_token_path, &old_credential).unwrap();
+    shared.secrets().unwrap().replace_for_test(old_credential.clone()).unwrap();
     let http = Arc::new(FakeHttp::new());
-    let renewal = Arc::new(Renewal::new(
-        config.device_token_path.clone(),
-        &config.control_url,
-        Arc::clone(&shared.keypair),
-        http.clone(),
-        Arc::new(RealClock),
-    ));
+    let renewal = Arc::new(Renewal::new(shared.secrets().unwrap(),
+&config.control_url,
+http.clone(),
+Arc::new(RealClock)));
     let (_relay, relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_sender, updates) = watch::channel(CandidateSet::empty());
     let task = spawn_control_client_with_renewal(
@@ -166,13 +163,13 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
     );
     assert_eq!(shared.health.status(), (false, false));
     assert_eq!(
-        load_credential(&config.device_token_path)
+        shared.secrets().unwrap().credential()
             .unwrap()
             .device_token,
         old_credential.device_token,
         "waiting must leave an old credential untouched"
     );
-    write_credential(&config.device_token_path, &credential).unwrap();
+    shared.secrets().unwrap().replace_for_test(credential).unwrap();
     rdv_pending::delete(&config.device_token_path).unwrap();
     let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
         .await
@@ -197,10 +194,10 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
     let key = AccountSigningKeyPair::from_seed("account-test", [19; 32]);
     let config = control_test_config(&root, &shared, &key, listener.local_addr().unwrap());
     write_token(
-        &config,
+        &shared,
         token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
     );
-    let active = load_credential(&config.device_token_path).unwrap();
+    let active = shared.secrets().unwrap().credential().unwrap();
     let mut pending = approval_pending(&shared.keypair);
     let other = DeviceKeypair::generate().unwrap();
     pending.enrollment.ed25519_pubkey_hex =
@@ -222,13 +219,10 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
         );
     }
     let http = Arc::new(FakeHttp::new());
-    let renewal = Arc::new(Renewal::new(
-        config.device_token_path.clone(),
-        &config.control_url,
-        Arc::clone(&shared.keypair),
-        http.clone(),
-        Arc::new(RealClock),
-    ));
+    let renewal = Arc::new(Renewal::new(shared.secrets().unwrap(),
+&config.control_url,
+http.clone(),
+Arc::new(RealClock)));
     let (_relay, requests) = crate::rdv_relay::relay_control_channel();
     let (_sender, updates) = watch::channel(CandidateSet::empty());
     let task =
@@ -257,7 +251,7 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
     );
     assert!(warnings[0].message.contains("keys do not match"));
     assert_eq!(
-        load_credential(&config.device_token_path)
+        shared.secrets().unwrap().credential()
             .unwrap()
             .device_token,
         active.device_token
@@ -277,7 +271,7 @@ async fn credential_expired_recovery_waits_reconnect_backoff_before_redialing() 
     // Sixty days left: the renewal timer leaves it alone, so only recovery
     // contacts the fake renewal service.
     let current_expiry = real_now_ms() + 60 * 86_400_000;
-    write_token(&config, token(&shared.keypair, current_expiry));
+    write_token(&shared, token(&shared.keypair, current_expiry));
     let renewed_expiry = current_expiry + 30 * 86_400_000;
     let http = Arc::new(FakeHttp::new());
     http.push(Ok(reply(
@@ -290,13 +284,10 @@ async fn credential_expired_recovery_waits_reconnect_backoff_before_redialing() 
         serde_json::json!({"device_token": token(&shared.keypair, renewed_expiry),
             "token_expires_at_ms": renewed_expiry.to_string()}),
     )));
-    let renewal = Arc::new(Renewal::new(
-        config.device_token_path.clone(),
-        &config.control_url,
-        Arc::clone(&shared.keypair),
-        http.clone(),
-        Arc::new(RealClock),
-    ));
+    let renewal = Arc::new(Renewal::new(shared.secrets().unwrap(),
+&config.control_url,
+http.clone(),
+Arc::new(RealClock)));
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = accept_hdr_async(stream, negotiate_rdv_subprotocol)
@@ -397,7 +388,7 @@ async fn unusable_local_credential_counts_towards_refused_health() {
         if case == "missing file" {
             std::fs::remove_file(&config.device_token_path).unwrap();
         } else {
-            write_token(&config, "not-a-token".into());
+            write_token(&shared, "not-a-token".into());
         }
         let error = run_control_session(
             Arc::clone(&shared),

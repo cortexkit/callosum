@@ -5,13 +5,12 @@
 //! touch the data-plane SessionDriver or its staleness reaper.
 
 #[cfg(test)]
-use std::fs;
+use std::{fs, path::Path};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::Path,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -1064,7 +1063,7 @@ fn spawn_control_client_with_renewal(
                         shared.health.set_rendezvous(RendezvousHealth::Refused);
                         if !resume_after_credential_expired(
                             &renewal,
-                            &config.device_token_path,
+                            &shared.secrets().expect("startup initialized secrets"),
                             &shared.shutdown,
                         )
                         .await
@@ -1108,22 +1107,14 @@ fn spawn_control_client_with_renewal(
 
 async fn resume_after_credential_expired(
     renewal: &Renewal,
-    path: &Path,
+    secrets: &crate::secret_source::SecretSource,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
-    let rejected_token = load_credential_off_worker(path)
-        .await
-        .ok()
-        .map(|credential| credential.device_token);
+    let rejected_token = secrets.token().ok();
     loop {
-        if load_credential_off_worker(path)
-            .await
-            .ok()
-            .is_some_and(|credential| {
-                Some(&credential.device_token) != rejected_token.as_ref()
-                    && decode_device_token_claims(&credential.device_token).is_ok()
-            })
-        {
+        if secrets.token().ok().is_some_and(|token| {
+            Some(&token) != rejected_token.as_ref() && decode_device_token_claims(&token).is_ok()
+        }) {
             return true;
         }
         let outcome = tokio::select! {
@@ -1136,7 +1127,7 @@ async fn resume_after_credential_expired(
                 deadline.min(Instant::now() + ACK_OUTBOX_POLL_INTERVAL)
             }
             CheckOutcome::Terminal => {
-                // Local expiry is diagnostic, not authorization. A hand-replaced
+                // Local expiry is diagnostic, not authorization. A daemon-owned replacement
                 // credential still has to authenticate with the service.
                 Instant::now() + ACK_OUTBOX_POLL_INTERVAL
             }
@@ -1240,9 +1231,10 @@ async fn run_control_session_with_health(
     healthy_since: &mut Option<Instant>,
 ) -> Result<(), ControlError> {
     let reconnect_generation = runtime.begin_control_reconnect();
-    let credential = load_credential_off_worker(&config.device_token_path)
-        .await
-        .map_err(ControlError::LocalCredential)?;
+    let credential =
+        load_credential_snapshot(shared.secrets().map_err(ControlError::LocalCredential)?)
+            .await
+            .map_err(ControlError::LocalCredential)?;
     // Dial even when the token's expiry is in the local past: the service
     // judges expiry, and a 401 or 4003 device_token_expired enters renewal.
     let claims = decode_device_token_claims(&credential.device_token)?;
@@ -3347,7 +3339,7 @@ fn mapping_controller(
     let rendezvous = shared.profile.rendezvous.as_ref()?;
     let echo = RendezvousAddressEcho::from_control_url(
         &rendezvous.control_url,
-        &rendezvous.device_token_path,
+        shared.secrets().ok()?,
     )
     .map_err(
         |error| tracing::debug!(target: "rdv-control", "WAN mapping echo unavailable: {error}"),
@@ -4522,13 +4514,14 @@ fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Contro
     ControlError::Protocol(format!("websocket connect: {error}"))
 }
 
+#[cfg(any(test, feature = "fault-hooks"))]
 pub use crate::secret_source::files::{load_credential, update_credential, write_credential};
-use crate::secret_source::files::{load_credential_file, CredentialFileError};
 
-/// Keep disk reads off the async worker while legacy consumers are converted.
-async fn load_credential_off_worker(path: &Path) -> Result<RendezvousCredential, String> {
-    let path = path.to_path_buf();
-    blocking_control_unit(move || load_credential(&path))
+/// The public account pin lives in SQLite, so snapshot it off the async worker.
+async fn load_credential_snapshot(
+    secrets: Arc<crate::secret_source::SecretSource>,
+) -> Result<RendezvousCredential, String> {
+    blocking_control_unit(move || secrets.credential())
         .await
         .map_err(|error| error.to_string())?
 }
@@ -4538,25 +4531,10 @@ use crate::secret_source::files::{credential_load_threads, write_credential_lock
 #[path = "rdv_control_shared_helpers_tests.rs"]
 mod shared_helpers_tests;
 
-pub(crate) fn selected_qr_credential_binding(path: &Path) -> Result<Option<String>, String> {
-    match load_credential_file(path) {
-        Ok(credential) => qr_binding(&credential).map(Some),
-        Err(CredentialFileError::NotFound(_)) => Ok(None),
-        Err(error) => Err(error.into_string()),
-    }
-}
-
-fn qr_binding(credential: &RendezvousCredential) -> Result<String, String> {
-    let account = decode_device_token_account_id(&credential.device_token)?;
-    Ok(qr_binding_for_account(credential, &account))
-}
-
 fn qr_binding_for_account(credential: &RendezvousCredential, account: &str) -> String {
     #[cfg(test)]
     QR_BINDING_COMPUTATIONS.with(|count| count.set(count.get() + 1));
-    let identity = serde_json::to_vec(&(account, &credential.account_signing_key))
-        .expect("string tuple serializes");
-    blake3::hash(&identity).to_hex().to_string()
+    crate::store::account_binding_for_pin(account, &credential.account_signing_key)
 }
 
 // Counts binding hashes on this thread, so a single-threaded test can see how
@@ -4564,37 +4542,6 @@ fn qr_binding_for_account(credential: &RendezvousCredential, account: &str) -> S
 #[cfg(test)]
 thread_local! {
     static QR_BINDING_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Read the enrolled account id without treating token expiry as account loss.
-/// The bearer credential is reloaded for each call, so re-enrollment takes
-/// effect without restarting the module.
-pub fn account_id_from_credential_file(path: &Path) -> Result<Option<String>, String> {
-    let credential = match load_credential_file(path) {
-        Ok(credential) => credential,
-        Err(CredentialFileError::NotFound(_)) => return Ok(None),
-        Err(CredentialFileError::Invalid(error)) => return Err(error),
-    };
-    if credential.device_token.trim().is_empty() {
-        return Ok(None);
-    }
-    decode_device_token_account_id(&credential.device_token).map(Some)
-}
-
-/// Read both enrollment pins from one credential snapshot, never from a refresh.
-pub fn account_pin_from_credential_file(path: &Path) -> Result<Option<serde_json::Value>, String> {
-    let credential = match load_credential_file(path) {
-        Ok(credential) => credential,
-        Err(CredentialFileError::NotFound(_)) => return Ok(None),
-        Err(CredentialFileError::Invalid(error)) => return Err(error),
-    };
-    if credential.device_token.trim().is_empty() {
-        return Ok(None);
-    }
-    let account_id = decode_device_token_account_id(&credential.device_token)?;
-    Ok(Some(
-        serde_json::json!({"account_id": account_id, "account_signing_key": credential.account_signing_key}),
-    ))
 }
 
 fn parse_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
@@ -5467,10 +5414,10 @@ mod tests {
             )));
             let shutdown = tokio_util::sync::CancellationToken::new();
             let renewal = Arc::clone(&harness.renewal);
-            let path = harness.path.clone();
+            let secrets = harness.secrets.clone();
             let cancel = shutdown.clone();
             let task = tokio::spawn(async move {
-                resume_after_credential_expired(&renewal, &path, &cancel).await
+                resume_after_credential_expired(&renewal, &secrets, &cancel).await
             });
             // Tokio time is paused, so wait in wall-clock time for the
             // refused renewal while its blocking credential read runs.
@@ -5490,7 +5437,7 @@ mod tests {
                 let mut replacement = harness.original.clone();
                 replacement.device_token =
                     token(&harness.keypair, 1_800_000_000_000 + 90 * 86_400_000);
-                write_credential(&harness.path, &replacement).unwrap();
+                harness.secrets.replace_for_test(replacement).unwrap();
                 tokio::time::advance(ACK_OUTBOX_POLL_INTERVAL).await;
                 assert!(
                     timeout(Duration::from_secs(10), task)
@@ -5538,7 +5485,7 @@ mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         assert!(timeout(
             Duration::from_secs(10),
-            resume_after_credential_expired(&h.renewal, &h.path, &shutdown)
+            resume_after_credential_expired(&h.renewal, &h.secrets, &shutdown)
         )
         .await
         .expect("CLOUD expiry recovery must not wait for manual replacement"));
@@ -5548,7 +5495,7 @@ mod tests {
             "CLOUD close must drive a real renewal exchange"
         );
         assert_ne!(
-            load_credential(&h.path).unwrap().device_token,
+            h.secrets.credential().unwrap().device_token,
             h.original.device_token
         );
         println!("CLOUD renewal-vectors-v1: WebSocket 4003 device_token_expired recovery passed");
@@ -5562,7 +5509,7 @@ mod tests {
         let shutdown = tokio_util::sync::CancellationToken::new();
         assert!(timeout(
             Duration::from_secs(10),
-            resume_after_credential_expired(&harness.renewal, &harness.path, &shutdown,)
+            resume_after_credential_expired(&harness.renewal, &harness.secrets, &shutdown,)
         )
         .await
         .expect("expired-state renewal must resume dialing"));
@@ -5572,7 +5519,7 @@ mod tests {
             "expired state must attempt renewal before waiting"
         );
         assert_eq!(
-            load_credential(&harness.path).unwrap().device_token,
+            harness.secrets.credential().unwrap().device_token,
             replacement
         );
 
@@ -5582,12 +5529,11 @@ mod tests {
             serde_json::json!({"error":"device_removed"}),
         )));
         let renewal = Arc::clone(&harness.renewal);
-        let path = harness.path.clone();
+        let secrets = harness.secrets.clone();
         let cancel = shutdown.clone();
-        let task =
-            tokio::spawn(
-                async move { resume_after_credential_expired(&renewal, &path, &cancel).await },
-            );
+        let task = tokio::spawn(async move {
+            resume_after_credential_expired(&renewal, &secrets, &cancel).await
+        });
         // Tokio time is paused here, so use a wall-clock bound while the blocking credential load runs.
         let http = Arc::clone(&harness.http);
         tokio::task::spawn_blocking(move || {
@@ -6241,7 +6187,17 @@ mod tests {
             .unwrap(),
         );
         let authority_domains = crate::runtime::AuthorityDomains::reconstruct(&store);
+        let secrets = Arc::new(crate::secret_source::SecretSource::from_keypair(
+            keypair.clone(),
+            store.clone(),
+        ));
+        if let Some(config) = &profile.rendezvous {
+            secrets
+                .initialize_credential(&config.device_token_path)
+                .unwrap();
+        }
         let shared = Arc::new(Shared {
+            secrets: std::sync::OnceLock::from(secrets),
             keypair,
             profile,
             store,
@@ -6541,9 +6497,7 @@ mod tests {
             Arc::clone(&f.local),
         );
         let own = f.local.public();
-        let binding = selected_qr_credential_binding(&f.credential)
-            .unwrap()
-            .unwrap();
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
         let mut state = SessionState::new();
         state.qr_binding = Some(binding);
         let mut sink = RecordingSink::default();
@@ -8113,17 +8067,19 @@ mod tests {
             .unwrap(),
         );
         let device_token_path = root.join("device-token.json");
-        write_credential(
-            &device_token_path,
-            &RendezvousCredential {
+        let secrets = shared.secrets().unwrap();
+        if secrets.credential_path().is_none() {
+            secrets.initialize_credential(&device_token_path).unwrap();
+        }
+        secrets
+            .replace_for_test(RendezvousCredential {
                 device_token: format!("{token_body}.test-signature"),
                 account_signing_key: account_key.pin(),
                 device_joined: Vec::new(),
                 acked_device_fingerprints: Vec::new(),
                 tombstones: Vec::new(),
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
         fed_core::profile::RendezvousConfig {
             account: true,
             control_url: format!("ws://{address}/v1/ws"),
@@ -8493,9 +8449,8 @@ mod tests {
             relay_requests,
             candidate_updates,
             Arc::new(Renewal::production(
-                config.device_token_path.clone(),
+                shared.secrets().unwrap(),
                 &config.control_url,
-                Arc::clone(&shared.keypair),
             )),
         )
         .expect("test profile configures control");

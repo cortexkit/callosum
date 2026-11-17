@@ -258,6 +258,7 @@ pub(super) fn trust_store_lease_filename() -> String {
 fn export_table_rows(
     conn: &rusqlite::Connection,
     spec: TrustTableSpec,
+    source_schema: u32,
 ) -> Result<Vec<TrustRow>, StoreError> {
     if !table_exists(conn, spec.name)
         .map_err(|error| trust_error(format!("inspect source table '{}': {error}", spec.name)))?
@@ -265,6 +266,11 @@ fn export_table_rows(
         // A backup taken before migration 58 has no sharing switches, so it
         // exports none rather than refusing.
         if spec.name == "peer_sharing" {
+            return Ok(Vec::new());
+        }
+        // Older backups lack fed_enrollment_state because their public fields
+        // still live beside the token. Export no rows for that missing table.
+        if spec.name == "fed_enrollment_state" && source_schema < 72 {
             return Ok(Vec::new());
         }
         return Err(trust_error(format!(
@@ -362,7 +368,7 @@ pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, S
     for spec in TRUST_TABLES {
         tables.insert(
             spec.name.to_string(),
-            export_table_rows(&transaction, *spec)?,
+            export_table_rows(&transaction, *spec, schema_version)?,
         );
     }
     transaction
@@ -413,6 +419,9 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
     for spec in TRUST_TABLES {
         let Some(rows) = document.tables.get(spec.name) else {
             if spec.name == "peer_sharing" && document.schema_version < 58 {
+                continue;
+            }
+            if spec.name == "fed_enrollment_state" && document.schema_version < 72 {
                 continue;
             }
             return Err(trust_error(format!(
@@ -1235,7 +1244,7 @@ fn verify_trust_import(
                 })
                 .count()
         } else {
-            document.tables[spec.name].len()
+            document.tables.get(spec.name).map_or(0, Vec::len)
         };
         if actual != expected as i64 {
             return Err(trust_error(format!(

@@ -27,11 +27,16 @@ use subc_protocol::MachineId;
 pub(crate) mod computer_pair;
 pub(crate) mod device_approval;
 mod device_approval_ops;
+pub(crate) mod enrollment;
+mod secret_ops;
+use enrollment::*;
 pub(crate) mod qr_pair;
 mod registry_pair;
 pub(crate) mod unpair;
 
-use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
+use crate::rdv_control::RendezvousCredential;
+#[cfg(test)]
+use crate::rdv_control::{write_credential, DeviceJoinedNotice};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
     export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
@@ -674,493 +679,11 @@ fn read_private_secret_file(path: &Path, flag: &str) -> Result<String, CliError>
 }
 
 fn cmd_enroll(args: &[OsString]) -> Result<(), CliError> {
-    let Some(credential_path) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum enroll <credential-path> --key <device-key-path> [--resume] [--control-url <https-base> (--account <account-id-or-jwt> | --account-file <owner-only-human-token-file>)] [--signin-context-file <owner-only-login-context-file>] [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier]; a new enrollment requires --control-url and an account bearer, while a saved enrollment resumes without them",
-        ));
-    };
-    let credential_path = Path::new(credential_path);
-    let mut device_key_path = None;
-    let mut control_url = None;
-    let mut account = None;
-    let mut account_file = None;
-    let mut device_name = None;
-    let mut platform = None;
-    let mut dev_secret = None;
-    let mut fake_verifier = false;
-    let mut resume = false;
-    let mut signin_context_file = None;
-    let mut i = 1;
-    while i < args.len() {
-        match string_arg(&args[i], "flag")?.as_str() {
-            "--key" => device_key_path = Some(parse_path_flag(args, &mut i, "--key")?),
-            "--control-url" => {
-                control_url = Some(parse_string_flag(args, &mut i, "--control-url")?)
-            }
-            "--account" => account = Some(parse_string_flag(args, &mut i, "--account")?),
-            "--account-file" => {
-                account_file = Some(parse_path_flag(args, &mut i, "--account-file")?)
-            }
-            "--signin-context-file" => {
-                signin_context_file = Some(parse_path_flag(args, &mut i, "--signin-context-file")?)
-            }
-            "--resume" => {
-                resume = true;
-                i += 1;
-            }
-            "--device-name" => {
-                device_name = Some(parse_string_flag(args, &mut i, "--device-name")?)
-            }
-            "--platform" => platform = Some(parse_string_flag(args, &mut i, "--platform")?),
-            "--dev-operator-secret" => {
-                dev_secret = Some(parse_string_flag(args, &mut i, "--dev-operator-secret")?)
-            }
-            "--fake-verifier" => {
-                fake_verifier = true;
-                i += 1;
-            }
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum enroll <credential-path> --key <device-key-path> --control-url <https-base> (--account <account-id-or-jwt> | --account-file <path>) [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier])"
-                )));
-            }
-        }
-    }
-
-    let device_key_path = require_flag(device_key_path, "--key")?;
-    recover_enrollment(credential_path, &device_key_path)?;
-    if let Some(pending) =
-        crate::rdv_pending::load(credential_path).map_err(|e| CliError::new(EXIT_FAILURE, e))?
-    {
-        if control_url
-            .as_ref()
-            .is_some_and(|url| url != &pending.control_url)
-        {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                "stored enrollment uses a different control URL",
-            ));
-        }
-        let device = DeviceKeypair::load(&device_key_path)
-            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-        return device_approval::wait(credential_path, &device_key_path, &device, pending, 0);
-    }
-    if resume {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            "no pending enrollment to resume",
-        ));
-    }
-    let control_url = require_flag(control_url, "--control-url")?;
-    let account = match (account, account_file) {
-        (Some(_), Some(_)) => {
-            return Err(CliError::usage(
-                "give either --account or --account-file, not both",
-            ))
-        }
-        (Some(account), None) => account,
-        (None, Some(path)) => read_account_file(&path)?,
-        (None, None) => {
-            return Err(CliError::usage(
-                "missing required --account or --account-file",
-            ))
-        }
-    };
-    let device_name = match device_name {
-        Some(name) => name,
-        None => default_enroll_device_name()?,
-    };
-    let platform = platform.unwrap_or_else(default_enroll_platform);
-    let dev_secret = parse_dev_operator_secret(dev_secret)?;
-    let auth = enrollment_auth(&account, fake_verifier)?;
-    let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not build enroll client: {e}")))?;
-    let control_base = parse_control_base(&control_url)?;
-
-    let device = DeviceKeypair::load(&device_key_path).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not load device key '{}': {e}",
-                device_key_path.display()
-            ),
-        )
-    })?;
-    let cloud_signing = device.require_cloud_signing_key().map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "device key '{}' cannot enroll: {e}",
-                device_key_path.display()
-            ),
-        )
-    })?;
-    recover_enrollment(credential_path, &device_key_path)?;
-    let push_seal = PushSealKeypair::generate();
-    // Each attempt writes a fresh key to its own public-key-named file without
-    // replacing the active key. An unknown network outcome retains that file
-    // because the server may have recorded it. Only confirmed enrollment makes
-    // it active; fresh keys allow recovery from a leaked notification key.
-    let staged_key = enrollment_key_path(&device_key_path, &push_seal.public().to_hex());
-    push_seal.save(&staged_key).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not write push notification sealing key '{}': {e}",
-                staged_key.display()
-            ),
-        )
-    })?;
-    let push_seal_pubkey_hex = push_seal.public().to_hex();
-
-    let capabilities = vec!["fed-serve".to_string()];
-    let challenge_request = EnrollChallengeRequest {
-        x25519_pubkey_hex: device.public().to_hex(),
-        ed25519_pubkey_hex: cloud_signing.public_key_hex(),
-        push_seal_pubkey_hex: Some(push_seal_pubkey_hex.clone()),
-        device_name: device_name.clone(),
-        platform: platform.clone(),
-        capabilities: capabilities.clone(),
-        signin_context: signin_context_file
-            .as_deref()
-            .map(|path| read_private_secret_file(path, "--signin-context-file"))
-            .transpose()?,
-    };
-    let challenge: ChallengeBody = send_rendezvous_request(
-        &client,
-        control_base
-            .join("v1/device/enroll/challenge")
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("invalid control URL: {e}")))?,
-        &auth.bearer_token,
-        dev_secret.as_deref(),
-        &challenge_request,
-        parse_challenge_body,
-        "challenge",
-    )?;
-    let proof_context = EnrollPopContext::new(
-        &device,
-        auth.account_id.clone(),
-        &challenge,
-        &device_name,
-        &platform,
-        Some(push_seal_pubkey_hex),
-    )
-    .map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("could not build enrollment proof: {e}"),
-        )
-    })?
-    // The server binds the capabilities it stored from the challenge, so the
-    // proof must cover exactly the list this request sent.
-    .with_capabilities(capabilities);
-    let pop = prove_enroll_context(&device, &proof_context)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not prove enrollment: {e}")))?;
-    let enroll_request = EnrollRequest {
-        challenge_id: challenge.challenge_id,
-        ed25519_sig_hex: pop.ed25519_sig_hex,
-        x25519_proof_hex: pop.x25519_proof_hex,
-        rotation_sig_hex: None,
-    };
-    let (enrollment, response_retry) = device_approval::enroll(
-        &client,
-        control_base
-            .join("v1/device/enroll")
-            .map_err(|e| CliError::new(EXIT_FAILURE, format!("invalid control URL: {e}")))?,
-        &auth.bearer_token,
-        dev_secret.as_deref(),
-        &enroll_request,
-    )?;
-
-    use fed_core::rdv::approval_wire::EnrollmentSuccess;
-    match enrollment {
-        EnrollmentSuccess::Active(active) => device_approval::install(
-            credential_path,
-            &device_key_path,
-            &device,
-            active.into_credential_response(),
-            &push_seal.public().to_hex(),
-        ),
-        EnrollmentSuccess::Pending {
-            enrollment,
-            enrollment_token,
-            retry_after_s: _,
-        } => {
-            let enrollment = *enrollment;
-            enrollment
-                .validate()
-                .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
-            if enrollment.account != auth.account_id
-                || enrollment.roster != "rendezvous"
-                || enrollment.device_id != device.public().to_hex()
-                || enrollment.ed25519_pubkey_hex != cloud_signing.public_key_hex()
-                || enrollment.state != "pending"
-                || enrollment_token.is_empty()
-            {
-                return Err(CliError::new(
-                    EXIT_FAILURE,
-                    "pending enrollment does not match this computer's request",
-                ));
-            }
-            let pending = crate::rdv_pending::PendingEnrollment {
-                enrollment,
-                enrollment_token,
-                control_url,
-                push_seal_pubkey_hex: push_seal.public().to_hex(),
-            };
-            crate::rdv_pending::save(credential_path, &pending)
-                .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
-            device_approval::wait(
-                credential_path,
-                &device_key_path,
-                &device,
-                pending,
-                response_retry,
-            )
-        }
-    }
-}
-
-fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
-    device_key_path.with_extension("push-seal.key")
-}
-
-fn enrollment_key_path(device_key_path: &Path, public_hex: &str) -> PathBuf {
-    device_key_path.with_extension(format!("push-seal.{public_hex}.key"))
-}
-
-fn enrollment_transition_path(credential_path: &Path) -> PathBuf {
-    credential_path.with_extension("enroll-transition.json")
-}
-
-#[derive(Deserialize)]
-struct EnrollmentAccountClaims {
-    account_id: String,
-}
-
-fn enrollment_account(device_token: &str) -> Result<String, CliError> {
-    crate::rdv_renew::decode_token_claims::<EnrollmentAccountClaims>(device_token)
-        .map(|claims| claims.account_id)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment token account: {e}")))
-}
-
-fn check_enrollment_pin(
-    credential_path: &Path,
-    account: &str,
-    pin: &AccountSigningKeyPin,
-) -> Result<(), CliError> {
-    let Ok(current) = crate::rdv_control::load_credential(credential_path) else {
-        return Ok(());
-    };
-    let Ok(claims) =
-        crate::rdv_renew::decode_token_claims::<EnrollmentAccountClaims>(&current.device_token)
-    else {
-        return Ok(());
-    };
-    if claims.account_id == account && current.account_signing_key != *pin {
-        return Err(CliError::account_key_mismatch(
-            &current.account_signing_key.key_id,
-            &pin.key_id,
-        ));
-    }
-    Ok(())
-}
-
-fn recover_enrollment(credential_path: &Path, device_key_path: &Path) -> Result<(), CliError> {
-    let journal = enrollment_transition_path(credential_path);
-    let raw = match fs::read(&journal) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                format!("read enrollment transition: {e}"),
-            ))
-        }
-    };
-    let transition: Value = serde_json::from_slice(&raw)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("parse enrollment transition: {e}")))?;
-    let public = transition["push_seal_pubkey_hex"]
-        .as_str()
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "enrollment transition has no sealing key"))?;
-    PublicKey::from_hex(public)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment transition key: {e}")))?;
-    let staged = PushSealKeypair::load(&enrollment_key_path(device_key_path, public))
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("load staged enrollment key: {e}")))?;
-    if staged.public().to_hex() != public {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            "staged enrollment key does not match confirmed key",
-        ));
-    }
-    let credential: RendezvousCredential = serde_json::from_value(transition["credential"].clone())
-        .map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!("enrollment transition credential: {e}"),
-            )
-        })?;
-    let account = enrollment_account(&credential.device_token)?;
-    check_enrollment_pin(credential_path, &account, &credential.account_signing_key)?;
-    let active_path = push_seal_key_path(device_key_path);
-    if active_path.exists() {
-        let old = PushSealKeypair::load(&active_path).map_err(|e| {
-            CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
-        })?;
-        let retained = enrollment_key_path(device_key_path, &old.public().to_hex());
-        if !retained.exists() {
-            old.save(&retained).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("retain previous enrollment key: {e}"))
-            })?;
-        }
-    }
-    // If publishing the credential file or active key is interrupted, the next
-    // enroll invocation finishes the switch recorded in this journal. The
-    // previously active key remains available throughout and after that switch.
-    publish_sign_in(
-        credential_path,
-        credential.device_token,
-        credential.account_signing_key,
-    )
-    .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
-    staged
-        .replace(&active_path)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("publish enrollment key: {e}")))?;
-    let previous = transition["previous_push_seal_pubkey_hex"].as_str();
-    let prefix = format!(
-        "{}.push-seal.",
-        device_key_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
-    let parent = device_key_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for entry in fs::read_dir(parent)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("list attempted enrollment keys: {e}")))?
-    {
-        let entry = entry.map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hex) = name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".key"))
-        else {
-            continue;
-        };
-        if PublicKey::from_hex(hex).is_ok() && hex != public && Some(hex) != previous {
-            fs::remove_file(entry.path()).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("prune attempted enrollment key: {e}"))
-            })?;
-        }
-    }
-    sync_parent_directory(&active_path)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment key cleanup: {e}")))?;
-    fs::remove_file(&journal)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("clear enrollment transition: {e}")))?;
-    sync_parent_directory(&journal)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment transition: {e}")))?;
-    Ok(())
-}
-
-/// Publish a newly issued device token and account-key pin to the credential
-/// at `path`. Only those two fields come from the new sign-in; a credential
-/// that is already readable keeps its three lists:
-/// - `tombstones`: the daemon replays these into its store at startup, so a
-///   device removal recorded here but not yet in the store would otherwise be
-///   forgotten, and the removed device could be trusted again.
-/// - `device_joined` and `acked_device_fingerprints`: the daemon now keeps join
-///   notices and acknowledgements in its store and no longer uses these, so
-///   keeping them loses nothing an older daemon wrote and costs nothing.
-///
-/// A missing or unreadable credential, including the legacy plain-token file
-/// that `login` exists to repair, is replaced outright.
-fn publish_sign_in(
-    path: &Path,
-    device_token: String,
-    account_signing_key: AccountSigningKeyPin,
-) -> Result<(), String> {
-    if crate::rdv_control::load_credential(path).is_err() {
-        return write_credential(
-            path,
-            &RendezvousCredential {
-                device_token,
-                account_signing_key,
-                device_joined: Vec::<DeviceJoinedNotice>::new(),
-                acked_device_fingerprints: Vec::new(),
-                tombstones: Vec::new(),
-            },
-        );
-    }
-    // The update re-reads the credential under the writer lock, so the lists
-    // kept are the ones on disk at the moment of writing, not this early probe.
-    crate::rdv_control::update_credential(path, |current| {
-        current.device_token = device_token;
-        current.account_signing_key = account_signing_key;
-        Ok(())
-    })
+    secret_ops::run("enroll", args)
 }
 
 fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
-    let Some(credential_path) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum login <credential-path> (--token <device-token> | --token-file <path>) --account-key-id <key-id> --account-key-pubkey <ed25519-hex>",
-        ));
-    };
-    let credential_path = Path::new(credential_path);
-    let mut token = None;
-    let mut token_file = None;
-    let mut key_id = None;
-    let mut account_pubkey = None;
-    let mut i = 1;
-    while i < args.len() {
-        match string_arg(&args[i], "flag")?.as_str() {
-            "--token" => token = Some(parse_string_flag(args, &mut i, "--token")?),
-            "--token-file" => token_file = Some(parse_path_flag(args, &mut i, "--token-file")?),
-            "--account-key-id" => {
-                key_id = Some(parse_string_flag(args, &mut i, "--account-key-id")?)
-            }
-            "--account-key-pubkey" => {
-                account_pubkey = Some(parse_string_flag(args, &mut i, "--account-key-pubkey")?)
-            }
-            "--dev-operator-secret" => {
-                return Err(CliError::usage(
-                    "--dev-operator-secret is not supported by login; use enroll for operator-authorized enrollment",
-                ));
-            }
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum login <credential-path> (--token <device-token> | --token-file <path>) --account-key-id <key-id> --account-key-pubkey <ed25519-hex>)"
-                )));
-            }
-        }
-    }
-    let token = match (token, token_file) {
-        (Some(_), Some(_)) => {
-            return Err(CliError::usage(
-                "give either --token or --token-file, not both",
-            ));
-        }
-        (Some(token), None) => token,
-        (None, Some(path)) => read_login_token_file(&path)?,
-        (None, None) => {
-            return Err(CliError::usage("missing required --token or --token-file"));
-        }
-    };
-    let pin = AccountSigningKeyPin {
-        key_id: require_flag(key_id, "--account-key-id")?,
-        ed25519_pubkey_hex: require_flag(account_pubkey, "--account-key-pubkey")?,
-    };
-    // Login deliberately replaces the pin because the operator explicitly supplies the account key.
-    publish_sign_in(credential_path, token, pin)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("login failed: {e}")))?;
-    println!("wrote rendezvous credential: {}", credential_path.display());
-    Ok(())
+    secret_ops::run("login", args)
 }
 
 fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
@@ -2859,6 +2382,11 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let device = dir.join("device.key");
         let credential = dir.join("credential.json");
+        let secrets = crate::secret_source::SecretSource::for_test(
+            &credential,
+            std::sync::Arc::new(DeviceKeypair::generate().unwrap()),
+        )
+        .unwrap();
         let old = PushSealKeypair::generate();
         old.save(&push_seal_key_path(&device)).unwrap();
         let abandoned = PushSealKeypair::generate();
@@ -2880,7 +2408,7 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&journal).unwrap();
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&credential, &device).unwrap();
+        recover_enrollment(&secrets, &credential, &device).unwrap();
         assert_eq!(
             PushSealKeypair::load(&push_seal_key_path(&device))
                 .unwrap()
@@ -2891,14 +2419,9 @@ mod tests {
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
         assert!(!enrollment_transition_path(&credential).exists());
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&credential, &device).unwrap();
+        recover_enrollment(&secrets, &credential, &device).unwrap();
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
-        assert_eq!(
-            crate::rdv_control::load_credential(&credential)
-                .unwrap()
-                .device_token,
-            token
-        );
+        assert_eq!(secrets.credential().unwrap().device_token, token);
         fs::remove_dir_all(dir).unwrap();
     }
 

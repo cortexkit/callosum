@@ -26,6 +26,7 @@ pub(crate) struct Fixture {
     pub path: PathBuf,
     pub credential: PathBuf,
     pub store: Arc<FedStore>,
+    pub secrets: Arc<crate::secret_source::SecretSource>,
     pub local: Arc<DeviceKeypair>,
     pub phone: PublicKey,
     pub secret: [u8; 32],
@@ -67,7 +68,16 @@ impl Fixture {
             .unwrap(),
         );
         let credential = dir.join("credential.json");
+        let secrets = Arc::new(crate::secret_source::SecretSource::from_keypair(
+            local.clone(),
+            store.clone(),
+        ));
+        secrets.initialize_credential(&credential).unwrap();
+        store
+            .record_public_key(local.public(), local.cloud_signing_public_hex())
+            .unwrap();
         let fixture = Self {
+            secrets,
             dir,
             path,
             credential,
@@ -87,13 +97,15 @@ impl Fixture {
 
     pub fn change_account(&self, account: &str, signing_byte: &str) {
         let body = URL_SAFE_NO_PAD.encode(serde_json::json!({"account_id":account,"x25519_pubkey_hex":self.local.public().to_hex(),"token_id":"test","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
-        std::fs::write(&self.credential, serde_json::json!({"device_token":format!("{body}.test"),"account_signing_key":{"key_id":account,"ed25519_pubkey_hex":signing_byte.repeat(32)}}).to_string()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.credential, std::fs::Permissions::from_mode(0o600))
-                .unwrap();
-        }
+        self.secrets
+            .publish_sign_in(
+                format!("{body}.test"),
+                fed_core::rdv::AccountSigningKeyPin {
+                    key_id: account.into(),
+                    ed25519_pubkey_hex: signing_byte.repeat(32),
+                },
+            )
+            .unwrap();
     }
 
     pub fn seed(&self, devices: &[PublicKey]) {
@@ -102,9 +114,7 @@ impl Fixture {
             .map(|key| (*key, &[][..], None, None, false))
             .collect();
         let names: Vec<_> = devices.iter().map(|key| (*key, "Test phone")).collect();
-        let binding = crate::rdv_control::selected_qr_credential_binding(&self.credential)
-            .unwrap()
-            .unwrap();
+        let binding = self.store.qr_account_binding().unwrap().unwrap();
         self.store
             .rdv_apply_authoritative_registry_snapshot_bound(
                 &rows,

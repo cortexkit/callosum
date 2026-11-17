@@ -1,64 +1,45 @@
-// Window polling, credential binding reuse, the deadline result and the
+// Window polling, store-owned credential binding, the deadline result and the
 // failed-trial cost. Included from `qr_pairing_tests`, so its fixture and
 // phone helpers are in scope.
 use super::*;
 use rusqlite::hooks::{AuthAction, Authorization};
 
-/// Backdate the credential's modification time so its binding may be reused.
-fn settle(path: &std::path::Path) {
-    std::fs::File::options()
-        .write(true)
-        .open(path)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(10))
-        .unwrap();
-}
-
 #[test]
-fn trial_lookups_reuse_a_settled_credential_binding() {
+fn trial_lookups_use_store_binding_without_a_secret_file() {
     let fixture = Fixture::new();
     fixture.open();
-    settle(&fixture.credential);
-    let reads = credential_reads_for_test();
+    std::fs::remove_file(&fixture.credential).unwrap();
+    std::fs::create_dir(&fixture.credential).unwrap();
     for _ in 0..5 {
         assert!(fixture.store.qr_trial_window(now_ms()).unwrap().is_some());
     }
-    assert_eq!(
-        credential_reads_for_test() - reads,
-        1,
-        "a settled credential is read and parsed once"
-    );
-    // Same length, new account: only the file's stamp tells them apart.
+    std::fs::remove_dir(&fixture.credential).unwrap();
     fixture.change_account("account-b", "11");
-    let reads = credential_reads_for_test();
     for _ in 0..2 {
         assert!(
             fixture.store.qr_trial_window(now_ms()).unwrap().is_none(),
-            "the rewritten credential unbinds the window"
+            "a daemon-owned account change unbinds the old window"
         );
     }
-    assert_eq!(
-        credential_reads_for_test() - reads,
-        2,
-        "a credential written in the last two seconds is read on every lookup"
-    );
 }
 
 #[test]
-fn selecting_a_credential_derives_its_binding_again() {
+fn selecting_a_credential_uses_only_its_public_store_binding() {
     let fixture = Fixture::new();
-    settle(&fixture.credential);
-    fixture.store.qr_trial_window(now_ms()).unwrap();
-    let reads = credential_reads_for_test();
-    fixture.store.qr_trial_window(now_ms()).unwrap();
-    assert_eq!(credential_reads_for_test(), reads, "the binding is reused");
+    fixture.open();
+    std::fs::write(&fixture.credential, b"not a credential").unwrap();
     fixture
         .store
         .qr_select_credential(Some(&fixture.credential), now_ms())
         .unwrap();
     assert!(
-        credential_reads_for_test() > reads,
-        "selection must read the credential file again"
+        fixture.store.qr_trial_window(now_ms()).unwrap().is_some(),
+        "backend corruption cannot change an already-loaded account binding"
+    );
+    fixture.store.qr_select_credential(None, now_ms()).unwrap();
+    assert!(
+        fixture.store.qr_trial_window(now_ms()).unwrap().is_none(),
+        "disabling rendezvous still clears the account snapshot"
     );
 }
 
@@ -130,11 +111,11 @@ fn watch_poll_reads_the_window_and_sources_and_retires_an_unbound_window() {
         writes,
         "polling an open window takes no write lock"
     );
-    std::fs::remove_file(&fixture.credential).unwrap();
+    fixture.change_account("account-b", "22");
     assert_eq!(
         watch.poll(now_ms()).unwrap().window.unwrap().state,
         "expired",
-        "losing the credential retires the window"
+        "changing the account binding retires the window"
     );
     assert_eq!(settling_writes_for_test(), writes + 1);
     watch.poll(now_ms()).unwrap();
@@ -375,12 +356,12 @@ async fn first_failed_trial_from_a_64_does_the_same_expensive_work_as_a_later_on
 }
 
 #[test]
-fn polling_an_ended_window_clears_an_account_list_that_lost_its_credential() {
+fn polling_an_ended_window_clears_a_list_that_lost_its_account_binding() {
     let fixture = Fixture::new();
     let id = fixture.open();
     qr_cli_decline(&fixture.path, id, now_ms()).unwrap();
     let mut watch = QrWindowWatch::open(&fixture.path, id).unwrap();
-    std::fs::remove_file(&fixture.credential).unwrap();
+    fixture.change_account("account-b", "22");
     assert_eq!(
         watch.poll(now_ms()).unwrap().window.unwrap().state,
         "declined"

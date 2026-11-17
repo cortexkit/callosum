@@ -1103,6 +1103,7 @@
             peers: vec![profile_peer],
         };
         let shared = Arc::new(Shared {
+            secrets: Default::default(),
             own_module_id: "exposure-restart-test".to_string(),
             ..Shared::for_test(keypair, profile, Arc::clone(&store), &root)
         });

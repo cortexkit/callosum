@@ -90,6 +90,7 @@ pub mod recovery;
 pub mod reexport;
 pub mod roster;
 pub mod runtime;
+pub mod secret_ops;
 pub mod secret_source;
 pub const CALL_WHEN_ONLINE_TOOL: &str = "federation_call_when_online";
 pub const CALL_STATUS_TOOL: &str = "federation_call_status";

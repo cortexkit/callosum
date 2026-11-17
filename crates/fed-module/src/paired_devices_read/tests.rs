@@ -115,6 +115,7 @@ impl Fixture {
         )
         .unwrap();
         let shared = Arc::new(Shared {
+            secrets: Default::default(),
             keypair,
             profile,
             roster: RosterAuthority::new(),

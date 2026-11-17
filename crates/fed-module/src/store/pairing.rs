@@ -16,167 +16,11 @@ fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Stri
         )
         .optional()?
         .flatten();
-    match path {
-        Some(path) => credential_binding(Path::new(&path))
-            .map_err(|error| sql_error(QrPairingError::new(error))),
-        None => Ok(None),
+    if path.is_some() {
+        super::enrollment::account_binding(conn)
+    } else {
+        Ok(None)
     }
-}
-
-/// A credential file modified more recently than this is read again on every
-/// lookup.
-/// File timestamps are coarse (one kernel tick on Linux, up to two seconds on
-/// some filesystems), so two writes in the same tick can leave the size and
-/// timestamps identical. Once the file has been still for longer than that,
-/// any later write must change a timestamp, and the stamp comparison sees it.
-const CREDENTIAL_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
-/// The daemon and the CLI each select one credential; the bound only keeps a
-/// process that is handed many paths (a test binary) from growing the map.
-const CREDENTIAL_CACHE_PATHS: usize = 64;
-
-/// What the file system says about a credential file without reading it:
-/// length and modification time everywhere, and on Unix also device, inode,
-/// mode, owner and change time, so there any rewrite, replacement (rename
-/// gives a new inode), chmod or chown changes at least one field.
-#[derive(Clone, PartialEq, Eq)]
-struct CredentialStamp {
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    inode: (u64, u64, u32, u32),
-    #[cfg(unix)]
-    changed: std::time::SystemTime,
-}
-
-impl CredentialStamp {
-    fn read(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            inode: (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.mode(),
-                metadata.uid(),
-            ),
-            #[cfg(unix)]
-            changed: std::time::UNIX_EPOCH
-                + std::time::Duration::new(
-                    u64::try_from(metadata.ctime()).unwrap_or(0),
-                    u32::try_from(metadata.ctime_nsec()).unwrap_or(0),
-                ),
-        })
-    }
-
-    /// True when the modification time is old enough, measured at `read_at`,
-    /// that a content write after `read_at` can't reproduce it. The change
-    /// time needs no such wait: the content write that would reuse it also
-    /// moves the modification time.
-    fn settled(&self, read_at: std::time::SystemTime) -> bool {
-        self.modified.is_some_and(|modified| {
-            read_at
-                .duration_since(modified)
-                .is_ok_and(|age| age >= CREDENTIAL_SETTLE)
-        })
-    }
-}
-
-struct CachedBinding {
-    stamp: CredentialStamp,
-    binding: Option<String>,
-    last_used: u64,
-}
-
-#[derive(Default)]
-struct CredentialBindings {
-    uses: u64,
-    paths: std::collections::HashMap<std::path::PathBuf, CachedBinding>,
-}
-
-static CREDENTIAL_BINDINGS: std::sync::LazyLock<Mutex<CredentialBindings>> =
-    std::sync::LazyLock::new(Default::default);
-
-fn credential_bindings() -> std::sync::MutexGuard<'static, CredentialBindings> {
-    CREDENTIAL_BINDINGS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// The account binding of the selected credential. Every QR lookup needs it,
-/// including each failed trial and each poll of a watched window; deriving it
-/// means reading, parsing and hashing the file. The derived value is reused
-/// while the file's stamp is unchanged and settled, so a lookup costs one
-/// `stat`. The stamp is taken before the read: a write racing the read leaves
-/// the old stamp on the entry, and the next lookup reads again.
-fn credential_binding(path: &Path) -> Result<Option<String>, String> {
-    let Some(stamp) = CredentialStamp::read(path) else {
-        // Missing or unreadable: the uncached path decides which, as before.
-        return read_credential_binding(path);
-    };
-    {
-        let mut cache = credential_bindings();
-        cache.uses += 1;
-        let uses = cache.uses;
-        if let Some(entry) = cache.paths.get_mut(path) {
-            if entry.stamp == stamp {
-                entry.last_used = uses;
-                return Ok(entry.binding.clone());
-            }
-        }
-    }
-    let read_at = std::time::SystemTime::now();
-    let binding = read_credential_binding(path)?;
-    let mut cache = credential_bindings();
-    if !stamp.settled(read_at) {
-        cache.paths.remove(path);
-        return Ok(binding);
-    }
-    if !cache.paths.contains_key(path) && cache.paths.len() >= CREDENTIAL_CACHE_PATHS {
-        let oldest = cache
-            .paths
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(path, _)| path.clone());
-        if let Some(oldest) = oldest {
-            cache.paths.remove(&oldest);
-        }
-    }
-    let last_used = cache.uses;
-    cache.paths.insert(
-        path.to_path_buf(),
-        CachedBinding {
-            stamp,
-            binding: binding.clone(),
-            last_used,
-        },
-    );
-    Ok(binding)
-}
-
-fn read_credential_binding(path: &Path) -> Result<Option<String>, String> {
-    #[cfg(test)]
-    CREDENTIAL_READS.with(|reads| reads.set(reads.get() + 1));
-    crate::rdv_control::selected_qr_credential_binding(path)
-}
-
-/// Selecting a credential always derives its binding from the file again.
-fn forget_credential_binding(path: &Path) {
-    credential_bindings().paths.remove(path);
-}
-
-#[cfg(test)]
-thread_local! {
-    static CREDENTIAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Credential files this thread has read and parsed to derive a binding.
-#[cfg(test)]
-pub(crate) fn credential_reads_for_test() -> usize {
-    CREDENTIAL_READS.with(std::cell::Cell::get)
 }
 
 /// Whether this computer holds a signed account device list: a verified
@@ -1219,9 +1063,6 @@ fn select_credential(
     path: Option<&Path>,
     now: u64,
 ) -> rusqlite::Result<()> {
-    if let Some(path) = path {
-        forget_credential_binding(path);
-    }
     tx.execute("INSERT INTO qr_credential_selector VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET path = excluded.path", [path.map(|p| p.to_string_lossy().into_owned())])?;
     invalidate(tx, now)
 }

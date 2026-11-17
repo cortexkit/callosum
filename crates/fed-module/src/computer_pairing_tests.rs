@@ -86,9 +86,7 @@ fn synced_registry(f: &Fixture) -> Arc<LocalPairing> {
         .collect();
     let platforms: Vec<_> = devices.iter().map(|(key, p, _)| (*key, *p)).collect();
     let names: Vec<_> = devices.iter().map(|(key, _, n)| (*key, *n)).collect();
-    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
-        .unwrap()
-        .unwrap();
+    let binding = f.store.qr_account_binding().unwrap().unwrap();
     f.store
         .rdv_apply_authoritative_registry_snapshot_bound(
             &rows,
@@ -590,9 +588,7 @@ async fn devices_pairing_retire_then_repair_clears_confirmation() {
     ceremony_hub(&source);
     let peer = available();
     let refresh_registry = |version| {
-        let binding = crate::rdv_control::selected_qr_credential_binding(&source.credential)
-            .unwrap()
-            .unwrap();
+        let binding = source.store.qr_account_binding().unwrap().unwrap();
         source
             .store
             .rdv_apply_authoritative_registry_snapshot_bound(
@@ -1179,9 +1175,7 @@ async fn generated_cases() -> String {
     // fixture, so its fingerprint and account name are fixed.
     let f = Fixture::new();
     let own = f.local.public();
-    let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
-        .unwrap()
-        .unwrap();
+    let binding = f.store.qr_account_binding().unwrap().unwrap();
     f.store
         .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
             &[(own, &[][..], None, None, false)],

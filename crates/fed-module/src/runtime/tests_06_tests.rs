@@ -868,6 +868,7 @@
         health.set_for_peer(peer_public, &peer.name, "awaiting_dial");
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            secrets: Default::default(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
             ..Shared::for_test(local_key, profile, Arc::clone(&store), &root)

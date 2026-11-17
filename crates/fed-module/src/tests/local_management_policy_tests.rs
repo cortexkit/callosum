@@ -67,6 +67,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.device_approvals_read", "direct caller"),
         ("callosum.device_approvals_watch", "direct caller"),
         ("callosum.device_approval_answer", "direct caller"),
+        ("callosum.enroll", "direct caller"),
+        ("callosum.login", "direct caller"),
+        ("callosum.device_remove", "direct caller"),
+        ("callosum.device_removal_cancel", "direct caller"),
+        ("callosum.withdraw", "direct caller"),
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
@@ -158,6 +163,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("computer_pairing::cancel(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
+                || body.contains("secret_ops::handle(")
                 || body.contains("paired_devices_read::handle_value(")
                 || body.contains("paired_devices_read::handle_watch_value(")
                 || (body.contains("handle_local_push_device_read_value(")
@@ -184,6 +190,12 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "device_approvals::READ" => "callosum.device_approvals_read",
                 "device_approvals::WATCH" => "callosum.device_approvals_watch",
                 "device_approvals::ANSWER" => "callosum.device_approval_answer",
+                "secret_ops::ENROLL" => "callosum.enroll",
+                "secret_ops::LOGIN" => "callosum.login",
+                "secret_ops::REMOVE" => "callosum.device_remove",
+                "secret_ops::REMOVAL_CANCEL" => "callosum.device_removal_cancel",
+                "secret_ops::WITHDRAW" => "callosum.withdraw",
+
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",
                 "SHARING_SET_OPERATION" => "callosum.sharing_set",

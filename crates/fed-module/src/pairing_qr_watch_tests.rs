@@ -58,7 +58,7 @@ async fn registry_without_name_claims_and_watches_as_null() {
     for snapshot in [true, false] {
         let log_mark = crate::rdv_control::install_test_logger();
         let f = Fixture::new();
-        let binding = crate::rdv_control::selected_qr_credential_binding(&f.credential)
+        let binding = f.store.qr_account_binding()
             .unwrap()
             .unwrap();
         let registry_row = (f.phone, &[][..], None, None, false);
