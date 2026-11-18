@@ -30,6 +30,8 @@ pub const OPENS_PER_HOUR: usize = 5;
 pub const OPEN_RATE_WINDOW_S: u16 = 3600;
 pub const RECEIPT_LIFETIME_S: u64 = 86_400;
 pub const STATUS_INTERVAL_S: u64 = 60;
+pub const STATUS_FIRST_REQUEST_S: u64 = 5;
+pub const TARGET_RELAY_DELAY_S: u64 = 3;
 
 pub type Key = [u8; 32];
 pub type Hash = [u8; 32];
@@ -335,9 +337,30 @@ pub enum OpenRefusal {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlRefusal {
+    Open(OpenRefusal),
+    Window { window: Window, code: RefusalCode },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Granted { target_key: Key },
     NotGranted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneOutcome {
+    Granted,
+    NotGranted,
+}
+
+impl DoneOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::NotGranted => "not_granted",
+        }
+    }
 }
 
 /// Only the encoding is checked here. The proof still needs App Attest verification.
@@ -385,6 +408,11 @@ pub enum Frame {
         attempt: Attempt,
         decision: Decision,
     },
+    Cancel(Window),
+    Done {
+        window: Window,
+        outcome: DoneOutcome,
+    },
     OpenRefused(OpenRefusal),
     WindowRefused {
         window: Window,
@@ -426,6 +454,8 @@ pub enum FrameError {
     UnknownType,
     Members,
     BadField,
+    UnexpectedAttestation,
+    InvalidSlotTransition,
 }
 
 impl fmt::Display for FrameError {
@@ -459,11 +489,16 @@ impl Frame {
         use Participant::{Confirmer, Device, Target};
         match (session, self, from) {
             (Session::Ceremony(_), Self::Bye(ByeCode::ClassNotAllowed), Target) => false,
-            (Session::Computer, Self::Open { .. } | Self::Confirm { .. }, Confirmer)
+            (
+                Session::Computer,
+                Self::Open { .. } | Self::Confirm { .. } | Self::Cancel(_),
+                Confirmer,
+            )
             | (
                 Session::Computer,
                 Self::Opened(_)
                 | Self::Code { .. }
+                | Self::Done { .. }
                 | Self::OpenRefused(_)
                 | Self::WindowRefused { .. },
                 Target,
@@ -503,6 +538,15 @@ impl Frame {
                 r#"{{"type":"remote_pair_confirm",{},"decision":"{}"}}"#,
                 attempt_fields(*attempt),
                 decision.as_str(),
+            ),
+            Self::Cancel(window) => format!(
+                r#"{{"type":"remote_pair_cancel",{}}}"#,
+                window_fields(*window)
+            ),
+            Self::Done { window, outcome } => format!(
+                r#"{{"type":"remote_pair_done",{},"outcome":"{}"}}"#,
+                window_fields(*window),
+                outcome.as_str(),
             ),
             Self::OpenRefused(OpenRefusal::Plain(code)) => format!(
                 r#"{{"type":"remote_pair_refused","code":"{}"}}"#,
@@ -563,42 +607,140 @@ impl Frame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
-        let header_len = read_u32(bytes, 0)? as usize;
-        if header_len > ATTESTATION_HEADER_MAX {
-            return Err(FrameError::HeaderTooLong);
-        }
-        let header = bytes.get(4..4 + header_len).ok_or(FrameError::Truncated)?;
-        if read_u32(bytes, 4 + header_len)? != 0 {
-            return Err(FrameError::Body);
-        }
-        if bytes.len() != 8 + header_len {
+        let mut decoder = Decoder::new();
+        let (used, frame) = decoder.feed(bytes)?;
+        let Some(ReceivedFrame::Frame(frame)) = frame else {
+            return Err(FrameError::Truncated);
+        };
+        if used != bytes.len() {
             return Err(FrameError::TrailingBytes);
         }
-        Self::decode_header(header)
+        Ok(frame)
     }
 
     /// For a frame whose caller already checked that `body_len` is zero.
     pub fn decode_header(header: &[u8]) -> Result<Self, FrameError> {
-        if header.len() > ATTESTATION_HEADER_MAX {
-            return Err(FrameError::HeaderTooLong);
-        }
-        let Value::Object(members) =
-            crate::strict_json::parse(header).map_err(|_| FrameError::StrictJson)?
-        else {
-            return Err(FrameError::StrictJson);
-        };
+        let members = read_header(header, HEADER_MAX)?;
         let kind = text(&members, "type").map_err(|_| FrameError::UnknownType)?;
-        if kind != "pairing_attestation" && header.len() > HEADER_MAX {
+        parse_frame(kind, &members)
+    }
+}
+
+fn read_header(header: &[u8], limit: usize) -> Result<Map<String, Value>, FrameError> {
+    if header.len() > limit {
+        return Err(FrameError::HeaderTooLong);
+    }
+    match crate::strict_json::parse(header).map_err(|_| FrameError::StrictJson)? {
+        Value::Object(members) => Ok(members),
+        _ => Err(FrameError::StrictJson),
+    }
+}
+
+/// An identifiable proof with invalid base64 is not a malformed frame. The
+/// receiver consumes the proof slot but cannot use it to upgrade the grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceivedFrame {
+    Frame(Frame),
+    InvalidAttestation,
+}
+
+/// One bodyless frame at a time from the decrypted stream. The slot state
+/// controls the header allocation before any header bytes are read.
+#[derive(Default)]
+pub struct Decoder {
+    bytes: Vec<u8>,
+    slot: AttestationSlot,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum AttestationSlot {
+    #[default]
+    Unopened,
+    Open,
+    Spent,
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Open T's receive slot after the reveal for a phone. The caller owns
+    /// the handshake and reveal ordering; the decoder owns the slot budget.
+    pub fn open_attestation_slot(&mut self, class: Class) -> Result<(), FrameError> {
+        if class != Class::Phone || self.slot != AttestationSlot::Unopened || !self.bytes.is_empty()
+        {
+            return Err(FrameError::InvalidSlotTransition);
+        }
+        self.slot = AttestationSlot::Open;
+        Ok(())
+    }
+
+    /// Return the consumed prefix and at most one decoded frame. Errors are
+    /// terminal: the session closes without granting.
+    pub fn feed(&mut self, mut input: &[u8]) -> Result<(usize, Option<ReceivedFrame>), FrameError> {
+        let available = input.len();
+        self.fill(&mut input, 4);
+        let Ok(len) = read_u32(&self.bytes, 0) else {
+            return Ok((available, None));
+        };
+        let len = len as usize;
+        let in_slot = self.slot == AttestationSlot::Open;
+        let max = if in_slot {
+            ATTESTATION_HEADER_MAX
+        } else {
+            HEADER_MAX
+        };
+        if len > max {
             return Err(FrameError::HeaderTooLong);
         }
-        parse_frame(kind, &members)
+        self.fill(&mut input, 8 + len);
+        let Ok(body_len) = read_u32(&self.bytes, 4 + len) else {
+            return Ok((available, None));
+        };
+        if body_len != 0 {
+            return Err(FrameError::Body);
+        }
+        let members = read_header(&self.bytes[4..4 + len], max)?;
+        let kind = text(&members, "type").map_err(|_| FrameError::UnknownType)?;
+        if kind != "pairing_attestation" && len > HEADER_MAX {
+            return Err(FrameError::HeaderTooLong);
+        }
+        let frame = match (in_slot, kind) {
+            (true, "pairing_attestation") => decode_attestation(&members)?,
+            (true, "remote_pair_match" | "bye") | (false, _) => {
+                ReceivedFrame::Frame(parse_frame(kind, &members)?)
+            }
+            (true, _) => return Err(FrameError::UnknownType),
+        };
+        if in_slot {
+            self.slot = AttestationSlot::Spent;
+        }
+        self.bytes.clear();
+        Ok((available - input.len(), Some(frame)))
+    }
+
+    fn fill(&mut self, input: &mut &[u8], len: usize) {
+        let take = len.saturating_sub(self.bytes.len()).min(input.len());
+        self.bytes.extend_from_slice(&input[..take]);
+        *input = &input[take..];
     }
 }
 
 const WINDOW_FIELDS: &[&str] = &["type", "window_id", "generation"];
 const ATTEMPT_FIELDS: &[&str] = &["type", "window_id", "generation", "transcript_hash"];
 
-fn parse_frame(kind: &str, members: &Map<String, Value>) -> Result<Frame, FrameError> {
+pub(crate) const CONTROL_TYPES: &[&str] = &[
+    "remote_pair_open",
+    "remote_pair_opened",
+    "remote_pair_code",
+    "remote_pair_confirm",
+    "remote_pair_cancel",
+    "remote_pair_done",
+    "remote_pair_refused",
+];
+
+pub(crate) fn parse_frame(kind: &str, members: &Map<String, Value>) -> Result<Frame, FrameError> {
     match kind {
         "remote_pair_open" => {
             exact(members, &["type", "device_key", "class"])?;
@@ -642,6 +784,22 @@ fn parse_frame(kind: &str, members: &Map<String, Value>) -> Result<Frame, FrameE
                 decision,
             })
         }
+        "remote_pair_cancel" => {
+            exact(members, WINDOW_FIELDS)?;
+            Ok(Frame::Cancel(parse_window(members)?))
+        }
+        "remote_pair_done" => {
+            exact(members, &["type", "window_id", "generation", "outcome"])?;
+            let outcome = match text(members, "outcome")? {
+                "granted" => DoneOutcome::Granted,
+                "not_granted" => DoneOutcome::NotGranted,
+                _ => return Err(FrameError::BadField),
+            };
+            Ok(Frame::Done {
+                window: parse_window(members)?,
+                outcome,
+            })
+        }
         "remote_pair_refused" => parse_refusal(members),
         "remote_pair_window" => {
             exact(
@@ -675,16 +833,7 @@ fn parse_frame(kind: &str, members: &Map<String, Value>) -> Result<Frame, FrameE
                 Frame::Reveal(nonce)
             })
         }
-        "pairing_attestation" => {
-            exact(members, &["type", "key_id", "attestation"])?;
-            let key_id = base64_field(members, "key_id")?
-                .try_into()
-                .map_err(|_| FrameError::BadField)?;
-            Ok(Frame::Attestation(Attestation::new(
-                key_id,
-                base64_field(members, "attestation")?,
-            )?))
-        }
+        "pairing_attestation" => Err(FrameError::UnexpectedAttestation),
         "remote_pair_match" => {
             exact(members, &["type", "match"])?;
             Ok(Frame::Match(
@@ -799,10 +948,22 @@ fn hex_field<const N: usize>(
     Ok(bytes)
 }
 
-fn base64_field(members: &Map<String, Value>, name: &str) -> Result<Vec<u8>, FrameError> {
-    URL_SAFE_NO_PAD
-        .decode(text(members, name)?)
-        .map_err(|_| FrameError::BadField)
+fn decode_attestation(members: &Map<String, Value>) -> Result<ReceivedFrame, FrameError> {
+    exact(members, &["type", "key_id", "attestation"])?;
+    let key_id = text(members, "key_id")?;
+    let proof = text(members, "attestation")?;
+    let (Ok(key_id), Ok(proof)) = (
+        URL_SAFE_NO_PAD.decode(key_id),
+        URL_SAFE_NO_PAD.decode(proof),
+    ) else {
+        return Ok(ReceivedFrame::InvalidAttestation);
+    };
+    let Ok(key_id) = key_id.try_into() else {
+        return Ok(ReceivedFrame::InvalidAttestation);
+    };
+    Ok(ReceivedFrame::Frame(Frame::Attestation(Attestation::new(
+        key_id, proof,
+    )?)))
 }
 
 #[cfg(test)]

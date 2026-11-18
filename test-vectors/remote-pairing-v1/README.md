@@ -11,8 +11,8 @@ App Attest proof bytes. They contain no real device keys or credentials.
 
 | File | Contents |
 |---|---|
-| `cases.json` | Output of the production `fed-core` builders: exact derivation inputs and outputs for direct, D-initiated relay and T-initiated relay, all canonical headers (including every refusal), and malformed frame samples. |
-| `state-machine.json` | Handwritten ceremony and status cases. The named step prefixes are just shorthand for event sequences. Omitted outcomes default to no grant, pin, refusal, or observable output. |
+| `cases.json` | Output of the production `fed-core` builders: exact derivation inputs and outputs for direct, D-initiated relay and T-initiated relay, all canonical headers (including every refusal), malformed frames, and attestation-slot sequences. |
+| `state-machine.json` | Handwritten ceremony, status and receipt lifecycle cases, including separate D/T leg ownership. Named step prefixes expand to event sequences; omitted outcomes use the reference model's explicit defaults. |
 | `check.py` | Independent implementation using Python 3's standard library. It recomputes every derivation and canonical frame, validates malformed frames, and checks the state cases against a small reference model. |
 | `SHA256SUMS` | Digests of the four files above. |
 
@@ -33,7 +33,7 @@ python3 test-vectors/remote-pairing-v1/check.py
 ```
 
 The producer comparison lives at `remote_pair::tests::vectors_match_builders`
-in `fed-core`; `cargo test --locked -p fed-core --lib remote_pair::` runs it
+in `fed-core`; `cargo test --locked -p fed-core --lib remote_pair` runs it
 and the codec tests. To regenerate a **new, unpublished** corpus, run the
 exact producer comparison with `REMOTE_PAIR_VECTORS_OUT` set to an absolute
 scratch output path. Review and independently check the result before copying

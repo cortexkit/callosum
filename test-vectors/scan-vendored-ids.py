@@ -150,27 +150,27 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/remote-pairing-v1/README.md": {
-        "sha256": "b565b3bd8b91971b0e9607c74e06bfc0f3bb4a178d681f644905e9c16ddc5097",
+        "sha256": "24b4ab95b149c7913470c1606fbdc34046350528baade237801135bff784e03b",
         "source_repo": "callosum (remote-pairing-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-v1/README.md",
     },
     "test-vectors/remote-pairing-v1/SHA256SUMS": {
-        "sha256": "69029d012650630192c8d62087ad2c4f2d0c1ec6095020287f92e3e80a00d44b",
+        "sha256": "e53ab4dd96da5ccd7fdd7ed53b31209563867e329364c3b60f6f680bf2ce0cb2",
         "source_repo": "callosum (remote-pairing-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-v1/SHA256SUMS",
     },
     "test-vectors/remote-pairing-v1/cases.json": {
-        "sha256": "9b91cde87f5bfc36dc1dc04e926a35f0c87e853b4288e145de91e0f54ffef0fe",
+        "sha256": "4965c0cdaa364e84b8c7168ec99e44324c1a3b59d53860f1fd8826a66e7b716c",
         "source_repo": "callosum (production-generated remote-pairing-v1 vectors)",
         "source_path": "crates/fed-core/src/remote_pair_tests.rs",
     },
     "test-vectors/remote-pairing-v1/check.py": {
-        "sha256": "809651f7fa6ce0915fa7f3e4d7568bd7344df7cbfc567f2afe33e667ea3ba2d9",
+        "sha256": "1bf6342526271f723612613cfad682e09fe50b41e032fd8ee86e53c5c97a9484",
         "source_repo": "callosum (remote-pairing-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-v1/check.py",
     },
     "test-vectors/remote-pairing-v1/state-machine.json": {
-        "sha256": "3cf488ed1bb0833ca64259a29154e8721640cb307111f78659c1ca91aa93f719",
+        "sha256": "c2edb112f5b0a0b200160dd7b696ff68d1798f415a3164dc8589913df19f724a",
         "source_repo": "callosum (remote-pairing-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-v1/state-machine.json",
     },

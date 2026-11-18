@@ -16,7 +16,7 @@ fn binding(class: Class) -> Binding {
         },
         class,
         confirmer_key: bytes(0x90),
-        confirmer_name: ConfirmerName::new("Example \"C\" café".into()).unwrap(),
+        confirmer_name: ConfirmerName::new("Example \"C\" \\ café".into()).unwrap(),
     }
 }
 
@@ -128,6 +128,21 @@ fn samples(attempt: Attempt, code: Code, commit: Hash) -> Vec<(String, Frame)> {
             "retry",
             Frame::OpenRefused(OpenRefusal::HourlyLimit(RetryAfter::new(3600).unwrap())),
         ),
+        ("cancel", Frame::Cancel(window)),
+        (
+            "done_granted",
+            Frame::Done {
+                window,
+                outcome: DoneOutcome::Granted,
+            },
+        ),
+        (
+            "done_not_granted",
+            Frame::Done {
+                window,
+                outcome: DoneOutcome::NotGranted,
+            },
+        ),
         ("window_phone", Frame::Window(binding(Class::Phone))),
         ("window_app", Frame::Window(binding(Class::App))),
         ("commit", Frame::Commit(commit)),
@@ -146,6 +161,16 @@ fn samples(attempt: Attempt, code: Code, commit: Hash) -> Vec<(String, Frame)> {
         ("match", Frame::Match(true)),
         ("no_match", Frame::Match(false)),
         ("status", Frame::Status(attempt)),
+        (
+            "status_new_generation",
+            Frame::Status(Attempt {
+                window: Window {
+                    generation: attempt.window.generation.checked_add(1).unwrap(),
+                    ..attempt.window
+                },
+                transcript_hash: bytes(0xd0),
+            }),
+        ),
         (
             "status_wrong_hash",
             Frame::Status(Attempt {
@@ -313,9 +338,9 @@ fn malformed(frames: &[(String, Frame)]) -> Vec<(&'static str, Vec<u8>, FrameErr
             FrameError::Members,
         ),
         (
-            "bad_base64",
-            get("attestation").replace("oWNmbXRjYmFk", "AA=="),
-            FrameError::BadField,
+            "attestation_outside_slot",
+            get("attestation"),
+            FrameError::UnexpectedAttestation,
         ),
         (
             "long_header",
@@ -361,11 +386,89 @@ fn vector_inputs() -> (Vec<Value>, Vec<(String, Frame)>) {
     )
 }
 
+type AttestationCase = (&'static str, bool, Vec<Vec<u8>>, &'static str);
+
+fn attestation_cases(frames: &[(String, Frame)]) -> Vec<AttestationCase> {
+    let get = |name| &frames.iter().find(|(n, _)| n == name).unwrap().1;
+    let frame = get("attestation");
+    let attest = frame.encode();
+    let header = frame.header();
+    let wire = |header: &str| crate::frame::encode_frame(header.as_bytes(), &[]).unwrap();
+    let bad = wire(&header.replace("oWNmbXRjYmFk", "AA=="));
+    let padded = wire(&format!("{header}{}", " ".repeat(HEADER_MAX)));
+    vec![
+        (
+            "one_proof",
+            true,
+            vec![padded.clone(), get("match").encode()],
+            "Attestation,Match",
+        ),
+        (
+            "bad_base64",
+            true,
+            vec![bad.clone(), get("match").encode()],
+            "InvalidAttestation,Match",
+        ),
+        (
+            "repeated_even_if_first_bad",
+            true,
+            vec![bad, attest.clone()],
+            "InvalidAttestation,UnexpectedAttestation",
+        ),
+        (
+            "no_proof",
+            true,
+            vec![get("match").encode(), attest.clone()],
+            "Match,UnexpectedAttestation",
+        ),
+        ("outside_slot", false, vec![padded], "HeaderTooLong"),
+        (
+            "oversized",
+            true,
+            vec![((ATTESTATION_HEADER_MAX + 1) as u32).to_le_bytes().to_vec()],
+            "HeaderTooLong",
+        ),
+        (
+            "bad_json",
+            true,
+            vec![wire(r#"{"type":"pairing_attestation""#)],
+            "StrictJson",
+        ),
+        (
+            "unknown_type",
+            true,
+            vec![wire(r#"{"type":"nonsense"}"#)],
+            "UnknownType",
+        ),
+        (
+            "extra_member",
+            true,
+            vec![wire(&header.replace('}', r#","extra":1}"#))],
+            "Members",
+        ),
+        (
+            "bad_match",
+            true,
+            vec![wire(r#"{"type":"remote_pair_match","match":1}"#)],
+            "BadField",
+        ),
+        (
+            "body",
+            true,
+            vec![crate::frame::encode_frame(header.as_bytes(), &[1]).unwrap()],
+            "Body",
+        ),
+    ]
+}
+
 #[test]
 fn vectors_match_builders() {
     let (derivations, frames) = vector_inputs();
     let rejected = malformed(&frames).into_iter().map(|(name, frame, error)| {
         json!({"name":name,"frame_hex":hex::encode(frame),"error":format!("{error:?}")})
+    }).collect::<Vec<_>>();
+    let attestations = attestation_cases(&frames).into_iter().map(|(name, slot, frames, expected)| {
+        json!({"name":name,"slot":slot,"frames_hex":frames.into_iter().map(hex::encode).collect::<Vec<_>>(),"expected":expected})
     }).collect::<Vec<_>>();
     let frames = frames
         .into_iter()
@@ -376,7 +479,7 @@ fn vectors_match_builders() {
             )
         })
         .collect::<serde_json::Map<_, _>>();
-    let document = json!({"version":"remote-pairing-v1","derivations":derivations,"frames":frames,"rejected":rejected});
+    let document = json!({"version":"remote-pairing-v1","derivations":derivations,"frames":frames,"rejected":rejected,"attestation_cases":attestations});
     let generated = format!("{}\n", serde_json::to_string_pretty(&document).unwrap());
     if let Some(path) = std::env::var_os("REMOTE_PAIR_VECTORS_OUT") {
         fs::write(path, &generated).unwrap();
@@ -395,7 +498,16 @@ fn vectors_match_builders() {
 fn decodes_each_frame_and_refusal() {
     let (_, frames) = vector_inputs();
     for (name, frame) in frames {
+        if matches!(frame, Frame::Attestation(_)) {
+            continue; // The streaming test decodes it in its slot.
+        }
         assert_eq!(Frame::decode(&frame.encode()), Ok(frame.clone()), "{name}");
+        if name == "window_phone" {
+            let canonical = frame.header();
+            assert!(canonical.contains(r#"Example \"C\" \\ café"#));
+            let escaped = canonical.replace('é', r"\u00e9");
+            assert_eq!(Frame::decode_header(escaped.as_bytes()), Ok(frame.clone()));
+        }
         let members: Map<String, Value> = serde_json::from_str(&frame.header()).unwrap();
         if let Some(code) = name
             .strip_prefix("open_fed_")
@@ -410,6 +522,94 @@ fn decodes_each_frame_and_refusal() {
             Ok(frame),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn streams_exactly_one_optional_attestation_and_rejects_malformed_frames() {
+    let (_, frames) = vector_inputs();
+    for (name, slot, frames, expected) in attestation_cases(&frames) {
+        let mut decoder = Decoder::new();
+        assert_eq!(
+            decoder.open_attestation_slot(Class::App),
+            Err(FrameError::InvalidSlotTransition)
+        );
+        if slot {
+            decoder.open_attestation_slot(Class::Phone).unwrap();
+        }
+        let mut actual = Vec::new();
+        'frames: for frame in frames {
+            for chunk in frame.chunks(19) {
+                match decoder.feed(chunk) {
+                    Ok((used, value)) => {
+                        assert_eq!(used, chunk.len(), "{name}");
+                        match value {
+                            None => {}
+                            Some(ReceivedFrame::InvalidAttestation) => {
+                                actual.push("InvalidAttestation".into())
+                            }
+                            Some(ReceivedFrame::Frame(Frame::Attestation(proof))) => {
+                                assert_eq!(proof.key_id(), &bytes(0xa0));
+                                actual.push("Attestation".into());
+                            }
+                            Some(ReceivedFrame::Frame(Frame::Match(true))) => {
+                                actual.push("Match".into())
+                            }
+                            other => panic!("{name}: {other:?}"),
+                        }
+                    }
+                    Err(error) => {
+                        actual.push(format!("{error:?}"));
+                        break 'frames;
+                    }
+                }
+            }
+        }
+        assert_eq!(actual.join(","), expected, "{name}");
+    }
+}
+
+#[test]
+fn ordinary_headers_use_closed_schemas_and_never_admit_pairing_only_types() {
+    use crate::frame::{self, FedHeader, FrameAssembler};
+    let (_, frames) = vector_inputs();
+    for (name, sample) in frames {
+        if sample.allowed_from(Session::Computer, Participant::Target)
+            || sample.allowed_from(Session::Computer, Participant::Confirmer)
+        {
+            let mut assembler = FrameAssembler::new(1024);
+            let [parsed] = assembler
+                .feed(&sample.encode())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let parsed: frame::FedFrame = parsed;
+            assert!(parsed.header.is_remote_pair_control(), "{name}");
+            assert!(!parsed.header.allows_nonempty_body(), "{name}");
+            assert!(
+                FrameAssembler::new(1024)
+                    .feed(&frame::encode_frame(sample.header().as_bytes(), b"x").unwrap())
+                    .is_err(),
+                "{name}"
+            );
+            let extra = sample.header().replace('}', r#","extra":1}"#);
+            assert!(frame::parse_header(extra.as_bytes()).is_err(), "{name}");
+            if name == "cancel" {
+                assert!(matches!(parsed.header, FedHeader::RemotePairCancel(_)));
+            }
+        } else if !matches!(sample, Frame::Bye(_)) {
+            for share_v2 in [false, true] {
+                assert!(
+                    matches!(
+                        frame::parse_header_for_session(sample.header().as_bytes(), share_v2),
+                        Err(frame::HeaderError::FieldRange {
+                            field: "pairing-only type"
+                        })
+                    ),
+                    "{name}"
+                );
+            }
+        }
     }
 }
 
