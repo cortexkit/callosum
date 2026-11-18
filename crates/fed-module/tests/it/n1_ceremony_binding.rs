@@ -937,8 +937,8 @@ fn machine(temp: &TempDir, name: &str, id: Option<&str>) -> Machine {
         .unwrap();
     }
     let key_path = root.join("device.key");
-    run_ok(&data_home, &["keygen", key_path.to_str().unwrap()]);
-    let identity = DeviceKeypair::load(&key_path).unwrap();
+    let identity = DeviceKeypair::generate().unwrap();
+    identity.save(&key_path).unwrap();
     let public_key = identity.public();
     let store = migrated_store(&root);
     FedStore::open(&StorageDescriptor {

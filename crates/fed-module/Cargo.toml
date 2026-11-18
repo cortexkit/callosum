@@ -44,7 +44,7 @@ cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
 cortexkit-lease = { workspace = true }
 cortexkit-role-tool-provider = { workspace = true }
-cortexkit-claustrum-client = { workspace = true }
+cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

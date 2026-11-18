@@ -1627,6 +1627,14 @@ fn route_target_label(target: &RouteTarget) -> String {
 }
 
 impl ConsumerDispatchShared {
+    /// Reuse our registered module's consumer: vault module-secret access needs
+    /// its SDK registration claim, which a raw connection cannot supply.
+    pub fn secret_vault(&self) -> Option<Arc<dyn crate::secret_source::vault::Vault>> {
+        self.consumer.clone().map(|consumer| {
+            Arc::new(crate::secret_source::vault::LiveVault::new(consumer))
+                as Arc<dyn crate::secret_source::vault::Vault>
+        })
+    }
     pub(crate) fn start_route_close(
         &self,
         task: Arc<RouteCloseTask>,

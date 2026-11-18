@@ -23,6 +23,7 @@ impl Default for HealthState {
             profile: std::sync::Mutex::new(None),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
+            identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
             wan_port_mapping: std::sync::Mutex::new((
                 crate::wan_mapping::MappingState::Unsupported,
@@ -738,6 +739,19 @@ impl HealthState {
             .store(invalid, Ordering::Relaxed);
     }
 
+    pub fn set_identity_unavailable(&self) {
+        *crate::lock_poison::lock(&self.identity_error) = Some("identity_unavailable");
+    }
+    pub fn set_vault_upgrade_required(&self) {
+        *crate::lock_poison::lock(&self.identity_error) = Some("vault_upgrade_required");
+    }
+    pub fn clear_identity_error(&self) {
+        *crate::lock_poison::lock(&self.identity_error) = None;
+    }
+    pub fn identity_ready(&self) -> bool {
+        *crate::lock_poison::lock(&self.identity_error) != Some("identity_unavailable")
+    }
+
     pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
         *self
             .candidate_publication
@@ -1039,6 +1053,7 @@ impl HealthState {
             "audit": audit,
             "rendezvous": rendezvous,
             "rendezvous_credential_error": rendezvous_credential_error,
+            "identity_error": *crate::lock_poison::lock(&self.identity_error),
             "candidate_publication": candidate_publication,
             "wan_port_mapping": wan_port_mapping,
             "wan_reachability": wan_reachability,

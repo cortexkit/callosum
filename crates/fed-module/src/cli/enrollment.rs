@@ -18,7 +18,7 @@ pub(crate) fn start_or_poll(
     let resume = params.resume;
     recover_enrollment(secrets, credential_path, device_key_path)?;
     if let Some(pending) =
-        crate::rdv_pending::load(credential_path).map_err(|e| CliError::new(EXIT_FAILURE, e))?
+        crate::rdv_pending::load(secrets.as_ref()).map_err(|e| CliError::new(EXIT_FAILURE, e))?
     {
         if control_url.as_ref().is_some_and(|url| {
             parse_control_base(url).ok() != parse_control_base(&pending.control_url).ok()
@@ -69,20 +69,13 @@ pub(crate) fn start_or_poll(
     })?;
     recover_enrollment(secrets, credential_path, device_key_path)?;
     let push_seal = PushSealKeypair::generate();
-    // Each attempt writes a fresh key to its own public-key-named file without
-    // replacing the active key. An unknown network outcome retains that file
+    // Each attempt stores a fresh key under its public-key-derived name without
+    // replacing the active key. An unknown network outcome retains that key
     // because the server may have recorded it. Only confirmed enrollment makes
     // it active; fresh keys allow recovery from a leaked notification key.
-    let staged_key = enrollment_key_path(device_key_path, &push_seal.public().to_hex());
-    push_seal.save(&staged_key).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "could not write push notification sealing key '{}': {e}",
-                staged_key.display()
-            ),
-        )
-    })?;
+    secrets
+        .save_push_key(device_key_path, &push_seal, false)
+        .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
     let push_seal_pubkey_hex = push_seal.public().to_hex();
 
     let capabilities = vec!["fed-serve".to_string()];
@@ -181,17 +174,19 @@ pub(crate) fn start_or_poll(
                 control_url,
                 push_seal_pubkey_hex: push_seal.public().to_hex(),
             };
-            crate::rdv_pending::save(credential_path, &pending)
+            crate::rdv_pending::save(secrets.as_ref(), &pending)
                 .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
             device_approval::pending_card(&pending, response_retry, 0)
         }
     }
 }
 
+#[cfg(test)]
 pub(super) fn push_seal_key_path(device_key_path: &Path) -> PathBuf {
     device_key_path.with_extension("push-seal.key")
 }
 
+#[cfg(test)]
 pub(super) fn enrollment_key_path(device_key_path: &Path, public_hex: &str) -> PathBuf {
     device_key_path.with_extension(format!("push-seal.{public_hex}.key"))
 }
@@ -239,15 +234,11 @@ pub(super) fn recover_enrollment(
     device_key_path: &Path,
 ) -> Result<(), CliError> {
     let journal = enrollment_transition_path(credential_path);
-    let raw = match fs::read(&journal) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                format!("read enrollment transition: {e}"),
-            ))
-        }
+    let Some(raw) = secrets
+        .read_secret(crate::secret_source::vault::TRANSITION, &journal)
+        .map_err(|e| CliError::new(EXIT_FAILURE, e))?
+    else {
+        return Ok(());
     };
     let transition: Value = serde_json::from_slice(&raw)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("parse enrollment transition: {e}")))?;
@@ -256,8 +247,10 @@ pub(super) fn recover_enrollment(
         .ok_or_else(|| CliError::new(EXIT_FAILURE, "enrollment transition has no sealing key"))?;
     PublicKey::from_hex(public)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("enrollment transition key: {e}")))?;
-    let staged = PushSealKeypair::load(&enrollment_key_path(device_key_path, public))
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("load staged enrollment key: {e}")))?;
+    let staged = secrets
+        .push_key(device_key_path, Some(public))
+        .map_err(|e| CliError::new(EXIT_FAILURE, e))?
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "staged enrollment key missing"))?;
     if staged.public().to_hex() != public {
         return Err(CliError::new(
             EXIT_FAILURE,
@@ -273,62 +266,29 @@ pub(super) fn recover_enrollment(
         })?;
     let account = enrollment_account(&credential.device_token)?;
     check_enrollment_pin(secrets, &account, &credential.account_signing_key)?;
-    let active_path = push_seal_key_path(device_key_path);
-    if active_path.exists() {
-        let old = PushSealKeypair::load(&active_path).map_err(|e| {
-            CliError::new(EXIT_FAILURE, format!("load previous enrollment key: {e}"))
-        })?;
-        let retained = enrollment_key_path(device_key_path, &old.public().to_hex());
-        if !retained.exists() {
-            old.save(&retained).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("retain previous enrollment key: {e}"))
-            })?;
-        }
+    if let Some(old) = secrets
+        .push_key(device_key_path, None)
+        .map_err(|e| CliError::new(EXIT_FAILURE, e))?
+    {
+        secrets
+            .save_push_key(device_key_path, &old, false)
+            .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
     }
-    // If publishing the credential file or active key is interrupted, the next
+    // If publishing the credential or active key is interrupted, the next
     // enroll invocation finishes the switch recorded in this journal. The
     // previously active key remains available throughout and after that switch.
     secrets
         .publish_sign_in(credential.device_token, credential.account_signing_key)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll failed: {e}")))?;
-    staged
-        .replace(&active_path)
+    secrets
+        .save_push_key(device_key_path, &staged, true)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("publish enrollment key: {e}")))?;
     let previous = transition["previous_push_seal_pubkey_hex"].as_str();
-    let prefix = format!(
-        "{}.push-seal.",
-        device_key_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-    );
-    let parent = device_key_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    for entry in fs::read_dir(parent)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("list attempted enrollment keys: {e}")))?
-    {
-        let entry = entry.map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let Some(hex) = name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(".key"))
-        else {
-            continue;
-        };
-        if PublicKey::from_hex(hex).is_ok() && hex != public && Some(hex) != previous {
-            fs::remove_file(entry.path()).map_err(|e| {
-                CliError::new(EXIT_FAILURE, format!("prune attempted enrollment key: {e}"))
-            })?;
-        }
-    }
-    sync_parent_directory(&active_path)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment key cleanup: {e}")))?;
-    fs::remove_file(&journal)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("clear enrollment transition: {e}")))?;
-    sync_parent_directory(&journal)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("sync enrollment transition: {e}")))?;
+    secrets
+        .prune_push_keys(device_key_path, public, previous)
+        .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
+    secrets
+        .delete_secret(crate::secret_source::vault::TRANSITION, &journal)
+        .map_err(|e| CliError::new(EXIT_FAILURE, e))?;
     Ok(())
 }

@@ -2,6 +2,26 @@
 use super::*;
 
 impl FedStore {
+    pub fn recorded_public_identity(&self) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    pub fn recorded_public_companion(&self) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT ed25519_public_key_hex FROM fed_identity WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )
+        })
+    }
+
     pub fn enrollment_tombstones(&self) -> Result<Vec<LocalTombstoneRecord>, StoreError> {
         self.store.with_conn(|conn| {
             let mut statement =
@@ -145,7 +165,7 @@ pub fn identity_cli_signing_key(path: &Path) -> Result<String, StoreError> {
         .map_err(|error| StoreError::Backend(format!("read public signing identity: {error}")))?;
     public.ok_or_else(|| {
         StoreError::Backend(
-            "public signing identity is not recorded; start callosum after key upgrade".into(),
+            "public signing identity is not recorded; start callosum to import the identity into the vault".into(),
         )
     })
 }

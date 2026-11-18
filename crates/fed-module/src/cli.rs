@@ -10,8 +10,8 @@ use base64::{
     Engine as _,
 };
 use fed_core::identity::{
-    sync_parent_directory, verification_code, verification_code_with_machine_ids, DeviceKeypair,
-    PublicKey, PushSealKeypair, MACHINE_ID_LEN,
+    verification_code, verification_code_with_machine_ids, DeviceKeypair, PublicKey,
+    PushSealKeypair, MACHINE_ID_LEN,
 };
 use fed_core::profile::{ExposeEntry, Profile};
 use fed_core::rdv::{
@@ -72,7 +72,7 @@ pub fn run_from_env() -> ExitCode {
 /// prints exactly one non-empty line.
 const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
 
-const TOP_LEVEL_USAGE: &str = "usage: ck callosum <keygen|key upgrade|fingerprint|add-peer|peer|expose|verify-code|enroll|withdraw|login|devices|pair|share|hub|roster|trust|audit> ...";
+const TOP_LEVEL_USAGE: &str = "usage: ck callosum <fingerprint|add-peer|peer|expose|verify-code|enroll|withdraw|login|devices|pair|share|hub|roster|trust|audit> ...";
 
 /// The one line `ck-callosum --version` prints: the crate version and the
 /// first 12 hex digits of the commit `build.rs` stamped into the binary. A copy
@@ -106,9 +106,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
             println!("{}", version_line());
             Ok(())
         }
-        "keygen" => cmd_keygen(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
-        "key" => cmd_key(&args[1..]),
         "fingerprint" => cmd_fingerprint(&args[1..]),
         "add-peer" => cmd_add_peer(&args[1..]),
         "peer" => cmd_peer(&args[1..]),
@@ -124,47 +122,12 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "roster" => cmd_roster(&args[1..]),
         "trust" => cmd_trust(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected keygen, key upgrade, fingerprint, add-peer, peer, expose, verify-code, enroll, login, devices, pair, share, hub, roster, or trust)"
+            "unknown command '{other}' (expected fingerprint, add-peer, peer, expose, verify-code, enroll, login, devices, pair, share, hub, roster, or trust)"
         ))),
     }
 }
 
-fn cmd_keygen(args: &[OsString]) -> Result<(), CliError> {
-    if args.len() != 1 {
-        return Err(CliError::usage(
-            "usage: ck callosum keygen <device-key-path>",
-        ));
-    }
-    keygen(Path::new(&args[0]))
-}
-
-fn cmd_key(args: &[OsString]) -> Result<(), CliError> {
-    let Some(subcommand) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum key upgrade <device-key-path>",
-        ));
-    };
-    match string_arg(subcommand, "key subcommand")?.as_str() {
-        "upgrade" => {
-            if args.len() != 2 {
-                return Err(CliError::usage(
-                    "usage: ck callosum key upgrade <device-key-path>",
-                ));
-            }
-            let keypair = DeviceKeypair::upgrade_with_signing_key(Path::new(&args[1]))
-                .map_err(|e| CliError::new(EXIT_FAILURE, format!("key upgrade failed: {e}")))?;
-            print_key_summary(keypair.public());
-            if let Some(ed25519) = keypair.cloud_signing_public_hex() {
-                println!("ed25519_public_key_hex: {ed25519}");
-            }
-            Ok(())
-        }
-        other => Err(CliError::usage(format!(
-            "unknown key subcommand '{other}' (expected upgrade)"
-        ))),
-    }
-}
-
+#[cfg(test)]
 fn keygen(path: &Path) -> Result<(), CliError> {
     let keypair = DeviceKeypair::generate()
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("keygen failed: {e}")))?;
@@ -175,6 +138,7 @@ fn keygen(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn print_key_summary(public_key: PublicKey) {
     println!("public_key_hex: {}", public_key.to_hex());
     println!("fingerprint:    {}", public_key.fingerprint());

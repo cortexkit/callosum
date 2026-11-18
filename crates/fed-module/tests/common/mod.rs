@@ -579,30 +579,11 @@ pub(crate) fn stub_event_count(path: &Path, kind: &str) -> usize {
         .count()
 }
 
-/// Run `ckdev-callosum keygen` and return (public_key_hex, fingerprint).
+/// Generate an owner-only legacy import fixture and return its public identity.
 pub(crate) fn fed_init(key_path: &Path) -> (String, String) {
-    let out = std::process::Command::new(ckdev_callosum())
-        .args(["keygen"])
-        .arg(key_path)
-        .output()
-        .expect("run ckdev-callosum keygen");
-    assert!(
-        out.status.success(),
-        "fed init failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let mut pubkey = None;
-    let mut fingerprint = None;
-    for line in stdout.lines() {
-        if let Some(v) = line.strip_prefix("public_key_hex:") {
-            pubkey = Some(v.trim().to_string());
-        }
-        if let Some(v) = line.strip_prefix("fingerprint:") {
-            fingerprint = Some(v.trim().to_string());
-        }
-    }
-    (pubkey.expect("pubkey line"), fingerprint.expect("fp line"))
+    let identity = fed_core::identity::DeviceKeypair::generate().unwrap();
+    identity.save(key_path).unwrap();
+    (identity.public().to_hex(), identity.public().fingerprint())
 }
 
 // ---- consumer-side wire driver (same shapes the quota harness uses) --------

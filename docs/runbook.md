@@ -53,22 +53,29 @@ end-to-end rigs need a sibling checkout: they build `ck-subc` from
 
 ## 2. Device identities
 
-One keypair per machine, generated where it will live and never copied:
+One protected identity per machine, created by the running daemon directly in
+claustrum, never copied between machines. First setup no longer uses `keygen` or
+`key upgrade`; both commands are removed.
 
-```sh
-ck callosum keygen /etc/fed/device.key
-# prints:
-#   public_key_hex: <64 hex>   ← paste into the OTHER machine's profile
-#   fingerprint:    <32 hex>   ← appears in fed:<fp>:<module> ids
-```
+1. Configure claustrum with module-secret support (the API used by
+   `cortexkit-claustrum-client` 0.13.0) and managed callosum storage as in §4.
+2. Create the profile with no peers yet, for example:
 
-The key file is written `0600`. Losing it is identity loss: peers pin the
-public key, so a new key means re-exchanging profiles.
+   ```json
+   {"device_key_path":"/etc/fed/device.key","listen_addr":"0.0.0.0:7841","peers":[],"expose_profiles":{}}
+   ```
 
-`keygen` and `key upgrade` are offline first-setup tools. Complete setup before
-starting callosum; a running daemon keeps its identity in memory. Other CLI
-commands never open this private-key file. To print the running computer's
-recorded fingerprint, use:
+   `device_key_path` is the **legacy identity import source**, not a location
+   where a new key will be written. Keep the configured path for upgrades.
+   A dial-only computer can omit `listen_addr`.
+3. Start supervised callosum. After registration, it connects to its own vault
+   with its attested SDK consumer. An unreachable vault keeps startup waiting;
+   only health is served until the identity has loaded. A fresh store with no
+   legacy file and no vault identity provisions a protected identity. A store
+   that already records a public identity instead refuses to mint a replacement:
+   restore the original identity before restarting, or existing pairings break.
+4. Print the recorded public key and fingerprint, then exchange public keys and
+   add peers as in §3:
 
 ```sh
 ck callosum fingerprint
@@ -79,25 +86,50 @@ ck callosum fingerprint --store /path/to/callosum/store.db
 The old `fingerprint <key-or-profile-path>` form is refused without opening the
 path. The public identity must first have been recorded by the daemon.
 
+At startup each legacy secret is imported separately: list the attested module
+space, create an absent item, read it back, compare its bytes, then delete the
+file and its matching atomic-write staging copies. An equal existing item needs
+no put. A differing item stops startup and preserves that item's remaining files;
+never delete the vault identity to resolve a mismatch without restoring the
+original identity. A crash or lost put reply is recovered by reading and comparing,
+not blindly writing again. The protected identity item cannot be replaced by an
+ordinary callosum update; only the operator can delete it.
+
+| Legacy import source | Module-secret item |
+|---|---|
+| `device_key_path` | `identity` (protected; versioned X25519 private key + Ed25519 seed) |
+| `rendezvous.device_token_path` | `device-token` |
+| Device key path with extension `push-seal.key` | `push-seal.current` |
+| Device key path with extension `push-seal.<public-hex>.key` | `push-seal.<first-52-public-hex>` |
+| Token path with extension `pending-enrollment.json` | `pending-enrollment` |
+| Token path with extension `enroll-transition.json` | `enroll-transition` |
+
+All items are private to callosum's attested module space. No cloud or phone wire
+format changes. Plain pins and revocation history remain in the managed store.
+If claustrum answers `unknown_method`, it predates module secrets: callosum
+imports nothing, retains every legacy file, temporarily uses the file backend,
+and emits one upgrade warning. Upgrade claustrum, then restart callosum to import.
+`identity_error` in [health.check](push-wire.md#identity-health-in-healthcheck)
+distinguishes that compatibility mode from an unreachable vault.
+
 ## 3. Profiles + manual verification
 
 `ck callosum` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
 
-**First setup is `keygen`, then `add-peer --device-key`, then start the daemon.**
-`keygen` prints the public key and fingerprint, so computers can exchange public
-keys before any daemon or store exists. Creating a new profile with `add-peer`
-only writes configuration: `--device-key` records a path without opening the
-private file or requiring a store. All configuration checks run except the
-self-peer check, which needs this computer's identity. Daemon startup performs
-that check with the actual public key and refuses a profile that peers with itself.
-
-Configure managed storage and `FED_PROFILE` as in §4, then start the supervised
-daemon. It records the X25519 and public Ed25519 identity halves in its store.
+**First setup is an empty profile, then daemon startup, then `fingerprint` and
+`add-peer`.** The daemon provisions its identity in the vault and records the
+X25519 and public Ed25519 identity halves in its store. Existing identities are
+imported without changing their X25519 private key; a legacy identity without an
+Ed25519 companion gets one during import, in memory before protected creation.
+If the store already records an Ed25519 public companion, a differing or missing
+private companion refuses startup instead of generating a replacement.
+Creating a new profile with `add-peer --device-key` still only writes configuration:
+the argument names the legacy import source without opening a private file.
+Daemon startup validates the self-peer check against its actual identity.
 After startup, `fingerprint`, existing-profile edits (`add-peer`, `expose`,
-`peer set-profile`), `verify-code`, pairing and roster profile lookups use that
-public state, never the key file. `key upgrade`, when needed for an old identity,
-also remains an offline first-setup command and needs no store.
+`peer set-profile`), `verify-code`, pairing and roster lookups use public store
+state, never the private identity item.
 For a non-default store, pass `--store` where supported or set `FED_STORE_PATH`
 to the daemon's managed `store.db`; the CLI does not create or migrate it.
 
@@ -389,7 +421,8 @@ CLI sends the sign-in token to that local daemon, which never stores it.
 
 Before enrollment, configure the profile's `rendezvous` block with the deployment's
 `control_url`, `relay_base_url` and `device_token_path`, then restart callosum to
-load it. The token file may be absent: the daemon creates it on first enrollment.
+load it. `device_token_path` is the **legacy token/journal import source** only;
+first enrollment creates the vault's `device-token` item, not a new file.
 `enroll`, `login`, `devices remove`, `devices removal-cancel` and `withdraw` all
 require the running daemon. They accept neither `--key` nor `--credential`, and
 no positional path to the daemon's device-token file. `--account-file` and
@@ -403,6 +436,11 @@ silently losing revocations; the error names the file and tells the operator to
 move it aside, restart callosum, then run `ck callosum login`. Keep the moved file
 owner-only and recover any needed revocation history from a trusted backup before
 discarding it.
+A legacy plain-token file or JSON with a missing/non-string `device_token` cannot
+be compared to the vault's token bytes. Such files are retained, not imported.
+One warning names the file and `ck callosum login` repair. A later
+successful login writes and reads back the vault token before deleting the
+superseded invalid legacy file, with an informational cleanup log.
 
 For a repairable local token/pin error, `health.check` includes
 `rendezvous_credential_error: "local_device_credential_invalid"` alongside the
@@ -440,9 +478,9 @@ rm -rf "$enroll_dir"
 trap - EXIT HUP INT TERM
 ```
 
-The daemon uses the profile's `rendezvous.device_token_path`; the CLI does not
-accept a credential or identity-key path. The daemon creates the credential on
-first enrollment. After the next control connection, the log shows
+The daemon keeps the device token in its own vault module space, replacing it
+with `expected_version` on login and renewal. The CLI accepts no daemon
+credential or identity-key path. After the next control connection, the log shows
 `rendezvous lists this device's capabilities: ["fed-serve"]`, which is what
 makes the computer appear in the phone's "Add a computer" list.
 
@@ -457,8 +495,8 @@ and `--account-key-id` / `--account-key-pubkey` to the local daemon. Delete that
 temporary input after a successful import. If import fails, keep it owner-only
 for retry until the daemon confirms storage; it may be the only durable copy of
 the issued device token.
-Neither `login` nor `enroll` accepts `--key`. `keygen` and `key upgrade` remain
-offline first-setup tools; ordinary enrollment and renewal never use them.
+Neither `login` nor `enroll` accepts `--key`. `keygen` and `key upgrade` are removed;
+identity provisioning and legacy companion upgrade happen only at daemon startup.
 
 ## 4. Daemon config
 
@@ -648,11 +686,11 @@ account (`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-
 There is no standing box: create one for the drill, and delete it when the
 drill is done. A powered-off cloud server is usually still billed, so stopping
 it is not enough.
-Enrollment also creates a second 0600 key file beside the device key: a device
-key at `/etc/fed/device.key` gets `/etc/fed/device.push-seal.key`. It is the
+Enrollment also creates a separate `push-seal.current` module secret. It is the
 private X25519 key for decrypting notification payloads, not the device's
 federation transport identity. Every enrollment, re-enrollment included,
-generates a fresh one and replaces the file. Losing it costs notification
+generates a fresh one and replaces the vault item after confirmation. Staged and
+retained keys use `push-seal.<first-52-public-hex>` items. Losing one costs notification
 authorship until the device is re-enrolled, but does not change the federation
 identity pinned by peers.
 The box has no IPv6 route the laptop can reach, so give the laptop's

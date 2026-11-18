@@ -217,7 +217,7 @@ fn possession<T: DeserializeOwned>(
 
 fn refresh(
     http: &Http,
-    credential: &Path,
+    credential: &(impl rdv_pending::PendingStorage + ?Sized),
     pending: &mut PendingEnrollment,
     device: &DeviceKeypair,
 ) -> Result<(), Failure> {
@@ -286,7 +286,7 @@ pub(super) fn poll(
     let mut refreshed = Instant::now();
     let result = poll_status(
         &http,
-        credential,
+        secrets,
         device,
         &mut pending,
         &mut refreshed,
@@ -308,7 +308,7 @@ pub(super) fn poll(
             Some(next) => pending_card(&pending, next.as_secs(), errors),
             None => {
                 if matches!(error, Failure::Refusal { .. }) {
-                    rdv_pending::delete(credential).map_err(cli_error)?;
+                    rdv_pending::delete(secrets).map_err(cli_error)?;
                 }
                 Err(error.into_cli_error())
             }
@@ -318,7 +318,7 @@ pub(super) fn poll(
 
 fn poll_status(
     http: &Http,
-    credential: &Path,
+    credential: &(impl rdv_pending::PendingStorage + ?Sized),
     device: &DeviceKeypair,
     pending: &mut PendingEnrollment,
     refreshed_at: &mut Instant,
@@ -462,24 +462,20 @@ pub(super) fn install(
         acked_device_fingerprints: Vec::new(),
         tombstones: Vec::new(),
     };
-    let active = push_seal_key_path(device_key_path);
-    let previous_public = if active.exists() {
-        Some(
-            PushSealKeypair::load(&active)
-                .map_err(cli_error)?
-                .public()
-                .to_hex(),
-        )
-    } else {
-        None
-    };
+    let previous_public = secrets
+        .push_key(device_key_path, None)
+        .map_err(cli_error)?
+        .map(|key| key.public().to_hex());
     let transition = json!({"push_seal_pubkey_hex": public, "previous_push_seal_pubkey_hex": previous_public, "credential": credential});
-    atomic_replace(
-        &enrollment_transition_path(credential_path),
-        &serde_json::to_vec(&transition).map_err(cli_error)?,
-    )?;
+    secrets
+        .write_secret(
+            crate::secret_source::vault::TRANSITION,
+            &enrollment_transition_path(credential_path),
+            &serde_json::to_vec(&transition).map_err(cli_error)?,
+        )
+        .map_err(cli_error)?;
     recover_enrollment(secrets, credential_path, device_key_path)?;
-    println!("wrote rendezvous credential: {}", credential_path.display());
+    println!("stored rendezvous credential");
     println!(
         "account_signing_key_id: {}",
         enrollment.account_signing_key.key_id
@@ -847,7 +843,7 @@ pub(super) fn withdraw(args: &[OsString]) -> Result<(), CliError> {
 }
 
 pub(crate) fn daemon_withdraw(context: &crate::secret_ops::Context) -> Result<Value, CliError> {
-    let credential = &context.credential_path;
+    let credential = context.secrets.as_ref();
     let device = context.secrets.keypair();
     let mut pending = rdv_pending::load(credential)
         .map_err(cli_error)?

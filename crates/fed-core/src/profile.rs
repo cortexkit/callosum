@@ -171,6 +171,8 @@ impl std::fmt::Display for NonDefaultSetting {
 /// A validated profile: what `fed-module` runs from.
 #[derive(Debug, Clone)]
 pub struct Profile {
+    /// Legacy identity import source, not a steady-state secret destination.
+    /// An old vault without module-secret support temporarily retains file use.
     pub device_key_path: PathBuf,
     /// Absent on a dial-only node.
     pub listen_addr: Option<String>,
@@ -205,6 +207,8 @@ pub struct RendezvousConfig {
     pub control_url: String,
     pub relay_base_url: String,
     pub allow_insecure_relay: bool,
+    /// Legacy token/journal import source; current credentials live in the vault.
+    /// Only the old-vault compatibility mode continues using this file backend.
     pub device_token_path: PathBuf,
 }
 

@@ -33,7 +33,8 @@ const VERIFY_CODE_V2_DOMAIN: &[u8] = b"fed-verify-v2";
 /// Bytes in a machine id: the daemon renders these 16 bytes as 32 lowercase
 /// hex characters.
 pub const MACHINE_ID_LEN: usize = 16;
-const CLOUD_KEY_UPGRADE_HINT: &str = "ck callosum key upgrade <device-key-path>";
+const CLOUD_KEY_UPGRADE_HINT: &str =
+    "start callosum with a module-secret-capable vault to import the legacy identity";
 
 /// A peer's authoritative identity: its 32-byte X25519 static public key.
 ///
@@ -288,6 +289,21 @@ pub struct PushSealKeypair {
 }
 
 impl PushSealKeypair {
+    /// Private vault payload uses the existing key-file JSON format.
+    pub fn secret_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&self.key_file()).expect("key serialization")
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, IdentityError> {
+        let parsed: PushSealKeyFile = serde_json::from_slice(bytes)
+            .map_err(|_| IdentityError::KeyFileParse("invalid sealing key".into()))?;
+        let private = hex::decode(parsed.private_key_hex)
+            .map_err(|_| IdentityError::BadKeyHex)?
+            .try_into()
+            .map_err(|_| IdentityError::BadKeyLen)?;
+        Ok(Self::from_private(private))
+    }
+
     /// Generate a fresh push-notification sealing keypair.
     pub fn generate() -> Self {
         let private = random();
@@ -357,7 +373,7 @@ impl fmt::Debug for PushSealKeypair {
 }
 
 /// This device's static keypair. The private key stays in this struct and the
-/// key file; it is never logged, serialized into errors, or sent anywhere
+/// vault; it is never logged, serialized into errors, or sent to a peer
 /// (fed-wire I4) — Noise consumes it by reference at handshake build time.
 pub struct DeviceKeypair {
     private: [u8; KEY_LEN],
@@ -366,7 +382,7 @@ pub struct DeviceKeypair {
 }
 
 impl DeviceKeypair {
-    /// Generate a fresh keypair using snow's key generator (used by `ck callosum keygen`).
+    /// Generate a fresh identity for first-start vault provisioning.
     pub fn generate() -> Result<Self, IdentityError> {
         let keypair = snow::Builder::new(
             crate::transport::NOISE_PATTERN
@@ -398,6 +414,53 @@ impl DeviceKeypair {
 
     pub fn has_cloud_signing_key(&self) -> bool {
         self.cloud_signing.is_some()
+    }
+
+    /// Vault format v1: byte 1, 32 X25519 private bytes, 32 Ed25519 seed bytes.
+    /// No public halves are stored: they are derived from the private material.
+    pub fn secret_bytes(&self) -> Result<Vec<u8>, IdentityError> {
+        let signing = self.require_cloud_signing_key()?;
+        let mut bytes = Vec::with_capacity(65);
+        bytes.push(1);
+        bytes.extend_from_slice(&self.private);
+        bytes.extend_from_slice(&signing.signing.to_bytes());
+        Ok(bytes)
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, IdentityError> {
+        if bytes.len() != 65 || bytes[0] != 1 {
+            return Err(IdentityError::KeyFileParse(
+                "invalid identity vault format".into(),
+            ));
+        }
+        let private: [u8; 32] = bytes[1..33].try_into().expect("checked length");
+        Ok(Self {
+            private,
+            public: PublicKey(MontgomeryPoint::mul_base_clamped(private).to_bytes()),
+            cloud_signing: Some(CloudSigningKeypair::from_seed(
+                bytes[33..].try_into().expect("checked length"),
+            )),
+        })
+    }
+
+    /// Complete a legacy import in memory. On restart, reuse the already stored
+    /// companion rather than generating a different one for the same old file.
+    pub fn complete_for_vault(&mut self, existing: Option<&Self>) -> Result<(), IdentityError> {
+        if let Some(existing) = existing {
+            if self.private != existing.private {
+                return Err(IdentityError::KeyFileParse(
+                    "identity differs from vault".into(),
+                ));
+            }
+            if self.cloud_signing.is_none() {
+                self.cloud_signing = Some(CloudSigningKeypair::from_seed(
+                    existing.require_cloud_signing_key()?.signing.to_bytes(),
+                ));
+            }
+        } else if self.cloud_signing.is_none() {
+            self.cloud_signing = Some(CloudSigningKeypair::generate());
+        }
+        Ok(())
     }
 
     pub fn cloud_signing_public_hex(&self) -> Option<String> {

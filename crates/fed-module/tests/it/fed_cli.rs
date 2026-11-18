@@ -3240,30 +3240,23 @@ fn cli_profile_edit_preserves_private_mode() {
 }
 
 #[test]
-fn fed_cli_key_upgrade_preserves_x25519_identity() {
-    let temp = TempDir::new("key-upgrade");
+fn fed_cli_removed_key_commands_cannot_write_identity() {
+    let temp = TempDir::new("removed-key-commands");
     let key = temp.path.join("device.key");
-    let (public_before, fingerprint_before) = keygen(&key);
-
-    let mut doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&key).unwrap()).unwrap();
-    doc.as_object_mut().unwrap().remove("ed25519_private_hex");
-    std::fs::write(&key, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    let output = run_ok(&["key", "upgrade", key.to_str().unwrap()]);
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains(&format!("public_key_hex: {public_before}")));
-    assert!(stdout.contains(&format!("fingerprint:    {fingerprint_before}")));
-    assert!(stdout.contains("ed25519_public_key_hex:"));
-
-    let upgraded = DeviceKeypair::load(&key).unwrap();
-    assert_eq!(upgraded.public().to_hex(), public_before);
-    assert!(upgraded.has_cloud_signing_key());
+    let output = Command::new(fed_cli())
+        .args(["keygen", key.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!key.exists());
+    keygen(&key);
+    let before = std::fs::read(&key).unwrap();
+    let output = Command::new(fed_cli())
+        .args(["key", "upgrade", key.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read(&key).unwrap(), before);
 }
 
 #[test]
@@ -3550,19 +3543,9 @@ fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
 }
 
 fn keygen(path: &Path) -> (String, String) {
-    let output = run_ok(&["keygen", path.to_str().unwrap()]);
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let mut public_key = None;
-    let mut fingerprint = None;
-    for line in stdout.lines() {
-        if let Some(value) = line.strip_prefix("public_key_hex: ") {
-            public_key = Some(value.to_string());
-        }
-        if let Some(value) = line.strip_prefix("fingerprint:    ") {
-            fingerprint = Some(value.to_string());
-        }
-    }
-    (public_key.unwrap(), fingerprint.unwrap())
+    let key = DeviceKeypair::generate().unwrap();
+    key.save(path).unwrap();
+    (key.public().to_hex(), key.public().fingerprint())
 }
 
 fn fingerprint(path: &Path) -> String {

@@ -631,9 +631,9 @@ fn enrollment_recovery_refuses_changed_pin_on_disk_without_writes() {
             "device_joined": [], "acked_device_fingerprints": [], "tombstones": [],
         },
     });
-    fs::write(
-        enrollment_transition_path(&dir.credential()),
-        serde_json::to_vec_pretty(&journal).unwrap(),
+    atomic_replace(
+        &enrollment_transition_path(&dir.credential()),
+        &serde_json::to_vec_pretty(&journal).unwrap(),
     )
     .unwrap();
     write_enrollment_credential(

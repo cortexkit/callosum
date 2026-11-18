@@ -278,15 +278,11 @@ mod tests {
             windows_file_identity(&program),
             "rig executable must be a copy, not a hard link to Cargo's output"
         );
-        let dir = ScratchDir::new("rig-binary-keygen");
-        let key = dir.path().join("key.json");
-        checked_output(
-            cortexkit_test_support::dev_command(&program)
-                .arg("keygen")
-                .arg(&key),
-        )
-        .expect("spawn the rig's development executable");
-        assert!(key.is_file(), "the spawned executable must generate a key");
+        let output = checked_output(cortexkit_test_support::dev_command(&program).arg("--version"))
+            .expect("spawn the rig's development executable");
+        assert!(String::from_utf8(output.stdout)
+            .unwrap()
+            .starts_with("ck-callosum "));
     }
 
     // Stable std metadata does not expose Windows file identity. The native
