@@ -216,7 +216,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
     // SERVING daemon: stub + fed-module, with managed storage (the descriptor
     // arrives via the real HELLO_ACK path — broker guidance) and the P2
     // `fed:` prefix reservation owned by the federation module.
-    let serving = start_daemon(
+    let serving = crate::common::start_daemon_with_computer_peer(
         &subc_core,
         "fed-e2e-serving",
         scope_test_config(
@@ -246,32 +246,16 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
             false,
         ),
         SETUP_TIMEOUT,
+        &origin_pub,
     )
     .await;
     let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
 
     #[cfg(unix)]
     if claims {
-        // Seed and observe the receiver's class before the origin can connect.
-        // Changing the class after connection can close the session and replace re-exports.
+        // Wait for the receiver's scope before the origin can connect.
         let store = super::federated_scopes::locate_store(&serving.rig.join("data")).unwrap();
         let key = fed_core::identity::PublicKey::from_hex(&origin_pub).unwrap();
-        let version: String = rusqlite::Connection::open(&store)
-            .unwrap()
-            .query_row(
-                "SELECT CAST(roster_version AS TEXT) FROM roster WHERE peer_pubkey_hex=?1",
-                [key.to_hex()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        fed_module::store::roster_cli_set_class(
-            &store,
-            key,
-            version.parse().unwrap(),
-            None,
-            "computer",
-        )
-        .unwrap();
         let reference = super::federated_scopes::scope_ref_for(key, &store);
         let (observer, observer_task) =
             super::federated_scopes::observer_at(&serving.connection_file).await;
@@ -307,7 +291,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
     .unwrap();
 
     // ORIGIN daemon: fed-module only.
-    let origin = start_daemon(
+    let origin = crate::common::start_daemon_with_computer_peer(
         &subc_core,
         "fed-e2e-origin",
         scope_test_config(
@@ -328,6 +312,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
             true,
         ),
         SETUP_TIMEOUT,
+        &serving_pub,
     )
     .await;
 

@@ -465,7 +465,12 @@ async fn origin_watch_assert_inbound_gate(
 
 #[tokio::test]
 async fn origin_watch_consumed_service_requires_computer_just_like_unary() {
-    for class in [Some(DeviceClass::Phone), None, Some(DeviceClass::Computer)] {
+    for class in [
+        Some(DeviceClass::Phone),
+        Some(DeviceClass::App),
+        None,
+        Some(DeviceClass::Computer),
+    ] {
         origin_watch_assert_inbound_gate(
             "claustrum",
             "federation.remote_watch",

@@ -18,6 +18,7 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
         None,
         Some(DeviceClass::Phone),
         Some(DeviceClass::Sim),
+        Some(DeviceClass::App),
         Some(DeviceClass::Computer),
     ] {
         let remote = DeviceKeypair::generate().unwrap();

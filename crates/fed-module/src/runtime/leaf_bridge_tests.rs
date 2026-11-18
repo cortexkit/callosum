@@ -848,27 +848,30 @@ async fn a_slow_hub_row_read_never_holds_the_async_runtime() {
 
 #[tokio::test]
 async fn hub_refuses_a_peer_that_is_not_a_computer() {
-    let (bridging_key, hub_key) = ordered_keys(true);
-    let (leaf_address, _leaf) = listen().await;
-    let hub = Computer::start(
-        "not-computer-hub",
-        hub_key,
-        bridging_key.public(),
-        None,
-        None,
-    );
-    let bridging = Computer::start(
-        "not-computer-bridging",
-        bridging_key,
-        hub.key(),
-        None,
-        Some("computer"),
-    );
-    hub.be_hub(Some(leaf_address.port()));
-    assert_eq!(
-        hub_verdict(&bridging, &hub).await,
-        Err(BYE_BRIDGE_UNAVAILABLE.to_string())
-    );
+    for class in [None, Some("app")] {
+        let (bridging_key, hub_key) = ordered_keys(true);
+        let (leaf_address, _leaf) = listen().await;
+        let hub = Computer::start(
+            "not-computer-hub",
+            hub_key,
+            bridging_key.public(),
+            None,
+            class,
+        );
+        let bridging = Computer::start(
+            "not-computer-bridging",
+            bridging_key,
+            hub.key(),
+            None,
+            Some("computer"),
+        );
+        hub.be_hub(Some(leaf_address.port()));
+        assert_eq!(
+            hub_verdict(&bridging, &hub).await,
+            Err(BYE_BRIDGE_UNAVAILABLE.to_string()),
+            "class {class:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
     callosum_daemon_config, catalog_modules, connect_consumer, read_origin_store, route_open,
-    start_daemon, tool_call, OriginRig, ScriptedOriginKeys,
+    tool_call, OriginRig, ScriptedOriginKeys,
 };
 use fed_core::{
     frame::{CallSurface, EffectRef, FedHeader},
@@ -71,7 +71,14 @@ impl Fixture {
             }),
         );
         let config = callosum_daemon_config(&profile);
-        let daemon = start_daemon(&subc, "fed-origin-14b", config.clone(), SETUP_TIMEOUT).await;
+        let daemon = crate::common::start_daemon_with_computer_peer(
+            &subc,
+            "fed-origin-14b",
+            config.clone(),
+            SETUP_TIMEOUT,
+            &keys.peer_pub,
+        )
+        .await;
         let log = peer
             .wait_for("initial peer hello", |log| {
                 log.iter().any(|r| matches!(r.event, WireEvent::Hello))

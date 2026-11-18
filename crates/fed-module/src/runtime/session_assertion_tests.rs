@@ -153,7 +153,7 @@ async fn assertion_bound_to_another_handshake_does_not_mark_the_session() {
 #[tokio::test]
 async fn ineligible_devices_ignore_the_assertion() {
     let sample = sample();
-    for class in [Some(DeviceClass::Sim), Some(DeviceClass::Computer), None] {
+    for class in [Some(DeviceClass::Sim), Some(DeviceClass::App), Some(DeviceClass::Computer), None] {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         enroll(&harness, class, Some(&sample.key));
         let (session, forwarder, retention, mut outputs) =
@@ -248,6 +248,11 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     .await
     .expect("the verified session must show as a release build");
     assert_eq!(store.roster_attestation(key).unwrap().unwrap().counter, Some(1));
+
+    shared.roster.publish(key, roster_entry(3, Some(DeviceClass::App)));
+    assert_eq!(release_build(), serde_json::json!(false), "an app never carries a release mark");
+    shared.roster.publish(key, roster_entry(4, Some(DeviceClass::Phone)));
+    assert_eq!(release_build(), serde_json::json!(true));
 
     // The mark belongs to that session and ends with it.
     active.task.abort();

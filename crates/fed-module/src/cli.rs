@@ -507,7 +507,7 @@ fn peer_verification_statuses(
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|computer] [--store <store-path>]]",
+            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|app|computer] [--store <store-path>]]",
         ));
     };
     let profile_path = Path::new(profile_path);
@@ -527,7 +527,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|computer] [--store <store-path>]])"
+                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|app|computer] [--store <store-path>]])"
                 )));
             }
         }
@@ -557,6 +557,7 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             pinned_id.as_ref(),
         );
         let class = pairing_class(class.as_deref(), pinned_id.as_ref())?;
+        validate_declared_exposure(&loaded.profile, peer.expose_profile.as_deref(), &class)?;
         confirm_pairing_ceremony(
             &confirmation_store,
             peer.public_key,
@@ -833,7 +834,7 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
     let Some(subcommand) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)",
+            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|app|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)",
         ));
     };
     match string_arg(subcommand, "roster subcommand")?.as_str() {
@@ -893,7 +894,7 @@ fn format_audit_row(row: &crate::store::AuditEvent) -> String {
 
 fn declared_class(class: &str) -> Result<&str, CliError> {
     match class {
-        "phone" | "sim" | "computer" => Ok(class),
+        "phone" | "sim" | "app" | "computer" => Ok(class),
         // A paired computer's class used to be spelled `mac`. It is refused
         // rather than accepted as an alias, and the refusal names the new
         // spelling so an operator following old instructions can correct it.
@@ -901,9 +902,26 @@ fn declared_class(class: &str) -> Result<&str, CliError> {
             "device class \"mac\" was renamed to \"computer\"; pass computer instead (for example --class computer)",
         )),
         _ => Err(CliError::usage(format!(
-            "--class {class:?} must be phone, sim or computer"
+            "--class {class:?} must be phone, sim, app or computer"
         ))),
     }
+}
+
+fn validate_declared_exposure(
+    profile: &Profile,
+    group: Option<&str>,
+    class: &str,
+) -> Result<(), CliError> {
+    if let ("app", Some(group)) = (class, group) {
+        profile
+            .validate_app_expose_profile(group)
+            .map_err(|error| CliError {
+                exit_code: EXIT_FAILURE,
+                message: error.to_string(),
+                kind: CliErrorKind::InvalidAppExposeProfile,
+            })?;
+    }
+    Ok(())
 }
 
 fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<String, CliError> {
@@ -911,13 +929,14 @@ fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<Str
     if peer_id.is_some() {
         if class.is_some_and(|class| class != "computer") {
             return Err(CliError::usage(
-                "ceremony v2 requires --class computer; --peer-machine-id cannot pair a phone or sim",
+                "ceremony v2 requires --class computer; --peer-machine-id cannot pair a phone, sim or app",
             ));
         }
         Ok("computer".into())
     } else {
-        let class = class
-            .ok_or_else(|| CliError::usage("ceremony v1 requires --class phone or --class sim"))?;
+        let class = class.ok_or_else(|| {
+            CliError::usage("ceremony v1 requires --class phone, --class sim or --class app")
+        })?;
         if class == "computer" {
             return Err(CliError::usage(
                 "ceremony v1 refuses --class computer; a computer requires --peer-machine-id (ceremony v2)",
@@ -928,7 +947,7 @@ fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<Str
 }
 
 fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; names resolve via FED_PROFILE, then the default profile; --yes is not allowed)";
+    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|app|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; names resolve via FED_PROFILE, then the default profile; --yes is not allowed)";
     if args.len() < 2 {
         return Err(CliError::usage(usage));
     }
@@ -968,6 +987,16 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
         )));
     }
     let peer = peers[0];
+    if let Some(loaded) = &loaded {
+        validate_declared_exposure(
+            &loaded.profile,
+            loaded
+                .profile
+                .peer_by_key(&peer)
+                .and_then(|peer| peer.expose_profile.as_deref()),
+            &class,
+        )?;
+    }
     let name =
         name_for(peer).unwrap_or("unavailable (not named in FED_PROFILE or the default profile)");
     let (current, machine_id, version) = roster_cli_class_binding(&store_path, peer)
@@ -1196,7 +1225,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     if args.is_empty() || args[0].to_string_lossy().starts_with('-') {
         return registry_pair::run(args);
     }
-    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|computer] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
+    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|app|computer] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
     let Some(profile_path) = args.first() else {
         return Err(CliError::usage(usage));
     };
@@ -1271,6 +1300,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     };
     refuse_peer_id_without_local_id(peer_id.as_ref(), local_id.as_ref())?;
     let class = pairing_class(class.as_deref(), peer_id.as_ref())?;
+    validate_declared_exposure(&loaded.profile, peer.expose_profile.as_deref(), &class)?;
     let code = pairing_code(
         loaded.own_public_key,
         local_id.as_ref(),
@@ -1506,13 +1536,10 @@ fn load_profile(path: &Path) -> Result<LoadedProfile, CliError> {
     load_profile_at_store(path, None)
 }
 
-fn computer_peers(
+fn peer_exposure_classes(
     store: Option<PathBuf>,
-) -> Result<std::collections::HashSet<PublicKey>, CliError> {
-    // The daemon store default applies here as for the roster commands: a
-    // profile that exposes a consumed service to a computer is valid only once
-    // the roster says that peer is a computer, and with no store an otherwise
-    // valid live profile would be refused.
+) -> Result<std::collections::HashMap<PublicKey, fed_core::profile::PeerExposureClass>, CliError> {
+    // Read the same roster as the daemon when validating consumed exposure.
     let Some(store) = daemon_store_path(store) else {
         return Ok(Default::default());
     };
@@ -1524,8 +1551,7 @@ fn computer_peers(
     })?;
     Ok(entries
         .into_iter()
-        .filter(|(_, entry)| entry.device_class == Some(crate::roster::DeviceClass::Computer))
-        .map(|(key, _)| key)
+        .filter_map(|(key, entry)| Some((key, entry.device_class?.exposure_class())))
         .collect())
 }
 
@@ -1561,9 +1587,11 @@ fn parse_profile_at_store(
     if !has_consumed {
         return Ok(profile);
     }
-    let computers = computer_peers(store).map_err(|e| e.to_string())?;
-    Profile::parse_with_computer_peers(raw, own, |key| computers.contains(&key))
-        .map_err(|e| e.to_string())
+    let classes = peer_exposure_classes(store).map_err(|e| e.to_string())?;
+    Profile::parse_with_roster_classes(raw, own, |key| {
+        classes.get(&key).copied().unwrap_or_default()
+    })
+    .map_err(|e| e.to_string())
 }
 
 fn load_profile_with_reader_at_store<R>(
@@ -2092,6 +2120,7 @@ pub struct CliError {
 enum CliErrorKind {
     General,
     UnknownExposeProfile,
+    InvalidAppExposeProfile,
     AccountKeyMismatch,
 }
 
@@ -2132,8 +2161,11 @@ impl CliError {
         }
     }
 
-    pub(crate) fn is_unknown_expose_profile(&self) -> bool {
-        self.kind == CliErrorKind::UnknownExposeProfile
+    pub(crate) fn is_invalid_expose_profile(&self) -> bool {
+        matches!(
+            self.kind,
+            CliErrorKind::UnknownExposeProfile | CliErrorKind::InvalidAppExposeProfile
+        )
     }
 }
 

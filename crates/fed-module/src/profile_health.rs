@@ -127,7 +127,7 @@ struct ReconcileControl {
 struct ProfileHealthState {
     path: PathBuf,
     own_public_key: PublicKey,
-    is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
+    roster_class: Arc<dyn Fn(PublicKey) -> fed_core::profile::PeerExposureClass + Send + Sync>,
     reconcile: Mutex<ReconcileState>,
     published: Mutex<PublishedProfileHealth>,
     applier: Mutex<Option<Arc<dyn ExposureApplier>>>,
@@ -349,20 +349,25 @@ pub(crate) fn expose_profile_summaries(profile: &Profile) -> Vec<(String, usize,
 
 impl ProfileHealthGauge {
     pub(crate) fn new(path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) -> Self {
-        Self::new_with_computer_peers(path, boot_bytes, own_public_key, Arc::new(|_| false))
+        Self::new_with_roster_classes(
+            path,
+            boot_bytes,
+            own_public_key,
+            Arc::new(|_| fed_core::profile::PeerExposureClass::Other),
+        )
     }
 
-    pub(crate) fn new_with_computer_peers(
+    pub(crate) fn new_with_roster_classes(
         path: PathBuf,
         boot_bytes: &[u8],
         own_public_key: PublicKey,
-        is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
+        roster_class: Arc<dyn Fn(PublicKey) -> fed_core::profile::PeerExposureClass + Send + Sync>,
     ) -> Self {
         let state = Arc::new(ProfileHealthState::new(
             path,
             boot_bytes,
             own_public_key,
-            is_computer,
+            roster_class,
         ));
         let stop = Arc::new((Mutex::new(ReconcileControl::default()), Condvar::new()));
         let worker_state = Arc::clone(&state);
@@ -472,19 +477,19 @@ impl ProfileHealthState {
         path: PathBuf,
         boot_bytes: &[u8],
         own_public_key: PublicKey,
-        is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
+        roster_class: Arc<dyn Fn(PublicKey) -> fed_core::profile::PeerExposureClass + Send + Sync>,
     ) -> Self {
-        let baseline = Profile::parse_with_computer_peers(
+        let baseline = Profile::parse_with_roster_classes(
             std::str::from_utf8(boot_bytes).expect("validated boot profile is UTF-8"),
             own_public_key,
-            |key| is_computer(key),
+            |key| roster_class(key),
         )
         .expect("boot profile was validated at startup");
         log_unused(&baseline);
         Self {
             path,
             own_public_key,
-            is_computer,
+            roster_class,
             published: Mutex::new(PublishedProfileHealth {
                 report: ProfileHealthReport::current(),
                 expose_profiles: expose_profile_summaries(&baseline),
@@ -546,8 +551,8 @@ impl ProfileHealthState {
         let profile = match std::str::from_utf8(&bytes)
             .map_err(|e| e.to_string())
             .and_then(|text| {
-                Profile::parse_with_computer_peers(text, self.own_public_key, |key| {
-                    (self.is_computer)(key)
+                Profile::parse_with_roster_classes(text, self.own_public_key, |key| {
+                    (self.roster_class)(key)
                 })
                 .map_err(|e| e.to_string())
             }) {
@@ -743,11 +748,17 @@ mod tests {
         let (path, now) = temp_profile("consumed-class-reload", &boot);
         let computer = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let resolver = Arc::clone(&computer);
-        let gauge = ProfileHealthGauge::new_with_computer_peers(
+        let gauge = ProfileHealthGauge::new_with_roster_classes(
             path.clone(),
             &boot,
             PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
-            Arc::new(move |_| resolver.load(std::sync::atomic::Ordering::SeqCst)),
+            Arc::new(move |_| {
+                if resolver.load(std::sync::atomic::Ordering::SeqCst) {
+                    fed_core::profile::PeerExposureClass::Computer
+                } else {
+                    fed_core::profile::PeerExposureClass::App
+                }
+            }),
         );
         gauge.install_applier(Arc::new(TestApplier(Mutex::new(true))));
         let mut edited: serde_json::Value = serde_json::from_slice(&boot).unwrap();

@@ -7,7 +7,7 @@ use std::{path::PathBuf, time::Duration};
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
     callosum_daemon_config, catalog_modules, connect_consumer, count_origin_send_log_rows,
-    route_open, start_daemon, start_daemon_in, tool_call, wait_for_origin_migration, OriginRig,
+    route_open, start_daemon_in, tool_call, wait_for_origin_migration, OriginRig,
     ScriptedOriginKeys, TempDir,
 };
 use fed_core::{
@@ -57,7 +57,14 @@ impl Fixture {
         );
         let config = callosum_daemon_config(&profile);
         let module_id = format!("fed:{}:n", keys.peer_fp);
-        let daemon = start_daemon(&subc, "fed-origin-14", config.clone(), SETUP_TIMEOUT).await;
+        let daemon = crate::common::start_daemon_with_computer_peer(
+            &subc,
+            "fed-origin-14",
+            config.clone(),
+            SETUP_TIMEOUT,
+            &keys.peer_pub,
+        )
+        .await;
         let origin = OriginRig {
             daemon,
             config,
@@ -130,6 +137,10 @@ impl Fixture {
         let root = OriginRig::stop_retaining(daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
         if recreate {
             std::fs::remove_dir_all(root.join("data")).expect("replace only the origin store");
+            crate::common::seed_computer_roster(
+                &root,
+                fed_core::identity::PublicKey::from_hex(&peer_pub).unwrap(),
+            );
             let mut profile_json: Value =
                 serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
             profile_json["peers"][0]["verified"] = json!(true);

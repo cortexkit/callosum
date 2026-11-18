@@ -136,8 +136,8 @@ impl PairingQr {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if !matches!(p.class.as_str(), "phone" | "sim") {
-            return error("fed_bad_request", "class must be phone or sim");
+        if !matches!(p.class.as_str(), "phone" | "sim" | "app") {
+            return error("fed_bad_request", "class must be phone, sim or app");
         }
         let this = self.clone();
         match crate::blocking::run_blocking("QR window open", move || {
@@ -152,7 +152,7 @@ impl PairingQr {
         .await
         {
             Ok(Ok(opened)) => response(serde_json::to_value(opened).expect("QR window reply")),
-            Ok(Err(e)) if e.is_unknown_expose_profile() => error("fed_bad_request", &e.to_string()),
+            Ok(Err(e)) if e.is_invalid_expose_profile() => error("fed_bad_request", &e.to_string()),
             Ok(Err(e)) => error("fed_target_unavailable", &e.to_string()),
             Err(_) => error("fed_target_unavailable", "could not open QR window"),
         }

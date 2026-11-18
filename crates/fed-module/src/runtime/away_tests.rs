@@ -433,6 +433,10 @@ async fn away_grace_retains_computers_reconnect_clears_and_phones_withdraw() {
         let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
         if computer {
             away_test_computer(&harness);
+        } else {
+            let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+            entry.device_class = Some(DeviceClass::Phone);
+            assert!(harness.admission.publish_roster_entry(entry));
         }
         let (session, _events, _dispatch, link) = harness.peer_session(None, None);
         link.enable_fake_provider_spawn();

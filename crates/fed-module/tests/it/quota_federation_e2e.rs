@@ -467,7 +467,7 @@ async fn start_quota_rig() -> QuotaRig {
     )
     .unwrap();
 
-    let origin = start_daemon(
+    let origin = crate::common::start_daemon_with_computer_peer(
         &subc_core,
         "fed-quota-e2e-origin",
         json!({
@@ -483,6 +483,7 @@ async fn start_quota_rig() -> QuotaRig {
             }
         }),
         SETUP_TIMEOUT,
+        &serving_pub,
     )
     .await;
 

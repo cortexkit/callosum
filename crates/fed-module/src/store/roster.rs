@@ -499,7 +499,13 @@ impl FedStore {
             // not name is left exactly as stored.
             let mut next_keys = stored_keys.clone();
             let mut outcomes = BTreeMap::new();
-            if let Some(record) = &announced.key_record {
+            // A calling-only app has no operational keys to publish. Use the
+            // roster in this transaction rather than the session's cached class.
+            if let Some(record) = announced
+                .key_record
+                .as_ref()
+                .filter(|_| entry.device_class != Some(DeviceClass::App))
+            {
                 for (kind, key) in record.keys() {
                     let outcome = apply_announced_key(next_keys.get(kind), key, next_keys.len());
                     match outcome {

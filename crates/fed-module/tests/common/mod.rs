@@ -233,6 +233,42 @@ pub(crate) async fn start_daemon(
     start_daemon_in(subc_core, rig, None, subc_jsonc, setup_timeout).await
 }
 
+/// Seed the managed store before dialing: legacy `verified` profile entries
+/// alone do not authorize catalog re-exports.
+pub(crate) fn seed_computer_roster(rig: &Path, peer: fed_core::identity::PublicKey) -> PathBuf {
+    let path = rig.join("data/cortexkit/callosum/store.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let descriptor = cortexkit_store::StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    };
+    let store = fed_module::store::FedStore::open(&descriptor).unwrap();
+    store.migrate_profile_verified(&[(peer, true)]).unwrap();
+    let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
+    drop(store);
+    fed_module::store::roster_cli_set_class(&path, peer, version, None, "computer").unwrap();
+    path
+}
+
+pub(crate) async fn start_daemon_with_computer_peer(
+    subc_core: &Path,
+    label: &str,
+    subc_jsonc: Value,
+    setup_timeout: Duration,
+    peer_hex: &str,
+) -> DaemonRig {
+    let rig = unique_temp_dir(label);
+    seed_computer_roster(
+        &rig,
+        fed_core::identity::PublicKey::from_hex(peer_hex).unwrap(),
+    );
+    start_daemon_in(subc_core, rig, None, subc_jsonc, setup_timeout).await
+}
+
 /// Stop a daemon without deleting its rig, so callers can inspect or replace its data.
 pub(crate) async fn stop_daemon_retaining(
     mut previous: DaemonRig,

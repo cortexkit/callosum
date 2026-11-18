@@ -263,6 +263,7 @@
             Some(DeviceClass::Sim),
             Some(DeviceClass::Computer),
             None,
+            Some(DeviceClass::App),
         ]
         .into_iter()
         .map(|class| {
@@ -276,10 +277,18 @@
     }
     #[cfg(test)]
     #[test]
+    #[ignore = "prints the published harness vectors"]
+    fn print_generated_device_class_harness_vectors() {
+        for row in generated_device_class_harness_vectors() {
+            println!("{row}");
+        }
+    }
+    #[cfg(test)]
+    #[test]
     fn device_class_harness_vectors_match_the_production_builder() {
         let raw = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../test-vectors/device-class-harness/harness.jsonl"),
+                .join("../../test-vectors/device-class-harness/harness-v3.jsonl"),
         )
         .expect("device-class harness vectors must be present");
         let vectors: Vec<serde_json::Value> = raw
@@ -289,7 +298,7 @@
             .collect();
         assert_eq!(
             vectors.len(),
-            4,
+            5,
             "vector count is pinned so a truncated file fails loudly"
         );
         assert_eq!(vectors, generated_device_class_harness_vectors());

@@ -14,7 +14,7 @@ use std::{
 const PENDING: &str = "qr_pairing";
 const CONSUMED: &str = "A device used this code but wasn't added. If your phone couldn't connect, someone may have photographed the code.";
 
-/// What the window is for: pairing a new phone or simulator under a class
+/// What the window is for: pairing a new phone, simulator or app under a class
 /// and group, or recording a release-build proof for an already-paired phone.
 enum Purpose {
     Pair { class: String, group: String },
@@ -27,7 +27,7 @@ struct Options {
 }
 
 const USAGE: &str =
-    "use pair --qr --class <phone|sim> --expose-profile <group>, or pair --qr --attest <fingerprint>";
+    "use pair --qr --class <phone|sim|app> --expose-profile <group>, or pair --qr --attest <fingerprint>";
 
 fn parse(args: &[OsString]) -> Result<Options, CliError> {
     let (mut qr, mut class, mut group, mut store) = (false, None, None, None);
@@ -66,7 +66,7 @@ fn parse(args: &[OsString]) -> Result<Options, CliError> {
         });
     }
     let class = require_flag(class, "--class")?;
-    if !matches!(class.as_str(), "phone" | "sim") {
+    if !matches!(class.as_str(), "phone" | "sim" | "app") {
         return Err(CliError::usage(USAGE));
     }
     Ok(Options {
@@ -135,11 +135,12 @@ pub(crate) fn open_window(
     group: &str,
     listen_addr: Option<&str>,
 ) -> Result<OpenedWindow, CliError> {
-    if !matches!(class, "phone" | "sim") {
-        return Err(CliError::usage("class must be phone or sim"));
+    if !matches!(class, "phone" | "sim" | "app") {
+        return Err(CliError::usage("class must be phone, sim or app"));
     }
     let loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     registry_pair::validate_exposure(&loaded, group)?;
+    validate_declared_exposure(&loaded.profile, Some(group), class)?;
     open_with(&loaded, listen_addr, |psk, credential, now| {
         qr_cli_open(store, psk, class, group, credential, now)
     })

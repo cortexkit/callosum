@@ -149,6 +149,16 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/device-class-harness/harness-v3.jsonl": {
+        "sha256": "326c701830c8879c802c4177ebf2f4a6c2767868943e55faaa1f3886d08de013",
+        "source_repo": "callosum (device-class-harness-vectors-v3.0)",
+        "source_path": "crates/fed-module/src/runtime/tests_01_tests.rs",
+    },
+    "test-vectors/device-class-harness/SHA256SUMS": {
+        "sha256": "6bfc8dbe3b7eb792eb38682e20ed2d76d5c7398014e38a3828e37dbc5b890426",
+        "source_repo": "callosum (device-class-harness-vectors-v3.0)",
+        "source_path": "test-vectors/device-class-harness/SHA256SUMS",
+    },
     "test-vectors/remote-providers-v1/README.md": {
         "sha256": "07f32625eea67824d90222b02ac386da3e31d7a5444113a58e7ab3e1674e2962",
         "source_repo": "callosum (production-generated remote-providers-v1 vectors)",

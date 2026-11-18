@@ -238,7 +238,13 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
     assert_eq!(harness.peer_public, harness.phone_keypair.public());
     assert_ne!(harness.peer_public, impostor);
     let (context, session, _events, dispatch) = context(&mut harness);
-    for (class, label) in [(Some(DeviceClass::Computer), "computer"), (Some(DeviceClass::Phone), "phone"), (Some(DeviceClass::Sim), "sim"), (None, "unknown")] {
+    for (class, label) in [
+        (Some(DeviceClass::Computer), "computer"),
+        (Some(DeviceClass::Phone), "phone"),
+        (Some(DeviceClass::Sim), "sim"),
+        (Some(DeviceClass::App), "app"),
+        (None, "unknown"),
+    ] {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);
@@ -292,6 +298,7 @@ fn share_capacity_preserves_app_slot_and_counts_live_permits_not_rows() {
 #[tokio::test]
 async fn consumed_share_is_refused_not_exposed_before_dispatch() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    harness.admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
     let (context, session, _events, dispatch) = context(&mut harness);
     let mut phone = Phone::open(&context, &harness.phone_keypair, false, Some("share")).await;
     phone.ready().await;
@@ -310,14 +317,12 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
         module: "claustrum".into(),
         operation: "credential.public_key".into(),
     };
-    harness.admission.lock_state().static_expose = vec![
-        exposure.clone(),
-        ExposeEntry::Operation {
-            module: "claustrum".into(),
-            operation: "secret.deposit".into(),
-        },
-    ].into();
-    harness.admission.lock_state().share_operations = vec![exposure].into();
+    let phone_only = ExposeEntry::Operation {
+        module: "claustrum".into(),
+        operation: "secret.deposit".into(),
+    };
+    harness.admission.lock_state().static_expose = vec![exposure.clone(), phone_only.clone()].into();
+    harness.admission.lock_state().share_operations = vec![exposure, phone_only].into();
     let mut phone = Phone::open(&context, &harness.phone_keypair, false, Some("share")).await;
     phone.ready().await;
     let snapshot = harness.admission.authority_snapshot();
@@ -326,7 +331,11 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
         vec!["credential.public_key".into(), "secret.deposit".into()],
     )]);
     for (index, class) in [
-        Some(DeviceClass::Computer), Some(DeviceClass::Phone), Some(DeviceClass::Sim), None,
+        Some(DeviceClass::Computer),
+        Some(DeviceClass::Phone),
+        Some(DeviceClass::Sim),
+        Some(DeviceClass::App),
+        None,
     ].into_iter().enumerate() {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
@@ -340,6 +349,12 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
                 "credential.public_key", &snapshot,
             ).is_some(),
             class == Some(DeviceClass::Computer),
+        );
+        assert_eq!(
+            harness.admission.final_start(
+                &session.peer, CallSurfaceKind::Management, "claustrum", "secret.deposit", &snapshot,
+            ).is_some(),
+            class == Some(DeviceClass::Phone),
         );
         phone.send(
             &share_call_header(&share_id(index as u64 + 1), "claustrum").unwrap(),
@@ -370,6 +385,14 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
             assert!(modules.is_empty());
         }
     }
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::App);
+    harness.admission.lock_state().roster_entry = Some(entry);
+    phone.send(
+        &share_call_header(&share_id(6), "claustrum").unwrap(),
+        br#"{"method":"secret.deposit","params":{}}"#,
+    ).await;
+    error(&phone.next().await, "fed_not_exposed", true);
     assert_eq!(dispatch.dispatched_calls(), 1);
     assert!(dispatch.dispatched_identities()[0].harness.starts_with("fed-computer:"));
     drop(session);
@@ -848,6 +871,7 @@ async fn share_lifetime_expires_without_closing_the_app_and_epoch_change_closes_
 #[tokio::test]
 async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_proves_nonexecution() {
     let mut h = Harness::new(&[]).await;
+    h.admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
     let (context, session, _events, dispatch) = context(&mut h);
     let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
     phone.ready().await;

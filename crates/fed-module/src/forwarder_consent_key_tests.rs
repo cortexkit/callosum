@@ -57,6 +57,7 @@ async fn the_forwarder_refuses_consent_key_calls_from_anything_but_a_verified_ph
     for (class, verified) in [
         (Some(DeviceClass::Computer), true),
         (Some(DeviceClass::Sim), true),
+        (Some(DeviceClass::App), true),
         (Some(DeviceClass::Phone), false),
         (None, true),
     ] {

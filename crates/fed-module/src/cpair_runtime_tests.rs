@@ -1432,6 +1432,42 @@ async fn another_account_computer_gets_zero_bytes() {
 /// for this computer's own key, or for a key that isn't an available
 /// computer, is refused.
 #[tokio::test]
+async fn computer_pairing_refuses_a_pending_app_with_a_computer_platform() {
+    let (app, computer) = pair().await;
+    let pending = computer
+        .store
+        .roster_commit(
+            app.key(),
+            crate::roster::RosterEntry::local(crate::roster::LocalTrust::Pending, 1),
+        )
+        .unwrap();
+    crate::store::roster_cli_set_class(
+        &computer.store_path,
+        app.key(),
+        pending.roster_version,
+        None,
+        "app",
+    )
+    .unwrap();
+    let candidates =
+        crate::store::rdv_cli_pairing_candidates(&computer.store_path, computer.key()).unwrap();
+    let candidate = candidates
+        .devices
+        .iter()
+        .find(|candidate| candidate.public_key == app.key())
+        .unwrap();
+    assert_eq!(
+        candidate.state,
+        crate::store::PairingCandidateState::Unavailable
+    );
+    assert_eq!(
+        computer.hub.open(app.key()).unwrap_err(),
+        CpairOpenError::Refused(CpairOpenRefusal::NotAvailable)
+    );
+    assert!(computer.store.cpair_active(now_ms()).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn opening_replaces_the_older_window_and_refuses_bad_targets() {
     let (a, b) = pair().await;
     let first = b.open(a.key());

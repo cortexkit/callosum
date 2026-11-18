@@ -322,9 +322,14 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_device(
     machine_id: Option<&MachineId>,
     device_class: &str,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    if !matches!(device_class, "phone" | "sim" | "computer") {
+    if !matches!(device_class, "phone" | "sim" | "app" | "computer") {
         return Err(StoreError::Backend(
-            "device_class must be phone, sim or computer".into(),
+            "device_class must be phone, sim, app or computer".into(),
+        ));
+    }
+    if machine_id.is_some() && device_class == "app" {
+        return Err(StoreError::Backend(
+            "ceremony v2 requires class computer, not app".into(),
         ));
     }
     rdv_cli_confirm_pairing_ceremony_with_clock(

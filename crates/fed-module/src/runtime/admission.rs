@@ -304,7 +304,9 @@ impl PeerAdmission {
 
     #[cfg(test)]
     pub(super) fn seed_verified_fixture(authority: Arc<Self>) -> Arc<Self> {
-        authority.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = Some(DeviceClass::Computer);
+        authority.publish_roster_entry(entry);
         authority
     }
 
@@ -1940,7 +1942,7 @@ impl PeerAdmission {
         state: &mut PeerAdmissionState,
         local_allows_new: bool,
     ) -> Option<u64> {
-        if !local_allows_new || state.tombstoned || state.membership_latched {
+        if !local_allows_new || !Self::permits_reexport_locked(state) {
             return None;
         }
         let generation = state.next_provider_generation;
@@ -1982,8 +1984,7 @@ impl PeerAdmission {
                     && Self::provider_quiescent_locked(state, *old_generation))
         });
         local_allows_new
-            && !state.tombstoned
-            && !state.membership_latched
+            && Self::permits_reexport_locked(state)
             && old_generations_clear
             && state
                 .session
@@ -2145,7 +2146,7 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();
-        if !local.allows_new || state.tombstoned || state.membership_latched {
+        if !local.allows_new || !Self::permits_reexport_locked(&state) {
             return None;
         }
         // A rotation close fences the retiring session before the successor is
@@ -2168,6 +2169,16 @@ impl PeerAdmission {
             force_cancel: provider.force_cancel.clone(),
             facts,
         })
+    }
+
+    fn permits_reexport_locked(state: &PeerAdmissionState) -> bool {
+        !state.tombstoned
+            && Self::effective_verified_locked(state)
+            && state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class)
+                == Some(DeviceClass::Computer)
     }
 
     /// Retained, restarted and live reservation bytes for one peer. Both

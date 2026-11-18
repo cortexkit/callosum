@@ -11,7 +11,7 @@ use std::{
 use crate::common::{
     self,
     conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord},
-    DaemonRig, ScriptedOriginKeys, TempDir,
+    seed_computer_roster, DaemonRig, ScriptedOriginKeys, TempDir,
 };
 use fed_core::{
     frame::{EffectRef, FedHeader},
@@ -46,25 +46,6 @@ fn origin_profile(keys: &ScriptedOriginKeys, address: &str) -> PathBuf {
         address,
         json!({"keepalive_interval_ms":1000,"reconnect_grace_ms":1000}),
     )
-}
-
-fn seed_computer_roster(rig: &Path, peer: fed_core::identity::PublicKey) -> PathBuf {
-    let path = rig.join("data/cortexkit/callosum/store.db");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let descriptor = cortexkit_store::StorageDescriptor {
-        module_id: "callosum".into(),
-        storage_namespace: "default".into(),
-        isolation: cortexkit_store::Isolation::Module,
-        backend: cortexkit_store::StorageBackend::Sqlite {
-            path: path.to_string_lossy().into_owned(),
-        },
-    };
-    let store = fed_module::store::FedStore::open(&descriptor).unwrap();
-    store.migrate_profile_verified(&[(peer, true)]).unwrap();
-    let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
-    drop(store);
-    fed_module::store::roster_cli_set_class(&path, peer, version, None, "computer").unwrap();
-    path
 }
 
 #[test]

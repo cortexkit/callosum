@@ -2974,7 +2974,13 @@ mod tests {
 
     #[tokio::test]
     async fn consumed_subscribe_requires_current_computer_class_even_with_static_exposure() {
-        for class in [Some("computer"), Some("phone"), Some("sim"), None] {
+        for class in [
+            Some("computer"),
+            Some("phone"),
+            Some("sim"),
+            Some("app"),
+            None,
+        ] {
             let expose = vec![operation("claustrum", "auth.watch_scoped")];
             let peer = peer(&expose, 8);
             let authority = ScriptedAuthority::verified(expose);
@@ -3002,6 +3008,27 @@ mod tests {
     }
 
     // Admission check 4: no local catalog, or one without the module, refuses.
+    #[tokio::test]
+    async fn an_app_cannot_watch_a_phone_only_vault_operation() {
+        let expose = vec![operation("claustrum", "secret.deposit")];
+        let peer = peer(&expose, 8);
+        let authority = ScriptedAuthority::verified(expose);
+        authority.set_device_class(Some("app"));
+        let local = catalog(vec![module(
+            "claustrum",
+            &[("secret.deposit", Some("watch"))],
+            WireConcurrency::ModuleManaged,
+        )]);
+        let mut fixture = Fixture::session(peer, SubscriptionLimits::new(), authority, local);
+        fixture
+            .subscribe_to(1, "claustrum", "secret.deposit", b"{}")
+            .await;
+        fixture
+            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
+            .await;
+        fixture.cleanup();
+    }
+
     #[tokio::test]
     async fn missing_catalog_or_module_is_refused_target_unavailable() {
         let mut fixture = Fixture::new(16);

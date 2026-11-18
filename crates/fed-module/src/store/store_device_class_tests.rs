@@ -343,3 +343,78 @@ fn current_trust_document_carrying_mac_class_is_refused() {
     std::fs::remove_dir_all(source).ok();
     std::fs::remove_dir_all(target).ok();
 }
+
+#[test]
+fn app_device_class_upgrade_preserves_roster_and_qr_state() {
+    let dir = temp_dir("device-class-app-upgrade");
+    let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+    legacy.migrate("fed", &MIGRATIONS[..73]).unwrap();
+    let [computer, app] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    legacy.with_conn(|conn| {
+        assert_eq!(current_schema_version(conn)?, 73);
+        insert_classed_roster_row(conn, computer, Some("computer"))?;
+        assert!(insert_classed_roster_row(conn, app, Some("app")).is_err());
+        conn.execute(
+            "INSERT INTO peer_catalogs VALUES (?1, 1, x'7b7d', 7, NULL)",
+            [computer.to_hex()],
+        )?;
+        conn.execute_batch(
+            "INSERT INTO qr_pairing_windows (id, psk, device_class, expose_group, opened_at_ms, expires_at_ms, state)
+                 VALUES (1, zeroblob(32), 'sim', 'test', 1, 2, 'expired'),
+                        (99, zeroblob(32), 'phone', 'test', 1, 2, 'expired');
+             INSERT INTO qr_foreign_attempts VALUES (1, 'test-source');
+             DELETE FROM qr_pairing_windows WHERE id = 99;",
+        )?;
+        Ok(())
+    }).unwrap();
+    drop(legacy);
+
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(stored_class(&store, computer), Some(DeviceClass::Computer));
+    store.store.with_conn(|conn| {
+        assert!(current_schema_version(conn)? >= 74);
+        assert_eq!(conn.query_row("SELECT count(*) FROM peer_catalogs", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(conn.query_row(
+            "SELECT window_id, source FROM qr_foreign_attempts", [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?, (1, "test-source".to_string()));
+        assert!(conn.execute("INSERT INTO qr_foreign_attempts VALUES (99, 'orphan')", []).is_err());
+        conn.execute(
+            "INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state)
+                 VALUES (zeroblob(32), 'app', 'app', 1, 2, 'open')", [],
+        )?;
+        assert_eq!(conn.last_insert_rowid(), 100);
+        conn.execute("UPDATE roster SET device_class = 'app' WHERE peer_pubkey_hex = ?1", [computer.to_hex()])?;
+        assert_eq!(conn.query_row("SELECT count(*) FROM peer_catalogs", [], |r| r.get::<_, i64>(0))?, 0);
+        insert_classed_roster_row(conn, app, Some("app"))?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(stored_class(&store, app), Some(DeviceClass::App));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn app_device_class_survives_trust_export_and_import() {
+    let source = temp_dir("device-class-app-export");
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    store
+        .store
+        .with_conn(|conn| insert_classed_roster_row(conn, peer, Some("app")))
+        .unwrap();
+    drop(store);
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    assert_eq!(
+        document.tables["roster"][0]["device_class"],
+        TrustSqlValue::Text("app".into())
+    );
+    let target = temp_dir("device-class-app-import");
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(stored_class(&restored, peer), Some(DeviceClass::App));
+    drop(restored);
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(target).unwrap();
+}

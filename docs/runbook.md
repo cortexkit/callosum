@@ -149,7 +149,7 @@ ck callosum pair
 The computer lists this account's unpaired registry devices by number, device
 name, platform and short fingerprint. Revoked/tombstoned devices, existing peers
 and this computer are hidden. Choose the phone's number, explicitly choose its
-type (`phone`, `sim` or `computer`), and choose one of the profile's permission groups
+type (`phone`, `sim`, `app` or `computer`), and choose one of the profile's permission groups
 (`expose_profiles`). The platform is only a display hint, never a type choice.
 Compare the six groups of five digits on both screens and type the code shown
 on the phone into the computer. Whitespace, hyphens and letter case are ignored;
@@ -271,8 +271,8 @@ at open, so it does not need to be repeated, and a different id there is
 refused. Notes:
 
 - v2 forces `device_class=computer`: `--class` may be omitted, but any explicit
-  class other than `computer` is refused. v1 requires `--class phone` or `--class sim`
-  on both window-open and confirmation commands; missing class and `--class computer`
+  class other than `computer` is refused. v1 requires `--class phone`, `--class sim`
+  or `--class app` on both window-open and confirmation commands; missing class and `--class computer`
   are refused by name. The class was called `mac` before schema 49; `--class mac`
   is refused everywhere with a message naming `computer`, and the store migration
   rewrites rows stored as `mac` to `computer`. `verify-code --confirm` follows the same rules.
@@ -312,8 +312,8 @@ operations: `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
 and post signed approvals straight to the vault, ask any vault which computer
 holds the secrets, and approve a bot's GitHub App gaining a repository. Each
 operation must be exposed explicitly, and each call checks the current roster
-class: only `phone` may invoke these operations, never `computer`, `sim`, or an
-unknown class. Reclassifying a phone removes this access on its next call after
+class: only `phone` may invoke these operations, never `computer`, `sim`, `app`,
+or an unknown class. Reclassifying a phone removes this access on its next call after
 the roster cache updates. Calls retain `fed-phone:<fingerprint>`, not
 `callosum-self` (the identity for callosum's own vault calls). Other vault
 operations and all vault tools remain unexposable;
@@ -325,19 +325,72 @@ and its own vault and key-read routes. It declares `bind-no-project/v1` in its
 registration manifest. Legacy peer
 `bind_identity.project_root` values are ignored. CLI-created peers write only
 session `fed-peer-<name>`, with no project root. Profiles must not contain `harness`:
-callosum now stamps `fed-phone:<fingerprint>`, `fed-sim:<fingerprint>`,
-`fed-computer:<fingerprint>` or `fed-unknown:<fingerprint>` from the live roster.
+callosum stamps `fed-phone:<fingerprint>`, `fed-sim:<fingerprint>`,
+`fed-app:<fingerprint>`, `fed-computer:<fingerprint>` or
+`fed-unknown:<fingerprint>` from the live roster and verified peer key.
 Only `fed-phone:` denotes an operator-declared phone; a simulator's device key
 is accessible to same-user processes under CoreSimulator and carries no operator
 authority. A NULL class on a legacy row is stamped `fed-unknown:`.
 
+### Seed a calling-only app profile
+
+Add this entry under `expose_profiles` in `fed-profile.json` if you don't
+already maintain an `app` profile. Pair with `--class app --expose-profile app`;
+the class comes from pairing, not the profile's name. The app dials the paired
+computer and serves no providers. Everything not explicitly listed is denied,
+including all vault operations. Do not copy a phone's expose profile.
+
+```json
+{
+  "app": {
+    "expose": [
+      {"module":"occipital","operation":"session.transcript_page"},
+      {"module":"occipital","operation":"session.display_read"},
+      {"module":"occipital","operation":"session.details"},
+      {"module":"occipital","operation":"session.media"},
+      {"module":"occipital","operation":"session.request_context"},
+      {"module":"occipital","operation":"display.views"},
+      {"module":"occipital","operation":"display.template"},
+      {"module":"occipital","operation":"session.tool_records"},
+      {"module":"occipital","operation":"session.tool_detail"},
+      {"module":"occipital","operation":"display.model_names"},
+      {"module":"occipital","operation":"session.notices"},
+      {"module":"occipital","operation":"session.wake_records"},
+      {"module":"occipital","operation":"commands.list"},
+      {"module":"occipital","operation":"commands.preview"},
+      {"module":"occipital","operation":"session.transcript_watch"},
+      {"module":"occipital","operation":"session.display_watch"},
+      {"module":"occipital","operation":"session.tool_records_watch"},
+      {"module":"occipital","operation":"session.notices_watch"},
+      {"module":"occipital","operation":"session.enqueue_user_message"},
+      {"module":"occipital","operation":"session.stop"},
+      {"module":"occipital","operation":"session.stop_all"},
+      {"module":"occipital","operation":"session.promote_send"},
+      {"module":"occipital","operation":"commands.run"},
+      {"module":"occipital","operation":"upload.begin"},
+      {"module":"occipital","operation":"upload.chunk"},
+      {"module":"occipital","operation":"upload.status"},
+      {"module":"occipital","operation":"upload.finish"},
+      {"module":"occipital","operation":"upload.abort"},
+      {"module":"occipital","operation":"upload.place"}
+    ]
+  }
+}
+```
+
+Watches count against Occipital's 24-per-route cap. Changes (including sends,
+Stop and commands) retain change-request semantics and use the exactly-once
+ledger. This is a partial seed: Prefrontal, Magic Context, Astrocyte, AFT,
+Entorhinal and Colliculus operations stay denied until their owners' checked
+operation lists are added.
+
 ### Enable a sharing switch
 
 Computer pairing and re-pairing turn on `claustrum/vault` automatically, with no
-separate operator confirmation prompt. An upgrade enables it once for already-paired verified
-computers (including computers restored from a pre-67 trust backup). A later
+separate operator confirmation prompt. Store schema 67 enables it once for already-paired verified
+computers, including computers restored from a trust backup from before schema 67. A later
 `off` survives restarts, trust restore and vault updates until the next re-pair.
-Phone, sim and unknown-class pairing, and later class edits, do not turn it on.
+Phone, sim, app and unknown-class pairing, and later class edits, do not turn it on.
 While on, the vault switch follows every currently declared vault operation,
 including new watch operations; `needs_review` stays false. Other modules' switches
 still hold added operations for review. The vault's separate
@@ -378,7 +431,11 @@ EOF, a blank answer, or any other answer refuses without writing. `--yes` is not
 allowed. A fingerprint also resolves a roster row not in the profile; its name
 is reported as unavailable. Backfill and re-pair are published into admission's
 live roster cache by the existing 15-second poller; no daemon restart is needed.
-Trust export/import preserve the recorded class; an older document imports NULL.
+Use `app` in place of `phone` for a calling-only app. Trust export/import
+preserve the recorded class; an older document imports NULL.
+Only verified `computer` peers' catalogs register `fed:<fingerprint>:*`
+providers. If a legacy computer still has a NULL class, backfill it to
+`computer` before relying on its re-exports.
 
 The current fed-module reads the profile at startup only. Every `add-peer`,
 `verify-code --confirm`, or `expose add/remove` updates JSON on disk
@@ -642,7 +699,7 @@ changes: the serving daemon supervises real `aft` (not the stub) and the
 serving profile exposes `{"module":"aft","tool":"read"}` and
 `{"module":"aft","tool":"edit"}`. Callosum supplies the route's harness
 from the roster class; the serving module must admit the appropriate `fed-phone:`,
-`fed-sim:`, `fed-computer:` or `fed-unknown:` prefix with its intended trust posture.
+`fed-sim:`, `fed-app:`, `fed-computer:` or `fed-unknown:` prefix with its intended trust posture.
 Seed the serving
 project root: `wan-counter.txt` containing `wan-counter: 0` and a
 sentinel file for the partition step.
