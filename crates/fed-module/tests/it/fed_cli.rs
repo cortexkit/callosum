@@ -201,6 +201,9 @@ struct TrustFixture {
     compromise_peer: String,
 }
 
+const TRUST_CONFIRMER_GENERATION: i64 = 109;
+const TRUST_PHONE_GENERATION: i64 = 113;
+
 fn trust_store_descriptor(path: &Path) -> StorageDescriptor {
     StorageDescriptor {
         module_id: "callosum".to_string(),
@@ -284,19 +287,31 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
         .pragma_update(None, "foreign_keys", "ON")
         .unwrap();
     let transaction = connection.transaction().unwrap();
-    for (peer, version, epoch) in [
-        (&fixture.generational_peer, 3_i64, 13_i64),
-        (&fixture.compromise_peer, 7_i64, 17_i64),
-        (&third_peer, 11_i64, 19_i64),
+    for (peer, version, epoch, class, generation) in [
+        (
+            &fixture.generational_peer,
+            3_i64,
+            13_i64,
+            Some("phone"),
+            TRUST_PHONE_GENERATION,
+        ),
+        (&fixture.compromise_peer, 7_i64, 17_i64, None, 0),
+        (
+            &third_peer,
+            11_i64,
+            19_i64,
+            Some("computer"),
+            TRUST_CONFIRMER_GENERATION,
+        ),
     ] {
         transaction
             .execute(
                 "INSERT INTO roster
                  (peer_pubkey_hex, provenance, roster_version, device_epoch, org, account,
                   membership_epoch, grant_ref, session_assertion_anchor_ms, resync_required,
-                  reenrollment_enrollment_id)
-                 VALUES (?1, 'local_verified', ?2, ?3, NULL, NULL, NULL, NULL, NULL, 0, NULL)",
-                rusqlite::params![peer, version, epoch],
+                   reenrollment_enrollment_id, device_class, ceremony_counter)
+                 VALUES (?1, 'local_verified', ?2, ?3, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?4, ?5)",
+                 rusqlite::params![peer, version, epoch, class, generation],
             )
             .unwrap();
     }
@@ -434,6 +449,20 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
              VALUES (?1, 'claustrum', 'vault', '[\"federation.remote_token\"]',
                      'sharing-digest')",
             [&third_peer],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
+             VALUES (?1, ?2, 1, 0)",
+            rusqlite::params![third_peer, TRUST_CONFIRMER_GENERATION],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+             VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![fixture.generational_peer, TRUST_PHONE_GENERATION, third_peer],
         )
         .unwrap();
     transaction
@@ -650,9 +679,12 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
     let document_path = temp.path.join("trust.json");
     let source_document = export_trust(&source_path, &document_path);
 
-    assert_eq!(source_document["tables"].as_object().unwrap().len(), 16);
-    for table in [
+    let trust_tables = [
         "fed_enrollment_state",
+        "roster",
+        "rdv_supersession",
+        "rdv_tombstones",
+        "fed_migration_markers",
         "account_standing",
         "device_binding",
         "local_org_authority",
@@ -664,7 +696,14 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "peer_sharing",
         "peer_epoch_poison",
         "ledger_incarnation_generation",
-    ] {
+        "remote_pair_permissions",
+        "remote_pair_grants",
+    ];
+    assert_eq!(
+        source_document["tables"].as_object().unwrap().len(),
+        trust_tables.len()
+    );
+    for table in trust_tables {
         assert!(
             !source_document["tables"][table]
                 .as_array()
@@ -695,10 +734,35 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
     let target_path = target_directory.join("store.db");
     let target_document_path = temp.path.join("target-trust.json");
     let target_document = export_trust(&target_path, &target_document_path);
-    assert_eq!(
-        normalized_trust_tables(&source_document),
-        normalized_trust_tables(&target_document)
-    );
+    let mut expected = normalized_trust_tables(&source_document);
+    let restored = rusqlite::Connection::open(&target_path).unwrap();
+    // Import starts the roster at generation zero. Keep the permission and
+    // hold, but bind them to the restored roster rather than the old sessions.
+    for (table, old_generation) in [
+        ("remote_pair_permissions", TRUST_CONFIRMER_GENERATION),
+        ("remote_pair_grants", TRUST_PHONE_GENERATION),
+    ] {
+        let exported = expected[table].as_array_mut().unwrap();
+        assert_eq!(exported.len(), 1, "seed exactly one row in {table}");
+        assert_eq!(exported[0]["pairing_generation"]["value"], old_generation);
+        exported[0]["pairing_generation"]["value"] = Value::from(0);
+        let generations = restored
+            .query_row(
+                &format!(
+                    "SELECT p.pairing_generation, r.ceremony_counter
+                      FROM {table} p JOIN roster r USING (peer_pubkey_hex)"
+                ),
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            generations,
+            (0, 0),
+            "{table} must stay bound to the restored pairing"
+        );
+    }
+    assert_eq!(expected, normalized_trust_tables(&target_document));
     assert_eq!(
         target_document["tables"]["exposure_set"][0]["id"]["value"],
         41
