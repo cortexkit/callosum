@@ -132,9 +132,14 @@ impl SessionPreparation {
         announced: &HelloAnnouncement,
     ) {
         let fingerprint = peer.public_key.fingerprint();
-        // Only a verified peer's echo counts: anything else could raise the
-        // alarm without ever having been sent a record.
-        if admission.effective_verified() {
+        // An app never receives a record, so its echo cannot say anything
+        // about our key versions. Unverified peers' echoes do not count either.
+        if admission.effective_verified()
+            && admission
+                .roster_entry()
+                .and_then(|entry| entry.device_class)
+                != Some(DeviceClass::App)
+        {
             let own = shared.health.own_key_record();
             if let Some(echoed) = &announced.key_record_seen {
                 for (kind, version) in echoed.versions() {

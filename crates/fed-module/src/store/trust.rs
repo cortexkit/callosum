@@ -5,6 +5,7 @@ impl rusqlite::types::FromSql for DeviceClass {
         match value.as_str()? {
             "phone" => Ok(Self::Phone),
             "sim" => Ok(Self::Sim),
+            "app" => Ok(Self::App),
             "computer" => Ok(Self::Computer),
             other => Err(rusqlite::types::FromSqlError::Other(Box::new(
                 std::io::Error::new(

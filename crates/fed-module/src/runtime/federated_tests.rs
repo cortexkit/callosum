@@ -2,6 +2,19 @@ use super::*;
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 
 #[test]
+fn federated_scope_stamps_app_as_a_distinct_peer_class() {
+    let attributes = FederatedAttributes::new(
+        federated_class(Some(DeviceClass::App)),
+        "ab".repeat(16),
+        "incarnation:1".into(),
+        "Desktop".into(),
+    );
+    let body = serde_json::to_value(attributes).unwrap();
+    assert_eq!(body["peer_class"], "app");
+    assert!(body.get("origin_principal").is_none());
+}
+
+#[test]
 fn federated_scope_initialization_logs_unavailable_daemon_and_errors() {
     use crate::rdv_control::{install_test_logger, test_records_since};
     let mark = install_test_logger();

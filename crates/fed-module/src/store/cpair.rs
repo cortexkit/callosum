@@ -295,8 +295,13 @@ fn available_target(
     if !target_is_live(tx, target)? {
         return Ok(None);
     }
-    match super::roster::roster_entry_conn(tx, &hex)?.map(|entry| entry.provenance) {
-        None | Some(Provenance::Local(LocalTrust::Pending)) => Ok(Some(Some(name))),
+    match super::roster::roster_entry_conn(tx, &hex)? {
+        Some(entry) if entry.device_class == Some(DeviceClass::App) => Ok(None),
+        None
+        | Some(RosterEntry {
+            provenance: Provenance::Local(LocalTrust::Pending),
+            ..
+        }) => Ok(Some(Some(name))),
         Some(_) => Ok(None),
     }
 }

@@ -98,6 +98,49 @@ async fn remote_providers_runtime_filters_classes_trust_and_bound_id() {
 }
 
 #[tokio::test]
+async fn noncomputer_catalogs_never_register_providers() {
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "occipital".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let generation = harness.admission.session_generation().unwrap();
+    for (index, class) in [
+        Some(DeviceClass::App),
+        None,
+        Some(DeviceClass::Phone),
+        Some(DeviceClass::Sim),
+        Some(DeviceClass::Computer),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = index as u64 + 2;
+        let mut entry = RosterEntry::local(LocalTrust::Verified, version);
+        entry.device_class = class;
+        assert!(harness.admission.publish_roster_entry(entry));
+        link.process_catalog(generation, version, &body)
+            .await
+            .unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+        let expected = usize::from(class == Some(DeviceClass::Computer));
+        assert_eq!(link.provider_registration_attempts(), expected, "{class:?}");
+        assert_eq!(harness.admission.provider_count(), expected, "{class:?}");
+    }
+    let old_generation = link.provider_snapshot()[0].1;
+    let mut app = RosterEntry::local(LocalTrust::Verified, 7);
+    app.device_class = Some(DeviceClass::App);
+    assert!(harness.admission.publish_roster_entry(app.clone()));
+    assert!(harness.admission.handler_permit(old_generation).is_none());
+    link.invalidate_roster(app).await;
+    assert!(link.provider_snapshot().is_empty());
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn remote_providers_runtime_uses_registered_not_preflight_refused_catalog() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let computer = away_test_computer(&harness);

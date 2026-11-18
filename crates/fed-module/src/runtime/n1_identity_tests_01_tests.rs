@@ -512,6 +512,7 @@
         for class in [
             Some(DeviceClass::Phone),
             Some(DeviceClass::Sim),
+            Some(DeviceClass::App),
             None,
             Some(DeviceClass::Computer),
         ] {
@@ -560,6 +561,26 @@
             }
             node.stop();
         }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn app_hello_cannot_publish_a_key_record() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let mut node = node("app-key-record", None, &[(remote.public(), None)]);
+        node.set_class(remote.public(), DeviceClass::App);
+        let manager = node.manager_for(remote.public());
+        let key = KeyRecord::new([(MSGSIG_KIND.to_string(), VersionedKey::new("aabb", 1))]).unwrap();
+        let (prepared, _) = session(
+            &manager,
+            &node.keypair,
+            &remote,
+            RemoteHello::Announce(announce(None, Some(key), None)),
+        )
+        .await;
+        assert!(prepared, "ignore the key record without refusing ordinary calls");
+        assert!(node.runtime.peer_keys(remote.public()).is_none());
+        node.stop();
     }
 
     #[cfg(test)]

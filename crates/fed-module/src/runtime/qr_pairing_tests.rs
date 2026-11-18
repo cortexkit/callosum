@@ -489,6 +489,33 @@ async fn atomic_claim_precedes_message2_for_two_racing_dialers() {
 }
 
 #[tokio::test]
+async fn qr_grant_records_the_operator_declared_app_class() {
+    let fixture = Fixture::new();
+    let id = qr_cli_open(
+        &fixture.path,
+        &derive_psk(fixture.local.public(), &fixture.secret),
+        "app",
+        "app",
+        &fixture.credential,
+        now_ms(),
+    )
+    .unwrap();
+    let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    let mut client = Phone::dial(&fixture, addr).await;
+    assert_eq!(fixture.pending(id).await.class, "app");
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, &client.words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted,
+    );
+    client.result(&fed_core::pairing::granted_frame()).await;
+    let row = fixture.store.roster_entry(fixture.phone).unwrap().unwrap();
+    assert!(row.effective_verified());
+    assert_eq!(row.device_class, Some(crate::roster::DeviceClass::App));
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn granted_requires_committed_roster() {
     let log_mark = crate::rdv_control::install_test_logger();
     let fixture = Fixture::new();

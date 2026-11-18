@@ -1571,7 +1571,8 @@ impl RendezvousRuntime {
                 "subscriptions_live": live["subscriptions_live"].as_u64().unwrap_or(0),
                 // True only while this device's current session proved a
                 // release build with a release-build proof (App Attest on iOS; fed-wire §3.6.1).
-                "release_build": self.shared.health.release_build_verified(key),
+                "release_build": entry.device_class == Some(DeviceClass::Phone)
+                    && self.shared.health.release_build_verified(key),
                 "shares": self.shared.sharing.available(&self.shared.store, key, entry.device_class)?,
             });
             if let Some(carrier) = live["carrier"].as_str() {

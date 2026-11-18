@@ -171,6 +171,7 @@ async fn sims_computers_unknown_classes_and_unattested_phones_are_refused() {
         // test simulator paired with class phone.
         (Some(DeviceClass::Phone), false),
         (Some(DeviceClass::Sim), true),
+        (Some(DeviceClass::App), true),
         (Some(DeviceClass::Computer), true),
         (None, true),
     ] {
@@ -194,6 +195,7 @@ async fn the_final_start_fence_admits_only_a_current_phone() {
     for (class, admitted) in [
         (Some(DeviceClass::Phone), true),
         (Some(DeviceClass::Sim), false),
+        (Some(DeviceClass::App), false),
         (Some(DeviceClass::Computer), false),
         (None, false),
     ] {
@@ -271,6 +273,7 @@ async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_c
     for (class, release_build) in [
         (Some(DeviceClass::Phone), false),
         (Some(DeviceClass::Sim), true),
+        (Some(DeviceClass::App), true),
         (Some(DeviceClass::Computer), true),
         (None, true),
     ] {

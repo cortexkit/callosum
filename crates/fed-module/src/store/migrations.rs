@@ -1403,4 +1403,63 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                            AND box_id NOT GLOB '*[^0-9a-f]*'));
         ",
     },
+    Migration {
+        version: 74,
+        statements: "
+            -- As with the class rename, swap the column in place so roster
+            -- foreign keys keep their target. Suspend the catalog trigger while
+            -- copying the class, since the copy is not a change in authority.
+            DROP TRIGGER peer_catalogs_roster_update;
+            ALTER TABLE roster ADD COLUMN device_class_new TEXT NULL
+                CHECK (device_class_new IS NULL
+                       OR device_class_new IN ('phone', 'sim', 'computer', 'app'));
+            UPDATE roster SET device_class_new = device_class;
+            ALTER TABLE roster DROP COLUMN device_class;
+            ALTER TABLE roster RENAME COLUMN device_class_new TO device_class;
+            CREATE TRIGGER peer_catalogs_roster_update AFTER UPDATE ON roster
+            WHEN NEW.provenance IS NOT OLD.provenance
+                OR NEW.device_class IS NOT 'computer'
+                OR NEW.device_epoch != OLD.device_epoch
+                OR NEW.ceremony_counter != OLD.ceremony_counter
+            BEGIN
+                DELETE FROM peer_catalogs WHERE peer_pubkey_hex = NEW.peer_pubkey_hex;
+            END;
+
+            -- QR windows have a required class with no default. Rebuild both
+            -- tables to preserve that constraint and the attempt foreign key.
+            CREATE TABLE qr_pairing_windows_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                psk BLOB NOT NULL CHECK (length(psk) = 32),
+                device_class TEXT NOT NULL CHECK (device_class IN ('phone', 'sim', 'app')),
+                expose_group TEXT NOT NULL,
+                opened_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('open','claimed','pending','granted','declined','expired')),
+                peer_pubkey_hex TEXT, source TEXT, device_name TEXT,
+                claimed_at_ms INTEGER, words_hash BLOB,
+                expected_roster_version INTEGER, expected_enrollment_id TEXT,
+                failed_trials INTEGER NOT NULL DEFAULT 0,
+                attest_public_key BLOB CHECK (attest_public_key IS NULL OR
+                    (typeof(attest_public_key) = 'blob' AND length(attest_public_key) = 65)),
+                attest_target_pubkey TEXT CHECK (attest_target_pubkey IS NULL OR
+                    (typeof(attest_target_pubkey) = 'text' AND length(attest_target_pubkey) = 64
+                     AND attest_target_pubkey NOT GLOB '*[^0-9a-f]*'))
+            );
+            INSERT INTO qr_pairing_windows_new SELECT * FROM qr_pairing_windows;
+            -- Deleted window ids must not be reused after upgrading.
+            DELETE FROM sqlite_sequence WHERE name = 'qr_pairing_windows_new';
+            UPDATE sqlite_sequence SET name = 'qr_pairing_windows_new'
+                WHERE name = 'qr_pairing_windows';
+            CREATE TABLE qr_foreign_attempts_new (
+                window_id INTEGER NOT NULL REFERENCES qr_pairing_windows_new(id),
+                source TEXT NOT NULL, PRIMARY KEY (window_id, source)
+            );
+            INSERT INTO qr_foreign_attempts_new SELECT * FROM qr_foreign_attempts;
+            DROP TABLE qr_foreign_attempts;
+            DROP TABLE qr_pairing_windows;
+            ALTER TABLE qr_pairing_windows_new RENAME TO qr_pairing_windows;
+            ALTER TABLE qr_foreign_attempts_new RENAME TO qr_foreign_attempts;
+            CREATE UNIQUE INDEX qr_one_active_window ON qr_pairing_windows ((1))
+                WHERE state IN ('open','claimed','pending');
+        ",
+    },
 ];

@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
     callosum_daemon_config, catalog_modules, connect_consumer, read_origin_store, route_open,
-    start_daemon, tool_call, OriginRig, ScriptedOriginKeys,
+    tool_call, OriginRig, ScriptedOriginKeys,
 };
 use fed_core::{
     frame::{CallSurface, EffectRef, FedHeader},
@@ -71,7 +71,14 @@ impl Fixture {
             }),
         );
         let config = callosum_daemon_config(&profile);
-        let daemon = start_daemon(&subc, "fed-origin-14b", config.clone(), SETUP_TIMEOUT).await;
+        let daemon = crate::common::start_daemon_with_computer_peer(
+            &subc,
+            "fed-origin-14b",
+            config.clone(),
+            SETUP_TIMEOUT,
+            &keys.peer_pub,
+        )
+        .await;
         let log = peer
             .wait_for("initial peer hello", |log| {
                 log.iter().any(|r| matches!(r.event, WireEvent::Hello))
@@ -448,6 +455,7 @@ async fn origin_14b_3_feature_downgrade() {
         );
     let log = next_call(&fixture.peer, "vector", 1).await;
     let effect = calls(&log, "vector")[0].2.clone();
+    fixture.peer.hold_incomplete_recovery(&effect);
     let downgraded = hello(&[]);
     fixture.peer.next_hello(downgraded.clone());
     fixture.peer.next_hello(downgraded);
@@ -456,10 +464,15 @@ async fn origin_14b_3_feature_downgrade() {
         .await
         .expect("OC initial ledgered arm terminates")
         .unwrap();
-    // fed-wire §9: losing the session fails only the consumer arm of a
-    // ledgered effect, with `fed_partition` and the effect id attached.
-    assert_eq!(error_code(&terminal), "fed_partition");
-    assert_effect_suffix(&terminal);
+    // The computer's retained provider lets the original consumer arm wait
+    // for reconciliation. Its deadline cannot settle the durable effect.
+    assert_eq!(error_code(&terminal), "fed_deadline");
+    let body = String::from_utf8_lossy(&terminal.body);
+    assert!(
+        body.contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "OC ledgered effect suffix missing: {body}"
+    );
+    crate::common::assert_origin_effect_unsettled(&fixture.origin.daemon, &effect);
     let log = fixture
         .peer
         .wait_for("feature-downgraded successor hello", |log| {
@@ -490,10 +503,15 @@ async fn origin_14b_3_feature_downgrade() {
             "downgraded session entered dispatch or recovery"
         );
     }
+    fixture
+        .peer
+        .release_incomplete_recovery(fixture.session, &effect)
+        .await;
     let store = fixture.stop().await;
-    assert!(
-        matches!(state_for(&store, &effect).as_str(), "intent" | "sent"),
-        "OS row settled during downgrade"
+    assert_eq!(
+        state_for(&store, &effect),
+        "ambiguous",
+        "OS: an incomplete ledger cannot prove non-execution"
     );
 }
 

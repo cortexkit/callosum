@@ -211,7 +211,7 @@ impl ProviderSet {
             admission: Arc::clone(&admission),
             outbound,
             default_deadline_ms: peer.default_deadline_ms,
-            roster: (admission.roster_version(), admission.effective_verified()),
+            roster: (admission.roster_version(), admission.is_computer()),
             mutating_lane,
             last_applied_generation: None,
             providers: HashMap::new(),
@@ -258,7 +258,10 @@ impl ProviderSet {
     }
 
     pub(super) async fn invalidate_roster(&mut self, entry: RosterEntry) {
-        self.roster = (entry.roster_version, entry.effective_verified());
+        self.roster = (
+            entry.roster_version,
+            entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer),
+        );
         self.last_applied_generation = None;
         if !self.roster.1 {
             self.withdraw_all_for_roster().await;
@@ -642,7 +645,7 @@ impl ProviderSet {
             .gate_with_barrier()
             .generation;
         let Some(authority_generation) = self.admission.try_register_provider() else {
-            return Err("local membership refused provider registration".to_string());
+            return Err("peer authority refused provider registration".to_string());
         };
         #[cfg(test)]
         self.registration_attempts

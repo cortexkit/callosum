@@ -364,6 +364,15 @@ impl ExposeEntry {
     }
 }
 
+/// The roster distinctions needed to validate assignments of consumed services.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerExposureClass {
+    Computer,
+    App,
+    #[default]
+    Other,
+}
+
 /// The federation_exposure claim shape (spec §2): a closed, deny-unknown-fields
 /// list mirroring fed's `ExposeEntry` verbatim. FED owns this shape; the org-side
 /// compiler (CKCRED's signer) produces sets conforming to it.
@@ -954,7 +963,7 @@ impl Profile {
     /// available. Only the self-peer check is deferred; daemon startup must use
     /// `parse` with its real public key before serving the configuration.
     pub fn validate_configuration(raw: &str) -> Result<(), ProfileError> {
-        Self::parse_document(raw, None, |_| false).map(|_| ())
+        Self::parse_document(raw, None, |_| PeerExposureClass::Other).map(|_| ())
     }
 
     /// Roster classes are local authority, never profile or hello claims. Unknown
@@ -965,13 +974,45 @@ impl Profile {
         own_public_key: PublicKey,
         is_computer: impl Fn(PublicKey) -> bool,
     ) -> Result<Self, ProfileError> {
-        Self::parse_document(raw, Some(own_public_key), is_computer)
+        Self::parse_with_roster_classes(raw, own_public_key, |key| {
+            if is_computer(key) {
+                PeerExposureClass::Computer
+            } else {
+                PeerExposureClass::Other
+            }
+        })
+    }
+
+    pub fn parse_with_roster_classes(
+        raw: &str,
+        own_public_key: PublicKey,
+        class: impl Fn(PublicKey) -> PeerExposureClass,
+    ) -> Result<Self, ProfileError> {
+        Self::parse_document(raw, Some(own_public_key), class)
+    }
+
+    /// Validate a group selected for an app before pairing records its class.
+    pub fn validate_app_expose_profile(&self, profile: &str) -> Result<(), PeerErrorKind> {
+        if let Some(entry) = self
+            .expose_profiles
+            .get(profile)
+            .into_iter()
+            .chain(self.share_operations.get(profile))
+            .flatten()
+            .find(|entry| CONSUMED_SERVICES.contains(&entry.module()))
+        {
+            return Err(PeerErrorKind::ConsumedServiceDeniedToApp {
+                module: entry.module().into(),
+                profile: profile.into(),
+            });
+        }
+        Ok(())
     }
 
     fn parse_document(
         raw: &str,
         own_public_key: Option<PublicKey>,
-        is_computer: impl Fn(PublicKey) -> bool,
+        class: impl Fn(PublicKey) -> PeerExposureClass,
     ) -> Result<Self, ProfileError> {
         let doc = crate::strict_json::parse(raw.as_bytes())
             .map_err(|e| ProfileError::Parse(e.to_string()))?;
@@ -1103,16 +1144,32 @@ impl Profile {
                 .map(|name| share_operations[name].clone())
                 .unwrap_or_default();
 
-            if let Some(entry) = expose.iter().chain(&peer_share_operations).find(|entry| {
-                CONSUMED_SERVICES.contains(&entry.module())
-                    && !matches!(entry, ExposeEntry::Operation { operation, .. }
-                            if PHONE_VAULT_OPERATIONS.contains(&operation.as_str()))
-            }) {
-                if !is_computer(public_key) {
-                    return Err(fail(PeerErrorKind::ConsumedServiceRequiresComputer {
-                        module: entry.module().into(),
-                        profile: expose_profile.clone().unwrap_or_default(),
-                    }));
+            let mut consumed = expose
+                .iter()
+                .chain(&peer_share_operations)
+                .filter(|entry| CONSUMED_SERVICES.contains(&entry.module()))
+                .peekable();
+            if let Some(first) = consumed.peek() {
+                let profile = expose_profile.as_deref().unwrap_or_default();
+                match class(public_key) {
+                    PeerExposureClass::Computer => {}
+                    PeerExposureClass::App => {
+                        return Err(fail(PeerErrorKind::ConsumedServiceDeniedToApp {
+                            module: first.module().into(),
+                            profile: profile.into(),
+                        }));
+                    }
+                    PeerExposureClass::Other => {
+                        if let Some(entry) = consumed.find(|entry| {
+                            !matches!(entry, ExposeEntry::Operation { operation, .. }
+                                if PHONE_VAULT_OPERATIONS.contains(&operation.as_str()))
+                        }) {
+                            return Err(fail(PeerErrorKind::ConsumedServiceRequiresComputer {
+                                module: entry.module().into(),
+                                profile: profile.into(),
+                            }));
+                        }
+                    }
                 }
             }
 
@@ -1598,6 +1655,10 @@ pub enum ProfileError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerErrorKind {
+    ConsumedServiceDeniedToApp {
+        module: String,
+        profile: String,
+    },
     ConsumedServiceRequiresComputer {
         module: String,
         profile: String,
@@ -1694,6 +1755,7 @@ impl fmt::Display for ProfileError {
 impl fmt::Display for PeerErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ConsumedServiceDeniedToApp { module, profile } => write!(f, "consumed service '{module}' in expose_profile '{profile}' is not allowed for roster class app"),
             Self::ConsumedServiceRequiresComputer { module, profile } => write!(f, "consumed service '{module}' in expose_profile '{profile}' requires roster class computer"),
             Self::Key(e) => write!(f, "{e}"),
             Self::LegacyExpose => write!(f, "per-peer expose is no longer accepted; use expose_profile"),
@@ -2025,6 +2087,37 @@ mod tests {
             .unwrap()
             .pop();
         assert!(Profile::parse(&doc.to_string(), own_key()).is_ok());
+    }
+
+    #[test]
+    fn app_roster_class_refuses_phone_and_computer_vault_exposure() {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
+        let parse = |doc: &serde_json::Value| {
+            Profile::parse_with_roster_classes(&doc.to_string(), own_key(), |_| {
+                PeerExposureClass::App
+            })
+        };
+        for operation in ["secret.deposit", "credential.public_key"] {
+            doc["expose_profiles"]["phone"]["expose"] =
+                serde_json::json!([{"module":"claustrum","operation":operation}]);
+            assert!(
+                matches!(
+                    parse(&doc),
+                    Err(ProfileError::Peer {
+                        kind: PeerErrorKind::ConsumedServiceDeniedToApp { .. },
+                        ..
+                    })
+                ),
+                "{operation}"
+            );
+        }
+        doc["expose_profiles"]["phone"]["expose"] =
+            serde_json::json!([{"module":"occipital","operation":"session.details"}]);
+        assert!(
+            parse(&doc).is_ok(),
+            "group name does not determine app policy"
+        );
     }
 
     #[test]

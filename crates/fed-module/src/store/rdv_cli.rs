@@ -296,7 +296,11 @@ pub fn rdv_cli_pairing_candidates(
                 continue;
             }
             let entry = super::roster::roster_entry_conn(&snapshot, &hex)?;
-            let state = if rdv_is_tombstoned_conn(&snapshot, &hex)? {
+            let state = if rdv_is_tombstoned_conn(&snapshot, &hex)?
+                || entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.device_class == Some(DeviceClass::App))
+            {
                 PairingCandidateState::Unavailable
             } else {
                 match entry.map(|entry| entry.provenance) {

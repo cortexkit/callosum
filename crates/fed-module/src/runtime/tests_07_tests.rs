@@ -442,12 +442,13 @@
             shared,
             peer,
             origin: PeerOrigin::StaticProfile,
-            admission: PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
-                peer_public,
-                Arc::clone(&health),
-                "peer".to_string(),
-                DEFAULT_MAX_BODY_BYTES,
-            )),
+            admission: {
+                let authority = PeerAdmission::new_for_peer(
+                    peer_public, Arc::clone(&health), "peer".to_string(), DEFAULT_MAX_BODY_BYTES,
+                );
+                authority.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
+                authority
+            },
             mutating_lane: Arc::new(Mutex::new(())),
             accepted_rx,
             control_rx,
@@ -618,12 +619,13 @@
         });
         let (accepted_tx, accepted_rx) = mpsc::channel(1);
         let (control_tx, control_rx) = mpsc::channel(1);
-        let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
+        let admission = PeerAdmission::new_for_peer(
             peer_public,
             Arc::clone(&health),
             peer.name.clone(),
             DEFAULT_MAX_BODY_BYTES,
-        ));
+        );
+        admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
         let runtime = PeerRuntime {
             shared,
             peer,

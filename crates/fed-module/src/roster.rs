@@ -73,6 +73,8 @@ impl OrgMembership {
 pub enum DeviceClass {
     Phone,
     Sim,
+    /// A calling-only peer that serves no providers.
+    App,
     /// A paired computer running callosum, on any operating system.
     Computer,
 }
@@ -82,7 +84,17 @@ impl DeviceClass {
         match self {
             Self::Phone => "phone",
             Self::Sim => "sim",
+            Self::App => "app",
             Self::Computer => "computer",
+        }
+    }
+
+    pub fn exposure_class(self) -> fed_core::profile::PeerExposureClass {
+        use fed_core::profile::PeerExposureClass;
+        match self {
+            Self::Computer => PeerExposureClass::Computer,
+            Self::App => PeerExposureClass::App,
+            Self::Phone | Self::Sim => PeerExposureClass::Other,
         }
     }
 }

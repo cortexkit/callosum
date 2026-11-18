@@ -10,7 +10,7 @@ use std::{
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
     callosum_daemon_config, catalog_modules, connect_consumer, route_open, start_daemon_in,
-    stop_daemon_retaining, tool_call, unique_temp_dir, ScriptedOriginKeys, TempDir,
+    stop_daemon_retaining, tool_call, ScriptedOriginKeys, TempDir,
 };
 use fed_core::frame::{EffectRef, EffectStatusKind, FedHeader};
 use fed_core::session::HelloParams;
@@ -91,12 +91,12 @@ async fn setup(label: &str) -> Rig {
         json!({"keepalive_interval_ms": T.as_millis() as u64}),
     );
     let config = callosum_daemon_config(&profile);
-    let daemon = start_daemon_in(
+    let daemon = crate::common::start_daemon_with_computer_peer(
         &bin,
-        unique_temp_dir(label),
-        None,
+        label,
         config.clone(),
         SETUP_TIMEOUT,
+        &keys.peer_pub,
     )
     .await;
     let id = first_session(&peer).await;

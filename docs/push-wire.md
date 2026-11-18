@@ -1675,7 +1675,7 @@ Request and reply bodies on callosum's local management surface:
 {"window_id":42,"qr_payload":"<exact QR text>","expires_at_ms":1792500300000}
 ```
 
-`class` is `phone|sim`, and `expose_profile` must name an existing profile group,
+`class` is `phone|sim|app`, and `expose_profile` must name an existing profile group,
 exactly as for `ck callosum pair --qr`; an unknown group returns `fed_bad_request`
 without replacing the current window. A signed, account-bound device snapshot
 and a LAN IPv4 listener are required. The payload is the exact encoded string
@@ -1690,7 +1690,9 @@ No project parameter is accepted. New peer entries store only the existing
 session identity; a legacy `bind_identity.project_root` is ignored. Every peer
 route and callosum's own vault/key-read routes carry no project.
 A peer's session remains profile-authored;
-callosum stamps its harness from the live roster class (fed-wire §8.4).
+callosum stamps its harness from the verified peer key and live roster class
+(fed-wire §8.4). An `app` peer is stamped `fed-app:<fingerprint>`, never
+`fed-phone:<fingerprint>` or `fed-computer:<fingerprint>`.
 
 ### Watch (subscription)
 

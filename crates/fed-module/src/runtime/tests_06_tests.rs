@@ -922,6 +922,7 @@
     async fn devices_read_roster_trust_and_live_health_have_one_source() {
         let (root, _store, manager, _prepared, _wire, health) =
             first_clean_activation_fixture().await;
+        health.set_computer_for_peer(manager.peer().public_key, &manager.peer().name, false);
         let shared = Arc::clone(&manager.runtime.shared);
         let (_, _, inventory) = build_runtimes_with_control(Arc::clone(&shared));
         let key = manager.peer().public_key;
@@ -979,6 +980,7 @@
         for (index, (class, label)) in [
             (Some(DeviceClass::Phone), "phone"),
             (Some(DeviceClass::Sim), "sim"),
+            (Some(DeviceClass::App), "app"),
             (Some(DeviceClass::Computer), "computer"),
             (None, "unknown"),
         ]

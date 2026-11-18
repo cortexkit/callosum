@@ -84,23 +84,6 @@ async fn wait_for_module(stream: &mut TcpStream, module_id: &str, wait: Duration
     }
 }
 
-async fn wait_for_module_gone(stream: &mut TcpStream, module_id: &str, wait: Duration) {
-    let deadline = Instant::now() + wait;
-    let mut corr = 5000;
-    loop {
-        let modules = catalog_modules(stream, corr, READ_TIMEOUT).await;
-        if !modules.iter().any(|m| m["module_id"] == module_id) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{module_id} still in the catalog after {wait:?}"
-        );
-        corr += 1;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 // ---- the rig ----------------------------------------------------------------
 
 struct FedRig {
@@ -156,6 +139,10 @@ async fn start_fed_rig() -> FedRig {
 }
 
 async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
+    start_fed_rig_with_grace(claims, 90_000).await
+}
+
+async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedRig {
     let subc_core = ckdev_subc();
     let stub = ckdev_binary(build_subc_binary("fake-aft-stub"));
     let fed_module = ckdev_callosum();
@@ -216,7 +203,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
     // SERVING daemon: stub + fed-module, with managed storage (the descriptor
     // arrives via the real HELLO_ACK path — broker guidance) and the P2
     // `fed:` prefix reservation owned by the federation module.
-    let serving = start_daemon(
+    let serving = crate::common::start_daemon_with_computer_peer(
         &subc_core,
         "fed-e2e-serving",
         scope_test_config(
@@ -246,32 +233,16 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
             false,
         ),
         SETUP_TIMEOUT,
+        &origin_pub,
     )
     .await;
     let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
 
     #[cfg(unix)]
     if claims {
-        // Seed and observe the receiver's class before the origin can connect.
-        // Changing the class after connection can close the session and replace re-exports.
+        // Wait for the receiver's scope before the origin can connect.
         let store = super::federated_scopes::locate_store(&serving.rig.join("data")).unwrap();
         let key = fed_core::identity::PublicKey::from_hex(&origin_pub).unwrap();
-        let version: String = rusqlite::Connection::open(&store)
-            .unwrap()
-            .query_row(
-                "SELECT CAST(roster_version AS TEXT) FROM roster WHERE peer_pubkey_hex=?1",
-                [key.to_hex()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        fed_module::store::roster_cli_set_class(
-            &store,
-            key,
-            version.parse().unwrap(),
-            None,
-            "computer",
-        )
-        .unwrap();
         let reference = super::federated_scopes::scope_ref_for(key, &store);
         let (observer, observer_task) =
             super::federated_scopes::observer_at(&serving.connection_file).await;
@@ -296,6 +267,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
                 "verified": true,
                 "address": listen_addr,
                 "keepalive_interval_ms": 1000,
+                "reconnect_grace_ms": reconnect_grace_ms,
                 "bind_identity": {
                     "project_root": origin_root,
                     "session": "fed-peer-serving"
@@ -307,7 +279,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
     .unwrap();
 
     // ORIGIN daemon: fed-module only.
-    let origin = start_daemon(
+    let origin = crate::common::start_daemon_with_computer_peer(
         &subc_core,
         "fed-e2e-origin",
         scope_test_config(
@@ -328,6 +300,7 @@ async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
             true,
         ),
         SETUP_TIMEOUT,
+        &serving_pub,
     )
     .await;
 
@@ -591,13 +564,11 @@ fn stored_machine_ids(root: &Path) -> Vec<Option<String>> {
     found
 }
 
-/// Proof 3: partition teardown — killing the serving daemon withdraws the
-/// re-export at the origin (its consumers see GOODBYE via route teardown, and
-/// the catalog entry disappears).
+/// A partition keeps a verified computer's re-export registered as away.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
-async fn partition_withdraws_the_reexport() {
-    let mut rig = start_fed_rig().await;
+async fn partition_retains_the_computer_reexport_as_away() {
+    let mut rig = start_fed_rig_with_grace(false, 1_000).await;
     let fed_id = format!("fed:{}:stub", rig.serving_fp);
 
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
@@ -606,9 +577,36 @@ async fn partition_withdraws_the_reexport() {
     // Kill the serving daemon (takes its fed-module and stub with it).
     rig.serving.child.start_kill().unwrap();
 
-    // The origin session sees transport loss (or staleness at worst: 3 × 1s),
-    // tears down the provider set, and the catalog entry goes away.
-    wait_for_module_gone(&mut consumer, &fed_id, Duration::from_secs(15)).await;
+    let store = rusqlite::Connection::open_with_flags(
+        rig.origin.rig.join("data/cortexkit/callosum/store.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let away_since = loop {
+        let since: Option<u64> = store
+            .query_row("SELECT away_since_ms FROM peer_catalogs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        if let Some(since) = since {
+            break since;
+        }
+        assert!(Instant::now() < deadline, "computer did not become away");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let modules = catalog_modules(&mut consumer, 5000, READ_TIMEOUT).await;
+    assert!(modules.iter().any(|module| module["module_id"] == fed_id));
+    let route = route_open(&mut consumer, &fed_id, 5001, READ_TIMEOUT).await;
+    let error = tool_call(&mut consumer, route, 5002, "stub_echo", READ_TIMEOUT).await;
+    assert_eq!(error.header.ty, FrameType::Error);
+    let error: Value = serde_json::from_slice(&error.body).unwrap();
+    assert_eq!(error["code"], "fed_peer_away");
+    assert_eq!(
+        error["detail"],
+        json!({"machine": "serving", "away_since_ms": away_since})
+    );
+    assert!(!error["message"].as_str().unwrap().contains("[effect:"));
 }
 
 // ---- the two ways serve mode ends ---------------------------------------------

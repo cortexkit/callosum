@@ -805,23 +805,23 @@ async fn run_module(
             ));
     }
     let roster_store = Arc::clone(&store);
-    let is_computer: Arc<dyn Fn(fed_core::identity::PublicKey) -> bool + Send + Sync> =
-        Arc::new(move |key| {
-            roster_store
-                .roster_entry(key)
-                .ok()
-                .flatten()
-                .and_then(|entry| entry.device_class)
-                == Some(fed_module::roster::DeviceClass::Computer)
-        });
+    let roster_class = Arc::new(move |key| {
+        roster_store
+            .roster_entry(key)
+            .ok()
+            .flatten()
+            .and_then(|entry| entry.device_class)
+            .map(fed_module::roster::DeviceClass::exposure_class)
+            .unwrap_or_default()
+    });
     let profile =
-        Profile::parse_with_computer_peers(&profile_raw, keypair.public(), |key| is_computer(key))
+        Profile::parse_with_roster_classes(&profile_raw, keypair.public(), |key| roster_class(key))
             .map_err(|e| format!("profile: {e}"))?;
-    health.set_profile_with_computer_peers(
+    health.set_profile_with_roster_classes(
         PathBuf::from(&profile_path),
         profile_raw.as_bytes(),
         keypair.public(),
-        is_computer,
+        roster_class,
     );
     let source = secrets.clone();
     let waiting_for_approval = run_blocking("pending enrollment startup", move || {

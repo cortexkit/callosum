@@ -643,19 +643,19 @@ impl HealthState {
         ));
     }
 
-    pub fn set_profile_with_computer_peers(
+    pub fn set_profile_with_roster_classes(
         &self,
         path: PathBuf,
         boot_bytes: &[u8],
         own_public_key: PublicKey,
-        is_computer: Arc<dyn Fn(PublicKey) -> bool + Send + Sync>,
+        roster_class: Arc<dyn Fn(PublicKey) -> fed_core::profile::PeerExposureClass + Send + Sync>,
     ) {
         *self.profile.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(Arc::new(ProfileHealthGauge::new_with_computer_peers(
+            Some(Arc::new(ProfileHealthGauge::new_with_roster_classes(
                 path,
                 boot_bytes,
                 own_public_key,
-                is_computer,
+                roster_class,
             )));
     }
 

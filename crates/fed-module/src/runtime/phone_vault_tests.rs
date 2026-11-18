@@ -188,6 +188,26 @@ async fn phone_exposed_to_transfer_operation_is_refused() {
 }
 
 #[tokio::test]
+async fn app_profile_listing_vault_operations_cannot_dispatch_them() {
+    // Inject stale exposure instead of parsing it: the live app class must
+    // still block both kinds of operation if an invalid assignment slips in.
+    let mut peer = VaultPeer::new(Some(DeviceClass::App), true).await;
+    {
+        let mut state = peer.harness.admission.lock_state();
+        let mut expose = state.static_expose.to_vec();
+        expose.push(ExposeEntry::Operation {
+            module: "claustrum".into(),
+            operation: "credential.public_key".into(),
+        });
+        state.static_expose = expose.into();
+    }
+    assert_refused(&peer.call(1, "secret.deposit").await);
+    assert_refused(&peer.call(2, "credential.public_key").await);
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+    peer.cleanup();
+}
+
+#[tokio::test]
 async fn phone_vault_unlisted_operation_refused_before_dispatch() {
     let mut peer = VaultPeer::new(Some(DeviceClass::Phone), true).await;
     assert_refused(&peer.call(1, "secret.read").await);
@@ -246,6 +266,7 @@ async fn release_build_stamp_needs_a_verified_phone() {
         (Some(DeviceClass::Phone), true, Some("production".to_string())),
         (Some(DeviceClass::Phone), false, None),
         (Some(DeviceClass::Sim), true, None),
+        (Some(DeviceClass::App), true, None),
         (Some(DeviceClass::Sim), false, None),
         (Some(DeviceClass::Computer), true, None),
         (Some(DeviceClass::Computer), false, None),

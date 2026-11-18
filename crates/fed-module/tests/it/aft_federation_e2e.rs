@@ -265,7 +265,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
     )
     .unwrap();
 
-    let origin = start_daemon(
+    let origin = crate::common::start_daemon_with_computer_peer(
         &subc_core,
         "fed-aft-e2e-origin",
         json!({
@@ -281,6 +281,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
             }
         }),
         SETUP_TIMEOUT,
+        &serving_pub,
     )
     .await;
 

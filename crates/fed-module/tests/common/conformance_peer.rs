@@ -725,6 +725,37 @@ impl ListeningPeer {
         self.state.lock().unwrap().statuses.insert(effect, action);
     }
 
+    /// The peer cannot prove a missing outcome means the call did not run.
+    /// Hold that answer until the original local call has timed out.
+    pub(crate) fn hold_incomplete_recovery(&self, effect: &EffectRef) {
+        self.withhold_settlement(effect.clone());
+        self.script_status(
+            effect.clone(),
+            ServeAction::EffectStatusResult {
+                status: EffectStatusKind::NotFound,
+                kind: None,
+                body_omitted: false,
+                ledger_complete: false,
+                body: None,
+            },
+        );
+    }
+
+    pub(crate) async fn release_incomplete_recovery(
+        &self,
+        initial_session: u64,
+        effect: &EffectRef,
+    ) {
+        self.wait_for("successor queries the unanswered effect", |log| log.iter().any(|r|
+            r.session_id > initial_session && matches!(&r.event, WireEvent::Received(f)
+                if matches!(&f.header, FedHeader::EffectStatus { effect: queried } if queried == effect)))).await;
+        self.consumer_attempt_returned();
+        self.release_settlement();
+        self.wait_for("successor confirms the reconciled effect", |log| log.iter().any(|r|
+            r.session_id > initial_session && matches!(&r.event, WireEvent::Received(f)
+                if matches!(&f.header, FedHeader::Keepalive { confirmed_watermark: Some(w), .. } if w == effect)))).await;
+    }
+
     /// Pause hello on new connections while this gate is installed; the current session
     /// keeps reading and TCP accepts still appear in the wire log. This lets a
     /// test observe retained exports before a replacement session is usable.

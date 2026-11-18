@@ -8,7 +8,7 @@ use std::io::{self, BufRead, IsTerminal};
 const MISMATCH: &str = "That code doesn't match. Nothing was paired.";
 const PENDING: &str = "registry_pairing";
 const SCRIPTED: &str =
-    "ck callosum pair --device <fingerprint> --class <phone|sim|computer> --expose-profile <name>";
+    "ck callosum pair --device <fingerprint> --class <phone|sim|app|computer> --expose-profile <name>";
 
 #[derive(Default)]
 struct Options {
@@ -173,7 +173,11 @@ fn execute(
         .and_then(|number| number.checked_sub(1))
         .and_then(|index| selectable.get(index))
         .ok_or_else(|| CliError::usage("choose one of the listed device numbers"))?;
-    let class = prompt(reader, writer, "Device type (phone, sim or computer): ")?;
+    let class = prompt(
+        reader,
+        writer,
+        "Device type (phone, sim, app or computer): ",
+    )?;
     declared_class(&class)?;
     writeln!(
         writer,
@@ -189,6 +193,7 @@ fn execute(
     .map_err(io_error)?;
     let exposure = prompt(reader, writer, "Permission group: ")?;
     validate_exposure(&loaded, &exposure)?;
+    validate_declared_exposure(&loaded.profile, Some(&exposure), &class)?;
     let code = code_for(&loaded, choice.public_key);
     writeln!(writer, "{code}").map_err(io_error)?;
     let typed = prompt(reader, writer, "Type the code shown on the other device: ")?;
@@ -316,6 +321,7 @@ pub(super) fn add_pending_with_marker(
 ) -> Result<String, CliError> {
     declared_class(class)?;
     validate_exposure(loaded, exposure)?;
+    validate_declared_exposure(&loaded.profile, Some(exposure), class)?;
     let mut name = device.name.clone();
     let mut suffix = 2;
     while loaded.profile.peers.iter().any(|peer| peer.name == name) {
@@ -392,6 +398,7 @@ fn confirm_pending(
         })?
         .to_string();
     let name = peer["name"].as_str().unwrap_or(&device.name).to_string();
+    let exposure = peer["expose_profile"].as_str().map(str::to_owned);
     let result = (|| {
         if device.unavailable {
             return Err(CliError::usage(
@@ -399,6 +406,7 @@ fn confirm_pending(
             ));
         }
         check_code(typed, &code_for(loaded, device.public_key), writer)?;
+        validate_declared_exposure(&loaded.profile, exposure.as_deref(), &class)?;
         confirm_pairing_ceremony(store, device.public_key, None, &class)
     })();
     if let Err(error) = result {
@@ -666,7 +674,7 @@ mod tests {
         );
         result.unwrap();
         assert!(output.ends_with("Paired Alice’s phone.\n"));
-        assert!(output.contains("Device type (phone, sim or computer):"));
+        assert!(output.contains("Device type (phone, sim, app or computer):"));
         assert_eq!(
             f.store().roster_entry(f.phone).unwrap().unwrap().provenance,
             Provenance::Local(LocalTrust::Verified)
@@ -717,7 +725,7 @@ mod tests {
 
     #[test]
     fn peer_names_are_unique_and_class_is_operator_selected() {
-        for class in ["phone", "sim", "computer"] {
+        for class in ["phone", "sim", "app", "computer"] {
             let f = Fixture::new();
             let mut loaded = load_profile_at_store(&f.profile, Some(f.store_path.clone())).unwrap();
             for name in ["Alice’s phone", "Alice’s phone-2"] {

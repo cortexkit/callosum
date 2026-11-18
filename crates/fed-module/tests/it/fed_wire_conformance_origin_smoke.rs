@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent};
 use crate::common::{
-    callosum_daemon_config, catalog_modules, connect_consumer, route_open, start_daemon, tool_call,
+    callosum_daemon_config, catalog_modules, connect_consumer, route_open, tool_call,
     ScriptedOriginKeys,
 };
 use fed_core::{frame::FedHeader, session::HelloParams};
@@ -52,11 +52,12 @@ async fn origin_smoke_listening_role() {
         profile_body.get("expose").is_none(),
         "catalog, not profile expose, must re-export the module"
     );
-    let daemon = start_daemon(
+    let daemon = crate::common::start_daemon_with_computer_peer(
         &subc,
         "fed-origin-smoke",
         callosum_daemon_config(&profile),
         SETUP_TIMEOUT,
+        &keys.peer_pub,
     )
     .await;
     let log = peer

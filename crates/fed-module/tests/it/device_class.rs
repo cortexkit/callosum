@@ -144,8 +144,48 @@ fn v2_phone_refuses_by_name() {
     );
 }
 #[test]
+fn v2_app_refuses_by_name() {
+    refuses(
+        &["--peer-machine-id", ID, "--class", "app"],
+        "ceremony v2 requires --class computer",
+    );
+}
+#[test]
+fn v1_app_confirmation_records_the_declared_class() {
+    let f = Fixture::new();
+    let out = f
+        .command()
+        .args(f.pair_args())
+        .args(["--class", "app"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let code = stdout.lines().next().unwrap();
+    let out = f
+        .command()
+        .arg("pair")
+        .arg(&f.profile)
+        .args(["--peer", "peer", "--class", "app", "--confirm-code", code])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(f.class().as_deref(), Some("app"));
+}
+#[test]
 fn v1_missing_class_refuses_by_name() {
-    refuses(&[], "ceremony v1 requires --class phone or --class sim");
+    refuses(
+        &[],
+        "ceremony v1 requires --class phone, --class sim or --class app",
+    );
 }
 #[test]
 fn v1_computer_refuses_by_name() {
@@ -219,7 +259,7 @@ fn backfill_requires_confirmation_answer() {
     assert_eq!(f.class(), None);
     let mut child = f
         .command()
-        .args(["roster", "set-class", &f.peer.fingerprint(), "phone"])
+        .args(["roster", "set-class", &f.peer.fingerprint(), "app"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -233,7 +273,7 @@ fn backfill_requires_confirmation_answer() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(f.class().as_deref(), Some("phone"));
+    assert_eq!(f.class().as_deref(), Some("app"));
 }
 #[test]
 fn backfill_yes_flag_and_unmigrated_store_refuse() {

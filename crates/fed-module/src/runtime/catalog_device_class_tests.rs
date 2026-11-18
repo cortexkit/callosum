@@ -275,7 +275,10 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
         serde_json::json!([{"name": "usage.get", "kind": "query"}])
     );
     if class == Some(DeviceClass::Computer) {
-        assert_eq!(management["config_schema"], serde_json::json!({"type": "object"}));
+        assert_eq!(
+            management["config_schema"],
+            serde_json::json!({"type": "object"})
+        );
     } else {
         assert!(
             management.get("config_schema").is_none(),
@@ -287,19 +290,28 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
 #[tokio::test]
 async fn non_computer_catalogs_never_contain_config_schema() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    assert!(harness
+        .admission
+        .publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1)));
     let exposure = [ExposeEntry::Operation {
         module: "quota".into(),
         operation: "usage.get".into(),
     }];
     let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
-    let (session, events, _dispatch, _link) = harness.peer_session_with_catalog_and_exposure(
-        None, None, &exposure, catalog_client,
-    );
+    let (session, events, _dispatch, _link) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog_client);
     let local = sender_local_catalog(
         7,
-        vec![sender_local_module("quota".into(), vec![], vec!["usage.get".into()])],
+        vec![sender_local_module(
+            "quota".into(),
+            vec![],
+            vec!["usage.get".into()],
+        )],
     );
-    session.shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+    session
+        .shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(local))));
     let shutdown = session.shared.shutdown.clone();
     let task = harness.spawn_production_session(session, events);
     let (mut generation, initial) = catalog_frame(harness.next_peer_catalog_frame().await);
@@ -313,6 +325,7 @@ async fn non_computer_catalogs_never_contain_config_schema() {
         (3, Some(DeviceClass::Computer)),
         (4, Some(DeviceClass::Phone)),
         (5, None),
+        (6, Some(DeviceClass::App)),
     ] {
         let mut entry = RosterEntry::local(LocalTrust::Verified, version);
         entry.device_class = class;

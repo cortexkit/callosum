@@ -6,9 +6,9 @@ use std::{path::PathBuf, time::Duration};
 
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
-    callosum_daemon_config, catalog_modules, connect_consumer, count_origin_send_log_rows,
-    route_open, start_daemon, start_daemon_in, tool_call, wait_for_origin_migration, OriginRig,
-    ScriptedOriginKeys, TempDir,
+    assert_origin_effect_unsettled, callosum_daemon_config, catalog_modules, connect_consumer,
+    count_origin_send_log_rows, route_open, start_daemon_in, tool_call, wait_for_origin_migration,
+    OriginRig, ScriptedOriginKeys, TempDir,
 };
 use fed_core::{
     frame::{EffectRef, FedHeader},
@@ -34,6 +34,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(body_cap: u64) -> Self {
+        Self::with_loss_budgets(body_cap, 300_000, 90_000).await
+    }
+
+    async fn with_loss_budgets(body_cap: u64, deadline_ms: u64, reconnect_grace_ms: u64) -> Self {
         let subc = crate::common::ckdev_subc();
         let keys = ScriptedOriginKeys::new("fed-origin-14-keys");
         let hello = HelloParams {
@@ -53,11 +57,20 @@ impl Fixture {
             json!({
                 "keepalive_interval_ms": T.as_millis() as u64,
                 "max_body_bytes": body_cap,
+                "default_deadline_ms": deadline_ms,
+                "reconnect_grace_ms": reconnect_grace_ms,
             }),
         );
         let config = callosum_daemon_config(&profile);
         let module_id = format!("fed:{}:n", keys.peer_fp);
-        let daemon = start_daemon(&subc, "fed-origin-14", config.clone(), SETUP_TIMEOUT).await;
+        let daemon = crate::common::start_daemon_with_computer_peer(
+            &subc,
+            "fed-origin-14",
+            config.clone(),
+            SETUP_TIMEOUT,
+            &keys.peer_pub,
+        )
+        .await;
         let origin = OriginRig {
             daemon,
             config,
@@ -130,6 +143,10 @@ impl Fixture {
         let root = OriginRig::stop_retaining(daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
         if recreate {
             std::fs::remove_dir_all(root.join("data")).expect("replace only the origin store");
+            crate::common::seed_computer_roster(
+                &root,
+                fed_core::identity::PublicKey::from_hex(&peer_pub).unwrap(),
+            );
             let mut profile_json: Value =
                 serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
             profile_json["peers"][0]["verified"] = json!(true);
@@ -501,7 +518,7 @@ fn settled_status() -> ServeAction {
 #[tokio::test]
 #[ignore = "builds a sibling daemon and waits for a peer-clock partition"]
 async fn origin_4_2_keepalive_loss_pure() {
-    let fixture = Fixture::new(16 * 1024 * 1024).await;
+    let fixture = Fixture::with_loss_budgets(16 * 1024 * 1024, 300_000, 1_000).await;
     let mut consumer = fixture
         .catalog(vec![{
             let mut entry = ListeningPeer::catalog_entry("n", true, false);
@@ -540,6 +557,9 @@ async fn origin_4_2_keepalive_loss_pure() {
         call_index < keepalive_index,
         "OW: live keepalive must follow the unanswered call"
     );
+    // A sent pure call has no recoverable outcome. Let grace expire without a
+    // usable successor so the local reply identifies the lost call.
+    fixture.peer.reject_successor_handshakes();
     fixture.peer.partition(fixture.session);
     let partition = fixture
         .peer
@@ -606,13 +626,12 @@ async fn origin_4_2_keepalive_loss_pure() {
     let _ = std::fs::remove_dir_all(keys);
 }
 
-/// MUTATION: return the bare force-cancel error in runtime.rs instead of
-/// `ambiguous_error(true, effect, ...)`; the consumer loses the effect id
-/// needed to reconcile the ledgered call.
+/// Losing a computer session leaves the ledgered call unresolved. Only
+/// reconciliation can settle it, not the local consumer deadline.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a sibling daemon and waits for a peer-clock partition/redial"]
 async fn origin_4_1_keepalive_loss_ledgered() {
-    let fixture = Fixture::new(16 * 1024 * 1024).await;
+    let fixture = Fixture::with_loss_budgets(16 * 1024 * 1024, 4_000, 90_000).await;
     let mut consumer = fixture
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
@@ -629,6 +648,7 @@ async fn origin_4_1_keepalive_loss_ledgered() {
         })
         .await;
     let effect = call_records(&log)[0].1.clone();
+    fixture.peer.hold_incomplete_recovery(&effect);
     fixture.peer.partition(fixture.session);
     let partition = fixture
         .peer
@@ -678,7 +698,7 @@ async fn origin_4_1_keepalive_loss_ledgered() {
     assert_eq!(terminal.header.ty, FrameType::Error);
     assert_eq!(
         error_code(&terminal),
-        "fed_partition",
+        "fed_deadline",
         "OC: ledgered lost session"
     );
     let body = String::from_utf8_lossy(&terminal.body);
@@ -686,22 +706,21 @@ async fn origin_4_1_keepalive_loss_ledgered() {
         body.contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
         "OC ledgered effect suffix missing: {body}"
     );
-    // Leave every effect-status query unanswered on every session so recovery
-    // cannot settle this row. Wait for a redial query before stopping the child
-    // and reading the origin store.
-    fixture.peer.wait_for("recovery query for unanswered ledgered effect", |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect: query } if query == &effect)))).await;
+    assert_origin_effect_unsettled(&fixture.origin.daemon, &effect);
+    fixture
+        .peer
+        .release_incomplete_recovery(fixture.session, &effect)
+        .await;
     let (root, keys) = fixture.stop().await;
     let store = crate::common::read_origin_store(&root.join("data"));
     assert!(
         store
             .send_log
             .iter()
-            .any(
-                |(state, _, incarnation, seq, _)| (state == "intent" || state == "sent")
-                    && incarnation == &effect.incarnation
-                    && *seq == effect.seq as i64
-            ),
-        "OS: unanswered effect settled"
+            .any(|(state, _, incarnation, seq, _)| state == "ambiguous"
+                && incarnation == &effect.incarnation
+                && *seq == effect.seq as i64),
+        "OS: recovery without proof of non-execution did not settle ambiguous"
     );
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(keys);
@@ -712,7 +731,7 @@ async fn origin_4_1_keepalive_loss_ledgered() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a sibling daemon and inspects its stopped origin store"]
 async fn origin_4_3_keepalive_loss_watermark() {
-    let fixture = Fixture::new(16 * 1024 * 1024).await;
+    let fixture = Fixture::with_loss_budgets(16 * 1024 * 1024, 4_000, 90_000).await;
     let mut consumer = fixture
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
@@ -733,6 +752,7 @@ async fn origin_4_3_keepalive_loss_watermark() {
     let second = call_records(&log)[1].1.clone();
     assert_eq!(first.incarnation, second.incarnation);
     assert!(second.seq > first.seq);
+    fixture.peer.hold_incomplete_recovery(&second);
     fixture.peer.partition(fixture.session);
     fixture
         .peer
@@ -783,10 +803,19 @@ async fn origin_4_3_keepalive_loss_watermark() {
         .unwrap();
     assert_eq!(
         error_code(&terminal),
-        "fed_partition",
+        "fed_deadline",
         "OC: lost ledgered call"
     );
-    fixture.peer.wait_for("recovery query for unanswered ledgered effect", |log| log.iter().any(|r| r.session_id > fixture.session && matches!(&r.event, WireEvent::Received(f) if matches!(&f.header, FedHeader::EffectStatus { effect } if effect == &second)))).await;
+    let body = String::from_utf8_lossy(&terminal.body);
+    assert!(
+        body.contains(&format!("[effect:{}:{}]", second.incarnation, second.seq)),
+        "OC seq2 effect suffix missing: {body}"
+    );
+    assert_origin_effect_unsettled(&fixture.origin.daemon, &second);
+    fixture
+        .peer
+        .release_incomplete_recovery(fixture.session, &second)
+        .await;
     let (root, keys) = fixture.stop().await;
     let store = crate::common::read_origin_store(&root.join("data"));
     assert!(
@@ -802,12 +831,10 @@ async fn origin_4_3_keepalive_loss_watermark() {
         store
             .send_log
             .iter()
-            .any(
-                |(state, _, incarnation, seq, _)| (state == "intent" || state == "sent")
-                    && incarnation == &second.incarnation
-                    && *seq == second.seq as i64
-            ),
-        "OS: seq2 unexpectedly settled"
+            .any(|(state, _, incarnation, seq, _)| state == "ambiguous"
+                && incarnation == &second.incarnation
+                && *seq == second.seq as i64),
+        "OS: recovery without proof of non-execution did not settle seq2 ambiguous"
     );
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(keys);

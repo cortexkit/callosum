@@ -1706,6 +1706,7 @@
     #[tokio::test]
     async fn periodic_roster_refresh_preserves_present_peer_admission() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        harness.admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
         let peer = Arc::clone(&session.peer);
         let shared = Arc::clone(&session.shared);

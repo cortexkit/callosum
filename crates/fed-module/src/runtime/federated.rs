@@ -1849,6 +1849,7 @@ fn federated_class(class: Option<DeviceClass>) -> FederatedPeerClass {
         Some(DeviceClass::Computer) => FederatedPeerClass::Computer,
         Some(DeviceClass::Phone) => FederatedPeerClass::Phone,
         Some(DeviceClass::Sim) => FederatedPeerClass::Sim,
+        Some(DeviceClass::App) => FederatedPeerClass::App,
         None => FederatedPeerClass::Unknown,
     }
 }
