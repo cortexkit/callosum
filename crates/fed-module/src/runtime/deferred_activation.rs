@@ -118,7 +118,13 @@ pub(crate) fn classify_observation(
                 body: body.clone(),
                 body_omitted: *omitted,
             };
-            if ReexportHandler::nonsettling_terminal(&terminal).is_some() {
+            if cortexkit_fed_client::nonsettling_terminal(
+                terminal.kind,
+                &terminal.body,
+                terminal.body_omitted,
+            )
+            .is_some()
+            {
                 return ObservationClass::Advisory;
             }
             if *kind == CallFrameKind::Error {
@@ -134,7 +140,11 @@ pub(crate) fn classify_observation(
                     }
                 }
             }
-            match ReexportHandler::ledgered_terminal_disposition(effect, &terminal) {
+            match cortexkit_fed_client::ledgered_terminal_disposition(
+                effect,
+                terminal.kind,
+                &terminal.body,
+            ) {
                 LedgeredTerminalDisposition::Recorded => ObservationClass::Recorded,
                 LedgeredTerminalDisposition::NotSent => ObservationClass::NotSent,
                 LedgeredTerminalDisposition::Ambiguous => ObservationClass::Ambiguous,

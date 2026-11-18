@@ -1,0 +1,574 @@
+//! Ownership of the client's in-flight origin work and per-peer mutation lane.
+
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+use fed_core::{
+    frame::EffectRef,
+    session::{NegotiatedSession, OutboundFrame, SessionDriver, SessionHandle, SessionSendError},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+    task::{JoinError, JoinHandle},
+    time::timeout,
+};
+
+use crate::{
+    ledgered_terminal_disposition, nonsettling_terminal,
+    recovery::{
+        reconcile_peer, PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit,
+    },
+    work::Work,
+    ClientStore, LedgeredTerminalDisposition, PeerEpoch, SettlementTransition, StoreError,
+    Terminal, UnrecordedSettlement,
+};
+
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Origin work was stopped or could not be established safely.
+#[derive(Debug)]
+pub enum CoordinatorError {
+    /// The coordinator is shutting down and accepts no new work.
+    Stopped,
+    /// A local task panicked or was cancelled before producing a result.
+    TaskFailed(JoinError),
+    /// A store operation failed.
+    Store(StoreError),
+    /// An unsettled log forbids installing a session without `effects-v1`.
+    FeatureDowngrade,
+    /// The session did not negotiate `effects-v1` for a mutation.
+    EffectsUnsupported,
+    /// An older intent is still unsettled and requires reconciliation.
+    RecoveryRequired,
+    /// The session closed or recovery did not establish an authoritative log.
+    Recovery(ReconcileResult),
+    /// This session is no longer the coordinator's mutation session for the peer.
+    SessionReplaced,
+    /// The destination's epoch contradicted a durable recorded outcome.
+    PoisonedEpoch,
+    /// A settlement conflicted with the durable log.
+    SettlementConflict,
+    /// The session's writer did not accept the frame before its queue deadline.
+    WriteTimedOut,
+    /// The session rejected the frame without accepting it for writing.
+    Send(SessionSendError),
+    /// The mutation was already used for a write, or has not accepted a live reply.
+    InvalidMutationState,
+    /// The live terminal is an interruption, not a durable dispatch outcome.
+    NonSettling {
+        /// The peer's wire error code.
+        code: String,
+        /// The peer's explanatory message.
+        message: String,
+    },
+    /// The in-process lane registry cannot be read safely.
+    LaneUnavailable,
+}
+
+impl fmt::Display for CoordinatorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stopped => f.write_str("client coordinator stopped"),
+            Self::TaskFailed(e) => write!(f, "client work failed: {e}"),
+            Self::Store(e) => write!(f, "client store failed: {e}"),
+            Self::FeatureDowngrade => {
+                f.write_str("effects-v1 is required while mutations are unsettled")
+            }
+            Self::EffectsUnsupported => f.write_str("session did not negotiate effects-v1"),
+            Self::RecoveryRequired => f.write_str("earlier mutations need recovery"),
+            Self::Recovery(result) => write!(f, "session recovery did not complete: {result:?}"),
+            Self::SessionReplaced => f.write_str("session was replaced"),
+            Self::PoisonedEpoch => f.write_str("peer ledger epoch is poisoned"),
+            Self::SettlementConflict => {
+                f.write_str("settlement conflicts with the durable send log")
+            }
+            Self::WriteTimedOut => f.write_str("session write queue deadline elapsed"),
+            Self::Send(e) => write!(f, "session refused the frame: {e:?}"),
+            Self::InvalidMutationState => f.write_str("mutation is not in the required state"),
+            Self::NonSettling { code, message } => write!(f, "{code}: {message}"),
+            Self::LaneUnavailable => f.write_str("mutation lane registry is unavailable"),
+        }
+    }
+}
+
+impl Error for CoordinatorError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Store(e) => Some(e),
+            Self::TaskFailed(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreError> for CoordinatorError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Check an authenticated hello before installing a session, using the blocking
+/// pool. A refusal must be sent as `fed_feature_downgrade` before any query or call.
+pub async fn check_feature_stability<S: ClientStore>(
+    store: Arc<S>,
+    peer: String,
+    supports_effects: bool,
+) -> Result<(), CoordinatorError> {
+    feature_stability(&Arc::default(), store, peer, supports_effects).await
+}
+
+async fn feature_stability<S: ClientStore>(
+    work: &Arc<Work>,
+    store: Arc<S>,
+    peer: String,
+    supports_effects: bool,
+) -> Result<(), CoordinatorError> {
+    let unsettled = work.blocking(move || store.has_unsettled(&peer)).await??;
+    if unsettled && !supports_effects {
+        return Err(CoordinatorError::FeatureDowngrade);
+    }
+    Ok(())
+}
+
+/// The single origin work coordinator for one identity and durable store.
+///
+/// Do not run two coordinators against the same identity and store. To replace
+/// the coordinator, await [`Self::shutdown`] before opening the next one.
+/// Dropping it signals the same stop without waiting for any work to finish.
+pub struct ClientCoordinator<S> {
+    store: Arc<S>,
+    work: Arc<Work>,
+    lanes: Mutex<HashMap<String, Arc<PeerLane>>>,
+}
+
+#[derive(Default)]
+struct PeerLane {
+    mutex: Arc<AsyncMutex<()>>,
+    generation: AtomicU64,
+}
+
+/// An authenticated origin session that completed its installation barrier.
+#[derive(Clone)]
+pub struct OriginSession {
+    handle: SessionHandle,
+    peer: PeerEpoch,
+    effects: bool,
+    generation: u64,
+    lane: Arc<PeerLane>,
+    work: Arc<Work>,
+}
+
+impl OriginSession {
+    /// The authenticated destination facts recorded with mutations on this session.
+    pub fn peer_epoch(&self) -> &PeerEpoch {
+        &self.peer
+    }
+}
+
+impl<S: ClientStore> ClientCoordinator<S> {
+    /// Open an origin coordinator. This constructor performs no store I/O.
+    pub fn new(store: Arc<S>) -> Self {
+        Self {
+            store,
+            work: Arc::default(),
+            lanes: Mutex::default(),
+        }
+    }
+
+    /// Fence new work and wait for origin writes and started store work to end.
+    /// Safe to call repeatedly. The coordinator cannot be restarted afterward.
+    pub async fn shutdown(&self) {
+        self.work.drain().await;
+    }
+
+    /// Run a synchronous store operation without stalling the async reader.
+    /// An operation that started remains tracked even if this future is dropped.
+    pub async fn store_call<T, F>(&self, operation: F) -> Result<T, CoordinatorError>
+    where
+        F: FnOnce(&S) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        Ok(self.work.blocking(move || operation(&store)).await??)
+    }
+
+    /// Start the single reader/writer for a client-owned transport. Shutdown
+    /// drops the driver and waits for it to stop, including queued origin writes.
+    /// Route its events from a separate task; never await store work on that reader.
+    pub fn start_driver<T>(
+        &self,
+        driver: SessionDriver<T>,
+    ) -> Result<JoinHandle<()>, CoordinatorError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let work = Arc::clone(&self.work);
+        self.work.spawn(async move {
+            tokio::select! {
+                biased;
+                () = work.stopping() => {}
+                () = driver.run() => {}
+            }
+        })
+    }
+
+    /// Reconcile a newly negotiated session before publishing it for calls.
+    /// Its reader must route status results during recovery. Pure traffic on an
+    /// incumbent session does not acquire the peer's mutation lane.
+    pub async fn install_session(
+        &self,
+        peer: String,
+        negotiated: &NegotiatedSession,
+        handle: SessionHandle,
+        pending: PendingStatusQueries,
+    ) -> Result<OriginSession, CoordinatorError> {
+        self.install_session_with_hooks(
+            peer,
+            negotiated,
+            handle,
+            pending,
+            RecoveryContext::<(), ()> {
+                owner: None,
+                admission: Arc::new(()),
+            },
+        )
+        .await
+    }
+
+    /// Install a session and deliver recovery settlements to retained waiters.
+    /// The runtime hooks are notifications, not an alternative admission path.
+    pub async fn install_session_with_hooks<
+        A: crate::RecoveryAccounting,
+        O: crate::RecoveryWaiters,
+    >(
+        &self,
+        peer: String,
+        negotiated: &NegotiatedSession,
+        handle: SessionHandle,
+        pending: PendingStatusQueries,
+        context: RecoveryContext<A, O>,
+    ) -> Result<OriginSession, CoordinatorError> {
+        let lane = self.peer_lane(&peer)?;
+        let guard = self.peer_guard(&lane).await?;
+        let generation = lane
+            .generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                old.checked_add(1)
+            })
+            .map_err(|_| CoordinatorError::LaneUnavailable)?
+            + 1;
+        let supported = negotiated.peer_supports_effects();
+        let permit = RecoveryPermit::with_guard(guard, Arc::clone(&self.work));
+        let stability =
+            feature_stability(&self.work, Arc::clone(&self.store), peer.clone(), supported).await;
+        if matches!(stability, Err(CoordinatorError::FeatureDowngrade)) {
+            self.work
+                .run_origin_task(async move {
+                    let _permit = permit;
+                    if !matches!(
+                        timeout(QUEUE_TIMEOUT, handle.bye("fed_feature_downgrade")).await,
+                        Ok(Ok(()))
+                    ) {
+                        handle.fence();
+                    }
+                })
+                .await?;
+            return Err(CoordinatorError::FeatureDowngrade);
+        }
+        stability?;
+        let peer = PeerEpoch {
+            fingerprint: peer,
+            incarnation: negotiated.peer_incarnation.clone(),
+            ledger_epoch: negotiated.peer_ledger_epoch.clone(),
+        };
+        if supported {
+            let result = tokio::select! {
+                biased;
+                () = self.work.stopping() => return Err(CoordinatorError::Stopped),
+                result = reconcile_peer(
+                    Arc::clone(&self.store),
+                    peer.fingerprint.clone(),
+                    peer.ledger_epoch.clone(),
+                    handle.clone(),
+                    pending,
+                    context,
+                    &permit,
+                ) => result,
+            };
+            if result != ReconcileResult::Complete {
+                return Err(CoordinatorError::Recovery(result));
+            }
+        }
+        if handle.is_closed() {
+            return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
+        }
+        Ok(OriginSession {
+            handle,
+            peer,
+            effects: supported,
+            generation,
+            lane,
+            work: Arc::clone(&self.work),
+        })
+    }
+
+    /// Acquire the peer's mutation lane and record one intent before any write.
+    /// An unresolved older intent requires recovery, never replay.
+    pub async fn begin_mutation(
+        &self,
+        session: &OriginSession,
+        module: String,
+        name: String,
+    ) -> Result<OriginMutation<S>, CoordinatorError> {
+        if !session.effects {
+            return Err(CoordinatorError::EffectsUnsupported);
+        }
+        self.check_session_owner(session)?;
+        let guard = Arc::new(self.peer_guard(&session.lane).await?);
+        if session.generation != session.lane.generation.load(Ordering::Acquire) {
+            return Err(CoordinatorError::SessionReplaced);
+        }
+        if session.handle.is_closed() {
+            return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
+        }
+        let peer = session.peer.clone();
+        let held = Arc::clone(&guard);
+        let store = Arc::clone(&self.store);
+        let effect = self
+            .work
+            .blocking(move || {
+                let _held = held;
+                if store.has_unsettled(&peer.fingerprint)? {
+                    return Err(CoordinatorError::RecoveryRequired);
+                }
+                if store.is_epoch_poisoned(&peer.fingerprint, &peer.ledger_epoch)? {
+                    return Err(CoordinatorError::PoisonedEpoch);
+                }
+                let effect = EffectRef {
+                    incarnation: store.local_identity()?.incarnation,
+                    seq: store.next_sequence()?,
+                };
+                store.record_intent(&peer, &effect, &module, &name)?;
+                Ok(effect)
+            })
+            .await??;
+        Ok(OriginMutation {
+            store: Arc::clone(&self.store),
+            work: Arc::clone(&self.work),
+            guard,
+            effect,
+            handle: session.handle.clone(),
+            phase: MutationPhase::Unwritten,
+        })
+    }
+
+    /// Queue an origin frame that carries no mutation, independently of the
+    /// mutation lane. An incumbent can carry pure calls while its successor is
+    /// asking about old writes, until the incumbent's transport is closed.
+    pub async fn send_pure(
+        &self,
+        session: &OriginSession,
+        frame: OutboundFrame,
+    ) -> Result<(), CoordinatorError> {
+        self.check_session_owner(session)?;
+        self.work
+            .run_origin_task(send(session.handle.clone(), frame))
+            .await?
+    }
+
+    /// Read the persisted watermark only if the destination's live epoch permits it.
+    pub async fn confirmed_watermark(
+        &self,
+        peer: PeerEpoch,
+    ) -> Result<Option<EffectRef>, CoordinatorError> {
+        self.store_call(move |store| {
+            crate::read_epoch_watermark(store, &peer.fingerprint, &peer.ledger_epoch)
+        })
+        .await
+    }
+
+    fn check_session_owner(&self, session: &OriginSession) -> Result<(), CoordinatorError> {
+        if Arc::ptr_eq(&self.work, &session.work) {
+            Ok(())
+        } else {
+            Err(CoordinatorError::SessionReplaced)
+        }
+    }
+
+    fn peer_lane(&self, peer: &str) -> Result<Arc<PeerLane>, CoordinatorError> {
+        let lane = {
+            let mut lanes = self
+                .lanes
+                .lock()
+                .map_err(|_| CoordinatorError::LaneUnavailable)?;
+            if let Some(lane) = lanes.get(peer) {
+                Arc::clone(lane)
+            } else {
+                // Detached store work can still own the mutex after its session
+                // future drops, so keep that lane until both references are idle.
+                lanes.retain(|_, lane| {
+                    Arc::strong_count(lane) > 1 || Arc::strong_count(&lane.mutex) > 1
+                });
+                let lane = Arc::new(PeerLane::default());
+                lanes.insert(peer.to_owned(), Arc::clone(&lane));
+                lane
+            }
+        };
+        Ok(lane)
+    }
+
+    async fn peer_guard(&self, lane: &PeerLane) -> Result<OwnedMutexGuard<()>, CoordinatorError> {
+        tokio::select! {
+            biased;
+            () = self.work.stopping() => Err(CoordinatorError::Stopped),
+            guard = Arc::clone(&lane.mutex).lock_owned() => Ok(guard),
+        }
+    }
+}
+
+impl<S> Drop for ClientCoordinator<S> {
+    fn drop(&mut self) {
+        self.work.stop();
+    }
+}
+
+#[derive(PartialEq)]
+enum MutationPhase {
+    Unwritten,
+    NeverWritten,
+    MayHaveWritten,
+    Queued,
+}
+
+/// One durably logged mutation and its exclusive slot in the peer's lane.
+/// Dropping an unsettled mutation leaves the row for recovery; a new mutation
+/// cannot overtake it even on a different session.
+pub struct OriginMutation<S> {
+    store: Arc<S>,
+    work: Arc<Work>,
+    guard: Arc<OwnedMutexGuard<()>>,
+    effect: EffectRef,
+    handle: SessionHandle,
+    phase: MutationPhase,
+}
+
+impl<S: ClientStore> OriginMutation<S> {
+    /// The durable effect identifier to put in the call frame.
+    pub fn effect(&self) -> &EffectRef {
+        &self.effect
+    }
+
+    /// Queue the call once on the session used to log the intent. The supplied
+    /// frame must encode this mutation's [`Self::effect`].
+    pub async fn send(&mut self, frame: OutboundFrame) -> Result<(), CoordinatorError> {
+        if self.phase != MutationPhase::Unwritten {
+            return Err(CoordinatorError::InvalidMutationState);
+        }
+        self.phase = MutationPhase::MayHaveWritten;
+        let guard = Arc::clone(&self.guard);
+        let handle = self.handle.clone();
+        let write = self
+            .work
+            .run_origin_task(async move {
+                let _guard = guard;
+                send(handle, frame).await
+            })
+            .await?;
+        self.phase = if write.is_ok() {
+            MutationPhase::Queued
+        } else {
+            MutationPhase::NeverWritten
+        };
+        write
+    }
+
+    /// Settle by local never-written proof; this does not consult the peer epoch.
+    pub async fn settle_never_written(self) -> Result<(), CoordinatorError> {
+        if !matches!(
+            self.phase,
+            MutationPhase::Unwritten | MutationPhase::NeverWritten
+        ) {
+            return Err(CoordinatorError::InvalidMutationState);
+        }
+        self.settle(move |store, effect| {
+            store
+                .settle_without_outcome(effect, UnrecordedSettlement::NotSent)
+                .map(|transition| (transition, ()))
+        })
+        .await
+    }
+
+    /// Durably settle a terminal from the authenticated session for this effect
+    /// and return the same kind, binary flag, and bytes after acknowledgment.
+    pub async fn settle_live(
+        self,
+        terminal: Terminal,
+        body_omitted: bool,
+    ) -> Result<Terminal, CoordinatorError> {
+        if self.phase != MutationPhase::Queued {
+            return Err(CoordinatorError::InvalidMutationState);
+        }
+        if let Some((code, message)) =
+            nonsettling_terminal(terminal.kind, &terminal.body, body_omitted)
+        {
+            return Err(CoordinatorError::NonSettling { code, message });
+        }
+        let disposition =
+            ledgered_terminal_disposition(&self.effect, terminal.kind, &terminal.body);
+        self.settle(move |store, effect| {
+            let transition = match disposition {
+                LedgeredTerminalDisposition::Recorded => {
+                    store.settle_recorded(effect, terminal.kind, &terminal.body, terminal.binary)
+                }
+                LedgeredTerminalDisposition::NotSent => {
+                    store.settle_without_outcome(effect, UnrecordedSettlement::NotSent)
+                }
+                LedgeredTerminalDisposition::Ambiguous => {
+                    store.settle_without_outcome(effect, UnrecordedSettlement::Ambiguous)
+                }
+            }?;
+            Ok((transition, terminal))
+        })
+        .await
+    }
+
+    async fn settle<T, F>(self, settle: F) -> Result<T, CoordinatorError>
+    where
+        F: FnOnce(&S, &EffectRef) -> Result<(SettlementTransition, T), StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let Self {
+            store,
+            work,
+            guard,
+            effect,
+            ..
+        } = self;
+        let (transition, output) = work
+            .blocking(move || {
+                let _guard = guard;
+                settle(&store, &effect)
+            })
+            .await??;
+        match transition {
+            SettlementTransition::Applied | SettlementTransition::AlreadyTerminal => Ok(output),
+            SettlementTransition::Conflict => Err(CoordinatorError::SettlementConflict),
+        }
+    }
+}
+
+async fn send(handle: SessionHandle, frame: OutboundFrame) -> Result<(), CoordinatorError> {
+    timeout(QUEUE_TIMEOUT, handle.send(frame))
+        .await
+        .map_err(|_| CoordinatorError::WriteTimedOut)?
+        .map_err(CoordinatorError::Send)
+}

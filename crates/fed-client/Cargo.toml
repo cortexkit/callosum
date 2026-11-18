@@ -10,4 +10,12 @@ description = "Client-side federation for devices that dial peers without servin
 
 [dependencies]
 fed-core = { path = "../fed-core" }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
+tracing = "0.1"
+
+[features]
+# Lets the SQLite-backed integration tests observe recovery's pacing without changing it.
+test-probes = []

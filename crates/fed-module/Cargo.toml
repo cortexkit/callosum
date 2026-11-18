@@ -38,6 +38,7 @@ default = []
 fault-hooks = ["dep:tracing-subscriber"]
 
 [dependencies]
+cortexkit-fed-client = { path = "../fed-client" }
 fed-core = { path = "../fed-core" }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
@@ -115,6 +116,7 @@ netlink-packet-route = "0.17.1"
 # A dev-dependency on this package is how a test build turns on one of its
 # features; the normal (release) build graph never sees it.
 fed-module = { path = ".", features = ["fault-hooks"] }
+cortexkit-fed-client = { path = "../fed-client", features = ["test-probes"] }
 snow = { workspace = true }
 rusqlite = { workspace = true, features = ["hooks"] }
 cortexkit-test-support = "0.1.1"

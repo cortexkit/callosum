@@ -99,7 +99,8 @@ pub mod rdv_control;
 pub mod rdv_relay;
 pub mod rdv_renew;
 pub mod reachability;
-pub mod recovery;
+#[cfg(test)]
+mod recovery;
 pub mod reexport;
 pub mod remote_providers;
 pub mod roster;
@@ -170,7 +171,16 @@ mod logger_name_tests {
             include_str!("reachability.rs"),
             "reachability",
         ),
-        ("recovery.rs", include_str!("recovery.rs"), "recovery"),
+        (
+            "fed-client/recovery.rs",
+            include_str!("../../fed-client/src/recovery.rs"),
+            "recovery",
+        ),
+        (
+            "fed-client/terminal.rs",
+            include_str!("../../fed-client/src/terminal.rs"),
+            "recovery",
+        ),
         ("reexport.rs", include_str!("reexport.rs"), "reexport"),
         ("runtime.rs", crate::runtime::SOURCE, "runtime"),
         ("store.rs", crate::store::SOURCE, "store"),

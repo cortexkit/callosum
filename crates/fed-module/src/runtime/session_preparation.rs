@@ -398,14 +398,14 @@ impl SessionPreparation {
             }
         }
         let peer_fp = peer.public_key.fingerprint();
-        let store = Arc::clone(&self.shared.store);
-        let unsettled = run_blocking("send-log feature-stability read", move || {
-            store.send_log_has_unsettled_for_peer(&peer_fp)
-        })
+        match cortexkit_fed_client::check_feature_stability(
+            Arc::clone(&self.shared.store),
+            peer_fp,
+            negotiated.peer_supports_effects(),
+        )
         .await
-        .ok()?;
-        match unsettled {
-            Ok(true) if !negotiated.peer_supports_effects() => {
+        {
+            Err(cortexkit_fed_client::CoordinatorError::FeatureDowngrade) => {
                 tracing::warn!(target: "runtime",
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
                     peer.name
@@ -422,7 +422,7 @@ impl SessionPreparation {
                 );
                 return None;
             }
-            Ok(_) => {}
+            Ok(()) => {}
             Err(e) => {
                 tracing::error!(target: "runtime", "send-log feature-stability check failed: {e}");
                 return None;
