@@ -50,6 +50,10 @@ const ALLOWED: &[(&str, &str)] = &[
     // Removal: both delete the row's facts with the row.
     ("pairing_cli.rs", "rdv_cli_retire_roster_entry"),
     ("roster.rs", "roster_delete"),
+    // Account removal copies the removed computer's pairing-bound id into the
+    // device-removed event's outbox row in the same transaction, so the event
+    // still names it after the roster row is gone.
+    ("rendezvous.rs", "insert_tombstone_tx"),
     // Trust export, import and validation: the column spec, exporting a
     // backup older than the column, and the per-document duplicate check.
     ("store.rs", "TRUST_TABLES"),
@@ -68,6 +72,18 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "store_device_class_tests.rs",
         "upgrade_rewrites_a_stored_mac_class_as_computer",
+    ),
+    // Tests that seed a bound machine id with raw SQL to check that the
+    // device-removed event and the remote-provider list carry it. Their files
+    // are included from `#[cfg(test)]` modules this per-file scan cannot see.
+    (
+        "tests.rs",
+        "device_removed_outbox_preserves_pairing_box_id_and_publishes_optional_member",
+    ),
+    ("tests.rs", "device_removed_event_vectors_match_production"),
+    (
+        "remote_providers_tests.rs",
+        "remote_providers_runtime_filters_classes_trust_and_bound_id",
     ),
 ];
 
