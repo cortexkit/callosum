@@ -90,6 +90,8 @@ struct FedRig {
     serving: DaemonRig,
     origin: DaemonRig,
     serving_fp: String,
+    #[cfg(unix)]
+    origin_pub: String,
     stub_events: PathBuf,
     keys_dir: PathBuf,
 }
@@ -139,10 +141,42 @@ async fn start_fed_rig() -> FedRig {
 }
 
 async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
-    start_fed_rig_with_grace(claims, 90_000).await
+    start_fed_rig_with_grace(claims, 90_000, false).await
 }
 
-async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedRig {
+fn seed_machine_pairing(
+    rig: &Path,
+    store: &Path,
+    local_id: &subc_protocol::MachineId,
+    peer: fed_core::identity::PublicKey,
+    peer_id: &subc_protocol::MachineId,
+) {
+    use fed_module::store::{
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
+        RdvPairingConfirmationOutcome,
+    };
+    std::fs::write(
+        rig.join("data/cortexkit/machine-id"),
+        format!("{}\n", local_id.as_str()),
+    )
+    .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    rdv_cli_begin_pairing_ceremony_for_machine(store, peer, now_ms + 60_000, Some(peer_id))
+        .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_machine(store, peer, Some(peer_id)).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+}
+
+async fn start_fed_rig_with_grace(
+    claims: bool,
+    reconnect_grace_ms: u64,
+    bind_machine_ids: bool,
+) -> FedRig {
     let subc_core = ckdev_subc();
     let stub = ckdev_binary(build_subc_binary("fake-aft-stub"));
     let fed_module = ckdev_callosum();
@@ -165,6 +199,33 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
     let origin_key = keys_dir.join("origin.key");
     let (serving_pub, serving_fp) = fed_init(&serving_key);
     let (origin_pub, _origin_fp) = fed_init(&origin_key);
+    let serving_rig = unique_temp_dir("fed-e2e-serving");
+    let origin_rig = unique_temp_dir("fed-e2e-origin");
+    let origin_peer = fed_core::identity::PublicKey::from_hex(&origin_pub).unwrap();
+    let serving_peer = fed_core::identity::PublicKey::from_hex(&serving_pub).unwrap();
+    let serving_store = crate::common::seed_computer_roster(&serving_rig, origin_peer);
+    let origin_store = crate::common::seed_computer_roster(&origin_rig, serving_peer);
+    if bind_machine_ids {
+        // Start both daemons with the ids already bound, so the test does not
+        // replace either pairing while its scopes and routes are live.
+        let new_id =
+            || subc_protocol::MachineId::parse(&uuid::Uuid::new_v4().simple().to_string()).unwrap();
+        let (serving_id, origin_id) = (new_id(), new_id());
+        seed_machine_pairing(
+            &serving_rig,
+            &serving_store,
+            &serving_id,
+            origin_peer,
+            &origin_id,
+        );
+        seed_machine_pairing(
+            &origin_rig,
+            &origin_store,
+            &origin_id,
+            serving_peer,
+            &serving_id,
+        );
+    }
 
     let stub_events = keys_dir.join("stub-events.jsonl");
 
@@ -203,9 +264,10 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
     // SERVING daemon: stub + fed-module, with managed storage (the descriptor
     // arrives via the real HELLO_ACK path — broker guidance) and the P2
     // `fed:` prefix reservation owned by the federation module.
-    let serving = crate::common::start_daemon_with_computer_peer(
+    let serving = crate::common::start_daemon_in(
         &subc_core,
-        "fed-e2e-serving",
+        serving_rig,
+        None,
         scope_test_config(
             json!({
                 "version": 1,
@@ -233,7 +295,6 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
             false,
         ),
         SETUP_TIMEOUT,
-        &origin_pub,
     )
     .await;
     let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
@@ -279,9 +340,10 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
     .unwrap();
 
     // ORIGIN daemon: fed-module only.
-    let origin = crate::common::start_daemon_with_computer_peer(
+    let origin = crate::common::start_daemon_in(
         &subc_core,
-        "fed-e2e-origin",
+        origin_rig,
+        None,
         scope_test_config(
             json!({
                 "version": 1,
@@ -300,7 +362,6 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
             true,
         ),
         SETUP_TIMEOUT,
-        &serving_pub,
     )
     .await;
 
@@ -308,6 +369,8 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
         serving,
         origin,
         serving_fp,
+        #[cfg(unix)]
+        origin_pub,
         stub_events,
         keys_dir,
     }
@@ -568,7 +631,7 @@ fn stored_machine_ids(root: &Path) -> Vec<Option<String>> {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn partition_retains_the_computer_reexport_as_away() {
-    let mut rig = start_fed_rig_with_grace(false, 1_000).await;
+    let mut rig = start_fed_rig_with_grace(false, 1_000, false).await;
     let fed_id = format!("fed:{}:stub", rig.serving_fp);
 
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
@@ -939,12 +1002,54 @@ async fn scripted_origin_store_recreation_remigrates_peer() {
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
-async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() {
+async fn call_origin_and_claims_cross_two_daemons_in_provider_scope_stamps() {
     use subc_protocol::{
         scope::{ScopeKind, ScopeStamp},
-        Flags, Priority,
+        Flags, MachineId, Principal, Priority,
     };
-    let rig = start_fed_rig_with_claims(true).await;
+    let rig = start_fed_rig_with_grace(true, 90_000, true).await;
+    async fn supports_origin(daemon: &DaemonRig) -> bool {
+        let result = EndingProbe::connect(daemon)
+            .await
+            .rpc(json!({"op":"server.describe"}))
+            .await;
+        let caps = result["capabilities"]
+            .as_array()
+            .expect("daemon capabilities");
+        assert!(caps.iter().any(|cap| cap == "scope-federated/v1"));
+        caps.iter().any(|cap| cap == "scope-federated/v2")
+    }
+    let v2 = supports_origin(&rig.origin).await;
+    assert_eq!(
+        supports_origin(&rig.serving).await,
+        v2,
+        "rigs use the same daemon build"
+    );
+    println!(
+        "two-daemon call origin: {}",
+        if v2 { "v2 stamps" } else { "v1 compatibility" }
+    );
+    let origin_key = fed_core::identity::PublicKey::from_hex(&rig.origin_pub).unwrap();
+    let machine =
+        std::fs::read_to_string(rig.origin.rig.join("data/cortexkit/machine-id")).unwrap();
+    let machine_id = MachineId::parse(machine.trim()).unwrap();
+    let store = super::federated_scopes::locate_store(&rig.serving.rig.join("data")).unwrap();
+    let reference = super::federated_scopes::scope_ref_for(origin_key, &store);
+    let (observer, observer_task) =
+        super::federated_scopes::observer_at(&rig.serving.connection_file).await;
+    let expected_box = v2.then_some(machine_id.as_str());
+    let base = super::federated_scopes::wait_scope(&observer, &reference, |stamp| {
+        stamp
+            .attributes
+            .federated
+            .as_ref()
+            .unwrap()
+            .peer_box_id
+            .as_deref()
+            == expected_box
+    })
+    .await;
+    observer_task.abort();
     let deadline = Instant::now() + SETUP_TIMEOUT;
     while !rig.keys_dir.join("claim-journal/head-ready").exists() {
         assert!(
@@ -962,6 +1067,37 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         SETUP_TIMEOUT,
     )
     .await;
+    for (daemon, peer) in [
+        (&rig.origin, rig.serving_fp.as_str()),
+        (&rig.serving, &origin_key.fingerprint()),
+    ] {
+        let prefix = format!("({}) settled features [", &peer[..8]);
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        loop {
+            let log = callosum_log(&daemon.rig.join("data"));
+            let mut seen = false;
+            for features in log.lines().filter_map(|line| {
+                line.split_once(&prefix)?
+                    .1
+                    .split_once(']')
+                    .map(|(features, _)| features)
+            }) {
+                seen = true;
+                assert_eq!(
+                    features
+                        .split(", ")
+                        .any(|feature| feature == "call-origin-v1"),
+                    v2,
+                    "settled features: {features}"
+                );
+            }
+            if seen {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no settled hello for {peer}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     wait_for_module(&mut consumer, "scope-origin", SETUP_TIMEOUT).await;
     let route = route_open(&mut consumer, "scope-origin", 91_000, SETUP_TIMEOUT).await;
     async fn invoke(
@@ -969,7 +1105,7 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         route: (u16, u32),
         corr: u64,
         module: &str,
-        scoped: bool,
+        mode: &str,
     ) -> Value {
         let request = subc_protocol::frame::Frame::build(
             FrameType::Request,
@@ -978,7 +1114,7 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
             route.1,
             corr,
             serde_json::to_vec(
-                &json!({"name":"stamp","arguments":{"module":module,"scoped":scoped}}),
+                &json!({"name":"stamp","arguments":{"module":module,"scoped":mode == "head","run":mode == "run"}}),
             )
             .unwrap(),
         )
@@ -1001,8 +1137,6 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
             }
         }
     }
-    let observed = invoke(&mut consumer, route, 91_001, &fed_id, false).await;
-    let base: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
     assert_eq!(
         base.attributes.federated.as_ref().unwrap().peer_class,
         subc_protocol::scope::FederatedPeerClass::Computer
@@ -1017,7 +1151,24 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         .unwrap()
         .remote_claim
         .is_none());
-    let observed = invoke(&mut consumer, route, 91_002, &fed_id, true).await;
+    let observed = invoke(&mut consumer, route, 91_001, &fed_id, "unscoped").await;
+    let unscoped: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
+    let principal = Principal::Reserved {
+        module_id: "scope-origin".into(),
+    };
+    let facts = unscoped.attributes.federated.as_ref().unwrap();
+    if v2 {
+        assert_eq!(unscoped.parent.as_ref().unwrap().scope_ref, base.scope_ref);
+    } else {
+        assert!(unscoped.parent.is_none());
+        assert_eq!(unscoped.scope_ref, base.scope_ref);
+    }
+    assert!(facts.remote_claim.is_none());
+    assert!(facts.project.is_none());
+    assert_eq!(facts.origin_principal.as_ref(), v2.then_some(&principal));
+    assert_eq!(facts.peer_box_id.as_deref(), expected_box);
+
+    let observed = invoke(&mut consumer, route, 91_002, &fed_id, "head").await;
     let claimed: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
     assert_eq!(claimed.kind, ScopeKind::Federated);
     assert!(!claimed.owner_authorized);
@@ -1027,20 +1178,34 @@ async fn claims_head_scope_crosses_two_daemons_and_claimless_caller_uses_base() 
         base.scope_epoch
     );
     assert_ne!(claimed.scope_ref, base.scope_ref);
+    let facts = claimed.attributes.federated.as_ref().unwrap();
+    assert_eq!(facts.origin_principal.as_ref(), v2.then_some(&principal));
+    assert_eq!(facts.peer_box_id.as_deref(), expected_box);
+    assert!(facts.project.is_none());
     assert_eq!(
-        serde_json::to_value(
-            claimed
-                .attributes
-                .federated
-                .as_ref()
-                .unwrap()
-                .remote_claim
-                .as_ref()
-                .unwrap()
-        )
-        .unwrap(),
+        serde_json::to_value(&facts.remote_claim).unwrap(),
         json!({"kind":"agent","agent_id":"sage"})
     );
+
+    if v2 {
+        let observed = invoke(&mut consumer, route, 91_003, &fed_id, "run").await;
+        let run: ScopeStamp = serde_json::from_value(observed["scope"].clone()).unwrap();
+        let facts = run.attributes.federated.as_ref().unwrap();
+        assert_eq!(run.parent.as_ref().unwrap().scope_ref, base.scope_ref);
+        assert!(run.workdir.is_none(), "sender's workdir must not cross");
+        assert_eq!(facts.origin_principal, Some(principal));
+        assert_eq!(facts.peer_box_id.as_deref(), expected_box);
+        assert_eq!(
+            serde_json::to_value(&facts.project).unwrap(),
+            json!({
+                "project_id":"fixture-project", "root_key":{"kind":"remote", "key":"fixtures/scope"}
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&facts.remote_claim).unwrap(),
+            json!({"kind":"run","agent_id":"sage","run_id":"run-1"})
+        );
+    }
 }
 
 #[cfg(unix)]

@@ -149,6 +149,21 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/call-origin-v1/README.md": {
+        "sha256": "8d2bc117e78ed96cbfeb3437b64dd5eaba3fef6f766f22b65cadc0b02654af08",
+        "source_repo": "callosum (call-origin-v1 vectors)",
+        "source_path": "test-vectors/call-origin-v1/README.md",
+    },
+    "test-vectors/call-origin-v1/SHA256SUMS": {
+        "sha256": "527ed7145376414c73add3c20a3d4d6b5d99d30988c2caa7fec6c1eab2783216",
+        "source_repo": "callosum (call-origin-v1 vectors)",
+        "source_path": "test-vectors/call-origin-v1/SHA256SUMS",
+    },
+    "test-vectors/call-origin-v1/calls.jsonl": {
+        "sha256": "87ff9c767604864cc6bdd7183df320fe4bd9cfa1b5858381790d2351f0ada67b",
+        "source_repo": "callosum (production-generated call-origin-v1 vectors)",
+        "source_path": "crates/fed-module/src/claims.rs:call_origin_vectors_match_production_builders",
+    },
     "test-vectors/remote-pairing-v1/README.md": {
         "sha256": "24b4ab95b149c7913470c1606fbdc34046350528baade237801135bff784e03b",
         "source_repo": "callosum (remote-pairing-v1 vectors)",

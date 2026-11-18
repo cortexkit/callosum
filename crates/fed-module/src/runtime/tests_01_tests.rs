@@ -888,6 +888,7 @@
                         peer_ledger_epoch: "probe".into(),
                         peer_effects_v1: true,
                         peer_on_behalf_v1: false,
+                        peer_call_origin_v1: false,
                         peer_deferred_v1: false,
                         session_generation: 1,
                         peer_max_body: 1024,
@@ -1279,6 +1280,7 @@
                     header_json: frame.header_json.clone(),
                     body: frame.body.clone(),
                 },
+                None,
                 Duration::from_secs(10),
                 Some(&sent_stamp),
             )
@@ -1310,7 +1312,7 @@
         {
             let send =
                 link.session
-                    .send_stamped(frame, Duration::from_secs(10), Some(&unsent_stamp));
+                    .send_stamped(frame, None, Duration::from_secs(10), Some(&unsent_stamp));
             tokio::pin!(send);
             assert!(futures_util::poll!(send.as_mut()).is_pending());
             assert!(
@@ -1707,6 +1709,7 @@
                 peer_ledger_epoch: "probe".into(),
                 peer_effects_v1: true,
                 peer_on_behalf_v1: false,
+                peer_call_origin_v1: false,
                 peer_deferred_v1: false,
                 session_generation: 1,
                 peer_max_body: 1024,

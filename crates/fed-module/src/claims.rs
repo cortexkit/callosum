@@ -1,11 +1,167 @@
 //! Daemon-derived origin claims and admission-time validation of peer claims.
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_protocol::{
-    scope::{RemoteClaim, ScopeKind, ScopeStamp},
+    scope::{FederatedProject, RemoteClaim, ScopeKind, ScopeStamp},
     Principal,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(crate) principal: Principal,
+    pub(crate) project: Option<FederatedProject>,
+}
+
+impl Origin {
+    pub(crate) fn derive(
+        principal: Option<&Principal>,
+        scope: Option<&ScopeStamp>,
+    ) -> Option<Self> {
+        let principal = principal?;
+        if !matches!(principal, Principal::Direct | Principal::Reserved { .. }) {
+            return None;
+        }
+        let project = scope.and_then(|scope| {
+            Some(FederatedProject::new(
+                scope.project_id.as_ref()?,
+                scope.root_key.clone()?,
+            ))
+        });
+        Some(Self {
+            principal: principal.clone(),
+            project,
+        })
+    }
+
+    pub(crate) fn parse(value: &Value) -> Result<Self, String> {
+        if !value.is_object()
+            || value.get("project").is_some_and(|project| {
+                !project.is_object() || !project.get("root_key").is_some_and(Value::is_object)
+            })
+        {
+            return Err("origin, project and root_key must be objects".into());
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireOrigin {
+            principal: String,
+            project: Option<FederatedProject>,
+        }
+        let wire: WireOrigin = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+        let principal = if wire.principal == "direct" {
+            Principal::Direct
+        } else if let Some(module_id) = wire.principal.strip_prefix("reserved:") {
+            subc_protocol::manifest::validate_module_id(module_id).map_err(|e| e.to_string())?;
+            Principal::Reserved {
+                module_id: module_id.into(),
+            }
+        } else {
+            return Err("invalid origin principal".into());
+        };
+        if let Some(project) = &wire.project {
+            project.validate()?;
+        }
+        Ok(Self {
+            principal,
+            project: wire.project,
+        })
+    }
+
+    pub(crate) fn wire(&self) -> Value {
+        let principal = match &self.principal {
+            Principal::Direct => "direct".into(),
+            Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+            _ => unreachable!("origin principal is verified"),
+        };
+        let mut value = json!({"principal": principal});
+        if let Some(project) = &self.project {
+            value["project"] = json!(project);
+        }
+        value
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Attribution {
+    pub(crate) claim: Option<Claim>,
+    pub(crate) origin: Option<Origin>,
+}
+
+impl Attribution {
+    pub(crate) fn call_header(&self, header: &[u8], on_behalf: bool, call_origin: bool) -> Vec<u8> {
+        let call_origin = on_behalf && call_origin;
+        let claim = self.claim.as_ref().filter(|_| on_behalf).map(|claim| {
+            let mut wire = claim.wire();
+            if !call_origin {
+                strip_call_origin_members(&mut wire);
+            }
+            wire
+        });
+        let header = fed_core::session::call_header_with_claim(header, claim.as_ref());
+        if let Some(origin) = self.origin.as_ref().filter(|_| call_origin) {
+            fed_core::session::call_header_with_origin(&header, &origin.wire())
+        } else {
+            header
+        }
+    }
+}
+
+fn call_origin_claim_member(value: &Value) -> Option<&'static str> {
+    match value.get("kind").and_then(Value::as_str) {
+        Some("run") => Some("run_id"),
+        Some("flow") => Some("agent_id"),
+        _ => None,
+    }
+}
+
+fn strip_call_origin_members(value: &mut Value) {
+    if let Some(member) = call_origin_claim_member(value) {
+        value.as_object_mut().expect("claim object").remove(member);
+    }
+}
+
+pub(crate) fn validate_call_origin(
+    supported: bool,
+    claim: Option<&Value>,
+    origin: Option<&Value>,
+) -> Result<Option<Origin>, String> {
+    if !supported
+        && (origin.is_some()
+            || claim.is_some_and(|value| {
+                call_origin_claim_member(value).is_some_and(|member| value.get(member).is_some())
+            }))
+    {
+        return Err("call origin facts without call-origin-v1".into());
+    }
+    origin.map(Origin::parse).transpose()
+}
+
+/// Keep legacy ledger metadata byte-compatible. An array cannot be mistaken for
+/// even a malformed wire claim, since `on_behalf_of` must be an object.
+pub(crate) fn replay_identity(claim: Option<Value>, origin: Option<&Value>) -> Option<Value> {
+    let claim = identity(&claim);
+    match origin {
+        Some(origin) => Some(json!([claim, origin])),
+        None => claim,
+    }
+}
+
+pub(crate) fn canonical_replay_identity(value: &Value) -> Result<Value, String> {
+    match value.as_array().map(Vec::as_slice) {
+        Some([claim, origin]) => {
+            let origin = Origin::parse(origin)?.wire();
+            let claim = if claim.is_null() {
+                Value::Null
+            } else {
+                Claim::parse(claim)?.canonical_value()
+            };
+            Ok(json!([claim, origin]))
+        }
+        _ => Ok(Claim::parse(value)?.canonical_value()),
+    }
+}
 
 /// Names are deliberately absent from equality, ledger metadata and scope keys.
 pub(crate) fn identity(claim: &Option<Value>) -> Option<Value> {
@@ -42,6 +198,11 @@ impl Claim {
             .is_some_and(|value| !value.is_string())
         {
             return Err("worker on_behalf_of must be an opaque token".into());
+        }
+        if let Some(member) = call_origin_claim_member(value) {
+            if value.get(member).is_some_and(|value| !value.is_string()) {
+                return Err(format!("{member} must be an opaque token"));
+            }
         }
         let remote: RemoteClaim = serde_json::from_value(without_display_names(value))
             .map_err(|error| error.to_string())?;
@@ -96,6 +257,12 @@ impl Claim {
         serde_json::to_value(&self.remote).expect("claim identity serializes")
     }
 
+    pub(crate) fn legacy_identity(&self) -> Value {
+        let mut value = self.canonical_value();
+        strip_call_origin_members(&mut value);
+        value
+    }
+
     pub(crate) fn wire(&self) -> Value {
         serde_json::to_value(self.remote_claim()).expect("wire claim serializes")
     }
@@ -146,13 +313,18 @@ pub(crate) fn derive(scope: Option<&ScopeStamp>) -> Result<Option<Claim>, String
     let attributes = &scope.attributes;
     let missing = || "authorized scope cannot be represented as a federation claim".to_string();
     let remote = if let Some(flow) = &attributes.flow_id {
-        RemoteClaim::flow(
+        let remote = RemoteClaim::flow(
             flow,
             attributes.flow_version.ok_or_else(missing)?,
             attributes.flow_install_id.as_ref().ok_or_else(missing)?,
             attributes.flow_code_hash.as_ref().ok_or_else(missing)?,
-        )
-    } else if attributes.run_id.is_some() {
+        );
+        if let Some(agent_id) = &attributes.agent_id {
+            remote.with_flow_agent(agent_id)
+        } else {
+            remote
+        }
+    } else if let Some(run_id) = &attributes.run_id {
         RemoteClaim::run(
             attributes
                 .agent_id
@@ -160,6 +332,7 @@ pub(crate) fn derive(scope: Option<&ScopeStamp>) -> Result<Option<Claim>, String
                 .or(attributes.on_behalf_of_agent.as_ref())
                 .ok_or_else(missing)?,
         )
+        .with_run_id(run_id)
     } else if scope.kind == ScopeKind::Worker {
         let Principal::Reserved { module_id } = &scope.owner else {
             return Err(missing());
@@ -274,8 +447,17 @@ mod tests {
         assert_eq!(
             derive(Some(&flow)).unwrap().unwrap().wire(),
             json!({"kind":"flow","flow_id":"digest",
-            "flow_version":3,"flow_install_id":"install","flow_code_hash":"a".repeat(64)})
+            "flow_version":3,"flow_install_id":"install","flow_code_hash":"a".repeat(64),"agent_id":"sage"})
         );
+        let global = flow
+            .clone()
+            .with_attributes(flow.attributes.clone().with_agent_id(None));
+        assert!(derive(Some(&global))
+            .unwrap()
+            .unwrap()
+            .wire()
+            .get("agent_id")
+            .is_none());
         for attributes in [
             flow.attributes.clone().with_flow_version(None),
             flow.attributes.clone().with_flow_install_id(None),
@@ -291,7 +473,7 @@ mod tests {
         );
         assert_eq!(
             derive(Some(&run)).unwrap().unwrap().wire(),
-            json!({"kind":"run","agent_id":"sage"})
+            json!({"kind":"run","agent_id":"sage","run_id":"run"})
         );
         assert!(derive(Some(&run.clone().with_attributes(
             ScopeAttributes::new().with_run_id(Some("run".into()))
@@ -308,6 +490,229 @@ mod tests {
             ScopeAttributes::new().with_on_behalf_of_agent(Some("sage".into()))
         )))
         .is_err());
+    }
+
+    #[test]
+    fn call_origin_uses_route_principal_and_a_complete_project_pair_only() {
+        use subc_protocol::scope::{RootKey, RootKeyKind};
+        let root = RootKey::new(RootKeyKind::Remote, "team/repo");
+        let scope = stamp(ScopeKind::Head).with_workdir(Some("/sender-only/path".into()));
+        let project_only = scope.clone().with_project_id(Some("project-1".into()));
+        let root_only = scope.clone().with_root_key(Some(root.clone()));
+        let whole = project_only.clone().with_root_key(Some(root));
+        assert!(Origin::derive(None, Some(&whole)).is_none());
+        assert!(Origin::derive(Some(&Principal::Unverified), Some(&whole)).is_none());
+        for stamp in [None, Some(&scope), Some(&project_only), Some(&root_only)] {
+            assert_eq!(
+                Origin::derive(Some(&Principal::Direct), stamp)
+                    .unwrap()
+                    .wire(),
+                json!({"principal":"direct"})
+            );
+        }
+        let caller = Principal::Reserved {
+            module_id: "route-opener".into(),
+        };
+        assert_eq!(
+            Origin::derive(Some(&caller), Some(&whole)).unwrap().wire(),
+            json!({
+                "principal":"reserved:route-opener",
+                "project":{"project_id":"project-1","root_key":{"kind":"remote","key":"team/repo"}}
+            })
+        );
+    }
+
+    #[test]
+    fn call_origin_vectors_match_production_builders() {
+        use fed_core::{
+            frame::{encode_frame, parse_header, CallSurface, FedHeader},
+            session::{call_header, call_header_with_claim, call_header_with_origin},
+        };
+        let run = json!({"kind":"run","agent_id":"sage","run_id":"run-1"});
+        let flow = json!({"kind":"flow","flow_id":"flow-1","flow_version":1,"flow_install_id":"install-1","flow_code_hash":"a".repeat(64),"agent_id":"sage"});
+        let direct = json!({"principal":"direct"});
+        let reserved = json!({"principal":"reserved:scope-origin","project":{"project_id":"project-1","root_key":{"kind":"label","key":"primary"}}});
+        let wire = call_header(
+            "00112233-4455-6677-8899-aabbccddeeff",
+            1,
+            "fixture-module",
+            Some(&CallSurface::Tool),
+            Some(false),
+            None,
+            30_000,
+        );
+        let body = br#"{"name":"stamp","arguments":{}}"#;
+        let mut rows = Vec::new();
+        let mut add = |name, header: Vec<u8>, negotiated, valid| {
+            let FedHeader::Call {
+                origin,
+                on_behalf_of,
+                ..
+            } = parse_header(&header).unwrap()
+            else {
+                panic!("expected call header")
+            };
+            let accepted = validate_call_origin(negotiated, on_behalf_of.as_ref(), origin.as_ref())
+                .is_ok()
+                && on_behalf_of
+                    .as_ref()
+                    .is_none_or(|claim| Claim::parse(claim).is_ok());
+            assert_eq!(accepted, valid, "{name}");
+            rows.push(json!({"name":name,"negotiated":negotiated,
+                "expected":if valid {"accepted"} else {"fed_bad_call"},
+                "header":serde_json::from_slice::<Value>(&header).unwrap(),"body":serde_json::from_slice::<Value>(body).unwrap(),
+                "frame_hex":hex::encode(encode_frame(&header,body).unwrap())}));
+        };
+        for (name, claim, origin, negotiated) in [
+            ("direct", None, Some(&direct), true),
+            ("reserved_project", None, Some(&reserved), true),
+            ("run_with_id", Some(&run), Some(&reserved), true),
+            ("flow_with_agent", Some(&flow), Some(&direct), true),
+            ("legacy_run", Some(&run), Some(&reserved), false),
+            ("legacy_flow", Some(&flow), Some(&direct), false),
+        ] {
+            let attribution = Attribution {
+                claim: claim.map(|claim| Claim::parse(claim).unwrap()),
+                origin: origin.map(|origin| Origin::parse(origin).unwrap()),
+            };
+            let header = attribution.call_header(&wire, true, negotiated);
+            if !negotiated {
+                let expected = attribution.claim.as_ref().unwrap().legacy_identity();
+                assert_eq!(header, call_header_with_claim(&wire, Some(&expected)));
+            }
+            add(name, header, negotiated, true);
+        }
+        for (name, origin, negotiated) in [
+            ("origin_without_feature", direct.clone(), false),
+            ("null_origin", Value::Null, true),
+            ("non_object_origin", json!(["direct"]), true),
+            (
+                "unknown_origin_member",
+                json!({"principal":"direct","path":"/local"}),
+                true,
+            ),
+            ("missing_principal", json!({}), true),
+            ("invalid_principal_type", json!({"principal":true}), true),
+            (
+                "unverified_principal",
+                json!({"principal":"unverified"}),
+                true,
+            ),
+            (
+                "invalid_module_id",
+                json!({"principal":"reserved:../module"}),
+                true,
+            ),
+            (
+                "null_project",
+                json!({"principal":"direct","project":null}),
+                true,
+            ),
+        ] {
+            add(
+                name,
+                call_header_with_origin(&wire, &origin),
+                negotiated,
+                false,
+            );
+        }
+        for (name, project) in [
+            ("non_object_project", json!("project")),
+            (
+                "missing_project_id",
+                json!({"root_key":{"kind":"remote","key":"team/repo"}}),
+            ),
+            (
+                "invalid_project_id",
+                json!({"project_id":"has space","root_key":{"kind":"remote","key":"team/repo"}}),
+            ),
+            ("missing_root_key", json!({"project_id":"project"})),
+            (
+                "non_object_root_key",
+                json!({"project_id":"project","root_key":"team/repo"}),
+            ),
+            (
+                "invalid_root_kind",
+                json!({"project_id":"project","root_key":{"kind":"future","key":"team/repo"}}),
+            ),
+            (
+                "invalid_root_key",
+                json!({"project_id":"project","root_key":{"kind":"remote","key":"x".repeat(129)}}),
+            ),
+            (
+                "unknown_project_member",
+                json!({"project_id":"project","root_key":{"kind":"remote","key":"team/repo"},"path":"/local"}),
+            ),
+            (
+                "unknown_root_member",
+                json!({"project_id":"project","root_key":{"kind":"remote","key":"team/repo","path":"/local"}}),
+            ),
+        ] {
+            add(
+                name,
+                call_header_with_origin(&wire, &json!({"principal":"direct","project":project})),
+                true,
+                false,
+            );
+        }
+        for (name, claim) in [
+            ("run_id_without_feature", &run),
+            ("flow_agent_without_feature", &flow),
+        ] {
+            add(
+                name,
+                call_header_with_claim(&wire, Some(claim)),
+                false,
+                false,
+            );
+        }
+        for (name, original, member, value) in [
+            ("invalid_run_id", &run, "run_id", json!("has space")),
+            ("null_run_id", &run, "run_id", Value::Null),
+            (
+                "invalid_flow_agent",
+                &flow,
+                "agent_id",
+                json!("x".repeat(257)),
+            ),
+            ("null_flow_agent", &flow, "agent_id", Value::Null),
+        ] {
+            let mut claim = original.clone();
+            claim[member] = value;
+            add(
+                name,
+                call_header_with_claim(&wire, Some(&claim)),
+                true,
+                false,
+            );
+        }
+        let text = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        let sums = format!(
+            "{}  calls.jsonl\n",
+            hex::encode(Sha256::digest(text.as_bytes()))
+        );
+        let directory =
+            if let Some(output) = std::env::var_os("CALLOSUM_GENERATE_CALL_ORIGIN_VECTORS") {
+                let output = std::path::PathBuf::from(output);
+                std::fs::create_dir_all(&output).unwrap();
+                std::fs::write(output.join("calls.jsonl"), &text).unwrap();
+                std::fs::write(output.join("SHA256SUMS"), &sums).unwrap();
+                output
+            } else {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-vectors/call-origin-v1")
+            };
+        assert_eq!(
+            std::fs::read_to_string(directory.join("calls.jsonl")).unwrap(),
+            text
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
+            sums
+        );
     }
 
     #[test]

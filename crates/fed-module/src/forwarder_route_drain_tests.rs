@@ -339,6 +339,7 @@ impl LocalDispatch for StampRefusalDispatch {
         _module: &str,
         _surface: CallSurfaceKind,
         _claim: Option<&Value>,
+        _origin: Option<&Value>,
         _max_claims: usize,
         _module_window: usize,
     ) -> Result<PreparedDispatch, &'static str> {

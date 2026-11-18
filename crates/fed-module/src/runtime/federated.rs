@@ -859,12 +859,6 @@ impl FederatedScopes {
         self.route_changed.notify_waiters();
         true
     }
-    pub(crate) fn declares_claims(&self, module: &str) -> bool {
-        self.providers
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains_key(module)
-    }
 
     async fn end_claim(
         &self,
@@ -948,6 +942,7 @@ impl FederatedScopes {
         surface: CallSurfaceKind,
         identity: subc_protocol::BindIdentity,
         claim: Option<&serde_json::Value>,
+        origin: Option<&serde_json::Value>,
         max_claims: usize,
         module_window: usize,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
@@ -957,6 +952,7 @@ impl FederatedScopes {
             surface,
             identity,
             claim,
+            origin,
             max_claims,
             module_window,
             false,
@@ -992,6 +988,7 @@ impl FederatedScopes {
         surface: CallSurfaceKind,
         identity: subc_protocol::BindIdentity,
         claim: Option<&serde_json::Value>,
+        origin: Option<&serde_json::Value>,
         max_claims: usize,
         module_window: usize,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
@@ -1001,6 +998,7 @@ impl FederatedScopes {
             surface,
             identity,
             claim,
+            origin,
             max_claims,
             module_window,
             false,
@@ -1052,6 +1050,7 @@ impl FederatedScopes {
         surface: CallSurfaceKind,
         identity: subc_protocol::BindIdentity,
         claim: Option<&serde_json::Value>,
+        origin: Option<&serde_json::Value>,
         max_claims: usize,
         _module_window: usize,
         watch: bool,
@@ -1061,7 +1060,15 @@ impl FederatedScopes {
             .map(crate::claims::Claim::parse)
             .transpose()
             .map_err(|_| "fed_bad_call")?;
-        let declares = self.declares_claims(module);
+        let origin = origin
+            .map(crate::claims::Origin::parse)
+            .transpose()
+            .map_err(|_| "fed_bad_call")?;
+        let declares = self
+            .providers
+            .read()
+            .map_err(|_| "fed_busy")?
+            .contains_key(module);
         if deferred && claim.is_none() {
             return Err("fed_bad_call");
         }
@@ -1069,8 +1076,7 @@ impl FederatedScopes {
             return Err("fed_claim_unsupported");
         }
         if !deferred && !declares {
-            // Agent and worker claims use the legacy route when the provider
-            // does not declare scope-federated/v1; there is no claim to place.
+            // Providers without scope-federated/v1 cannot receive attribution.
             return Ok(crate::forwarder::PreparedDispatch::default());
         }
         let selector = self
@@ -1096,10 +1102,15 @@ impl FederatedScopes {
         .await
         .map_err(|_| "fed_busy")?;
         let mut pins = Vec::new();
-        let selector = if let Some(claim) = claim.filter(|_| deferred || declares) {
+        let selector = if claim.is_some() || origin.is_some() {
             // Deferred routes cannot reuse an ordinary scope: their binds must
             // fail closed if the provider loses federated-scope support.
-            let identity = claim.canonical_value().to_string();
+            let identity = crate::claims::replay_identity(
+                claim.as_ref().map(crate::claims::Claim::canonical_value),
+                origin.as_ref().map(crate::claims::Origin::wire).as_ref(),
+            )
+            .expect("attribution is present")
+            .to_string();
             let key = (
                 peer,
                 if deferred {
@@ -1138,7 +1149,9 @@ impl FederatedScopes {
                     .federated
                     .clone()
                     .expect("base facts")
-                    .with_remote_claim(Some(claim.remote_claim()));
+                    .with_remote_claim(claim.as_ref().map(crate::claims::Claim::remote_claim))
+                    .with_origin_principal(origin.as_ref().map(|origin| origin.principal.clone()))
+                    .with_project(origin.as_ref().and_then(|origin| origin.project.clone()));
                 attributes.stamp_required = deferred;
                 let record = ScopeRecord::new(
                     format!("fed-claim:{}", uuid::Uuid::new_v4()),
@@ -1192,7 +1205,7 @@ impl FederatedScopes {
             let principal = self
                 .providers
                 .read()
-                .unwrap_or_else(|p| p.into_inner())
+                .map_err(|_| "fed_busy")?
                 .get(module)
                 .cloned()
                 .flatten()
@@ -1459,19 +1472,21 @@ impl FederatedScopes {
                         .or_else(|| registry_names.get(&peer.key)),
                     peer.key,
                 );
-                let class = federated_class(peer.entry.device_class);
+                let attributes = paired_scope_attributes(
+                    federated_class(peer.entry.device_class),
+                    peer.key.fingerprint(),
+                    format!(
+                        "{}:{}",
+                        reader.shared.store.incarnation(),
+                        peer.ceremony_counter
+                    ),
+                    peer_name,
+                    peer.machine_id,
+                    reader.shared.catalog.supports_call_origin(),
+                );
                 peers.push(ScopePeer {
                     key: peer.key,
-                    attributes: FederatedAttributes::new(
-                        class,
-                        peer.key.fingerprint(),
-                        format!(
-                            "{}:{}",
-                            reader.shared.store.incarnation(),
-                            peer.ceremony_counter
-                        ),
-                        peer_name,
-                    ),
+                    attributes,
                     trusted: peer.entry.effective_verified(),
                     admission: admissions.get(&peer.key).cloned(),
                 });
@@ -1852,6 +1867,21 @@ fn federated_class(class: Option<DeviceClass>) -> FederatedPeerClass {
         Some(DeviceClass::App) => FederatedPeerClass::App,
         None => FederatedPeerClass::Unknown,
     }
+}
+
+fn paired_scope_attributes(
+    class: FederatedPeerClass,
+    fingerprint: String,
+    pairing_id: String,
+    name: String,
+    machine_id: Option<String>,
+    daemon_supports_origin: bool,
+) -> FederatedAttributes {
+    let mut attributes = FederatedAttributes::new(class, fingerprint, pairing_id, name);
+    if daemon_supports_origin && class == FederatedPeerClass::Computer {
+        attributes.peer_box_id = machine_id;
+    }
+    attributes
 }
 
 #[cfg(test)]

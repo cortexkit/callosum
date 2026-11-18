@@ -38,6 +38,8 @@ async fn refreshed_call_authority_does_not_adopt_a_replacement_session() {
     let call = |seq, authority_snapshot| InboundCall {
         deferred: None,
         on_behalf_of: None,
+        origin: None,
+        peer_call_origin_v1: false,
         effect: EffectRef {
             incarnation: INC_B.to_string(),
             seq,

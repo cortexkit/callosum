@@ -14,20 +14,33 @@ pub struct RosterAttestation {
     pub build_class: Option<BuildClass>,
 }
 
+fn pairing_roster_identity(
+    conn: &rusqlite::Connection,
+    key: PublicKey,
+) -> rusqlite::Result<(u64, Option<String>)> {
+    conn.query_row(
+        "SELECT ceremony_counter, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
+        [key.to_hex()],
+        |row| {
+            Ok((
+                nonnegative_i64(row.get(0)?, "ceremony_counter")?,
+                row.get(1)?,
+            ))
+        },
+    )
+}
+
 fn paired_devices_snapshot_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<PairedDeviceState>> {
     let mut devices = Vec::new();
     for (key, entry) in roster_entries_conn(conn)? {
-        let ceremony_counter = conn.query_row(
-            "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
-            rusqlite::params![key.to_hex()],
-            |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
-        )?;
+        let (ceremony_counter, machine_id) = pairing_roster_identity(conn, key)?;
         devices.push(PairedDeviceState {
             key,
             entry,
             ceremony_counter,
+            machine_id,
             tombstoned: rdv_is_tombstoned_conn(conn, &key.to_hex())?,
         });
     }
@@ -123,15 +136,12 @@ impl FedStore {
             let Some(entry) = roster_entry_conn(&tx, &key.to_hex())? else {
                 return Ok(None);
             };
-            let ceremony_counter = tx.query_row(
-                "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![key.to_hex()],
-                |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
-            )?;
+            let (ceremony_counter, machine_id) = pairing_roster_identity(&tx, key)?;
             let state = PairedDeviceState {
                 key,
                 entry,
                 ceremony_counter,
+                machine_id,
                 tombstoned: rdv_is_tombstoned_conn(&tx, &key.to_hex())?,
             };
             tx.commit()?;

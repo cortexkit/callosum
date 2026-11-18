@@ -238,7 +238,7 @@ async fn origin_call_on_a_full_session_queue_answers_busy_at_its_deadline() {
     };
     let outcome = timeout(
         Duration::from_secs(10),
-        link.send_stamped(call, Duration::from_millis(100), Some(&stamp)),
+        link.send_stamped(call, None, Duration::from_millis(100), Some(&stamp)),
     )
     .await
     .expect("a back-pressured session held an origin call past its deadline");

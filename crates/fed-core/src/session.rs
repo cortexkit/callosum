@@ -52,6 +52,7 @@ pub const SUPPORTED_VERSIONS: &[u64] = &[1];
 pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 /// Advertised only when the local daemon can place federated claim scopes.
 pub const FEATURE_ON_BEHALF_V1: &str = "on-behalf-v1";
+pub const FEATURE_CALL_ORIGIN_V1: &str = "call-origin-v1";
 /// Offered only when the daemon supports `stamp_required` on federated scopes,
 /// so a provider cannot silently receive a call without its claimed identity.
 pub const FEATURE_DEFERRED_V1: &str = "deferred-v1";
@@ -75,6 +76,15 @@ pub fn on_behalf_negotiated(ours: &[String], theirs: &[String]) -> bool {
             .iter()
             .all(|required| features.iter().any(|feature| feature == required))
     })
+}
+
+fn call_origin_negotiated(ours: &[String], theirs: &[String]) -> bool {
+    on_behalf_negotiated(ours, theirs)
+        && [ours, theirs].iter().all(|features| {
+            features
+                .iter()
+                .any(|feature| feature == FEATURE_CALL_ORIGIN_V1)
+        })
 }
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
@@ -199,6 +209,13 @@ impl NegotiatedSession {
                 .peer_features
                 .iter()
                 .any(|feature| feature == FEATURE_ON_BEHALF_V1)
+    }
+    pub fn peer_supports_call_origin(&self) -> bool {
+        self.peer_supports_on_behalf()
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == FEATURE_CALL_ORIGIN_V1)
     }
     pub fn peer_supports_subscriptions(&self) -> bool {
         self.peer_supports_mgmt()
@@ -598,6 +615,7 @@ impl SessionFence {
 #[derive(Clone)]
 pub struct SessionHandle {
     peer_max_body_bytes: u64,
+    call_origin_v1: bool,
     tx: mpsc::Sender<SessionCommand>,
     notices: mpsc::Sender<QueuedNotice>,
     fence: Arc<SessionFence>,
@@ -617,6 +635,11 @@ impl Drop for HandleLifetime {
 }
 
 impl SessionHandle {
+    /// Whether this session negotiated the `origin` call header.
+    pub fn peer_supports_call_origin(&self) -> bool {
+        self.call_origin_v1
+    }
+
     /// Wait for one command-queue slot. Every way of queueing a command goes
     /// through here, so a slot reserved ahead of its frame gets exactly the
     /// fence and closed checks a direct send gets.
@@ -1011,6 +1034,8 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                             || framed_calls_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_ON_BEHALF_V1
                             || on_behalf_negotiated(&ours.features, &theirs.features))
+                        && (*feature != FEATURE_CALL_ORIGIN_V1
+                            || call_origin_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_DEFERRED_V1
                             || deferred_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_EFFECTS_V2
@@ -1446,6 +1471,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let fence = Arc::new(SessionFence::new());
         let shutdown = Arc::new(Notify::new());
         let peer_max_body_bytes = negotiated.peer_max_body_bytes;
+        let call_origin_v1 = negotiated.peer_supports_call_origin();
         (
             Self {
                 stream: Some(stream),
@@ -1484,6 +1510,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             },
             SessionHandle {
                 peer_max_body_bytes,
+                call_origin_v1,
                 tx: cmd_tx,
                 notices: notice_tx,
                 fence,
@@ -2661,6 +2688,14 @@ pub fn call_header_with_claim(header: &[u8], claim: Option<&serde_json::Value>) 
     if let Some(claim) = claim {
         value["on_behalf_of"] = claim.clone();
     }
+    serde_json::to_vec(&value).expect("call header serialization cannot fail")
+}
+
+/// Add call origin facts only on a session that negotiated `call-origin-v1`.
+pub fn call_header_with_origin(header: &[u8], origin: &serde_json::Value) -> Vec<u8> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(header).expect("production call header is JSON");
+    value["origin"] = origin.clone();
     serde_json::to_vec(&value).expect("call header serialization cannot fail")
 }
 
@@ -8349,6 +8384,37 @@ mod tests {
                     field: "on_behalf_of"
                 })
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn call_origin_negotiates_only_with_all_features_in_both_hellos() {
+        let all = [
+            FEATURE_MGMT_V1,
+            FEATURE_ON_BEHALF_V1,
+            FEATURE_CALL_ORIGIN_V1,
+        ];
+        for missing in [None, Some(0), Some(1), Some(2)] {
+            let subset: Vec<_> = all
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(index, feature)| (missing != Some(index)).then_some(feature))
+                .collect();
+            for (ours, theirs) in [(&all[..], &subset[..]), (&subset[..], &all[..])] {
+                let ((_, _, a), (_, _, b)) = establish_pair_with_params(
+                    CarrierKind::Tcp,
+                    params_with_features("alice", INC_A, ours),
+                    params_with_features("bob", INC_B, theirs),
+                )
+                .await;
+                assert_eq!(
+                    a.peer_supports_call_origin(),
+                    missing.is_none(),
+                    "{ours:?}/{theirs:?}"
+                );
+                assert_eq!(b.peer_supports_call_origin(), missing.is_none());
+            }
         }
     }
 

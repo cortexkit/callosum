@@ -418,6 +418,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
         _module: &str,
         _surface: CallSurfaceKind,
         _claim: Option<&Value>,
+        _origin: Option<&Value>,
         _max_claims: usize,
         _module_window: usize,
     ) -> Result<PreparedDispatch, &'static str> {
@@ -429,6 +430,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
         _module: &str,
         _surface: CallSurfaceKind,
         _claim: Option<&Value>,
+        _origin: Option<&Value>,
         _max_claims: usize,
         _module_window: usize,
     ) -> Result<PreparedDispatch, &'static str> {
@@ -523,6 +525,7 @@ pub struct TypedAdmissionResult {
 #[derive(Debug, Clone)]
 pub struct CallMeta {
     pub effect: EffectRef,
+    /// Canonical replay metadata: the claim, or the claim and call origin together.
     pub on_behalf_of: Option<Value>,
     pub mutating: Option<bool>,
     pub confirmed_watermark: Option<EffectRef>,
@@ -532,7 +535,10 @@ impl From<&InboundCall> for CallMeta {
     fn from(call: &InboundCall) -> Self {
         Self {
             effect: call.effect.clone(),
-            on_behalf_of: crate::claims::identity(&call.on_behalf_of),
+            on_behalf_of: crate::claims::replay_identity(
+                call.on_behalf_of.clone(),
+                call.origin.as_ref(),
+            ),
             mutating: call.mutating,
             confirmed_watermark: call.confirmed_watermark.clone(),
         }
@@ -1469,6 +1475,8 @@ struct DispatchTask<D> {
 pub struct InboundCall {
     pub effect: EffectRef,
     pub on_behalf_of: Option<Value>,
+    pub origin: Option<Value>,
+    pub peer_call_origin_v1: bool,
     pub deferred: Option<Value>,
     pub module: String,
     pub surface: CallSurface,
@@ -1862,6 +1870,26 @@ impl<D: LocalDispatch> Forwarder<D> {
         if let Some(frame) = self.existing_call_frame(&call, decision).await {
             return Some(frame);
         }
+        if (call.origin.is_some()
+            && call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Computer))
+            || crate::claims::validate_call_origin(
+                call.peer_call_origin_v1,
+                call.on_behalf_of.as_ref(),
+                call.origin.as_ref(),
+            )
+            .is_err()
+        {
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    "",
+                    "fed_bad_call",
+                    "invalid call origin facts",
+                )
+                .await,
+            );
+        }
         if let Some(value) = &call.on_behalf_of {
             if call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Computer)
                 || crate::claims::Claim::parse(value).is_err()
@@ -1980,9 +2008,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         } else {
             None
         };
-        // Claimless calls retain peer-level admission and the SDK's route
+        // Calls with no attribution retain peer-level admission and the SDK's route
         // window. Claim placement must not change the ledger's quota decision.
-        let mut prepared = if call.on_behalf_of.is_none() {
+        let mut prepared = if call.on_behalf_of.is_none() && call.origin.is_none() {
             PreparedDispatch::default()
         } else {
             let placement = timings
@@ -1997,6 +2025,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         &call.module,
                                         surface_kind,
                                         call.on_behalf_of.as_ref(),
+                                        call.origin.as_ref(),
                                         peer.max_in_flight.min(64) as usize,
                                         module_window,
                                     )
@@ -2007,6 +2036,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         &call.module,
                                         surface_kind,
                                         call.on_behalf_of.as_ref(),
+                                        call.origin.as_ref(),
                                         peer.max_in_flight.min(64) as usize,
                                         module_window,
                                     )
@@ -4823,6 +4853,7 @@ mod tests {
                 _module: &str,
                 _surface: CallSurfaceKind,
                 _claim: Option<&Value>,
+                _origin: Option<&Value>,
                 _max_claims: usize,
                 _module_window: usize,
             ) -> Result<PreparedDispatch, &'static str> {
@@ -4834,6 +4865,7 @@ mod tests {
                 _module: &str,
                 _surface: CallSurfaceKind,
                 _claim: Option<&Value>,
+                _origin: Option<&Value>,
                 _max_claims: usize,
                 _module_window: usize,
             ) -> Result<PreparedDispatch, &'static str> {
@@ -6235,6 +6267,8 @@ mod tests {
         InboundCall {
             deferred: None,
             on_behalf_of: None,
+            origin: None,
+            peer_call_origin_v1: false,
             effect: effect(seq),
             module: module.to_string(),
             surface: CallSurface::Tool,
@@ -6252,6 +6286,8 @@ mod tests {
         InboundCall {
             deferred: None,
             on_behalf_of: None,
+            origin: None,
+            peer_call_origin_v1: false,
             effect: effect(seq),
             module: module.to_string(),
             surface: CallSurface::Management,
@@ -6269,6 +6305,8 @@ mod tests {
         InboundCall {
             deferred: None,
             on_behalf_of: None,
+            origin: None,
+            peer_call_origin_v1: false,
             effect: effect(seq),
             module: module.to_string(),
             surface: CallSurface::Tool,
@@ -9723,6 +9761,7 @@ mod tests {
             _module: &str,
             _surface: CallSurfaceKind,
             _claim: Option<&serde_json::Value>,
+            _origin: Option<&serde_json::Value>,
             _max_claims: usize,
             _module_window: usize,
         ) -> Result<PreparedDispatch, &'static str> {
@@ -9900,6 +9939,119 @@ mod tests {
         drop(fwd);
         drop(dispatch);
         drop(rx);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_origin_changed_or_missing_on_replay_is_a_claim_mismatch() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        for mutating in [false, true] {
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"executed".to_vec(),
+                binary: false,
+            }));
+            let (store, dir) = temp_store("call-origin-replay");
+            let (fwd, mut rx) = ledger_forwarder(
+                Arc::clone(&dispatch),
+                store,
+                4,
+                100,
+                100_000,
+                Duration::from_secs(30),
+            );
+            let mut call = effects_call(1, "stub", "stub_echo", mutating);
+            call.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+            call.peer_call_origin_v1 = true;
+            call.origin = Some(json!({"principal":"direct"}));
+            fwd.on_call(peer, call.clone()).await;
+            assert_eq!(
+                recv_frame(&mut rx, "first response").await.body,
+                b"executed"
+            );
+            for origin in [
+                None,
+                Some(json!({"principal":"reserved:source"})),
+                Some(Value::Null),
+            ] {
+                let mut replay = call.clone();
+                replay.origin = origin;
+                fwd.on_call(peer, replay).await;
+                assert_eq!(
+                    error_code(&recv_frame(&mut rx, "replay with changed origin").await),
+                    "fed_claim_mismatch"
+                );
+            }
+            fwd.on_call(peer, call).await;
+            let replay = recv_frame(&mut rx, "replay with original origin").await;
+            if mutating {
+                assert_eq!(replay.body, b"executed");
+            } else {
+                assert_eq!(error_code(&replay), "fed_duplicate_effect");
+            }
+            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+            drop(fwd);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn call_origin_rejects_non_computers_and_unnegotiated_or_malformed_facts() {
+        use crate::roster::DeviceClass;
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("call-origin-invalid");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            100,
+            100_000,
+            Duration::from_secs(30),
+        );
+        let direct = json!({"principal":"direct"});
+        for (class, negotiated, origin) in [
+            (Some(DeviceClass::Phone), true, direct.clone()),
+            (Some(DeviceClass::Sim), true, direct.clone()),
+            (Some(DeviceClass::App), true, direct.clone()),
+            (None, true, direct.clone()),
+            (Some(DeviceClass::Computer), false, direct.clone()),
+            (Some(DeviceClass::Computer), true, Value::Null),
+        ] {
+            let mut call = effects_call(1, "stub", "stub_echo", true);
+            call.authority_snapshot.device_class = class;
+            call.peer_call_origin_v1 = negotiated;
+            call.origin = Some(origin);
+            fwd.on_call(peer, call.clone()).await;
+            assert_eq!(
+                error_code(&recv_frame(&mut rx, "origin admission refusal").await),
+                "fed_bad_call",
+                "{class:?}"
+            );
+            assert_eq!(
+                store.ledger_lookup("fp", &call.effect).unwrap(),
+                crate::store::LedgerAnswer::NotFound {
+                    ledger_complete: true
+                }
+            );
+        }
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        let mut good = effects_call(1, "stub", "stub_echo", true);
+        good.authority_snapshot.device_class = Some(DeviceClass::Computer);
+        good.peer_call_origin_v1 = true;
+        good.origin = Some(direct);
+        fwd.on_call(peer, good).await;
+        assert_eq!(
+            recv_frame(&mut rx, "valid origin response").await.body,
+            b"ok"
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        drop(fwd);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

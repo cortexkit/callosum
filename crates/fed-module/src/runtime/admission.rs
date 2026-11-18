@@ -1355,6 +1355,7 @@ impl PeerAdmission {
                 peer_ledger_epoch: negotiated.peer_ledger_epoch.clone(),
                 peer_effects_v1: negotiated.peer_supports_effects(),
                 peer_on_behalf_v1: negotiated.peer_supports_on_behalf(),
+                peer_call_origin_v1: negotiated.peer_supports_call_origin(),
                 peer_deferred_v1: negotiated.peer_supports_deferred(),
                 peer_max_body: negotiated.peer_max_body_bytes,
             },

@@ -1622,6 +1622,8 @@
                 InboundCall {
                     deferred: None,
                     on_behalf_of: None,
+                    origin: None,
+                    peer_call_origin_v1: false,
                     effect: EffectRef {
                         incarnation: INC_B.to_string(),
                         seq: 91_001,
@@ -1781,6 +1783,7 @@
                 .unwrap().entries
                 .get(&old)
                 .unwrap()
+                .claim
                 .as_ref()
                 .unwrap()
                 .wire(),
@@ -1792,6 +1795,7 @@
             .unwrap().entries
             .get(&new)
             .unwrap()
+            .claim
             .is_none());
         let pump = harness.spawn_origin_pump();
         let claimed_call = tokio::spawn({
@@ -1939,6 +1943,7 @@
                     .unwrap().entries
                     .get(&route)
                     .unwrap()
+                    .claim
                     .as_ref()
                     .unwrap()
                     .wire()["kind"],

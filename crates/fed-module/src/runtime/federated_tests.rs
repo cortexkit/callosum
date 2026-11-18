@@ -157,6 +157,8 @@ async fn deferred_final_hop_forwarder_refuses_changed_registry_without_dispatch_
                 InboundCall {
                     effect: effect.clone(),
                     on_behalf_of: Some(serde_json::json!({"kind":"run","agent_id":"sage"})),
+                    origin: None,
+                    peer_call_origin_v1: false,
                     deferred: Some(serde_json::json!(true)),
                     module: "stub".into(),
                     surface: fed_core::frame::CallSurface::Tool,
@@ -219,6 +221,7 @@ async fn deferred_receiver_order_8_own_stamp_required_scope_shares_budgets_and_n
             CallSurfaceKind::Tool,
             identity.clone(),
             Some(&claim),
+            None,
             64,
             32,
         )
@@ -231,6 +234,7 @@ async fn deferred_receiver_order_8_own_stamp_required_scope_shares_budgets_and_n
             CallSurfaceKind::Tool,
             identity.clone(),
             Some(&claim),
+            None,
             1,
             32,
         )
@@ -246,6 +250,7 @@ async fn deferred_receiver_order_8_own_stamp_required_scope_shares_budgets_and_n
             CallSurfaceKind::Tool,
             identity.clone(),
             Some(&claim),
+            None,
             64,
             32,
         )
@@ -278,6 +283,7 @@ async fn deferred_receiver_order_8_own_stamp_required_scope_shares_budgets_and_n
             CallSurfaceKind::Tool,
             identity.clone(),
             Some(&claim),
+            None,
             64,
             32
         )
@@ -293,6 +299,7 @@ async fn deferred_receiver_order_8_own_stamp_required_scope_shares_budgets_and_n
                 CallSurfaceKind::Tool,
                 identity,
                 Some(&claim),
+                None,
                 64,
                 32
             )
@@ -1274,6 +1281,7 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
                     CallSurfaceKind::Tool,
                     subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
                     Some(value),
+                    None,
                     64,
                     32,
                 )
@@ -1295,6 +1303,120 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts() {
+    use serde_json::json;
+    let (mut scopes, mut harness, directory) = scope_test_manager("call-origin-placement").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    scopes.providers.write().unwrap().insert(
+        "stub".into(),
+        Some(Principal::Reserved {
+            module_id: "stub".into(),
+        }),
+    );
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let claim = json!({"kind":"run","agent_id":"sage","run_id":"run-1"});
+    let origin = json!({"principal":"reserved:source","project":{"project_id":"project-1","root_key":{"kind":"remote","key":"team/repo"}}});
+    let mut different_project = origin.clone();
+    different_project["project"]["root_key"]["key"] = json!("team/other");
+    let mut different_principal = origin.clone();
+    different_principal["principal"] = json!("direct");
+    let mut selectors = Vec::new();
+    for (claim, origin) in [
+        (Some(&claim), &origin),
+        (Some(&claim), &origin),
+        (Some(&claim), &different_project),
+        (Some(&claim), &different_principal),
+        (None, &origin),
+        (None, &origin),
+    ] {
+        let lease = scopes
+            .prepare_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                claim,
+                Some(origin),
+                64,
+                32,
+            )
+            .await
+            .unwrap();
+        let selector = lease.selector.clone().unwrap();
+        let live = control.live.lock().unwrap();
+        let record = &live[&selector.scope_ref];
+        let facts = record.attributes.federated.as_ref().unwrap();
+        let expected_principal = if origin["principal"] == "direct" {
+            Principal::Direct
+        } else {
+            Principal::Reserved {
+                module_id: "source".into(),
+            }
+        };
+        assert_eq!(facts.origin_principal, Some(expected_principal));
+        assert_eq!(
+            serde_json::to_value(&facts.project).unwrap(),
+            origin["project"]
+        );
+        assert_eq!(
+            serde_json::to_value(&facts.remote_claim).unwrap(),
+            json!(claim)
+        );
+        assert!(record
+            .parent
+            .as_ref()
+            .unwrap()
+            .scope_ref
+            .starts_with("fed-base:"));
+        selectors.push(selector);
+    }
+    assert_eq!(selectors[0], selectors[1]);
+    assert_eq!(selectors[4], selectors[5]);
+    for i in [2, 3, 4] {
+        assert_ne!(selectors[0], selectors[i]);
+    }
+    assert_eq!(scopes.state.lock().await.claims.len(), 4);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn call_origin_peer_box_id_requires_a_stamped_computer_and_v2_daemon() {
+    let bound = "1234".repeat(8);
+    for class in [
+        FederatedPeerClass::Computer,
+        FederatedPeerClass::Phone,
+        FederatedPeerClass::Sim,
+        FederatedPeerClass::App,
+        FederatedPeerClass::Unknown,
+    ] {
+        for v2 in [false, true] {
+            for machine_id in [None, Some(bound.clone())] {
+                let facts = paired_scope_attributes(
+                    class,
+                    "a".repeat(32),
+                    "pairing".into(),
+                    "Peer".into(),
+                    machine_id.clone(),
+                    v2,
+                );
+                assert_eq!(
+                    facts.peer_box_id,
+                    if v2 && class == FederatedPeerClass::Computer {
+                        machine_id
+                    } else {
+                        None
+                    }
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1320,6 +1442,7 @@ async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope(
             CallSurfaceKind::Tool,
             subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
             Some(&serde_json::json!({"kind":"agent","agent_id":"sage"})),
+            None,
             64,
             32,
         )
@@ -1366,6 +1489,7 @@ async fn federated_claim_regression_lost_creation_reply_is_ended_and_not_untrack
             CallSurfaceKind::Tool,
             subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
             Some(&serde_json::json!({"kind":"agent","agent_id":"sage"})),
+            None,
             64,
             32,
         )
@@ -1495,6 +1619,7 @@ async fn federated_claim_regression_lowered_peer_budget_evicts_down_to_the_cap()
             CallSurfaceKind::Tool,
             subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
             Some(&serde_json::json!({"kind":"agent","agent_id":"new"})),
+            None,
             2,
             32,
         )
@@ -1602,6 +1727,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
                 CallSurfaceKind::Tool,
                 identity.clone(),
                 Some(&first),
+                None,
                 1,
                 32
             )
@@ -1618,6 +1744,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
                 CallSurfaceKind::Tool,
                 identity.clone(),
                 Some(&other),
+                None,
                 1,
                 32
             )
@@ -1638,6 +1765,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
             CallSurfaceKind::Tool,
             identity,
             Some(&first),
+            None,
             1,
             32,
         )

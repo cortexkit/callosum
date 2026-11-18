@@ -216,6 +216,8 @@ pub enum FedHeader {
         effect: EffectRef,
         /// Object contents are validated at admission, after the ledger read.
         on_behalf_of: Option<Value>,
+        /// Preserve every JSON type so invalid origin values are admission errors.
+        origin: Option<Value>,
         /// Preserve every JSON type for new-call validation after replay lookup.
         deferred: Option<Value>,
         module: String,
@@ -1299,6 +1301,7 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
         },
         "call" => FedHeader::Call {
             effect: require_effect(obj, "effect")?,
+            origin: obj.get("origin").cloned(),
             deferred: obj.get("deferred").cloned(),
             on_behalf_of: match obj.get("on_behalf_of") {
                 None => None,
@@ -2542,6 +2545,7 @@ mod tests {
             FedHeader::Call {
                 effect,
                 on_behalf_of,
+                origin,
                 deferred,
                 module,
                 surface,
@@ -2552,6 +2556,7 @@ mod tests {
                 framed,
             } => {
                 assert!(on_behalf_of.is_none());
+                assert!(origin.is_none());
                 assert!(deferred.is_none());
                 assert_eq!(effect.incarnation, "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42");
                 assert_eq!(effect.seq, 1);

@@ -415,6 +415,7 @@ mod tests {
                 ),
                 expected: RouteAuthorizeExpected::new(kind, &attributes),
                 claim: json!({"kind":"agent", "agent_id":"submitter-secret"}),
+                origin: None,
                 target: ["fed", "peer", "messages"].join(":"),
             };
             let conn = self.conn();

@@ -148,6 +148,8 @@ pub struct CatalogClient {
         Arc<std::sync::RwLock<HashMap<String, Option<subc_protocol::Principal>>>>,
     pub(crate) deferred_providers: Arc<std::sync::RwLock<DeferredProviders>>,
     deferred_daemon: std::sync::atomic::AtomicBool,
+    call_origin_daemon: std::sync::atomic::AtomicBool,
+    probe_scope_capabilities: std::sync::atomic::AtomicBool,
     daemon_version: std::sync::RwLock<Option<String>>,
     phone_declarations: Mutex<PhoneDeclarationCache>,
     #[cfg(test)]
@@ -322,6 +324,8 @@ impl CatalogClient {
             federated_providers: Default::default(),
             deferred_providers: Default::default(),
             deferred_daemon: Default::default(),
+            call_origin_daemon: Default::default(),
+            probe_scope_capabilities: Default::default(),
             daemon_version: Default::default(),
             phone_declarations: Default::default(),
             #[cfg(test)]
@@ -338,6 +342,8 @@ impl CatalogClient {
             federated_providers: Default::default(),
             deferred_providers: Default::default(),
             deferred_daemon: Default::default(),
+            call_origin_daemon: Default::default(),
+            probe_scope_capabilities: Default::default(),
             daemon_version: Default::default(),
             phone_declarations: Default::default(),
             scripted: Some(ScriptedCatalog {
@@ -586,7 +592,7 @@ impl CatalogClient {
 
         let result = timeout(control_timeout, async {
             if guard.is_none() {
-                *guard = Some(self.connect().await?);
+                *guard = Some(self.connect_catalog().await?);
             }
             let stream = guard.as_mut().expect("just installed");
             write_frame(stream, &frame).await.map_err(io_err)?;
@@ -679,6 +685,11 @@ impl CatalogClient {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn supports_call_origin(&self) -> bool {
+        self.call_origin_daemon
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Refuse org-member reach unless this daemon advertises the semantic
     /// guarantee that it relays admission facts instead of silently stripping
     /// the additive route.open field.
@@ -708,6 +719,8 @@ impl CatalogClient {
     }
 
     pub(crate) async fn supports_federated_scopes(&self) -> Result<bool, CatalogClientError> {
+        self.probe_scope_capabilities
+            .store(true, std::sync::atomic::Ordering::Release);
         self.federated_scopes_with_connector(CONTROL_TIMEOUT, self.connect())
             .await
     }
@@ -717,17 +730,59 @@ impl CatalogClient {
         control_timeout: Duration,
         connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
     ) -> Result<bool, CatalogClientError> {
-        Ok(has_federated_scope_capability(
-            &self
-                .server_capabilities_with_connector(control_timeout, connector)
-                .await?,
-        ))
+        self.record_scope_capabilities(&[]);
+        let capabilities = self
+            .server_capabilities_with_connector(control_timeout, connector)
+            .await?;
+        Ok(self.record_scope_capabilities(&capabilities))
+    }
+
+    fn record_scope_capabilities(&self, capabilities: &[String]) -> bool {
+        let v1 = has_federated_scope_capability(capabilities);
+        self.call_origin_daemon.store(
+            v1 && capabilities
+                .iter()
+                .any(|cap| cap == SCOPE_FEDERATED_V2_CAPABILITY),
+            std::sync::atomic::Ordering::Release,
+        );
+        v1
+    }
+
+    async fn connect_catalog(&self) -> Result<TcpStream, CatalogClientError> {
+        if !self
+            .probe_scope_capabilities
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return self.connect().await;
+        }
+        self.record_scope_capabilities(&[]);
+        let mut stream = self.connect().await?;
+        match timeout(CONTROL_TIMEOUT, self.server_capabilities(&mut stream)).await {
+            Ok(Ok(capabilities)) => {
+                self.record_scope_capabilities(&capabilities);
+                Ok(stream)
+            }
+            // A legacy or unresponsive describe endpoint must not disable catalog.list.
+            _ => self.connect().await,
+        }
     }
 
     async fn server_capabilities_with_connector(
         &self,
         control_timeout: Duration,
         connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
+    ) -> Result<Vec<String>, CatalogClientError> {
+        timeout(control_timeout, async {
+            let mut stream = connector.await?;
+            self.server_capabilities(&mut stream).await
+        })
+        .await
+        .map_err(|_| CatalogClientError::Timeout)?
+    }
+
+    async fn server_capabilities(
+        &self,
+        stream: &mut TcpStream,
     ) -> Result<Vec<String>, CatalogClientError> {
         let corr = next_nonzero_corr(&self.next_corr);
         let body = serde_json::to_vec(&ClientControlRequest::ServerDescribe {})
@@ -741,11 +796,10 @@ impl CatalogClient {
             body,
         )
         .expect("server.describe frame build cannot fail");
-        timeout(control_timeout, async {
-            let mut stream = connector.await?;
-            write_frame(&mut stream, &frame).await.map_err(io_err)?;
+        let frame = async {
+            write_frame(stream, &frame).await.map_err(io_err)?;
             loop {
-                let frame = read_frame(&mut stream)
+                let frame = read_frame(stream)
                     .await
                     .map_err(io_err)?
                     .ok_or(CatalogClientError::ConnectionClosed)?;
@@ -756,10 +810,9 @@ impl CatalogClient {
                     return Ok(frame);
                 }
             }
-        })
-        .await
-        .map_err(|_| CatalogClientError::Timeout)?
-        .and_then(|frame| {
+        }
+        .await;
+        frame.and_then(|frame| {
             if frame.header.ty == FrameType::Error {
                 return Err(CatalogClientError::Rejected(
                     String::from_utf8_lossy(&frame.body).into_owned(),
@@ -833,6 +886,10 @@ fn deferred_provider_declarations(entries: &[CatalogEntry]) -> DeferredProviders
         })
         .collect()
 }
+
+// Older daemons reject the new stamp fields. Use the subc-protocol crate's
+// constant when adopting its 0.37.5 release.
+const SCOPE_FEDERATED_V2_CAPABILITY: &str = "scope-federated/v2";
 
 fn daemon_supports_deferred(version: &str) -> bool {
     let release = version.split('+').next().unwrap_or("");
@@ -2961,6 +3018,7 @@ impl LocalDispatch for PeerDispatch {
         module: &str,
         surface: CallSurfaceKind,
         claim: Option<&serde_json::Value>,
+        origin: Option<&serde_json::Value>,
         max_claims: usize,
         module_window: usize,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
@@ -2973,6 +3031,7 @@ impl LocalDispatch for PeerDispatch {
                         surface,
                         (self.identity)(),
                         claim,
+                        origin,
                         max_claims,
                         module_window,
                     )
@@ -2986,10 +3045,11 @@ impl LocalDispatch for PeerDispatch {
         module: &str,
         surface: CallSurfaceKind,
         claim: Option<&serde_json::Value>,
+        origin: Option<&serde_json::Value>,
         max_claims: usize,
         module_window: usize,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
-        if claim.is_none() {
+        if claim.is_none() && origin.is_none() {
             return Ok(crate::forwarder::PreparedDispatch::default());
         }
         match (self.federated_peer, self.inner.federated_scopes.get()) {
@@ -3001,6 +3061,7 @@ impl LocalDispatch for PeerDispatch {
                         surface,
                         (self.identity)(),
                         claim,
+                        origin,
                         max_claims,
                         module_window,
                     )
@@ -4026,7 +4087,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn federated_scope_probe_uses_server_describe_and_preserves_legacy_absence() {
         use super::*;
-        for supported in [false, true] {
+        let client = CatalogClient::new(Path::new("unused-connector"));
+        assert!(!client.supports_call_origin());
+        for capabilities in [
+            vec![],
+            vec![
+                subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY,
+                SCOPE_FEDERATED_V2_CAPABILITY,
+            ],
+            vec![subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY],
+        ] {
+            let v1 = capabilities.contains(&subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY);
+            let v2 = capabilities.contains(&SCOPE_FEDERATED_V2_CAPABILITY);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -4037,11 +4109,6 @@ pub(crate) mod tests {
                     serde_json::from_slice::<serde_json::Value>(&request.body).unwrap(),
                     serde_json::json!({"op":"server.describe"})
                 );
-                let capabilities = if supported {
-                    vec![subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY]
-                } else {
-                    vec![]
-                };
                 let reply = Frame::build(
                     FrameType::Response,
                     Flags::new(false, Priority::Passive, false),
@@ -4057,15 +4124,15 @@ pub(crate) mod tests {
                 .unwrap();
                 write_frame(&mut stream, &reply).await.unwrap();
             });
-            let client = CatalogClient::new(Path::new("unused-connector"));
             let connector = async { TcpStream::connect(address).await.map_err(io_err) };
             assert_eq!(
                 client
                     .federated_scopes_with_connector(CONTROL_TIMEOUT, connector)
                     .await
                     .unwrap(),
-                supported
+                v1
             );
+            assert_eq!(client.supports_call_origin(), v2);
             server.await.unwrap();
         }
     }
@@ -5886,7 +5953,7 @@ mod missing_claim_scope_regression_tests {
         let dispatch = PeerDispatch::new(shared, BindIdentity::new("fed-computer:peer", "fed"))
             .with_federated_peer(peer);
         assert!(dispatch
-            .prepare_claim("stub", CallSurfaceKind::Tool, None, 64, 32)
+            .prepare_claim("stub", CallSurfaceKind::Tool, None, None, 64, 32)
             .await
             .is_ok());
         for claim in [
@@ -5896,7 +5963,7 @@ mod missing_claim_scope_regression_tests {
             serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
         ] {
             let result = dispatch
-                .prepare_claim("stub", CallSurfaceKind::Tool, Some(&claim), 64, 32)
+                .prepare_claim("stub", CallSurfaceKind::Tool, Some(&claim), None, 64, 32)
                 .await;
             let code = match result {
                 Err(code) => code,

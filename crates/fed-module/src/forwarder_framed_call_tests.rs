@@ -216,6 +216,8 @@ async fn fed_call_vector_is_admitted_and_forwarded_byte_exact_with_the_framed_fl
     let call = InboundCall {
         deferred: None,
         on_behalf_of: None,
+        origin: None,
+        peer_call_origin_v1: false,
         effect: wire_effect,
         module,
         surface,

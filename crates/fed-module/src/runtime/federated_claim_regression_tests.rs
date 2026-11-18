@@ -64,6 +64,113 @@ async fn fed_claim_test_drive_origin(
 }
 
 #[tokio::test]
+async fn rotation_claimless_origin_uses_successor_negotiation() {
+    use fed_core::session::{FEATURE_CALL_ORIGIN_V1, FEATURE_ON_BEHALF_V1};
+    use subc_client_rs::{BindDecision, ModuleHandler, RouteBindRequest, RouteHandle};
+    use subc_protocol::{BindIdentity, Principal, RouteTarget};
+
+    async fn peer(origin: bool) -> Harness {
+        let features = if origin {
+            &[
+                FEATURE_MGMT_V1,
+                FEATURE_ON_BEHALF_V1,
+                FEATURE_CALL_ORIGIN_V1,
+            ][..]
+        } else {
+            &[][..]
+        };
+        Harness::new_with_phone_hello(
+            features,
+            false,
+            PhoneHello::Params(params("peer", INC_B, features, 60_000)),
+        )
+        .await
+    }
+
+    for successor_has_origin in [false, true] {
+        let mut retiring = peer(!successor_has_origin).await;
+        let mut successor = peer(successor_has_origin).await;
+        let handler = retiring.provider_handler(30_000);
+        let outbound = Arc::clone(&handler.outbound);
+        let link = handler.session.clone();
+        let route = RouteHandle::detached(23, 1);
+        let bind = RouteBindRequest::new(
+            route,
+            RouteTarget::ToolProvider {
+                module_id: "fed:peer:remote".into(),
+            },
+            BindIdentity::new("local-stub", "local-stub"),
+        )
+        .with_principal(Principal::Direct);
+        assert_eq!(
+            format!("{:?}", handler.on_bind(&bind).await),
+            format!("{:?}", BindDecision::accept())
+        );
+
+        link.enter_draining(1);
+        let gate = match &*link.state.lock().unwrap() {
+            PeerLinkState::Draining { gate, .. } => Arc::clone(gate),
+            _ => panic!("expected draining link"),
+        };
+        let mut caller = tokio::spawn(async move {
+            handler
+                .handle_attested_request(route, CancellationToken::new(), call_body("pure"))
+                .await
+        });
+        tokio::select! {
+            () = wait_for_parked(&gate, 1) => {},
+            outcome = &mut caller => panic!("claimless origin call failed instead of parking: {outcome:?}"),
+            frame = retiring.next_peer_call_frame(Duration::from_secs(30)) => panic!("call reached retiring session: {:?}", frame.header),
+        }
+        let stamp = outbound
+            .lock()
+            .await
+            .values()
+            .next()
+            .unwrap()
+            .written_on
+            .clone();
+        assert!(stamp.get().is_none());
+        link.install_with_generation(successor.handle.clone(), 8);
+        let frame = successor
+            .next_peer_call_frame(Duration::from_secs(30))
+            .await;
+        let FedHeader::Call {
+            effect,
+            origin,
+            on_behalf_of,
+            ..
+        } = frame.header
+        else {
+            panic!("expected call")
+        };
+        assert!(on_behalf_of.is_none());
+        assert_eq!(
+            origin,
+            successor_has_origin.then(|| serde_json::json!({"principal":"direct"}))
+        );
+        assert_eq!(stamp.get(), Some(&8));
+        let entry = outbound.lock().await.remove(&effect).unwrap();
+        entry
+            .reply
+            .send(OutboundReply::Terminal(OutboundTerminal {
+                binary: false,
+                kind: CallFrameKind::Response,
+                body: b"successor".to_vec(),
+                body_omitted: false,
+            }))
+            .ok()
+            .expect("parked call still awaiting its terminal");
+        assert_eq!(
+            caller.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"successor".to_vec())
+        );
+        retiring.cleanup();
+        successor.cleanup();
+    }
+}
+
+#[tokio::test]
 async fn federated_claim_regression_missing_route_claim_entry_is_not_claimless() {
     let mut harness = Harness::new(&["effects-v1", "mgmt-v1"]).await;
     let handler = harness.provider_handler(30_000);
@@ -492,6 +599,7 @@ async fn federated_claim_regression_rotation_classifies_replays_before_busy() {
             let frame = FedFrame {
                 header: FedHeader::Call {
                     deferred: None,
+                    origin: None,
                     effect: if case == "fresh" {
                         EffectRef {
                             seq: 2,
@@ -617,6 +725,7 @@ async fn federated_claim_regression_rotation_withholds_matching_outcome_without_
                 FedFrame {
                     header: FedHeader::Call {
                         deferred: None,
+                        origin: None,
                         effect: effect.clone(),
                         on_behalf_of: claim,
                         module: "remote".into(),

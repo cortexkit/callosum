@@ -269,6 +269,7 @@ pub fn reexport_manifest(fp: &str, module: &RemoteModule) -> ModuleManifest {
                 "flow-scopes/v1".into(),
                 "flow-identity-scopes/v1".into(),
                 "agent-run-scopes/v1".into(),
+                subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
             ],
             requires: vec![],
             must_never_reach: vec![],
@@ -514,7 +515,7 @@ mod tests {
                 wire["capabilities"],
                 json!({
                     "provides": ["scope-on-behalf-of/v1", "flow-scopes/v1",
-                        "flow-identity-scopes/v1", "agent-run-scopes/v1"],
+                         "flow-identity-scopes/v1", "agent-run-scopes/v1", "scope-workdir/v1"],
                     "requires": [], "must_never_reach": []
                 })
             );

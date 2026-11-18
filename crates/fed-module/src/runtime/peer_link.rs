@@ -245,25 +245,36 @@ impl PeerLinkHandle {
         frame: OutboundFrame,
         wait_budget: Duration,
     ) -> Result<(), PeerLinkSendError> {
-        self.send_frame(frame, wait_budget, None, LinkFrameKind::Other)
+        self.send_frame(frame, None, wait_budget, None, LinkFrameKind::Other)
             .await
     }
 
+    /// Let a non-mutating call wait for a successor through rotation.
+    /// Replace its legacy header with `origin_header` only if the session
+    /// that takes the call negotiated `call-origin-v1`.
     pub(super) async fn send_stamped(
         &self,
         frame: OutboundFrame,
+        origin_header: Option<Vec<u8>>,
         wait_budget: Duration,
         written_on: Option<&std::sync::OnceLock<u64>>,
     ) -> Result<(), PeerLinkSendError> {
         // Only origin calls use the enqueue stamp. Control frames may still use
         // a draining session, while calls must wait for its replacement.
-        self.send_frame(frame, wait_budget, written_on, LinkFrameKind::Call)
-            .await
+        self.send_frame(
+            frame,
+            origin_header,
+            wait_budget,
+            written_on,
+            LinkFrameKind::Call,
+        )
+        .await
     }
 
     async fn send_frame(
         &self,
         frame: OutboundFrame,
+        mut alternate_header: Option<Vec<u8>>,
         wait_budget: Duration,
         written_on: Option<&std::sync::OnceLock<u64>>,
         kind: LinkFrameKind,
@@ -272,10 +283,11 @@ impl PeerLinkHandle {
         let wait_deadline = Instant::now() + wait_budget;
         let mut parked_permit = None;
         // The frame stays here until a session's queue has a slot for it. A
-        // wait that is abandoned (the session was replaced, or the deadline
-        // passed) drops only its slot reservation, so the next pass sends the
-        // same frame without copying it.
+        // A wait abandoned during rotation drops only the slot reservation.
+        // The body never moves until enqueue, but the header can change if the
+        // successor negotiates different origin support.
         let mut unsent = Some(frame);
+        let mut header_has_origin = false;
         loop {
             // Register before observing state: notify_waiters does not retain a
             // permit for a waiter created after the state transition.
@@ -312,14 +324,16 @@ impl PeerLinkHandle {
 
             match snapshot {
                 PeerLinkSnapshot::Active(handle, generation) => {
+                    let frame = unsent.as_mut().expect("frame remains until enqueue");
+                    if let Some(alternate) = alternate_header.as_mut() {
+                        let use_origin = handle.peer_supports_call_origin();
+                        if use_origin != header_has_origin {
+                            std::mem::swap(&mut frame.header_json, alternate);
+                            header_has_origin = use_origin;
+                        }
+                    }
                     // Size refusals come before any wait for a queue slot.
-                    handle
-                        .check_frame(
-                            unsent
-                                .as_ref()
-                                .expect("the frame is held until it is queued"),
-                        )
-                        .map_err(PeerLinkSendError::from)?;
+                    handle.check_frame(frame).map_err(PeerLinkSendError::from)?;
                     let reserve = handle.reserve_send();
                     tokio::pin!(reserve);
                     // The written_on stamp records the session generation whose

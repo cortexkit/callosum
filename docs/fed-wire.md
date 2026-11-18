@@ -666,6 +666,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 - **Version:** effective inner version = highest common entry of both `versions`. No common version → `bye {code:"fed_version_unsupported"}` + close (post-auth, so a typed error is safe — no oracle concern).
 - **Features:** capability-gated evolution, like subc's `control_ops`. A sender MUST NOT emit a non-v1-baseline type or field unless the peer advertised the governing feature. Unknown feature strings are ignored. The following features are defined:
   - **`on-behalf-v1`** — `call` headers may carry `on_behalf_of` (§8.11). Negotiated only when both hellos list it and `mgmt-v1`. A daemon-backed receiver lists it only when its daemon advertises `scope-federated/v1`.
+  - **`call-origin-v1`** — `call` headers may carry `origin`, and run and flow claims may carry additional identity members (§8.12). Negotiated only when both hellos list `call-origin-v1`, `on-behalf-v1` and `mgmt-v1`. Callosum offers it only to paired computers, and only when it offers `on-behalf-v1` and its daemon advertises `scope-federated/v2`.
   - **`deferred-v1`** — `call` headers may carry `deferred`, and tool and management catalog entries may carry `deferrable` (§7.1). Negotiated only when BOTH hellos list `deferred-v1`, `mgmt-v1`, `effects-v1` and `on-behalf-v1`. A daemon-backed receiver offers it only when it offers `on-behalf-v1` and its connected daemon is at least 0.44.5, which supports required federated stamps. A `deferred` member of any JSON type on a session without negotiated `deferred-v1` is a §12 protocol violation. Header decoding preserves any JSON value, including `null`; on a negotiated session, validation of a new call requires exactly `true` and an `on_behalf_of` claim, otherwise `fed_bad_call`. Replay lookup precedes that new-call validation (§8.11).
   - **`mgmt-v1`** — the peer understands ManagementSurface catalog entries (§7.1) and `surface:"management"` calls (§8.1). A sender never includes `management` entries in snapshots toward, or emits management calls toward, a peer without it.
   - **`effects-v1`** — the peer implements the §8.8 effect ledger: the `mutating` call marker, `effect_status`/`effect_status_result`, and the `confirmed_watermark` field. A MUTATING call toward a peer without `effects-v1` is refused at the origin with `fed_effects_unsupported` — never sent unprotected. Pure calls interop with phase-1 peers unchanged.
@@ -1573,7 +1574,8 @@ carry no claims. A claim on a session without `on-behalf-v1` is a §12 violation
 | `run` | `agent_id` | opaque token as above |
 | `flow` | `flow_id`, `flow_version`, `flow_install_id`, `flow_code_hash` | opaque token; JSON integer 1..2^53−1; opaque token; exactly 64 lowercase hex |
 
-A claim has no other identity fields. Equality is field by field on these
+A claim has no other identity fields except the negotiated additions in §8.12.
+Equality is field by field on these
 canonical forms, including absent versus present claims. Optional `agent_name`
 (agent, run, or a worker with `on_behalf_of`) and `flow_name` (flow) are display
 only: 1–80 characters, with the same plain-text rule as a federated peer name.
@@ -1597,8 +1599,10 @@ admission or effect-id minting. Worker attribution is optional and never lends
 the named agent's authority. Scope claims are keyed by full route handle, not
 reusable channel. Display names are looked up from local records, filtered with
 `display_safe`, cut to 80 characters, and omitted if unknown or lookup fails.
-Every re-export declares exactly `scope-on-behalf-of/v1`, `flow-scopes/v1`,
-`flow-identity-scopes/v1`, and `agent-run-scopes/v1`; worker runs remain unsupported.
+Every re-export declares `scope-on-behalf-of/v1`, `flow-scopes/v1`,
+`flow-identity-scopes/v1`, `agent-run-scopes/v1`, and `scope-workdir/v1`.
+The last declaration lets the daemon provide project facts in the stamp; worker
+runs remain unsupported.
 
 A negotiated sender transmits the derived claim. Toward an older receiver,
 agent and worker calls are sent claimless, unchanged; flow and run calls are
@@ -1683,6 +1687,61 @@ The mismatch conformance case is a peer resending an executed seq with a
 different claim: it answers `fed_claim_mismatch`, keeps the recorded outcome,
 and never reports not sent. It is not an origin lost-reply recovery path,
 because callosum origins do not resend call frames.
+
+### 8.12 Call origin facts (`call-origin-v1` amendment)
+
+A `call` on a negotiated session may carry `origin`, a closed object:
+
+```json
+{"principal":"reserved:scope-origin","project":{"project_id":"project-1","root_key":{"kind":"remote","key":"team/repo"}}}
+```
+
+- `principal` is required: `"direct"` or `"reserved:<module id>"`, where
+  `<module id>` passes subc's module-id validator.
+- `project` is optional. It is the closed subc `FederatedProject` object:
+  `project_id` is an opaque token (1–256 printable non-space ASCII bytes), and
+  `root_key` is a closed object with `kind` (`"remote"` or `"label"`) and `key`
+  (1–128 printable non-space ASCII bytes). Both members of each object are
+  required. A filesystem path is never sent; receivers resolve the portable
+  pair through their own project registry.
+- A `run` claim may include `run_id`, validated by subc's `validate_run_id`.
+  A `flow` claim may include its owning `agent_id`, using the §8.11 agent token
+  rule. Both are 1–256 printable non-space ASCII bytes and count as identity.
+  Optional members are omitted, never `null`.
+
+The origin uses only the daemon's fixed bind principal and scope stamp, never
+the caller's bind identity or arguments. A verified reserved module or direct
+principal supplies `principal` even without a scope; an absent or unverified
+principal supplies no `origin`. The project is included only when both project
+keys are stamped. A run contributes its stamped `run_id`; a flow contributes
+its stamped `agent_id` if present. A newly submitted deferred call captures
+these same facts at submission; an older queued item never reconstructs missing
+facts. The existing local refusal rules remain in force. Without
+`call-origin-v1`, the sender uses the old wire shape: no `origin`, and no new
+members on run or flow claims. Watches carry no `origin` in v1; `subscribe`
+and share headers remain closed.
+
+The header decoder preserves any strict JSON value for `origin`, including
+`null`. At step 3 of §8.11, replay compares both the canonical claim and the
+origin facts against the original call, including absence versus presence;
+a difference answers `fed_claim_mismatch` without changing the recorded
+outcome. At step 4, malformed `origin` or claim additions, their presence
+without `call-origin-v1`, or `origin` on a call from any non-computer peer
+answer `fed_bad_call`. These refusals do not close the session.
+
+A receiving provider that declares `scope-federated/v1` sees the principal
+and project as `FederatedAttributes.origin_principal` and `.project`, and
+the new run/flow members in `.remote_claim`. The paired computer's stable
+`peer_box_id` comes only from the local pairing record's bound machine id,
+never from `hello`. A daemon that advertises `scope-federated/v2` can receive
+that id in both base and child scopes, even without a negotiated wire feature;
+the id is absent for other peer classes or if no id was bound at pairing.
+Without daemon v2 support, the receiver uses the old federated stamp shape.
+
+The scope identity includes both the canonical claim and the origin facts, so
+changing either selects a different child scope. An origin without a claim
+also uses a child scope. Calls with neither use the device base scope. Origin
+and claim scopes share the same limits, eviction, and carrier rules (§8.11).
 
 ## 9. Keepalive and partition
 

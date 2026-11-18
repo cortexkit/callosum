@@ -193,6 +193,7 @@ fn manifest(id: &str) -> ModuleManifest {
 struct ScopedCaller {
     consumer: Arc<SubcConsumer>,
     scope: ScopeSelector,
+    run: ScopeSelector,
 }
 
 #[async_trait::async_trait]
@@ -200,7 +201,11 @@ impl ModuleHandler for ScopedCaller {
     async fn handle(&self, _ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let module = request["arguments"]["module"].as_str().unwrap();
-        let scope = (request["arguments"]["scoped"] == true).then(|| self.scope.clone());
+        let scope = if request["arguments"]["run"] == true {
+            Some(self.run.clone())
+        } else {
+            (request["arguments"]["scoped"] == true).then(|| self.scope.clone())
+        };
         match self
             .consumer
             .call(
@@ -226,7 +231,9 @@ impl ModuleHandler for ScopedCaller {
 }
 
 async fn serve_scope_caller(connection: &std::path::Path, id: &str, consumer: Arc<SubcConsumer>) {
-    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeRecord, ScopeRecordOutcome};
+    use subc_protocol::scope::{
+        RootKey, RootKeyKind, ScopeAttributes, ScopeKind, ScopeRecord, ScopeRecordOutcome,
+    };
     let scope = ScopeSelector::new(
         subc_protocol::Principal::Reserved {
             module_id: id.into(),
@@ -234,10 +241,15 @@ async fn serve_scope_caller(connection: &std::path::Path, id: &str, consumer: Ar
         "stub-head",
         Some(1),
     );
+    let run = ScopeSelector::new(scope.owner.clone(), "stub-run", Some(1));
     let (handle, serve) = subc_client_rs::serve_with_handle(
         connection,
         manifest(id),
-        ScopedCaller { consumer, scope },
+        ScopedCaller {
+            consumer,
+            scope,
+            run,
+        },
     )
     .await
     .unwrap();
@@ -247,14 +259,32 @@ async fn serve_scope_caller(connection: &std::path::Path, id: &str, consumer: Ar
             .with_agent_id(Some("sage".into()))
             .with_delegates(true),
     );
-    let reply = handle.scope_sync(1, vec![record]).await.unwrap();
-    assert_eq!(reply.results.len(), 1);
-    assert_ne!(
-        reply.results[0].outcome,
-        ScopeRecordOutcome::Refused,
-        "origin stub must be a configured scope authority"
-    );
     let journal = PathBuf::from(std::env::var_os("FED_SCOPE_JOURNAL").unwrap());
+    let mut records = vec![record];
+    if handle.daemon_supports("scope-federated/v2") {
+        records.push(
+            ScopeRecord::new("stub-run", 1, ScopeKind::Head)
+                .with_workdir(Some(journal.to_string_lossy().into_owned()))
+                .with_project_id(Some("fixture-project".into()))
+                .with_root_key(Some(RootKey::new(RootKeyKind::Remote, "fixtures/scope")))
+                .with_attributes(
+                    ScopeAttributes::new()
+                        .with_agent_id(Some("sage".into()))
+                        .with_run_id(Some("run-1".into())),
+                ),
+        );
+    }
+    let count = records.len();
+    let reply = handle.scope_sync(1, records).await.unwrap();
+    assert_eq!(reply.results.len(), count);
+    assert!(
+        reply
+            .results
+            .iter()
+            .all(|result| result.outcome != ScopeRecordOutcome::Refused),
+        "origin stub must be a configured scope authority; scope results {:?}",
+        reply.results
+    );
     std::fs::write(journal.join("head-ready"), b"ready").unwrap();
     task.await.unwrap().unwrap();
 }

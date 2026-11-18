@@ -741,7 +741,7 @@
             let link = link.clone();
             let stamp = Arc::clone(&stamp);
             async move {
-                link.send_stamped(call(), Duration::from_secs(30), Some(&stamp))
+                link.send_stamped(call(), None, Duration::from_secs(30), Some(&stamp))
                     .await
             }
         });
@@ -752,7 +752,7 @@
         wait_for_parked(&gate, 1).await;
         assert_eq!(stamp.get(), None, "parked call must remain unstamped");
         assert_eq!(
-            link.send_stamped(call(), Duration::from_millis(10), None)
+            link.send_stamped(call(), None, Duration::from_millis(10), None)
                 .await,
             Err(PeerLinkSendError::Busy)
         );

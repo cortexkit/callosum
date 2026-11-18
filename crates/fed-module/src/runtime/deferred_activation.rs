@@ -667,6 +667,7 @@ pub(super) mod tests {
             ),
             expected: RouteAuthorizeExpected::new(ScopeKind::Head, &attributes),
             claim: json!({"kind":"agent", "agent_id":"sage"}),
+            origin: None,
             target,
         }
     }
