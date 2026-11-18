@@ -1195,17 +1195,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
     },
     "test-vectors/peer-keys-v3/README.md": {
-        "sha256": "3eeffe87745ca8bda4164cf45be8bb9de22253d535fb8d46dc27c3aa79e8e629",
+        "sha256": "556ea4b46e8a81e988cd26c1dc5c270e05e4395a275b3f6569179cc4732d02a5",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "test-vectors/peer-keys-v3/README.md",
     },
     "test-vectors/peer-keys-v3/SHA256SUMS": {
-        "sha256": "867f077792c4a8406f28cb2950f371daa852bf11bf2b1dc25f966fb419f1323c",
+        "sha256": "2cb1f66c7de3de4fbb5b424b79890a82fd69a2b31ddfb1bfddc3e8374f92cba5",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "test-vectors/peer-keys-v3/SHA256SUMS",
     },
     "test-vectors/peer-keys-v3/cases.json": {
-        "sha256": "ad6b6bc5ecc43edf79d8f9480b14d2c7123ff2c5dfdb01887cf63ac72d6b5cb0",
+        "sha256": "b5243386c46b0551c21f24f45dd696fb8edaa2dcb260b71e0d4f7da7e880979c",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
     },

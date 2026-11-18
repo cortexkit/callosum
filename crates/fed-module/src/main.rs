@@ -2476,7 +2476,13 @@ fn peer_keys_response(peers: &[PeerKeys], caller: Option<&subc_protocol::Princip
     const RESTRICTED_KINDS: &[(&str, &[&str])] = &[
         (fed_module::runtime::VAULT_TRANSFER_KIND, &["claustrum"]),
         (fed_module::runtime::FLEET_EPOCH_WRAP_KIND, &["claustrum"]),
-        (fed_module::runtime::BUS_SEAL_KIND, &["ckbus", "claustrum"]),
+        // Engram seals agent-move keys to the same public key. The vault keeps
+        // the two uses apart: `credential.open` requires a per-caller HPKE
+        // `info` prefix, so neither module can open the other's payloads.
+        (
+            fed_module::runtime::BUS_SEAL_KIND,
+            &["ckbus", "claustrum", "engram"],
+        ),
     ];
     let reserved_module = match caller {
         Some(subc_protocol::Principal::Reserved { module_id }) => Some(module_id.as_str()),

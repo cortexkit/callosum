@@ -2070,7 +2070,7 @@ peer exposure list names it.
 | `callosum.hub_watch` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_set` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
 | `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
-| `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus` and `reserved:claustrum` | Never federated |
+| `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus`, `reserved:claustrum` and `reserved:engram` | Never federated |
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
