@@ -724,5 +724,6 @@ async fn cancel_and_follow(
 }
 
 #[cfg(test)]
-#[path = "remote_pair_ops_tests.rs"]
-mod tests;
+mod tests {
+    include!("remote_pair_ops_tests.rs");
+}

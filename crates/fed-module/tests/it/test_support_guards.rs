@@ -171,7 +171,8 @@ fn test_files(sources: &[Source]) -> BTreeSet<String> {
                 if !cover.get(at).copied().unwrap_or(false) {
                     continue;
                 }
-                if let Some(target) = include_target(&text[at..]) {
+                // `at` counts chars for the cover; slice by the byte offset.
+                if let Some(target) = include_target(&text[offset..]) {
                     discovered.insert(file_name(&target));
                 }
             }
