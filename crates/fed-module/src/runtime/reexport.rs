@@ -1471,110 +1471,21 @@ impl ReexportHandler {
         }
     }
 
+    #[cfg(test)] // Test seam for the daemon's existing settlement assertions.
     pub(super) fn nonsettling_terminal(terminal: &OutboundTerminal) -> Option<(String, String)> {
-        if terminal.body_omitted {
-            return Some((
-                "fed_dispatch_ambiguous".to_string(),
-                "peer replay omitted the terminal body".to_string(),
-            ));
-        }
-        if terminal.kind != CallFrameKind::Error {
-            return None;
-        }
-        let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body).ok()?;
-        matches!(
-            error.code.as_str(),
-            "fed_deadline"
-                | "fed_cancelled"
-                // Two spellings, and they are NOT a migration pair — both are
-                // permanent. `fed_session_closed` is a peer SESSION ending with
-                // calls in flight (the serving forwarder's per-session
-                // teardown). `fed_shutdown` is the peer RUNTIME going away, and
-                // is still emitted as a bye code by this daemon's own teardown
-                // (`SHUTDOWN_BYE`), where the name is accurate.
-                //
-                // A peer on an older build also emits `fed_shutdown` for the
-                // session case, so this arm cannot distinguish them — but it
-                // does not need to: neither is an outcome, so an interrupted
-                // call is equally un-settled either way. They differ only in
-                // what they tell a human reading a log.
-                //
-                // Do not delete `fed_shutdown` here as legacy. It has a live
-                // meaning of its own.
-                //
-                // The unknown-code arm of `ledgered_terminal_disposition`
-                // already settles any unrecognised `fed_` code as Ambiguous, so
-                // neither spelling could fabricate a Recorded outcome even if
-                // it were absent here. Listed explicitly anyway: that arm is a
-                // general default someone may reasonably narrow later, and on
-                // that day every seam relying on it fails at once and silently.
-                // An explicit entry fails loudly instead.
-                | "fed_session_closed"
-                | "fed_shutdown"
-                | "fed_dispatch_ambiguous"
-                | fed_core::rdv::FED_SUSPENDED_TERMINAL
+        cortexkit_fed_client::nonsettling_terminal(
+            terminal.kind,
+            &terminal.body,
+            terminal.body_omitted,
         )
-        .then(|| (error.code, error.message))
     }
 
+    #[cfg(test)] // Test seam for the daemon's existing settlement assertions.
     pub(super) fn ledgered_terminal_disposition(
         effect: &EffectRef,
         terminal: &OutboundTerminal,
     ) -> LedgeredTerminalDisposition {
-        if terminal.kind != CallFrameKind::Error {
-            return LedgeredTerminalDisposition::Recorded;
-        }
-        let error = match serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body) {
-            Ok(error) => error,
-            Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "peer returned an undecodable error terminal for ledgered effect {}:{}; settling ambiguous: {error}",
-                    effect.incarnation,
-                    effect.seq
-                );
-                return LedgeredTerminalDisposition::Ambiguous;
-            }
-        };
-        match error.code.as_str() {
-            "fed_body_too_large" => LedgeredTerminalDisposition::Recorded,
-            // Unreachable through `settle_terminal`, which is the only
-            // production caller: `nonsettling_terminal` lists this same code and
-            // returns before the disposition is consulted, so the advisory path
-            // fences the generation and hands off to recovery instead. Kept
-            // because the two lists are maintained separately and this classifier
-            // is public enough to be called directly -- and because Ambiguous is
-            // the only safe answer if that ordering ever changes. Collapsing it
-            // to NotSent would tell the origin a possibly-executed mutation was
-            // never sent, which is the double-execution direction.
-            fed_core::rdv::FED_SUSPENDED_TERMINAL => LedgeredTerminalDisposition::Ambiguous,
-            "fed_not_exposed"
-            | "fed_unknown_module"
-            | "fed_bad_call"
-            | "fed_claim_unsupported"
-            | "fed_not_deferrable"
-            | "fed_deferred_quota_full"
-            | "fed_peer_away"
-            | "fed_busy"
-            | "fed_duplicate_effect"
-            | "fed_ledger_full"
-            // The serving side sends it only before ledger admission and
-            // before the dispatch fence lets the call run (fed-wire §8.8).
-            | "fed_not_ready"
-            | "fed_target_unavailable"
-            | "fed_internal" => LedgeredTerminalDisposition::NotSent,
-            "fed_seq_fenced" | "fed_outcome_expired" | "fed_claim_mismatch" => {
-                LedgeredTerminalDisposition::Ambiguous
-            }
-            code if !code.starts_with("fed_") => LedgeredTerminalDisposition::Recorded,
-            code => {
-                tracing::warn!(target: "runtime",
-                    "peer returned unrecognized federation error terminal {code} for ledgered effect {}:{}; settling ambiguous",
-                    effect.incarnation,
-                    effect.seq
-                );
-                LedgeredTerminalDisposition::Ambiguous
-            }
-        }
+        cortexkit_fed_client::ledgered_terminal_disposition(effect, terminal.kind, &terminal.body)
     }
 
     async fn settle_terminal(
@@ -1583,7 +1494,11 @@ impl ReexportHandler {
         terminal: &OutboundTerminal,
         mut mutation: MutationAdmission,
     ) -> Result<(), subc_client_rs::HandlerOutcome> {
-        if let Some((code, message)) = Self::nonsettling_terminal(terminal) {
+        if let Some((code, message)) = cortexkit_fed_client::nonsettling_terminal(
+            terminal.kind,
+            &terminal.body,
+            terminal.body_omitted,
+        ) {
             self.health.set_gate_closed_for_peer(
                 self.admission
                     .health
@@ -1606,7 +1521,11 @@ impl ReexportHandler {
         let admission = Arc::clone(&self.admission);
         let peer_fp = self.peer_fp.clone();
         let durable_effect = effect.clone();
-        let disposition = Self::ledgered_terminal_disposition(effect, terminal);
+        let disposition = cortexkit_fed_client::ledgered_terminal_disposition(
+            effect,
+            terminal.kind,
+            &terminal.body,
+        );
         let kind = terminal.kind;
         let binary = terminal.binary;
         let body = terminal.body.clone();

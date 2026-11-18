@@ -424,7 +424,11 @@ name = "cortexkit-fed-client"
 version = "0.1.0"
 dependencies = [
  "fed-core",
+ "futures-util",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -843,6 +847,7 @@ dependencies = [
  "bytes",
  "cortexkit-bus-client",
  "cortexkit-claustrum-client",
+ "cortexkit-fed-client",
  "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-role-agent-inbox",

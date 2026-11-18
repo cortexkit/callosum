@@ -102,10 +102,6 @@ use crate::{
     profile_health::ProfileHealthGauge,
     rdv_relay::{RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole},
     reachability::{PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES},
-    recovery::{
-        pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
-        RecoveryContext, RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
-    },
     reexport::{
         preflight_manifests, reexportable_for_peer, validate_class_a, CatalogCapViolation,
         CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
@@ -122,6 +118,14 @@ use crate::{
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
+
+use cortexkit_fed_client::{
+    pending_status_queries, reconcile_peer, LedgeredTerminalDisposition, PendingStatusQueries,
+    ReconcileResult, RecoveryAccounting, RecoveryPermit, RecoverySettlement, RecoveryWaiters,
+    StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+};
+
+type RecoveryContext = cortexkit_fed_client::RecoveryContext<PeerAdmission, RecoveryOwner>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteEndpoint {
@@ -174,8 +178,6 @@ const AUDIT_MAX_BATCHES_PER_WAKE: usize = 8;
 const _: () = assert!(AUDIT_PRUNE_BATCH_ROWS > 0);
 const _: () = assert!(AUDIT_MAX_BATCHES_PER_WAKE > 0);
 
-pub(crate) const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
-pub(crate) const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
 const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
 const STARTUP_BUFFER_OVERFLOW_BYE: &str = "fed_startup_buffer_overflow";
 const FORWARDER_OUTPUT_CHANNEL_CAPACITY: usize = 64;
@@ -1886,13 +1888,6 @@ struct OutboundTerminal {
     body_omitted: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LedgeredTerminalDisposition {
-    Recorded,
-    NotSent,
-    Ambiguous,
-}
-
 enum OutboundReply {
     Terminal(OutboundTerminal),
     Recovery(RecoverySettlement),
@@ -1905,6 +1900,38 @@ pub(crate) struct RecoveryOwner {
     peer_fp: String,
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+}
+
+impl RecoveryAccounting for PeerAdmission {
+    fn record_origin_terminal(&self, effect: &EffectRef, bytes: u64) {
+        Self::record_origin_terminal(self, effect, bytes);
+    }
+
+    fn release_origin_reservation(&self, effect: &EffectRef) {
+        Self::release_origin_reservation(self, effect);
+    }
+}
+
+impl RecoveryWaiters for RecoveryOwner {
+    fn matches_peer(&self, peer: &str) -> bool {
+        Self::matches_peer(self, peer)
+    }
+
+    fn effects(&self) -> Vec<EffectRef> {
+        Self::effects(self)
+    }
+
+    fn resolve_vacuous(&self, effect: &EffectRef) {
+        Self::resolve_vacuous(self, effect);
+    }
+
+    fn poison_epoch(&self, epoch: &str) {
+        Self::poison_epoch(self, epoch);
+    }
+
+    async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
+        Self::deliver(self, effect, settlement).await;
+    }
 }
 
 /// A session's subscription authority: the peer admission state, pinned to
