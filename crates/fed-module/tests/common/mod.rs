@@ -993,6 +993,26 @@ pub(crate) struct OriginStore {
     pub(crate) peer_epoch_poison: Vec<(String, String, i64, String)>,
 }
 
+/// Read one effect while its recovery answer is held by the scripted peer.
+pub(crate) fn assert_origin_effect_unsettled(rig: &DaemonRig, effect: &fed_core::frame::EffectRef) {
+    let conn = rusqlite::Connection::open_with_flags(
+        rig.rig.join("data/cortexkit/callosum/store.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let state: String = conn
+        .query_row(
+            "SELECT state FROM send_log WHERE incarnation = ?1 AND seq = ?2",
+            rusqlite::params![&effect.incarnation, effect.seq],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        matches!(state.as_str(), "intent" | "sent"),
+        "consumer deadline settled the durable row as {state}"
+    );
+}
+
 // Read only after OriginRig::stop_retaining confirms the daemon and callosum exited.
 pub(crate) fn read_origin_store(root: &Path) -> OriginStore {
     fn visit(path: &Path) -> Option<OriginStore> {
