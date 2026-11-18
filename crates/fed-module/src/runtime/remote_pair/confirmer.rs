@@ -252,8 +252,9 @@ impl Confirmer {
             }
             attempt.cancelled = true;
             attempt.prompt_ended.cancel();
-            // Cancellation can race a committed grant. Wait for the target's
-            // remote_pair_done before showing either outcome.
+            // Cancellation can race a grant the target already committed, so
+            // show neither outcome until the target's final `remote_pair_done`
+            // frame (fed-wire §3.10) says whether the device was granted.
             self.publish(attempt, "cancelling", Value::Null);
             (attempt.target.clone(), attempt.window)
         };
