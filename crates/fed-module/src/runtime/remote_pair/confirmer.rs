@@ -234,8 +234,8 @@ impl Confirmer {
             }
             attempt.cancelled = true;
             attempt.prompt_ended.cancel();
-            // T decides whether cancel won the race with a committed grant.
-            // Do not publish a terminal state until its done arrives.
+            // Cancellation can race a committed grant. Wait for the target's
+            // remote_pair_done before showing either outcome.
             self.publish(attempt, "cancelling", Value::Null);
             (attempt.target.clone(), attempt.window)
         };

@@ -545,8 +545,8 @@ pub async fn initiate_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     initiate_with(stream, local, responder_static, builder).await
 }
 
-/// Initiate a standalone §3.10 handshake. Callers still have to enforce
-/// the carrier and authenticated key order before exchanging frames.
+/// Initiate a standalone remote pairing handshake. Callers enforce the
+/// carrier and key order specified by the Noise role table in fed-wire §3.10.
 pub async fn initiate_remote_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &DeviceKeypair,
