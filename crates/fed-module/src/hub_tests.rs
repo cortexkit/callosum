@@ -487,8 +487,13 @@ async fn hub_watch_opens_with_the_read_body_and_emits_a_changed_pin() {
     .expect("hub watch did not emit the changed pin");
     assert!(matches!(result, HandlerOutcome::Streamed));
     assert_eq!(notices.len(), 2);
-    assert_eq!(notices[0], json!({"hub": null}));
+    // The unpinned self choice is visible at once, so ck-bus can set up the hub
+    // that will publish the pin; the pin then arrives as a change.
+    assert_eq!(notices[0]["hub"]["source"], "self");
+    assert_eq!(notices[0]["hub"]["fingerprint"], json!(own));
+    assert!(notices[0]["hub"].get("spki_sha256").is_none());
     assert_eq!(notices[1], f.runtime.hub_read().unwrap());
+    assert!(notices[1]["hub"]["spki_sha256"].is_string());
 }
 
 struct CkbusFake(Result<Value, String>);
@@ -755,6 +760,26 @@ async fn hub_failed_identity_read_keeps_pin_but_explicit_null_withdraws_and_rota
     assert_eq!(
         f.shared.health.own_record_sessions().generation(),
         generation + 2
+    );
+}
+
+#[test]
+fn self_choice_without_pin_is_projected_but_a_peer_choice_is_not() {
+    // ck-bus sets up the hub only after it reads `source: "self"`, and its pin
+    // exists only after that setup, so hiding an unpinned self choice deadlocks.
+    let unpinned = announcement(A, 3, B);
+    assert!(unpinned.pin.is_none());
+    assert_eq!(
+        read_body(&unpinned, true, vec![]),
+        json!({"hub": {"source": "self", "fingerprint": A, "generation": "3", "candidates": []}})
+    );
+    assert_eq!(
+        read_body(
+            &unpinned,
+            false,
+            vec![json!({"host": "192.168.1.46", "port": 7422, "kind": "lan"})]
+        ),
+        json!({"hub": null})
     );
 }
 

@@ -6,13 +6,24 @@ use std::sync::Arc;
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
 use subc_protocol::Principal;
 
+/// The hub computer sees its own choice before ck-bus has published a pin:
+/// ck-bus sets up the hub only after it reads `source: "self"`, and the pin
+/// exists only after that setup. So a self choice without a pin omits
+/// `spki_sha256`. Another computer's choice stays hidden until it has a pin,
+/// because a leaf can't verify a hub it has no pin for.
 pub fn read_body(hub: &HubAnnouncement, is_self: bool, candidates: Vec<Value>) -> Value {
     match (&hub.choice.fingerprint, &hub.pin) {
-        (Some(fingerprint), Some(pin)) if hub.choice.kind == "computer" => json!({"hub": {
-            "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
-            "spki_sha256": pin.spki_sha256, "generation": hub.choice.generation.to_string(),
-            "candidates": if is_self { Vec::new() } else { candidates },
-        }}),
+        (Some(fingerprint), pin) if hub.choice.kind == "computer" && (pin.is_some() || is_self) => {
+            let mut body = json!({
+                "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
+                "generation": hub.choice.generation.to_string(),
+                "candidates": if is_self { Vec::new() } else { candidates },
+            });
+            if let Some(pin) = pin {
+                body["spki_sha256"] = json!(pin.spki_sha256);
+            }
+            json!({ "hub": body })
+        }
         _ => json!({"hub": null}),
     }
 }

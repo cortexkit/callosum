@@ -150,11 +150,13 @@ impl RendezvousRuntime {
         let Some(fingerprint) = hub.choice.fingerprint.as_deref() else {
             return Ok(json!({"hub": null}));
         };
-        let Some(pin) = hub.pin.as_ref() else {
-            return Ok(json!({"hub": null}));
-        };
         let own = self.shared.keypair.public();
         let is_self = fingerprint == own.fingerprint();
+        let pin = match (hub.pin.as_ref(), is_self) {
+            (Some(pin), _) => Some(pin),
+            (None, true) => None,
+            (None, false) => return Ok(json!({"hub": null})),
+        };
         let key = if is_self {
             own
         } else {
@@ -184,6 +186,7 @@ impl RendezvousRuntime {
         let candidates = if is_self {
             Vec::new()
         } else {
+            let pin = pin.expect("another computer's choice is projected only with a pin");
             self.hub_candidates(key, pin.leaf_port)?
         };
         Ok(crate::hub::read_body(&hub, is_self, candidates))

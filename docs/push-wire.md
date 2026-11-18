@@ -2143,9 +2143,11 @@ The watch emits a complete body on open and whenever the projection changes:
 ```
 
 The hub is null if no choice or a cleared choice is held, the chosen computer is
-unpaired here or removed from the account by an account-signed tombstone, or its
-pin is not known. For this computer,
-`source` is `self` and `candidates` is empty. For a peer, current candidate
+unpaired here or removed from the account by an account-signed tombstone, or
+another computer was chosen and its pin is not known. When this computer is the
+hub, `source` is `self` and `candidates` is empty, and the choice shows even
+before its pin is known, with `spki_sha256` omitted: ckbus sets up the hub only
+after it reads that choice, and the pin exists only after that setup. For a peer, current candidate
 addresses are best first and use the announced leaf port. Addresses are advisory;
 the hub's TLS public-key pin (the SHA-256 of its SubjectPublicKeyInfo) is the
 authority. `devices_read` and `devices_watch` include the same
