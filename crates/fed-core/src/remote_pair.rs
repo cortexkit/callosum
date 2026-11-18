@@ -637,7 +637,8 @@ fn read_header(header: &[u8], limit: usize) -> Result<Map<String, Value>, FrameE
 }
 
 /// An identifiable proof with invalid base64 is not a malformed frame. The
-/// receiver consumes the proof slot but cannot use it to upgrade the grant.
+/// receiver consumes the proof slot, and the pairing is granted without a
+/// release-build mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceivedFrame {
     Frame(Frame),
