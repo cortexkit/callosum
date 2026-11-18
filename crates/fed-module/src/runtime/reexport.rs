@@ -1260,24 +1260,16 @@ impl ReexportHandler {
             CallSurfaceKind::Management => "method",
         };
         let call_name = parse_origin_call_metadata(body, name_field).call_name;
-        let mutating = match surface_kind {
-            CallSurfaceKind::Tool => call_name
-                .as_ref()
-                .and_then(|name| self.tool_modes.get(name))
-                .is_some_and(|mode| {
-                    matches!(
-                        mode,
-                        WireExecutionMode::Mutating | WireExecutionMode::Unfenceable
-                    )
-                }),
-            CallSurfaceKind::Management => call_name
-                .as_ref()
-                .and_then(|name| self.ops_modes.get(name))
-                .is_some_and(|kind| matches!(kind, WireOpKind::Mutate)),
+        let surface = match surface_kind {
+            CallSurfaceKind::Tool => CallSurface::Tool,
+            CallSurfaceKind::Management => CallSurface::Management,
         };
-        // Unknown or unparsable call names are not a security decision here: the
-        // serving side is authoritative for exposure and body validation. The
-        // origin lookup only decides whether to trigger its send-log ledger.
+        let mutating = cortexkit_fed_client::classify_call(
+            &surface,
+            call_name.as_deref(),
+            &self.tool_modes,
+            &self.ops_modes,
+        ) == cortexkit_fed_client::CallMutability::Mutating;
         (call_name, mutating)
     }
 

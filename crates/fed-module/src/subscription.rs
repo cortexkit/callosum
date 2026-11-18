@@ -2665,6 +2665,7 @@ mod tests {
                 operations: ops
                     .iter()
                     .map(|(name, _)| ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: name.to_string(),
                         kind: WireOpKind::Query,

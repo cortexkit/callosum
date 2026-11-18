@@ -67,11 +67,13 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
             management: Some(fed_core::catalog::ManagementSurface {
                 operations: vec![
                     ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: "chunk".to_string(),
                         kind,
                     },
                     ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: "plain".to_string(),
                         kind,

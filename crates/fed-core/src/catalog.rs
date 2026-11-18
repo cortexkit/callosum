@@ -113,6 +113,8 @@ pub struct ManagementOp {
     pub name: String,
     pub kind: WireOpKind,
     pub deferrable: bool,
+    /// The valid raw-payload limit advertised for this unary operation, if any.
+    pub payload_max_bytes: Option<u64>,
 }
 
 /// A translated (already filtered) remote module entry.
@@ -389,6 +391,8 @@ pub struct CatalogNegotiation {
 ///   `delivery` → drop OPERATION (watch queries require subscriptions),
 /// - `confirm` present with a value other than true → drop OPERATION (true is
 ///   accepted but not retained),
+/// - `payload` on a watch or with an invalid limit → treat the declaration as
+///   absent, leaving the operation's other catalog fields unchanged,
 /// - unknown `concurrency` / bad module_id / invalid conditional tool shape /
 ///   non-object shape → drop MODULE,
 /// - duplicate module_ids (all copies) / duplicate tool or operation names /
@@ -557,6 +561,13 @@ pub fn translate_snapshot(
                             kind,
                             deferrable: negotiation.deferred_v1
                                 && operation_obj.get("deferrable") == Some(&Value::Bool(true)),
+                            payload_max_bytes: operation_obj
+                                .get("payload")
+                                .and_then(|payload| payload.get("max_bytes"))
+                                .and_then(Value::as_u64)
+                                .filter(|max| {
+                                    !watch && (1..=MAX_DECLARED_PAYLOAD_BYTES).contains(max)
+                                }),
                         });
                         if watch {
                             operation_delivery.insert(name.to_string(), "watch".to_string());
@@ -650,6 +661,32 @@ impl std::error::Error for CatalogError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translate_snapshot_retains_only_valid_unary_payload_declarations() {
+        let body = br#"{"modules":[{"module_id":"upload","management":{"operations":[
+            {"name":"chunk","kind":"mutate","payload":{"max_bytes":8388608}},
+            {"name":"zero","kind":"query","payload":{"max_bytes":0}},
+            {"name":"huge","kind":"query","payload":{"max_bytes":8388609}},
+            {"name":"wrong_type","kind":"query","payload":{"max_bytes":"4"}},
+            {"name":"watch","kind":"query","delivery":"watch","payload":{"max_bytes":4}}
+        ]}}]}"#;
+        let modules = translate_snapshot(
+            body,
+            CatalogNegotiation {
+                subscriptions: true,
+                deferred_v1: false,
+            },
+        )
+        .unwrap();
+        let ops = &modules[0].management.as_ref().unwrap().operations;
+        assert_eq!(
+            ops.iter()
+                .map(|op| op.payload_max_bytes)
+                .collect::<Vec<_>>(),
+            vec![Some(MAX_DECLARED_PAYLOAD_BYTES), None, None, None, None]
+        );
+    }
     use crate::identity::DeviceKeypair;
     use crate::profile::Profile;
 
@@ -724,11 +761,13 @@ mod tests {
                 management: Some(ManagementSurface {
                     operations: vec![
                         ManagementOp {
+                            payload_max_bytes: None,
                             deferrable: false,
                             name: "usage.get".into(),
                             kind: WireOpKind::Query,
                         },
                         ManagementOp {
+                            payload_max_bytes: None,
                             deferrable: false,
                             name: "usage.reset".into(),
                             kind: WireOpKind::Mutate,
@@ -768,6 +807,7 @@ mod tests {
                 tools: vec![],
                 management: Some(ManagementSurface {
                     operations: vec![ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: "usage.get".into(),
                         kind: WireOpKind::Query,
@@ -1660,11 +1700,13 @@ mod tests {
             modules[0].management.as_ref().unwrap().operations,
             vec![
                 ManagementOp {
+                    payload_max_bytes: None,
                     deferrable: false,
                     name: "usage.get".into(),
                     kind: WireOpKind::Query
                 },
                 ManagementOp {
+                    payload_max_bytes: None,
                     deferrable: false,
                     name: "usage.reset".into(),
                     kind: WireOpKind::Mutate
@@ -1698,6 +1740,7 @@ mod tests {
         assert_eq!(
             modules[0].management.as_ref().unwrap().operations,
             vec![ManagementOp {
+                payload_max_bytes: None,
                 deferrable: false,
                 name: "usage.get".into(),
                 kind: WireOpKind::Query,

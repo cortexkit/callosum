@@ -355,16 +355,19 @@ pub(crate) mod fixture {
                     management: Some(ManagementSurface {
                         operations: vec![
                             ManagementOp {
+                                payload_max_bytes: None,
                                 deferrable: false,
                                 name: "watch".into(),
                                 kind: WireOpKind::Query,
                             },
                             ManagementOp {
+                                payload_max_bytes: None,
                                 deferrable: false,
                                 name: "mutate".into(),
                                 kind: WireOpKind::Mutate,
                             },
                             ManagementOp {
+                                payload_max_bytes: None,
                                 deferrable: false,
                                 name: "unary".into(),
                                 kind: WireOpKind::Query,
