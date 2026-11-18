@@ -88,7 +88,8 @@ pub enum OriginCallError {
     CatalogNotReady,
     /// The snapshot could not be translated.
     InvalidCatalog(CatalogError),
-    /// A failed in-process registry cannot be used safely.
+    /// This client's in-process call state could not be accessed safely,
+    /// for example after a thread panicked while holding it.
     StateUnavailable,
     /// Use the mutation entry point for the catalog entry.
     MutationRequired,

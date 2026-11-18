@@ -1393,7 +1393,8 @@ async fn origin_call_binary_error_cannot_prove_zero_dispatch() {
         }
     });
     let effect = wire.chunk(true).await;
-    // Opaque bytes can look like a federation error without carrying its proof.
+    // A binary reply's bytes can resemble a federation error, but they don't
+    // prove the mutation was never dispatched, so it must settle ambiguous.
     let terminal = Terminal {
         binary: true,
         ..busy()
