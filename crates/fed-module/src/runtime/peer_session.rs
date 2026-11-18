@@ -2111,6 +2111,14 @@ impl PeerSession {
             FedHeader::ShareReady | FedHeader::ShareCall { .. } | FedHeader::ShareResult { .. } => {
                 return self.begin_protocol_close().await;
             }
+            // The runtime does not offer remote pairing until it can enforce the ceremony.
+            FedHeader::RemotePairOpen { .. }
+            | FedHeader::RemotePairOpened(_)
+            | FedHeader::RemotePairCode { .. }
+            | FedHeader::RemotePairConfirm { .. }
+            | FedHeader::RemotePairCancel(_)
+            | FedHeader::RemotePairDone { .. }
+            | FedHeader::RemotePairRefused(_) => return self.begin_protocol_close().await,
             // The session driver closes an ordinary session that receives
             // `bridge_ready`, which belongs only to a leaf bridge (fed-wire
             // §3.9); should one get here, it is still a violation.

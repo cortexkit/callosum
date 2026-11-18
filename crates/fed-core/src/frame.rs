@@ -302,6 +302,25 @@ pub enum FedHeader {
         bridge_id: String,
         code: String,
     },
+    RemotePairOpen {
+        device_key: crate::remote_pair::Key,
+        class: crate::remote_pair::Class,
+    },
+    RemotePairOpened(crate::remote_pair::Window),
+    RemotePairCode {
+        attempt: crate::remote_pair::Attempt,
+        code: crate::remote_pair::Code,
+    },
+    RemotePairConfirm {
+        attempt: crate::remote_pair::Attempt,
+        decision: crate::remote_pair::Decision,
+    },
+    RemotePairCancel(crate::remote_pair::Window),
+    RemotePairDone {
+        window: crate::remote_pair::Window,
+        outcome: crate::remote_pair::DoneOutcome,
+    },
+    RemotePairRefused(crate::remote_pair::ControlRefusal),
     /// A type this implementation does not know. Ignored per §5/§11.
     Unknown {
         type_name: String,
@@ -313,6 +332,19 @@ pub enum FedHeader {
 pub const MAX_SESSION_ASSERTION_HEADER: usize = 16 * 1024;
 
 impl FedHeader {
+    pub fn is_remote_pair_control(&self) -> bool {
+        matches!(
+            self,
+            Self::RemotePairOpen { .. }
+                | Self::RemotePairOpened(_)
+                | Self::RemotePairCode { .. }
+                | Self::RemotePairConfirm { .. }
+                | Self::RemotePairCancel(_)
+                | Self::RemotePairDone { .. }
+                | Self::RemotePairRefused(_)
+        )
+    }
+
     /// Subscription traffic is asymmetric: only origins send subscribe/unsubscribe.
     /// Non-subscription types have their own direction rules at the caller.
     pub fn subscription_direction_allowed(&self, receiving_server: bool) -> bool {
@@ -1120,6 +1152,36 @@ pub fn valid_uuid(s: &str) -> bool {
     true
 }
 
+fn parse_remote_pair_header(
+    kind: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<FedHeader, HeaderError> {
+    use crate::remote_pair::{ControlRefusal, Frame};
+    Ok(
+        match crate::remote_pair::parse_frame(kind, obj).map_err(|_| HeaderError::FieldRange {
+            field: "remote pairing header",
+        })? {
+            Frame::Open { device_key, class } => FedHeader::RemotePairOpen { device_key, class },
+            Frame::Opened(window) => FedHeader::RemotePairOpened(window),
+            Frame::Code { attempt, code } => FedHeader::RemotePairCode { attempt, code },
+            Frame::Confirm { attempt, decision } => {
+                FedHeader::RemotePairConfirm { attempt, decision }
+            }
+            Frame::Cancel(window) => FedHeader::RemotePairCancel(window),
+            Frame::Done { window, outcome } => FedHeader::RemotePairDone { window, outcome },
+            Frame::OpenRefused(code) => FedHeader::RemotePairRefused(ControlRefusal::Open(code)),
+            Frame::WindowRefused { window, code } => {
+                FedHeader::RemotePairRefused(ControlRefusal::Window { window, code })
+            }
+            _ => {
+                return Err(HeaderError::FieldRange {
+                    field: "pairing-only type",
+                })
+            }
+        },
+    )
+}
+
 /// Parse and schema-validate a header document (fed-wire §5.0: binding
 /// schemas — a known type missing a required field or failing a type/range
 /// check is a protocol violation, never a guess).
@@ -1134,6 +1196,23 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
 
     let type_name = require_str(obj, "type")?;
     Ok(match type_name {
+        kind if crate::remote_pair::CONTROL_TYPES.contains(&kind) => {
+            parse_remote_pair_header(kind, obj)?
+        }
+        "pairing_result"
+        | "pair_commit"
+        | "pair_nonce"
+        | "pair_reveal"
+        | "pair_confirm"
+        | "pairing_attestation"
+        | "remote_pair_window"
+        | "remote_pair_match"
+        | "remote_pair_status"
+        | "remote_pair_result" => {
+            return Err(HeaderError::FieldRange {
+                field: "pairing-only type",
+            })
+        }
         "hello" => FedHeader::Hello(HelloHeader {
             versions: require_u64_array(obj, "versions")?,
             features: require_str_array(obj, "features")?,
@@ -2246,6 +2325,13 @@ pub(crate) fn header_type_name(header: &FedHeader) -> String {
         FedHeader::BridgeReady => "bridge_ready".to_string(),
         FedHeader::BridgeRequest { .. } => "bridge_request".to_string(),
         FedHeader::BridgeRefused { .. } => "bridge_refused".to_string(),
+        FedHeader::RemotePairOpen { .. } => "remote_pair_open".into(),
+        FedHeader::RemotePairOpened(_) => "remote_pair_opened".into(),
+        FedHeader::RemotePairCode { .. } => "remote_pair_code".into(),
+        FedHeader::RemotePairConfirm { .. } => "remote_pair_confirm".into(),
+        FedHeader::RemotePairCancel(_) => "remote_pair_cancel".into(),
+        FedHeader::RemotePairDone { .. } => "remote_pair_done".into(),
+        FedHeader::RemotePairRefused(_) => "remote_pair_refused".into(),
         FedHeader::Unknown { type_name } => type_name.clone(),
     }
 }

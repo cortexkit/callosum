@@ -172,6 +172,16 @@ pub struct NegotiatedSession {
 }
 
 impl NegotiatedSession {
+    /// True only when both ordinary hellos offered remote pairing. The
+    /// caller still checks the live verified computer pairing.
+    pub fn peer_supports_remote_pairing(&self) -> bool {
+        self.peer_session_kind == SessionKind::Ordinary
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == crate::remote_pair::FEATURE)
+    }
+
     /// Whether this ordinary computer session negotiated leaf bridges. The
     /// feature is kept in `peer_features` only when both hellos listed it.
     pub fn peer_supports_leaf_bridge(&self) -> bool {
@@ -1008,6 +1018,11 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                                 && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
                         && (*feature != FEATURE_LEAF_BRIDGE_V1
                             || leaf_bridge_negotiated(&ours.features, &theirs.features))
+                        && (*feature != crate::remote_pair::FEATURE
+                            || ours
+                                .features
+                                .iter()
+                                .any(|offered| offered == crate::remote_pair::FEATURE))
                 })
                 .cloned()
                 .collect(),
@@ -2231,11 +2246,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     what: "bridge frame without leaf-bridge-v1".into(),
                 })
             }
-            FedHeader::Unknown { type_name } if type_name == "pairing_result" => {
-                // A pairing grant has no meaning on an ordinary session. Unlike
-                // additive unknown types, it must not be silently discarded.
+            header
+                if header.is_remote_pair_control()
+                    && !self.negotiated.peer_supports_remote_pairing() =>
+            {
                 Dispatch::Close(CloseReason::Violation {
-                    what: "pairing_result on ordinary session".into(),
+                    what: "remote pairing control frame without remote-pair-v1".into(),
                 })
             }
             FedHeader::SessionAssertion { assertion } => match assertion {
@@ -6669,6 +6685,8 @@ mod tests {
             )));
         }
     }
+
+    include!("session_remote_pair_tests.rs");
 
     #[tokio::test]
     async fn pairing_result_after_hello_gets_protocol_violation_bye_and_close() {
