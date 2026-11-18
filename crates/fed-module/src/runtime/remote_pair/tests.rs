@@ -23,9 +23,14 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_keys(
+            DeviceKeypair::generate().unwrap(),
+            DeviceKeypair::generate().unwrap(),
+        )
+    }
+
+    fn with_keys(confirmer: DeviceKeypair, device: DeviceKeypair) -> Self {
         let fixture = Fixture::new();
-        let confirmer = DeviceKeypair::generate().unwrap();
-        let device = DeviceKeypair::generate().unwrap();
         fixture.seed(&[device.public(), confirmer.public()]);
         let store = &fixture.store;
         store
@@ -229,6 +234,411 @@ impl Rig {
         rusqlite::Connection::open(&self.fixture.path).unwrap()
     }
 }
+
+mod ops_vectors {
+    use super::*;
+    use crate::{
+        DEVICES_READ_OPERATION, REMOTE_PAIRING_CANCEL_OPERATION,
+        REMOTE_PAIRING_CANDIDATES_READ_OPERATION, REMOTE_PAIRING_CONFIRM_OPERATION,
+        REMOTE_PAIRING_OPEN_OPERATION, REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+        REMOTE_PAIRING_WATCH_OPERATION, VAULT_HOLD_CLEAR_OPERATION,
+    };
+    use serde_json::{json, Value};
+    use std::future::{pending, ready};
+    use subc_protocol::Principal;
+
+    const SAMPLE_EPOCH_MS: u64 = 1_800_000_000_000;
+
+    fn synthetic_key(seed: u8) -> DeviceKeypair {
+        let mut bytes = [seed; 65];
+        bytes[0] = 1;
+        DeviceKeypair::from_secret_bytes(&bytes).unwrap()
+    }
+
+    fn request(method: &str, params: Value) -> Value {
+        json!({"method": method, "params": params})
+    }
+
+    fn reply(outcome: HandlerOutcome) -> Value {
+        let HandlerOutcome::Response(body) = outcome else {
+            panic!("expected successful operation, got {outcome:?}");
+        };
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn direct(hub: &Arc<RemotePairHub>, request: &Value, approve: bool) -> Value {
+        let mut prompted = false;
+        let outcome = crate::remote_pairing::serve(
+            Some(hub),
+            Some(&Principal::Direct),
+            request,
+            |_| {
+                prompted = true;
+                ready(Ok(()))
+            },
+            |_| async { panic!("unary operation sent a watch notice") },
+            pending(),
+        )
+        .await;
+        assert_eq!(
+            prompted, approve,
+            "unexpected prompt behavior for {request}"
+        );
+        reply(outcome)
+    }
+
+    fn reply_case(id: &str, request: Value, reply: Value) -> Value {
+        json!({"id": id, "caller": "direct", "request": request, "outcome": {"reply": reply}})
+    }
+
+    async fn watch_case(
+        hub: &Arc<RemotePairHub>,
+        id: &str,
+        state: &str,
+        attempt_id: &str,
+        ordinal: u8,
+    ) -> Value {
+        let request = request(REMOTE_PAIRING_WATCH_OPERATION, json!({}));
+        let mut notices = Vec::<Value>::new();
+        let outcome = crate::remote_pairing::serve(
+            Some(hub),
+            Some(&Principal::Direct),
+            &request,
+            |_| async { panic!("a watch never prompts") },
+            |body| {
+                notices.push(serde_json::from_slice(&body).unwrap());
+                ready(false)
+            },
+            pending(),
+        )
+        .await;
+        assert!(matches!(outcome, HandlerOutcome::Streamed));
+        let [notice] = notices.as_mut_slice() else {
+            panic!("expected one watch notice");
+        };
+        assert_eq!(notice["state"], state);
+        assert_eq!(notice["attempt_id"], attempt_id);
+        // Each case retains the real attempt's identity across requests and notices,
+        // without publishing a new random ID on every regeneration.
+        notice["attempt_id"] = json!(sample_id(ordinal));
+        json!({"id": id, "caller": "direct", "request": request, "notices": notices})
+    }
+
+    fn sample_id(ordinal: u8) -> String {
+        hex::encode([0xa0 + ordinal; 16])
+    }
+
+    async fn confirmer_cases(rig: &Rig, cases: &mut Vec<Value>) {
+        let mut link = rig.control().await;
+        assert!(rig.hub.register(link.control.clone()));
+        let target = rig.confirmer.public().fingerprint();
+        let open = request(
+            REMOTE_PAIRING_OPEN_OPERATION,
+            json!({"target": target, "device": rig.device.public().fingerprint(), "class": "phone"}),
+        );
+        for ordinal in 1..=5 {
+            let opened_after_ms = fed_core::time::now_ms();
+            let opened = direct(&rig.hub, &open, false).await;
+            let attempt_id = opened["attempt_id"].as_str().unwrap();
+            assert_eq!(attempt_id.len(), 32);
+            assert_eq!(hex::encode(hex::decode(attempt_id).unwrap()), attempt_id);
+            assert!(
+                matches!(link.next().await, FedHeader::RemotePairOpen { device_key, class: Class::Phone }
+                if device_key == *rig.device.public().as_bytes())
+            );
+            let control = link.control.clone();
+            let frame = |frame| rig.hub.control_frame(&control, frame);
+            let watch = |id, state| watch_case(&rig.hub, id, state, attempt_id, ordinal);
+            if ordinal >= 4 {
+                let refusal = if ordinal == 4 {
+                    wire::OpenRefusal::Plain(RefusalCode::NotAllowed)
+                } else {
+                    wire::OpenRefusal::HourlyLimit(wire::RetryAfter::new(1800).unwrap())
+                };
+                frame(Frame::OpenRefused(refusal)).await;
+                let id = if ordinal == 4 {
+                    "watch-failed"
+                } else {
+                    "watch-open-hourly-limit"
+                };
+                cases.push(watch(id, "failed").await);
+                continue;
+            }
+            if ordinal == 1 {
+                cases.push(watch("watch-open", "open").await);
+            }
+            let window = wire::Window {
+                id: [ordinal; 16],
+                generation: std::num::NonZeroU64::new(ordinal.into()).unwrap(),
+            };
+            frame(Frame::Opened(window)).await;
+            match ordinal {
+                1 => {
+                    cases.push(watch("watch-connecting", "connecting").await);
+                    let attempt = wire::Attempt {
+                        window,
+                        transcript_hash: [4; 32],
+                    };
+                    frame(Frame::Code {
+                        attempt,
+                        code: wire::code(&attempt.transcript_hash),
+                    })
+                    .await;
+                    let mut case = watch("watch-code", "code").await;
+                    let deadline = &mut case["notices"][0]["confirm_by_ms"];
+                    let ms = deadline.as_u64().unwrap();
+                    let lifetime_ms = wire::WINDOW_LIFETIME_S * 1000;
+                    assert!(ms > fed_core::time::now_ms());
+                    assert!((opened_after_ms + lifetime_ms - 10
+                        ..=fed_core::time::now_ms() + lifetime_ms)
+                        .contains(&ms));
+                    // Only the wall-clock origin varies; use a fixed example epoch.
+                    *deadline = json!(SAMPLE_EPOCH_MS + lifetime_ms);
+                    cases.push(case);
+
+                    let mut confirm = request(
+                        REMOTE_PAIRING_CONFIRM_OPERATION,
+                        json!({"attempt_id": attempt_id, "decision": "confirm"}),
+                    );
+                    let ack = direct(&rig.hub, &confirm, true).await;
+                    confirm["params"]["attempt_id"] = json!(sample_id(ordinal));
+                    cases.push(reply_case("confirm-ack", confirm, ack));
+                    assert!(
+                        matches!(link.next().await, FedHeader::RemotePairConfirm { attempt: proof, decision: Decision::Confirm } if proof == attempt)
+                    );
+                    frame(Frame::Done {
+                        window,
+                        outcome: wire::DoneOutcome::Granted,
+                    })
+                    .await;
+                    cases.push(watch("watch-granted", "granted").await);
+                }
+                2 => {
+                    let mut cancel = request(
+                        REMOTE_PAIRING_CANCEL_OPERATION,
+                        json!({"attempt_id": attempt_id}),
+                    );
+                    let ack = direct(&rig.hub, &cancel, false).await;
+                    cancel["params"]["attempt_id"] = json!(sample_id(ordinal));
+                    cases.push(reply_case("cancel-ack", cancel, ack));
+                    cases.push(watch("watch-cancelling", "cancelling").await);
+                    assert!(
+                        matches!(link.next().await, FedHeader::RemotePairCancel(w) if w == window)
+                    );
+                    frame(Frame::WindowRefused {
+                        window,
+                        code: RefusalCode::Expired,
+                    })
+                    .await;
+                    frame(Frame::Done {
+                        window,
+                        outcome: wire::DoneOutcome::NotGranted,
+                    })
+                    .await;
+                    cases.push(watch("watch-expired", "expired").await);
+                }
+                3 => {
+                    frame(Frame::WindowRefused {
+                        window,
+                        code: RefusalCode::Declined,
+                    })
+                    .await;
+                    frame(Frame::Done {
+                        window,
+                        outcome: wire::DoneOutcome::NotGranted,
+                    })
+                    .await;
+                    cases.push(watch("watch-declined", "declined").await);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    fn seed_attested_phone_grant(rig: &Rig) {
+        use crate::store::{RemotePairGrant, RemotePairProfile};
+        use fed_core::app_attest::{AttestedKey, Environment};
+
+        let store = &rig.fixture.store;
+        let phone = rig.device.public();
+        let row = store
+            .remote_pair_open(RemotePairOpen {
+                own: rig.fixture.local.public(),
+                confirmer: rig.confirmer.public(),
+                confirmer_generation: rig.generation,
+                session_id: "example-session",
+                device: phone,
+                class: Class::Phone,
+                profile: Some(RemotePairProfile {
+                    name: "mobile".into(),
+                    digest: [1; 32],
+                }),
+                id: [8; 16],
+            })
+            .unwrap()
+            .unwrap();
+        let attempt = wire::Attempt {
+            window: row.wire,
+            transcript_hash: [3; 32],
+        };
+        let owner = "example-phone";
+        assert!(store.remote_pair_claim(row.wire, owner).unwrap());
+        assert!(store.remote_pair_consume(row.wire, owner).unwrap());
+        assert!(store.remote_pair_record_transcript(attempt, owner).unwrap());
+        let active = CancellationToken::new();
+        // Seed already-verified pairing evidence; the inventory reads the
+        // production grant and roster fields, not a current session's assertion.
+        store
+            .remote_pair_grant(RemotePairGrant {
+                window: &row,
+                owner,
+                authenticated_key: phone,
+                profile: Some(&row.profile),
+                transcript: &attempt.transcript_hash,
+                attestation: Some(&AttestedKey {
+                    public_key: [4; 65],
+                    counter: 0,
+                    environment: Environment::Production,
+                }),
+                cancelled: &active,
+                control_ended: &active,
+                session_id: &row.session_id,
+                profile_pending: false,
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn inventory_cases(rig: &Rig, cases: &mut Vec<Value>) {
+        let computer = rig.confirmer.public();
+        let phone = rig.device.public();
+        let permission = request(
+            REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+            json!({"fingerprint": computer.fingerprint(), "phone": true, "app": true}),
+        );
+        let ack = direct(&rig.hub, &permission, true).await;
+        cases.push(reply_case("permission-set-ack", permission, ack));
+
+        seed_attested_phone_grant(rig);
+        let store = &rig.fixture.store;
+        let inventory_started_ms = fed_core::time::now_ms();
+        let fixture = crate::devices_read::fixture::InventoryFixture::with_store(
+            "remote-pairing-ops",
+            phone,
+            Arc::clone(store),
+            Arc::clone(&rig.fixture.local),
+        );
+        for key in [computer, phone] {
+            fixture
+                .runtime
+                .publish_roster_entry_startup(key, store.roster_entry(key).unwrap().unwrap());
+        }
+        let read = request(DEVICES_READ_OPERATION, json!({}));
+        let mut result = reply(
+            crate::devices_read::handle_value(
+                Some(&fixture.runtime),
+                Some(&Principal::Direct),
+                &read,
+                None,
+                Some(vec![]),
+            )
+            .await,
+        );
+        let devices = result["devices"].as_array_mut().unwrap();
+        assert_eq!(devices.len(), 2);
+        let computer_row = devices
+            .iter()
+            .find(|row| row["fingerprint"] == computer.fingerprint())
+            .unwrap();
+        assert_eq!(
+            computer_row["remote_pairing"]["confirm_classes"],
+            json!(["phone", "app"])
+        );
+        assert_eq!(
+            computer_row["remote_pairing"]["confirmed_devices"],
+            json!([phone.fingerprint()])
+        );
+        let phone_row = devices
+            .iter_mut()
+            .find(|row| row["fingerprint"] == phone.fingerprint())
+            .unwrap();
+        assert_eq!(phone_row["vault_held"], true);
+        assert_eq!(phone_row["pairing_release_build"], true);
+        let since_ms = phone_row["since_unix_ms"].as_u64().unwrap();
+        assert!((inventory_started_ms..=fed_core::time::now_ms()).contains(&since_ms));
+        phone_row["since_unix_ms"] = json!(SAMPLE_EPOCH_MS);
+        cases.push(reply_case(
+            "devices-read-computer-and-held-phone",
+            read,
+            result,
+        ));
+
+        let clear = request(
+            VAULT_HOLD_CLEAR_OPERATION,
+            json!({"fingerprint": phone.fingerprint(), "clear": true}),
+        );
+        let ack = direct(&rig.hub, &clear, true).await;
+        assert_eq!(store.remote_pair_vault_hold(phone).unwrap(), None);
+        cases.push(reply_case("vault-hold-clear-ack", clear, ack));
+    }
+
+    pub(crate) async fn append_remote_pairing_ops_cases(cases: &mut Vec<Value>) {
+        let rig = Rig::with_keys(synthetic_key(0x20), synthetic_key(0x40));
+        let app = synthetic_key(0x60).public();
+        let phone = rig.device.public();
+        let computer = rig.confirmer.public();
+        let store = &rig.fixture.store;
+        let binding = store.qr_account_binding().unwrap().unwrap();
+        store
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &[
+                    (phone, &[][..], None, None, false),
+                    (app, &[][..], None, None, false),
+                    (computer, &[][..], None, None, false),
+                ],
+                2,
+                &[],
+                &[
+                    (phone, "Example Phone"),
+                    (app, "Example Desktop"),
+                    (computer, "Example Computer"),
+                ],
+                Some(&binding),
+                &[],
+            )
+            .unwrap();
+        let db = rig.db();
+        for (key, platform, name, capabilities) in [
+            (phone, "ios", "Example Phone", "[]"),
+            (app, "macos", "Example Desktop", "[]"),
+            (computer, "linux", "Example Computer", r#"["fed-serve"]"#),
+        ] {
+            db.execute("INSERT OR REPLACE INTO rdv_registry_platform (peer_pubkey_hex, platform, registry_name, updated_ms,
+                enrollment_id, supersession_generation, capabilities) VALUES (?1, ?2, ?3, 0, ?1, '0', ?4)",
+                rusqlite::params![key.to_hex(), platform, name, capabilities]).unwrap();
+        }
+        let candidates = request(REMOTE_PAIRING_CANDIDATES_READ_OPERATION, json!({}));
+        let result = direct(&rig.hub, &candidates, false).await;
+        let devices = result["devices"].as_array().unwrap();
+        assert_eq!(devices.len(), 2, "{result}");
+        for (key, class) in [(phone, "phone"), (app, "app")] {
+            let fingerprint = key.fingerprint();
+            let device = devices
+                .iter()
+                .find(|row| row["fingerprint"] == fingerprint)
+                .unwrap();
+            assert_eq!(device["class"], class);
+            assert_eq!(device["short_fingerprint"], fingerprint[..8]);
+        }
+        cases.push(reply_case("candidates-phone-and-app", candidates, result));
+        confirmer_cases(&rig, cases).await;
+        inventory_cases(&rig, cases).await;
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
+pub(crate) use ops_vectors::append_remote_pairing_ops_cases;
 
 #[tokio::test]
 async fn remote_pair_rotation_while_grant_waits_for_the_sqlite_writer_cannot_commit() {

@@ -2140,6 +2140,9 @@ struct ReexportHandler {
 pub(crate) mod qr_pairing_tests;
 
 #[cfg(test)]
+pub(crate) use tests::held_vault_dispatch_case;
+
+#[cfg(test)]
 mod tests {
     include!("runtime/tests_01_tests.rs");
     include!("runtime/tests_02_tests.rs");
@@ -2173,6 +2176,7 @@ mod tests {
     mod phone_vault_tests {
         include!("runtime/phone_vault_tests.rs");
     }
+    pub(crate) use phone_vault_tests::held_vault_dispatch_case;
 
     mod phone_consent_key_tests {
         include!("runtime/phone_consent_key_tests.rs");

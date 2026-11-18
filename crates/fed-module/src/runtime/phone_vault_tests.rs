@@ -84,6 +84,15 @@ impl VaultPeer {
     }
 
     async fn call(&mut self, seq: u64, method: &str) -> crate::forwarder::OutboundCallFrame {
+        self.call_request(seq, serde_json::json!({"method": method, "params": {}}))
+            .await
+    }
+
+    async fn call_request(
+        &mut self,
+        seq: u64,
+        request: serde_json::Value,
+    ) -> crate::forwarder::OutboundCallFrame {
         self.forwarder
             .on_call(
                 &self.session.peer,
@@ -104,12 +113,14 @@ impl VaultPeer {
                     authority_snapshot: self.harness.admission.authority_snapshot(),
                     deadline_ms: 30_000,
                     framed: false,
-                    body: serde_json::to_vec(&serde_json::json!({"method":method,"params":{}}))
-                        .unwrap(),
+                    body: serde_json::to_vec(&request).unwrap(),
                 },
             )
             .await;
-        self.output.recv().await.unwrap()
+        tokio::time::timeout(Duration::from_secs(30), self.output.recv())
+            .await
+            .expect("phone vault call reaches a terminal")
+            .unwrap()
     }
 
     fn cleanup(self) {
@@ -149,8 +160,7 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
     peer.cleanup();
 }
 
-#[tokio::test]
-async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_until_cleared() {
+async fn vault_peer_with_hold() -> (VaultPeer, mpsc::Receiver<SessionEvent>) {
     let (mut peer, events) = VaultPeer::with_events(
         Some(DeviceClass::Phone),
         true,
@@ -166,15 +176,6 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute("INSERT INTO remote_pair_grants SELECT peer_pubkey_hex, ceremony_counter, ?2, 1 FROM roster WHERE peer_pubkey_hex = ?1",
         rusqlite::params![key.to_hex(), DeviceKeypair::generate().unwrap().public().to_hex()]).unwrap();
-    let local = sender_local_catalog(
-        1,
-        vec![sender_local_module(
-            "claustrum".into(),
-            vec![],
-            vec!["secret.home".into()],
-        )],
-    );
-
     let dispatch = Arc::new(PeerDispatch::with_identity_provider(
         Arc::clone(&peer.dispatch),
         peer_bind_identity(
@@ -187,7 +188,7 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
     peer.forwarder = Forwarder::with_execution_budget_and_authority(
         dispatch,
         Arc::new(RingAdmission::new()),
-        Arc::clone(&store),
+        store,
         key.fingerprint(),
         ExecutionBudget::new(8),
         Duration::from_secs(30),
@@ -198,6 +199,51 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
         tx,
     );
     peer.output = rx;
+    (peer, events)
+}
+
+pub(crate) async fn held_vault_dispatch_case() -> serde_json::Value {
+    let (mut peer, _events) = vault_peer_with_hold().await;
+    let request = serde_json::json!({"method": "secret.home", "params": {}});
+    let frame = peer.call_request(1, request.clone()).await;
+    assert_refused(&frame);
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.kind, "error");
+    assert_eq!(body["message"], "authority changed before dispatch");
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+
+    let key = peer.harness.peer_public;
+    let store = &peer.harness.store;
+    let generation = store.remote_pair_vault_hold(key).unwrap().unwrap();
+    assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
+    assert_eq!(
+        peer.call_request(2, request.clone()).await.body,
+        b"vault reply"
+    );
+    assert_eq!(peer.dispatch.dispatched_calls(), 1);
+    peer.cleanup();
+
+    serde_json::json!({
+        "id": "vault-hold-dispatch-refused",
+        "caller": "phone",
+        "request": request,
+        "outcome": {"error": body},
+    })
+}
+
+#[tokio::test]
+async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_until_cleared() {
+    let (mut peer, events) = vault_peer_with_hold().await;
+    let key = peer.harness.peer_public;
+    let store = Arc::clone(&peer.harness.store);
+    let local = sender_local_catalog(
+        1,
+        vec![sender_local_module(
+            "claustrum".into(),
+            vec![],
+            vec!["secret.home".into()],
+        )],
+    );
     assert_refused(&peer.call(1, "secret.home").await);
     assert_eq!(peer.dispatch.dispatched_calls(), 0);
 
@@ -231,7 +277,7 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
     );
     shutdown.cancel();
     task.await.unwrap();
-    drop((db, store, peer.forwarder, peer.output, peer.dispatch));
+    drop((store, peer.forwarder, peer.output, peer.dispatch));
     harness.cleanup();
 }
 
