@@ -1195,12 +1195,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
     },
     "test-vectors/peer-keys-v3/README.md": {
-        "sha256": "556ea4b46e8a81e988cd26c1dc5c270e05e4395a275b3f6569179cc4732d02a5",
+        "sha256": "eaecef1ceec27a38bc542de7f17c71db7f368725dbc6b528f8107d985dfbd2ea",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "test-vectors/peer-keys-v3/README.md",
     },
     "test-vectors/peer-keys-v3/SHA256SUMS": {
-        "sha256": "2cb1f66c7de3de4fbb5b424b79890a82fd69a2b31ddfb1bfddc3e8374f92cba5",
+        "sha256": "d9a3774670b45e1a81f69b738564fa0a5496d6de0b145477a6aa799ebfc71d16",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "test-vectors/peer-keys-v3/SHA256SUMS",
     },

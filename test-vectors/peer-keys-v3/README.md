@@ -7,8 +7,9 @@ local caller. Params are ignored. Caller authority comes from the daemon,
 never request JSON.
 
 Version 3 retains every version 2 case and adds the NATS bus seal public key,
-`bus_seal_x25519`. Only daemon-stamped `reserved:ckbus`, `reserved:claustrum`
-and `reserved:engram` callers see that kind. Engram seals agent-move keys to
+`bus_seal_x25519`. Only the `reserved:ckbus`, `reserved:claustrum` and
+`reserved:engram` callers see that kind. These identities are set by the
+local daemon from the module's verified launch, never claimed by the caller. Engram seals agent-move keys to
 the same public key; the vault keeps the uses apart by requiring a
 per-caller HPKE `info` prefix when it opens. `vault_transfer_x25519` and
 `fleet_epoch_wrap_x25519` remain claustrum-only, as do `class` and
