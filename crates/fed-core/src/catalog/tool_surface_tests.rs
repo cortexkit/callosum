@@ -41,6 +41,7 @@ fn module_without_concurrency(management: bool) -> LocalModule {
         }],
         management: management.then(|| ManagementSurface {
             operations: vec![ManagementOp {
+                payload_max_bytes: None,
                 deferrable: false,
                 name: "usage.get".into(),
                 kind: WireOpKind::Query,

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod coordinator;
+mod origin;
 mod recovery;
 mod store;
 mod terminal;
@@ -11,6 +12,7 @@ mod work;
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginMutation, OriginSession,
 };
+pub use origin::{classify_call, CallMutability, OriginCallError, OriginRequest};
 pub use recovery::{
     pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
     RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoverySettlement, RecoveryWaiters,

@@ -12,7 +12,7 @@ use std::{
 };
 
 use fed_core::{
-    frame::EffectRef,
+    frame::{CallFrameKind, EffectRef},
     session::{NegotiatedSession, OutboundFrame, SessionDriver, SessionHandle, SessionSendError},
 };
 use tokio::{
@@ -24,6 +24,7 @@ use tokio::{
 
 use crate::{
     ledgered_terminal_disposition, nonsettling_terminal,
+    origin::{OriginWire, RecoveryReplies, SessionWaiters},
     recovery::{
         reconcile_peer, PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit,
     },
@@ -32,7 +33,8 @@ use crate::{
     Terminal, UnrecordedSettlement,
 };
 
-const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+type CatalogHistory = Mutex<HashMap<(String, String), Arc<Mutex<Option<u64>>>>>;
 
 /// Origin work was stopped or could not be established safely.
 #[derive(Debug)]
@@ -146,25 +148,28 @@ async fn feature_stability<S: ClientStore>(
 /// Dropping it signals the same stop without waiting for any work to finish.
 pub struct ClientCoordinator<S> {
     store: Arc<S>,
-    work: Arc<Work>,
+    pub(crate) work: Arc<Work>,
     lanes: Mutex<HashMap<String, Arc<PeerLane>>>,
+    catalog_history: CatalogHistory,
 }
 
 #[derive(Default)]
 struct PeerLane {
     mutex: Arc<AsyncMutex<()>>,
     generation: AtomicU64,
+    replies: Arc<RecoveryReplies>,
 }
 
 /// An authenticated origin session that completed its installation barrier.
 #[derive(Clone)]
 pub struct OriginSession {
-    handle: SessionHandle,
+    pub(crate) handle: SessionHandle,
     peer: PeerEpoch,
     effects: bool,
     generation: u64,
     lane: Arc<PeerLane>,
     work: Arc<Work>,
+    pub(crate) origin: Arc<OriginWire>,
 }
 
 impl OriginSession {
@@ -181,6 +186,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             store,
             work: Arc::default(),
             lanes: Mutex::default(),
+            catalog_history: Mutex::default(),
         }
     }
 
@@ -291,6 +297,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
             ledger_epoch: negotiated.peer_ledger_epoch.clone(),
         };
         if supported {
+            let context = RecoveryContext {
+                owner: Some(SessionWaiters::new(
+                    peer.fingerprint.clone(),
+                    Arc::clone(&lane.replies),
+                    context.owner,
+                )),
+                admission: context.admission,
+            };
             let result = tokio::select! {
                 biased;
                 () = self.work.stopping() => return Err(CoordinatorError::Stopped),
@@ -311,6 +325,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if handle.is_closed() {
             return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
         }
+        let highwater = Arc::clone(
+            self.catalog_history
+                .lock()
+                .map_err(|_| CoordinatorError::LaneUnavailable)?
+                .entry((peer.fingerprint.clone(), peer.incarnation.clone()))
+                .or_default(),
+        );
+        let origin = OriginWire::new(negotiated.clone(), highwater, Arc::clone(&lane.replies));
         Ok(OriginSession {
             handle,
             peer,
@@ -318,6 +340,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             generation,
             lane,
             work: Arc::clone(&self.work),
+            origin: Arc::new(origin),
         })
     }
 
@@ -329,6 +352,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
         module: String,
         name: String,
     ) -> Result<OriginMutation<S>, CoordinatorError> {
+        let guard = self.mutation_slot(session).await?;
+        self.record_mutation(session, guard, module, name).await
+    }
+
+    pub(crate) async fn mutation_slot(
+        &self,
+        session: &OriginSession,
+    ) -> Result<Arc<OwnedMutexGuard<()>>, CoordinatorError> {
         if !session.effects {
             return Err(CoordinatorError::EffectsUnsupported);
         }
@@ -340,6 +371,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if session.handle.is_closed() {
             return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
         }
+        Ok(guard)
+    }
+
+    pub(crate) async fn record_mutation(
+        &self,
+        session: &OriginSession,
+        guard: Arc<OwnedMutexGuard<()>>,
+        module: String,
+        name: String,
+    ) -> Result<OriginMutation<S>, CoordinatorError> {
         let peer = session.peer.clone();
         let held = Arc::clone(&guard);
         let store = Arc::clone(&self.store);
@@ -396,7 +437,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .await
     }
 
-    fn check_session_owner(&self, session: &OriginSession) -> Result<(), CoordinatorError> {
+    pub(crate) fn check_session_owner(
+        &self,
+        session: &OriginSession,
+    ) -> Result<(), CoordinatorError> {
         if Arc::ptr_eq(&self.work, &session.work) {
             Ok(())
         } else {
@@ -462,6 +506,10 @@ pub struct OriginMutation<S> {
 }
 
 impl<S: ClientStore> OriginMutation<S> {
+    pub(crate) fn mark_queued(&mut self) {
+        self.phase = MutationPhase::Queued;
+    }
+
     /// The durable effect identifier to put in the call frame.
     pub fn effect(&self) -> &EffectRef {
         &self.effect
@@ -517,13 +565,19 @@ impl<S: ClientStore> OriginMutation<S> {
         if self.phase != MutationPhase::Queued {
             return Err(CoordinatorError::InvalidMutationState);
         }
-        if let Some((code, message)) =
-            nonsettling_terminal(terminal.kind, &terminal.body, body_omitted)
-        {
-            return Err(CoordinatorError::NonSettling { code, message });
+        if body_omitted || !terminal.binary {
+            if let Some((code, message)) =
+                nonsettling_terminal(terminal.kind, &terminal.body, body_omitted)
+            {
+                return Err(CoordinatorError::NonSettling { code, message });
+            }
         }
-        let disposition =
-            ledgered_terminal_disposition(&self.effect, terminal.kind, &terminal.body);
+        // A binary body can resemble a JSON error without declaring a wire error code.
+        let disposition = if terminal.binary && terminal.kind == CallFrameKind::Error {
+            LedgeredTerminalDisposition::Ambiguous
+        } else {
+            ledgered_terminal_disposition(&self.effect, terminal.kind, &terminal.body)
+        };
         self.settle(move |store, effect| {
             let transition = match disposition {
                 LedgeredTerminalDisposition::Recorded => {

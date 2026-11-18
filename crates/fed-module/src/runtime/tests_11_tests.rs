@@ -62,6 +62,7 @@
                 }],
                 management: Some(fed_core::catalog::ManagementSurface {
                     operations: vec![fed_core::catalog::ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: "admin.write".to_string(),
                         kind,

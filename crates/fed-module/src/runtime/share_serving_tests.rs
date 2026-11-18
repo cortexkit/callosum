@@ -1684,7 +1684,7 @@ fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit
             confirm_operations: Default::default(), operation_delivery: Default::default(),
             concurrency: None, tools: Vec::new(),
             management: Some(fed_core::catalog::ManagementSurface {
-                operations: vec![fed_core::catalog::ManagementOp { deferrable: false, name: "messages.send".into(), kind: fed_core::catalog::WireOpKind::Mutate }],
+                operations: vec![fed_core::catalog::ManagementOp { payload_max_bytes: None, deferrable: false, name: "messages.send".into(), kind: fed_core::catalog::WireOpKind::Mutate }],
                 config_schema: serde_json::json!({}),
             }),
         }],

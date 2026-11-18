@@ -5,18 +5,18 @@ use std::{
 };
 
 use cortexkit_fed_client::{
-    pending_status_queries, ClientCoordinator, ClientStore, CoordinatorError, OriginSession,
-    PeerEpoch, PendingStatusQueries, ReconcileResult, SendLogRow, SendLogState,
-    SettlementTransition, StatusQueryAnswer, StoreError, StoreIdentity, Terminal,
+    pending_status_queries, ClientCoordinator, ClientStore, CoordinatorError, OriginCallError,
+    OriginRequest, OriginSession, PeerEpoch, PendingStatusQueries, ReconcileResult, SendLogRow,
+    SendLogState, SettlementTransition, StatusQueryAnswer, StoreError, StoreIdentity, Terminal,
     UnrecordedSettlement,
 };
 use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader},
     identity::{DeviceKeypair, PublicKey},
     session::{
-        call_frame_header, call_header, effect_status_result_header, exchange_hello, CloseReason,
-        HelloParams, NegotiatedSession, OutboundFrame, SessionDriver, SessionEvent, SessionHandle,
-        FEATURE_EFFECTS_V1,
+        call_frame_header, call_header, catalog_header, effect_status_result_header,
+        exchange_hello, CloseReason, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
+        SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1,
     },
     transport::{initiate, respond},
 };
@@ -54,6 +54,7 @@ struct MemoryStore {
     runtime: Handle,
     state: Mutex<State>,
     next_settlement_pause: Mutex<Option<CommitPause>>,
+    next_intent_pause: Mutex<Option<CommitPause>>,
 }
 
 impl MemoryStore {
@@ -62,13 +63,20 @@ impl MemoryStore {
             runtime: Handle::current(),
             state: Mutex::default(),
             next_settlement_pause: Mutex::default(),
+            next_intent_pause: Mutex::default(),
         })
     }
 
     fn pause_settlement(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::pause_commit(&self.next_settlement_pause)
+    }
+
+    fn pause_commit(
+        slot: &Mutex<Option<CommitPause>>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, observed) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        *self.next_settlement_pause.lock().unwrap() = Some(CommitPause { entered, resume });
+        *slot.lock().unwrap() = Some(CommitPause { entered, resume });
         (observed, release)
     }
 
@@ -121,6 +129,11 @@ impl ClientStore for MemoryStore {
         _: &str,
         _: &str,
     ) -> Result<(), StoreError> {
+        let pause = self.next_intent_pause.lock().unwrap().take();
+        if let Some(CommitPause { entered, resume }) = pause {
+            entered.send(()).unwrap();
+            self.runtime.block_on(resume).unwrap();
+        }
         let old = self.state.lock().unwrap().rows.insert(
             effect.seq,
             (
@@ -274,10 +287,20 @@ struct Wire {
     peer: SessionHandle,
     at_peer: mpsc::Receiver<SessionEvent>,
     peer_driver: JoinHandle<()>,
+    origin_route: Arc<Mutex<Option<OriginSession>>>,
+    catalogs: mpsc::UnboundedReceiver<bool>,
 }
 
 impl Wire {
     async fn connect(client: &Client, supports_effects: bool) -> Self {
+        Self::connect_with(client, supports_effects, None).await
+    }
+
+    async fn connect_origin(client: &Client, supports_effects: bool, framed: bool) -> Self {
+        Self::connect_with(client, supports_effects, Some(framed)).await
+    }
+
+    async fn connect_with(client: &Client, supports_effects: bool, framing: Option<bool>) -> Self {
         let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1024 * 1024);
         let origin_key = Arc::new(DeviceKeypair::generate().unwrap());
         let peer_key = Arc::new(DeviceKeypair::generate().unwrap());
@@ -291,13 +314,22 @@ impl Wire {
             .store_call(ClientStore::local_identity)
             .await
             .unwrap();
-        let local = hello(
+        let mut local = hello(
             "origin",
             &identity.incarnation,
             &identity.ledger_epoch,
             true,
         );
-        let remote = hello("peer", PEER_INCARNATION, EPOCH, supports_effects);
+        let mut remote = hello("peer", PEER_INCARNATION, EPOCH, supports_effects);
+        if let Some(framed) = framing {
+            local
+                .features
+                .extend([FEATURE_MGMT_V1, FEATURE_FRAMED_CALLS_V1].map(str::to_owned));
+            remote.features.push(FEATURE_MGMT_V1.to_owned());
+            if framed {
+                remote.features.push(FEATURE_FRAMED_CALLS_V1.to_owned());
+            }
+        }
         let (origin_hello, peer_hello) = tokio::join!(
             exchange_hello(&mut origin_stream, &mut origin_noise, &local),
             exchange_hello(&mut peer_stream, &mut peer_noise, &remote),
@@ -312,9 +344,37 @@ impl Wire {
         let pending = pending_status_queries();
         let route = Arc::clone(&pending);
         let (replies, terminals) = mpsc::unbounded_channel();
+        let origin_route: Arc<Mutex<Option<OriginSession>>> = Arc::default();
+        let origin_reader = Arc::clone(&origin_route);
+        let (applied, catalogs) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 match event {
+                    SessionEvent::CatalogFrame {
+                        frame:
+                            FedFrame {
+                                header: FedHeader::Catalog { generation },
+                                body,
+                            },
+                        ..
+                    } => {
+                        if let Some(session) = origin_reader.lock().unwrap().as_ref() {
+                            applied
+                                .send(session.apply_catalog(generation, &body).unwrap())
+                                .unwrap();
+                        }
+                    }
+                    SessionEvent::Frame(frame)
+                        if matches!(frame.header, FedHeader::CallFrame { .. })
+                            && origin_reader.lock().unwrap().is_some() =>
+                    {
+                        origin_reader
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .unwrap()
+                            .route_call_reply(frame);
+                    }
                     SessionEvent::Frame(FedFrame {
                         header:
                             FedHeader::EffectStatusResult {
@@ -363,6 +423,9 @@ impl Wire {
                     _ => {}
                 }
             }
+            if let Some(session) = origin_reader.lock().unwrap().take() {
+                session.close();
+            }
             route.lock().await.clear();
         });
         Self {
@@ -373,6 +436,8 @@ impl Wire {
             peer,
             at_peer,
             peer_driver,
+            origin_route,
+            catalogs,
         }
     }
 
@@ -444,6 +509,17 @@ impl Wire {
     }
 
     async fn terminal(&mut self, effect: &EffectRef, terminal: Terminal) -> Terminal {
+        self.write_terminal(effect, &terminal).await;
+        let (received_effect, received) = timeout(GUARD, self.terminals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received_effect, effect);
+        assert_eq!(received, terminal);
+        received
+    }
+
+    async fn write_terminal(&self, effect: &EffectRef, terminal: &Terminal) {
         let header_json = call_frame_header(
             &effect.incarnation,
             effect.seq,
@@ -462,13 +538,6 @@ impl Wire {
         .await
         .unwrap()
         .unwrap();
-        let (received_effect, received) = timeout(GUARD, self.terminals.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(&received_effect, effect);
-        assert_eq!(received, terminal);
-        received
     }
 }
 
@@ -858,4 +927,482 @@ async fn durable_poison_survives_handover_and_fences_same_epoch_miss_and_waterma
         None
     );
     reopened.shutdown().await;
+}
+
+const ORIGIN_DEADLINE_MS: u64 = 30_000;
+const CHUNK_HEAD: &[u8] = br#"{ "method": "upload.chunk", "params": {} }"#;
+const PAYLOAD: &[u8] = &[0x00, 0xff, 0x7f];
+
+impl Wire {
+    async fn install_origin(&self, client: &Client) -> OriginSession {
+        let session = self.install(client).await;
+        *self.origin_route.lock().unwrap() = Some(session.clone());
+        session
+    }
+
+    async fn catalog(&mut self, generation: u64, kind: &str) -> bool {
+        let body = serde_json::to_vec(&serde_json::json!({"modules": [{
+            "module_id": "remote", "module_version": "1", "concurrency": "serial",
+            "tools": [{"name": "invoke", "execution_mode": "unfenceable"}],
+            "management": {"operations": [
+                {"name": "upload.chunk", "kind": kind, "payload": {"max_bytes": 3}},
+                {"name": "plain", "kind": "query"}
+            ]}
+        }]}))
+        .unwrap();
+        timeout(
+            GUARD,
+            self.peer.send(OutboundFrame {
+                header_json: catalog_header(generation),
+                body,
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        timeout(GUARD, self.catalogs.recv()).await.unwrap().unwrap()
+    }
+
+    async fn no_write(&mut self) {
+        assert!(timeout(ABSENCE, self.at_peer.recv()).await.is_err());
+    }
+
+    async fn chunk(&mut self, mutating: bool) -> EffectRef {
+        let SessionEvent::Frame(FedFrame {
+            header:
+                FedHeader::Call {
+                    effect,
+                    framed: true,
+                    surface: CallSurface::Management,
+                    module,
+                    mutating: Some(flag),
+                    ..
+                },
+            body,
+        }) = self.next_event().await
+        else {
+            panic!("expected framed management call")
+        };
+        assert_eq!(module, "remote");
+        assert_eq!(flag, mutating);
+        // The peer sees the provided head byte-for-byte, not re-serialized JSON.
+        assert_eq!(&body[..4], &(CHUNK_HEAD.len() as u32).to_be_bytes());
+        assert_eq!(&body[4..4 + CHUNK_HEAD.len()], CHUNK_HEAD);
+        assert_eq!(&body[4 + CHUNK_HEAD.len()..], PAYLOAD);
+        effect
+    }
+}
+
+async fn unary_chunk(
+    client: &Client,
+    session: &OriginSession,
+) -> Result<Terminal, OriginCallError> {
+    client
+        .call_unary(
+            session,
+            "remote",
+            CallSurface::Management,
+            CHUNK_HEAD.to_vec(),
+            ORIGIN_DEADLINE_MS,
+        )
+        .await
+}
+
+fn framed_chunk() -> OriginRequest {
+    OriginRequest::Framed {
+        head: CHUNK_HEAD.to_vec(),
+        payload: PAYLOAD.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn origin_call_classification_refuses_mutating_pure_paths_and_passes_through_unlisted() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    assert!(matches!(
+        unary_chunk(&client, &session).await,
+        Err(OriginCallError::MutationRequired)
+    ));
+    assert!(matches!(
+        client
+            .call_framed(
+                &session,
+                "remote",
+                CHUNK_HEAD.to_vec(),
+                PAYLOAD.to_vec(),
+                ORIGIN_DEADLINE_MS
+            )
+            .await,
+        Err(OriginCallError::MutationRequired)
+    ));
+    assert!(matches!(
+        client
+            .call_unary(
+                &session,
+                "remote",
+                CallSurface::Tool,
+                br#"{"name":"invoke","arguments":{}}"#.to_vec(),
+                ORIGIN_DEADLINE_MS
+            )
+            .await,
+        Err(OriginCallError::MutationRequired)
+    ));
+    let unlisted = br#"{"method":"unlisted","params":{}}"#;
+    assert!(matches!(
+        client
+            .call_mutating(
+                &session,
+                "remote",
+                OriginRequest::Unary {
+                    surface: CallSurface::Management,
+                    body: unlisted.to_vec(),
+                },
+                ORIGIN_DEADLINE_MS
+            )
+            .await,
+        Err(OriginCallError::NotMutating)
+    ));
+    assert!(store.state.lock().unwrap().rows.is_empty());
+    wire.no_write().await;
+
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_unary(
+                    &session,
+                    "remote",
+                    CallSurface::Management,
+                    unlisted.to_vec(),
+                    ORIGIN_DEADLINE_MS,
+                )
+                .await
+        }
+    });
+    let SessionEvent::Frame(FedFrame {
+        header:
+            FedHeader::Call {
+                effect,
+                mutating: Some(false),
+                framed: false,
+                ..
+            },
+        body,
+    }) = wire.next_event().await
+    else {
+        panic!("expected an unlisted pure call")
+    };
+    assert_eq!(body, unlisted);
+    let refused = Terminal {
+        kind: CallFrameKind::Error,
+        binary: false,
+        body: br#"{ "code": "fed_not_exposed", "message": "not exposed" }"#.to_vec(),
+    };
+    wire.write_terminal(&effect, &refused).await;
+    assert_eq!(
+        timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
+        refused
+    );
+    assert!(store.state.lock().unwrap().rows.is_empty());
+}
+
+#[tokio::test]
+async fn origin_call_stale_snapshot_never_changes_modes_or_makes_successor_ready() {
+    let client = Client::new(MemoryStore::new());
+    let mut first = Wire::connect_origin(&client, true, true).await;
+    let session = first.install_origin(&client).await;
+    assert!(first.catalog(1, "query").await);
+    assert!(first.catalog(3, "mutate").await);
+    assert!(!first.catalog(2, "query").await);
+    assert!(matches!(
+        unary_chunk(&client, &session).await,
+        Err(OriginCallError::MutationRequired)
+    ));
+    first.no_write().await;
+    assert!(first.catalog(4, "query").await);
+    session.close();
+    drop(session);
+    drop(first);
+
+    let mut second = Wire::connect_origin(&client, true, true).await;
+    let successor = second.install_origin(&client).await;
+    assert!(matches!(
+        unary_chunk(&client, &successor).await,
+        Err(OriginCallError::CatalogNotReady)
+    ));
+    assert!(!second.catalog(4, "query").await);
+    assert!(matches!(
+        unary_chunk(&client, &successor).await,
+        Err(OriginCallError::CatalogNotReady)
+    ));
+    second.no_write().await;
+    assert!(second.catalog(5, "mutate").await);
+    assert!(matches!(
+        unary_chunk(&client, &successor).await,
+        Err(OriginCallError::MutationRequired)
+    ));
+    second.no_write().await;
+}
+
+#[tokio::test]
+async fn origin_call_framed_mutation_waits_for_intent_and_settlement_acknowledgments() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let (started, commit) = MemoryStore::pause_commit(&store.next_intent_pause);
+    let mut pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        }
+    });
+    timeout(GUARD, started).await.unwrap().unwrap();
+    wire.no_write().await;
+    assert!(store.state.lock().unwrap().rows.is_empty());
+    commit.send(()).unwrap();
+    let effect = wire.chunk(true).await;
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+
+    let (started, commit) = store.pause_settlement();
+    let terminal = Terminal {
+        kind: CallFrameKind::Response,
+        binary: true,
+        body: vec![0xff, 0x00],
+    };
+    wire.write_terminal(&effect, &terminal).await;
+    timeout(GUARD, started).await.unwrap().unwrap();
+    assert!(timeout(ABSENCE, &mut pending).await.is_err());
+    commit.send(()).unwrap();
+    assert_eq!(
+        timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
+        terminal
+    );
+    assert!(
+        matches!(row_state(&client, effect.clone()).await, SendLogState::Recorded { kind, body, binary: true }
+        if kind.as_deref() == Some("response") && body.as_deref() == Some(terminal.body.as_slice()))
+    );
+}
+
+#[tokio::test]
+async fn origin_call_rechecks_catalog_after_intent_before_enqueueing() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let (started, commit) = MemoryStore::pause_commit(&store.next_intent_pause);
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        }
+    });
+    timeout(GUARD, started).await.unwrap().unwrap();
+    assert!(wire.catalog(2, "query").await);
+    commit.send(()).unwrap();
+    assert!(matches!(
+        timeout(GUARD, pending).await.unwrap().unwrap(),
+        Err(OriginCallError::NotMutating)
+    ));
+    wire.no_write().await;
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.rows.len(), 1);
+    assert!(matches!(state.rows[&1].1.state, SendLogState::NotSent));
+}
+
+#[tokio::test]
+async fn origin_call_framed_pure_replies_keep_binary_and_json_bytes_unchanged() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "query").await);
+    for (binary, body) in [
+        (true, vec![0xff, 0x00]),
+        (false, br#"{ "ok" : true }"#.to_vec()),
+    ] {
+        let pending = tokio::spawn({
+            let client = Arc::clone(&client);
+            let session = session.clone();
+            async move {
+                client
+                    .call_framed(
+                        &session,
+                        "remote",
+                        CHUNK_HEAD.to_vec(),
+                        PAYLOAD.to_vec(),
+                        ORIGIN_DEADLINE_MS,
+                    )
+                    .await
+            }
+        });
+        let effect = wire.chunk(false).await;
+        let terminal = Terminal {
+            kind: CallFrameKind::Response,
+            binary,
+            body,
+        };
+        wire.write_terminal(&effect, &terminal).await;
+        assert_eq!(
+            timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
+            terminal
+        );
+    }
+}
+
+#[tokio::test]
+async fn origin_call_recovers_an_opaque_response_without_resending() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut first = Wire::connect_origin(&client, true, true).await;
+    let session = first.install_origin(&client).await;
+    assert!(first.catalog(1, "mutate").await);
+    let mut pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        let session = session.clone();
+        async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        }
+    });
+    let effect = first.chunk(true).await;
+    first.peer.fence();
+    drop(session);
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let installed = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    assert!(timeout(ABSENCE, &mut pending).await.is_err());
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    let terminal = timeout(GUARD, pending).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        terminal,
+        Terminal {
+            kind: CallFrameKind::Response,
+            binary: true,
+            body: vec![0xff, 0x00]
+        }
+    );
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Recorded { .. }
+    ));
+    assert!(timeout(GUARD, installed).await.unwrap().unwrap().is_ok());
+    // Recovery may publish a keepalive watermark, but it must not retry a call.
+    let until = tokio::time::Instant::now() + ABSENCE;
+    while let Ok(Some(event)) = tokio::time::timeout_at(until, successor.at_peer.recv()).await {
+        assert!(
+            matches!(
+                event,
+                SessionEvent::Frame(FedFrame {
+                    header: FedHeader::Keepalive { .. },
+                    ..
+                })
+            ),
+            "unexpected recovery event: {event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn origin_call_framed_checks_current_features_and_both_size_limits() {
+    let client = Client::new(MemoryStore::new());
+    let mut first = Wire::connect_origin(&client, true, true).await;
+    let session = first.install_origin(&client).await;
+    assert!(first.catalog(1, "query").await);
+    for (head, payload, expected) in [
+        (CHUNK_HEAD, vec![0; 4], "payload-size"),
+        (CHUNK_HEAD, vec![0; 1024 * 1024], "body-size"),
+        (
+            br#"{"method":"plain","params":{}}"#.as_slice(),
+            vec![],
+            "not-declared",
+        ),
+        (
+            br#"{"method":"upload.chunk","method":"upload.chunk","params":{}}"#.as_slice(),
+            vec![],
+            "bad-head",
+        ),
+    ] {
+        let result = client
+            .call_framed(
+                &session,
+                "remote",
+                head.to_vec(),
+                payload,
+                ORIGIN_DEADLINE_MS,
+            )
+            .await;
+        assert!(
+            matches!(
+                (expected, &result),
+                ("payload-size", Err(OriginCallError::PayloadTooLarge))
+                    | ("body-size", Err(OriginCallError::BodyTooLarge))
+                    | ("not-declared", Err(OriginCallError::PayloadUnsupported))
+                    | ("bad-head", Err(OriginCallError::InvalidHead))
+            ),
+            "{expected}: {result:?}"
+        );
+    }
+    first.no_write().await;
+    session.close();
+    let mut second = Wire::connect_origin(&client, true, false).await;
+    let successor = second.install_origin(&client).await;
+    assert!(second.catalog(2, "query").await);
+    assert!(matches!(
+        client
+            .call_framed(
+                &successor,
+                "remote",
+                CHUNK_HEAD.to_vec(),
+                PAYLOAD.to_vec(),
+                ORIGIN_DEADLINE_MS
+            )
+            .await,
+        Err(OriginCallError::FramingUnsupported)
+    ));
+    second.no_write().await;
+}
+
+#[tokio::test]
+async fn origin_call_binary_error_cannot_prove_zero_dispatch() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        }
+    });
+    let effect = wire.chunk(true).await;
+    // Opaque bytes can look like a federation error without carrying its proof.
+    let terminal = Terminal {
+        binary: true,
+        ..busy()
+    };
+    wire.write_terminal(&effect, &terminal).await;
+    assert_eq!(
+        timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
+        terminal
+    );
+    let state = row_state(&client, effect).await;
+    assert!(matches!(state, SendLogState::Ambiguous), "{state:?}");
 }

@@ -1283,6 +1283,7 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
                         continue;
                     }
                     operations.push(ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: operation.name,
                         kind: map_operation_kind(operation.kind),

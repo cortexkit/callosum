@@ -6260,6 +6260,7 @@ mod tests {
                 tools: Vec::new(),
                 management: Some(fed_core::catalog::ManagementSurface {
                     operations: vec![ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: "usage.set".to_string(),
                         kind,

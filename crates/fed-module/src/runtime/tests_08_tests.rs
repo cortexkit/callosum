@@ -258,6 +258,7 @@
                     operations: operation_names
                         .into_iter()
                         .map(|name| fed_core::catalog::ManagementOp {
+                            payload_max_bytes: None,
                             deferrable: false,
                             name,
                             kind: WireOpKind::Query,

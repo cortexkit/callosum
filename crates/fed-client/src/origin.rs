@@ -1,0 +1,821 @@
+//! Catalog-driven calls over an already authenticated session.
+
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt,
+    sync::{Arc, Mutex},
+};
+
+use fed_core::{
+    catalog::{
+        translate_snapshot, CatalogError, CatalogNegotiation, RemoteModule, WireExecutionMode,
+        WireOpKind,
+    },
+    frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
+    session::{call_header, NegotiatedSession, OutboundFrame},
+    strict_json,
+};
+use tokio::{
+    sync::oneshot,
+    time::{timeout_at, Instant},
+};
+
+use crate::{
+    coordinator::QUEUE_TIMEOUT, ClientCoordinator, ClientStore, CoordinatorError, OriginSession,
+    RecoverySettlement, RecoveryWaiters, Terminal,
+};
+
+/// The origin's dispatch classification, not an authorization decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallMutability {
+    /// The applied snapshot lists a mutating or unfenceable operation.
+    Mutating,
+    /// The applied snapshot lists a pure operation.
+    Pure,
+    /// The applied snapshot does not list this name on this surface.
+    Unlisted,
+}
+
+/// Classify a name against the selected module's applied catalog entries.
+/// Pass empty maps for an unlisted module. Unlisted names never grant dispatch
+/// authority; a pure call can ask the peer, whose serving policy is authoritative.
+pub fn classify_call(
+    surface: &CallSurface,
+    name: Option<&str>,
+    tool_modes: &HashMap<String, WireExecutionMode>,
+    operation_kinds: &HashMap<String, WireOpKind>,
+) -> CallMutability {
+    use CallMutability::{Mutating, Pure, Unlisted};
+    let Some(name) = name else { return Unlisted };
+    match surface {
+        CallSurface::Tool => match tool_modes.get(name) {
+            Some(WireExecutionMode::Mutating | WireExecutionMode::Unfenceable) => Mutating,
+            Some(_) => Pure,
+            None => Unlisted,
+        },
+        CallSurface::Management => match operation_kinds.get(name) {
+            Some(WireOpKind::Mutate) => Mutating,
+            Some(WireOpKind::Query) => Pure,
+            None => Unlisted,
+        },
+        CallSurface::Unknown(_) => Unlisted,
+    }
+}
+
+/// Bytes to send for a call; framed requests always use the management surface.
+pub enum OriginRequest {
+    /// An unframed tool or management request. Its bytes are sent unchanged.
+    Unary {
+        /// The surface whose name field and catalog entries classify the call.
+        surface: CallSurface,
+        /// The JSON request body.
+        body: Vec<u8>,
+    },
+    /// A management request with a JSON head and an opaque byte payload.
+    Framed {
+        /// The JSON management request, including `method` and `params`.
+        head: Vec<u8>,
+        /// The raw payload, possibly empty.
+        payload: Vec<u8>,
+    },
+}
+
+/// A local refusal or interruption, distinct from a terminal returned by the peer.
+#[derive(Debug)]
+pub enum OriginCallError {
+    /// There is no applied catalog on this session yet.
+    CatalogNotReady,
+    /// The snapshot could not be translated.
+    InvalidCatalog(CatalogError),
+    /// A failed in-process registry cannot be used safely.
+    StateUnavailable,
+    /// Use the mutation entry point for the catalog entry.
+    MutationRequired,
+    /// The snapshot does not classify this name as mutating.
+    NotMutating,
+    /// The session did not negotiate the requested surface.
+    SurfaceUnsupported,
+    /// The session did not negotiate framed management calls.
+    FramingUnsupported,
+    /// The head is not a valid, size-bounded management request object.
+    InvalidHead,
+    /// The operation does not advertise a valid raw-payload limit.
+    PayloadUnsupported,
+    /// The raw payload exceeds the catalog declaration.
+    PayloadTooLarge,
+    /// The encoded request exceeds the session body limit.
+    BodyTooLarge,
+    /// The deadline is outside the configured wire range.
+    InvalidDeadline,
+    /// The call deadline elapsed; for a sent mutation this does not prove non-dispatch.
+    Deadline,
+    /// The session closed before a pure reply was received.
+    SessionClosed,
+    /// A terminal replay omitted its body.
+    BodyOmitted,
+    /// Recovery durably established that the operation did not dispatch.
+    NotSent,
+    /// Recovery could not establish whether the operation dispatched.
+    Ambiguous,
+    /// Origin coordination, persistence, or queueing failed.
+    Coordinator(CoordinatorError),
+}
+
+impl fmt::Display for OriginCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::CatalogNotReady => "no catalog snapshot applied to the session",
+            Self::InvalidCatalog(error) => return write!(f, "invalid catalog: {error}"),
+            Self::StateUnavailable => "origin state is unavailable",
+            Self::MutationRequired => "operation requires the mutating call entry point",
+            Self::NotMutating => "operation is not designated as mutating",
+            Self::SurfaceUnsupported => "call surface is not supported by the session",
+            Self::FramingUnsupported => "framed management calls were not negotiated",
+            Self::InvalidHead => "invalid framed management head",
+            Self::PayloadUnsupported => "operation does not declare a framed payload limit",
+            Self::PayloadTooLarge => "raw payload exceeds the operation's limit",
+            Self::BodyTooLarge => "request exceeds the session body limit",
+            Self::InvalidDeadline => "deadline is outside the allowed range",
+            Self::Deadline => "call deadline elapsed",
+            Self::SessionClosed => "call session closed",
+            Self::BodyOmitted => "peer omitted the terminal body",
+            Self::NotSent => "recovery established that the call did not dispatch",
+            Self::Ambiguous => "recovery could not establish whether the call dispatched",
+            Self::Coordinator(error) => return error.fmt(f),
+        };
+        f.write_str(message)
+    }
+}
+
+impl Error for OriginCallError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidCatalog(error) => Some(error),
+            Self::Coordinator(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<CoordinatorError> for OriginCallError {
+    fn from(error: CoordinatorError) -> Self {
+        Self::Coordinator(error)
+    }
+}
+
+#[derive(Default)]
+struct ModuleCalls {
+    tool_modes: HashMap<String, WireExecutionMode>,
+    operation_kinds: HashMap<String, WireOpKind>,
+    payload_limits: HashMap<String, u64>,
+}
+
+impl From<RemoteModule> for ModuleCalls {
+    fn from(module: RemoteModule) -> Self {
+        let mut operations = Self::default();
+        for tool in module.tools {
+            operations.tool_modes.insert(tool.name, tool.execution_mode);
+        }
+        for op in module
+            .management
+            .into_iter()
+            .flat_map(|surface| surface.operations)
+        {
+            if let Some(max) = op.payload_max_bytes {
+                operations.payload_limits.insert(op.name.clone(), max);
+            }
+            operations.operation_kinds.insert(op.name, op.kind);
+        }
+        operations
+    }
+}
+
+type Snapshot = HashMap<String, ModuleCalls>;
+type ReplyMap<T> = Mutex<HashMap<EffectRef, oneshot::Sender<T>>>;
+pub(crate) type RecoveryReplies = ReplyMap<RecoverySettlement>;
+
+struct LiveReply {
+    terminal: Terminal,
+    body_omitted: bool,
+}
+
+#[derive(Default)]
+struct SessionState {
+    closed: bool,
+    snapshot: Option<Snapshot>,
+}
+
+pub(crate) struct OriginWire {
+    negotiated: NegotiatedSession,
+    // The high-water mark belongs to the peer incarnation, not this transport.
+    highwater: Arc<Mutex<Option<u64>>>,
+    state: Mutex<SessionState>,
+    live: ReplyMap<LiveReply>,
+    recovered: Arc<RecoveryReplies>,
+}
+
+impl OriginWire {
+    pub(crate) fn new(
+        negotiated: NegotiatedSession,
+        highwater: Arc<Mutex<Option<u64>>>,
+        recovered: Arc<RecoveryReplies>,
+    ) -> Self {
+        Self {
+            negotiated,
+            highwater,
+            state: Mutex::default(),
+            live: Mutex::default(),
+            recovered,
+        }
+    }
+}
+
+impl OriginSession {
+    /// Apply a catalog frame received on this session. Returns `false` for a
+    /// stale generation, including the first frame on a successor session.
+    /// A rejected snapshot never makes the session ready for calls.
+    /// If a snapshot arrives during installation, retain it and apply it on
+    /// the returned session; keep routing status replies during installation.
+    pub fn apply_catalog(&self, generation: u64, body: &[u8]) -> Result<bool, OriginCallError> {
+        let wire = &self.origin;
+        let mut highwater = wire
+            .highwater
+            .lock()
+            .map_err(|_| OriginCallError::StateUnavailable)?;
+        if highwater.is_some_and(|last| generation <= last) {
+            return Ok(false);
+        }
+        let modules = translate_snapshot(
+            body,
+            CatalogNegotiation {
+                subscriptions: wire.negotiated.peer_supports_subscriptions(),
+                deferred_v1: wire.negotiated.peer_supports_deferred(),
+            },
+        )
+        .map_err(OriginCallError::InvalidCatalog)?;
+        let snapshot = modules
+            .into_iter()
+            .map(|module| (module.module_id.clone(), module.into()))
+            .collect();
+        let mut state = wire
+            .state
+            .lock()
+            .map_err(|_| OriginCallError::StateUnavailable)?;
+        if state.closed {
+            return Err(OriginCallError::SessionClosed);
+        }
+        state.snapshot = Some(snapshot);
+        *highwater = Some(generation);
+        Ok(true)
+    }
+
+    /// Route an authenticated `call_frame` from this session's reader. Only a
+    /// matching terminal is consumed; progress and unsolicited frames are ignored.
+    /// This hook does not wait on the store or decode reply bodies.
+    pub fn route_call_reply(&self, frame: FedFrame) -> bool {
+        let FedHeader::CallFrame {
+            effect,
+            kind,
+            binary,
+            last: true,
+            body_omitted,
+            ..
+        } = frame.header
+        else {
+            return false;
+        };
+        if !matches!(kind, CallFrameKind::Response | CallFrameKind::Error) {
+            return false;
+        }
+        self.origin
+            .live
+            .lock()
+            .ok()
+            .and_then(|mut live| live.remove(&effect))
+            .is_some_and(|reply| {
+                reply
+                    .send(LiveReply {
+                        terminal: Terminal {
+                            kind,
+                            binary,
+                            body: frame.body,
+                        },
+                        body_omitted,
+                    })
+                    .is_ok()
+            })
+    }
+
+    /// Report transport loss after routing any final frames. Pure waiters fail;
+    /// queued mutating calls can still receive settlements on a successor session.
+    pub fn close(&self) {
+        self.handle.fence();
+        if let Ok(mut state) = self.origin.state.lock() {
+            state.closed = true;
+        }
+        if let Ok(mut live) = self.origin.live.lock() {
+            live.clear();
+        }
+    }
+}
+
+struct ReplyRegistration<'a, T> {
+    map: &'a ReplyMap<T>,
+    effect: EffectRef,
+}
+
+impl<'a, T> ReplyRegistration<'a, T> {
+    fn register(
+        map: &'a ReplyMap<T>,
+        effect: &EffectRef,
+    ) -> Result<(Self, oneshot::Receiver<T>), OriginCallError> {
+        use std::collections::hash_map::Entry;
+
+        let mut entries = map.lock().map_err(|_| OriginCallError::StateUnavailable)?;
+        let Entry::Vacant(slot) = entries.entry(effect.clone()) else {
+            return Err(OriginCallError::StateUnavailable);
+        };
+        let (tx, rx) = oneshot::channel();
+        slot.insert(tx);
+        Ok((
+            Self {
+                map,
+                effect: effect.clone(),
+            },
+            rx,
+        ))
+    }
+}
+
+impl<T> Drop for ReplyRegistration<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.map.lock() {
+            registry.remove(&self.effect);
+        }
+    }
+}
+
+pub(crate) struct SessionWaiters<O> {
+    peer: String,
+    recovered: Arc<RecoveryReplies>,
+    host: Option<O>,
+}
+
+impl<O> SessionWaiters<O> {
+    pub(crate) fn new(peer: String, recovered: Arc<RecoveryReplies>, host: Option<O>) -> Self {
+        Self {
+            peer,
+            recovered,
+            host,
+        }
+    }
+}
+
+impl<O: RecoveryWaiters> RecoveryWaiters for SessionWaiters<O> {
+    fn matches_peer(&self, peer: &str) -> bool {
+        self.peer == peer
+            && !self.recovered.is_poisoned()
+            && self
+                .host
+                .as_ref()
+                .is_none_or(|host| host.matches_peer(peer))
+    }
+
+    fn effects(&self) -> Vec<EffectRef> {
+        let mut effects = self
+            .host
+            .as_ref()
+            .map_or_else(Vec::new, RecoveryWaiters::effects);
+        if let Ok(registry) = self.recovered.lock() {
+            effects.extend(registry.keys().cloned());
+        }
+        effects.sort_unstable_by(|a, b| (&a.incarnation, a.seq).cmp(&(&b.incarnation, b.seq)));
+        effects.dedup();
+        effects
+    }
+
+    fn resolve_vacuous(&self, effect: &EffectRef) {
+        if let Ok(mut registry) = self.recovered.lock() {
+            registry.remove(effect);
+        }
+        if let Some(host) = &self.host {
+            host.resolve_vacuous(effect);
+        }
+    }
+
+    fn poison_epoch(&self, epoch: &str) {
+        if let Some(host) = &self.host {
+            host.poison_epoch(epoch);
+        }
+    }
+
+    async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
+        let waiter = self
+            .recovered
+            .lock()
+            .ok()
+            .and_then(|mut registry| registry.remove(effect));
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(settlement);
+        } else if let Some(host) = &self.host {
+            host.deliver(effect, settlement).await;
+        }
+    }
+}
+
+struct Request {
+    surface: CallSurface,
+    body: Vec<u8>,
+    name: Option<String>,
+    payload_len: Option<usize>,
+}
+
+impl Request {
+    fn prepare(input: OriginRequest, max_body_bytes: u64) -> Result<Self, OriginCallError> {
+        match input {
+            OriginRequest::Unary { surface, body } => {
+                if body.len() as u64 > max_body_bytes {
+                    return Err(OriginCallError::BodyTooLarge);
+                }
+                let field = match surface {
+                    CallSurface::Tool => "name",
+                    CallSurface::Management => "method",
+                    CallSurface::Unknown(_) => return Err(OriginCallError::SurfaceUnsupported),
+                };
+                let name = strict_json::parse(&body).ok().and_then(|doc| {
+                    doc.get(field)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+                Ok(Self {
+                    surface,
+                    body,
+                    name,
+                    payload_len: None,
+                })
+            }
+            OriginRequest::Framed { head, payload } => {
+                const HEAD_MAX: usize = 65_536;
+                if !(1..=HEAD_MAX).contains(&head.len()) {
+                    return Err(OriginCallError::InvalidHead);
+                }
+                let len = 4usize
+                    .saturating_add(head.len())
+                    .saturating_add(payload.len());
+                if len as u64 > max_body_bytes {
+                    return Err(OriginCallError::BodyTooLarge);
+                }
+                let doc = strict_json::parse(&head).map_err(|_| OriginCallError::InvalidHead)?;
+                let name = doc
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|name| fed_core::profile::valid_operation_name(name))
+                    .ok_or(OriginCallError::InvalidHead)?;
+                if doc.get("preset").is_some()
+                    || !doc.get("params").is_some_and(serde_json::Value::is_object)
+                {
+                    return Err(OriginCallError::InvalidHead);
+                }
+                let mut body = Vec::with_capacity(len);
+                body.extend_from_slice(&(head.len() as u32).to_be_bytes());
+                body.extend_from_slice(&head);
+                body.extend_from_slice(&payload);
+                Ok(Self {
+                    surface: CallSurface::Management,
+                    body,
+                    name: Some(name.to_owned()),
+                    payload_len: Some(payload.len()),
+                })
+            }
+        }
+    }
+
+    fn validate(
+        &self,
+        wire: &OriginWire,
+        state: &SessionState,
+        module: &str,
+        mutating: bool,
+    ) -> Result<(), OriginCallError> {
+        if state.closed {
+            return Err(OriginCallError::SessionClosed);
+        }
+        let snapshot = state
+            .snapshot
+            .as_ref()
+            .ok_or(OriginCallError::CatalogNotReady)?;
+        let entry = snapshot.get(module);
+        let classification = entry.map_or(CallMutability::Unlisted, |entry| {
+            classify_call(
+                &self.surface,
+                self.name.as_deref(),
+                &entry.tool_modes,
+                &entry.operation_kinds,
+            )
+        });
+        match (mutating, classification) {
+            (false, CallMutability::Mutating) => return Err(OriginCallError::MutationRequired),
+            (true, CallMutability::Pure | CallMutability::Unlisted) => {
+                return Err(OriginCallError::NotMutating)
+            }
+            _ => {}
+        }
+        if let Some(len) = self.payload_len {
+            if !wire.negotiated.peer_supports_framed_calls() {
+                return Err(OriginCallError::FramingUnsupported);
+            }
+            let max = entry
+                .zip(self.name.as_ref())
+                .and_then(|(entry, name)| entry.payload_limits.get(name))
+                .ok_or(OriginCallError::PayloadUnsupported)?;
+            if len as u64 > *max {
+                return Err(OriginCallError::PayloadTooLarge);
+            }
+        } else if self.surface == CallSurface::Management && !wire.negotiated.peer_supports_mgmt() {
+            return Err(OriginCallError::SurfaceUnsupported);
+        }
+        Ok(())
+    }
+
+    fn header(
+        &self,
+        wire: &OriginWire,
+        module: &str,
+        effect: &EffectRef,
+        mutating: bool,
+        deadline_ms: u64,
+    ) -> Vec<u8> {
+        let negotiated = &wire.negotiated;
+        let effects = negotiated.peer_supports_effects();
+        let header = call_header(
+            &effect.incarnation,
+            effect.seq,
+            module,
+            (negotiated.peer_supports_mgmt() || effects).then_some(&self.surface),
+            effects.then_some(mutating),
+            None,
+            deadline_ms,
+        );
+        if self.payload_len.is_none() {
+            return header;
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&header).expect("locally encoded call header");
+        value["framed"] = serde_json::Value::Bool(true);
+        serde_json::to_vec(&value).expect("locally encoded call header")
+    }
+}
+
+impl<S: ClientStore> ClientCoordinator<S> {
+    /// Send an unframed pure call on this exact session and return its terminal.
+    /// Unlisted names go to the authenticated peer as pure calls.
+    pub async fn call_unary(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        surface: CallSurface,
+        body: Vec<u8>,
+        deadline_ms: u64,
+    ) -> Result<Terminal, OriginCallError> {
+        self.call_pure(
+            session,
+            module,
+            OriginRequest::Unary { surface, body },
+            deadline_ms,
+        )
+        .await
+    }
+
+    /// Send a pure framed management request to an operation with a payload
+    /// declaration. The terminal bytes have no dependence on request framing.
+    pub async fn call_framed(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        head: Vec<u8>,
+        payload: Vec<u8>,
+        deadline_ms: u64,
+    ) -> Result<Terminal, OriginCallError> {
+        self.call_pure(
+            session,
+            module,
+            OriginRequest::Framed { head, payload },
+            deadline_ms,
+        )
+        .await
+    }
+
+    async fn call_pure(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        input: OriginRequest,
+        deadline_ms: u64,
+    ) -> Result<Terminal, OriginCallError> {
+        let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, false)?;
+        let effect = self
+            .store_call(|store| {
+                Ok(EffectRef {
+                    incarnation: store.local_identity()?.incarnation,
+                    seq: store.next_sequence()?,
+                })
+            })
+            .await?;
+        let header = request.header(&session.origin, module, &effect, false, deadline_ms);
+        let (_registration, reply) = self
+            .enqueue_call(session, module, &effect, request, header, deadline, false)
+            .await?;
+        let reply = self.wait_reply(deadline, reply).await?;
+        if reply.body_omitted {
+            return Err(OriginCallError::BodyOmitted);
+        }
+        Ok(reply.terminal)
+    }
+
+    /// Log, send once, and settle a catalog-mutating request. A reply lost with
+    /// its transport may be recovered on a successor, without resending the
+    /// request. The terminal is returned only after its durable settlement.
+    pub async fn call_mutating(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        input: OriginRequest,
+        deadline_ms: u64,
+    ) -> Result<Terminal, OriginCallError> {
+        let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, true)?;
+        let guard = timeout_at(deadline, self.mutation_slot(session))
+            .await
+            .map_err(|_| OriginCallError::Deadline)??;
+        // The snapshot may have changed while another mutation held the lane.
+        self.validate_call(session, &request, module, true)?;
+        let mut mutation = self
+            .record_mutation(
+                session,
+                guard,
+                module.to_owned(),
+                request.name.clone().unwrap_or_default(),
+            )
+            .await?;
+        let effect = mutation.effect().clone();
+        let (recovery_registration, recovered) =
+            match ReplyRegistration::register(&session.origin.recovered, &effect) {
+                Ok(registration) => registration,
+                Err(error) => {
+                    mutation.settle_never_written().await?;
+                    return Err(error);
+                }
+            };
+        let header = request.header(&session.origin, module, &effect, true, deadline_ms);
+        let (_live_registration, live) = match self
+            .enqueue_call(session, module, &effect, request, header, deadline, true)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                drop(recovery_registration);
+                mutation.settle_never_written().await?;
+                return Err(error);
+            }
+        };
+        mutation.mark_queued();
+        match self.wait_reply(deadline, live).await {
+            Ok(reply) => match mutation
+                .settle_live(reply.terminal, reply.body_omitted)
+                .await
+            {
+                Ok(terminal) => return Ok(terminal),
+                Err(CoordinatorError::NonSettling { .. }) => {}
+                Err(error) => return Err(error.into()),
+            },
+            Err(OriginCallError::SessionClosed) => drop(mutation),
+            Err(error) => return Err(error),
+        }
+        // The lane must be released before waiting: the successor takes that
+        // same lane and delivers only after reconciliation has committed.
+        match self.wait_reply(deadline, recovered).await? {
+            RecoverySettlement::Recorded { kind, binary, body } => {
+                Ok(Terminal { kind, binary, body })
+            }
+            RecoverySettlement::NotSent => Err(OriginCallError::NotSent),
+            RecoverySettlement::Ambiguous => Err(OriginCallError::Ambiguous),
+        }
+    }
+
+    fn prepare_call(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        input: OriginRequest,
+        deadline_ms: u64,
+        mutating: bool,
+    ) -> Result<(Request, Instant), OriginCallError> {
+        self.check_session_owner(session)?;
+        use fed_core::profile::{MAX_DEADLINE_MS, MIN_DEADLINE_MS};
+        if !(MIN_DEADLINE_MS..=MAX_DEADLINE_MS).contains(&deadline_ms) {
+            return Err(OriginCallError::InvalidDeadline);
+        }
+        let deadline = Instant::now() + std::time::Duration::from_millis(deadline_ms);
+        let wire = &session.origin;
+        {
+            let state = wire
+                .state
+                .lock()
+                .map_err(|_| OriginCallError::StateUnavailable)?;
+            if state.closed {
+                return Err(OriginCallError::SessionClosed);
+            }
+            if state.snapshot.is_none() {
+                return Err(OriginCallError::CatalogNotReady);
+            }
+        }
+        let request = Request::prepare(input, wire.negotiated.peer_max_body_bytes)?;
+        self.validate_call(session, &request, module, mutating)?;
+        Ok((request, deadline))
+    }
+
+    fn validate_call(
+        &self,
+        session: &OriginSession,
+        request: &Request,
+        module: &str,
+        mutating: bool,
+    ) -> Result<(), OriginCallError> {
+        let state = session
+            .origin
+            .state
+            .lock()
+            .map_err(|_| OriginCallError::StateUnavailable)?;
+        request.validate(&session.origin, &state, module, mutating)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_call<'a>(
+        &self,
+        session: &'a OriginSession,
+        module: &str,
+        effect: &EffectRef,
+        request: Request,
+        header_json: Vec<u8>,
+        deadline: Instant,
+        mutating: bool,
+    ) -> Result<
+        (
+            ReplyRegistration<'a, LiveReply>,
+            oneshot::Receiver<LiveReply>,
+        ),
+        OriginCallError,
+    > {
+        self.work
+            .run_ordered(async {
+                let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
+                let slot = tokio::select! {
+                    biased;
+                    () = self.work.stopping() => return Err(CoordinatorError::Stopped.into()),
+                    reserved = timeout_at(queue_deadline, session.handle.reserve_send()) => {
+                        reserved.map_err(|_| if queue_deadline == deadline {
+                            OriginCallError::Deadline
+                        } else {
+                            CoordinatorError::WriteTimedOut.into()
+                        })?.map_err(|_| OriginCallError::SessionClosed)?
+                    }
+                };
+                let wire = &session.origin;
+                // Publication and enqueue share the state lock. A catalog update
+                // while the queue was full cannot cause a stale classified write.
+                let state = wire
+                    .state
+                    .lock()
+                    .map_err(|_| OriginCallError::StateUnavailable)?;
+                if self.work.is_stopped() {
+                    return Err(CoordinatorError::Stopped.into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(OriginCallError::Deadline);
+                }
+                request.validate(wire, &state, module, mutating)?;
+                let waiter = ReplyRegistration::register(&wire.live, effect)?;
+                slot.send(OutboundFrame {
+                    header_json,
+                    body: request.body,
+                })
+                .map_err(CoordinatorError::Send)?;
+                Ok(waiter)
+            })
+            .await?
+    }
+
+    async fn wait_reply<T>(
+        &self,
+        deadline: Instant,
+        reply: oneshot::Receiver<T>,
+    ) -> Result<T, OriginCallError> {
+        tokio::select! {
+            biased;
+            () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
+            result = timeout_at(deadline, reply) => result
+                .map_err(|_| OriginCallError::Deadline)?
+                .map_err(|_| OriginCallError::SessionClosed),
+        }
+    }
+}

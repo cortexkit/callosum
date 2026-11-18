@@ -559,6 +559,7 @@ mod tests {
             tools: vec![],
             management: Some(ManagementSurface {
                 operations: vec![ManagementOp {
+                    payload_max_bytes: None,
                     deferrable: false,
                     name: "usage.get".to_string(),
                     kind: WireOpKind::Query,
