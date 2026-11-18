@@ -53,6 +53,11 @@ struct IdentityRig {
     daemon: DaemonRig,
     key_path: PathBuf,
     keys_dir: PathBuf,
+    /// The rig key's public halves, read before callosum starts: callosum
+    /// imports the key file into the vault and deletes it on first start.
+    x25519_hex: String,
+    ed25519_hex: String,
+    fingerprint: String,
 }
 
 impl Drop for IdentityRig {
@@ -69,6 +74,12 @@ async fn start_identity_rig() -> IdentityRig {
     std::fs::create_dir_all(&keys_dir).unwrap();
     let key_path = keys_dir.join("device.key");
     let _ = fed_init(&key_path);
+    let keypair = DeviceKeypair::load(&key_path).expect("load rig device key");
+    let x25519_hex = keypair.public().to_hex();
+    let ed25519_hex = keypair
+        .cloud_signing_public_hex()
+        .expect("rig key must have an Ed25519 signing public key");
+    let fingerprint = keypair.public().fingerprint();
     let profile_path = keys_dir.join("profile.json");
     std::fs::write(
         &profile_path,
@@ -102,6 +113,9 @@ async fn start_identity_rig() -> IdentityRig {
         daemon,
         key_path,
         keys_dir,
+        x25519_hex,
+        ed25519_hex,
+        fingerprint,
     }
 }
 
@@ -201,22 +215,20 @@ async fn identity_read_returns_producer_real_vector() {
     assert_lower_hex(ed25519, "ed25519_pubkey_hex", 64);
     assert_lower_hex(fingerprint, "fingerprint_hex", 32);
 
-    let keypair = DeviceKeypair::load(&rig.key_path).expect("load rig device key");
     assert_eq!(
-        x25519,
-        keypair.public().to_hex(),
+        x25519, rig.x25519_hex,
         "x25519_pubkey_hex must equal the rig device public key"
     );
     assert_eq!(
-        ed25519,
-        keypair
-            .cloud_signing_public_hex()
-            .expect("rig key must have an Ed25519 signing public key"),
+        ed25519, rig.ed25519_hex,
         "ed25519_pubkey_hex must equal the rig device signing public key"
     );
     assert_eq!(
-        fingerprint,
-        keypair.public().fingerprint(),
+        fingerprint, rig.fingerprint,
         "fingerprint_hex must equal the rig device public-key fingerprint"
+    );
+    assert!(
+        !rig.key_path.exists(),
+        "callosum must delete the legacy key file once the vault holds the identity"
     );
 }
