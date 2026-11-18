@@ -420,6 +420,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-fed-client"
+version = "0.1.0"
+dependencies = [
+ "fed-core",
+ "tokio",
+]
+
+[[package]]
 name = "cortexkit-lease"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

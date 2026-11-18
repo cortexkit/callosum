@@ -9,14 +9,18 @@ import subprocess
 import sys
 
 
-# These paths carry the phone's session/call path, persistent schema, or the rigs
+FED_CLIENT_SOURCE = "crates/fed-client/src/"
+# These paths carry the federation session/call path, persistent schema, or the rigs
 # that prove interoperability. Run real daemons before deploying their changes;
 # unrelated modules can use their own tests and defer full rigs until afterward.
 E2E_PATHS = (
     "Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/*",
     "crates/fed-core/src/session.rs", "crates/fed-core/src/transport.rs",
-    "crates/fed-core/src/frame.rs",
-    "crates/fed-core/src/pairing/*",
+    "crates/fed-core/src/session/*", "crates/fed-core/src/session_*_tests.rs",
+    "crates/fed-core/src/transport/*",
+    "crates/fed-core/src/frame.rs", "crates/fed-core/src/pairing.rs", "crates/fed-core/src/pairing/*",
+    "crates/fed-core/src/rdv.rs", "crates/fed-core/src/rdv/*",
+    FED_CLIENT_SOURCE + "*",
     "crates/fed-module/src/runtime.rs", "crates/fed-module/src/runtime/*", "crates/fed-module/src/forwarder.rs",
     "crates/fed-module/src/store.rs", "crates/fed-module/src/store/*", "crates/fed-module/src/subc.rs",
     "crates/fed-module/src/share_serving.rs", "crates/fed-module/src/store_share.rs",
@@ -28,11 +32,23 @@ E2E_PATHS = (
     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
     "scripts/lib/motor_submit.sh",
 )
-CRATES = ("fed-core", "fed-module")
-# Shared vectors are read by tests in both crates, by relative path rather than
-# through Cargo, so a vector edit selects nothing by itself. Run both crates in
-# full: a fixture change that breaks its consuming test must not pass.
+CRATES = {"fed-core": "fed-core", "fed-module": "fed-module", "fed-client": "cortexkit-fed-client"}
+FED_CLIENT_SOURCE_GUARDS = (
+    "runtime::tests::runtime_makes_no_raw_network_write",
+    "runtime::tests::fed_client_does_not_recover_poisoned_locks",
+)
+# Provider traits, their Noise adapter and handshake/proof call sites affect
+# both the protocol library and its daemon caller, not just the edited module.
+PROVIDER_PATHS = (
+    "crates/fed-core/src/identity.rs", "crates/fed-core/src/identity/*",
+    "crates/fed-core/src/transport.rs", "crates/fed-core/src/transport/*",
+    "crates/fed-core/src/pairing/handshake.rs", "crates/fed-core/src/pairing/handshake/*",
+    "crates/fed-core/src/rdv/message.rs", "crates/fed-core/src/rdv/message/*",
+)
+# Shared vectors are read by tests by relative path rather than through Cargo,
+# so a vector edit selects nothing by itself. Run the consuming crates in full.
 VECTOR_PREFIX = "test-vectors/"
+VECTOR_CRATES = ("fed-core", "fed-module")
 # These integration tests scan fed-module's whole source and test trees, so a
 # change to any file there can break them, not only a change to the guard
 # itself. They take seconds, so every fed-module change runs all of them.
@@ -64,10 +80,16 @@ def plan(paths, root):
     e2e = any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in E2E_PATHS)
     selections = {crate: set() for crate in CRATES}
     for path in paths:
-        if (path in ("Cargo.toml", "Cargo.lock") or path.startswith(".cargo/") or path.startswith("rust-toolchain")
-                or path.startswith(VECTOR_PREFIX)):
+        if path in ("Cargo.toml", "Cargo.lock") or path.startswith((".cargo/", "rust-toolchain")):
             for crate in CRATES:
                 selections[crate].add(())
+        if path.startswith(VECTOR_PREFIX):
+            for crate in VECTOR_CRATES:
+                selections[crate].add(())
+        if any(fnmatch.fnmatchcase(path, pattern) for pattern in PROVIDER_PATHS):
+            for crate in ("fed-core", "fed-module"):
+                selections[crate].add(("--lib",))
+            continue
         for crate in CRATES:
             prefix = "crates/" + crate + "/"
             if not path.startswith(prefix):
@@ -92,15 +114,20 @@ def plan(paths, root):
                 if "/" not in target and (root / path).is_file():
                     selection = ("--test", target)
             selections[crate].add(selection)
-    if selections["fed-module"]:
+    if any(path.startswith("crates/fed-module/") for path in paths):
         for guard in FED_MODULE_SOURCE_GUARDS:
             selections["fed-module"].add(("--test", "it", guard))
+    if any(path.startswith(FED_CLIENT_SOURCE) for path in paths):
+        for guard in FED_CLIENT_SOURCE_GUARDS:
+            selections["fed-module"].add(("--lib", guard))
     commands = []
     for crate, selected in selections.items():
         if () in selected:
             selected = {()}
+        elif ("--lib",) in selected:
+            selected = {s for s in selected if s[:1] != ("--lib",) or len(s) == 1}
         for selection in sorted(selected):
-            commands.append(["cargo", "test", "--locked", "-p", crate, *selection])
+            commands.append(["cargo", "test", "--locked", "-p", CRATES[crate], *selection])
     return e2e, commands
 
 
