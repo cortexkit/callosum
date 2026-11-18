@@ -1822,6 +1822,37 @@
             vec![FEATURE_MGMT_V1, leaf_bridge]
         );
     }
+    /// The hello log line has dropped a newly added feature three times
+    /// (framed calls, leaf bridges, remote pairing), because `settled_features`
+    /// is a hand-kept list. With every feature a computer session can
+    /// negotiate offered by the peer, each one must appear in the line.
+    #[cfg(test)]
+    #[test]
+    fn settled_features_names_every_negotiable_computer_feature() {
+        let mut negotiable: Vec<&str> = fed_core::session::SUPPORTED_FEATURES.to_vec();
+        // These are offered conditionally (daemon capabilities, session kind),
+        // so they sit outside `SUPPORTED_FEATURES`.
+        for feature in [
+            fed_core::session::FEATURE_ON_BEHALF_V1,
+            fed_core::session::FEATURE_DEFERRED_V1,
+            fed_core::session::FEATURE_LEAF_BRIDGE_V1,
+            fed_core::session::FEATURE_CALL_ORIGIN_V1,
+            fed_core::remote_pair::FEATURE,
+        ] {
+            if !negotiable.contains(&feature) {
+                negotiable.push(feature);
+            }
+        }
+        let mut negotiated = negotiated_for_incarnation(INC_B);
+        negotiated.peer_features = negotiable.iter().map(|f| (*f).to_string()).collect();
+        let settled = settled_features(&negotiated);
+        for feature in negotiable {
+            assert!(
+                settled.contains(&feature),
+                "{feature} is negotiated but missing from the hello log line"
+            );
+        }
+    }
     #[cfg(test)]
     #[test]
     fn hello_log_shows_settled_and_both_offered_feature_lists() {
