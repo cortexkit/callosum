@@ -1,0 +1,13 @@
+[package]
+name = "cortexkit-fed-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# Publishing to crates.io requires separate approval from the repository owner (the maintainer).
+publish = false
+description = "Client-side federation for devices that dial peers without serving requests."
+
+[dependencies]
+fed-core = { path = "../fed-core" }
+tokio = { workspace = true }
