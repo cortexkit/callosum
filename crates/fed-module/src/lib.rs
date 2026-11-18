@@ -147,6 +147,11 @@ mod logger_name_tests {
             "secret-source",
         ),
         (
+            "secret_source/import.rs",
+            include_str!("secret_source/import.rs"),
+            "secret-source",
+        ),
+        (
             "reachability.rs",
             include_str!("reachability.rs"),
             "reachability",

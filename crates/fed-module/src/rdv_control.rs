@@ -1014,10 +1014,10 @@ fn spawn_control_client_with_renewal(
                 if shared.shutdown.is_cancelled() {
                     return;
                 }
-                let path = config.device_token_path.clone();
+                let secrets = shared.secrets();
                 let keypair = Arc::clone(&shared.keypair);
                 let waiting = blocking_control_unit(move || {
-                    crate::rdv_pending::waiting_for_approval(&path, &keypair)
+                    crate::rdv_pending::waiting_for_approval(secrets?.as_ref(), &keypair)
                 })
                 .await;
                 if matches!(waiting, Ok(Ok(true))) {

@@ -705,10 +705,8 @@ impl Renewal {
     async fn check_locked(&self, force: bool, state: &mut State) -> CheckOutcome {
         let secrets = Arc::clone(&self.secrets);
         let credential = crate::blocking::run_blocking("rendezvous renewal read", move || {
-            if let Some(path) = secrets.credential_path() {
-                if crate::rdv_pending::waiting_for_approval(&path, &secrets.keypair())? {
-                    return Ok(None);
-                }
+            if crate::rdv_pending::waiting_for_approval(secrets.as_ref(), &secrets.keypair())? {
+                return Ok(None);
             }
             secrets.persist()?;
             secrets.authentication_credential().map(Some)

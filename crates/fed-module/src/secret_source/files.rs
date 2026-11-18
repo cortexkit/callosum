@@ -3,6 +3,21 @@ use crate::rdv_control::RendezvousCredential;
 use serde::Serialize;
 use std::{fs, path::Path};
 
+pub(crate) fn read_import_secret(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("stat legacy secret import file".into()),
+    };
+    if !metadata.is_file() || metadata.len() > 64 * 1024 {
+        return Err("legacy secret import must be a small regular file".into());
+    }
+    check_secret_file_permissions(path)?;
+    fs::read(path)
+        .map(Some)
+        .map_err(|_| "read legacy secret import file".into())
+}
+
 #[cfg(any(test, feature = "fault-hooks"))]
 pub(crate) enum CredentialFileError {
     NotFound(String),

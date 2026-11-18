@@ -1,10 +1,16 @@
 //! The daemon's single owner of the identity and current rendezvous bearer.
 //!
-//! The file backend is temporary: callers consume memory and public store state,
-//! so replacing the backend with the vault does not add vault work per request.
+//! Callers consume memory and public store state, not per-request vault reads.
+mod auxiliary;
 pub(crate) mod files;
+mod import;
+pub mod vault;
+pub use import::wait_for_identity;
+pub use import::StartupError;
 #[cfg(any(test, feature = "fault-hooks"))]
 mod test_support;
+#[cfg(test)]
+mod vault_tests;
 
 use std::{
     fs,
@@ -17,16 +23,29 @@ use serde_json::{json, Value};
 
 use crate::{rdv_control::RendezvousCredential, store::FedStore};
 
+/// Read only the legacy import location before profile validation can use the
+/// vault identity. The profile loader later validates the complete document.
+pub fn configured_token_import(profile_raw: &str) -> Result<Option<PathBuf>, String> {
+    let raw: Value = serde_json::from_str(profile_raw).map_err(|_| "invalid profile JSON")?;
+    Ok(raw
+        .pointer("/rendezvous/device_token_path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from))
+}
+
 struct TokenState {
     path: Option<PathBuf>,
     token: Result<Option<String>, String>,
     dirty: bool,
+    backend: Option<Arc<vault::Backend>>,
+    legacy_unimportable: Vec<PathBuf>,
 }
 
 pub struct SecretSource {
     keypair: Arc<DeviceKeypair>,
     store: Arc<FedStore>,
     token: Mutex<TokenState>,
+    backend: Option<Arc<vault::Backend>>,
 }
 
 impl SecretSource {
@@ -46,7 +65,10 @@ impl SecretSource {
                 path: None,
                 token: Ok(None),
                 dirty: false,
+                backend: None,
+                legacy_unimportable: Vec::new(),
             }),
+            backend: None,
         }
     }
 
@@ -65,6 +87,10 @@ impl SecretSource {
     /// Copy public fields before stripping the old file. A crash between the
     /// store commit and the rewrite simply repeats this idempotent import.
     pub fn initialize_credential(&self, path: &Path) -> Result<(), String> {
+        self.initialize_credential_file(path, true)
+    }
+
+    fn initialize_credential_file(&self, path: &Path, strip: bool) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
         match fs::metadata(path) {
@@ -157,7 +183,7 @@ impl SecretSource {
         state.token = Ok(Some(token.to_owned()));
         // Join notices and acknowledgements already have authoritative store
         // tables. The unused legacy lists are deliberately discarded here.
-        if document.as_object().is_some_and(|object| object.len() != 1) {
+        if strip && document.as_object().is_some_and(|object| object.len() != 1) {
             files::write_token_file(path, token)?;
         }
         Ok(())
@@ -224,7 +250,11 @@ impl SecretSource {
                 .map_err(Clone::clone)?
                 .as_deref()
                 .ok_or("no device token")?;
-            files::write_token_file(path, token)?;
+            if let Some(backend) = &state.backend {
+                backend.write(vault::DEVICE_TOKEN, token.as_bytes(), false)?;
+            } else {
+                files::write_token_file(path, token)?;
+            }
             state.dirty = false;
         }
         Ok(())
@@ -249,7 +279,36 @@ impl SecretSource {
             .map_err(|e| e.to_string())?;
         state.token = Ok(Some(token.clone()));
         state.dirty = true;
-        Self::persist_locked(&mut state)
+        Self::persist_locked(&mut state)?;
+        if !state.legacy_unimportable.is_empty() {
+            let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
+            let confirmed = backend
+                .read(vault::DEVICE_TOKEN)?
+                .ok_or("device token disappeared after login")?;
+            if Some(confirmed.as_slice())
+                != state
+                    .token
+                    .as_ref()
+                    .ok()
+                    .and_then(|t| t.as_ref())
+                    .map(|t| t.as_bytes())
+            {
+                return Err(
+                    "device token read-back differs after login; keeping legacy file".into(),
+                );
+            }
+            for path in &state.legacy_unimportable {
+                match fs::remove_file(path) {
+                    Ok(()) => fed_core::identity::sync_parent_directory(path)
+                        .map_err(|_| "sync superseded token deletion")?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err("delete superseded legacy token file".into()),
+                }
+            }
+            state.legacy_unimportable.clear();
+            tracing::info!(target: "secret-source", "login confirmed the vault device token and removed the superseded invalid legacy token file");
+        }
+        Ok(())
     }
 
     pub fn account_id(&self) -> Result<Option<String>, String> {

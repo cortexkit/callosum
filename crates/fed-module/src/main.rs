@@ -678,10 +678,13 @@ async fn open_boot_store_off_worker(
 #[cfg(test)]
 #[path = "boot_store_tests.rs"]
 mod boot_store_tests;
+#[cfg(test)]
+#[path = "identity_startup_tests.rs"]
+mod identity_startup_tests;
 
 async fn run_module(
     registration_teardown: Arc<RegistrationTeardown>,
-    connection_end: tokio::sync::oneshot::Receiver<ConnectionEnd>,
+    mut connection_end: tokio::sync::oneshot::Receiver<ConnectionEnd>,
 ) -> Result<Stop, String> {
     // Read the supervisor's launch nonce before anything else in serve mode.
     // When the daemon passes it over a pipe, the descriptor stays inheritable
@@ -706,6 +709,7 @@ async fn run_module(
 
     // Register: the storage descriptor arrives on HELLO_ACK.
     let health = Arc::new(HealthState::default());
+    health.set_identity_unavailable();
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
     let handler_state = Arc::new(FedModuleHandlerState {
         consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
@@ -760,17 +764,19 @@ async fn run_module(
 
     // Device identity + profile (validated against our own public key).
     let device_key_path = extract_device_key_path(&profile_raw)?;
-    // Loading the identity and recording its public half can touch disk while
-    // local health requests are already being served.
-    let key_path = device_key_path.clone();
-    let identity_store = Arc::clone(&store);
-    let secrets = Arc::new(
-        run_blocking("daemon identity startup", move || {
-            fed_module::secret_source::SecretSource::load_identity(&key_path, identity_store)
-        })
+    // Registration must precede consumer calls: the SDK authenticates them with
+    // its registration claim. Only health is available while identity waits.
+    let dispatch = ConsumerDispatchShared::connect(&connection_file)
         .await
-        .map_err(|error| error.to_string())??,
-    );
+        .map_err(|e| format!("consumer connect: {e}"))?;
+    let token_import = fed_module::secret_source::configured_token_import(&profile_raw)?;
+    let vault = dispatch
+        .secret_vault()
+        .ok_or("module consumer unavailable")?;
+    let secrets = Arc::new(tokio::select! {
+        result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), token_import, store.clone(), vault, health.clone()) => result?,
+        _ = &mut connection_end => return Ok(Stop::Closed),
+    });
     let keypair = secrets.keypair();
     *handler_state
         .device_keypair
@@ -805,23 +811,12 @@ async fn run_module(
         keypair.public(),
         is_computer,
     );
-    if let Some(config) = &profile.rendezvous {
-        let source = Arc::clone(&secrets);
-        let path = config.device_token_path.clone();
-        run_blocking("credential state migration", move || {
-            source.initialize_credential(&path)
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-    }
-    let waiting_for_approval = profile
-        .rendezvous
-        .as_ref()
-        .map(|config| {
-            fed_module::rdv_pending::waiting_for_approval(&config.device_token_path, &keypair)
-        })
-        .transpose()?
-        .unwrap_or(false);
+    let source = secrets.clone();
+    let waiting_for_approval = run_blocking("pending enrollment startup", move || {
+        fed_module::rdv_pending::waiting_for_approval(source.as_ref(), &source.keypair())
+    })
+    .await
+    .map_err(|_| "pending enrollment startup worker failed")??;
     health.set_rendezvous(if waiting_for_approval {
         RendezvousHealth::WaitingForApproval
     } else if profile.rendezvous.is_some() {
@@ -916,9 +911,7 @@ async fn run_module(
         active_peers: Default::default(),
         sharing: Default::default(),
         catalog_hub_wake: Default::default(),
-        dispatch: ConsumerDispatchShared::connect(&connection_file)
-            .await
-            .map_err(|e| format!("consumer connect: {e}"))?,
+        dispatch,
         connection_file: connection_file.clone(),
         own_module_id: module_id,
         store: Arc::clone(&store),
@@ -1537,7 +1530,8 @@ impl ModuleHandler for FedModuleHandler {
             .store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+            .clone()
+            .filter(|_| self.state.health.identity_ready());
         let Some(store) = store else {
             // The store is not ready, so no operation runs; still name the
             // attempted operation when the body decodes, so the log shows
@@ -1549,7 +1543,7 @@ impl ModuleHandler for FedModuleHandler {
                 operation,
                 HandlerOutcome::Error {
                     code: "fed_not_ready".to_string(),
-                    message: "federation store is not ready yet".to_string(),
+                    message: "federation identity or store is not ready yet".to_string(),
                 }
             );
         };
@@ -2095,7 +2089,7 @@ impl ModuleHandler for FedModuleHandler {
         subc_protocol::session::HealthReport {
             status: if all_down {
                 subc_protocol::session::HealthStatus::Failing
-            } else if some_down {
+            } else if some_down || !self.state.health.identity_ready() {
                 subc_protocol::session::HealthStatus::Degraded
             } else {
                 subc_protocol::session::HealthStatus::Ok

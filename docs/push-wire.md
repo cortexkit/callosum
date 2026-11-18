@@ -1633,6 +1633,27 @@ approval. `null` does not prove the cloud connection is up. Detailed errors stay
 in local diagnostics; desktop and terminal readers should display this reason
 without using it as an authorization decision. Older builds omit the field.
 
+### Identity health in `health.check`
+
+The nullable `identity_error` metric carries only two fixed safe strings:
+
+- `identity_unavailable`: startup is waiting for the vault. Registration and
+  health are available, but callosum serves no federation or local management
+  operations until its identity loads. Health is Degraded during this wait.
+- `vault_upgrade_required`: claustrum returned the classless `unknown_method`
+  error for module secrets. Callosum keeps every legacy secret file, imports
+  nothing, and serves with the temporary file backend. A local WARN names the
+  requirement: claustrum with module-secret support (client 0.13.0). Upgrade
+  claustrum and restart callosum. This diagnostic alone does not change the
+  existing peer/rendezvous severity rules.
+
+The metric is `null` after vault-backed identity startup succeeds. It never
+contains a path, key, token, vault error text or version taken from a response.
+Consumers must not use it for authorization; older builds omit it. Missing items
+are not evidence that the vault is old: a successful module-secret list is
+required before any put, and a recorded public identity with neither a vault
+identity nor an import file refuses startup rather than silently replacing it.
+
 ## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
 
 These operations let the `ck` terminal pair a phone without spawning the
