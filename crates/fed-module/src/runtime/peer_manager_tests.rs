@@ -162,6 +162,139 @@ impl std::io::Write for CapturedLog {
     }
 }
 
+#[tokio::test]
+async fn startup_watermark_waits_for_recovery_and_never_confirms_poisoned_epoch() {
+    for poisoned in [true, false] {
+        let (root, store, mut manager, prepared, mut wire, _) =
+            first_clean_activation_fixture().await;
+        let peer = manager.peer().public_key.fingerprint();
+        let epoch = prepared.negotiated.peer_ledger_epoch.clone();
+        let sentinel = EffectRef {
+            incarnation: store.incarnation().to_owned(),
+            seq: 1,
+        };
+        let prefix = EffectRef {
+            incarnation: sentinel.incarnation.clone(),
+            seq: 2,
+        };
+        for effect in [&sentinel, &prefix] {
+            store
+                .send_log_intent(&peer, INC_B, &epoch, effect, "remote", "mutate")
+                .unwrap();
+        }
+        store
+            .send_log_settle(&sentinel, "response", b"recorded")
+            .unwrap();
+        store.send_log_settle_state(&prefix, "not_sent").unwrap();
+        assert_eq!(
+            store.send_log_settled_watermark(&peer).unwrap().as_ref(),
+            Some(&prefix)
+        );
+        if poisoned {
+            store
+                .poison_peer_epoch(&peer, &epoch, "recorded sentinel contradicted")
+                .unwrap();
+        }
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        manager.set_before_recovery_wait(entered_tx, resume_rx);
+        let activation = tokio::spawn(async move {
+            let active = manager
+                .activate_prepared_with_recovery(
+                    prepared,
+                    ActivationRecovery::SynchronousReconnect,
+                    None,
+                )
+                .await;
+            (manager, active)
+        });
+        let guard = Duration::from_secs(30);
+        timeout(guard, entered_rx).await.unwrap().unwrap();
+        let keepalive = wire.next_frame(guard).await;
+        let FedHeader::Keepalive {
+            confirmed_watermark,
+            ..
+        } = keepalive.header
+        else {
+            panic!(
+                "expected keepalive while recovery is paused, got {:?}",
+                keepalive.header
+            );
+        };
+        assert_eq!(
+            confirmed_watermark, None,
+            "startup must not advertise the unreconciled prefix (poisoned={poisoned})"
+        );
+        let keepalive =
+            fed_core::frame::encode_frame(&fed_core::session::keepalive_header(None), &[]).unwrap();
+        wire.noise
+            .send_chunk(&mut wire.stream, &keepalive)
+            .await
+            .unwrap();
+
+        resume_tx.send(()).unwrap();
+        let query = wire.next_effect_frame(guard).await;
+        assert!(matches!(query.header, FedHeader::EffectStatus { effect } if effect == sentinel));
+        let header = fed_core::session::effect_status_result_header(
+            &sentinel.incarnation,
+            sentinel.seq,
+            &epoch,
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            false,
+            true,
+        );
+        let reply = fed_core::frame::encode_frame(&header, b"recorded").unwrap();
+        wire.noise
+            .send_chunk(&mut wire.stream, &reply)
+            .await
+            .unwrap();
+
+        let (manager, active) = timeout(guard, activation).await.unwrap().unwrap();
+        if poisoned {
+            assert!(active.is_none());
+            timeout(guard, async {
+                loop {
+                    match wire.next_frame(guard).await.header {
+                        FedHeader::Keepalive {
+                            confirmed_watermark,
+                            ..
+                        } => assert_eq!(confirmed_watermark, None),
+                        FedHeader::Bye { code, .. } => {
+                            assert_eq!(code, "fed_recovery_incomplete");
+                            break;
+                        }
+                        other => panic!("unexpected poisoned startup frame: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            assert!(active.is_some());
+            timeout(guard, async {
+                loop {
+                    if let FedHeader::Keepalive {
+                        confirmed_watermark,
+                        ..
+                    } = wire.next_frame(guard).await.header
+                    {
+                        assert_eq!(confirmed_watermark, Some(prefix));
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        manager.runtime.shared.shutdown.cancel();
+        manager.close_active_for_shutdown(active, None).await;
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// Activation answers a failed final scan with `fed_recovery_incomplete`
 /// alone, which names no cause. The store error must reach the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

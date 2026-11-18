@@ -391,13 +391,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         peer: PeerEpoch,
     ) -> Result<Option<EffectRef>, CoordinatorError> {
         self.store_call(move |store| {
-            // Read the prefix first: a concurrent recovery might publish its
-            // poison and settle another row while this read is running.
-            let watermark = store.settled_watermark(&peer.fingerprint)?;
-            if store.is_epoch_poisoned(&peer.fingerprint, &peer.ledger_epoch)? {
-                return Ok(None);
-            }
-            Ok(watermark)
+            crate::read_epoch_watermark(store, &peer.fingerprint, &peer.ledger_epoch)
         })
         .await
     }

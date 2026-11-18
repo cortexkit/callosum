@@ -17,8 +17,8 @@ pub use recovery::{
     StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
 };
 pub use store::{
-    ClientStore, PeerEpoch, SendLogRow, SendLogState, SettlementTransition, StoreError,
-    StoreIdentity, UnrecordedSettlement,
+    read_epoch_watermark, ClientStore, PeerEpoch, SendLogRow, SendLogState, SettlementTransition,
+    StoreError, StoreIdentity, UnrecordedSettlement,
 };
 pub use terminal::{
     ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition, Terminal,

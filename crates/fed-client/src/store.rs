@@ -193,3 +193,20 @@ pub trait ClientStore: Send + Sync + 'static {
     /// refuse if it requires its own pairing transaction to grant peer trust.
     fn pin_peer(&self, peer: PublicKey) -> Result<(), StoreError>;
 }
+
+/// Read the durable settlement prefix that may be advertised to this peer at
+/// its current epoch. A poisoned epoch has no publishable watermark.
+/// This synchronous helper must run on the blocking pool in an async host.
+pub fn read_epoch_watermark<S: ClientStore>(
+    store: &S,
+    peer: &str,
+    epoch: &str,
+) -> Result<Option<EffectRef>, StoreError> {
+    // Read the prefix first: a concurrent recovery might publish its
+    // poison and settle another row while this read is running.
+    let watermark = store.settled_watermark(peer)?;
+    if store.is_epoch_poisoned(peer, epoch)? {
+        return Ok(None);
+    }
+    Ok(watermark)
+}
