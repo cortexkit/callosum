@@ -180,6 +180,37 @@ Registry rows carry no machine ids, so these forms use the existing v1 fallback,
 including for phones. Selecting `computer` declares its type but does **not** bind its
 machine id; use the explicit v2 ceremony below when that binding is needed.
 
+### Pair a phone or app with another computer
+
+Use remote pairing when the computer that will receive the new device (the
+**target**) is not the computer where you can compare codes (the **confirming
+computer**). The two computers must already be paired and running their daemons.
+On the target, configure the initial permission group for each class you intend
+to allow: `remote_pairing.profiles.phone` and `remote_pairing.profiles.app` in
+`fed-profile.json` name entries in `expose_profiles`.
+
+1. On the **target**, allow the confirming computer to confirm new devices:
+   `ck callosum remote-pair allow <computer> --classes phone,app`. Use just
+   `phone` or `app` to allow one class. The list replaces the previous setting;
+   `ck callosum remote-pair allow <computer> --off` turns off both classes
+   without unpairing any devices.
+2. On the **phone or app**, start adding a computer and select the target.
+   On the **confirming computer**, run `ck callosum remote-pair devices` to
+   list eligible devices by name, platform, class and short fingerprint. Then
+   run `ck callosum remote-pair add <target-computer> <device>`; omit `--class`
+   to use the listed class, or specify `--class phone` or `--class app`.
+   Compare the six-digit code with the one displayed on the phone or app,
+   type `yes` only if they match, and follow any daemon confirmation prompt.
+   Wait for the CLI to report whether the pairing was granted. Ctrl-C asks
+   the daemon to cancel the attempt.
+3. For a **phone**, vault access remains on hold until you approve it on the
+   **target**. When ready, run `ck callosum vault-hold clear <phone>` there
+   and follow any daemon confirmation prompt. This step does not apply to apps.
+
+Names must identify one device; if a name is ambiguous, use the full 32-hex
+fingerprint printed in the error. A short fingerprint is only a display hint.
+These commands talk to the local daemon and do not edit the store.
+
 ### Pair a manually configured peer (existing `--peer` form)
 
 1. Create the serving profile before starting the daemon. The first `add-peer`

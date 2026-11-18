@@ -1,0 +1,726 @@
+//! Terminal controls for the daemon's remote pairing ceremony.
+use super::computer_pair::{call_error, resolve_device, DaemonOps};
+use super::*;
+use crate::{
+    DEVICES_READ_OPERATION, REMOTE_PAIRING_CANCEL_OPERATION,
+    REMOTE_PAIRING_CANDIDATES_READ_OPERATION, REMOTE_PAIRING_CONFIRM_OPERATION,
+    REMOTE_PAIRING_OPEN_OPERATION, REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+    REMOTE_PAIRING_WATCH_OPERATION, VAULT_HOLD_CLEAR_OPERATION,
+};
+use fed_core::{pairing::display_safe, remote_pair::Class};
+use serde_json::json;
+use std::io;
+use std::time::Duration;
+use subc_protocol::ErrorBody;
+use tokio::{sync::mpsc, time};
+
+const REMOTE_USAGE: &str =
+    "usage: ck callosum remote-pair allow <computer> (--classes phone,app | --off)
+       ck callosum remote-pair add <target-computer> <device> [--class phone|app]
+       ck callosum remote-pair devices
+
+Allow or revoke remote pairing on the target computer. Run add and devices on
+the confirming computer. If --class is omitted, add uses the listed device class.
+Computers and devices can be named by name or full fingerprint.";
+const VAULT_USAGE: &str = "usage: ck callosum vault-hold clear <phone>
+
+On the target computer, confirm vault access for a remotely paired phone.
+Use the phone's name or full fingerprint.";
+const CANCEL_WAIT: Duration = Duration::from_secs(10);
+const CANCEL_UNKNOWN: &str =
+    "Cancellation requested; the result isn't known yet. Check the target computer's devices.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command<'a> {
+    Allow {
+        computer: &'a str,
+        phone: bool,
+        app: bool,
+    },
+    Add {
+        target: &'a str,
+        device: &'a str,
+        class: Option<Class>,
+    },
+    Devices,
+    Clear {
+        phone: &'a str,
+    },
+}
+
+fn parse_class(text: &str) -> Option<Class> {
+    match text {
+        "phone" => Some(Class::Phone),
+        "app" => Some(Class::App),
+        _ => None,
+    }
+}
+
+fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
+    let usage = || CliError::usage(REMOTE_USAGE);
+    match *words {
+        ["allow", computer, "--off"] => Ok(Command::Allow {
+            computer,
+            phone: false,
+            app: false,
+        }),
+        ["allow", computer, "--classes", classes] => {
+            let (mut phone, mut app) = (false, false);
+            for class in classes.split(',') {
+                let flag = match parse_class(class) {
+                    Some(Class::Phone) => &mut phone,
+                    Some(Class::App) => &mut app,
+                    None => return Err(usage()),
+                };
+                if *flag {
+                    return Err(usage());
+                }
+                *flag = true;
+            }
+            Ok(Command::Allow {
+                computer,
+                phone,
+                app,
+            })
+        }
+        ["add", target, device] => Ok(Command::Add {
+            target,
+            device,
+            class: None,
+        }),
+        ["add", target, device, "--class", class] => Ok(Command::Add {
+            target,
+            device,
+            class: Some(parse_class(class).ok_or_else(usage)?),
+        }),
+        ["devices"] => Ok(Command::Devices),
+        _ => Err(usage()),
+    }
+}
+
+fn parse_vault_hold<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
+    match *words {
+        ["clear", phone] => Ok(Command::Clear { phone }),
+        _ => Err(CliError::usage(VAULT_USAGE)),
+    }
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+    run_command(
+        args,
+        REMOTE_USAGE,
+        &["allow", "add", "devices"],
+        parse_remote,
+    )
+}
+
+pub(super) fn run_vault_hold(args: &[OsString]) -> Result<(), CliError> {
+    run_command(args, VAULT_USAGE, &["clear"], parse_vault_hold)
+}
+
+fn run_command(
+    args: &[OsString],
+    usage: &str,
+    actions: &[&str],
+    parse: for<'a> fn(&[&'a str]) -> Result<Command<'a>, CliError>,
+) -> Result<(), CliError> {
+    let words = args
+        .iter()
+        .map(|arg| string_arg(arg, "command argument"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let words = words.iter().map(String::as_str).collect::<Vec<_>>();
+    if matches!(words.as_slice(), ["help" | "-h" | "--help"])
+        || matches!(words.as_slice(), [action, "-h" | "--help"] if actions.contains(action))
+    {
+        println!("{usage}");
+        return Ok(());
+    }
+    let command = parse(&words)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not start: {error}")))?;
+    runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            CliError::new(
+                EXIT_FAILURE,
+                format!("could not reach the subc daemon: {error}"),
+            )
+        })?;
+        let ops = DaemonOps {
+            consumer: consumer.into(),
+        };
+        let mut output = io::stdout().lock();
+        let Command::Add {
+            target,
+            device,
+            class,
+        } = command
+        else {
+            return execute(&ops, command, &mut output).await;
+        };
+        add(
+            &ops,
+            target,
+            device,
+            class,
+            &mut Input::terminal(),
+            &mut output,
+        )
+        .await
+    })
+}
+
+fn ops_error(body: ErrorBody) -> CliError {
+    CliError::new(EXIT_FAILURE, format!("{} ({})", body.message, body.code))
+}
+
+fn output_error(error: io::Error) -> CliError {
+    CliError::new(EXIT_FAILURE, format!("output failed: {error}"))
+}
+
+fn unreadable(field: &str) -> CliError {
+    CliError::new(
+        EXIT_FAILURE,
+        format!("the daemon returned no valid {field}"),
+    )
+}
+
+fn device_list(reply: &Value) -> Result<&[Value], CliError> {
+    reply["devices"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| unreadable("device list"))
+}
+
+fn hex_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn fingerprint(device: &Value) -> Result<&str, CliError> {
+    hex_id(&device["fingerprint"]).ok_or_else(|| unreadable("fingerprint"))
+}
+
+fn paired<'a>(inventory: &'a Value, wanted: &str, class: &str) -> Result<&'a Value, CliError> {
+    let row = resolve_device(device_list(inventory)?, wanted, "paired device")?;
+    if row["device_class"] != class {
+        return Err(CliError::usage(format!(
+            "the selected device is not a paired {class}"
+        )));
+    }
+    Ok(row)
+}
+
+fn label(device: &Value) -> String {
+    display_safe(
+        device["name"]
+            .as_str()
+            .or(device["fingerprint"].as_str())
+            .unwrap_or_default(),
+    )
+}
+
+async fn execute(
+    ops: &DaemonOps,
+    command: Command<'_>,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    match command {
+        Command::Devices => {
+            let reply = ops
+                .call_management(REMOTE_PAIRING_CANDIDATES_READ_OPERATION, json!({}))
+                .await
+                .map_err(ops_error)?;
+            let devices = device_list(&reply)?;
+            if devices.is_empty() {
+                writeln!(
+                    output,
+                    "No phones or apps are available for remote pairing."
+                )
+                .map_err(output_error)?;
+            }
+            for device in devices {
+                writeln!(
+                    output,
+                    "{}\t{}\t{}\t{}",
+                    label(device),
+                    display_safe(device["platform"].as_str().unwrap_or_default()),
+                    display_safe(device["class"].as_str().unwrap_or_default()),
+                    &fingerprint(device)?[..8],
+                )
+                .map_err(output_error)?;
+            }
+        }
+        Command::Allow {
+            computer,
+            phone,
+            app,
+        } => {
+            let inventory = ops
+                .call_management(DEVICES_READ_OPERATION, json!({}))
+                .await
+                .map_err(ops_error)?;
+            let computer = paired(&inventory, computer, "computer")?;
+            ops.call_management(
+                REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+                json!({"fingerprint": fingerprint(computer)?, "phone": phone, "app": app}),
+            )
+            .await
+            .map_err(ops_error)?;
+        }
+        Command::Clear { phone } => {
+            let inventory = ops
+                .call_management(DEVICES_READ_OPERATION, json!({}))
+                .await
+                .map_err(ops_error)?;
+            let phone = paired(&inventory, phone, "phone")?;
+            ops.call_management(
+                VAULT_HOLD_CLEAR_OPERATION,
+                json!({"fingerprint": fingerprint(phone)?, "clear": true}),
+            )
+            .await
+            .map_err(ops_error)?;
+        }
+        Command::Add { .. } => unreachable!("add uses the interactive ceremony"),
+    }
+    Ok(())
+}
+
+struct Input {
+    answers: mpsc::Receiver<String>,
+    interrupts: mpsc::Receiver<io::Result<()>>,
+    cancel_wait: Duration,
+}
+
+impl Input {
+    fn terminal() -> Self {
+        let (sender, answers) = mpsc::channel(4);
+        std::thread::spawn(move || loop {
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).unwrap_or(0) == 0
+                || sender.blocking_send(line).is_err()
+            {
+                break;
+            }
+        });
+        let (sender, interrupts) = mpsc::channel(2);
+        tokio::spawn(async move {
+            loop {
+                let result = tokio::signal::ctrl_c().await;
+                let failed = result.is_err();
+                if sender.send(result).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            answers,
+            interrupts,
+            cancel_wait: CANCEL_WAIT,
+        }
+    }
+}
+
+async fn interrupt(signals: &mut mpsc::Receiver<io::Result<()>>) -> Result<(), CliError> {
+    match signals.recv().await {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => Err(CliError::new(
+            EXIT_FAILURE,
+            format!("could not listen for Ctrl-C: {error}"),
+        )),
+        None => std::future::pending().await,
+    }
+}
+
+struct Selection {
+    target: String,
+    target_name: String,
+    device: String,
+    device_name: String,
+    confirmer: String,
+    class: Class,
+}
+
+impl Selection {
+    fn explain(&self, code: &str, retry_after: Option<u64>, fallback: &str) -> String {
+        let text = match code {
+            "fed_not_allowed" => format!(
+                "The target computer must allow this computer to confirm new devices of this class. Run on the target computer:\n  ck callosum remote-pair allow {} --classes {}",
+                self.confirmer, self.class.as_str(),
+            ),
+            "fed_pairing_busy" => match retry_after {
+                Some(seconds) => format!("Remote pairing is busy. Try again in {seconds} seconds."),
+                None => "Remote pairing is busy. Try again after the current attempt ends.".into(),
+            },
+            _ => fallback.into(),
+        };
+        format!("({code}) {text}")
+    }
+}
+
+async fn select_devices(
+    ops: &DaemonOps,
+    target: &str,
+    device: &str,
+    class: Option<Class>,
+) -> Result<Selection, CliError> {
+    let inventory = ops
+        .call_management(DEVICES_READ_OPERATION, json!({}))
+        .await
+        .map_err(ops_error)?;
+    let target = paired(&inventory, target, "computer")?;
+    let candidates = ops
+        .call_management(REMOTE_PAIRING_CANDIDATES_READ_OPERATION, json!({}))
+        .await
+        .map_err(ops_error)?;
+    let device = resolve_device(device_list(&candidates)?, device, "phone or app")?;
+    let class = class
+        .or_else(|| device["class"].as_str().and_then(parse_class))
+        .ok_or_else(|| unreadable("device class"))?;
+    Ok(Selection {
+        target: fingerprint(target)?.into(),
+        target_name: label(target),
+        device: fingerprint(device)?.into(),
+        device_name: label(device),
+        confirmer: fingerprint(&inventory["self"])?.into(),
+        class,
+    })
+}
+
+async fn add(
+    ops: &DaemonOps,
+    target: &str,
+    device: &str,
+    class: Option<Class>,
+    input: &mut Input,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    let not_paired = || CliError::new(EXIT_UNVERIFIED, "");
+    let selected = tokio::select! {
+        signal = interrupt(&mut input.interrupts) => {
+            signal?;
+            return Err(CliError::new(EXIT_UNVERIFIED, "Stopped before opening a pairing attempt."));
+        }
+        result = select_devices(ops, target, device, class) => result?,
+    };
+    writeln!(
+        output,
+        "Pairing {} with {}",
+        selected.device_name, selected.target_name
+    )
+    .map_err(output_error)?;
+    output.flush().map_err(output_error)?;
+    let open = ops.call_management(
+        REMOTE_PAIRING_OPEN_OPERATION,
+        json!({
+            "target": selected.target, "device": selected.device, "class": selected.class.as_str(),
+        }),
+    );
+    tokio::pin!(open);
+    let (opened, interrupted) = tokio::select! {
+        result = &mut open => (result, false),
+        signal = interrupt(&mut input.interrupts) => {
+            signal?;
+            // The daemon may already have opened a window. Its reply supplies
+            // the only attempt id that this command is allowed to cancel.
+            (open.await, true)
+        }
+    };
+    let opened = opened.map_err(|body| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "Pairing failed: {}",
+                selected.explain(
+                    &body.code,
+                    body.detail
+                        .as_ref()
+                        .and_then(|detail| detail["retry_after_s"].as_u64()),
+                    &body.message,
+                )
+            ),
+        )
+    })?;
+    let attempt_id =
+        hex_id(&opened["attempt_id"]).ok_or_else(|| unreadable("pairing attempt id"))?;
+    let mut events = watch(ops);
+    let outcome = if interrupted {
+        None
+    } else {
+        tokio::select! {
+            signal = interrupt(&mut input.interrupts) => { signal?; None }
+            result = follow(ops, attempt_id, &selected, &mut events, &mut input.answers, output) => result?,
+        }
+    };
+    let granted = match outcome {
+        Some(granted) => granted,
+        None => cancel_and_follow(ops, attempt_id, &selected, &mut events, input, output).await?,
+    };
+    if granted {
+        Ok(())
+    } else {
+        Err(not_paired())
+    }
+}
+
+type Watch = mpsc::Receiver<Result<Value, ErrorBody>>;
+
+fn watch(ops: &DaemonOps) -> Watch {
+    let ops = ops.clone();
+    let (sender, events) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut subscription = match ops
+            .subscribe_management(REMOTE_PAIRING_WATCH_OPERATION, json!({}))
+            .await
+        {
+            Ok(subscription) => subscription,
+            Err(error) => {
+                let _ = sender.send(Err(error)).await;
+                return;
+            }
+        };
+        while let Some(event) = subscription.events().recv().await {
+            let Ok(value) = serde_json::from_slice(&event) else {
+                continue;
+            };
+            if sender.send(Ok(value)).await.is_err() {
+                return;
+            }
+        }
+        if let Err(error) = subscription.closed().await {
+            let _ = sender.send(Err(call_error(error))).await;
+        }
+    });
+    events
+}
+
+fn state_for<'a>(event: &'a Value, attempt_id: &str) -> Option<&'a str> {
+    if event["attempt_id"] == attempt_id {
+        event["state"].as_str()
+    } else {
+        None
+    }
+}
+
+fn finish(
+    state: &str,
+    event: &Value,
+    selected: &Selection,
+    output: &mut impl Write,
+) -> Result<Option<bool>, CliError> {
+    let (heading, fallback) = match state {
+        "granted" => {
+            writeln!(output, "Pairing granted. The device was paired.").map_err(output_error)?;
+            return Ok(Some(true));
+        }
+        "declined" => ("Pairing declined", "The pairing was declined."),
+        "expired" => (
+            "Pairing expired",
+            "Start a new attempt to pair this device.",
+        ),
+        "cancelled" => ("Pairing cancelled", "The pairing was cancelled."),
+        "failed" => ("Pairing failed", "The daemon did not report a reason."),
+        _ => return Ok(None),
+    };
+    let message = match event["reason"].as_str() {
+        None => fallback.to_owned(),
+        Some(code) => selected.explain(
+            code,
+            event["retry_after_s"].as_u64(),
+            match code {
+                "fed_target_unavailable" => "The connection to the target computer is unavailable.",
+                "fed_not_paired" => "The computers are no longer paired.",
+                "fed_not_account_device" => {
+                    "The device is no longer eligible in the account registry."
+                }
+                "fed_class_not_allowed" => {
+                    "The target computer could not pair a device of this class."
+                }
+                "fed_pairing_failed" => "The daemon could not complete pairing.",
+                _ if state == "failed" => "The daemon refused the pairing.",
+                _ => fallback,
+            },
+        ),
+    };
+    writeln!(output, "{heading}: {message}").map_err(output_error)?;
+    Ok(Some(false))
+}
+
+async fn follow(
+    ops: &DaemonOps,
+    attempt_id: &str,
+    selected: &Selection,
+    events: &mut Watch,
+    answers: &mut mpsc::Receiver<String>,
+    output: &mut impl Write,
+) -> Result<Option<bool>, CliError> {
+    let mut last = String::new();
+    let mut awaiting_answer = false;
+    let mut asked = false;
+    loop {
+        let event = tokio::select! {
+            // A terminal notice already in the queue takes precedence over
+            // a typed answer. A stale answer cannot affect another attempt.
+            biased;
+            event = events.recv() => event,
+            line = answers.recv(), if awaiting_answer => {
+                let Some(line) = line else {
+                    writeln!(output, "Input closed before the codes were compared.").map_err(output_error)?;
+                    return Ok(None);
+                };
+                let decision = match line.trim().to_ascii_lowercase().as_str() {
+                    "y" | "yes" => "confirm",
+                    "n" | "no" => "decline",
+                    _ => {
+                        write!(output, "Type yes or no: ").and_then(|_| output.flush()).map_err(output_error)?;
+                        continue;
+                    }
+                };
+                awaiting_answer = false;
+                writeln!(output).map_err(output_error)?;
+                if decision == "confirm" {
+                    writeln!(output, "Follow any confirmation prompt from the daemon.").map_err(output_error)?;
+                }
+                if let Err(body) = ops.call_management(REMOTE_PAIRING_CONFIRM_OPERATION, json!({
+                    "attempt_id": attempt_id, "decision": decision,
+                })).await {
+                    writeln!(output, "The daemon did not accept the answer: {}", ops_error(body)).map_err(output_error)?;
+                }
+                continue;
+            }
+        };
+        let event = event
+            .ok_or_else(|| {
+                CliError::new(
+                    EXIT_FAILURE,
+                    "The daemon stopped reporting this pairing before a final result.",
+                )
+            })?
+            .map_err(ops_error)?;
+        let Some(state) = state_for(&event, attempt_id) else {
+            continue;
+        };
+        if let Some(granted) = finish(state, &event, selected, output)? {
+            return Ok(Some(granted));
+        }
+        if state == last {
+            continue;
+        }
+        state.clone_into(&mut last);
+        match state {
+            "open" => writeln!(output, "Waiting for the target computer to open pairing.")
+                .map_err(output_error)?,
+            "connecting" => writeln!(
+                output,
+                "Waiting for the device to connect to the target computer."
+            )
+            .map_err(output_error)?,
+            "code" if !asked => {
+                let code = event["code"]
+                    .as_str()
+                    .filter(|code| {
+                        let digits = code.replace(' ', "");
+                        digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .ok_or_else(|| unreadable("six-digit pairing code"))?;
+                writeln!(
+                    output,
+                    "Code: {code}\nCompare it with the code shown on {}.",
+                    selected.device_name
+                )
+                .map_err(output_error)?;
+                write!(output, "Do the codes match? [yes/no]: ")
+                    .and_then(|_| output.flush())
+                    .map_err(output_error)?;
+                asked = true;
+                awaiting_answer = true;
+            }
+            "cancelling" => {
+                awaiting_answer = false;
+                writeln!(output, "Cancelling…").map_err(output_error)?;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn cancel_and_follow(
+    ops: &DaemonOps,
+    attempt_id: &str,
+    selected: &Selection,
+    events: &mut Watch,
+    input: &mut Input,
+    output: &mut impl Write,
+) -> Result<bool, CliError> {
+    writeln!(output, "\nCancelling…")
+        .and_then(|_| output.flush())
+        .map_err(output_error)?;
+    let deadline = time::sleep(input.cancel_wait);
+    let cancel = ops.call_management(
+        REMOTE_PAIRING_CANCEL_OPERATION,
+        json!({"attempt_id": attempt_id}),
+    );
+    tokio::pin!(deadline, cancel);
+    let mut cancel_replied = false;
+    let mut watching = true;
+    let mut final_event = None;
+    loop {
+        tokio::select! {
+            biased;
+            signal = interrupt(&mut input.interrupts) => { signal?; break; }
+            result = &mut cancel, if !cancel_replied => {
+                cancel_replied = true;
+                if let Err(body) = result {
+                    writeln!(output, "The daemon did not accept cancellation: {}", ops_error(body)).map_err(output_error)?;
+                }
+            }
+            event = events.recv(), if watching && final_event.is_none() => {
+                match event {
+                    Some(Ok(event)) if matches!(state_for(&event, attempt_id), Some("granted" | "declined" | "expired" | "cancelled" | "failed")) => final_event = Some(event),
+                    Some(Ok(_)) => {}
+                    Some(Err(body)) => {
+                        writeln!(output, "The daemon stopped reporting this pairing: {}", ops_error(body)).map_err(output_error)?;
+                        watching = false;
+                    }
+                    None => watching = false,
+                }
+            }
+            () = &mut deadline => {
+                // A final notice can arrive before the cancel reply.
+                if let Some(event) = final_event {
+                    return Ok(finish(event["state"].as_str().unwrap_or_default(), &event, selected, output)?.unwrap_or(false));
+                }
+                break;
+            }
+        }
+        if cancel_replied {
+            if let Some(event) = final_event {
+                return Ok(finish(
+                    event["state"].as_str().unwrap_or_default(),
+                    &event,
+                    selected,
+                    output,
+                )?
+                .unwrap_or(false));
+            }
+            if !watching {
+                break;
+            }
+        }
+    }
+    writeln!(output, "{CANCEL_UNKNOWN}").map_err(output_error)?;
+    Ok(false)
+}
+
+#[cfg(test)]
+#[path = "remote_pair_ops_tests.rs"]
+mod tests;

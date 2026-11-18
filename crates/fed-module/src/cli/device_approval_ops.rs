@@ -175,7 +175,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
             )
         })?;
         execute(
-            &DaemonOps { consumer },
+            &DaemonOps {
+                consumer: consumer.into(),
+            },
             args,
             std::io::stdin().lock(),
             std::io::stdout().lock(),
