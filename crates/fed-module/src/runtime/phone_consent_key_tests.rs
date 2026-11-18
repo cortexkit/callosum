@@ -85,6 +85,8 @@ impl ConsentPeer {
                 InboundCall {
                     deferred: None,
                     on_behalf_of: None,
+                    origin: None,
+                    peer_call_origin_v1: false,
                     effect: EffectRef {
                         incarnation: INC_B.into(),
                         seq,

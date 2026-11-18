@@ -144,6 +144,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_on_behalf() {
         features.push(fed_core::session::FEATURE_ON_BEHALF_V1);
     }
+    if negotiated.peer_supports_call_origin() {
+        features.push(fed_core::session::FEATURE_CALL_ORIGIN_V1);
+    }
     if negotiated.peer_supports_deferred() {
         features.push(fed_core::session::FEATURE_DEFERRED_V1);
     }
@@ -1830,6 +1833,7 @@ impl PeerSession {
             FedHeader::Call {
                 effect,
                 on_behalf_of,
+                origin,
                 deferred,
                 module,
                 surface,
@@ -1860,6 +1864,8 @@ impl PeerSession {
                 let mut call = InboundCall {
                     effect: effect.clone(),
                     on_behalf_of,
+                    origin,
+                    peer_call_origin_v1: self.negotiated.peer_supports_call_origin(),
                     deferred,
                     module,
                     surface,

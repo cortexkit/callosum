@@ -1503,6 +1503,7 @@ pub(crate) struct PairedDeviceState {
     pub key: PublicKey,
     pub entry: RosterEntry,
     pub ceremony_counter: u64,
+    pub machine_id: Option<String>,
     pub tombstoned: bool,
 }
 

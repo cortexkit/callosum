@@ -36,6 +36,8 @@ pub struct Source {
     pub scope: RouteAuthorizeScope,
     pub expected: RouteAuthorizeExpected,
     pub claim: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Value>,
     pub target: String,
 }
 
@@ -135,16 +137,16 @@ fn prepare(value: Value) -> Result<Prepared, HandlerOutcome> {
 }
 
 fn identity(caller: &Caller) -> Option<(String, Value)> {
-    let claim = crate::claims::derive(caller.scope.as_ref())
-        .ok()??
-        .canonical_value();
-    let namespace = if claim["kind"] == "worker" {
+    let claim = crate::claims::derive(caller.scope.as_ref()).ok()??;
+    let wire_claim = claim.canonical_value();
+    let namespace = if wire_claim["kind"] == "worker" {
         let scope = caller.scope.as_ref()?;
         json!(["worker", scope.owner, scope.scope_ref])
     } else {
-        claim.clone()
+        // Keep the original identity so receipt lookups still find older submissions.
+        claim.legacy_identity()
     };
-    Some((canonical(&namespace).to_string(), claim))
+    Some((canonical(&namespace).to_string(), wire_claim))
 }
 
 #[derive(Clone)]
@@ -308,6 +310,8 @@ async fn submit(
         ),
         expected: RouteAuthorizeExpected::new(scope.kind, &scope.attributes),
         claim,
+        origin: crate::claims::Origin::derive(caller.principal.as_ref(), Some(scope))
+            .map(|origin| origin.wire()),
         target: format!(
             "fed:{}:{}",
             prepared.params.machine_fingerprint, prepared.params.module
@@ -1000,11 +1004,39 @@ mod tests {
         attributes.flow_version = Some(1);
         attributes.flow_install_id = Some("install-1".into());
         attributes.flow_code_hash = Some("a".repeat(64));
+        let scope = flow.scope.as_mut().unwrap();
+        scope.project_id = Some("project-1".into());
+        scope.root_key = Some(subc_protocol::scope::RootKey::new(
+            subc_protocol::scope::RootKeyKind::Label,
+            "root",
+        ));
+        let (namespace, _) = identity(&flow).unwrap();
+        let legacy_claim = json!({"kind":"flow","flow_id":"flow-1","flow_version":1,
+            "flow_install_id":"install-1","flow_code_hash":"a".repeat(64)});
+        assert_eq!(namespace, canonical(&legacy_claim).to_string());
         let fake = Fake::new(RouteAuthorizeOutcome::Authorized);
         assert_eq!(
             value(submit(Arc::clone(&f.store), &flow, params(), &fake, &fake).await)["state"],
             "queued"
         );
+        let source: String = f
+            .conn()
+            .query_row("SELECT admission_context FROM deferred_calls", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut stored: Value = serde_json::from_str(&source).unwrap();
+        assert_eq!(stored["claim"]["agent_id"], "sage");
+        assert_eq!(
+            stored["origin"],
+            json!({"principal":"reserved:prefrontal-core",
+            "project":{"project_id":"project-1","root_key":{"kind":"label","key":"root"}}})
+        );
+        stored.as_object_mut().unwrap().remove("origin");
+        assert!(serde_json::from_value::<Source>(stored)
+            .unwrap()
+            .origin
+            .is_none());
         let mut worker = caller("sage");
         worker.scope.as_mut().unwrap().kind = ScopeKind::Worker;
         let namespace = identity(&worker).unwrap().0;

@@ -23,6 +23,8 @@ const ALLOWED: &[(&str, &str)] = &[
     // serving gate to what this returns, and itself names neither
     // `peer_facts` nor `peer_machine_id`.
     ("roster.rs", "learned_facts_read"),
+    // Federated scope stamps read the pairing-bound id, not a session announcement.
+    ("roster.rs", "pairing_roster_identity"),
     // The session writer that records a peer's key record and name conflict.
     ("roster.rs", "record_session_facts_with_barrier"),
     // Schema: the migration that creates the column and the table.

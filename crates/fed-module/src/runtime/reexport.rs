@@ -331,7 +331,7 @@ impl ReexportHandler {
                 };
             }
         }
-        let claim = match crate::lock_poison::lock_or_refuse(&self.route_claims) {
+        let attribution = match crate::lock_poison::lock_or_refuse(&self.route_claims) {
             Ok(claims) => claims.entries.get(&handle).cloned(),
             Err(_) => {
                 tracing::error!(target: "runtime", "route claim attribution lock poisoned; refusing request");
@@ -341,7 +341,7 @@ impl ReexportHandler {
                 };
             }
         };
-        let Some(claim) = claim else {
+        let Some(attribution) = attribution else {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_claim_unsupported".into(),
                 message: "route has no accepted scope attribution".into(),
@@ -367,10 +367,10 @@ impl ReexportHandler {
                 == Some(true)
         {
             return self
-                .handle_origin_watch(cancellation, body, claim, emit)
+                .handle_origin_watch(cancellation, body, attribution.claim, emit)
                 .await;
         }
-        self.handle_provider_request_claim(cancellation, surface, body, claim)
+        self.handle_provider_request_claim(cancellation, surface, body, attribution)
             .await
     }
 
@@ -419,7 +419,7 @@ impl ReexportHandler {
             None,
             None,
             None,
-            None,
+            crate::claims::Attribution::default(),
             None,
         )
         .await
@@ -434,7 +434,7 @@ impl ReexportHandler {
         provider_generation: Option<u64>,
         provider_facts: Option<SessionFacts>,
         provider_effects: Option<Arc<ProviderCallEffects>>,
-        claim: Option<crate::claims::Claim>,
+        attribution: crate::claims::Attribution,
         deferred: Option<deferred_activation::Dispatch>,
     ) -> subc_client_rs::HandlerOutcome {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
@@ -571,7 +571,11 @@ impl ReexportHandler {
                 };
             }
         }
-        if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !facts.peer_on_behalf_v1
+        if attribution
+            .claim
+            .as_ref()
+            .is_some_and(|claim| claim.requires_support())
+            && !facts.peer_on_behalf_v1
         {
             if let Some(admission) = mutation.as_mut() {
                 admission.guard.commit_failed();
@@ -807,11 +811,8 @@ impl ReexportHandler {
             watermark.as_ref(),
             self.deadline_ms,
         );
-        let wire_claim = facts
-            .peer_on_behalf_v1
-            .then(|| claim.as_ref().map(crate::claims::Claim::wire))
-            .flatten();
-        let header = fed_core::session::call_header_with_claim(&header, wire_claim.as_ref());
+        let header =
+            attribution.call_header(&header, facts.peer_on_behalf_v1, facts.peer_call_origin_v1);
         let header = if deferred_attempt.is_some() {
             fed_core::session::call_header_with_deferred(&header, &serde_json::Value::Bool(true))
         } else {
@@ -836,9 +837,9 @@ impl ReexportHandler {
                     return self.ambiguous_error(true, &effect, "fed_partition", message);
                 }
             }
-        } else if claim.is_some() {
-            // Compatibility may omit a derived claim for this session only.
-            // Never carry that omission onto a claim-capable replacement.
+        } else if attribution.claim.is_some() || attribution.origin.is_some() {
+            // The header was shaped for this session's attribution features.
+            // A replacement may require different bytes for the same facts.
             let Some(session) = self
                 .admission
                 .current_pure_session(facts.session_generation)
@@ -853,7 +854,7 @@ impl ReexportHandler {
                     false,
                     &effect,
                     "fed_partition",
-                    "claim session was replaced before send",
+                    "call attribution session was replaced before send",
                 );
             };
             Some(TransmitToken {
@@ -1056,6 +1057,16 @@ impl ReexportHandler {
             Ok(claim) => claim,
             Err(_) => return,
         };
+        let origin = match dispatch
+            .source
+            .origin
+            .as_ref()
+            .map(crate::claims::Origin::parse)
+            .transpose()
+        {
+            Ok(origin) => origin,
+            Err(_) => return,
+        };
         let surface = if dispatch.row.surface == "tool" {
             CallSurfaceKind::Tool
         } else {
@@ -1070,7 +1081,10 @@ impl ReexportHandler {
                 Some(permit.provider_generation),
                 Some(permit.facts.clone()),
                 None,
-                Some(claim),
+                crate::claims::Attribution {
+                    claim: Some(claim),
+                    origin,
+                },
                 Some(dispatch),
             )
             .await;
@@ -1100,8 +1114,13 @@ impl ReexportHandler {
         surface_kind: CallSurfaceKind,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_provider_request_claim(cancellation, surface_kind, body, None)
-            .await
+        self.handle_provider_request_claim(
+            cancellation,
+            surface_kind,
+            body,
+            crate::claims::Attribution::default(),
+        )
+        .await
     }
 
     async fn handle_provider_request_claim(
@@ -1109,7 +1128,7 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         surface_kind: CallSurfaceKind,
         body: Vec<u8>,
-        claim: Option<crate::claims::Claim>,
+        attribution: crate::claims::Attribution,
     ) -> subc_client_rs::HandlerOutcome {
         if let Some(outcome) = self
             .admission
@@ -1158,7 +1177,11 @@ impl ReexportHandler {
         };
         let force_cancel = permit.force_cancel.clone();
         let facts = permit.facts.clone();
-        if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !facts.peer_on_behalf_v1
+        if attribution
+            .claim
+            .as_ref()
+            .is_some_and(|claim| claim.requires_support())
+            && !facts.peer_on_behalf_v1
         {
             return subc_client_rs::HandlerOutcome::Error {
                 code: "fed_claim_unsupported".into(),
@@ -1193,7 +1216,7 @@ impl ReexportHandler {
                     Some(permit.provider_generation),
                     Some(facts),
                     Some(Arc::clone(&provider_effects)),
-                    claim,
+                    attribution,
                     None,
                 ).await
             } => outcome,
@@ -1774,7 +1797,16 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ) {
             Ok(()) => {
                 claims.pending_generations.remove(&request.handle);
-                claims.entries.insert(request.handle, claim);
+                claims.entries.insert(
+                    request.handle,
+                    crate::claims::Attribution {
+                        claim,
+                        origin: crate::claims::Origin::derive(
+                            request.principal.as_ref(),
+                            request.scope.as_ref(),
+                        ),
+                    },
+                );
                 self.admission.track_machine_route(
                     self.provider_generation,
                     request.handle,

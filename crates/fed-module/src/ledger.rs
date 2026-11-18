@@ -825,6 +825,8 @@ mod tests {
         InboundCall {
             deferred: None,
             on_behalf_of: None,
+            origin: None,
+            peer_call_origin_v1: false,
             effect,
             module: "stub".to_string(),
             surface: CallSurface::Tool,

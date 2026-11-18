@@ -273,6 +273,8 @@
                 InboundCall {
                     deferred: None,
                     on_behalf_of: None,
+                    origin: None,
+                    peer_call_origin_v1: false,
                     effect: effect.clone(),
                     module: "remote".to_string(),
                     surface: CallSurface::Tool,
@@ -362,6 +364,8 @@
                 InboundCall {
                     deferred: None,
                     on_behalf_of: None,
+                    origin: None,
+                    peer_call_origin_v1: false,
                     effect: effect.clone(),
                     module: "remote".to_string(),
                     surface: CallSurface::Tool,
@@ -424,6 +428,8 @@
             forwarder.on_call(&peer, InboundCall {
                 deferred: None,
                 on_behalf_of: None,
+                origin: None,
+                peer_call_origin_v1: false,
                 effect: effect.clone(), module: "remote".into(), surface: CallSurface::Tool, mutating: Some(mutating),
                 confirmed_watermark: None, peer_mgmt_v1: false, authority_snapshot: permit.snapshot.clone(),
                 deadline_ms: 30_000, framed: false, body: call_body("mutate"),

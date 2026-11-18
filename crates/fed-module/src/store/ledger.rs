@@ -370,9 +370,9 @@ impl FedStore {
                 });
             }
 
-            let canonical_claim=claim.map(crate::claims::Claim::parse).transpose()
+            let canonical_claim=claim.map(crate::claims::canonical_replay_identity).transpose()
                 .map_err(|_|counter_error("invalid claim metadata"))?
-                .map(|claim|claim.canonical_value().to_string());
+                .map(|claim|claim.to_string());
             let usage = query_usage_row(&transaction, peer_fp)?;
             if usage.is_none()
                 && transaction.query_row(
@@ -2417,13 +2417,15 @@ fn ledger_claim_matches(
                 .map_err(|_| counter_error("invalid stored claim metadata"))
         })
         .transpose()?;
-    if stored
+    let stored = stored
         .as_ref()
-        .is_some_and(|value| crate::claims::Claim::parse(value).is_err())
-    {
-        return Err(counter_error("invalid stored claim identity"));
-    }
-    Ok(crate::claims::identity(&stored) == crate::claims::identity(&claim.cloned()))
+        .map(crate::claims::canonical_replay_identity)
+        .transpose()
+        .map_err(|_| counter_error("invalid stored claim identity"))?;
+    let incoming = claim.map(|value| {
+        crate::claims::canonical_replay_identity(value).unwrap_or_else(|_| value.clone())
+    });
+    Ok(stored == incoming)
 }
 
 fn lookup_unrecorded_ledger_answer(

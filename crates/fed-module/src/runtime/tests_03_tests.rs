@@ -182,6 +182,8 @@
         InboundCall {
             deferred: None,
             on_behalf_of: None,
+            origin: None,
+            peer_call_origin_v1: false,
             effect,
             module: "remote".to_string(),
             surface: CallSurface::Tool,
@@ -384,6 +386,7 @@
         FedFrame {
             header: FedHeader::Call {
                 deferred: None,
+                origin: None,
                 on_behalf_of: None,
                 effect,
                 module: module.to_string(),
@@ -1572,6 +1575,7 @@
         SessionEvent::Frame(FedFrame {
             header: FedHeader::Call {
                 deferred: None,
+                origin: None,
                 on_behalf_of: None,
                 effect: EffectRef {
                     incarnation: INC_B.to_string(),

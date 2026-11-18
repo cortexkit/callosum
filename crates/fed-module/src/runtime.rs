@@ -1175,6 +1175,7 @@ pub(crate) struct SessionFacts {
     pub peer_ledger_epoch: String,
     pub peer_effects_v1: bool,
     pub peer_on_behalf_v1: bool,
+    pub peer_call_origin_v1: bool,
     pub peer_deferred_v1: bool,
     pub peer_max_body: u64,
 }
@@ -2078,7 +2079,7 @@ struct ProviderCallEffects {
 /// that are still awaiting display-name lookup before they can be accepted.
 #[derive(Default)]
 struct RouteClaims {
-    entries: HashMap<subc_client_rs::RouteHandle, Option<crate::claims::Claim>>,
+    entries: HashMap<subc_client_rs::RouteHandle, crate::claims::Attribution>,
     pending_generations: HashMap<subc_client_rs::RouteHandle, u64>,
     next_generation: u64,
 }
