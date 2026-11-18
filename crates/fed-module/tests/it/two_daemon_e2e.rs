@@ -141,10 +141,42 @@ async fn start_fed_rig() -> FedRig {
 }
 
 async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
-    start_fed_rig_with_grace(claims, 90_000).await
+    start_fed_rig_with_grace(claims, 90_000, false).await
 }
 
-async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedRig {
+fn seed_machine_pairing(
+    rig: &Path,
+    store: &Path,
+    local_id: &subc_protocol::MachineId,
+    peer: fed_core::identity::PublicKey,
+    peer_id: &subc_protocol::MachineId,
+) {
+    use fed_module::store::{
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
+        RdvPairingConfirmationOutcome,
+    };
+    std::fs::write(
+        rig.join("data/cortexkit/machine-id"),
+        format!("{}\n", local_id.as_str()),
+    )
+    .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    rdv_cli_begin_pairing_ceremony_for_machine(store, peer, now_ms + 60_000, Some(peer_id))
+        .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_machine(store, peer, Some(peer_id)).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+}
+
+async fn start_fed_rig_with_grace(
+    claims: bool,
+    reconnect_grace_ms: u64,
+    bind_machine_ids: bool,
+) -> FedRig {
     let subc_core = ckdev_subc();
     let stub = ckdev_binary(build_subc_binary("fake-aft-stub"));
     let fed_module = ckdev_callosum();
@@ -167,6 +199,33 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
     let origin_key = keys_dir.join("origin.key");
     let (serving_pub, serving_fp) = fed_init(&serving_key);
     let (origin_pub, _origin_fp) = fed_init(&origin_key);
+    let serving_rig = unique_temp_dir("fed-e2e-serving");
+    let origin_rig = unique_temp_dir("fed-e2e-origin");
+    let origin_peer = fed_core::identity::PublicKey::from_hex(&origin_pub).unwrap();
+    let serving_peer = fed_core::identity::PublicKey::from_hex(&serving_pub).unwrap();
+    let serving_store = crate::common::seed_computer_roster(&serving_rig, origin_peer);
+    let origin_store = crate::common::seed_computer_roster(&origin_rig, serving_peer);
+    if bind_machine_ids {
+        // Start both daemons with the ids already bound, so the test does not
+        // replace either pairing while its scopes and routes are live.
+        let new_id =
+            || subc_protocol::MachineId::parse(&uuid::Uuid::new_v4().simple().to_string()).unwrap();
+        let (serving_id, origin_id) = (new_id(), new_id());
+        seed_machine_pairing(
+            &serving_rig,
+            &serving_store,
+            &serving_id,
+            origin_peer,
+            &origin_id,
+        );
+        seed_machine_pairing(
+            &origin_rig,
+            &origin_store,
+            &origin_id,
+            serving_peer,
+            &serving_id,
+        );
+    }
 
     let stub_events = keys_dir.join("stub-events.jsonl");
 
@@ -205,9 +264,10 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
     // SERVING daemon: stub + fed-module, with managed storage (the descriptor
     // arrives via the real HELLO_ACK path — broker guidance) and the P2
     // `fed:` prefix reservation owned by the federation module.
-    let serving = crate::common::start_daemon_with_computer_peer(
+    let serving = crate::common::start_daemon_in(
         &subc_core,
-        "fed-e2e-serving",
+        serving_rig,
+        None,
         scope_test_config(
             json!({
                 "version": 1,
@@ -235,7 +295,6 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
             false,
         ),
         SETUP_TIMEOUT,
-        &origin_pub,
     )
     .await;
     let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
@@ -281,9 +340,10 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
     .unwrap();
 
     // ORIGIN daemon: fed-module only.
-    let origin = crate::common::start_daemon_with_computer_peer(
+    let origin = crate::common::start_daemon_in(
         &subc_core,
-        "fed-e2e-origin",
+        origin_rig,
+        None,
         scope_test_config(
             json!({
                 "version": 1,
@@ -302,7 +362,6 @@ async fn start_fed_rig_with_grace(claims: bool, reconnect_grace_ms: u64) -> FedR
             true,
         ),
         SETUP_TIMEOUT,
-        &serving_pub,
     )
     .await;
 
@@ -572,7 +631,7 @@ fn stored_machine_ids(root: &Path) -> Vec<Option<String>> {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn partition_retains_the_computer_reexport_as_away() {
-    let mut rig = start_fed_rig_with_grace(false, 1_000).await;
+    let mut rig = start_fed_rig_with_grace(false, 1_000, false).await;
     let fed_id = format!("fed:{}:stub", rig.serving_fp);
 
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
@@ -944,15 +1003,11 @@ async fn scripted_origin_store_recreation_remigrates_peer() {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn call_origin_and_claims_cross_two_daemons_in_provider_scope_stamps() {
-    use fed_module::store::{
-        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
-        RdvPairingConfirmationOutcome,
-    };
     use subc_protocol::{
         scope::{ScopeKind, ScopeStamp},
         Flags, MachineId, Principal, Priority,
     };
-    let rig = start_fed_rig_with_claims(true).await;
+    let rig = start_fed_rig_with_grace(true, 90_000, true).await;
     async fn supports_origin(daemon: &DaemonRig) -> bool {
         let result = EndingProbe::connect(daemon)
             .await
@@ -979,22 +1034,6 @@ async fn call_origin_and_claims_cross_two_daemons_in_provider_scope_stamps() {
         std::fs::read_to_string(rig.origin.rig.join("data/cortexkit/machine-id")).unwrap();
     let machine_id = MachineId::parse(machine.trim()).unwrap();
     let store = super::federated_scopes::locate_store(&rig.serving.rig.join("data")).unwrap();
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    rdv_cli_begin_pairing_ceremony_for_machine(
-        &store,
-        origin_key,
-        now_ms + 60_000,
-        Some(&machine_id),
-    )
-    .unwrap();
-    assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_machine(&store, origin_key, Some(&machine_id))
-            .unwrap(),
-        RdvPairingConfirmationOutcome::Granted
-    );
     let reference = super::federated_scopes::scope_ref_for(origin_key, &store);
     let (observer, observer_task) =
         super::federated_scopes::observer_at(&rig.serving.connection_file).await;

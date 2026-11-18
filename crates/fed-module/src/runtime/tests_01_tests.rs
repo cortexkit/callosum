@@ -1280,6 +1280,7 @@
                     header_json: frame.header_json.clone(),
                     body: frame.body.clone(),
                 },
+                None,
                 Duration::from_secs(10),
                 Some(&sent_stamp),
             )
@@ -1311,7 +1312,7 @@
         {
             let send =
                 link.session
-                    .send_stamped(frame, Duration::from_secs(10), Some(&unsent_stamp));
+                    .send_stamped(frame, None, Duration::from_secs(10), Some(&unsent_stamp));
             tokio::pin!(send);
             assert!(futures_util::poll!(send.as_mut()).is_pending());
             assert!(

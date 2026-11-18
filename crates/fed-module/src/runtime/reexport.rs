@@ -811,8 +811,20 @@ impl ReexportHandler {
             watermark.as_ref(),
             self.deadline_ms,
         );
-        let header =
-            attribution.call_header(&header, facts.peer_on_behalf_v1, facts.peer_call_origin_v1);
+        let follows_link = mutation.is_none() && attribution.claim.is_none();
+        let origin_header = if follows_link {
+            attribution
+                .origin
+                .as_ref()
+                .map(|origin| fed_core::session::call_header_with_origin(&header, &origin.wire()))
+        } else {
+            None
+        };
+        let header = if follows_link {
+            header
+        } else {
+            attribution.call_header(&header, facts.peer_on_behalf_v1, facts.peer_call_origin_v1)
+        };
         let header = if deferred_attempt.is_some() {
             fed_core::session::call_header_with_deferred(&header, &serde_json::Value::Bool(true))
         } else {
@@ -837,7 +849,7 @@ impl ReexportHandler {
                     return self.ambiguous_error(true, &effect, "fed_partition", message);
                 }
             }
-        } else if attribution.claim.is_some() || attribution.origin.is_some() {
+        } else if attribution.claim.is_some() {
             // The header was shaped for this session's attribution features.
             // A replacement may require different bytes for the same facts.
             let Some(session) = self
@@ -890,6 +902,7 @@ impl ReexportHandler {
                 self.session
                     .send_stamped(
                         frame,
+                        origin_header,
                         deadline.saturating_duration_since(tokio::time::Instant::now()),
                         Some(&written_on),
                     )

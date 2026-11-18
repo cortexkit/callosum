@@ -615,6 +615,7 @@ impl SessionFence {
 #[derive(Clone)]
 pub struct SessionHandle {
     peer_max_body_bytes: u64,
+    call_origin_v1: bool,
     tx: mpsc::Sender<SessionCommand>,
     notices: mpsc::Sender<QueuedNotice>,
     fence: Arc<SessionFence>,
@@ -634,6 +635,11 @@ impl Drop for HandleLifetime {
 }
 
 impl SessionHandle {
+    /// Whether this session negotiated the `origin` call header.
+    pub fn peer_supports_call_origin(&self) -> bool {
+        self.call_origin_v1
+    }
+
     /// Wait for one command-queue slot. Every way of queueing a command goes
     /// through here, so a slot reserved ahead of its frame gets exactly the
     /// fence and closed checks a direct send gets.
@@ -1465,6 +1471,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let fence = Arc::new(SessionFence::new());
         let shutdown = Arc::new(Notify::new());
         let peer_max_body_bytes = negotiated.peer_max_body_bytes;
+        let call_origin_v1 = negotiated.peer_supports_call_origin();
         (
             Self {
                 stream: Some(stream),
@@ -1503,6 +1510,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             },
             SessionHandle {
                 peer_max_body_bytes,
+                call_origin_v1,
                 tx: cmd_tx,
                 notices: notice_tx,
                 fence,
