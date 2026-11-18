@@ -222,7 +222,9 @@ impl PairOps for LazyDaemonOps {
                         format!("could not reach the subc daemon: {error}"),
                     )
                 })?;
-                Ok::<_, (String, String)>(DaemonOps { consumer })
+                Ok::<_, (String, String)>(DaemonOps {
+                    consumer: consumer.into(),
+                })
             })
             .await?;
         ops.call(method, params).await
