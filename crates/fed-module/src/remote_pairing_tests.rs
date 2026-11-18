@@ -102,6 +102,8 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
             );
         }
     }
+    crate::remote_pair_runtime::append_remote_pairing_ops_cases(&mut cases).await;
+    cases.push(crate::runtime::held_vault_dispatch_case().await);
     let mut bytes = serde_json::to_vec_pretty(&json!({"description":"Callosum direct management operations for remote pairing", "cases":cases})).unwrap();
     bytes.push(b'\n');
     if let Some(path) = std::env::var_os("REMOTE_PAIRING_OPS_VECTOR_OUTPUT") {

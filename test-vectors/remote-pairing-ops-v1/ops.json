@@ -257,6 +257,313 @@
         "method": "callosum.remote_pairing_watch",
         "params": {}
       }
+    },
+    {
+      "caller": "direct",
+      "id": "candidates-phone-and-app",
+      "outcome": {
+        "reply": {
+          "devices": [
+            {
+              "class": "app",
+              "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+              "name": "Example Desktop",
+              "platform": "macos",
+              "short_fingerprint": "563178cd"
+            },
+            {
+              "class": "phone",
+              "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+              "name": "Example Phone",
+              "platform": "ios",
+              "short_fingerprint": "80b46baa"
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_candidates_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-open",
+      "notices": [
+        {
+          "attempt_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "state": "open"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-connecting",
+      "notices": [
+        {
+          "attempt_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "state": "connecting"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-code",
+      "notices": [
+        {
+          "attempt_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "code": "118 219",
+          "confirm_by_ms": 1800000120000,
+          "state": "code"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "confirm-ack",
+      "outcome": {
+        "reply": {}
+      },
+      "request": {
+        "method": "callosum.remote_pairing_confirm",
+        "params": {
+          "attempt_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "decision": "confirm"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-granted",
+      "notices": [
+        {
+          "attempt_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "state": "granted"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "cancel-ack",
+      "outcome": {
+        "reply": {}
+      },
+      "request": {
+        "method": "callosum.remote_pairing_cancel",
+        "params": {
+          "attempt_id": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-cancelling",
+      "notices": [
+        {
+          "attempt_id": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "state": "cancelling"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-expired",
+      "notices": [
+        {
+          "attempt_id": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+          "reason": "fed_pairing_expired",
+          "state": "expired"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-declined",
+      "notices": [
+        {
+          "attempt_id": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+          "reason": "fed_pairing_declined",
+          "state": "declined"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-failed",
+      "notices": [
+        {
+          "attempt_id": "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+          "reason": "fed_not_allowed",
+          "state": "failed"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "watch-open-hourly-limit",
+      "notices": [
+        {
+          "attempt_id": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+          "reason": "fed_pairing_busy",
+          "retry_after_s": 1800,
+          "state": "failed"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "permission-set-ack",
+      "outcome": {
+        "reply": {}
+      },
+      "request": {
+        "method": "callosum.remote_pairing_permission_set",
+        "params": {
+          "app": true,
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "phone": true
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "devices-read-computer-and-held-phone",
+      "outcome": {
+        "reply": {
+          "devices": [
+            {
+              "away_since_ms": null,
+              "device_class": "computer",
+              "fingerprint": "53478650902321eca613e5b638a18b2e",
+              "last_seen_unix_ms": null,
+              "name": "53478650902321eca613e5b638a18b2e",
+              "platform": "linux",
+              "release_build": false,
+              "remote_pairing": {
+                "confirm_classes": [
+                  "phone",
+                  "app"
+                ],
+                "confirmed_devices": [
+                  "80b46baa117fd1cda07a7a0f1e07e5a5"
+                ]
+              },
+              "shares": [],
+              "since_unix_ms": 0,
+              "subscriptions_live": 0,
+              "trust": "verified",
+              "tunnel": "closed:not_running"
+            },
+            {
+              "away_since_ms": null,
+              "device_class": "phone",
+              "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+              "last_seen_unix_ms": null,
+              "name": "phone",
+              "pairing_release_build": true,
+              "platform": "ios",
+              "release_build": false,
+              "shares": [],
+              "since_unix_ms": 1800000000000,
+              "subscriptions_live": 0,
+              "trust": "verified",
+              "tunnel": "awaiting_dial",
+              "vault_held": true
+            }
+          ],
+          "hub": null,
+          "self": {
+            "account_name": null,
+            "expose_profiles": [
+              {
+                "name": "mobile",
+                "operation_count": 2,
+                "peers_using": 1
+              },
+              {
+                "name": "zeta",
+                "operation_count": 0,
+                "peers_using": 0
+              }
+            ],
+            "fingerprint": "a0289810032eb417274eebc4a38e6899",
+            "lan_addrs": [],
+            "listen_addr": null,
+            "rendezvous": "disabled",
+            "wan_port_mapping": "unsupported",
+            "wan_reachability": null,
+            "watch_ops_offered": 1
+          }
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "vault-hold-clear-ack",
+      "outcome": {
+        "reply": {}
+      },
+      "request": {
+        "method": "callosum.vault_hold_clear",
+        "params": {
+          "clear": true,
+          "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5"
+        }
+      }
+    },
+    {
+      "caller": "phone",
+      "id": "vault-hold-dispatch-refused",
+      "outcome": {
+        "error": {
+          "code": "fed_not_exposed",
+          "message": "authority changed before dispatch"
+        }
+      },
+      "request": {
+        "method": "secret.home",
+        "params": {}
+      }
     }
   ],
   "description": "Callosum direct management operations for remote pairing"

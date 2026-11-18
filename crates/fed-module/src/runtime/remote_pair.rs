@@ -28,6 +28,8 @@ pub(crate) mod confirmer;
 #[cfg(test)]
 #[path = "remote_pair/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::append_remote_pairing_ops_cases;
 
 #[derive(Clone)]
 pub(crate) struct Control {
