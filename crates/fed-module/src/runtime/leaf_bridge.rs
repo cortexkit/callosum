@@ -16,10 +16,11 @@
 use super::*;
 use fed_core::{
     bridge::{
-        await_bridge_ready, bridge_refused_header, bridge_request_header, hub_pre_ready,
-        mint_bridge_id, pump_bridge, BridgeClosed, BridgeEnd, BridgeRole, BridgeSetupError,
-        BRIDGES_PER_PEER_MAX, BRIDGE_ACCEPT_WINDOW, BRIDGE_LEAF_CONNECT, BRIDGE_READY_WAIT,
-        BRIDGE_REQUEST_TTL, BYE_BRIDGE_UNAVAILABLE, BYE_BUSY, FEATURE_LEAF_BRIDGE_V1,
+        await_bridge_ready, bridge_refused_header, bridge_request_header,
+        hub_await_first_leaf_bytes, hub_pre_ready, mint_bridge_id, pump_bridge, BridgeClosed,
+        BridgeEnd, BridgeRole, BridgeSetupError, BRIDGES_PER_PEER_MAX, BRIDGE_ACCEPT_WINDOW,
+        BRIDGE_FIRST_BYTES_WAIT, BRIDGE_LEAF_CONNECT, BRIDGE_READY_WAIT, BRIDGE_REQUEST_TTL,
+        BYE_BRIDGE_UNAVAILABLE, BYE_BUSY, FEATURE_LEAF_BRIDGE_V1,
     },
     session::{exchange_leaf_bridge_hello, send_bridge_ready_bounded},
     transport::RecordReader,
@@ -452,8 +453,15 @@ pub(super) async fn prepare(
     }
 }
 
-/// The hub computer's side after admission: connect to the leaf port while
-/// watching the peer, then send `bridge_ready` and carry bytes.
+/// The hub computer's side after admission: send `bridge_ready`, wait for the
+/// leaf's first bytes, and only then connect to the leaf port and carry bytes.
+///
+/// The hub's NATS leaf listener expects the leaf's TLS ClientHello within a
+/// short handshake timeout (2 s) of the TCP connect. The bridging computer's
+/// leaf can dial its loopback port several seconds after `bridge_ready`
+/// (ck-bus tries direct addresses first), so connecting at `bridge_ready`
+/// let the hub time the handshake out before the leaf existed. Connecting on
+/// the first bytes starts that timer when the ClientHello is in hand.
 #[allow(clippy::too_many_arguments)] // The bridge's transport, identity and slot.
 async fn serve_hub_bridge(
     shared: Arc<Shared>,
@@ -466,34 +474,17 @@ async fn serve_hub_bridge(
     bridge_id: String,
 ) {
     let mut reader = RecordReader::new();
-    let connect = tokio::time::timeout(
-        BRIDGE_LEAF_CONNECT,
-        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
-    );
-    let leaf = match hub_pre_ready(&mut stream, &mut noise, &mut reader, connect).await {
-        Ok(Ok(Ok(leaf))) => leaf,
-        Ok(_) => {
-            tracing::info!(target: "runtime",
-                "leaf bridge for {} refused: the leaf port did not accept a connection",
-                peer.fingerprint()
-            );
-            let _ = send_bye_bounded(
-                &mut stream,
-                &mut noise,
-                BYE_BRIDGE_UNAVAILABLE,
-                "the leaf port did not accept a connection",
-            )
-            .await;
-            return;
-        }
+    // Frames that arrived with the hellos are still checked: the bridging
+    // computer may only have sent a `bye` before `bridge_ready`.
+    match hub_pre_ready(&mut stream, &mut noise, &mut reader, std::future::ready(())).await {
+        Ok(()) => {}
         Err(BridgeSetupError::Violation(what)) => {
             let _ =
                 send_bye_bounded(&mut stream, &mut noise, "fed_protocol_violation", &what).await;
             return;
         }
         Err(_) => return,
-    };
-    let _ = leaf.set_nodelay(true);
+    }
     if send_bridge_ready_bounded(&mut stream, &mut noise)
         .await
         .is_err()
@@ -501,6 +492,39 @@ async fn serve_hub_bridge(
         return;
     }
     let stop = bridge_stop(&shared, &admission, peer);
+    tokio::pin!(stop);
+    let first = tokio::select! {
+        () = &mut stop => false,
+        first = tokio::time::timeout(
+            BRIDGE_FIRST_BYTES_WAIT,
+            hub_await_first_leaf_bytes(&mut stream, &mut noise, &mut reader),
+        ) => matches!(first, Ok(Ok(()))),
+    };
+    if !first {
+        tracing::info!(target: "runtime",
+            "leaf bridge with {} ended before the leaf sent anything",
+            peer.fingerprint()
+        );
+        return;
+    };
+    let leaf = match tokio::time::timeout(
+        BRIDGE_LEAF_CONNECT,
+        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
+    )
+    .await
+    {
+        Ok(Ok(leaf)) => {
+            let _ = leaf.set_nodelay(true);
+            Some(leaf)
+        }
+        _ => {
+            tracing::info!(target: "runtime",
+                "leaf bridge for {} closed: the leaf port did not accept a connection",
+                peer.fingerprint()
+            );
+            None
+        }
+    };
     run_bridge(
         &shared,
         peer,
@@ -509,7 +533,7 @@ async fn serve_hub_bridge(
         stream,
         noise,
         reader,
-        Some(leaf),
+        leaf,
         stop,
     )
     .await;
@@ -518,7 +542,8 @@ async fn serve_hub_bridge(
 
 /// Record the bridge as opened, carry bytes until it ends, then record it as
 /// closed with its byte counts. `leaf` is `None` when the bridging computer's
-/// local listener got no connection in time.
+/// local listener got no connection in time, or the hub computer's leaf port
+/// refused its connection.
 #[allow(clippy::too_many_arguments)] // The bridge's identity, transport and leaf.
 async fn run_bridge(
     shared: &Arc<Shared>,

@@ -370,7 +370,7 @@ Two roles take part, and they are separate from the Noise roles. The **bridging 
 - **On the hub computer, for a bridge hello without `bridge_id`, and for a `bridge_request`:** the peer is a verified, currently paired computer admitted for new sessions; this computer is the hub its own stored hub choice names; and it knows its leaf port. Otherwise `bye {code:"fed_bridge_unavailable"}` (or `bridge_refused` with that code) and close. The hub holds at most `BRIDGES_PER_PEER_MAX` bridges per peer, counting a requested bridge from admission until it ends, so a reconnecting leaf can overlap the bridge it replaces; one more gets `bye {code:"fed_busy"}` (or `bridge_refused` with that code).
 - **On the bridging computer, for a bridge hello with `bridge_id`:** the sender is the current peer hub, and `bridge_id` names a pending `bridge_request` this computer sent to that sender, used at most once and no later than `BRIDGE_REQUEST_TTL` after it was sent. Anything else, including a replayed or expired id, or an id sent to a different peer, gets `bye {code:"fed_bridge_unavailable"}`.
 
-**Ready.** After both hellos, and after admission, the hub computer connects TCP to `127.0.0.1:<leaf_port>` within `BRIDGE_LEAF_CONNECT`. On success it sends one `bridge_ready`; on failure, `bye {code:"fed_bridge_unavailable"}`. Both dial paths are identical from here on, and a bridge's direction never changes.
+**Ready.** After both hellos, and after admission, the hub computer sends one `bridge_ready`. It then waits up to `BRIDGE_FIRST_BYTES_WAIT` for the first record that carries leaf bytes, and only then connects TCP to `127.0.0.1:<leaf_port>`, within `BRIDGE_LEAF_CONNECT`, writing those bytes first. A leaf port that refuses, or a leaf that sends nothing in time, closes the bridge. The hub connects late because its leaf listener expects the leaf's TLS ClientHello within a short handshake timeout of the TCP connect, and the bridging computer's leaf may dial its loopback port several seconds after `bridge_ready`. Both dial paths are identical from here on, and a bridge's direction never changes.
 
 **The switch to raw bytes.** Once either side has switched, no frame can be told apart from leaf bytes, so the switch is fenced on both sides:
 - The hub computer sends nothing before `bridge_ready` except `bridge_ready` or a `bye`. `bridge_ready` is the last frame in its Noise transport record. After it, the hub sends only raw records.
@@ -1626,7 +1626,8 @@ because callosum origins do not resend call frames.
 | name | value | what it bounds | where |
 |---|---|---|---|
 | `BRIDGES_PER_PEER_MAX` | 2 | bridges the hub computer carries for one peer at once; one more gets `fed_busy` | hub computer (§3.9) |
-| `BRIDGE_LEAF_CONNECT` | 5 s after the hellos | the hub computer's TCP connect to its leaf port | hub computer (§3.9) |
+| `BRIDGE_FIRST_BYTES_WAIT` | 15 s after `bridge_ready` | the first record carrying leaf bytes | hub computer (§3.9) |
+| `BRIDGE_LEAF_CONNECT` | 5 s after the leaf's first bytes | the hub computer's TCP connect to its leaf port | hub computer (§3.9) |
 | `BRIDGE_READY_WAIT` | 10 s after the hellos | how long the bridging computer waits for `bridge_ready` | bridging computer (§3.9) |
 | `BRIDGE_REQUEST_TTL` | 30 s after sending | how long a `bridge_request` can be answered by a bridge | bridging computer (§3.9) |
 | `BRIDGE_ACCEPT_WINDOW` | 10 s after `bridge_ready` | how long the loopback listener waits for its one connection | bridging computer (§3.9) |

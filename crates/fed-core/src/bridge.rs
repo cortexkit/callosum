@@ -53,8 +53,8 @@ pub const BRIDGE_REFUSAL_CODES: [&str; 2] = [BYE_BRIDGE_UNAVAILABLE, BYE_BUSY];
 /// Bridges one hub computer carries for one peer at once. Two lets a
 /// reconnecting leaf overlap the bridge it is replacing.
 pub const BRIDGES_PER_PEER_MAX: usize = 2;
-/// How long the hub computer may take to connect to its leaf port after the
-/// hellos.
+/// How long the hub computer may take to connect to its leaf port once the
+/// leaf's first bytes have arrived.
 pub const BRIDGE_LEAF_CONNECT: Duration = Duration::from_secs(5);
 /// How long the bridging computer waits for `bridge_ready` after the hellos:
 /// the hub's connect budget plus room for the frame to arrive.
@@ -62,6 +62,9 @@ pub const BRIDGE_READY_WAIT: Duration = Duration::from_secs(10);
 /// How long the bridging computer's loopback listener waits for its one
 /// connection.
 pub const BRIDGE_ACCEPT_WINDOW: Duration = Duration::from_secs(10);
+/// How long the hub computer waits after `bridge_ready` for the leaf's first
+/// bytes: the bridging computer's accept window plus room for them to cross.
+pub const BRIDGE_FIRST_BYTES_WAIT: Duration = Duration::from_secs(15);
 /// How long a `bridge_request` stays answerable by an inbound bridge.
 pub const BRIDGE_REQUEST_TTL: Duration = Duration::from_secs(30);
 /// How long one pending write in the byte pump may make no progress before
@@ -277,6 +280,29 @@ where
     }
 }
 
+/// The hub computer's wait after `bridge_ready`: read records until one
+/// carries leaf bytes, and keep them for [`pump_bridge`] to write to the leaf
+/// first. The hub connects to its leaf port only after this returns, so the
+/// leaf listener's TLS handshake timer starts with the ClientHello in hand.
+/// An error means the bridging computer closed or the transport failed.
+pub async fn hub_await_first_leaf_bytes<S>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    reader: &mut RecordReader,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + Unpin,
+{
+    loop {
+        let mut plaintext = Vec::new();
+        reader.recv_chunk(noise, stream, &mut plaintext).await?;
+        if !plaintext.is_empty() {
+            noise.unread_plaintext = plaintext;
+            return Ok(());
+        }
+    }
+}
+
 /// Bytes a bridge carried, counted at the leaf connection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BridgeTraffic {
@@ -368,8 +394,9 @@ where
     let (mut carrier_rd, mut carrier_wr) = tokio::io::split(carrier);
     let (mut leaf_rd, mut leaf_wr) = tokio::io::split(leaf);
     let mut traffic = BridgeTraffic::default();
-    // The pre-ready waits consume everything that arrived before the switch,
-    // so this is empty; taking it keeps any byte from being lost.
+    // On the hub computer this holds the leaf's first bytes, which arrived
+    // before it connected to its leaf port; elsewhere it is empty. Taking it
+    // keeps any byte from being lost.
     let mut to_leaf = std::mem::take(&mut noise.unread_plaintext);
     let mut to_leaf_at = 0usize;
     let mut leaf_flush = false;

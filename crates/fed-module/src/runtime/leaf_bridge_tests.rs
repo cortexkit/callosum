@@ -416,19 +416,35 @@ impl Pair {
     }
 
     /// Open a bridge and connect ck-bus's side: the bridging computer's
-    /// loopback connection and the hub's leaf connection.
+    /// loopback connection and the hub's leaf connection. The hub connects
+    /// its leaf port only once the leaf's first bytes arrive, so the loopback
+    /// side sends a short greeting first, and the hub's leaf reads it.
     async fn connected(&mut self) -> (u16, TcpStream, TcpStream) {
         let port = self.open().await.expect("the bridge opens");
-        let ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        let mut ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
-        let leaf = tokio::time::timeout(WAIT, self.leaf.recv())
+        assert!(
+            self.leaf.try_recv().is_err(),
+            "the hub must not connect its leaf port before the leaf sends anything"
+        );
+        ckbus.write_all(GREETING).await.unwrap();
+        let mut leaf = tokio::time::timeout(WAIT, self.leaf.recv())
             .await
             .expect("the hub connects its leaf port")
             .unwrap();
+        let mut greeting = vec![0u8; GREETING.len()];
+        tokio::time::timeout(WAIT, leaf.read_exact(&mut greeting))
+            .await
+            .expect("the leaf's first bytes reach the hub's leaf port")
+            .unwrap();
+        assert_eq!(greeting, GREETING);
         (port, ckbus, leaf)
     }
 }
+
+/// The first bytes the test leaf sends, standing in for a TLS ClientHello.
+const GREETING: &[u8] = b"leaf hello";
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
@@ -515,10 +531,12 @@ async fn direct_bridge_carries_bytes_both_ways_and_closes_with_ckbus() {
         assert!(rows.iter().any(|row| row.decision == "bridge_opened"));
         let detail: serde_json::Value =
             serde_json::from_str(closed.detail.as_deref().unwrap()).unwrap();
+        // The loopback side's greeting crossed before `up`.
+        let up_len = GREETING.len() + up.len();
         let (to_leaf, from_leaf) = if computer.key() == pair.hub.key() {
-            (up.len(), down.len())
+            (up_len, down.len())
         } else {
-            (down.len(), up.len())
+            (down.len(), up_len)
         };
         assert_eq!(detail["to_leaf"], to_leaf as u64, "{detail}");
         assert_eq!(detail["from_leaf"], from_leaf as u64, "{detail}");
@@ -712,6 +730,29 @@ async fn hub_verdict(bridging: &Computer, hub: &Computer) -> Result<(), String> 
 }
 
 #[tokio::test]
+async fn a_refused_leaf_port_closes_the_bridge_once_the_leaf_speaks() {
+    let mut pair = pair("refused-leaf", true, true).await;
+    let closed_port = {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    pair.hub.be_hub(Some(closed_port));
+    let port = pair.open().await.expect("the bridge opens");
+    let mut ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    ckbus.write_all(GREETING).await.unwrap();
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(WAIT, ckbus.read_to_end(&mut rest))
+        .await
+        .expect("the bridge closes when the hub's leaf port refuses");
+    assert!(read.is_err() || rest.is_empty());
+    assert!(pair.leaf.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn hub_admission_refusals_answer_typed_byes() {
     let mut pair = pair("admission", false, true).await;
     let (bridging, hub) = (&pair.bridging, &pair.hub);
@@ -722,23 +763,10 @@ async fn hub_admission_refusals_answer_typed_byes() {
     assert_eq!(hub_verdict(bridging, hub).await, Err(BYE_BUSY.to_string()));
     while pair.leaf.try_recv().is_ok() {}
 
-    // The leaf port refuses connections.
-    let closed_port = {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // The hub does not know its leaf port.
     let (bridging, hub) = (&pair.bridging, &pair.hub);
     hub.shared.leaf_bridges.close_peer(bridging.key());
     wait_until(|| hub.shared.leaf_bridges.serving_count(bridging.key()) == 0).await;
-    hub.be_hub(Some(closed_port));
-    assert_eq!(
-        hub_verdict(bridging, hub).await,
-        Err(BYE_BRIDGE_UNAVAILABLE.to_string())
-    );
-
-    // The hub does not know its leaf port.
     hub.be_hub(None);
     assert_eq!(
         hub_verdict(bridging, hub).await,
@@ -872,14 +900,11 @@ async fn unpairing_the_hub_closes_its_bridges() {
 async fn an_unused_bridge_port_closes_after_the_accept_window() {
     let mut pair = pair("accept-window", true, true).await;
     let port = pair.open().await.expect("the bridge opens");
-    let mut leaf = tokio::time::timeout(WAIT, pair.leaf.recv())
-        .await
-        .unwrap()
-        .unwrap();
     tokio::time::pause();
     tokio::time::sleep(BRIDGE_ACCEPT_WINDOW + Duration::from_secs(1)).await;
     tokio::time::resume();
-    closes(&mut leaf).await;
+    // No leaf bytes ever crossed, so the hub never connected its leaf port.
+    assert!(pair.leaf.try_recv().is_err());
     assert!(
         TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await
