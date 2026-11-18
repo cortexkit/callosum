@@ -3112,6 +3112,7 @@ fn daemon_enroll_generates_independent_push_seal_x25519_key() {
     // stored, so every member the device sent there must be bound in the proof.
     let context = EnrollPopContext::new(
         &device,
+        &device,
         "acct-example",
         &challenge,
         &challenge_request.device_name,
@@ -3124,7 +3125,7 @@ fn daemon_enroll_generates_independent_push_seal_x25519_key() {
         context.capabilities.as_deref() == Some(&["fed-serve".to_string()][..]),
         "the server-side context must carry the sent capabilities"
     );
-    let expected_pop = prove_enroll_context(&device, &context).unwrap();
+    let expected_pop = prove_enroll_context(&device, &device, &context).unwrap();
     assert_eq!(enroll_request.ed25519_sig_hex, expected_pop.ed25519_sig_hex);
     assert_eq!(
         enroll_request.x25519_proof_hex,

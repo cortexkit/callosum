@@ -484,7 +484,7 @@ async fn an_oversized_header_is_refused_before_it_is_buffered() {
         let message1 = fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut theirs)
             .await
             .unwrap();
-        fed_core::pairing::computer_pairing_trial(&message1, &b)
+        fed_core::pairing::computer_pairing_trial(&message1, std::sync::Arc::new(b.clone()))
             .unwrap()
             .unwrap()
             .finish()
@@ -495,7 +495,7 @@ async fn an_oversized_header_is_refused_before_it_is_buffered() {
     };
     let (sender, mut receiver) = tokio::join!(
         async {
-            fed_core::transport::initiate_computer_pairing(&mut ours, &a, b.public())
+            fed_core::transport::initiate_computer_pairing(&mut ours, std::sync::Arc::new(a.clone()), b.public())
                 .await
                 .unwrap()
         },

@@ -2,15 +2,16 @@
 
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
+use std::{fmt, future::Future, net::IpAddr, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
-    identity::{DeviceKeypair, PublicKey},
+    identity::{DeviceKeypair, IdentityProvider, ProviderError, PublicKey},
+    pairing::{plain_ik_trial, PlainIkTrial, ResponderHandshake},
     rdv::{
         canonical_json, parse_server_message, prove_relay_context, ChallengeBody, ClientMessage,
-        PipeSide, RelayChallenge, RelayGrant, RelayHello, RelayPopContext, RelayReady,
-        ServerMessage,
+        MessageError, PipeSide, RelayChallenge, RelayGrant, RelayHello, RelayPopContext,
+        RelayReady, ServerMessage,
     },
     transport::{initiate, respond, NoiseSession, TransportError, WsCarrier, MAX_NOISE_MESSAGE},
 };
@@ -217,6 +218,8 @@ pub enum RelayDialError {
     ReadyTimeout,
     Pop(String),
     Noise(String),
+    NoiseProvider(ProviderError),
+    PopProvider(ProviderError),
 }
 
 impl fmt::Display for RelayDialError {
@@ -243,6 +246,8 @@ impl fmt::Display for RelayDialError {
             Self::ReadyTimeout => write!(f, "relay timed out waiting for relay_ready"),
             Self::Pop(message) => write!(f, "relay PoP: {message}"),
             Self::Noise(message) => write!(f, "relay Noise handshake: {message}"),
+            Self::NoiseProvider(error) => write!(f, "relay Noise identity provider: {error}"),
+            Self::PopProvider(error) => write!(f, "relay PoP key provider: {error}"),
         }
     }
 }
@@ -265,13 +270,20 @@ pub(crate) async fn connect_relay_noise_with_store(
     role: RelayNoiseRole,
     store: Option<&Arc<FedStore>>,
 ) -> Result<(RelayCarrier, NoiseSession), RelayDialError> {
-    connect_relay_granted(keypair, peer_key, ticket, role, store, None)
-        .await?
-        .ok_or_else(|| RelayDialError::Noise("unexpected standalone session".into()))
+    connect_relay_granted(
+        &Arc::new(keypair.clone()),
+        peer_key,
+        ticket,
+        role,
+        store,
+        None,
+    )
+    .await?
+    .ok_or_else(|| RelayDialError::Noise("unexpected standalone session".into()))
 }
 
 pub(crate) async fn connect_relay_granted(
-    keypair: &DeviceKeypair,
+    keypair: &Arc<DeviceKeypair>,
     peer_key: PublicKey,
     ticket: &RelayGrantTicket,
     role: RelayNoiseRole,
@@ -293,35 +305,20 @@ pub(crate) async fn connect_relay_granted(
             connect_relay_carrier_with_ready_deadline(keypair, ticket, ready_deadline, &mut stamps)
                 .await?;
         let noise = match role {
-            RelayNoiseRole::Initiator => initiate(&mut carrier, keypair, peer_key)
+            RelayNoiseRole::Initiator => initiate(&mut carrier, keypair.clone(), peer_key)
                 .await
                 .map_err(map_noise_error)?,
             RelayNoiseRole::Responder => {
                 if let Some(hub) = remote_pairing.filter(|hub| hub.ready()) {
-                    use fed_core::pairing::{plain_ik_trial, PlainIkTrial};
                     use fed_core::transport::{read_handshake_record, HANDSHAKE_TIMEOUT};
                     let accepted = tokio::time::Instant::now();
                     let verified = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
                         let msg1 = read_handshake_record::<96>(&mut carrier)
                             .await
                             .map_err(map_noise_error)?;
-                        match plain_ik_trial(&msg1, keypair, &[peer_key])
-                            .map_err(|error| RelayDialError::Noise(error.to_string()))?
-                        {
-                            PlainIkTrial::Pinned(handshake) => {
-                                let complete = handshake
-                                    .finish()
-                                    .map_err(|error| RelayDialError::Noise(error.to_string()))?;
-                                Ok((
-                                    complete
-                                        .send_message2(&mut carrier)
-                                        .await
-                                        .map_err(map_noise_error)?,
-                                    None,
-                                ))
-                            }
-                            PlainIkTrial::Failed => hub
-                                .try_remote_accept(
+                        let trial =
+                            relay_responder_trial(&msg1, keypair.clone(), peer_key, async {
+                                hub.try_remote_accept(
                                     &mut carrier,
                                     &msg1,
                                     keypair,
@@ -330,13 +327,20 @@ pub(crate) async fn connect_relay_granted(
                                     Some(peer_key),
                                 )
                                 .await
-                                .map(|(noise, slot)| (noise, Some(slot)))
-                                .ok_or_else(|| {
-                                    RelayDialError::Noise("first message refused".into())
-                                }),
-                            PlainIkTrial::Unknown(_) => {
-                                Err(RelayDialError::Noise("first message refused".into()))
+                            })
+                            .await?;
+                        match trial {
+                            RelayTrial::Plain(handshake) => {
+                                let complete = handshake.finish().map_err(map_noise_error)?;
+                                Ok((
+                                    complete
+                                        .send_message2(&mut carrier)
+                                        .await
+                                        .map_err(map_noise_error)?,
+                                    None,
+                                ))
                             }
+                            RelayTrial::Remote((noise, slot)) => Ok((noise, Some(slot))),
                         }
                     })
                     .await
@@ -350,7 +354,7 @@ pub(crate) async fn connect_relay_granted(
                     }
                     verified.0
                 } else {
-                    respond(&mut carrier, keypair, &[peer_key])
+                    respond(&mut carrier, keypair.clone(), &[peer_key])
                         .await
                         .map_err(map_noise_error)?
                 }
@@ -627,8 +631,10 @@ async fn connect_relay_carrier_with_ready_deadline(
         &raw_token,
         &challenge_body,
     );
-    let proof =
-        prove_relay_context(keypair, &context).map_err(|e| RelayDialError::Pop(e.to_string()))?;
+    let proof = prove_relay_context(keypair, keypair, &context).map_err(|e| match e {
+        MessageError::Provider(error) => RelayDialError::PopProvider(error),
+        other => RelayDialError::Pop(other.to_string()),
+    })?;
     let hello = ClientMessage::RelayHello(RelayHello {
         challenge_id: challenge.challenge_id,
         ed25519_sig_hex: proof.ed25519_sig_hex,
@@ -819,6 +825,34 @@ async fn read_relay_server_message(
     }
 }
 
+#[allow(clippy::large_enum_variant)]
+enum RelayTrial<T> {
+    Plain(ResponderHandshake),
+    Remote(T),
+}
+
+async fn relay_responder_trial<T>(
+    msg1: &[u8; 96],
+    identity: Arc<dyn IdentityProvider>,
+    peer: PublicKey,
+    remote: impl Future<Output = Option<T>>,
+) -> Result<RelayTrial<T>, RelayDialError> {
+    // Only a peer's failed authentication may try another prologue. An
+    // unknown pin or a local provider failure cannot enter remote pairing.
+    match plain_ik_trial(msg1, identity, &[peer]).map_err(map_noise_error)? {
+        PlainIkTrial::Pinned(handshake) => Ok(RelayTrial::Plain(handshake)),
+        PlainIkTrial::Failed => remote
+            .await
+            .map(RelayTrial::Remote)
+            .ok_or_else(refused_first_message),
+        PlainIkTrial::Unknown(_) => Err(refused_first_message()),
+    }
+}
+
+fn refused_first_message() -> RelayDialError {
+    RelayDialError::Noise("first message refused".into())
+}
+
 fn map_noise_error(error: TransportError) -> RelayDialError {
     match error {
         TransportError::WsClosed { code } => RelayDialError::RelayClosed {
@@ -826,12 +860,60 @@ fn map_noise_error(error: TransportError) -> RelayDialError {
             reason: None,
             stage: "noise",
         },
+        TransportError::Provider(error) => RelayDialError::NoiseProvider(error),
         other => RelayDialError::Noise(other.to_string()),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn relay_responder_provider_error_skips_remote_pairing_trial() {
+        use fed_core::{identity::SharedSecret, transport::read_handshake_record};
+
+        struct FailingDh(PublicKey);
+        impl IdentityProvider for FailingDh {
+            fn public_key(&self) -> PublicKey {
+                self.0
+            }
+
+            fn dh(&self, _: PublicKey) -> Result<SharedSecret, ProviderError> {
+                Err(ProviderError::DhFailed)
+            }
+        }
+
+        let local = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer = Arc::new(DeviceKeypair::generate().unwrap());
+        let (mut a, mut b) = tokio::io::duplex(256);
+        let (_, msg1) = tokio::join!(initiate(&mut a, peer.clone(), local.public()), async move {
+            read_handshake_record::<96>(&mut b).await.unwrap()
+        },);
+
+        let fallback_called = std::cell::Cell::new(false);
+        let fallback = || async {
+            fallback_called.set(true);
+            Some(())
+        };
+        let result = relay_responder_trial(
+            &msg1,
+            Arc::new(FailingDh(local.public())),
+            peer.public(),
+            fallback(),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(RelayDialError::NoiseProvider(ProviderError::DhFailed))
+        ));
+        assert!(!fallback_called.get());
+
+        let mut invalid = msg1;
+        invalid[95] ^= 1;
+        let result = relay_responder_trial(&invalid, local, peer.public(), fallback()).await;
+        assert!(matches!(result, Ok(RelayTrial::Remote(()))));
+        assert!(fallback_called.get());
+    }
+
     #[test]
     fn relay_ticket_debug_redacts_pipe_token() {
         let client = DeviceKeypair::generate().unwrap();
@@ -1167,7 +1249,9 @@ mod tests {
             .unwrap();
             let mut carrier = WsCarrier::new(ws);
             let pinned = [client_pub];
-            let mut noise = respond(&mut carrier, &peer, &pinned).await.unwrap();
+            let mut noise = respond(&mut carrier, Arc::new(peer.clone()), &pinned)
+                .await
+                .unwrap();
             let ours = hello_params("peer");
             let negotiated = exchange_hello(&mut carrier, &mut noise, &ours)
                 .await
@@ -1591,7 +1675,9 @@ mod tests {
                 .await
                 .unwrap();
             let mut carrier = WsCarrier::new(ws);
-            let mut noise = initiate(&mut carrier, &device, target_key).await.unwrap();
+            let mut noise = initiate(&mut carrier, Arc::new(device.clone()), target_key)
+                .await
+                .unwrap();
             let hello = exchange_hello(&mut carrier, &mut noise, &hello_params("peer"))
                 .await
                 .unwrap();

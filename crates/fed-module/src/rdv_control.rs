@@ -1397,7 +1397,8 @@ where
             claims.token_version.clone(),
             &challenge,
         );
-        let proof = prove_hello_context(&shared.keypair, &context).map_err(ControlError::Message)?;
+        let proof = prove_hello_context(&shared.keypair, &shared.keypair, &context)
+            .map_err(ControlError::Message)?;
         let hello = ClientMessage::Hello(Hello {
             seq: state.next_seq()?,
             challenge_id: challenge.challenge_id,

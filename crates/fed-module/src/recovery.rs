@@ -990,8 +990,12 @@ mod tests {
             let bob_pub = bob.public();
             let pinned = [alice.public()];
             let (origin_noise, peer_noise) = tokio::join!(
-                initiate(&mut origin_stream, &alice, bob_pub),
-                respond(&mut peer_stream, &bob, &pinned),
+                initiate(
+                    &mut origin_stream,
+                    std::sync::Arc::new(alice.clone()),
+                    bob_pub
+                ),
+                respond(&mut peer_stream, std::sync::Arc::new(bob.clone()), &pinned),
             );
             let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
             let mut origin_params = params("origin", store.incarnation());

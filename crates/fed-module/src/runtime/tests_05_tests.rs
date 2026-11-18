@@ -209,12 +209,12 @@
         let pins = [peer_public];
         let accept = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
+            let session = respond(&mut stream, std::sync::Arc::new(listener_key.clone()), &pins).await.unwrap();
             router.route_task(stream, session).await.unwrap();
         };
         let dial = async {
             let mut stream = TcpStream::connect(addr).await.unwrap();
-            let _session = initiate(&mut stream, peer_key, listener_public)
+            let _session = initiate(&mut stream, std::sync::Arc::new(peer_key.clone()), listener_public)
                 .await
                 .unwrap();
         };
@@ -347,12 +347,12 @@
         let pins = [peer_public];
         let accept = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let session = respond(&mut stream, &listener_key, &pins).await.unwrap();
+            let session = respond(&mut stream, std::sync::Arc::new(listener_key.clone()), &pins).await.unwrap();
             router.route_task(stream, session).await.unwrap();
         };
         let dial = async {
             let mut stream = TcpStream::connect(addr).await.unwrap();
-            let _session = initiate(&mut stream, &peer_key, listener_public)
+            let _session = initiate(&mut stream, std::sync::Arc::new(peer_key.clone()), listener_public)
                 .await
                 .unwrap();
         };
@@ -495,7 +495,7 @@
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = stream.set_nodelay(true);
             let pinned = [left_pub];
-            let mut noise = respond(&mut stream, &right_key, &pinned).await.unwrap();
+            let mut noise = respond(&mut stream, std::sync::Arc::new(right_key.clone()), &pinned).await.unwrap();
             let ours = params("right", INC_B, &[FEATURE_EFFECTS_V1], keepalive_ms);
             let negotiated = exchange_hello(&mut stream, &mut noise, &ours)
                 .await
@@ -506,7 +506,7 @@
         let dial = async {
             let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             let _ = stream.set_nodelay(true);
-            let mut noise = initiate(&mut stream, &left_key, right_pub).await.unwrap();
+            let mut noise = initiate(&mut stream, std::sync::Arc::new(left_key.clone()), right_pub).await.unwrap();
             let ours = params(
                 "left",
                 "1777d7c4-4245-476a-b5b0-658f375c8df6",
@@ -574,7 +574,7 @@
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let _ = stream.set_nodelay(true);
                     let pinned = [left_pub];
-                    let mut noise = respond(&mut stream, &right_key, &pinned).await.unwrap();
+                    let mut noise = respond(&mut stream, std::sync::Arc::new(right_key.clone()), &pinned).await.unwrap();
                     let negotiated = exchange_hello(&mut stream, &mut noise, &right_params)
                         .await
                         .unwrap();
@@ -583,7 +583,7 @@
                 let dial = async {
                     let mut stream = TcpStream::connect(addr).await.unwrap();
                     let _ = stream.set_nodelay(true);
-                    let mut noise = initiate(&mut stream, &left_key, right_pub).await.unwrap();
+                    let mut noise = initiate(&mut stream, std::sync::Arc::new(left_key.clone()), right_pub).await.unwrap();
                     let negotiated = exchange_hello(&mut stream, &mut noise, &left_params)
                         .await
                         .unwrap();
@@ -617,8 +617,8 @@
                 );
                 let pinned = [left_pub];
                 let (left_noise, right_noise) = tokio::join!(
-                    initiate(&mut left_stream, &left_key, right_pub),
-                    respond(&mut right_stream, &right_key, &pinned),
+                    initiate(&mut left_stream, std::sync::Arc::new(left_key.clone()), right_pub),
+                    respond(&mut right_stream, std::sync::Arc::new(right_key.clone()), &pinned),
                 );
                 let (mut left_noise, mut right_noise) = (left_noise.unwrap(), right_noise.unwrap());
                 let (left_negotiated, right_negotiated) = tokio::join!(
@@ -819,8 +819,8 @@
             WsCarrier::new(WebSocketStream::from_raw_socket(right_raw, Role::Server, None).await);
         let pinned = [left_key.public()];
         let (left_noise, right_noise) = tokio::join!(
-            initiate(&mut left, &left_key, right_key.public()),
-            respond(&mut right, &right_key, &pinned)
+            initiate(&mut left, std::sync::Arc::new(left_key.clone()), right_key.public()),
+            respond(&mut right, std::sync::Arc::new(right_key.clone()), &pinned)
         );
         let (mut left_noise, mut right_noise) = (left_noise.unwrap(), right_noise.unwrap());
         let ours = params("left", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
@@ -985,8 +985,8 @@
         // Session 1: established, then installed as the manager's active session.
         let (mut local_one, mut peer_one) = tokio::io::duplex(1 << 20);
         let (local_noise, peer_noise) = tokio::join!(
-            respond(&mut local_one, &local_key, &pinned_peer),
-            initiate(&mut peer_one, &peer_key, local_public),
+            respond(&mut local_one, local_key.clone(), &pinned_peer),
+            initiate(&mut peer_one, std::sync::Arc::new(peer_key.clone()), local_public),
         );
         let (mut local_noise, mut peer_one_noise) = (local_noise.unwrap(), peer_noise.unwrap());
         let local_hello = params("local", store.incarnation(), &[FEATURE_EFFECTS_V1], 1_000);
@@ -1076,8 +1076,8 @@
         // Session 2: the immediate redial with the same key.
         let (mut local_two, mut peer_two) = tokio::io::duplex(1 << 20);
         let (local_noise, peer_noise) = tokio::join!(
-            respond(&mut local_two, &local_key, &pinned_peer),
-            initiate(&mut peer_two, &peer_key, local_public),
+            respond(&mut local_two, local_key.clone(), &pinned_peer),
+            initiate(&mut peer_two, std::sync::Arc::new(peer_key.clone()), local_public),
         );
         let (mut local_noise, mut peer_two_noise) = (local_noise.unwrap(), peer_noise.unwrap());
         let local_hello = params("local", store.incarnation(), &[FEATURE_EFFECTS_V1], 1_000);
@@ -1334,7 +1334,7 @@
         let local_public = local.public();
         let valid_server = tokio::spawn(async move {
             let (mut stream, _) = valid_listener.accept().await.unwrap();
-            respond(&mut stream, &peer, &[local_public]).await.unwrap()
+            respond(&mut stream, std::sync::Arc::new(peer.clone()), &[local_public]).await.unwrap()
         });
 
         let candidates = vec![

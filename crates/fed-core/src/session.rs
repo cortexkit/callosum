@@ -3140,8 +3140,8 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(64);
         let pinned = [alice.public()];
         let (na, nb) = tokio::join!(
-            initiate(&mut a, &alice, bob.public()),
-            respond(&mut b, &bob, &pinned),
+            initiate(&mut a, std::sync::Arc::new(alice.clone()), bob.public()),
+            respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned),
         );
         let (mut na, _nb) = (na.unwrap(), nb.unwrap());
         let started = Instant::now();
@@ -4844,8 +4844,8 @@ mod tests {
                 let bob_pub = bob.public();
                 let pinned = [alice.public()];
                 let (na, nb) = tokio::join!(
-                    initiate(&mut a, &alice, bob_pub),
-                    respond(&mut b, &bob, &pinned),
+                    initiate(&mut a, std::sync::Arc::new(alice.clone()), bob_pub),
+                    respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned),
                 );
                 let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
                 let (ra, rb) = tokio::join!(
@@ -4868,8 +4868,8 @@ mod tests {
                 let bob_pub = bob.public();
                 let pinned = [alice.public()];
                 let (na, nb) = tokio::join!(
-                    initiate(&mut a, &alice, bob_pub),
-                    respond(&mut b, &bob, &pinned),
+                    initiate(&mut a, std::sync::Arc::new(alice.clone()), bob_pub),
+                    respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned),
                 );
                 let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
                 let (ra, rb) = tokio::join!(
@@ -4899,8 +4899,16 @@ mod tests {
         let bob_public = bob.public();
         let pinned = [alice.public()];
         let (receiver_noise, sender_noise) = tokio::join!(
-            initiate(&mut receiver_stream, &alice, bob_public),
-            respond(&mut sender_stream, &bob, &pinned),
+            initiate(
+                &mut receiver_stream,
+                std::sync::Arc::new(alice.clone()),
+                bob_public
+            ),
+            respond(
+                &mut sender_stream,
+                std::sync::Arc::new(bob.clone()),
+                &pinned
+            ),
         );
         let (mut receiver_noise, mut sender_noise) =
             (receiver_noise.unwrap(), sender_noise.unwrap());
@@ -5155,8 +5163,8 @@ mod tests {
         let bob_pub = bob.public();
         let pinned = [alice.public()];
         let (na, nb) = tokio::join!(
-            initiate(&mut a, &alice, bob_pub),
-            respond(&mut b, &bob, &pinned),
+            initiate(&mut a, std::sync::Arc::new(alice.clone()), bob_pub),
+            respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned),
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
         let malformed = encode_frame(br#"{"type":"hello","versions":[1],"features":[],"max_body_bytes":16777216,"max_in_flight":64,"keepalive_interval_ms":1000,"incarnation":"9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e"}"#,
@@ -6402,8 +6410,8 @@ mod tests {
         let bob_public = bob.public();
         let pinned = [alice.public()];
         let (na, nb) = tokio::join!(
-            initiate(&mut local, &alice, bob_public),
-            respond(&mut peer, &bob, &pinned),
+            initiate(&mut local, std::sync::Arc::new(alice.clone()), bob_public),
+            respond(&mut peer, std::sync::Arc::new(bob.clone()), &pinned),
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
         let mut pa = params("alice", INC_A);
@@ -7243,8 +7251,8 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let pinned = [alice.public()];
         let (na, nb) = tokio::join!(
-            initiate(&mut a, &alice, bob.public()),
-            respond(&mut b, &bob, &pinned),
+            initiate(&mut a, std::sync::Arc::new(alice.clone()), bob.public()),
+            respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned),
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
         send_plaintext(&mut b, &mut nb, &record).await.unwrap();
@@ -7300,8 +7308,8 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let pinned = [alice.public()];
         let (na, nb) = tokio::join!(
-            initiate(&mut a, &alice, bob.public()),
-            respond(&mut b, &bob, &pinned)
+            initiate(&mut a, std::sync::Arc::new(alice.clone()), bob.public()),
+            respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned)
         );
         let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
         let task = tokio::spawn(async move {
@@ -7409,8 +7417,8 @@ mod tests {
             let (mut a, mut b) = tokio::io::duplex(1 << 20);
             let pinned = [alice.public()];
             let (na, nb) = tokio::join!(
-                initiate(&mut a, &alice, bob.public()),
-                respond(&mut b, &bob, &pinned)
+                initiate(&mut a, std::sync::Arc::new(alice.clone()), bob.public()),
+                respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned)
             );
             let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
             let mut header: serde_json::Value = serde_json::from_slice(&encode_hello(

@@ -69,8 +69,8 @@ async fn in_flight_dial_survives_events_that_yield_no_connection() {
             let (mut local_stream, mut remote_stream) = tokio::io::duplex(1 << 16);
             let pinned_peer = [peer_public];
             let (local_noise, remote_noise) = tokio::join!(
-                respond(&mut local_stream, &local_key, &pinned_peer),
-                initiate(&mut remote_stream, &peer_key, local_public),
+                respond(&mut local_stream, std::sync::Arc::new(local_key.clone()), &pinned_peer),
+                initiate(&mut remote_stream, std::sync::Arc::new(peer_key.clone()), local_public),
             );
             remote_noise.unwrap();
             manager.start_preparation(RawConnection {
@@ -119,7 +119,7 @@ async fn in_flight_dial_survives_events_that_yield_no_connection() {
             );
         }
 
-        respond(&mut accepted, &peer_key, &[local_public])
+        respond(&mut accepted, std::sync::Arc::new(peer_key.clone()), &[local_public])
             .await
             .expect("the original dial must still be handshaking");
         let (manager, attempt) = timeout(Duration::from_secs(30), &mut dial)

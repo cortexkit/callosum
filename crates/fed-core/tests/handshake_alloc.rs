@@ -104,7 +104,7 @@ fn responder_pre_auth_has_at_most_one_outer_record_buffer() {
     // during this responder attempt contribute to its simultaneous scratch peak.
     let (result, peak) = runtime.block_on(async {
         RECORD_BUFFERS.with(|state| state.set((true, 0, 0)));
-        let result = respond(&mut record, &key, &[]).await;
+        let result = respond(&mut record, std::sync::Arc::new(key.clone()), &[]).await;
         let peak = RECORD_BUFFERS.with(|state| {
             let (_, _, peak) = state.get();
             state.set((false, 0, 0));
@@ -135,7 +135,7 @@ async fn msg1_wrong_lengths_are_refused_before_reading_or_allocating_record() {
     for length in [95, 97, MAX_NOISE_MESSAGE] {
         let mut record = malformed_record(length, false);
         RECORD_BUFFERS.with(|state| state.set((true, 0, 0)));
-        let result = respond(&mut record, &key, &[]).await;
+        let result = respond(&mut record, std::sync::Arc::new(key.clone()), &[]).await;
         let (_, _, peak) = RECORD_BUFFERS.with(|state| state.replace((false, 0, 0)));
         assert!(
             matches!(
@@ -163,7 +163,12 @@ async fn msg2_wrong_lengths_are_refused_before_reading_or_allocating_record() {
     for length in [47, 49, MAX_NOISE_MESSAGE] {
         let mut record = malformed_record(length, true);
         RECORD_BUFFERS.with(|state| state.set((true, 0, 0)));
-        let result = initiate(&mut record, &local, remote.public()).await;
+        let result = initiate(
+            &mut record,
+            std::sync::Arc::new(local.clone()),
+            remote.public(),
+        )
+        .await;
         let (_, _, peak) = RECORD_BUFFERS.with(|state| state.replace((false, 0, 0)));
         assert!(
             matches!(
@@ -191,8 +196,8 @@ async fn empty_payload_96_and_48_byte_handshake_still_authenticates_both_peers()
     let pins = [local.public()];
     let (mut a, mut b) = tokio::io::duplex(256);
     let (initiator, responder) = tokio::join!(
-        initiate(&mut a, &local, remote.public()),
-        respond(&mut b, &remote, &pins),
+        initiate(&mut a, std::sync::Arc::new(local.clone()), remote.public()),
+        respond(&mut b, std::sync::Arc::new(remote.clone()), &pins),
     );
     assert_eq!(initiator.unwrap().peer_static(), remote.public());
     assert_eq!(responder.unwrap().peer_static(), local.public());

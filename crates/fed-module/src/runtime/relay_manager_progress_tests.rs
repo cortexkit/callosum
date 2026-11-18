@@ -92,7 +92,7 @@ mod relay_manager_progress {
             stream.set_nodelay(true).unwrap();
             let mut noise = initiate(
                 &mut stream,
-                &fixture.peer_key,
+                Arc::new(fixture.peer_key.clone()),
                 fixture.shared.keypair.public(),
             )
             .await
@@ -115,7 +115,7 @@ mod relay_manager_progress {
             stream.set_nodelay(true).unwrap();
             let noise = respond(
                 &mut stream,
-                &fixture.shared.keypair,
+                fixture.shared.keypair.clone(),
                 &[fixture.peer_key.public()],
             )
             .await
@@ -434,7 +434,7 @@ mod relay_manager_progress {
                 Box::new(TcpStream::connect(address).await.unwrap())
             };
             let mut stream = stream;
-            let noise = initiate(&mut stream, &peer_key, local_key.public())
+            let noise = initiate(&mut stream, std::sync::Arc::new(peer_key.clone()), local_key.public())
                 .await
                 .unwrap();
             WirePeer {
@@ -464,7 +464,7 @@ mod relay_manager_progress {
             let (mut stream, _) = listener.accept().await.unwrap();
             let noise = respond(
                 &mut stream,
-                &fixture.shared.keypair,
+                fixture.shared.keypair.clone(),
                 &[fixture.peer_key.public()],
             )
             .await
@@ -744,7 +744,7 @@ mod relay_manager_progress {
         let (mut stream, _) = timeout(HANG_GUARD, listener.accept()).await.unwrap().unwrap();
         let noise = respond(
             &mut stream,
-            &fixture.peer_key,
+            Arc::new(fixture.peer_key.clone()),
             &[fixture.shared.keypair.public()],
         )
         .await
@@ -807,7 +807,7 @@ mod relay_manager_progress {
         );
         let mut noise = respond(
             &mut stream,
-            &fixture.peer_key,
+            Arc::new(fixture.peer_key.clone()),
             &[fixture.shared.keypair.public()],
         )
         .await
@@ -1172,7 +1172,7 @@ mod relay_manager_progress {
                 let mut stream = TcpStream::connect(address).await.unwrap();
                 let mut noise = initiate(
                     &mut stream,
-                    &fixture.peer_key,
+                    Arc::new(fixture.peer_key.clone()),
                     fixture.shared.keypair.public(),
                 )
                 .await
@@ -1195,7 +1195,7 @@ mod relay_manager_progress {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let noise = respond(
                     &mut stream,
-                    &fixture.shared.keypair,
+                    fixture.shared.keypair.clone(),
                     &[fixture.peer_key.public()],
                 )
                 .await

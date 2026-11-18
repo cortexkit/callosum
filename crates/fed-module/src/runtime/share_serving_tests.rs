@@ -101,8 +101,8 @@ impl Phone {
         let (mut stream, mut server) = tokio::io::duplex(1 << 20);
         let pinned = [phone.public()];
         let (noise, server_noise) = tokio::join!(
-            initiate(&mut stream, phone, context.shared.keypair.public()),
-            respond(&mut server, &context.shared.keypair, &pinned),
+            initiate(&mut stream, std::sync::Arc::new(phone.clone()), context.shared.keypair.public()),
+            respond(&mut server, context.shared.keypair.clone(), &pinned),
         );
         let mut noise = noise.unwrap();
         let ours = params("fed-computer:impostor", INC_B, features, 1000);

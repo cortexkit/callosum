@@ -134,7 +134,9 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
         let params = &params;
         async move {
             let mut stream = TcpStream::connect(address).await.unwrap();
-            let mut noise = initiate(&mut stream, client, server_key).await.unwrap();
+            let mut noise = initiate(&mut stream, std::sync::Arc::new(client.clone()), server_key)
+                .await
+                .unwrap();
             exchange_hello(&mut stream, &mut noise, params)
                 .await
                 .unwrap();

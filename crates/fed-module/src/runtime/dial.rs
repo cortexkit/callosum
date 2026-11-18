@@ -315,20 +315,22 @@ fn relay_attempt_failure(error: &RelayDialError) -> RelayAttemptOutcome {
             relay_refusal_site: None,
             relay_close_stage: Some("ready".to_string()),
         },
-        RelayDialError::Pop(_) => RelayAttemptOutcome::Failure {
+        RelayDialError::Pop(_) | RelayDialError::PopProvider(_) => RelayAttemptOutcome::Failure {
             class: "pop".to_string(),
             relay_close_code: None,
             relay_refusal_site: None,
             relay_close_stage: None,
         },
-        RelayDialError::Noise(_) => RelayAttemptOutcome::Failure {
-            class: "noise".to_string(),
-            relay_close_code: None,
-            // `TransportError::WsClosed` retains only the close code after the
-            // relay is ready, so there is no site to fabricate for this stage.
-            relay_refusal_site: None,
-            relay_close_stage: Some("noise".to_string()),
-        },
+        RelayDialError::Noise(_) | RelayDialError::NoiseProvider(_) => {
+            RelayAttemptOutcome::Failure {
+                class: "noise".to_string(),
+                relay_close_code: None,
+                // `TransportError::WsClosed` retains only the close code after the
+                // relay is ready, so there is no site to fabricate for this stage.
+                relay_refusal_site: None,
+                relay_close_stage: Some("noise".to_string()),
+            }
+        }
     }
 }
 
@@ -1681,7 +1683,7 @@ impl ConnectionManager {
             let _ = stream.set_nodelay(true);
             let handshake = tokio::time::timeout(
                 DIRECT_CANDIDATE_BUDGET,
-                initiate(&mut stream, &keypair, peer_key),
+                initiate(&mut stream, keypair.clone(), peer_key),
             )
             .await;
             match handshake {
@@ -1760,7 +1762,7 @@ impl ConnectionManager {
     }
 
     pub(super) async fn relay_ticket_to_raw(
-        keypair: &DeviceKeypair,
+        keypair: &Arc<DeviceKeypair>,
         store: &Arc<FedStore>,
         peer_key: PublicKey,
         ticket: RelayGrantTicket,

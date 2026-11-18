@@ -588,9 +588,15 @@ async fn computer_pairing_prologue_separates_handshakes() {
         let (mut ours, mut theirs) = tokio::io::duplex(4096);
         let dial = async {
             let _ = if pairing {
-                crate::transport::initiate_computer_pairing(&mut ours, dialer, acceptor).await
+                crate::transport::initiate_computer_pairing(
+                    &mut ours,
+                    std::sync::Arc::new(dialer.clone()),
+                    acceptor,
+                )
+                .await
             } else {
-                crate::transport::initiate(&mut ours, dialer, acceptor).await
+                crate::transport::initiate(&mut ours, std::sync::Arc::new(dialer.clone()), acceptor)
+                    .await
             };
         };
         let read = async {
@@ -608,13 +614,20 @@ async fn computer_pairing_prologue_separates_handshakes() {
     let ordinary = capture_message_1(acceptor.public(), &dialer, false).await;
     assert_eq!(pairing.len(), MESSAGE_1_LEN);
     assert!(matches!(
-        plain_ik_trial(&pairing, &acceptor, &[dialer.public()]).unwrap(),
+        plain_ik_trial(
+            &pairing,
+            std::sync::Arc::new(acceptor.clone()),
+            &[dialer.public()]
+        )
+        .unwrap(),
         PlainIkTrial::Failed
     ));
-    assert!(computer_pairing_trial(&ordinary, &acceptor)
-        .unwrap()
-        .is_none());
-    let accepted = computer_pairing_trial(&pairing, &acceptor)
+    assert!(
+        computer_pairing_trial(&ordinary, std::sync::Arc::new(acceptor.clone()))
+            .unwrap()
+            .is_none()
+    );
+    let accepted = computer_pairing_trial(&pairing, std::sync::Arc::new(acceptor.clone()))
         .unwrap()
         .expect("a pairing message 1 passes the pairing trial");
     assert_eq!(accepted.initiator_static, dialer.public());
@@ -625,7 +638,7 @@ async fn computer_pairing_prologue_separates_handshakes() {
         let len = theirs.read_u32_le().await.unwrap() as usize;
         let mut message = vec![0; len];
         theirs.read_exact(&mut message).await.unwrap();
-        let completed = computer_pairing_trial(&message, &acceptor)
+        let completed = computer_pairing_trial(&message, std::sync::Arc::new(acceptor.clone()))
             .unwrap()
             .unwrap()
             .finish()
@@ -637,7 +650,11 @@ async fn computer_pairing_prologue_separates_handshakes() {
         hash
     };
     let (session, hash) = tokio::join!(
-        crate::transport::initiate_computer_pairing(&mut ours, &dialer, acceptor.public()),
+        crate::transport::initiate_computer_pairing(
+            &mut ours,
+            std::sync::Arc::new(dialer.clone()),
+            acceptor.public()
+        ),
         responder
     );
     assert_eq!(session.unwrap().handshake_hash(), hash);

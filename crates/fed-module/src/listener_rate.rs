@@ -632,7 +632,9 @@ mod tests {
         preface[8..].copy_from_slice(&nonce);
         client.write_all(&preface).await.unwrap();
         let slot = limits.try_open(source, now).unwrap();
-        let result = inspect_listener_stream(server, &keypair, &[], &watch, &slot, None).await;
+        let result =
+            inspect_listener_stream(server, &Arc::new(keypair.clone()), &[], &watch, &slot, None)
+                .await;
         assert!(
             matches!(result, Ok(None)),
             "armed probe must bypass exhausted msg1 budget"
@@ -649,7 +651,15 @@ mod tests {
         let slot = limits.try_open(source, now).unwrap();
         assert!(
             matches!(
-                inspect_listener_stream(server, &keypair, &[], &watch, &slot, None).await,
+                inspect_listener_stream(
+                    server,
+                    &Arc::new(keypair.clone()),
+                    &[],
+                    &watch,
+                    &slot,
+                    None
+                )
+                .await,
                 Err(ListenerHandshakeError::RateLimited)
             ),
             "unmatched preface remains rate-limited"
@@ -695,7 +705,7 @@ mod tests {
     async fn connect_and_close_probes_cost_no_msg1_token() {
         let limits = production_limits();
         let source = v4(192, 0, 2, 7);
-        let keypair = DeviceKeypair::generate().unwrap();
+        let keypair = Arc::new(DeviceKeypair::generate().unwrap());
         let watch = ProbeWatch::default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let inspect = |stream, slot: SourceSlot| {

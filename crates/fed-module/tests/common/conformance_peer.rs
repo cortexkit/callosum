@@ -92,14 +92,16 @@ impl ConformancePeer {
             .expect("fed TCP dial");
         let key = DeviceKeypair::load(key_path).expect("peer private key");
         let server_key = PublicKey::from_hex(server_key_hex).expect("pinned server public key");
-        let noise =
-            match tokio::time::timeout(HANG_TIMEOUT, initiate(&mut stream, &key, server_key))
-                .await
-                .expect("timed out awaiting Noise IK responder")
-            {
-                Ok(noise) => noise,
-                Err(error) => return Err((error, stream.local_addr())),
-            };
+        let noise = match tokio::time::timeout(
+            HANG_TIMEOUT,
+            initiate(&mut stream, std::sync::Arc::new(key.clone()), server_key),
+        )
+        .await
+        .expect("timed out awaiting Noise IK responder")
+        {
+            Ok(noise) => noise,
+            Err(error) => return Err((error, stream.local_addr())),
+        };
         let next_keepalive = Instant::now() + Duration::from_millis(ours.keepalive_interval_ms);
         Ok(Self {
             stream,
@@ -443,8 +445,16 @@ mod close_boundary_tests {
             let (mut server, _) = server.unwrap();
             let pinned = [client_key.public()];
             let (client_noise, server_noise) = tokio::join!(
-                initiate(&mut client, &client_key, server_key.public()),
-                fed_core::transport::respond(&mut server, &server_key, &pinned)
+                initiate(
+                    &mut client,
+                    std::sync::Arc::new(client_key.clone()),
+                    server_key.public()
+                ),
+                fed_core::transport::respond(
+                    &mut server,
+                    std::sync::Arc::new(server_key.clone()),
+                    &pinned
+                )
             );
             let ours = crate::common::conformance::serving::hello_params(
                 &uuid::Uuid::new_v4().to_string(),
@@ -944,7 +954,8 @@ async fn serve_session(
         record(&state, &changed, id, WireEvent::RejectedHandshake);
         return;
     }
-    let Ok(mut noise) = respond(&mut stream, &key, &[origin]).await else {
+    let Ok(mut noise) = respond(&mut stream, std::sync::Arc::new(key.clone()), &[origin]).await
+    else {
         return;
     };
     let hello_gate = state.lock().unwrap().hello_gate.clone();

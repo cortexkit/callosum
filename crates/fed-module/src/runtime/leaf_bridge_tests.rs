@@ -214,8 +214,12 @@ async fn noise_pair(
     let (mut a, mut b) = tokio::io::duplex(1 << 20);
     let pinned = [dialer.public()];
     let (dialed, accepted) = tokio::join!(
-        initiate(&mut a, dialer, listener.public()),
-        respond(&mut b, listener, &pinned),
+        initiate(
+            &mut a,
+            std::sync::Arc::new(dialer.clone()),
+            listener.public()
+        ),
+        respond(&mut b, std::sync::Arc::new(listener.clone()), &pinned),
     );
     let raw = |stream: tokio::io::DuplexStream, noise| RawConnection {
         stream: Box::new(stream),
@@ -276,7 +280,9 @@ async fn hub_listener(hub: &Computer, paired: PublicKey) -> SocketAddr {
     let prepare = hub.prepare.clone();
     tokio::spawn(async move {
         while let Some(mut stream) = accepted.recv().await {
-            let Ok(noise) = respond(&mut stream, &keypair, &[paired]).await else {
+            let Ok(noise) =
+                respond(&mut stream, std::sync::Arc::new(keypair.clone()), &[paired]).await
+            else {
                 continue;
             };
             let _ = prepare.send(RawConnection {

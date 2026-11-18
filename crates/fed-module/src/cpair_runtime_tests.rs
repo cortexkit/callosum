@@ -310,7 +310,12 @@ async fn read_to_close(stream: &mut TcpStream, wait: Duration) -> Option<Vec<u8>
 async fn recorded_message_1(from: &DeviceKeypair, to: PublicKey) -> [u8; MESSAGE_1_LEN] {
     let (mut ours, mut theirs) = tokio::io::duplex(4096);
     let dial = async {
-        let _ = fed_core::transport::initiate_computer_pairing(&mut ours, from, to).await;
+        let _ = fed_core::transport::initiate_computer_pairing(
+            &mut ours,
+            std::sync::Arc::new(from.clone()),
+            to,
+        )
+        .await;
     };
     let read = async {
         let message = fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut theirs)
@@ -335,7 +340,11 @@ impl ScriptedDialer {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let noise = tokio::time::timeout(
             WAIT,
-            fed_core::transport::initiate_computer_pairing(&mut stream, keypair, to),
+            fed_core::transport::initiate_computer_pairing(
+                &mut stream,
+                std::sync::Arc::new(keypair.clone()),
+                to,
+            ),
         )
         .await
         .ok()?
@@ -384,11 +393,14 @@ impl ScriptedAcceptor {
         let message1 = fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut stream)
             .await
             .unwrap();
-        let completed = fed_core::pairing::computer_pairing_trial(&message1, &self.keypair)
-            .unwrap()
-            .unwrap()
-            .finish()
-            .unwrap();
+        let completed = fed_core::pairing::computer_pairing_trial(
+            &message1,
+            std::sync::Arc::new(self.keypair.clone()),
+        )
+        .unwrap()
+        .unwrap()
+        .finish()
+        .unwrap();
         let noise = completed.send_message2(&mut stream).await.unwrap();
         ScriptedDialer {
             stream,

@@ -844,8 +844,8 @@
         let (mut local_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
         let pinned_local = [local_public];
         let (local_noise, peer_noise) = tokio::join!(
-            initiate(&mut local_stream, &local_key, peer_public),
-            respond(&mut peer_stream, &peer_key, &pinned_local),
+            initiate(&mut local_stream, std::sync::Arc::new(local_key.clone()), peer_public),
+            respond(&mut peer_stream, std::sync::Arc::new(peer_key.clone()), &pinned_local),
         );
         let (mut local_noise, mut peer_noise) = (local_noise.unwrap(), peer_noise.unwrap());
         let local_hello = params("local", store.incarnation(), &[FEATURE_EFFECTS_V1], 1_000);
@@ -1529,7 +1529,7 @@
         let accept_router = router.clone();
         let accept_task = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let noise = respond(&mut stream, &local_key, &[peer_public])
+            let noise = respond(&mut stream, std::sync::Arc::new(local_key.clone()), &[peer_public])
                 .await
                 .unwrap();
             accept_router.route_task(stream, noise).await.unwrap();
@@ -1538,7 +1538,7 @@
         let peer_task = tokio::spawn(async move {
             let mut stream = TcpStream::connect(address).await.unwrap();
             let remote_addr = stream.local_addr().unwrap();
-            let mut noise = initiate(&mut stream, &peer_key, local_public)
+            let mut noise = initiate(&mut stream, std::sync::Arc::new(peer_key.clone()), local_public)
                 .await
                 .unwrap();
             let peer_hello = params("remote-endpoint-test", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
@@ -1700,7 +1700,7 @@
         let result = timeout(
             Duration::from_secs(30),
             ConnectionManager::relay_ticket_to_raw(
-                &local,
+                &Arc::new(local.clone()),
                 &store,
                 peer.public(),
                 ticket,
@@ -1757,7 +1757,7 @@
         let peer_params = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
         let peer_task = tokio::spawn(async move {
             let mut stream = TcpStream::connect(address).await.unwrap();
-            let mut noise = initiate(&mut stream, &peer_key, local_public)
+            let mut noise = initiate(&mut stream, std::sync::Arc::new(peer_key.clone()), local_public)
                 .await
                 .unwrap();
             let negotiated = exchange_hello(&mut stream, &mut noise, &peer_params)
@@ -1767,7 +1767,7 @@
             let _ = session.await;
         });
         let (mut stream, _) = listener.accept().await.unwrap();
-        let noise = respond(&mut stream, &local_key, &[peer_public])
+        let noise = respond(&mut stream, std::sync::Arc::new(local_key.clone()), &[peer_public])
             .await
             .unwrap();
         (
