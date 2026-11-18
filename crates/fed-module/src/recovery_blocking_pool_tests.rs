@@ -231,7 +231,14 @@ async fn unpublished_watermark_is_logged() {
     let logs = LogBuffer::new();
     {
         let _default = tracing::subscriber::set_default(logs.subscriber());
-        advance_watermark(&harness.store, &harness.peer_fp, &harness.handle, &permit).await;
+        advance_watermark(
+            &harness.store,
+            &harness.peer_fp,
+            &harness.peer_ledger_epoch,
+            &harness.handle,
+            &permit,
+        )
+        .await;
     }
     let text = logs.text();
     assert!(

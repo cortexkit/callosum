@@ -450,7 +450,7 @@ pub(crate) async fn reconcile_peer(
                 .watermarks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        advance_watermark(&store, &peer_fp, &handle, permit).await;
+        advance_watermark(&store, &peer_fp, &peer_ledger_epoch, &handle, permit).await;
     }
     if let Some(result) = failure {
         return result;
@@ -821,13 +821,14 @@ fn settle_state(
 async fn advance_watermark(
     store: &Arc<FedStore>,
     peer_fp: &str,
+    peer_ledger_epoch: &str,
     handle: &SessionHandle,
     permit: &RecoveryPermit,
 ) {
     let watermark = {
-        let peer_fp = peer_fp.to_owned();
+        let (peer_fp, peer_ledger_epoch) = (peer_fp.to_owned(), peer_ledger_epoch.to_owned());
         store_unit(store, permit, move |store| {
-            store.send_log_settled_watermark(&peer_fp)
+            store.read_epoch_watermark(&peer_fp, &peer_ledger_epoch)
         })
         .await
     };
@@ -950,6 +951,7 @@ mod tests {
         root: std::path::PathBuf,
         store: Arc<FedStore>,
         peer_fp: String,
+        peer_ledger_epoch: String,
         handle: SessionHandle,
         pending: PendingStatusQueries,
         recovery_lock: Arc<Mutex<()>>,
@@ -1003,10 +1005,12 @@ mod tests {
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
                 exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
             );
+            let origin_negotiated = origin_negotiated.unwrap();
+            let peer_ledger_epoch = origin_negotiated.peer_ledger_epoch.clone();
             let (driver, handle, events) = SessionDriver::new(
                 origin_stream,
                 origin_noise,
-                origin_negotiated.unwrap(),
+                origin_negotiated,
                 origin_params,
             );
             let driver_task = tokio::spawn(driver.run());
@@ -1018,6 +1022,7 @@ mod tests {
                 root,
                 store,
                 peer_fp,
+                peer_ledger_epoch,
                 handle,
                 pending,
                 recovery_lock: Arc::new(Mutex::new(())),

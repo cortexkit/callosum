@@ -2158,22 +2158,6 @@ impl ConnectionManager {
             });
         let driver_task = tokio::spawn(driver.run());
         let local_membership_generation = self.runtime.shared.local_membership.generation();
-        let store = Arc::clone(&self.runtime.shared.store);
-        let watermark_peer = peer_fp.clone();
-        // A failed read task sets no watermark, like a store error.
-        match run_blocking("session watermark read", move || {
-            store.send_log_settled_watermark(&watermark_peer)
-        })
-        .await
-        {
-            Ok(Ok(Some(watermark))) => {
-                let _ = handle.set_watermark(watermark).await;
-            }
-            Ok(Ok(None)) | Err(_) => {}
-            Ok(Err(e)) => {
-                tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
-            }
-        }
 
         let pending_status = Arc::clone(&self.link.pending_status);
         let (barrier_tx, startup_barrier) = activation_startup_barrier(pending_status);
@@ -2325,6 +2309,24 @@ impl ConnectionManager {
             .await;
             driver_abort.abort();
             return None;
+        }
+        let store = Arc::clone(&self.runtime.shared.store);
+        let watermark_peer = peer_fp.clone();
+        let watermark_epoch = negotiated.peer_ledger_epoch.clone();
+        // A keepalive can let the destination prune its ledger. Wait for
+        // recovery to check whether the destination lost a locally recorded effect.
+        match run_blocking("session watermark read", move || {
+            store.read_epoch_watermark(&watermark_peer, &watermark_epoch)
+        })
+        .await
+        {
+            Ok(Ok(Some(watermark))) => {
+                let _ = handle.set_watermark(watermark).await;
+            }
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Err(e)) => {
+                tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
+            }
         }
         if negotiated.peer_supports_effects() {
             let store = Arc::clone(&self.runtime.shared.store);

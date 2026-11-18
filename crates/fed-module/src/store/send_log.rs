@@ -287,6 +287,33 @@ impl FedStore {
             .with_conn(|conn| send_log_settled_watermark_conn(conn, peer_fp))
     }
 
+    /// Read the durable settled prefix that may be advertised to this peer epoch.
+    /// A poisoned epoch has no publishable watermark.
+    pub(crate) fn read_epoch_watermark(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+    ) -> Result<Option<EffectRef>, StoreError> {
+        self.store.with_conn(|conn| {
+            // A concurrent recovery can poison the epoch and settle more rows.
+            // Use one snapshot so a newer prefix can't bypass an older poison check.
+            let transaction = conn.unchecked_transaction()?;
+            let poisoned: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM peer_epoch_poison
+                   WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2)",
+                rusqlite::params![peer_fp, peer_ledger_epoch],
+                |row| row.get(0),
+            )?;
+            let watermark = if poisoned {
+                None
+            } else {
+                send_log_settled_watermark_conn(&transaction, peer_fp)?
+            };
+            transaction.commit()?;
+            Ok(watermark)
+        })
+    }
+
     /// Epochs with age-eligible retained bodies for one origin peer.
     ///
     /// Rows without an epoch are deliberately skipped: no epoch-scoped fence can
