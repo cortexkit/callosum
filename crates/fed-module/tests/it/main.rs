@@ -35,6 +35,7 @@ mod n1_structural_guards;
 mod qr_pairing;
 mod quota_federation_e2e;
 mod r2_structural_guards;
+mod remote_pairing;
 mod rig_ports;
 mod rig_profile_guard;
 mod room2_exposure_preflight;

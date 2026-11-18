@@ -85,6 +85,13 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_computer_watch", "direct caller"),
         ("callosum.pairing_computer_confirm", "direct caller"),
         ("callosum.pairing_cancel", "direct caller"),
+        ("callosum.remote_pairing_open", "direct caller"),
+        ("callosum.remote_pairing_watch", "direct caller"),
+        ("callosum.remote_pairing_confirm", "direct caller"),
+        ("callosum.remote_pairing_cancel", "direct caller"),
+        ("callosum.remote_pairing_candidates_read", "direct caller"),
+        ("callosum.remote_pairing_permission_set", "direct caller"),
+        ("callosum.vault_hold_clear", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal-core"),
         ("callosum.push_targets_read", "reserved:prefrontal-core"),
         ("callosum.push_submit", "reserved:prefrontal-core"),
@@ -169,6 +176,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("computer_pairing::watch(")
                 || body.contains("computer_pairing::confirm(")
                 || body.contains("computer_pairing::cancel(")
+                || body.contains("remote_pairing::handle(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
@@ -219,6 +227,17 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_COMPUTER_WATCH_OPERATION" => "callosum.pairing_computer_watch",
                 "PAIRING_COMPUTER_CONFIRM_OPERATION" => "callosum.pairing_computer_confirm",
                 "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
+                "REMOTE_PAIRING_OPEN_OPERATION" => "callosum.remote_pairing_open",
+                "REMOTE_PAIRING_WATCH_OPERATION" => "callosum.remote_pairing_watch",
+                "REMOTE_PAIRING_CONFIRM_OPERATION" => "callosum.remote_pairing_confirm",
+                "REMOTE_PAIRING_CANCEL_OPERATION" => "callosum.remote_pairing_cancel",
+                "REMOTE_PAIRING_CANDIDATES_READ_OPERATION" => {
+                    "callosum.remote_pairing_candidates_read"
+                }
+                "REMOTE_PAIRING_PERMISSION_SET_OPERATION" => {
+                    "callosum.remote_pairing_permission_set"
+                }
+                "VAULT_HOLD_CLEAR_OPERATION" => "callosum.vault_hold_clear",
                 "PUSH_DEVICE_READ_OPERATION" => "callosum.push_device_read",
                 "PUSH_TARGETS_READ_OPERATION" => "callosum.push_targets_read",
                 "PUSH_SUBMIT_OPERATION" => "callosum.push_submit",

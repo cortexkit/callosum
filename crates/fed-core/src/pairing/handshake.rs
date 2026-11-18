@@ -141,6 +141,23 @@ pub fn computer_pairing_trial(
     Ok(read_first(state, message1))
 }
 
+/// Authenticate a complete first message before the runtime checks admission.
+pub fn remote_pairing_trial(
+    message1: &[u8; 96],
+    local: &DeviceKeypair,
+    purpose: crate::remote_pair::Purpose,
+    mode: crate::remote_pair::Mode,
+) -> Result<Option<ResponderHandshake>, snow::Error> {
+    let Ok(prologue) = crate::remote_pair::prologue(purpose, mode) else {
+        return Ok(None);
+    };
+    let state = Builder::new(PLAIN_PATTERN.parse().expect("fixed Noise pattern"))
+        .prologue(&prologue)?
+        .local_private_key(local.private_bytes())?
+        .build_responder()?;
+    Ok(read_first(state, message1))
+}
+
 pub(super) fn trial_with<'a>(
     message1: &[u8],
     private: &'a [u8; 32],

@@ -55,6 +55,12 @@ pub use pairing::*;
 mod cpair;
 pub use cpair::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow};
 
+#[path = "store/remote_pair.rs"]
+mod remote_pair;
+pub(crate) use remote_pair::{
+    RemotePairGrant, RemotePairOpen, RemotePairPermission, RemotePairProfile, RemotePairWindow,
+};
+
 #[path = "store/sharing.rs"]
 mod sharing;
 
@@ -342,6 +348,21 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         columns: &["peer_fp", "incarnation", "attested_generation"],
         order_by: "peer_fp, incarnation",
     },
+    TrustTableSpec {
+        name: "remote_pair_permissions",
+        columns: &["peer_pubkey_hex", "pairing_generation", "phone", "app"],
+        order_by: "peer_pubkey_hex",
+    },
+    TrustTableSpec {
+        name: "remote_pair_grants",
+        columns: &[
+            "peer_pubkey_hex",
+            "pairing_generation",
+            "confirmer",
+            "vault_held",
+        ],
+        order_by: "peer_pubkey_hex",
+    },
 ];
 
 const NEVER_RESTORE_TABLES: &[&str] = &[
@@ -372,6 +393,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "peer_catalogs",
     // Ceremony evidence is local observation, never restored trust authority.
     "cpair_peer_evidence",
+    "remote_pair_windows",
+    "remote_pair_opens",
+    "remote_pair_receipts",
     "qr_foreign_attempts",
     "qr_pairing_windows",
     "qr_account_devices",
@@ -1461,6 +1485,7 @@ mod read_summary;
 
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
+    pub(crate) remote_vault_fence: std::sync::Mutex<()>,
     store: SqliteStore,
     pub(crate) management_signals: crate::management_watch::Signals,
     read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,
@@ -1957,6 +1982,7 @@ source_files!(
         "store/pairing_cli.rs",
         "store/rdv_cli.rs",
         "store/read_summary.rs",
+        "store/remote_pair.rs",
         "store/rendezvous.rs",
         "store/roster.rs",
         "store/send_log.rs",
@@ -1977,6 +2003,7 @@ source_files!(
         "store/store_registry_cleanup_tests.rs",
         "store/store_retention_tests.rs",
         "store/store_schema_index_tests.rs",
+        "store/remote_pair_tests.rs",
         "store/store_tombstone_tests.rs",
         "store/store_tombstoned_many_tests.rs",
         "store/store_trust_tests.rs",

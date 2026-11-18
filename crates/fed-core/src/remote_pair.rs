@@ -328,6 +328,10 @@ impl RetryAfter {
         }
         Ok(Self(seconds))
     }
+
+    pub fn seconds(self) -> u16 {
+        self.0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

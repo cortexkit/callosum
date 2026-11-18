@@ -545,6 +545,23 @@ pub async fn initiate_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     initiate_with(stream, local, responder_static, builder).await
 }
 
+/// Initiate a standalone §3.10 handshake. Callers still have to enforce
+/// the carrier and authenticated key order before exchanging frames.
+pub async fn initiate_remote_pairing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: &DeviceKeypair,
+    responder_static: PublicKey,
+    purpose: crate::remote_pair::Purpose,
+    mode: crate::remote_pair::Mode,
+) -> Result<NoiseSession, TransportError> {
+    let prologue = crate::remote_pair::prologue(purpose, mode)
+        .map_err(|_| TransportError::HandshakePayload)?;
+    let builder = Builder::new(NOISE_PATTERN.parse().expect("static pattern string parses"))
+        .prologue(&prologue)
+        .map_err(TransportError::noise)?;
+    initiate_with(stream, local, responder_static, builder).await
+}
+
 async fn initiate_with<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &DeviceKeypair,

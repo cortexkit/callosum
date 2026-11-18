@@ -236,6 +236,8 @@ struct ConfirmParams {
     window_id: i64,
     #[serde(rename = "match")]
     matched: bool,
+    #[serde(default)]
+    allow_remote_pairing: bool,
 }
 
 fn params<T: serde::de::DeserializeOwned>(value: &Value, usage: &str) -> Result<T, HandlerOutcome> {
@@ -435,7 +437,7 @@ where
     }
     let params: ConfirmParams = match params(
         value,
-        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>}",
+        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>, \"allow_remote_pairing\": <optional boolean>}",
     ) {
         Ok(params) => params,
         Err(refusal) => return refusal,
@@ -464,13 +466,19 @@ where
         };
     }
     let fingerprint = slot.window.target.fingerprint();
-    let summary = format!(
+    let mut summary = format!(
         "Pair this computer with \"{}\" (key {} {})? Only if both computers show the code {}.",
         crate::cpair_runtime::display_name(&slot.window),
         &fingerprint[..4],
         &fingerprint[4..8],
         slot.code
     );
+    if params.allow_remote_pairing {
+        summary.push_str(&format!(
+            " Also let \"{}\" confirm new phones and desktops for this computer?",
+            crate::cpair_runtime::display_name(&slot.window)
+        ));
+    }
     tokio::pin!(cancelled);
     let approval = tokio::select! {
         biased;
@@ -480,10 +488,12 @@ where
     let answer = match approval {
         Ok(()) => OperatorAnswer::Match {
             confirmed_with: "prompt",
+            allow_remote_pairing: params.allow_remote_pairing,
         },
         Err(Some(refusal)) if presence_unavailable_is_platform_absence(&refusal) => {
             OperatorAnswer::Match {
                 confirmed_with: "typed",
+                allow_remote_pairing: params.allow_remote_pairing,
             }
         }
         Err(refusal) => {

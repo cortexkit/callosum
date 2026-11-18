@@ -43,6 +43,15 @@ pub const PAIRING_COMPUTER_WATCH_OPERATION: &str = "callosum.pairing_computer_wa
 pub const PAIRING_COMPUTER_CONFIRM_OPERATION: &str = "callosum.pairing_computer_confirm";
 /// Local management mutation that cancels a QR or computer pairing window.
 pub const PAIRING_CANCEL_OPERATION: &str = "callosum.pairing_cancel";
+pub const REMOTE_PAIRING_OPEN_OPERATION: &str = "callosum.remote_pairing_open";
+pub const REMOTE_PAIRING_WATCH_OPERATION: &str = "callosum.remote_pairing_watch";
+pub const REMOTE_PAIRING_CONFIRM_OPERATION: &str = "callosum.remote_pairing_confirm";
+pub const REMOTE_PAIRING_CANCEL_OPERATION: &str = "callosum.remote_pairing_cancel";
+pub const REMOTE_PAIRING_CANDIDATES_READ_OPERATION: &str =
+    "callosum.remote_pairing_candidates_read";
+pub const REMOTE_PAIRING_PERMISSION_SET_OPERATION: &str = "callosum.remote_pairing_permission_set";
+pub const VAULT_HOLD_CLEAR_OPERATION: &str = "callosum.vault_hold_clear";
+pub mod remote_pairing;
 
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
@@ -71,6 +80,8 @@ pub mod consent_statement;
 pub mod cpair_runtime;
 pub mod device_approvals;
 pub mod devices_read;
+#[path = "runtime/remote_pair.rs"]
+pub mod remote_pair_runtime;
 pub mod sharing;
 pub const SHARING_SET_OPERATION: &str = sharing::OPERATION;
 pub mod devices_watch;

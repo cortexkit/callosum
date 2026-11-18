@@ -139,6 +139,7 @@
             )
             .unwrap();
             let shared = Arc::new(Shared {
+                remote_pairing: Default::default(),
                 secrets: Default::default(),
                 catalog: CatalogClient::scripted(Vec::new()),
                 connection_file: root.join("unused-connection.json"),

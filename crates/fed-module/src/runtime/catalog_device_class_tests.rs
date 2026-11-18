@@ -8,6 +8,7 @@ fn phone_declaration_shared(harness: &Harness, catalog: CatalogClient) -> Shared
     )
     .unwrap();
     Shared {
+        remote_pairing: Default::default(),
         secrets: Default::default(),
         catalog,
         own_module_id: "custom-callosum".into(),

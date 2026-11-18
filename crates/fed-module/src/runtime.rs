@@ -100,10 +100,7 @@ use crate::{
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
     profile_health::ProfileHealthGauge,
-    rdv_relay::{
-        connect_relay_noise_with_store, RelayControlHandle, RelayDialError, RelayGrantTicket,
-        RelayNoiseRole,
-    },
+    rdv_relay::{RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole},
     reachability::{PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES},
     recovery::{
         pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
@@ -279,6 +276,7 @@ pub struct AuthorityDomains {
 /// Everything shared by all peers of one fed-module process.
 pub struct Shared {
     pub keypair: Arc<DeviceKeypair>,
+    pub remote_pairing: std::sync::OnceLock<Arc<crate::remote_pair_runtime::RemotePairHub>>,
     pub secrets: std::sync::OnceLock<Arc<crate::secret_source::SecretSource>>,
     pub profile: Profile,
     pub store: Arc<FedStore>,
@@ -830,6 +828,7 @@ struct AcceptRouterInner {
     /// listener tries its responder order, relay grants for its window's key
     /// are admitted through it, and the management operations drive it.
     cpair: Arc<crate::cpair_runtime::CpairHub>,
+    remote_pairing: Arc<crate::remote_pair_runtime::RemotePairHub>,
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
@@ -999,6 +998,7 @@ struct PreparedSession {
     carrier: CarrierKind,
     /// [`OwnRecordSessions::generation`] read before our hello was built.
     own_record_generation: u64,
+    remote_pairing_generation: Option<u64>,
 }
 
 /// This struct owns the manager's live session task. Dropping it does not stop
@@ -1789,6 +1789,7 @@ struct PeerSession {
     authority_generation: u64,
     local_membership_generation: u64,
     session_fence: CancellationToken,
+    remote_pairing: Option<crate::remote_pair_runtime::Control>,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
@@ -2399,6 +2400,9 @@ source_files!(
         "runtime/providers.rs",
         "runtime/reexport.rs",
         "runtime/remote_providers.rs",
+        "runtime/remote_pair.rs",
+        "runtime/remote_pair/ceremony.rs",
+        "runtime/remote_pair/confirmer.rs",
         "runtime/rendezvous.rs",
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",

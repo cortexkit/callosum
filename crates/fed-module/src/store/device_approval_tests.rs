@@ -53,6 +53,7 @@ fn snapshot_fills_legacy_keyless_row_and_bound_delta_updates_the_card() {
             Some("Renamed computer"),
             Some(&binding),
             Some(ED),
+            None,
         )
         .unwrap();
     let card = rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
@@ -68,6 +69,7 @@ fn snapshot_fills_legacy_keyless_row_and_bound_delta_updates_the_card() {
             Some("Malformed companion"),
             Some(&binding),
             Some("malformed"),
+            None,
         )
         .unwrap();
     assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &binding)

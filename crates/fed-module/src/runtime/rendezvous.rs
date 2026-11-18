@@ -246,6 +246,7 @@ impl AcceptRouter {
         Self {
             inner: Arc::new(AcceptRouterInner {
                 cpair: crate::cpair_runtime::CpairHub::new(Arc::clone(&store)),
+                remote_pairing: crate::remote_pair_runtime::RemotePairHub::new(Arc::clone(&store)),
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::new(HashMap::new()),
                 transient_tombstones: StdMutex::new(HashMap::new()),
@@ -274,6 +275,10 @@ impl AcceptRouter {
     /// This computer's computer pairing hub.
     pub fn cpair(&self) -> Arc<crate::cpair_runtime::CpairHub> {
         Arc::clone(&self.inner.cpair)
+    }
+
+    pub fn remote_pairing(&self) -> Arc<crate::remote_pair_runtime::RemotePairHub> {
+        Arc::clone(&self.inner.remote_pairing)
     }
 
     pub(super) fn register(&self, pubkey: PublicKey, tx: mpsc::Sender<AcceptedConnection>) {
@@ -923,6 +928,9 @@ impl ExposureApplier for RendezvousRuntime {
 }
 
 impl RendezvousRuntime {
+    pub fn remote_pairing(&self) -> Arc<crate::remote_pair_runtime::RemotePairHub> {
+        self.router.remote_pairing()
+    }
     pub fn management_signals(&self) -> &crate::management_watch::Signals {
         &self.shared.store.management_signals
     }
@@ -1517,7 +1525,7 @@ impl RendezvousRuntime {
             .store
             .devices_metadata_many(&listed_keys)?
             .into_iter()
-            .map(|row| (row.key, (row.platform, row.pairing)))
+            .map(|row| (row.key, row))
             .collect();
         let mut devices = Vec::new();
         for (key, entry) in entries {
@@ -1578,13 +1586,28 @@ impl RendezvousRuntime {
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
             }
-            if let Some((platform, pairing)) = metadata.get(&key) {
-                if let Some(platform) = platform {
+            if let Some(metadata) = metadata.get(&key) {
+                if let Some(platform) = &metadata.platform {
                     device["platform"] =
                         serde_json::json!(fed_core::pairing::display_safe(platform));
                 }
-                if let Some(pairing) = pairing {
+                if let Some(pairing) = metadata.pairing {
                     device["pairing"] = serde_json::json!(pairing);
+                }
+                if entry.device_class == Some(DeviceClass::Computer)
+                    && (!metadata.confirm_classes.is_empty()
+                        || !metadata.confirmed_devices.is_empty())
+                {
+                    device["remote_pairing"] = serde_json::json!({
+                        "confirm_classes": metadata.confirm_classes,
+                        "confirmed_devices": metadata.confirmed_devices,
+                    });
+                }
+                if metadata.vault_held {
+                    device["vault_held"] = serde_json::json!(true);
+                }
+                if !tombstoned && metadata.pairing_release_build {
+                    device["pairing_release_build"] = serde_json::json!(true);
                 }
             }
             devices.push(device);
@@ -2070,6 +2093,7 @@ impl RendezvousRuntime {
                     Some(&row.name),
                     binding.as_deref(),
                     Some(&row.ed25519_pubkey_hex),
+                    Some(row),
                 )?;
             if let Some(reconciliation) = reconciliation {
                 runtime.apply_supersession_reconciliation(reconciliation);
@@ -2506,6 +2530,7 @@ impl RendezvousRuntime {
                         binding.as_deref(),
                         &ed25519_keys,
                         Some(runtime.shared.keypair.public()),
+                        Some(&registry_rows),
                     ) {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {
@@ -2649,6 +2674,11 @@ impl RendezvousRuntime {
                 .send(PeerControl::RelayGrant(Box::new(ticket)))
                 .await;
         } else {
+            let hub = self.router.remote_pairing();
+            if hub.redeem(&ticket, pubkey).await {
+                hub.accept_relay(ticket, pubkey);
+                return;
+            }
             tracing::warn!(target: "runtime", "relay_grant for unknown peer {}", pubkey.fingerprint());
         }
     }
@@ -4410,6 +4440,7 @@ pub fn build_runtimes_with_control(
         Arc::clone(&shared.roster),
         Some(Arc::clone(&shared.local_membership)),
     );
+    let _ = shared.remote_pairing.set(router.remote_pairing());
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
     let mut runtimes = Vec::new();
     for peer in &shared.profile.peers {

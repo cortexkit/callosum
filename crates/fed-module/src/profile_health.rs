@@ -250,6 +250,7 @@ impl<'a> NonExposure<'a> {
             peers,
             expose_profiles: _,
             share_operations: _,
+            remote_pairing: _,
         } = profile;
         let mut shared_peers = peers
             .iter()

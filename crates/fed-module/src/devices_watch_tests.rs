@@ -161,6 +161,7 @@ async fn a_new_account_name_for_this_computer_sends_a_notice() {
             Some(&binding),
             &[],
             Some(own),
+            None,
         )
         .unwrap();
     let named = next_notice(&mut received).await;

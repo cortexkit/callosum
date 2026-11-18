@@ -6200,6 +6200,7 @@ mod tests {
                 .unwrap();
         }
         let shared = Arc::new(Shared {
+            remote_pairing: Default::default(),
             secrets: std::sync::OnceLock::from(secrets),
             keypair,
             profile,

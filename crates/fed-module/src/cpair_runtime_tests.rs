@@ -1227,6 +1227,7 @@ async fn store_grant_compares_lineage_and_liveness() {
                 &a.mid,
                 &b.mid,
                 "prompt",
+                false,
                 now_ms(),
             )
             .unwrap();

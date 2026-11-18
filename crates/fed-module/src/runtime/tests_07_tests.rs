@@ -431,6 +431,7 @@
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            remote_pairing: Default::default(),
             secrets: Default::default(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
@@ -612,6 +613,7 @@
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            remote_pairing: Default::default(),
             secrets: Default::default(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
@@ -645,6 +647,7 @@
             demand_gate,
         };
         let prepared = PreparedSession {
+            remote_pairing_generation: None,
             stream: Box::new(stream),
             noise,
             negotiated,

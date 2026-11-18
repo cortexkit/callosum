@@ -51,6 +51,12 @@ use fed_module::{
     SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read};
+use fed_module::{
+    REMOTE_PAIRING_CANCEL_OPERATION, REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
+    REMOTE_PAIRING_CONFIRM_OPERATION, REMOTE_PAIRING_OPEN_OPERATION,
+    REMOTE_PAIRING_PERMISSION_SET_OPERATION, REMOTE_PAIRING_WATCH_OPERATION,
+    VAULT_HOLD_CLEAR_OPERATION,
+};
 mod push_submit;
 mod push_targets;
 use reqwest::{Client, StatusCode, Url};
@@ -565,7 +571,10 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Cancels a QR or computer pairing window; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
-            ],
+            ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().map(|&(name, description, mutate)| ManagementOperation {
+                name: name.into(), description: Some(description.into()),
+                kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
+            })).collect(),
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
             identity_scope: vec![],
@@ -902,7 +911,8 @@ async fn run_module(
     // and a hold its connection took is released.
     let cpair_store = store.clone();
     run_blocking("pairing window recovery", move || {
-        cpair_store.cpair_recover_after_restart(fed_core::time::now_ms())
+        cpair_store.cpair_recover_after_restart(fed_core::time::now_ms())?;
+        cpair_store.remote_pair_recover()
     })
     .await
     .map_err(|e| e.to_string())?
@@ -916,6 +926,7 @@ async fn run_module(
     let authority_domains = AuthorityDomains::reconstruct(&store);
     let probe_watch = fed_module::reachability::ProbeWatch::default();
     let shared = Arc::new(Shared {
+        remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(Arc::clone(&secrets)),
         keypair: Arc::clone(&keypair),
         catalog: CatalogClient::new(&connection_file),
@@ -1029,6 +1040,23 @@ async fn run_module(
         shutdown: shutdown.clone(),
     });
     let _ = handler_state.cpair.set(Arc::clone(&cpair));
+    router
+        .remote_pairing()
+        .configure(fed_module::cpair_runtime::CpairConfig {
+            keypair: Arc::clone(&keypair),
+            relay_control: shared.relay_control.clone(),
+            profile: handler_state.local_pairing.get().map(|pairing| {
+                fed_module::cpair_runtime::CpairProfile {
+                    path: pairing.profile_path().to_path_buf(),
+                    store_path: pairing.store_path().to_path_buf(),
+                    lock: pairing.profile_writes(),
+                }
+            }),
+            shutdown: shutdown.clone(),
+        });
+    router
+        .remote_pairing()
+        .configure_notices(shared.dispatch.clone());
     let listener_families = listener
         .as_ref()
         .map(ListenerFamilies::from_listener)
@@ -1882,6 +1910,26 @@ impl ModuleHandler for FedModuleHandler {
             PAIRING_CANCEL_OPERATION => {
                 computer_pairing::cancel(self.state.cpair.get(), caller.as_ref(), &request.value)
                     .await
+            }
+            REMOTE_PAIRING_OPEN_OPERATION
+            | REMOTE_PAIRING_WATCH_OPERATION
+            | REMOTE_PAIRING_CONFIRM_OPERATION
+            | REMOTE_PAIRING_CANCEL_OPERATION
+            | REMOTE_PAIRING_CANDIDATES_READ_OPERATION
+            | REMOTE_PAIRING_PERMISSION_SET_OPERATION
+            | VAULT_HOLD_CLEAR_OPERATION => {
+                let hub =
+                    self.state.peer_keys.lock().ok().and_then(|runtime| {
+                        runtime.as_ref().map(|runtime| runtime.remote_pairing())
+                    });
+                fed_module::remote_pairing::handle(
+                    hub.as_ref(),
+                    caller.as_ref(),
+                    &request.value,
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
             }
             PAIRING_CANDIDATES_READ_OPERATION | UNPAIR_OPERATION => {
                 let route = ctx.route_handle();

@@ -105,6 +105,13 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_COMPUTER_OPEN_OPERATION,
     crate::PAIRING_COMPUTER_WATCH_OPERATION,
     crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
+    crate::REMOTE_PAIRING_OPEN_OPERATION,
+    crate::REMOTE_PAIRING_WATCH_OPERATION,
+    crate::REMOTE_PAIRING_CONFIRM_OPERATION,
+    crate::REMOTE_PAIRING_CANCEL_OPERATION,
+    crate::REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
+    crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+    crate::VAULT_HOLD_CLEAR_OPERATION,
     crate::PAIRING_CANCEL_OPERATION,
     crate::PUSH_SUBMIT_OPERATION,
     PEER_KEYS_READ_OPERATION,
@@ -1628,7 +1635,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         self.out.clone()
     }
 
-    fn final_start(
+    async fn final_start(
         &self,
         peer: &Peer,
         surface: CallSurfaceKind,
@@ -1636,6 +1643,32 @@ impl<D: LocalDispatch> Forwarder<D> {
         name: &str,
         snapshot: &DispatchAuthoritySnapshot,
     ) -> Result<Option<InboundDispatchGuard>, &'static str> {
+        if surface == CallSurfaceKind::Management
+            && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
+        {
+            let Some(authority) = self.authority.as_ref().cloned() else {
+                return Ok(None);
+            };
+            let store = Arc::clone(&self.store);
+            let peer = peer.clone();
+            let module = module.to_owned();
+            let name = name.to_owned();
+            let snapshot = snapshot.clone();
+            return crate::blocking::run_blocking("phone vault dispatch fence", move || {
+                let _fence = store
+                    .remote_vault_fence
+                    .lock()
+                    .map_err(|_| "fed_not_exposed")?;
+                if !matches!(store.remote_pair_vault_hold(peer.public_key), Ok(None)) {
+                    return Err("fed_not_exposed");
+                }
+                authority
+                    .final_start_checked(&peer, surface, &module, &name, &snapshot)
+                    .map(Some)
+            })
+            .await
+            .unwrap_or(Err("fed_not_exposed"));
+        }
         match &self.authority {
             Some(authority) => authority
                 .final_start_checked(peer, surface, module, name, snapshot)
@@ -1659,7 +1692,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         name: &str,
         fenced_message: &'static str,
     ) -> (&'static str, &'static str) {
-        if code == "fed_busy" {
+        if matches!(code, "fed_busy" | "fed_not_exposed") {
             (code, fenced_message)
         } else if !self.dispatch.permits_call(module, surface, name) {
             ("fed_not_exposed", fenced_message)
@@ -2408,31 +2441,34 @@ impl<D: LocalDispatch> Forwarder<D> {
             transferred: false,
         };
 
-        let ledger_final_start_guard =
-            match timings.measure_sync(PeerDispatchStage::FinalStart, || {
+        let ledger_final_start_guard = match timings
+            .measure(
+                PeerDispatchStage::FinalStart,
                 self.final_start(
                     peer,
                     surface_kind,
                     &call.module,
                     &canonical.name,
                     &call.authority_snapshot,
-                )
-            }) {
-                Ok(guard) => guard,
-                Err(code) => {
-                    let refusal = self.final_start_refusal(
-                        code,
-                        &call.module,
-                        surface_kind,
-                        &canonical.name,
-                        "authority changed before ledger admission",
-                    );
-                    return Some(
-                        self.refuse(&effect, &call, &canonical.name, refusal.0, refusal.1)
-                            .await,
-                    );
-                }
-            };
+                ),
+            )
+            .await
+        {
+            Ok(guard) => guard,
+            Err(code) => {
+                let refusal = self.final_start_refusal(
+                    code,
+                    &call.module,
+                    surface_kind,
+                    &canonical.name,
+                    "authority changed before ledger admission",
+                );
+                return Some(
+                    self.refuse(&effect, &call, &canonical.name, refusal.0, refusal.1)
+                        .await,
+                );
+            }
+        };
         let admission = Arc::clone(&self.admission);
         let peer_fingerprint = self.peer_fingerprint.clone();
         let admission_call = call_meta.clone();
@@ -2856,15 +2892,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                     .await,
             );
         }
-        let final_start_guard = match timings.measure_sync(PeerDispatchStage::FinalStart, || {
-            self.final_start(
-                peer,
-                surface_kind,
-                &call.module,
-                &canonical.name,
-                &call.authority_snapshot,
+        let final_start_guard = match timings
+            .measure(
+                PeerDispatchStage::FinalStart,
+                self.final_start(
+                    peer,
+                    surface_kind,
+                    &call.module,
+                    &canonical.name,
+                    &call.authority_snapshot,
+                ),
             )
-        }) {
+            .await
+        {
             Ok(guard) => guard,
             Err(code) => {
                 reservation.release();

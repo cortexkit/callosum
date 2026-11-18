@@ -602,6 +602,7 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
             Some("Build box"),
             Some(&binding),
             None,
+            None,
         )
         .unwrap();
     settle().await;
@@ -623,6 +624,7 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
             Some("Renamed box"),
             Some(&binding),
             None,
+            None,
         )
         .unwrap();
     settle().await;
@@ -642,6 +644,7 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
             Some("Renamed box"),
             Some(&binding),
             Some(&row.ed25519_pubkey_hex),
+            None,
         )
         .unwrap();
     settle().await;
@@ -665,6 +668,7 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
                 Some("Renamed box"),
                 Some(&binding),
                 Some(&row.ed25519_pubkey_hex),
+                None,
             )
             .unwrap();
         settle().await;

@@ -498,7 +498,7 @@ pub(crate) fn device_class_identity(
 
 /// The deduplication key of the last catalog snapshot a session sent; see
 /// `PeerSession::sent_catalog_key`.
-pub(super) type SentCatalogKey = ((u64, u64, u64), bool);
+pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool);
 
 pub(super) fn peer_bind_identity(
     peer: &Peer,
@@ -628,6 +628,11 @@ impl PeerSession {
         mut events: mpsc::Receiver<SessionEvent>,
         notice_tx: mpsc::Sender<SessionNotice>,
     ) -> CloseReason {
+        let _remote_pairing = self.remote_pairing.as_ref().and_then(|control| {
+            let hub = self.shared.remote_pairing.get()?;
+            hub.register(control.clone());
+            Some(control.ended.clone().drop_guard())
+        });
         let _origin_subscriptions = origin_subscriptions::SessionRegistration::new(
             &self.link.session,
             self.admission_generation,
@@ -1500,7 +1505,7 @@ impl PeerSession {
         last_sent_catalog: &mut Option<SentCatalogKey>,
     ) -> bool {
         let authority = self.link.admission.authority_snapshot();
-        let catalog_key = self.sent_catalog_key(&authority, local.generation);
+        let catalog_key = self.sent_catalog_key(&authority, local.generation).await;
         if last_sent_catalog.is_some_and(|sent_key| sent_key == catalog_key) {
             // This is the sole snapshot deduplication point. The catalog daemon
             // mints a fresh generation for every catalog change; `suppressed` is
@@ -1522,14 +1527,12 @@ impl PeerSession {
                     !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
                 }
                 ExposeEntry::Operation { module, operation } => {
-                    !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
-                        || if fed_core::profile::PHONE_VAULT_OPERATIONS
-                            .contains(&operation.as_str())
-                        {
-                            class == Some(DeviceClass::Phone)
-                        } else {
-                            class == Some(DeviceClass::Computer)
-                        }
+                    if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()) {
+                        class == Some(DeviceClass::Phone) && !catalog_key.2
+                    } else {
+                        !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
+                            || class == Some(DeviceClass::Computer)
+                    }
                 }
             })
             .cloned()
@@ -1636,7 +1639,9 @@ impl PeerSession {
         // The durable counter can wait behind another store transaction while
         // exposure changes. Rebuild before publishing a body captured under the
         // older authority; its notification may arrive while this task is busy.
-        if self.sent_catalog_key(&self.link.admission.authority_snapshot(), local.generation)
+        if self
+            .sent_catalog_key(&self.link.admission.authority_snapshot(), local.generation)
+            .await
             != catalog_key
         {
             return true;
@@ -1651,6 +1656,7 @@ impl PeerSession {
             *last_sent_catalog = Some(catalog_key);
         }
         self.sent_catalog_key(&self.link.admission.authority_snapshot(), local.generation)
+            .await
             != catalog_key
     }
 
@@ -1658,17 +1664,30 @@ impl PeerSession {
     /// whether this session is offered the phone consent-key operations.
     /// The second part changes within a session when its release-build
     /// proof verifies, so it is part of the deduplication key.
-    fn sent_catalog_key(
+    async fn sent_catalog_key(
         &self,
         authority: &DispatchAuthoritySnapshot,
         local_generation: u64,
     ) -> SentCatalogKey {
+        let held = if authority.device_class == Some(DeviceClass::Phone) {
+            let store = Arc::clone(&self.shared.store);
+            let key = self.peer().public_key;
+            !matches!(
+                run_blocking("phone vault catalog hold", move || store
+                    .remote_pair_vault_hold(key))
+                .await,
+                Ok(Ok(None))
+            )
+        } else {
+            false
+        };
         (
             authority.catalog_key(local_generation),
             authority.device_class == Some(DeviceClass::Phone)
                 && authority.effective_verified
                 && self.release_build.load(Ordering::Acquire)
                 && self.negotiated.peer_supports_mgmt(),
+            held,
         )
     }
 
@@ -2111,14 +2130,42 @@ impl PeerSession {
             FedHeader::ShareReady | FedHeader::ShareCall { .. } | FedHeader::ShareResult { .. } => {
                 return self.begin_protocol_close().await;
             }
-            // The runtime does not offer remote pairing until it can enforce the ceremony.
-            FedHeader::RemotePairOpen { .. }
+            header @ (FedHeader::RemotePairOpen { .. }
             | FedHeader::RemotePairOpened(_)
             | FedHeader::RemotePairCode { .. }
             | FedHeader::RemotePairConfirm { .. }
             | FedHeader::RemotePairCancel(_)
             | FedHeader::RemotePairDone { .. }
-            | FedHeader::RemotePairRefused(_) => return self.begin_protocol_close().await,
+            | FedHeader::RemotePairRefused(_)) => {
+                use fed_core::remote_pair::{ControlRefusal, Frame};
+                let (Some(hub), Some(control)) =
+                    (self.shared.remote_pairing.get(), &self.remote_pairing)
+                else {
+                    return self.begin_protocol_close().await;
+                };
+                let frame = match header {
+                    FedHeader::RemotePairOpen { device_key, class } => {
+                        Frame::Open { device_key, class }
+                    }
+                    FedHeader::RemotePairOpened(window) => Frame::Opened(window),
+                    FedHeader::RemotePairCode { attempt, code } => Frame::Code { attempt, code },
+                    FedHeader::RemotePairConfirm { attempt, decision } => {
+                        Frame::Confirm { attempt, decision }
+                    }
+                    FedHeader::RemotePairCancel(window) => Frame::Cancel(window),
+                    FedHeader::RemotePairDone { window, outcome } => {
+                        Frame::Done { window, outcome }
+                    }
+                    FedHeader::RemotePairRefused(ControlRefusal::Open(refusal)) => {
+                        Frame::OpenRefused(refusal)
+                    }
+                    FedHeader::RemotePairRefused(ControlRefusal::Window { window, code }) => {
+                        Frame::WindowRefused { window, code }
+                    }
+                    _ => unreachable!("only remote pairing control frames"),
+                };
+                hub.control_frame(control, frame).await;
+            }
             // The session driver closes an ordinary session that receives
             // `bridge_ready`, which belongs only to a leaf bridge (fed-wire
             // §3.9); should one get here, it is still a violation.

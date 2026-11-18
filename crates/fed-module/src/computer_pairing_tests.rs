@@ -345,6 +345,14 @@ fn ceremony_hub(f: &Fixture) -> Arc<CpairHub> {
 }
 
 fn grant_inventory_peer(f: &Fixture, peer: PublicKey) -> crate::store::CpairWindow {
+    grant_with_remote_permission(f, peer, false)
+}
+
+fn grant_with_remote_permission(
+    f: &Fixture,
+    peer: PublicKey,
+    allow_remote_pairing: bool,
+) -> crate::store::CpairWindow {
     use fed_core::cpair::Role;
     let now = SAMPLE_NOW_MS;
     let window = f
@@ -379,12 +387,23 @@ fn grant_inventory_peer(f: &Fixture, peer: PublicKey) -> crate::store::CpairWind
                 &subc_protocol::MachineId::from_bytes([0xcc; 16]),
                 &subc_protocol::MachineId::from_bytes([0xdd; 16]),
                 "prompt",
+                allow_remote_pairing,
                 now,
             )
             .unwrap(),
         crate::store::CpairGrantOutcome::Granted
     );
     window
+}
+
+#[test]
+fn remote_pair_permission_is_written_with_the_locally_opted_in_computer_grant() {
+    let fixture = Fixture::new();
+    synced_registry(&fixture);
+    let key = available();
+    grant_with_remote_permission(&fixture, key, true);
+    let (_, permission) = fixture.store.remote_pair_permission(key).unwrap().unwrap();
+    assert!(permission.phone && permission.app);
 }
 
 async fn inventory_pairing_cases() -> Vec<Case> {
@@ -887,7 +906,8 @@ async fn ceremony_cases() -> Vec<Case> {
     assert_eq!(
         answer.await.unwrap(),
         OperatorAnswer::Match {
-            confirmed_with: "prompt"
+            confirmed_with: "prompt",
+            allow_remote_pairing: false,
         }
     );
     let again = confirm_outcome(&hub, &direct(), &confirm_request(window, true)).await;
@@ -1185,6 +1205,7 @@ async fn generated_cases() -> String {
             Some(&binding),
             &[],
             Some(own),
+            None,
         )
         .unwrap();
     let fixture = InventoryFixture::with_store(

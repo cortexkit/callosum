@@ -1,0 +1,420 @@
+//! Direct management operations for remote pairing and its local permissions.
+
+use crate::{
+    blocking::run_blocking, remote_pair_runtime::RemotePairHub, store::RemotePairPermission, *,
+};
+use fed_core::remote_pair::{Class, Decision};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, Value};
+use std::{future::Future, sync::Arc};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use subc_protocol::Principal;
+
+pub const OPERATIONS: &[(&str, &str, bool)] = &[
+    (
+        REMOTE_PAIRING_OPEN_OPERATION,
+        "Opens an attempt to pair a phone or desktop with a paired computer.",
+        true,
+    ),
+    (
+        REMOTE_PAIRING_WATCH_OPERATION,
+        "Watches the current remote pairing attempt.",
+        false,
+    ),
+    (
+        REMOTE_PAIRING_CONFIRM_OPERATION,
+        "Confirms or declines the remote pairing code.",
+        true,
+    ),
+    (
+        REMOTE_PAIRING_CANCEL_OPERATION,
+        "Cancels the selected remote pairing attempt.",
+        true,
+    ),
+    (
+        REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
+        "Lists eligible phones and desktop apps in the signed account registry.",
+        false,
+    ),
+    (
+        REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+        "Sets whether a paired computer may confirm remote pairings here.",
+        true,
+    ),
+    (
+        VAULT_HOLD_CLEAR_OPERATION,
+        "Confirms enabling vault actions for a remotely paired phone here.",
+        true,
+    ),
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Open {
+    target: String,
+    device: String,
+    class: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirm {
+    attempt_id: String,
+    decision: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cancel {
+    attempt_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Permission {
+    fingerprint: String,
+    phone: bool,
+    app: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Clear {
+    fingerprint: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+fn response(value: Value) -> HandlerOutcome {
+    HandlerOutcome::Response(serde_json::to_vec(&value).expect("management response serializes"))
+}
+
+fn opened(attempt_id: String) -> HandlerOutcome {
+    response(json!({"attempt_id": attempt_id}))
+}
+
+fn error(code: &str) -> HandlerOutcome {
+    let message = match code {
+        "fed_not_authorized" => "remote pairing operations require a direct caller",
+        "fed_bad_call" => "invalid remote pairing parameters",
+        "fed_not_ready" => "remote pairing is not ready",
+        "fed_pairing_expired" => "the selected pairing attempt is no longer current",
+        "fed_pairing_not_pending" => "the attempt is not waiting for an operator answer",
+        "fed_pairing_busy" => "another remote pairing attempt is active",
+        "fed_not_paired" => "the selected computer is not currently paired here",
+        "fed_target_unavailable" => {
+            "the selected computer does not have an available remote pairing session"
+        }
+        "fed_not_account_device" => {
+            "the selected device is not currently eligible in the account registry"
+        }
+        "fed_class_not_allowed" => "the selected device does not match that class",
+        "fed_operator_confirmation_refused" => {
+            "operator confirmation declined, cancelled or unavailable"
+        }
+        "fed_not_allowed" => "the phone does not have a vault hold for its current pairing",
+        _ => "remote pairing request refused",
+    };
+    HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn params<T: DeserializeOwned>(value: &Value) -> Result<T, HandlerOutcome> {
+    serde_json::from_value(value.get("params").cloned().unwrap_or_else(|| json!({})))
+        .map_err(|_| error("fed_bad_call"))
+}
+
+fn fingerprint(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub async fn handle(
+    hub: Option<&Arc<RemotePairHub>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    handle: Option<&ModuleHandle>,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let route = ctx.route_handle();
+    serve(
+        hub,
+        caller,
+        value,
+        |summary| async move {
+            let Some(handle) = handle else {
+                return Err(OperatorConfirmError::OperationInvalid);
+            };
+            handle.confirm_enrollment(&summary, &route).await
+        },
+        |body| async move { ctx.emit(body).await.is_ok() },
+        ctx.cancelled(),
+    )
+    .await
+}
+
+async fn serve<F, Fut, E, EF>(
+    hub: Option<&Arc<RemotePairHub>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    prompt: F,
+    mut emit: E,
+    ended: impl Future<Output = ()>,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    if !matches!(caller, Some(Principal::Direct)) {
+        return error("fed_not_authorized");
+    }
+    let Some(hub) = hub else {
+        return error("fed_not_ready");
+    };
+    macro_rules! read {
+        ($ty:ty) => {
+            match params::<$ty>(value) {
+                Ok(params) => params,
+                Err(refusal) => return refusal,
+            }
+        };
+    }
+    tokio::pin!(ended);
+    match value["method"].as_str().unwrap_or_default() {
+        REMOTE_PAIRING_OPEN_OPERATION => {
+            let params = read!(Open);
+            let class = match params.class.as_str() {
+                "phone" => Class::Phone,
+                "app" => Class::App,
+                _ => return error("fed_bad_call"),
+            };
+            if !fingerprint(&params.target) || !fingerprint(&params.device) {
+                return error("fed_bad_call");
+            }
+            match hub
+                .open_confirmer(&params.target, &params.device, class)
+                .await
+            {
+                Ok(id) => opened(id),
+                Err(code) => error(code),
+            }
+        }
+        REMOTE_PAIRING_CONFIRM_OPERATION => {
+            let params = read!(Confirm);
+            if !fingerprint(&params.attempt_id) {
+                return error("fed_bad_call");
+            }
+            let requested = match params.decision.as_str() {
+                "confirm" => Decision::Confirm,
+                "decline" => Decision::Decline,
+                _ => return error("fed_bad_call"),
+            };
+            let answer = match hub.confirmer.take_answer(&params.attempt_id) {
+                Ok(answer) => answer,
+                Err(code) => return error(code),
+            };
+            let approved = requested == Decision::Decline
+                || tokio::select! {
+                    biased;
+                    () = &mut ended => false,
+                    () = answer.ended.cancelled() => false,
+                    result = prompt(answer.summary) => result.is_ok() || result.as_ref().err().is_some_and(crate::cpair_runtime::presence_unavailable_is_platform_absence),
+                };
+            let decision = if approved {
+                requested
+            } else {
+                Decision::Decline
+            };
+            let sent = hub
+                .confirmer
+                .send_answer(hub, &params.attempt_id, decision)
+                .await;
+            if !approved {
+                return error("fed_operator_confirmation_refused");
+            }
+            match sent {
+                Ok(()) => response(json!({})),
+                Err(code) => error(code),
+            }
+        }
+        REMOTE_PAIRING_CANCEL_OPERATION => {
+            let params = read!(Cancel);
+            if !fingerprint(&params.attempt_id) {
+                return error("fed_bad_call");
+            }
+            match hub.confirmer.cancel(&params.attempt_id).await {
+                Ok(()) => response(json!({})),
+                Err(code) => error(code),
+            }
+        }
+        REMOTE_PAIRING_WATCH_OPERATION => {
+            read!(Empty);
+            let mut updates = hub.confirmer.subscribe();
+            loop {
+                let state = updates.borrow_and_update().clone();
+                let state = if state.is_null() {
+                    json!({"state": "idle"})
+                } else {
+                    state
+                };
+                let body = serde_json::to_vec(&state).expect("watch state serializes");
+                tokio::select! {
+                    biased;
+                    () = &mut ended => break,
+                    delivered = emit(body) => if !delivered { break; },
+                }
+                if matches!(
+                    state["state"].as_str(),
+                    Some("granted" | "declined" | "expired" | "failed")
+                ) {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = &mut ended => break,
+                    result = updates.changed() => if result.is_err() { break; },
+                }
+            }
+            HandlerOutcome::Streamed
+        }
+        REMOTE_PAIRING_CANDIDATES_READ_OPERATION => {
+            read!(Empty);
+            let Some(config) = hub.config() else {
+                return error("fed_not_ready");
+            };
+            let own = config.keypair.public();
+            let store = Arc::clone(&hub.store);
+            let devices = run_blocking("remote pairing candidates", move || {
+                store.remote_pair_devices(own)
+            })
+            .await;
+            match devices {
+                Ok(Ok(devices)) => {
+                    response(json!({"devices": devices.into_iter().filter_map(|device| {
+                    let class = device.class?;
+                    let fingerprint = device.key.fingerprint();
+                    Some(json!({"fingerprint": fingerprint, "short_fingerprint": &fingerprint[..8],
+                        "name": crate::remote_pair_runtime::safe_name(device.name.as_deref().unwrap_or_default(), device.key),
+                        "platform": device.platform, "class": class.as_str()}))
+                }).collect::<Vec<_>>()}))
+                }
+                _ => error("fed_not_ready"),
+            }
+        }
+        REMOTE_PAIRING_PERMISSION_SET_OPERATION => {
+            let params = read!(Permission);
+            if !fingerprint(&params.fingerprint) {
+                return error("fed_bad_call");
+            }
+            let store = Arc::clone(&hub.store);
+            let fingerprint = params.fingerprint.clone();
+            let current = run_blocking("remote pairing permission snapshot", move || {
+                let Some((key, _)) = store
+                    .roster_entries()?
+                    .into_iter()
+                    .find(|(key, _)| key.fingerprint() == fingerprint)
+                else {
+                    return Ok(None);
+                };
+                Ok::<_, cortexkit_store::StoreError>(
+                    store
+                        .remote_pair_permission(key)?
+                        .map(|(generation, permission)| (key, generation, permission)),
+                )
+            })
+            .await;
+            let (key, generation, expected) = match current {
+                Ok(Ok(Some(current))) => current,
+                Ok(Ok(None)) => return error("fed_not_paired"),
+                _ => return error("fed_not_ready"),
+            };
+            let permission = RemotePairPermission {
+                phone: params.phone,
+                app: params.app,
+            };
+            if (permission.phone && !expected.phone) || (permission.app && !expected.app) {
+                let summary = format!(
+                    "May the computer with key {} confirm new {} for this computer?",
+                    &params.fingerprint[..8],
+                    match (permission.phone, permission.app) {
+                        (true, true) => "phones and desktops",
+                        (true, false) => "phones",
+                        _ => "desktops",
+                    }
+                );
+                if !tokio::select! {
+                    biased; () = &mut ended => false,
+                    result = prompt(summary) => result.is_ok() || result.as_ref().err().is_some_and(crate::cpair_runtime::presence_unavailable_is_platform_absence),
+                } {
+                    return error("fed_operator_confirmation_refused");
+                }
+            }
+            let store = Arc::clone(&hub.store);
+            match run_blocking("remote pairing permission set", move || {
+                store.remote_pair_permission_set(key, generation, expected, permission)
+            })
+            .await
+            {
+                Ok(Ok(true)) => response(json!({})),
+                Ok(Ok(false)) => error("fed_not_paired"),
+                _ => error("fed_not_ready"),
+            }
+        }
+        VAULT_HOLD_CLEAR_OPERATION => {
+            let params = read!(Clear);
+            if !fingerprint(&params.fingerprint) {
+                return error("fed_bad_call");
+            }
+            let store = Arc::clone(&hub.store);
+            let fingerprint = params.fingerprint.clone();
+            let current = run_blocking("remote pairing vault hold snapshot", move || {
+                let Some((key, _)) = store
+                    .roster_entries()?
+                    .into_iter()
+                    .find(|(key, _)| key.fingerprint() == fingerprint)
+                else {
+                    return Ok(None);
+                };
+                Ok::<_, cortexkit_store::StoreError>(
+                    store
+                        .remote_pair_vault_hold(key)?
+                        .map(|generation| (key, generation)),
+                )
+            })
+            .await;
+            let (key, generation) = match current {
+                Ok(Ok(Some(current))) => current,
+                Ok(Ok(None)) => return error("fed_not_allowed"),
+                _ => return error("fed_not_ready"),
+            };
+            let summary = format!(
+                "Allow the phone with key {} to use this computer's vault actions?",
+                &params.fingerprint[..8]
+            );
+            if !tokio::select! {
+                biased; () = &mut ended => false,
+                result = prompt(summary) => result.is_ok() || result.as_ref().err().is_some_and(crate::cpair_runtime::presence_unavailable_is_platform_absence),
+            } {
+                return error("fed_operator_confirmation_refused");
+            }
+            let store = Arc::clone(&hub.store);
+            match run_blocking("remote pairing vault hold clear", move || {
+                store.remote_pair_vault_hold_clear(key, generation)
+            })
+            .await
+            {
+                Ok(Ok(true)) => response(json!({})),
+                Ok(Ok(false)) => error("fed_not_allowed"),
+                _ => error("fed_not_ready"),
+            }
+        }
+        _ => error("fed_bad_call"),
+    }
+}
+
+#[cfg(test)]
+#[path = "remote_pairing_tests.rs"]
+mod tests;
