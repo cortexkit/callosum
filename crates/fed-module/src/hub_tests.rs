@@ -713,6 +713,20 @@ async fn hub_identity_read_uses_ckbus_contract_and_tolerates_absence() {
             .unwrap(),
         None
     );
+    // ckbus's real replies carry the `{"result": ...}` envelope its handler
+    // adds to every management answer.
+    assert_eq!(
+        crate::runtime::read_hub_identity(&CkbusFake(Ok(json!({"result": pin().to_wire()}))))
+            .await
+            .unwrap(),
+        Some(pin())
+    );
+    assert_eq!(
+        crate::runtime::read_hub_identity(&CkbusFake(Ok(json!({"result": {"hub": null}}))))
+            .await
+            .unwrap(),
+        None
+    );
     assert!(crate::runtime::read_hub_identity(&CkbusFake(
         Err("module or operation absent".into())
     ))

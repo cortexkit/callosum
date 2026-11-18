@@ -18,14 +18,23 @@ pub async fn read_hub_identity(
             Duration::from_secs(10),
         )
         .await?;
-    let value: Value =
-        serde_json::from_slice(&body).map_err(|_| "invalid ckbus hub identity reply")?;
+    let mut value: Value =
+        serde_json::from_slice(&body).map_err(|_| "ckbus hub identity reply is not JSON")?;
+    // ckbus answers management calls inside a `{"result": ...}` envelope; a
+    // bare body is accepted too.
+    if let Some(result) = value
+        .as_object_mut()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.remove("result"))
+    {
+        value = result;
+    }
     if value == json!({"hub": null}) {
         return Ok(None);
     }
     HubPin::from_wire(&value)
         .map(Some)
-        .ok_or_else(|| "invalid ckbus hub identity reply".into())
+        .ok_or_else(|| "ckbus hub identity reply is not {spki_sha256, leaf_port}".into())
 }
 
 pub(crate) async fn refresh_hub_identity(
@@ -75,7 +84,7 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
     let mut hub_updates = shared.store.management_signals.subscribe_hub();
     let mut previous_choice = None;
     let mut next_read = tokio::time::Instant::now();
-    let mut unavailable_logged = false;
+    let mut last_error: Option<String> = None;
     let mut catalog_changed = true;
     loop {
         // Mark revisions seen before reading: a commit racing the read must
@@ -103,9 +112,17 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
                 () = shared.shutdown.cancelled() => return,
                 read = refresh_hub_identity(&shared, client.as_ref()) => read,
             };
-            if read.is_err() && !unavailable_logged {
-                tracing::info!(target: "runtime", "ckbus hub identity is unavailable; keeping the last known pin, if any");
-                unavailable_logged = true;
+            // Log each new failure reason once, and the recovery, so a reply the
+            // reader can't decode is visible rather than a silent retry.
+            match read {
+                Err(error) if last_error.as_ref() != Some(&error) => {
+                    tracing::info!(target: "runtime", %error, "ckbus hub identity is unavailable; keeping the last known pin, if any");
+                    last_error = Some(error);
+                }
+                Ok(()) if last_error.take().is_some() => {
+                    tracing::info!(target: "runtime", "ckbus hub identity read succeeded");
+                }
+                _ => {}
             }
             next_read = tokio::time::Instant::now() + Duration::from_secs(60);
         }
