@@ -43,6 +43,13 @@ pub(crate) struct Control {
 }
 
 impl Control {
+    pub(crate) fn observe_driver<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        driver: &mut fed_core::session::SessionDriver<S>,
+    ) {
+        let ended = self.ended.clone();
+        driver.observe_retirement(move || ended.cancel());
+    }
     async fn send(&self, frame: Frame) -> bool {
         if self.ended.is_cancelled() {
             return false;
@@ -87,6 +94,7 @@ struct TargetWindow {
     state: Mutex<TargetState>,
     decision: tokio::sync::Notify,
     ending: std::sync::atomic::AtomicBool,
+    terminal_sent: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +131,29 @@ impl EndFailure {
 }
 
 impl TargetWindow {
+    async fn send_terminal(&self, outcome: wire::DoneOutcome, refusal: Option<RefusalCode>) {
+        use std::sync::atomic::Ordering;
+        if !self.opened.is_cancelled()
+            || self.control.ended.is_cancelled()
+            || self.terminal_sent.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Some(code) = refusal {
+            self.control
+                .send(Frame::WindowRefused {
+                    window: self.row.wire,
+                    code,
+                })
+                .await;
+        }
+        self.control
+            .send(Frame::Done {
+                window: self.row.wire,
+                outcome,
+            })
+            .await;
+    }
     fn admit_leg(self: &Arc<Self>, mode: wire::Mode) -> (Option<ceremony::LegGuard>, bool) {
         if self.cancel.is_cancelled()
             || self.control.ended.is_cancelled()
@@ -505,6 +536,7 @@ impl RemotePairHub {
             state: Mutex::default(),
             decision: tokio::sync::Notify::new(),
             ending: std::sync::atomic::AtomicBool::new(false),
+            terminal_sent: std::sync::atomic::AtomicBool::new(false),
         });
         let added = self.targets.lock().is_ok_and(|mut targets| {
             targets.insert(device, Arc::clone(&window));
@@ -557,47 +589,39 @@ impl RemotePairHub {
         window.cancel.cancel();
         let row = window.row.clone();
         let store = Arc::clone(&self.store);
-        let ended = run_blocking("remote pairing end", move || {
+        let outcome = run_blocking("remote pairing end", move || {
             // Fence the durable row before writing its terminal audit or
             // receipt. A slow or failed cleanup cannot restore authority.
             for retry in 0..3 {
                 match store.remote_pair_mark_dead(row.wire, failure.save_receipt) {
                     Ok(true) => break,
-                    Ok(false) => return false,
+                    Ok(false) => return store.remote_pair_was_granted(row.wire).map(|granted| {
+                        if granted { wire::DoneOutcome::Granted } else { wire::DoneOutcome::NotGranted }
+                    }),
                     Err(error) if retry == 2 => {
                         tracing::warn!(target: "runtime", "remote pairing window invalidation failed: {error}");
-                        return true;
+                        return Err(error);
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(25)),
                 }
             }
             for retry in 0..3 {
                 match store.remote_pair_end(&row, failure.cause, failure.save_receipt) {
-                    Ok(_) => return true,
+                    Ok(_) => return Ok(wire::DoneOutcome::NotGranted),
                     Err(error) if retry == 2 => tracing::warn!(target: "runtime", "remote pairing window cleanup failed: {error}"),
                     Err(_) => std::thread::sleep(Duration::from_millis(25)),
                 }
             }
-            true
-        }).await.unwrap_or(false);
+            Ok(wire::DoneOutcome::NotGranted)
+        }).await;
         self.remove_target(window);
-        if ended && window.opened.is_cancelled() {
-            if let Some(code) = failure.code {
-                window
-                    .control
-                    .send(Frame::WindowRefused {
-                        window: window.row.wire,
-                        code,
-                    })
-                    .await;
-            }
-            window
-                .control
-                .send(Frame::Done {
-                    window: window.row.wire,
-                    outcome: wire::DoneOutcome::NotGranted,
-                })
-                .await;
+        if let Ok(Ok(outcome)) = outcome {
+            let refusal = if outcome == wire::DoneOutcome::NotGranted {
+                failure.code
+            } else {
+                None
+            };
+            window.send_terminal(outcome, refusal).await;
         }
     }
 

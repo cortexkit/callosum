@@ -1213,6 +1213,7 @@ struct RestartedReservations {
 }
 
 struct AdmissionSession {
+    remote_pairing_ended: Option<CancellationToken>,
     handle: SessionHandle,
     generation: u64,
     authority: AuthoritySnapshot,

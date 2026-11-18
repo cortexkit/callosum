@@ -279,9 +279,30 @@ fn audit(
     refunded: bool,
     now: u64,
 ) -> rusqlite::Result<()> {
+    pair_audit(
+        tx,
+        (
+            window.device.key,
+            window.confirmer,
+            window.class.as_str(),
+            window.wire.id,
+        ),
+        outcome,
+        refunded,
+        now,
+    )
+}
+
+fn pair_audit(
+    tx: &rusqlite::Transaction<'_>,
+    (device, confirmer, class, id): (PublicKey, PublicKey, &str, wire::WindowId),
+    outcome: &str,
+    refunded: bool,
+    now: u64,
+) -> rusqlite::Result<()> {
     append_audit_rows_tx(tx, &[AuditEvent {
         ts_unix_ms: now,
-        peer_fingerprint: window.device.key.fingerprint(),
+        peer_fingerprint: device.fingerprint(),
         incarnation: String::new(),
         seq: 0,
         module: "callosum".into(),
@@ -290,9 +311,9 @@ fn audit(
         outcome: Some(outcome.into()),
         duration_ms: None,
         detail: Some(serde_json::json!({
-            "confirmer": window.confirmer.fingerprint(),
-            "class": window.class.as_str(),
-            "window_id": hex::encode(window.wire.id),
+            "confirmer": confirmer.fingerprint(),
+            "class": class,
+            "window_id": hex::encode(id),
             "hourly_refund": refunded.then_some("crossed_authenticated_legs_before_transcript"),
         }).to_string()),
     }])?;
@@ -316,12 +337,40 @@ fn receipt(
 }
 
 fn reap_dead(tx: &rusqlite::Transaction<'_>, now: u64, restarting: bool) -> rusqlite::Result<bool> {
-    tx.execute(
-        "DELETE FROM remote_pair_opens WHERE generation IN (
-            SELECT generation FROM remote_pair_windows
-            WHERE (?2 OR deadline_ms <= ?1) AND crossed = 1 AND transcript IS NULL)",
-        rusqlite::params![now, restarting],
+    let mut refunds = tx.prepare(
+        "SELECT window_id, generation, device, confirmer, class FROM remote_pair_windows
+        WHERE (?2 OR deadline_ms <= ?1) AND crossed = 1 AND transcript IS NULL ORDER BY generation",
     )?;
+    let refunds = refunds
+        .query_map(rusqlite::params![now, restarting], |row| {
+            let key = |column| {
+                PublicKey::from_hex(&row.get::<_, String>(column)?)
+                    .map_err(|_| rusqlite::Error::InvalidQuery)
+            };
+            Ok((
+                row.get::<_, wire::WindowId>(0)?,
+                row.get::<_, u64>(1)?,
+                key(2)?,
+                key(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, generation, device, confirmer, class) in refunds {
+        if tx.execute(
+            "DELETE FROM remote_pair_opens WHERE confirmer = ?1 AND generation = ?2",
+            rusqlite::params![confirmer.to_hex(), generation],
+        )? != 0
+        {
+            pair_audit(
+                tx,
+                (device, confirmer, &class, id),
+                RefusalCode::Expired.as_str(),
+                true,
+                now,
+            )?;
+        }
+    }
     tx.execute(
         "INSERT INTO remote_pair_receipts (device, window_id, generation, transcript, pairing_id, expires_ms)
          SELECT w.device, w.window_id, w.generation, w.transcript, NULL, ?3
@@ -338,6 +387,13 @@ fn reap_dead(tx: &rusqlite::Transaction<'_>, now: u64, restarting: bool) -> rusq
 }
 
 impl FedStore {
+    pub(crate) fn remote_pair_was_granted(&self, window: wire::Window) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_pair_receipts WHERE window_id = ?1 AND generation = ?2 AND pairing_id IS NOT NULL)
+                OR EXISTS(SELECT 1 FROM remote_pair_profile_commits WHERE window_id = ?1 AND generation = ?2)",
+            rusqlite::params![window.id, window.generation.get()], |row| row.get(0),
+        ))
+    }
     pub fn remote_pair_recover(&self) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             // No connection can still own a pre-restart window; the hourly

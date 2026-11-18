@@ -114,7 +114,7 @@ impl Rig {
             exchange_hello(&mut target, &mut ta, &tp),
             exchange_hello(&mut confirmer, &mut ca, &cp)
         );
-        let (target_driver, handle, target_events) =
+        let (mut target_driver, handle, target_events) =
             SessionDriver::new(target, ta, tn.unwrap(), tp);
         let (confirmer_driver, c_handle, events) =
             SessionDriver::new(confirmer, ca, cn.unwrap(), cp);
@@ -129,6 +129,7 @@ impl Rig {
             ambiguous_open: Arc::default(),
             last_opened: Arc::default(),
         };
+        control.observe_driver(&mut target_driver);
         Link {
             control,
             events,
@@ -141,7 +142,7 @@ impl Rig {
         }
     }
 
-    async fn opened(&self, link: &mut Link) -> DeviceLeg {
+    async fn open_window(&self, link: &mut Link) -> wire::Window {
         if !self
             .hub
             .controls
@@ -163,6 +164,11 @@ impl Rig {
         let FedHeader::RemotePairOpened(window) = link.next().await else {
             panic!("open must succeed");
         };
+        window
+    }
+
+    async fn opened(&self, link: &mut Link) -> DeviceLeg {
+        let window = self.open_window(link).await;
         let (mut server, mut client) = tokio::io::duplex(4096);
         let hub = Arc::clone(&self.hub);
         let own = Arc::clone(&self.fixture.local);
@@ -226,6 +232,15 @@ impl Rig {
 
 #[tokio::test]
 async fn remote_pair_rotation_while_grant_waits_for_the_sqlite_writer_cannot_commit() {
+    ended_session_cannot_grant(false).await;
+}
+
+#[tokio::test]
+async fn remote_pair_driver_eof_while_grant_waits_for_the_sqlite_writer_cannot_commit() {
+    ended_session_cannot_grant(true).await;
+}
+
+async fn ended_session_cannot_grant(eof: bool) {
     let rig = Rig::new();
     let mut link = rig.control().await;
     let mut device = rig.opened(&mut link).await;
@@ -246,10 +261,28 @@ async fn remote_pair_rotation_while_grant_waits_for_the_sqlite_writer_cannot_com
         .unwrap()
         .expect("grant must contend for the SQLite writer");
 
-    let successor = rig.control().await;
-    assert!(rig.hub.register(successor.control.clone()));
-    assert!(link.control.ended.is_cancelled());
-    timeout(WAIT, before_invalidate).await.unwrap().unwrap();
+    let _successor = if eof {
+        // Drop the actual transport without a bye. Observe the closing event
+        // without running owner cleanup, which could itself wait on SQLite.
+        link.tasks[1].abort();
+        assert!((&mut link.tasks[1]).await.unwrap_err().is_cancelled());
+        timeout(WAIT, async {
+            while !matches!(
+                link._target_events.recv().await.unwrap(),
+                SessionEvent::Closed(_)
+            ) {}
+        })
+        .await
+        .unwrap();
+        None
+    } else {
+        let successor = rig.control().await;
+        assert!(rig.hub.register(successor.control.clone()));
+        Some(successor)
+    };
+    if link.control.ended.is_cancelled() {
+        timeout(WAIT, before_invalidate).await.unwrap().unwrap();
+    }
     writer.execute_batch("ROLLBACK").unwrap();
     timeout(WAIT, before_settle).await.unwrap().unwrap();
     let granted_before_invalidation = rig
@@ -648,6 +681,278 @@ impl Drop for Link {
 struct DeviceLeg {
     client: DuplexStream,
     noise: NoiseSession,
+}
+
+#[tokio::test]
+async fn remote_pair_reap_racing_terminal_cleanup_sends_done() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    let live = rig.open_window(&mut link).await;
+    let window = rig.hub.target(rig.device.public()).unwrap();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    *rig.hub.before_invalidate.lock().unwrap() = Some((entered, release_rx));
+    let hub = Arc::clone(&rig.hub);
+    let end = tokio::spawn(async move {
+        hub.end_target(&window, RefusalCode::Expired.into()).await;
+    });
+    timeout(WAIT, entered_rx).await.unwrap().unwrap();
+    rig.db()
+        .execute(
+            "UPDATE remote_pair_windows SET deadline_ms = 0 WHERE window_id = ?1",
+            [live.id],
+        )
+        .unwrap();
+    // The startup sweep uses the same reaper as the opener.
+    rig.fixture.store.remote_pair_recover().unwrap();
+    release.send(()).unwrap();
+    end.await.unwrap();
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairRefused(wire::ControlRefusal::Window { window, code: RefusalCode::Expired }) if window == live)
+    );
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairDone { window, outcome: wire::DoneOutcome::NotGranted } if window == live)
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+#[tokio::test]
+async fn remote_pair_committed_grant_wins_while_profile_settlement_is_paused() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    let mut device = rig.opened(&mut link).await;
+    let attempt = rig.confirm(&mut link, &mut device).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (release, parked) = std::sync::mpsc::channel();
+    *rig.hub.before_profile_settle.lock().unwrap() = Some((entered, parked));
+    device.send(Frame::Match(true)).await;
+    timeout(WAIT, waiting).await.unwrap().unwrap();
+    assert!(rig
+        .fixture
+        .store
+        .remote_pair_was_granted(attempt.window)
+        .unwrap());
+    rig.hub
+        .control_frame(&link.control, Frame::Cancel(attempt.window))
+        .await;
+    tokio::time::pause();
+    let terminal = timeout(WAIT, link.next()).await;
+    tokio::time::resume();
+    release.send(()).unwrap();
+    assert!(
+        matches!(terminal, Ok(FedHeader::RemotePairDone { window, outcome: wire::DoneOutcome::Granted }) if window == attempt.window)
+    );
+    assert!(matches!(
+        device.next().await,
+        Frame::Result(wire::Outcome::Granted { .. })
+    ));
+    assert!(
+        timeout(Duration::from_millis(100), link.next())
+            .await
+            .is_err(),
+        "must not send another terminal"
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+struct ParkedNotice {
+    entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::config_consent::ModuleService for ParkedNotice {
+    async fn call(
+        &self,
+        method: &str,
+        _: serde_json::Value,
+        _: Duration,
+    ) -> Result<serde_json::Value, crate::config_consent::ServiceError> {
+        assert_eq!(method, "notice.post");
+        self.entered
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        self.release.notified().await;
+        Ok(serde_json::Value::Null)
+    }
+}
+
+#[tokio::test]
+async fn remote_pair_shutdown_drains_post_grant_notice() {
+    let rig = Rig::new();
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let notice = Arc::new(ParkedNotice {
+        entered: Mutex::new(Some(entered)),
+        release: tokio::sync::Notify::new(),
+    });
+    assert!(rig.hub.notices.set(notice.clone()).is_ok());
+    let mut link = rig.control().await;
+    let mut device = rig.opened(&mut link).await;
+    rig.confirm(&mut link, &mut device).await;
+    device.send(Frame::Match(true)).await;
+    timeout(WAIT, waiting).await.unwrap().unwrap();
+    assert!(matches!(
+        device.next().await,
+        Frame::Result(wire::Outcome::Granted { .. })
+    ));
+    assert!(matches!(
+        link.next().await,
+        FedHeader::RemotePairDone {
+            outcome: wire::DoneOutcome::Granted,
+            ..
+        }
+    ));
+    rig.shutdown.cancel();
+    assert!(
+        timeout(Duration::from_millis(100), rig.hub.drain(WAIT))
+            .await
+            .is_err(),
+        "only the notice should still hold drain open"
+    );
+    notice.release.notify_one();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+#[tokio::test]
+async fn remote_pair_typed_device_byes_refuse_after_code_on_direct() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    for code in [wire::ByeCode::Declined, wire::ByeCode::ClassNotAllowed] {
+        let mut device = rig.opened(&mut link).await;
+        device.send(Frame::Reveal([8; 32])).await;
+        let FedHeader::RemotePairCode { attempt, .. } = link.next().await else {
+            panic!("code missing");
+        };
+        device.send(Frame::Bye(code)).await;
+        expect_typed_done(&mut link, attempt.window, code).await;
+    }
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+#[tokio::test]
+async fn remote_pair_typed_device_bye_refuses_before_nonce_on_target_relay() {
+    use fed_core::pairing::remote_pairing_trial;
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    let window = rig.open_window(&mut link).await;
+    let target = rig.hub.target(rig.device.public()).unwrap();
+    let leg = rig
+        .hub
+        .admit_leg(&target, wire::Mode::TargetRelay)
+        .await
+        .unwrap();
+    let (mut server, mut client) = tokio::io::duplex(4096);
+    let responder = async {
+        let msg = read_handshake_record::<96>(&mut client).await.unwrap();
+        remote_pairing_trial(
+            &msg,
+            &rig.device,
+            wire::Purpose::Pair,
+            wire::Mode::TargetRelay,
+        )
+        .unwrap()
+        .unwrap()
+        .finish()
+        .unwrap()
+        .send_message2(&mut client)
+        .await
+        .unwrap()
+    };
+    let (server_noise, client_noise) = tokio::join!(
+        initiate_remote_pairing(
+            &mut server,
+            &rig.fixture.local,
+            rig.device.public(),
+            wire::Purpose::Pair,
+            wire::Mode::TargetRelay
+        ),
+        responder
+    );
+    let hub = Arc::clone(&rig.hub);
+    let ceremony = tokio::spawn(async move {
+        hub.run_ceremony(
+            server,
+            server_noise.unwrap(),
+            leg,
+            wire::Mode::TargetRelay,
+            target.deadline,
+        )
+        .await;
+    });
+    let mut device = DeviceLeg {
+        client,
+        noise: client_noise,
+    };
+    assert!(matches!(device.next().await, Frame::Window(_)));
+    device
+        .send(Frame::Bye(wire::ByeCode::ClassNotAllowed))
+        .await;
+    expect_typed_done(&mut link, window, wire::ByeCode::ClassNotAllowed).await;
+    timeout(WAIT, ceremony).await.unwrap().unwrap();
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+async fn expect_typed_done(link: &mut Link, expected: wire::Window, bye: wire::ByeCode) {
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairRefused(wire::ControlRefusal::Window { window, code }) if window == expected && code.as_str() == bye.as_str())
+    );
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairDone { window, outcome: wire::DoneOutcome::NotGranted } if window == expected)
+    );
+}
+
+#[tokio::test]
+async fn remote_pair_shutdown_interrupts_inbound_relay_establishment() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use fed_core::rdv::{DecimalString, PipeSide, RelayGrant};
+    let rig = Rig::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let origin = format!("ws://{}", listener.local_addr().unwrap());
+    let pipe = "01JTESTREAYZPJPE0000000000";
+    let ticket = crate::rdv_relay::RelayGrantTicket::received_now(
+        "test-account".into(),
+        origin.clone(),
+        true,
+        RelayGrant {
+            of_seq: None,
+            server_seq: DecimalString::from(1),
+            pipe_id: pipe.into(),
+            relay_url: format!("{origin}/v1/pipe/{pipe}"),
+            pipe_token: URL_SAFE_NO_PAD.encode(b"pipe token"),
+            side: PipeSide::B,
+            peer: rig.device.public().to_hex(),
+            issued_at_ms: DecimalString::from(fed_core::time::now_ms()),
+            expires_at_ms: DecimalString::from(fed_core::time::now_ms() + 60_000),
+        },
+    );
+    rig.hub.accept_relay(ticket, rig.device.public());
+    let (stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    let _silent_relay = timeout(WAIT, tokio_tungstenite::accept_async(stream))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rig
+        .hub
+        .relay_openers
+        .lock()
+        .unwrap()
+        .contains(&rig.device.public()));
+    rig.shutdown.cancel();
+    assert!(
+        rig.hub.drain(Duration::from_secs(1)).await,
+        "relay handshake must not wait for its ten-second hold"
+    );
+    assert!(rig.hub.relay_openers.lock().unwrap().is_empty());
 }
 
 impl DeviceLeg {

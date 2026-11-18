@@ -236,8 +236,11 @@ impl RemotePairHub {
                     .await?;
                 Some((stream, noise, slot))
             };
-            let admitted =
-                tokio::time::timeout(Duration::from_secs(wire::HOLD_S), establishment).await;
+            let admitted = tokio::select! {
+                biased;
+                () = config.shutdown.cancelled() => return,
+                result = tokio::time::timeout(Duration::from_secs(wire::HOLD_S), establishment) => result,
+            };
             drop((opener, permit));
             if let Ok(Some((stream, noise, slot))) = admitted {
                 hub.run_accepted(stream, noise, slot).await;
@@ -346,7 +349,7 @@ impl RemotePairHub {
         }
     }
 
-    async fn run_ceremony<S: AsyncRead + AsyncWrite + Unpin>(
+    pub(super) async fn run_ceremony<S: AsyncRead + AsyncWrite + Unpin>(
         self: &Arc<Self>,
         stream: S,
         noise: NoiseSession,
@@ -402,7 +405,7 @@ impl RemotePairHub {
                 tracing::info!(target: "runtime", "{title}");
                 if let Some(notices) = self.notices.get().cloned() {
                     let key = format!("remote-pair:{}", window.row.device.key.fingerprint());
-                    tokio::spawn(async move {
+                    if !self.spawn_tracked(async move {
                         let params = serde_json::json!({"title": title, "severity": "attention", "key": key});
                         if let Err(error) = notices
                             .call("notice.post", params, Duration::from_secs(5))
@@ -410,20 +413,16 @@ impl RemotePairHub {
                         {
                             tracing::warn!(target: "runtime", code = error.code.as_deref().unwrap_or("none"), "could not post remote pairing notice");
                         }
-                    });
+                    }) {
+                        tracing::info!(target: "runtime", "remote pairing notice skipped during shutdown");
+                    }
                 }
                 session
                     .send_result(wire::Outcome::Granted {
                         target_key: *config.keypair.public().as_bytes(),
                     })
                     .await;
-                window
-                    .control
-                    .send(Frame::Done {
-                        window: window.row.wire,
-                        outcome: wire::DoneOutcome::Granted,
-                    })
-                    .await;
+                window.send_terminal(wire::DoneOutcome::Granted, None).await;
             }
             Err(GrantFailure::Refused(failure)) => {
                 self.end_target(&window, failure).await;
@@ -528,6 +527,18 @@ struct Ceremony<'a, S> {
 
 type ExchangeResult = Result<(wire::Attempt, Option<AttestedKey>), EndFailure>;
 
+fn typed_refusal(frame: &wire::ReceivedFrame) -> Option<EndFailure> {
+    match frame {
+        wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::Declined)) => {
+            Some(RefusalCode::Declined.into())
+        }
+        wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::ClassNotAllowed)) => {
+            Some(RefusalCode::ClassNotAllowed.into())
+        }
+        _ => None,
+    }
+}
+
 enum GrantFailure {
     Refused(EndFailure),
     Unsettled,
@@ -601,15 +612,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             if self.mode == wire::Mode::TargetRelay {
                 return Some(Ok(None));
             }
-            match self.transport.next().await? {
+            let frame = self.transport.next().await?;
+            if let Some(refusal) = typed_refusal(&frame) {
+                return Some(Err(refusal));
+            }
+            match frame {
                 wire::ReceivedFrame::Frame(Frame::Commit(commit)) if !self.transport.pending() => {
                     Some(Ok(Some(commit)))
-                }
-                wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::ClassNotAllowed)) => {
-                    Some(Err(RefusalCode::ClassNotAllowed.into()))
-                }
-                wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::Declined)) => {
-                    Some(Err(RefusalCode::Declined.into()))
                 }
                 _ => None,
             }
@@ -632,8 +641,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             self.transport
                 .send(Frame::Nonce(nonce), window.deadline)
                 .await?;
-            let wire::ReceivedFrame::Frame(Frame::Reveal(nonce_i)) = self.transport.next().await?
-            else {
+            let frame = self.transport.next().await?;
+            if let Some(refusal) = typed_refusal(&frame) {
+                return Some(Err(refusal));
+            }
+            let wire::ReceivedFrame::Frame(Frame::Reveal(nonce_i)) = frame else {
                 return None;
             };
             if !exchange.verify_reveal(&commit, &nonce, &nonce_i) {
@@ -646,8 +658,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             self.transport
                 .send(Frame::Commit(commit), window.deadline)
                 .await?;
-            let wire::ReceivedFrame::Frame(Frame::Nonce(nonce_r)) = self.transport.next().await?
-            else {
+            let frame = self.transport.next().await?;
+            if let Some(refusal) = typed_refusal(&frame) {
+                return Some(Err(refusal));
+            }
+            let wire::ReceivedFrame::Frame(Frame::Nonce(nonce_r)) = frame else {
                 return None;
             };
             if nonce == nonce_r || self.transport.pending() {
@@ -698,7 +713,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             }
             tokio::select! {
                 biased;
-                frame = self.transport.next() => match frame? {
+                frame = self.transport.next() => {
+                    let frame = frame?;
+                    if let Some(refusal) = typed_refusal(&frame) { return Some(Err(refusal)); }
+                    match frame {
                     wire::ReceivedFrame::Frame(Frame::Match(answer)) if !matched && !self.transport.pending() => {
                         if !answer { return Some(Err(RefusalCode::Declined.into())); }
                         matched = true;
@@ -713,6 +731,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                     }
                     wire::ReceivedFrame::InvalidAttestation if !matched => {}
                     _ => return None,
+                    }
                 },
                 () = window.decision.notified() => {},
             }

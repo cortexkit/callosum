@@ -2113,7 +2113,6 @@ impl ConnectionManager {
                 .last_seen_observer_for_peer(peer.public_key, &peer.name),
         );
         let rotate = driver.rekey_trigger();
-        let driver_task = tokio::spawn(driver.run());
         let poisoned = self
             .runtime
             .shared
@@ -2124,14 +2123,40 @@ impl ConnectionManager {
             &peer.name,
             poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
         );
-        let Some((admission_generation, authority_generation, session_fence)) = self
+        let (admission_generation, authority_generation, session_fence) = self
             .link
             .admission
-            .bind_session(handle.clone(), &negotiated, poisoned)
-        else {
-            driver_task.abort();
-            return None;
-        };
+            .bind_session(handle.clone(), &negotiated, poisoned)?;
+        let remote_pairing = prepared
+            .remote_pairing_generation
+            .filter(|_| {
+                negotiated.peer_supports_remote_pairing()
+                    && self
+                        .link
+                        .admission
+                        .roster_entry()
+                        .and_then(|entry| entry.device_class)
+                        == Some(DeviceClass::Computer)
+            })
+            .map(|generation| {
+                let control = crate::remote_pair_runtime::Control {
+                    key: peer.public_key,
+                    name: peer.name.clone(),
+                    generation,
+                    session: handshake_hash,
+                    handle: handle.clone(),
+                    ended: session_fence.child_token(),
+                    unanswered_open: Arc::new(AtomicBool::new(false)),
+                    ambiguous_open: Arc::new(AtomicBool::new(false)),
+                    last_opened: Arc::new(AtomicU64::new(0)),
+                };
+                control.observe_driver(&mut driver);
+                self.link
+                    .admission
+                    .track_remote_pairing_end(admission_generation, &control.ended);
+                control
+            });
+        let driver_task = tokio::spawn(driver.run());
         let local_membership_generation = self.runtime.shared.local_membership.generation();
         let store = Arc::clone(&self.runtime.shared.store);
         let watermark_peer = peer_fp.clone();
@@ -2170,30 +2195,6 @@ impl ConnectionManager {
             rotate,
             prepared.own_record_generation,
         );
-        let remote_pairing = if negotiated.peer_supports_remote_pairing()
-            && self
-                .link
-                .admission
-                .roster_entry()
-                .and_then(|entry| entry.device_class)
-                == Some(DeviceClass::Computer)
-        {
-            prepared.remote_pairing_generation.map(|generation| {
-                crate::remote_pair_runtime::Control {
-                    key: peer.public_key,
-                    name: peer.name.clone(),
-                    generation,
-                    session: handshake_hash,
-                    handle: handle.clone(),
-                    ended: session_fence.child_token(),
-                    unanswered_open: Arc::new(AtomicBool::new(false)),
-                    ambiguous_open: Arc::new(AtomicBool::new(false)),
-                    last_opened: Arc::new(AtomicU64::new(0)),
-                }
-            })
-        } else {
-            None
-        };
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
             peer: Arc::clone(&self.runtime.peer),

@@ -1346,6 +1346,7 @@ impl PeerAdmission {
         let fence = CancellationToken::new();
         let authority = self.session_authority_snapshot(&state, generation);
         state.session = Some(AdmissionSession {
+            remote_pairing_ended: None,
             handle,
             generation,
             authority,
@@ -2833,6 +2834,7 @@ impl PeerAdmission {
 
     pub(super) fn set_rotating(&self, link: &PeerLinkHandle, capacity: usize) {
         let mut state = self.lock_state();
+        Self::retire_remote_pairing_locked(&state);
         link.enter_draining(capacity);
         state.rotating = true;
     }
@@ -3064,6 +3066,7 @@ impl PeerAdmission {
     /// Close only the mutation gate. The session remains alive so admitted
     /// serving dispatches can settle to terminals during the bounded drain.
     fn close_gate_locked(state: &mut PeerAdmissionState, reason: impl Into<GateCloseReason>) {
+        Self::retire_remote_pairing_locked(state);
         state.gate = MutationGateState::Closed(reason.into());
         let armed: Vec<(u64, u64)> = state
             .guards
@@ -3083,6 +3086,33 @@ impl PeerAdmission {
         }
         state.gate_generation = state.gate_generation.wrapping_add(1);
         state.demand_generation = state.demand_generation.wrapping_add(1);
+    }
+
+    fn retire_remote_pairing_locked(state: &PeerAdmissionState) {
+        if let Some(token) = state
+            .session
+            .as_ref()
+            .and_then(|session| session.remote_pairing_ended.as_ref())
+        {
+            token.cancel();
+        }
+    }
+
+    pub(super) fn track_remote_pairing_end(&self, generation: u64, ended: &CancellationToken) {
+        let _barrier = self.local_membership.admission_barrier();
+        let local_refused = !self.local_membership.gate().allows_new;
+        let mut state = self.lock_state();
+        if local_refused || state.membership_latched || state.rotating {
+            ended.cancel();
+        } else if let Some(session) = state
+            .session
+            .as_mut()
+            .filter(|session| session.generation == generation)
+        {
+            session.remote_pairing_ended = Some(ended.clone());
+        } else {
+            ended.cancel();
+        }
     }
 
     pub(super) fn close_locked(state: &mut PeerAdmissionState, reason: impl Into<GateCloseReason>) {

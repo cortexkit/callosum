@@ -241,6 +241,34 @@ fn remote_pair_expired_row_releases_slots_even_when_reaping_fails_then_retries()
 }
 
 #[test]
+fn remote_pair_reaped_crossing_audits_the_refund_atomically() {
+    let (fixture, confirmer, generation) = setup();
+    enable(&fixture, confirmer, generation);
+    let window = open(&fixture, confirmer, generation, 1).unwrap().wire;
+    fixture.store.remote_pair_mark_crossed(window).unwrap();
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    conn.execute("UPDATE remote_pair_windows SET deadline_ms = 0", [])
+        .unwrap();
+    open(&fixture, confirmer, generation, 2).unwrap();
+    let charge: u64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM remote_pair_opens WHERE generation = ?1",
+            [window.generation.get()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(charge, 0);
+    let detail: String = conn.query_row("SELECT detail FROM fed_audit WHERE tool = 'remote_pair' AND decision = 'fed_pairing_expired'", [], |row| row.get(0)).unwrap();
+    let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(
+        detail["hourly_refund"],
+        "crossed_authenticated_legs_before_transcript"
+    );
+    assert_eq!(detail["window_id"], hex::encode(window.id));
+    assert_eq!(detail["confirmer"], confirmer.fingerprint());
+}
+
+#[test]
 fn remote_pair_profile_recovers_before_after_and_without_a_durable_window() {
     for case in ["before_commit", "after_commit", "missing_window"] {
         let (fixture, confirmer, generation) = setup();

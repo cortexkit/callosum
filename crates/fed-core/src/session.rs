@@ -1280,6 +1280,7 @@ pub struct SessionDriver<S> {
     inbound_frame_seen: bool,
     /// Woken by a [`RekeyTrigger`] to start the rotation early.
     rekey_request: Arc<Notify>,
+    on_retiring: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// Starts a session's rotation (fed-wire §3.5) before its own message-count
@@ -1490,6 +1491,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_ready_sent: false,
                 inbound_frame_seen: false,
                 rekey_request: Arc::new(Notify::new()),
+                on_retiring: None,
             },
             SessionHandle {
                 peer_max_body_bytes,
@@ -1527,6 +1529,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     pub fn rekey_trigger(&self) -> RekeyTrigger {
         RekeyTrigger {
             signal: Arc::downgrade(&self.rekey_request),
+        }
+    }
+
+    /// Run once when the driver first closes or announces rotation, before
+    /// waiting to deliver events to the owner. The observer must be cheap,
+    /// non-blocking and lock-free: it may signal cancellation, but must not
+    /// do I/O or consult a store. A panic is contained and logged.
+    pub fn observe_retirement(&mut self, observer: impl FnOnce() + Send + 'static) {
+        self.on_retiring = Some(Box::new(observer));
+    }
+
+    fn notify_retiring(&mut self) {
+        if let Some(observer) = self.on_retiring.take() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(observer)).is_err() {
+                log::error!("session retirement observer panicked");
+            }
         }
     }
 
@@ -1608,6 +1626,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             macro_rules! close {
                 ($reason:expr) => {{
                     let reason = $reason;
+                    self.notify_retiring();
                     self.commands.close();
                     if closing.is_none() {
                         let bye = match &reason {
@@ -1882,6 +1901,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                     next_keepalive = Instant::now() + keepalive_every;
                     if !self.share_serving && !rekey_notified && self.noise.needs_rekey() {
+                        self.notify_retiring();
                         rekey_notified = true;
                         rekey_at = far_future();
                         staged_events.push_back(SessionEvent::RekeyDue {
@@ -1938,11 +1958,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                 },
                 () = sleep_until(rekey_at), if !self.share_serving && !rekey_notified => {
+                    self.notify_retiring();
                     rekey_notified = true;
                     rekey_at = far_future();
                     staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                 },
                 () = rekey_request.notified(), if !self.share_serving && !rekey_notified && closing.is_none() => {
+                    self.notify_retiring();
                     rekey_notified = true;
                     rekey_at = far_future();
                     staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
@@ -2086,6 +2108,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 },
             }
         };
+        self.notify_retiring();
         #[cfg(test)]
         if let Some(observer) = &self.liveness_observer {
             *observer.lock().unwrap() = (stale_at, episode.is_some());
