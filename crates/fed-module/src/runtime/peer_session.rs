@@ -630,9 +630,12 @@ impl PeerSession {
     ) -> CloseReason {
         let _remote_pairing = self.remote_pairing.as_ref().and_then(|control| {
             let hub = self.shared.remote_pairing.get()?;
-            hub.register(control.clone());
-            Some(control.ended.clone().drop_guard())
+            hub.register(control.clone())
+                .then(|| control.ended.clone().drop_guard())
         });
+        if _remote_pairing.is_none() {
+            self.remote_pairing = None;
+        }
         let _origin_subscriptions = origin_subscriptions::SessionRegistration::new(
             &self.link.session,
             self.admission_generation,
@@ -648,6 +651,11 @@ impl PeerSession {
         }
         let startup_barrier = self.startup_barrier.take();
         let mut catalog_rx = self.shared.catalog_tx.subscribe();
+        let mut remote_pairing_rx = self
+            .shared
+            .store
+            .management_signals
+            .subscribe_remote_pairing();
         let peer = self.peer();
         let fingerprint = peer.public_key.fingerprint();
         let mut close_reason: CloseReason;
@@ -824,6 +832,9 @@ impl PeerSession {
                         close_reason = reason;
                         break;
                     }
+                }
+                Ok(()) = remote_pairing_rx.changed() => {
+                    self.link.admission.catalog_authority_changed.notify_waiters();
                 }
                 () = &mut authority_changed => {
                     authority_changed.set(self.link.admission.catalog_authority_changed.notified());

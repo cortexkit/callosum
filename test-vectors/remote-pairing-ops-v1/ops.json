@@ -157,6 +157,7 @@
       "request": {
         "method": "callosum.vault_hold_clear",
         "params": {
+          "clear": true,
           "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
         }
       }
@@ -167,6 +168,37 @@
         "error": {
           "code": "fed_not_allowed",
           "message": "the phone does not have a vault hold for its current pairing"
+        }
+      },
+      "request": {
+        "method": "callosum.vault_hold_clear",
+        "params": {
+          "clear": true,
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.vault_hold_clear",
+        "params": {
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "error": {
+          "code": "fed_bad_request",
+          "message": "invalid remote pairing parameters"
         }
       },
       "request": {

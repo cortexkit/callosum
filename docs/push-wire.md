@@ -1995,7 +1995,8 @@ start the new device's side of the ceremony.
   and, at the hourly limit, `retry_after_s`. A terminal state ends the watch.
 - `callosum.remote_pairing_confirm {attempt_id, decision}` takes `confirm` or
   `decline`. Confirm raises the local enrollment prompt; typed confirmation
-  is used only on a platform without that prompt. Cancellation, timeout or
+  uses the explicit `decision: "confirm"` only when the daemon reports that
+  the platform does not support the prompt. Cancellation, timeout or
   loss of the prompt declines. An obsolete attempt id gives
   `fed_pairing_expired`. An accepted answer replies `{}`.
 - `callosum.remote_pairing_cancel {attempt_id}` cancels the named current
@@ -2003,12 +2004,16 @@ start the new device's side of the ceremony.
 - `callosum.remote_pairing_permission_set {fingerprint, phone, app}` sets T's
   permission for the paired computer. Both switches are booleans. Enabling
   either requires local enrollment confirmation; disabling alone does not.
+  On a platform without the prompt, the explicit `true` enabling a previously
+  off class is the typed confirmation.
   Success replies `{}`. The permission defaults off and does not survive a
   re-pair. `callosum.pairing_computer_confirm` can also opt in locally with
   the optional `allow_remote_pairing: true`, granting both classes at pairing.
-- `callosum.vault_hold_clear {fingerprint}` requires enrollment confirmation
-  on T, then clears the named phone's hold and replies `{}`. A phone paired
-  remotely starts held; a QR-paired phone does not. While held, the vault
+- `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
+  enrollment confirmation on the target computer, then clears the named
+  phone's hold and replies `{}`. If the target reports the platform does not
+  support the prompt, `clear: true` is the typed confirmation. A remotely
+  paired phone starts held; a QR-paired phone does not. While held, the vault
   actions are omitted from its catalog and refuse with `fed_not_exposed`.
 
 T chooses the initial exposure profile from `remote_pairing.profiles.phone`

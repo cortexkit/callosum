@@ -151,6 +151,8 @@ impl FedStore {
             store,
             management_signals: crate::management_watch::Signals::default(),
             remote_vault_fence: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            remote_pair_grant_busy: std::sync::Mutex::default(),
             read_summaries: std::sync::OnceLock::new(),
             share: ShareStoreState::default(),
             data_dir,
@@ -404,6 +406,8 @@ where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 {
     store.store.with_conn(|conn| {
+        #[cfg(test)]
+        let _busy_probe = super::remote_pair::watch_grant_busy(conn)?;
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let value = f(&transaction)?;
@@ -499,6 +503,8 @@ where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<(T, bool)>,
 {
     store.store.with_conn(|conn| {
+        #[cfg(test)]
+        let _busy_probe = super::remote_pair::watch_grant_busy(conn)?;
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let (value, commit) = f(&transaction)?;

@@ -2410,6 +2410,7 @@ source_files!(
         "runtime/origin_subscriptions.rs",
     ],
     tests: [
+        "runtime/remote_pair/tests.rs",
         "runtime/away_tests.rs",
         "runtime/remote_providers_tests.rs",
         "runtime/federated_tests.rs",

@@ -342,9 +342,9 @@ pub(crate) async fn connect_relay_granted(
                     .await
                     .map_err(|_| RelayDialError::Noise("handshake timed out".into()))??;
                     if let Some(slot) = verified.1 {
-                        let hub = Arc::clone(hub);
-                        tokio::spawn(async move {
-                            hub.run_accepted(carrier, verified.0, slot).await;
+                        let worker = Arc::clone(hub);
+                        hub.spawn_tracked(async move {
+                            worker.run_accepted(carrier, verified.0, slot).await;
                         });
                         return Ok(None);
                     }

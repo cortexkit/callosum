@@ -71,14 +71,27 @@ impl Confirmer {
     }
 
     pub(crate) async fn control_frame(&self, control: &Control, frame: Frame) {
+        if control.ambiguous_open.load(Ordering::Acquire) {
+            return;
+        }
+        let expired = self.current.lock().ok().and_then(|current| {
+            current
+                .as_ref()
+                .filter(|attempt| {
+                    !attempt.finished
+                        && attempt.matches(control)
+                        && Instant::now() >= attempt.deadline
+                })
+                .map(|attempt| attempt.id.clone())
+        });
+        if let Some(id) = expired {
+            return self.expire(&id).await;
+        }
         if let Frame::Opened(window) = &frame {
             let generation = window.generation.get();
             if control.last_opened.fetch_max(generation, Ordering::AcqRel) >= generation {
                 return;
             }
-        }
-        if matches!(frame, Frame::Opened(_) | Frame::OpenRefused(_)) {
-            control.unanswered_open.store(false, Ordering::Release);
         }
         let cancel = {
             let Ok(mut current) = self.current.lock() else {
@@ -90,8 +103,12 @@ impl Confirmer {
             else {
                 return;
             };
+            if Instant::now() >= attempt.deadline {
+                return;
+            }
             match frame {
                 Frame::Opened(window) if attempt.window.is_none() => {
+                    control.unanswered_open.store(false, Ordering::Release);
                     attempt.window = Some(window);
                     if attempt.cancelled {
                         Some(window)
@@ -101,6 +118,7 @@ impl Confirmer {
                     }
                 }
                 Frame::OpenRefused(refusal) if attempt.window.is_none() => {
+                    control.unanswered_open.store(false, Ordering::Release);
                     if attempt.cancelled {
                         self.finish(attempt, "expired", Some(RefusalCode::Expired));
                     } else {
@@ -248,15 +266,30 @@ impl Confirmer {
     }
 
     async fn expire(&self, id: &str) {
-        if let Ok(mut current) = self.current.lock() {
-            if let Some(outgoing) = current.as_mut().filter(|outgoing| {
-                outgoing.id == id && !outgoing.finished && outgoing.window.is_none()
-            }) {
-                self.finish(outgoing, "expired", Some(RefusalCode::Expired));
+        let (control, window) = {
+            let Ok(mut current) = self.current.lock() else {
                 return;
+            };
+            let Some(outgoing) = current
+                .as_mut()
+                .filter(|outgoing| outgoing.id == id && !outgoing.finished)
+            else {
+                return;
+            };
+            if outgoing.window.is_none() {
+                // An open refusal carries no window id. Do not let a late
+                // response answer another open on this session.
+                outgoing
+                    .target
+                    .ambiguous_open
+                    .store(true, Ordering::Release);
             }
+            self.finish(outgoing, "expired", Some(RefusalCode::Expired));
+            (outgoing.target.clone(), outgoing.window)
+        };
+        if let Some(window) = window {
+            control.send(Frame::Cancel(window)).await;
         }
-        let _ = self.cancel(id).await;
     }
 }
 
@@ -327,7 +360,9 @@ impl RemotePairHub {
             if current.as_ref().is_some_and(|attempt| !attempt.finished) {
                 return Err("fed_pairing_busy");
             }
-            if control.unanswered_open.swap(true, Ordering::AcqRel) {
+            if control.ambiguous_open.load(Ordering::Acquire)
+                || control.unanswered_open.swap(true, Ordering::AcqRel)
+            {
                 return Err("fed_pairing_busy");
             }
             let attempt = Outgoing {
@@ -364,12 +399,15 @@ impl RemotePairHub {
         let hub = Arc::clone(self);
         let expires = id.clone();
         let session_ended = control.ended.clone();
-        tokio::spawn(async move {
+        if !self.spawn_tracked(async move {
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => hub.confirmer.expire(&expires).await,
                 () = session_ended.cancelled() => {}
             }
-        });
+        }) {
+            self.confirmer.expire(&id).await;
+            return Err("fed_not_ready");
+        }
         Ok(id)
     }
 }

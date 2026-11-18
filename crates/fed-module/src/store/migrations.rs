@@ -1484,11 +1484,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 opened_ms INTEGER NOT NULL,
                 deadline_ms INTEGER NOT NULL,
                 owner TEXT NULL,
+                dead INTEGER NOT NULL DEFAULT 0 CHECK (dead IN (0, 1)),
+                terminal_receipt INTEGER NOT NULL DEFAULT 1 CHECK (terminal_receipt IN (0, 1)),
+                crossed INTEGER NOT NULL DEFAULT 0 CHECK (crossed IN (0, 1)),
                 transcript BLOB NULL CHECK (transcript IS NULL OR length(transcript) = 32),
                 consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0, 1))
             );
-            CREATE UNIQUE INDEX remote_pair_window_confirmer ON remote_pair_windows(confirmer);
-            CREATE UNIQUE INDEX remote_pair_window_device ON remote_pair_windows(device);
+            CREATE UNIQUE INDEX remote_pair_window_confirmer ON remote_pair_windows(confirmer) WHERE dead = 0;
+            CREATE UNIQUE INDEX remote_pair_window_device ON remote_pair_windows(device) WHERE dead = 0;
             CREATE TABLE remote_pair_opens (
                 confirmer TEXT NOT NULL,
                 generation INTEGER NOT NULL,
@@ -1506,6 +1509,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 PRIMARY KEY (device, window_id, generation)
             );
             CREATE INDEX remote_pair_receipts_age ON remote_pair_receipts(expires_ms);
+            CREATE TABLE remote_pair_profile_commits (
+                window_id BLOB NOT NULL CHECK (length(window_id) = 16),
+                generation INTEGER NOT NULL,
+                device TEXT NOT NULL,
+                pairing_generation INTEGER NOT NULL,
+                profile TEXT NOT NULL,
+                PRIMARY KEY (window_id, generation)
+            );
             CREATE TABLE remote_pair_permissions (
                 peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
                 pairing_generation INTEGER NOT NULL,
@@ -1529,14 +1540,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 DELETE FROM remote_pair_permissions WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
                 DELETE FROM remote_pair_grants WHERE peer_pubkey_hex = OLD.peer_pubkey_hex
                     AND NEW.ceremony_counter != OLD.ceremony_counter;
+                DELETE FROM remote_pair_profile_commits WHERE device = OLD.peer_pubkey_hex;
                 DELETE FROM remote_pair_receipts WHERE device = OLD.peer_pubkey_hex;
             END;
             CREATE TRIGGER remote_pair_roster_delete AFTER DELETE ON roster BEGIN
                 DELETE FROM remote_pair_permissions WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
                 DELETE FROM remote_pair_grants WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+                DELETE FROM remote_pair_profile_commits WHERE device = OLD.peer_pubkey_hex;
                 DELETE FROM remote_pair_receipts WHERE device = OLD.peer_pubkey_hex;
             END;
             CREATE TRIGGER remote_pair_tombstone AFTER INSERT ON rdv_tombstones BEGIN
+                DELETE FROM remote_pair_profile_commits WHERE device = NEW.x25519_pubkey_hex;
                 DELETE FROM remote_pair_receipts WHERE device = NEW.x25519_pubkey_hex;
             END;
         ",

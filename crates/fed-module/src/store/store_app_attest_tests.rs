@@ -60,6 +60,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
               DROP TABLE remote_pair_windows;
               DROP TABLE remote_pair_opens;
               DROP TABLE remote_pair_receipts;
+              DROP TABLE remote_pair_profile_commits;
               ALTER TABLE rdv_registry_platform DROP COLUMN enrollment_id;
               ALTER TABLE rdv_registry_platform DROP COLUMN supersession_generation;
               ALTER TABLE rdv_registry_platform DROP COLUMN capabilities;

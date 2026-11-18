@@ -799,6 +799,21 @@ async fn run_module(
         _ = &mut connection_end => return Ok(Stop::Closed),
     });
     let keypair = secrets.keypair();
+    let profile_raw =
+        if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+            let (path, db, store) = (
+                PathBuf::from(&profile_path),
+                PathBuf::from(path),
+                Arc::clone(&store),
+            );
+            run_blocking("remote pairing profile recovery", move || {
+                fed_module::remote_pair_runtime::recover_profile(&store, &path, &db)
+            })
+            .await
+            .map_err(|error| error.to_string())??
+        } else {
+            profile_raw
+        };
     *handler_state
         .device_keypair
         .lock()
@@ -1218,6 +1233,13 @@ async fn run_module(
             rendezvous_runtime.await_peer_shutdown(SERVE_SHUTDOWN_TIMEOUT),
             await_advertiser_shutdown(advertiser_task),
             drain_cpair,
+            async {
+                if let Some(remote_pairing) = shared.remote_pairing.get() {
+                    if !remote_pairing.drain(SERVE_SHUTDOWN_TIMEOUT).await {
+                        tracing::warn!(target: "callosum", "remote pairing tasks did not end within the shutdown budget; pending entries will recover at startup");
+                    }
+                }
+            },
         );
         shared.store.flush_read_summaries().await;
     })

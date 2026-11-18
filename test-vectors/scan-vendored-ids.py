@@ -155,12 +155,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/remote-pairing-ops-v1/README.md",
     },
     "test-vectors/remote-pairing-ops-v1/SHA256SUMS": {
-        "sha256": "60fb22ea15a0ed03f55b19f49600338cf267b622eb2d4bad3e820e3c768375b8",
+        "sha256": "a4342b6e126a56246f3b607d7eb7b5b8dc4fc2112e4bae84f15fc7f39cb449b2",
         "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-ops-v1/SHA256SUMS",
     },
     "test-vectors/remote-pairing-ops-v1/ops.json": {
-        "sha256": "9093cf55613e2e14eb67de76f6b08163ba8fe8ef2bb80517b40221432d5a6da3",
+        "sha256": "3f1bbdbe1659037936adf19e14a529069a0a429957f8da22568b9eb3bb110c1e",
         "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-ops-v1/ops.json",
     },

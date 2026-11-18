@@ -216,7 +216,7 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
         call(
             &t_client,
             VAULT_HOLD_CLEAR_OPERATION,
-            json!({"fingerprint":d.public().fingerprint()})
+            json!({"fingerprint":d.public().fingerprint(),"clear":true})
         )
         .await
         .unwrap(),

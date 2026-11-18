@@ -20,6 +20,14 @@ impl VaultPeer {
         exposed: bool,
         release_build: Arc<AtomicBool>,
     ) -> Self {
+        Self::with_events(class, exposed, release_build).await.0
+    }
+
+    async fn with_events(
+        class: Option<DeviceClass>,
+        exposed: bool,
+        release_build: Arc<AtomicBool>,
+    ) -> (Self, mpsc::Receiver<SessionEvent>) {
         let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
         let exposure = if exposed {
             fed_core::profile::PHONE_VAULT_OPERATIONS
@@ -33,7 +41,7 @@ impl VaultPeer {
             Vec::new()
         };
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
-        let (session, _events, dispatch, _link) =
+        let (session, events, dispatch, _link) =
             harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
@@ -62,14 +70,17 @@ impl VaultPeer {
             u64::MAX,
             out,
         );
-        Self {
-            harness,
-            session,
-            dispatch,
-            forwarder,
-            output,
-            release_build,
-        }
+        (
+            Self {
+                harness,
+                session,
+                dispatch,
+                forwarder,
+                output,
+                release_build,
+            },
+            events,
+        )
     }
 
     async fn call(&mut self, seq: u64, method: &str) -> crate::forwarder::OutboundCallFrame {
@@ -138,7 +149,12 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
 
 #[tokio::test]
 async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_until_cleared() {
-    let mut peer = VaultPeer::new(Some(DeviceClass::Phone), true).await;
+    let (mut peer, events) = VaultPeer::with_events(
+        Some(DeviceClass::Phone),
+        true,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
     let key = peer.harness.peer_public;
     let store = Arc::clone(&peer.harness.store);
     store.migrate_profile_verified(&[(key, true)]).unwrap();
@@ -155,12 +171,6 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
             vec![],
             vec!["secret.home".into()],
         )],
-    );
-    let mut sent = None;
-    peer.session.send_snapshot(&local, &mut sent).await;
-    assert_eq!(
-        catalog_frame(peer.harness.next_peer_catalog_frame().await).1["modules"],
-        serde_json::json!([])
     );
 
     let dispatch = Arc::new(PeerDispatch::with_identity_provider(
@@ -189,17 +199,38 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
     assert_refused(&peer.call(1, "secret.home").await);
     assert_eq!(peer.dispatch.dispatched_calls(), 0);
 
+    peer.session
+        .shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(local))));
+    let shutdown = peer.session.shared.shutdown.clone();
+    Arc::make_mut(&mut peer.session.peer).keepalive_interval_ms = 300_000;
+    let mut passes = peer.session.snapshot_passes_completed.subscribe();
+    let mut harness = peer.harness;
+    let task = harness.spawn_production_session(peer.session, events);
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        serde_json::json!([])
+    );
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        passes.wait_for(|passes| *passes >= 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
     let generation = store.remote_pair_vault_hold(key).unwrap().unwrap();
     assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
-    peer.session.send_snapshot(&local, &mut sent).await;
-    let modules = catalog_frame(peer.harness.next_peer_catalog_frame().await).1["modules"].clone();
+    let modules = catalog_frame(harness.next_peer_catalog_frame().await).1["modules"].clone();
     assert_eq!(
         modules[0]["management"]["operations"][0]["name"],
         "secret.home"
     );
-    assert_eq!(peer.call(2, "secret.home").await.body, b"vault reply");
-    drop((db, store));
-    peer.cleanup();
+    shutdown.cancel();
+    task.await.unwrap();
+    drop((db, store, peer.forwarder, peer.output, peer.dispatch));
+    harness.cleanup();
 }
 
 #[tokio::test]

@@ -48,8 +48,13 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
         ),
         (
             VAULT_HOLD_CLEAR_OPERATION,
-            json!({"fingerprint":peer}),
+            json!({"fingerprint":peer,"clear":true}),
             "fed_not_allowed",
+        ),
+        (
+            VAULT_HOLD_CLEAR_OPERATION,
+            json!({"fingerprint":peer}),
+            "fed_bad_request",
         ),
         (REMOTE_PAIRING_CANDIDATES_READ_OPERATION, json!({}), ""),
         (REMOTE_PAIRING_WATCH_OPERATION, json!({}), ""),
@@ -105,4 +110,102 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
     }
     let committed = std::fs::read("../../test-vectors/remote-pairing-ops-v1/ops.json").unwrap();
     assert_eq!(committed, bytes);
+}
+
+#[tokio::test]
+async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explicit_affirmation() {
+    use fed_core::identity::DeviceKeypair;
+    let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+    let hub = RemotePairHub::new(Arc::clone(&fixture.store));
+    let computer = DeviceKeypair::generate().unwrap().public();
+    let phone = fixture.phone;
+    fixture
+        .store
+        .migrate_profile_verified(&[(computer, true), (phone, true)])
+        .unwrap();
+    for (key, class) in [(computer, "computer"), (phone, "phone")] {
+        let version = fixture
+            .store
+            .roster_entry(key)
+            .unwrap()
+            .unwrap()
+            .roster_version;
+        crate::store::roster_cli_set_class(&fixture.path, key, version, None, class).unwrap();
+    }
+    let db = rusqlite::Connection::open(&fixture.path).unwrap();
+    db.execute("INSERT INTO remote_pair_grants SELECT peer_pubkey_hex, ceremony_counter, ?2, 1 FROM roster WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![phone.to_hex(), computer.to_hex()]).unwrap();
+    let phone_fp = phone.fingerprint();
+    let requests = [
+        json!({"method":REMOTE_PAIRING_PERMISSION_SET_OPERATION,"params":{"fingerprint":computer.fingerprint(),"phone":true,"app":false}}),
+        json!({"method":VAULT_HOLD_CLEAR_OPERATION,"params":{"fingerprint":phone_fp,"clear":true}}),
+    ];
+    for invalid in [
+        json!({"fingerprint":phone_fp}),
+        json!({"fingerprint":phone_fp,"clear":false}),
+        json!({"fingerprint":phone_fp,"clear":true,"other":true}),
+    ] {
+        let outcome = serve(
+            Some(&hub),
+            Some(&Principal::Direct),
+            &json!({"method":VAULT_HOLD_CLEAR_OPERATION,"params":invalid}),
+            |_| async { panic!("missing explicit answer must not prompt") },
+            |_| ready(true),
+            pending(),
+        )
+        .await;
+        assert!(matches!(outcome, HandlerOutcome::Error { code, .. } if code == "fed_bad_request"));
+    }
+    let mut notifications = fixture.store.management_signals.subscribe_remote_pairing();
+    for request in requests {
+        for error in [
+            OperatorConfirmError::Declined,
+            OperatorConfirmError::PresenceUnavailable,
+            OperatorConfirmError::OperationInvalid,
+            OperatorConfirmError::Backoff {
+                retry_after_ms: Some(31),
+            },
+        ] {
+            let outcome = serve(
+                Some(&hub),
+                Some(&Principal::Direct),
+                &request,
+                |_| ready(Err(error)),
+                |_| ready(true),
+                pending(),
+            )
+            .await;
+            assert!(
+                matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_operator_confirmation_refused")
+                    || matches!(&outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. } if code == "fed_operator_confirmation_backoff" && detail["retry_after_ms"] == 31)
+            );
+            assert!(!notifications.has_changed().unwrap());
+        }
+        let outcome = serve(
+            Some(&hub),
+            Some(&Principal::Direct),
+            &request,
+            |_| ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform)),
+            |_| ready(true),
+            pending(),
+        )
+        .await;
+        assert!(matches!(outcome, HandlerOutcome::Response(_)));
+        assert!(notifications.has_changed().unwrap());
+        notifications.borrow_and_update();
+    }
+    assert!(
+        fixture
+            .store
+            .remote_pair_permission(computer)
+            .unwrap()
+            .unwrap()
+            .1
+            .phone
+    );
+    assert!(fixture
+        .store
+        .remote_pair_vault_hold(phone)
+        .unwrap()
+        .is_none());
 }

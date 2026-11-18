@@ -2187,6 +2187,7 @@ impl ConnectionManager {
                     handle: handle.clone(),
                     ended: session_fence.child_token(),
                     unanswered_open: Arc::new(AtomicBool::new(false)),
+                    ambiguous_open: Arc::new(AtomicBool::new(false)),
                     last_opened: Arc::new(AtomicU64::new(0)),
                 }
             })

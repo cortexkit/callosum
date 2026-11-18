@@ -246,9 +246,10 @@ pub(super) async fn run_listener_with_pairing_limits(
                     if let Some(accepted) = session.remote_pairing {
                         drop(_permit);
                         drop(source_slot);
-                        remote_pairing
-                            .run_accepted(stream, session.noise, accepted)
-                            .await;
+                        let hub = Arc::clone(&remote_pairing);
+                        remote_pairing.spawn_tracked(async move {
+                            hub.run_accepted(stream, session.noise, accepted).await;
+                        });
                     } else if let Some(accepted) = session.cpair {
                         // Tracked by the hub, so shutdown drains it; the
                         // session itself watches its window's cancellation.

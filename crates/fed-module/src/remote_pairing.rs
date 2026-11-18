@@ -77,6 +77,7 @@ struct Permission {
 #[serde(deny_unknown_fields)]
 struct Clear {
     fingerprint: String,
+    clear: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +94,7 @@ fn opened(attempt_id: String) -> HandlerOutcome {
 fn error(code: &str) -> HandlerOutcome {
     let message = match code {
         "fed_not_authorized" => "remote pairing operations require a direct caller",
-        "fed_bad_call" => "invalid remote pairing parameters",
+        "fed_bad_call" | "fed_bad_request" => "invalid remote pairing parameters",
         "fed_not_ready" => "remote pairing is not ready",
         "fed_pairing_expired" => "the selected pairing attempt is no longer current",
         "fed_pairing_not_pending" => "the attempt is not waiting for an operator answer",
@@ -115,6 +116,24 @@ fn error(code: &str) -> HandlerOutcome {
     HandlerOutcome::Error {
         code: code.into(),
         message: message.into(),
+    }
+}
+
+fn operator_refusal(refusal: OperatorConfirmError) -> HandlerOutcome {
+    let code = "fed_operator_confirmation_backoff".to_owned();
+    let message = "operator confirmation is backed off; remote pairing unchanged".to_owned();
+    match refusal {
+        OperatorConfirmError::Backoff {
+            retry_after_ms: Some(ms),
+        } => HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail: json!({"retry_after_ms": ms}),
+        },
+        OperatorConfirmError::Backoff {
+            retry_after_ms: None,
+        } => HandlerOutcome::Error { code, message },
+        _ => error("fed_operator_confirmation_refused"),
     }
 }
 
@@ -154,7 +173,7 @@ pub async fn handle(
     .await
 }
 
-async fn serve<F, Fut, E, EF>(
+pub(crate) async fn serve<F, Fut, E, EF>(
     hub: Option<&Arc<RemotePairHub>>,
     caller: Option<&Principal>,
     value: &Value,
@@ -216,14 +235,17 @@ where
                 Ok(answer) => answer,
                 Err(code) => return error(code),
             };
-            let approved = requested == Decision::Decline
-                || tokio::select! {
+            let approved = if requested == Decision::Decline {
+                Ok(())
+            } else {
+                crate::sharing::direct_confirmation(tokio::select! {
                     biased;
-                    () = &mut ended => false,
-                    () = answer.ended.cancelled() => false,
-                    result = prompt(answer.summary) => result.is_ok() || result.as_ref().err().is_some_and(crate::cpair_runtime::presence_unavailable_is_platform_absence),
-                };
-            let decision = if approved {
+                    () = &mut ended => Err(OperatorConfirmError::OperationInvalid),
+                    () = answer.ended.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+                    result = prompt(answer.summary) => result,
+                })
+            };
+            let decision = if approved.is_ok() {
                 requested
             } else {
                 Decision::Decline
@@ -232,8 +254,8 @@ where
                 .confirmer
                 .send_answer(hub, &params.attempt_id, decision)
                 .await;
-            if !approved {
-                return error("fed_operator_confirmation_refused");
+            if let Err(refusal) = approved {
+                return operator_refusal(refusal);
             }
             match sent {
                 Ok(()) => response(json!({})),
@@ -345,11 +367,12 @@ where
                         _ => "desktops",
                     }
                 );
-                if !tokio::select! {
-                    biased; () = &mut ended => false,
-                    result = prompt(summary) => result.is_ok() || result.as_ref().err().is_some_and(crate::cpair_runtime::presence_unavailable_is_platform_absence),
-                } {
-                    return error("fed_operator_confirmation_refused");
+                let answer = crate::sharing::direct_confirmation(tokio::select! {
+                    biased; () = &mut ended => Err(OperatorConfirmError::OperationInvalid),
+                    result = prompt(summary) => result,
+                });
+                if let Err(refusal) = answer {
+                    return operator_refusal(refusal);
                 }
             }
             let store = Arc::clone(&hub.store);
@@ -364,10 +387,10 @@ where
             }
         }
         VAULT_HOLD_CLEAR_OPERATION => {
-            let params = read!(Clear);
-            if !fingerprint(&params.fingerprint) {
-                return error("fed_bad_call");
-            }
+            let params = match params::<Clear>(value) {
+                Ok(params) if params.clear && fingerprint(&params.fingerprint) => params,
+                _ => return error("fed_bad_request"),
+            };
             let store = Arc::clone(&hub.store);
             let fingerprint = params.fingerprint.clone();
             let current = run_blocking("remote pairing vault hold snapshot", move || {
@@ -394,11 +417,12 @@ where
                 "Allow the phone with key {} to use this computer's vault actions?",
                 &params.fingerprint[..8]
             );
-            if !tokio::select! {
-                biased; () = &mut ended => false,
-                result = prompt(summary) => result.is_ok() || result.as_ref().err().is_some_and(crate::cpair_runtime::presence_unavailable_is_platform_absence),
-            } {
-                return error("fed_operator_confirmation_refused");
+            let answer = crate::sharing::direct_confirmation(tokio::select! {
+                biased; () = &mut ended => Err(OperatorConfirmError::OperationInvalid),
+                result = prompt(summary) => result,
+            });
+            if let Err(refusal) = answer {
+                return operator_refusal(refusal);
             }
             let store = Arc::clone(&hub.store);
             match run_blocking("remote pairing vault hold clear", move || {

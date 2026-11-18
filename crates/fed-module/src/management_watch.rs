@@ -24,6 +24,7 @@ pub struct Signals {
     approvals: watch::Sender<u64>,
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
+    remote_pairing: watch::Sender<u64>,
 }
 impl Signals {
     pub(crate) fn hub_changed(&self) {
@@ -38,6 +39,15 @@ impl Signals {
     pub fn pairing_changed(&self) {
         self.candidates
             .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn remote_pairing_changed(&self) {
+        self.pairing_changed();
+        self.remote_pairing
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_remote_pairing(&self) -> watch::Receiver<u64> {
+        self.remote_pairing.subscribe()
     }
     pub(crate) fn registry_changed(&self, cards_changed: bool) {
         self.pairing_changed();

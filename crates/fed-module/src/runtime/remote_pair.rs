@@ -18,12 +18,16 @@ use std::{
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 #[path = "remote_pair/ceremony.rs"]
 mod ceremony;
 pub(crate) use ceremony::Accepted;
 #[path = "remote_pair/confirmer.rs"]
 pub(crate) mod confirmer;
+#[cfg(test)]
+#[path = "remote_pair/tests.rs"]
+mod tests;
 
 #[derive(Clone)]
 pub(crate) struct Control {
@@ -34,6 +38,7 @@ pub(crate) struct Control {
     pub handle: SessionHandle,
     pub ended: CancellationToken,
     pub unanswered_open: Arc<std::sync::atomic::AtomicBool>,
+    pub ambiguous_open: Arc<std::sync::atomic::AtomicBool>,
     pub last_opened: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -61,7 +66,6 @@ struct TargetState {
     leg: Option<Leg>,
     claimed: bool,
     direct_seen: bool,
-    crossed: bool,
     transcript: Option<wire::Attempt>,
     code_queued: bool,
     decision: Option<Decision>,
@@ -82,31 +86,63 @@ struct TargetWindow {
     cancel: CancellationToken,
     state: Mutex<TargetState>,
     decision: tokio::sync::Notify,
+    ending: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct EndFailure {
+    code: Option<RefusalCode>,
+    cause: &'static str,
+    save_receipt: bool,
+}
+
+impl From<RefusalCode> for EndFailure {
+    fn from(code: RefusalCode) -> Self {
+        Self {
+            code: Some(code),
+            cause: code.as_str(),
+            save_receipt: true,
+        }
+    }
+}
+
+impl EndFailure {
+    const SESSION_LOST: Self = Self {
+        code: None,
+        cause: "control_session_lost",
+        save_receipt: false,
+    };
+
+    const fn untyped(cause: &'static str) -> Self {
+        Self {
+            code: None,
+            cause,
+            save_receipt: true,
+        }
+    }
 }
 
 impl TargetWindow {
-    fn admit_leg(self: &Arc<Self>, mode: wire::Mode) -> Option<ceremony::LegGuard> {
+    fn admit_leg(self: &Arc<Self>, mode: wire::Mode) -> (Option<ceremony::LegGuard>, bool) {
         if self.cancel.is_cancelled()
             || self.control.ended.is_cancelled()
             || Instant::now() >= self.deadline
         {
-            return None;
+            return (None, false);
         }
-        let mut state = self.state.lock().ok()?;
+        let Ok(mut state) = self.state.lock() else {
+            return (None, false);
+        };
         if mode == wire::Mode::Direct {
             state.direct_seen = true;
         }
-        if let Some(leg) = &state.leg {
-            if leg.mode != mode {
-                state.crossed = true;
-            }
-        }
+        let crossed = state.leg.as_ref().is_some_and(|leg| leg.mode != mode);
         if state.claimed {
-            return None;
+            return (None, crossed);
         }
         if let Some(leg) = &state.leg {
             if mode != wire::Mode::Direct || leg.mode == wire::Mode::Direct {
-                return None;
+                return (None, crossed);
             }
             leg.cancelled.cancel();
         }
@@ -117,11 +153,14 @@ impl TargetWindow {
             mode,
             cancelled: cancelled.clone(),
         });
-        Some(ceremony::LegGuard {
-            window: Arc::clone(self),
-            id,
-            cancelled,
-        })
+        (
+            Some(ceremony::LegGuard {
+                window: Arc::clone(self),
+                id,
+                cancelled,
+            }),
+            crossed,
+        )
     }
 
     fn confirm(&self, attempt: wire::Attempt, decision: Decision) {
@@ -175,9 +214,53 @@ pub struct RemotePairHub {
     relay_half_open: tokio::sync::Semaphore,
     relay_openers: Mutex<std::collections::HashSet<PublicKey>>,
     pub(crate) confirmer: confirmer::Confirmer,
+    tasks: TaskTracker,
+    task_admission: Mutex<()>,
+    #[cfg(test)]
+    before_profile_settle: Mutex<Option<BlockingStage>>,
+    #[cfg(test)]
+    before_invalidate: Mutex<Option<AsyncStage>>,
+}
+
+#[cfg(test)]
+type BlockingStage = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+#[cfg(test)]
+type AsyncStage = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+pub fn recover_profile(
+    store: &FedStore,
+    path: &std::path::Path,
+    db: &std::path::Path,
+) -> Result<String, String> {
+    crate::cli::remote_pair::recover_profile(path, db, store).map_err(|error| error.to_string())
 }
 
 impl RemotePairHub {
+    async fn admit_leg(
+        &self,
+        window: &Arc<TargetWindow>,
+        mode: wire::Mode,
+    ) -> Option<ceremony::LegGuard> {
+        let (leg, crossed) = window.admit_leg(mode);
+        if crossed {
+            let store = Arc::clone(&self.store);
+            let window = window.row.wire;
+            let result = run_blocking("remote pairing crossed legs", move || {
+                store.remote_pair_mark_crossed(window)
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!(target: "runtime", "could not record overlapping remote pairing legs");
+            }
+        }
+        leg
+    }
     pub fn new(store: Arc<FedStore>) -> Arc<Self> {
         Arc::new(Self {
             store,
@@ -190,6 +273,12 @@ impl RemotePairHub {
             relay_half_open: tokio::sync::Semaphore::new(crate::runtime::LISTENER_HALF_OPEN_CAP),
             relay_openers: Mutex::default(),
             confirmer: confirmer::Confirmer::default(),
+            tasks: TaskTracker::new(),
+            task_admission: Mutex::new(()),
+            #[cfg(test)]
+            before_profile_settle: Mutex::default(),
+            #[cfg(test)]
+            before_invalidate: Mutex::default(),
         })
     }
 
@@ -211,26 +300,70 @@ impl RemotePairHub {
         self.config.get()
     }
 
-    pub(crate) fn register(self: &Arc<Self>, control: Control) {
-        let Ok(mut controls) = self.controls.lock() else {
-            return;
+    pub(crate) fn spawn_tracked(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let Ok(_guard) = self.task_admission.lock() else {
+            return false;
         };
+        if self.tasks.is_closed() {
+            return false;
+        }
+        self.tasks.spawn(work);
+        true
+    }
+
+    pub async fn drain(&self, budget: Duration) -> bool {
+        {
+            let Ok(_guard) = self.task_admission.lock() else {
+                return false;
+            };
+            self.tasks.close();
+        }
+        tokio::time::timeout(budget, self.tasks.wait())
+            .await
+            .is_ok()
+    }
+
+    pub(crate) fn register(self: &Arc<Self>, control: Control) -> bool {
+        let Ok(mut controls) = self.controls.lock() else {
+            return false;
+        };
+        if control.ended.is_cancelled() {
+            return false;
+        }
+        if controls
+            .get(&control.key)
+            .is_some_and(|old| old.session == control.session)
+        {
+            return true;
+        }
         if let Some(old) = controls.insert(control.key, control.clone()) {
             old.ended.cancel();
         }
         let hub = Arc::clone(self);
-        tokio::spawn(async move {
-            control.ended.cancelled().await;
+        let shutdown = self.config.get().map(|config| config.shutdown.clone());
+        let retired = control.clone();
+        if !self.spawn_tracked(async move {
+            tokio::select! {
+                () = retired.ended.cancelled() => {},
+                () = async { if let Some(shutdown) = shutdown { shutdown.cancelled().await } else { std::future::pending().await } } => retired.ended.cancel(),
+            }
             if let Ok(mut controls) = hub.controls.lock() {
                 if controls
-                    .get(&control.key)
-                    .is_some_and(|entry| entry.session == control.session)
+                    .get(&retired.key)
+                    .is_some_and(|entry| entry.session == retired.session)
                 {
-                    controls.remove(&control.key);
+                    controls.remove(&retired.key);
                 }
             }
-            hub.confirmer.lost(&control);
-        });
+            hub.confirmer.lost(&retired);
+        }) {
+            controls.remove(&control.key);
+            return false;
+        }
+        true
     }
 
     fn target(&self, device: PublicKey) -> Option<Arc<TargetWindow>> {
@@ -255,7 +388,13 @@ impl RemotePairHub {
     }
 
     pub(crate) async fn control_frame(self: &Arc<Self>, control: &Control, frame: Frame) {
-        if control.ended.is_cancelled() {
+        if control.ended.is_cancelled()
+            || !self.controls.lock().is_ok_and(|controls| {
+                controls
+                    .get(&control.key)
+                    .is_some_and(|registered| registered.session == control.session)
+            })
+        {
             return;
         }
         match frame {
@@ -276,8 +415,7 @@ impl RemotePairHub {
             }
             Frame::Cancel(window) => {
                 if let Some(window) = self.target_for_control(control, window) {
-                    window.cancel.cancel();
-                    self.end_target(&window, RefusalCode::Expired).await;
+                    self.end_target(&window, RefusalCode::Expired.into()).await;
                 }
             }
             Frame::Code { .. } if !self.current_computer(control).await => {
@@ -366,68 +504,93 @@ impl RemotePairHub {
             cancel: CancellationToken::new(),
             state: Mutex::default(),
             decision: tokio::sync::Notify::new(),
+            ending: std::sync::atomic::AtomicBool::new(false),
         });
         let added = self.targets.lock().is_ok_and(|mut targets| {
             targets.insert(device, Arc::clone(&window));
             true
         });
         if !added || !control.send(Frame::Opened(window.row.wire)).await {
-            self.end_target(&window, RefusalCode::Expired).await;
+            self.end_target(&window, EndFailure::SESSION_LOST).await;
             return;
         }
         window.opened.cancel();
         let hub = Arc::clone(self);
         let watched = Arc::clone(&window);
         let shutdown = config.shutdown.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                () = tokio::time::sleep_until(watched.deadline) => {},
-                () = watched.control.ended.cancelled() => {},
-                () = shutdown.cancelled() => {},
-                () = watched.cancel.cancelled() => {},
-            }
-            hub.end_target(&watched, RefusalCode::Expired).await;
-        });
+        if !self.spawn_tracked(async move {
+            let failure = tokio::select! {
+                biased;
+                () = watched.control.ended.cancelled() => EndFailure::SESSION_LOST,
+                () = shutdown.cancelled() => EndFailure::SESSION_LOST,
+                () = watched.cancel.cancelled() => return,
+                () = tokio::time::sleep_until(watched.deadline) => RefusalCode::Expired.into(),
+            };
+            hub.end_target(&watched, failure).await;
+        }) {
+            self.end_target(&window, EndFailure::SESSION_LOST).await;
+            return;
+        }
         if wire::mode(wire::Leg::Relay, device.as_bytes(), own.as_bytes())
             == Ok(wire::Mode::TargetRelay)
         {
             let hub = Arc::clone(self);
-            tokio::spawn(async move {
+            self.spawn_tracked(async move {
                 hub.open_relay(window).await;
             });
         }
     }
 
-    async fn end_target(&self, window: &TargetWindow, code: RefusalCode) {
-        let (transcript, crossed) = window
-            .state
-            .lock()
-            .map(|state| (state.transcript.map(|a| a.transcript_hash), state.crossed))
-            .unwrap_or_default();
-        let row = window.row.clone();
-        let store = Arc::clone(&self.store);
-        if !matches!(
-            run_blocking("remote pairing end", move || store.remote_pair_end(
-                &row,
-                transcript.as_ref(),
-                code,
-                crossed
-            ))
-            .await,
-            Ok(Ok(true))
-        ) {
+    async fn end_target(&self, window: &TargetWindow, failure: EndFailure) {
+        use std::sync::atomic::Ordering;
+        if window.ending.swap(true, Ordering::AcqRel) {
             return;
         }
+        #[cfg(test)]
+        {
+            let stage = self.before_invalidate.lock().unwrap().take();
+            if let Some((entered, release)) = stage {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
         window.cancel.cancel();
+        let row = window.row.clone();
+        let store = Arc::clone(&self.store);
+        let ended = run_blocking("remote pairing end", move || {
+            // Fence the durable row before writing its terminal audit or
+            // receipt. A slow or failed cleanup cannot restore authority.
+            for retry in 0..3 {
+                match store.remote_pair_mark_dead(row.wire, failure.save_receipt) {
+                    Ok(true) => break,
+                    Ok(false) => return false,
+                    Err(error) if retry == 2 => {
+                        tracing::warn!(target: "runtime", "remote pairing window invalidation failed: {error}");
+                        return true;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+            for retry in 0..3 {
+                match store.remote_pair_end(&row, failure.cause, failure.save_receipt) {
+                    Ok(_) => return true,
+                    Err(error) if retry == 2 => tracing::warn!(target: "runtime", "remote pairing window cleanup failed: {error}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+            true
+        }).await.unwrap_or(false);
         self.remove_target(window);
-        if window.opened.is_cancelled() {
-            window
-                .control
-                .send(Frame::WindowRefused {
-                    window: window.row.wire,
-                    code,
-                })
-                .await;
+        if ended && window.opened.is_cancelled() {
+            if let Some(code) = failure.code {
+                window
+                    .control
+                    .send(Frame::WindowRefused {
+                        window: window.row.wire,
+                        code,
+                    })
+                    .await;
+            }
             window
                 .control
                 .send(Frame::Done {

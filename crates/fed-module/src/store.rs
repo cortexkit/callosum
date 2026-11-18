@@ -396,6 +396,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "remote_pair_windows",
     "remote_pair_opens",
     "remote_pair_receipts",
+    "remote_pair_profile_commits",
     "qr_foreign_attempts",
     "qr_pairing_windows",
     "qr_account_devices",
@@ -1486,6 +1487,8 @@ mod read_summary;
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     pub(crate) remote_vault_fence: std::sync::Mutex<()>,
+    #[cfg(test)]
+    pub(crate) remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,
     pub(crate) management_signals: crate::management_watch::Signals,
     read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,

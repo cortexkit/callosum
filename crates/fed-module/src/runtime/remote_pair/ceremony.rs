@@ -102,7 +102,7 @@ impl RemotePairHub {
             }
             let slot = match purpose {
                 wire::Purpose::Pair => Accepted::Pair(
-                    self.target(device)?.admit_leg(mode)?,
+                    self.admit_leg(&self.target(device)?, mode).await?,
                     mode,
                     accepted + Duration::from_secs(wire::HOLD_S),
                 ),
@@ -177,7 +177,7 @@ impl RemotePairHub {
 
     pub(crate) fn accept_relay(self: &Arc<Self>, ticket: RelayGrantTicket, device: PublicKey) {
         let hub = Arc::clone(self);
-        tokio::spawn(async move {
+        self.spawn_tracked(async move {
             let Ok(permit) = hub.relay_half_open.try_acquire() else {
                 return;
             };
@@ -261,7 +261,7 @@ impl RemotePairHub {
             )
             .await
             .ok()?;
-            let leg = window.admit_leg(mode)?;
+            let leg = self.admit_leg(&window, mode).await?;
             Some((stream, noise, leg))
         };
         let connected = tokio::select! {
@@ -317,7 +317,11 @@ impl RemotePairHub {
             .ok()?;
             transport.send(Frame::Result(result)).await
         };
-        let _ = tokio::time::timeout(Duration::from_secs(wire::STATUS_FIRST_REQUEST_S), work).await;
+        tokio::select! {
+            biased;
+            () = config.shutdown.cancelled() => {},
+            _ = tokio::time::timeout(Duration::from_secs(wire::STATUS_FIRST_REQUEST_S), work) => {},
+        }
     }
 
     async fn run_ceremony<S: AsyncRead + AsyncWrite + Unpin>(
@@ -343,18 +347,18 @@ impl RemotePairHub {
         };
         let result = tokio::select! {
             biased;
-            () = window.cancel.cancelled() => Some(Err(RefusalCode::Expired)),
-            () = window.control.ended.cancelled() => return,
-            () = tokio::time::sleep_until(window.deadline) => return,
+            () = window.control.ended.cancelled() => Some(Err(EndFailure::SESSION_LOST)),
+            () = window.cancel.cancelled() => Some(Err(RefusalCode::Expired.into())),
+            () = tokio::time::sleep_until(window.deadline) => Some(Err(RefusalCode::Expired.into())),
             result = session.exchange(config.keypair.public()) => result,
         };
         let Some(Ok((attempt, attested))) = result else {
             if session.claimed || matches!(result, Some(Err(_))) {
-                let code = match result {
-                    Some(Err(code)) => code,
-                    _ => RefusalCode::TargetUnavailable,
+                let failure = match result {
+                    Some(Err(failure)) => failure,
+                    _ => EndFailure::untyped(session.transport.failure),
                 };
-                self.end_target(&window, code).await;
+                self.end_target(&window, failure).await;
                 if session.binding_sent {
                     session.send_result(wire::Outcome::NotGranted).await;
                 }
@@ -399,9 +403,13 @@ impl RemotePairHub {
                     })
                     .await;
             }
-            Err(code) => {
-                self.end_target(&window, code).await;
+            Err(GrantFailure::Refused(failure)) => {
+                self.end_target(&window, failure).await;
                 session.send_result(wire::Outcome::NotGranted).await;
+            }
+            Err(GrantFailure::Unsettled) => {
+                window.cancel.cancel();
+                self.remove_target(&window);
             }
         }
     }
@@ -413,6 +421,7 @@ struct Transport<S> {
     records: RecordReader,
     decoder: wire::Decoder,
     rest: Vec<u8>,
+    failure: &'static str,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
@@ -423,27 +432,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
             records: RecordReader::new(),
             decoder: wire::Decoder::new(),
             rest: Vec::new(),
+            failure: "invalid_ceremony_frame",
         }
     }
     async fn send(&mut self, frame: Frame) -> Option<()> {
-        self.noise
+        let sent = self
+            .noise
             .send_all(&mut self.stream, &frame.encode())
             .await
-            .ok()
+            .ok();
+        if sent.is_none() {
+            self.failure = "device_transport_write_failed";
+        }
+        sent
     }
     async fn next(&mut self) -> Option<wire::ReceivedFrame> {
         loop {
             if !self.rest.is_empty() {
                 let (read, frame) = self.decoder.feed(&self.rest).ok()?;
                 self.rest.drain(..read);
+                if let Some(wire::ReceivedFrame::Frame(Frame::Bye(code))) = &frame {
+                    self.failure = match code {
+                        wire::ByeCode::Failed => "device_bye_failed",
+                        wire::ByeCode::Declined => "device_bye_declined",
+                        wire::ByeCode::Expired => "device_bye_expired",
+                        wire::ByeCode::ClassNotAllowed => "device_bye_class_not_allowed",
+                    };
+                }
                 if frame.is_some() {
                     return frame;
                 }
             }
-            self.records
+            if let Err(error) = self
+                .records
                 .recv_chunk(&mut self.noise, &mut self.stream, &mut self.rest)
                 .await
-                .ok()?;
+            {
+                self.failure = match error {
+                    fed_core::transport::TransportError::Io(_) => "device_disconnected",
+                    _ => "invalid_ceremony_record",
+                };
+                return None;
+            }
         }
     }
     fn pending(&self) -> bool {
@@ -461,7 +491,18 @@ struct Ceremony<'a, S> {
     binding_sent: bool,
 }
 
-type ExchangeResult = Result<(wire::Attempt, Option<AttestedKey>), RefusalCode>;
+type ExchangeResult = Result<(wire::Attempt, Option<AttestedKey>), EndFailure>;
+
+enum GrantFailure {
+    Refused(EndFailure),
+    Unsettled,
+}
+
+impl From<RefusalCode> for GrantFailure {
+    fn from(code: RefusalCode) -> Self {
+        Self::Refused(code.into())
+    }
+}
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
     async fn claim(&mut self) -> Option<()> {
@@ -527,10 +568,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                     Some(Ok(Some(commit)))
                 }
                 wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::ClassNotAllowed)) => {
-                    Some(Err(RefusalCode::ClassNotAllowed))
+                    Some(Err(RefusalCode::ClassNotAllowed.into()))
                 }
                 wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::Declined)) => {
-                    Some(Err(RefusalCode::Declined))
+                    Some(Err(RefusalCode::Declined.into()))
                 }
                 _ => None,
             }
@@ -556,6 +597,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 return None;
             };
             if !exchange.verify_reveal(&commit, &nonce, &nonce_i) {
+                self.transport.failure = "invalid_nonce_reveal";
                 return None;
             }
             (commit, nonce, nonce_i)
@@ -567,6 +609,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 return None;
             };
             if nonce == nonce_r || self.transport.pending() {
+                self.transport.failure = "invalid_responder_nonce";
                 return None;
             }
             self.consume().await?;
@@ -587,9 +630,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             .await,
             Ok(Ok(true))
         ) {
+            self.transport.failure = "transcript_store_failed";
             return None;
         }
         if !window.publish_code(attempt).await {
+            self.transport.failure = "control_code_not_sent";
             return None;
         }
         if window.row.class == Class::Phone {
@@ -603,7 +648,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         loop {
             let decision = window.state.lock().ok()?.decision;
             match decision {
-                Some(Decision::Decline) => return Some(Err(RefusalCode::Declined)),
+                Some(Decision::Decline) => return Some(Err(RefusalCode::Declined.into())),
                 Some(Decision::Confirm) if matched => return Some(Ok((attempt, attestation))),
                 _ => {}
             }
@@ -611,7 +656,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 biased;
                 frame = self.transport.next() => match frame? {
                     wire::ReceivedFrame::Frame(Frame::Match(answer)) if !matched && !self.transport.pending() => {
-                        if !answer { return Some(Err(RefusalCode::Declined)); }
+                        if !answer { return Some(Err(RefusalCode::Declined.into())); }
                         matched = true;
                     }
                     wire::ReceivedFrame::Frame(Frame::Attestation(proof)) if !matched => {
@@ -623,8 +668,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                         }).await.ok().flatten();
                     }
                     wire::ReceivedFrame::InvalidAttestation if !matched => {}
-                    wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::Declined)) => return Some(Err(RefusalCode::Declined)),
-                    wire::ReceivedFrame::Frame(Frame::Bye(wire::ByeCode::ClassNotAllowed)) => return Some(Err(RefusalCode::ClassNotAllowed)),
                     _ => return None,
                 },
                 () = window.decision.notified() => {},
@@ -645,7 +688,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         config: &CpairConfig,
         attempt: wire::Attempt,
         attestation: Option<AttestedKey>,
-    ) -> Result<(), RefusalCode> {
+    ) -> Result<(), GrantFailure> {
         let paths = config
             .profile
             .as_ref()
@@ -653,31 +696,104 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         let window = Arc::clone(&self.leg.window);
         let guard = tokio::select! {
             biased;
-            () = window.cancel.cancelled() => return Err(RefusalCode::Expired),
-            () = window.control.ended.cancelled() => return Err(RefusalCode::Expired),
-            () = tokio::time::sleep_until(window.deadline) => return Err(RefusalCode::Expired),
+            () = window.control.ended.cancelled() => return Err(GrantFailure::Refused(EndFailure::SESSION_LOST)),
+            () = window.cancel.cancelled() => return Err(RefusalCode::Expired.into()),
+            () = tokio::time::sleep_until(window.deadline) => return Err(RefusalCode::Expired.into()),
             guard = Arc::clone(&paths.lock).lock_owned() => guard,
         };
         let (path, db) = (paths.path.clone(), paths.store_path.clone());
         let store = Arc::clone(&self.hub.store);
         let owner = self.leg.id.clone();
         let authenticated_key = self.transport.noise.peer_static();
-        run_blocking("remote pairing profile grant", move || {
+        #[cfg(test)]
+        let before_profile_settle = self.hub.before_profile_settle.lock().unwrap().take();
+        let settle_path = (path.clone(), db.clone());
+        let settle_store = Arc::clone(&store);
+        let result = run_blocking("remote pairing profile grant", move || {
             let _guard = guard;
             let row = &window.row;
-            let pending = crate::cli::remote_pair::stage_peer(&path, &db, authenticated_key,
-                &safe_name(row.device.name.as_deref().unwrap_or_default(), authenticated_key), row.class, &row.profile)
-                .map_err(|_| RefusalCode::ClassNotAllowed)?;
-            let result = if window.control.ended.is_cancelled() { Err(RefusalCode::Expired) } else {
-                store.remote_pair_grant(crate::store::RemotePairGrant { window: row, owner: &owner, authenticated_key,
-                    profile: Some(&row.profile), transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
-                    cancelled: &window.cancel }).unwrap_or(Err(RefusalCode::TargetUnavailable))
-            };
-            if let Err(error) = pending.settle(&path, &db, result.is_ok()) {
-                tracing::warn!(target: "runtime", "could not settle remote pairing profile entry: {error}");
+            let recover = || crate::cli::remote_pair::recover_profile(&path, &db, &store);
+            recover().map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_recovery_failed")))?;
+            let name = safe_name(row.device.name.as_deref().unwrap_or_default(), authenticated_key);
+            let current = crate::cli::remote_pair::remote_profile(&path, &db, row.class)
+                .map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_read_failed")))?;
+            if current.as_ref().is_none_or(|p| p.name != row.profile.name || p.digest != row.profile.digest) {
+                return Err(RefusalCode::ClassNotAllowed.into());
             }
-            result
-        }).await.unwrap_or(Err(RefusalCode::TargetUnavailable))
+            crate::cli::remote_pair::stage_peer(&path, &db, crate::cli::remote_pair::ProfilePeer {
+                key: authenticated_key, name: &name, class: row.class, profile: &row.profile, window: row.wire,
+            }).map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_stage_failed")))?;
+            let result = store.remote_pair_grant(crate::store::RemotePairGrant {
+                window: row, owner: &owner, authenticated_key,
+                profile: current.as_ref(), transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
+                cancelled: &window.cancel, control_ended: &window.control.ended, session_id: &hex::encode(window.control.session),
+                profile_pending: true,
+            });
+            #[cfg(test)]
+            if let Some((entered, release)) = before_profile_settle {
+                let _ = entered.send(());
+                release.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            for retry in 0..3 {
+                match recover() {
+                    Ok(_) => break,
+                    Err(error) if retry == 2 => {
+                        tracing::warn!(target: "runtime", "remote pairing profile recovery could not settle: {error}");
+                        if matches!(result, Ok(Ok(()))) { return Err(GrantFailure::Unsettled); }
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+            match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) if window.control.ended.is_cancelled() => Err(GrantFailure::Refused(EndFailure::SESSION_LOST)),
+                Ok(Err(code)) => Err(code.into()),
+                Err(error) => {
+                    tracing::warn!(target: "runtime", "remote pairing grant transaction failed: {error}");
+                    Err(GrantFailure::Refused(EndFailure::untyped("grant_store_failed")))
+                }
+            }
+        }).await.unwrap_or(Err(GrantFailure::Refused(EndFailure::untyped("grant_worker_failed"))));
+        if !matches!(result, Err(GrantFailure::Unsettled)) {
+            return result;
+        }
+        // The committed journal stays authoritative while the file is not
+        // writable. Keep retrying without telling the joining device it was granted.
+        let mut backoff = Duration::from_millis(100);
+        loop {
+            let guard = tokio::select! {
+                biased;
+                () = config.shutdown.cancelled() => return Err(GrantFailure::Unsettled),
+                guard = Arc::clone(&paths.lock).lock_owned() => guard,
+            };
+            let (path, db) = settle_path.clone();
+            let store = Arc::clone(&settle_store);
+            let settled = run_blocking("retry remote pairing profile settlement", move || {
+                let _guard = guard;
+                crate::cli::remote_pair::recover_profile(&path, &db, &store)
+            })
+            .await;
+            if matches!(settled, Ok(Ok(_))) {
+                let store = Arc::clone(&settle_store);
+                let own = config.keypair.public();
+                return if matches!(
+                    run_blocking("recheck settled remote pairing", move || store
+                        .remote_pair_status(authenticated_key, attempt, own))
+                    .await,
+                    Ok(Ok(wire::Outcome::Granted { .. }))
+                ) {
+                    Ok(())
+                } else {
+                    Err(GrantFailure::Unsettled)
+                };
+            }
+            tokio::select! {
+                biased;
+                () = config.shutdown.cancelled() => return Err(GrantFailure::Unsettled),
+                () = tokio::time::sleep(backoff) => {},
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(3));
+        }
     }
 }
 
