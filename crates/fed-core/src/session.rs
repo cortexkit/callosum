@@ -1109,7 +1109,7 @@ const BYE_MESSAGE_MAX_BYTES: usize = 256;
 pub enum ByeSendError {
     Encode(FrameEncodeError),
     Transport(TransportError),
-    /// The write did not finish within [`BYE_WRITE_TIMEOUT`].
+    /// The write did not finish within its deadline or [`BYE_WRITE_TIMEOUT`].
     Timeout,
 }
 
@@ -1145,11 +1145,7 @@ pub async fn send_bye_bounded<S: AsyncRead + AsyncWrite + Unpin>(
     #[cfg(debug_assertions)]
     debug_assert_header_valid(&header);
     let frame = encode_frame(&header, &[]).map_err(ByeSendError::Encode)?;
-    match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(ByeSendError::Transport(e)),
-        Err(_) => Err(ByeSendError::Timeout),
-    }
+    send_standalone_frame_bounded(stream, noise, &frame, Instant::now() + BYE_WRITE_TIMEOUT).await
 }
 
 /// Send a leaf bridge's `bridge_ready` (fed-wire §3.9) as a Noise record of
@@ -1164,11 +1160,7 @@ pub async fn send_bridge_ready_bounded<S: AsyncRead + AsyncWrite + Unpin>(
     let frame =
         encode_frame(&crate::bridge::bridge_ready_header(), &[]).map_err(ByeSendError::Encode)?;
     debug_assert!(frame.len() <= crate::transport::MAX_PLAINTEXT);
-    match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(ByeSendError::Transport(e)),
-        Err(_) => Err(ByeSendError::Timeout),
-    }
+    send_standalone_frame_bounded(stream, noise, &frame, Instant::now() + BYE_WRITE_TIMEOUT).await
 }
 
 /// The only terminal outcomes permitted on a quarantined QR session.
@@ -1190,10 +1182,27 @@ pub async fn send_pairing_result_bounded<S: AsyncRead + AsyncWrite + Unpin>(
         PairingResult::Declined => crate::pairing::declined_frame(),
         PairingResult::Expired => crate::pairing::expired_frame(),
     };
-    match tokio::time::timeout(BYE_WRITE_TIMEOUT, send_plaintext(stream, noise, &frame)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(error)) => Err(ByeSendError::Transport(error)),
-        Err(_) => Err(ByeSendError::Timeout),
+    send_standalone_frame_bounded(stream, noise, &frame, Instant::now() + BYE_WRITE_TIMEOUT).await
+}
+
+/// Write an already encoded frame on a Noise stream without a session driver.
+/// The write must finish by the caller's deadline and within [`BYE_WRITE_TIMEOUT`].
+/// Drop the stream on error or cancellation: a partial record cannot be retried.
+pub async fn send_standalone_frame_bounded<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    frame: &[u8],
+    deadline: Instant,
+) -> Result<(), ByeSendError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(ByeSendError::Timeout);
+    }
+    let deadline = deadline.min(now + BYE_WRITE_TIMEOUT);
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => Err(ByeSendError::Timeout),
+        result = send_plaintext(stream, noise, frame) => result.map_err(ByeSendError::Transport),
     }
 }
 
@@ -2987,7 +2996,8 @@ mod tests {
     ///   current shared staleness deadline; it never suspends an arm body.
     /// - `exchange_encoded_hello` sends our hello, of any session kind, under
     ///   the hello deadline.
-    /// - `send_bye_bounded` sends a bye under `BYE_WRITE_TIMEOUT`.
+    /// - `send_standalone_frame_bounded` writes without a driver under the
+    ///   caller's deadline and `BYE_WRITE_TIMEOUT`.
     #[test]
     fn every_raw_session_write_is_bounded() {
         // Planted control, checked before the real file. A scanner that stopped
@@ -3009,11 +3019,7 @@ mod tests {
             "advance_write: .flush(".to_string(),
             "advance_write: .write(".to_string(),
             "exchange_encoded_hello: send_plaintext(".to_string(),
-            "send_bridge_ready_bounded: send_plaintext(".to_string(),
-            "send_bye_bounded: send_plaintext(".to_string(),
-            // Pairing never starts a driver; its single result has the
-            // same fixed write timeout as a pre-driver refusal.
-            "send_pairing_result_bounded: send_plaintext(".to_string(),
+            "send_standalone_frame_bounded: send_plaintext(".to_string(),
         ];
         assert_eq!(
             sites, expected,

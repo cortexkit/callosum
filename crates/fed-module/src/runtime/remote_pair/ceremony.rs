@@ -4,13 +4,17 @@ use fed_core::{
     app_attest::{verify_attestation, AttestedKey, Environment, RootCa},
     identity::DeviceKeypair,
     pairing::remote_pairing_trial,
-    transport::{initiate_remote_pairing, read_handshake_record, NoiseSession, RecordReader},
+    session::send_standalone_frame_bounded,
+    transport::{
+        initiate_remote_pairing, read_handshake_record, NoiseSession, RecordReader,
+        HANDSHAKE_TIMEOUT,
+    },
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(crate) enum Accepted {
     Pair(LegGuard, wire::Mode, Instant),
-    Status(StatusGuard),
+    Status(StatusGuard, Instant),
 }
 
 pub(crate) struct LegGuard {
@@ -100,12 +104,24 @@ impl RemotePairHub {
             {
                 return None;
             }
-            let slot = match purpose {
-                wire::Purpose::Pair => Accepted::Pair(
-                    self.admit_leg(&self.target(device)?, mode).await?,
-                    mode,
-                    accepted + Duration::from_secs(wire::HOLD_S),
-                ),
+            let handshake_deadline = accepted + HANDSHAKE_TIMEOUT;
+            return match purpose {
+                wire::Purpose::Pair => {
+                    let guard = self.admit_leg(&self.target(device)?, mode).await?;
+                    let hold = accepted + Duration::from_secs(wire::HOLD_S);
+                    let deadline = handshake_deadline.min(hold).min(guard.window.deadline);
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    let complete = handshake.finish().ok()?;
+                    let noise = tokio::select! {
+                        biased;
+                        () = guard.cancelled.cancelled() => return None,
+                        () = guard.window.control.ended.cancelled() => return None,
+                        noise = tokio::time::timeout_at(deadline, complete.send_message2(stream)) => noise.ok()?.ok()?,
+                    };
+                    Some((noise, Accepted::Pair(guard, mode, hold)))
+                }
                 wire::Purpose::Status => {
                     if !self.status_candidate(device).await {
                         return None;
@@ -113,20 +129,23 @@ impl RemotePairHub {
                     if !self.status_active.lock().ok()?.insert(device) {
                         return None;
                     }
-                    Accepted::Status(StatusGuard {
+                    let guard = StatusGuard {
                         hub: Arc::clone(self),
                         device,
-                    })
+                    };
+                    if Instant::now() >= handshake_deadline {
+                        return None;
+                    }
+                    let complete = handshake.finish().ok()?;
+                    let noise =
+                        tokio::time::timeout_at(handshake_deadline, complete.send_message2(stream))
+                            .await
+                            .ok()?
+                            .ok()?;
+                    let deadline =
+                        Instant::now() + Duration::from_secs(wire::STATUS_FIRST_REQUEST_S);
+                    Some((noise, Accepted::Status(guard, deadline)))
                 }
-            };
-            let complete = handshake.finish().ok()?;
-            return match slot {
-                Accepted::Pair(ref guard, ..) => tokio::select! {
-                    biased;
-                    () = guard.cancelled.cancelled() => None,
-                    noise = complete.send_message2(stream) => Some((noise.ok()?, slot)),
-                },
-                Accepted::Status(_) => Some((complete.send_message2(stream).await.ok()?, slot)),
             };
         }
         None
@@ -142,7 +161,9 @@ impl RemotePairHub {
             Accepted::Pair(leg, mode, hold) => {
                 self.run_ceremony(stream, noise, leg, mode, hold).await
             }
-            Accepted::Status(guard) => self.run_status(stream, noise, guard).await,
+            Accepted::Status(guard, deadline) => {
+                self.run_status(stream, noise, guard, deadline).await
+            }
         }
     }
 
@@ -282,6 +303,7 @@ impl RemotePairHub {
         stream: S,
         noise: NoiseSession,
         guard: StatusGuard,
+        deadline: Instant,
     ) {
         let Some(config) = self.config.get() else {
             return;
@@ -315,12 +337,12 @@ impl RemotePairHub {
             .await
             .ok()?
             .ok()?;
-            transport.send(Frame::Result(result)).await
+            transport.send(Frame::Result(result), deadline).await
         };
         tokio::select! {
             biased;
             () = config.shutdown.cancelled() => {},
-            _ = tokio::time::timeout(Duration::from_secs(wire::STATUS_FIRST_REQUEST_S), work) => {},
+            _ = tokio::time::timeout_at(deadline, work) => {},
         }
     }
 
@@ -422,6 +444,7 @@ struct Transport<S> {
     decoder: wire::Decoder,
     rest: Vec<u8>,
     failure: &'static str,
+    write_failed: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
@@ -433,18 +456,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Transport<S> {
             decoder: wire::Decoder::new(),
             rest: Vec::new(),
             failure: "invalid_ceremony_frame",
+            write_failed: false,
         }
     }
-    async fn send(&mut self, frame: Frame) -> Option<()> {
-        let sent = self
-            .noise
-            .send_all(&mut self.stream, &frame.encode())
-            .await
-            .ok();
-        if sent.is_none() {
-            self.failure = "device_transport_write_failed";
+    async fn send(&mut self, frame: Frame, deadline: Instant) -> Option<()> {
+        if self.write_failed {
+            return None;
         }
-        sent
+        // A cancelled write can have emitted part of a record. In that case
+        // do not try to write a terminal frame on the same stream.
+        self.write_failed = true;
+        if send_standalone_frame_bounded(
+            &mut self.stream,
+            &mut self.noise,
+            &frame.encode(),
+            deadline,
+        )
+        .await
+        .is_err()
+        {
+            self.failure = "device_transport_write_failed";
+            return None;
+        }
+        self.write_failed = false;
+        Some(())
     }
     async fn next(&mut self) -> Option<wire::ReceivedFrame> {
         loop {
@@ -557,7 +592,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         let before_claim = async {
             window.opened.cancelled().await;
             self.transport
-                .send(Frame::Window(window.binding.clone()))
+                .send(
+                    Frame::Window(window.binding.clone()),
+                    self.hold.min(window.deadline),
+                )
                 .await?;
             self.binding_sent = true;
             if self.mode == wire::Mode::TargetRelay {
@@ -591,7 +629,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         rand::rngs::OsRng.try_fill_bytes(&mut nonce).ok()?;
         let (commit, nonce_r, nonce_i) = if let Some(commit) = incoming_commit {
             self.consume().await?;
-            self.transport.send(Frame::Nonce(nonce)).await?;
+            self.transport
+                .send(Frame::Nonce(nonce), window.deadline)
+                .await?;
             let wire::ReceivedFrame::Frame(Frame::Reveal(nonce_i)) = self.transport.next().await?
             else {
                 return None;
@@ -603,7 +643,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             (commit, nonce, nonce_i)
         } else {
             let commit = exchange.commitment(&nonce);
-            self.transport.send(Frame::Commit(commit)).await?;
+            self.transport
+                .send(Frame::Commit(commit), window.deadline)
+                .await?;
             let wire::ReceivedFrame::Frame(Frame::Nonce(nonce_r)) = self.transport.next().await?
             else {
                 return None;
@@ -613,7 +655,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 return None;
             }
             self.consume().await?;
-            self.transport.send(Frame::Reveal(nonce)).await?;
+            self.transport
+                .send(Frame::Reveal(nonce), window.deadline)
+                .await?;
             (commit, nonce_r, nonce)
         };
         let transcript_hash = exchange.transcript_hash(&commit, &nonce_r, &nonce_i);
@@ -676,11 +720,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
     }
 
     async fn send_result(&mut self, outcome: wire::Outcome) {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(3),
-            self.transport.send(Frame::Result(outcome)),
-        )
-        .await;
+        let _ = self
+            .transport
+            .send(Frame::Result(outcome), self.leg.window.deadline)
+            .await;
     }
 
     async fn grant(
@@ -906,7 +949,13 @@ mod tests {
                     transcript_hash: [8; 32],
                     ..attempt
                 };
-                client.send(Frame::Status(miss)).await.unwrap();
+                client
+                    .send(
+                        Frame::Status(miss),
+                        Instant::now() + Duration::from_secs(30),
+                    )
+                    .await
+                    .unwrap();
                 client.next().await
             };
             let (_, reply) =
