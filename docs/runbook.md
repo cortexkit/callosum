@@ -69,7 +69,9 @@ claustrum, never copied between machines. First setup no longer uses `keygen` or
    where a new key will be written. Keep the configured path for upgrades.
    A dial-only computer can omit `listen_addr`.
 3. Start supervised callosum. After registration, it connects to its own vault
-   with its attested SDK consumer. An unreachable vault keeps startup waiting;
+   through its own daemon connection, so the vault knows the caller is callosum
+   (a connection that can't prove that sees no module secrets). An unreachable
+   vault keeps startup waiting;
    only health is served until the identity has loaded. A fresh store with no
    legacy file and no vault identity provisions a protected identity. A store
    that already records a public identity instead refuses to mint a replacement:

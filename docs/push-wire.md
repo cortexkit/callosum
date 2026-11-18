@@ -1640,8 +1640,8 @@ The nullable `identity_error` metric carries only two fixed safe strings:
 - `identity_unavailable`: startup is waiting for the vault. Registration and
   health are available, but callosum serves no federation or local management
   operations until its identity loads. Health is Degraded during this wait.
-- `vault_upgrade_required`: claustrum returned the classless `unknown_method`
-  error for module secrets. Callosum keeps every legacy secret file, imports
+- `vault_upgrade_required`: claustrum answered module-secret calls with
+  `unknown_method`, meaning that vault version doesn't support module secrets. Callosum keeps every legacy secret file, imports
   nothing, and serves with the temporary file backend. A local WARN names the
   requirement: claustrum with module-secret support (client 0.13.0). Upgrade
   claustrum and restart callosum. This diagnostic alone does not change the

@@ -2,7 +2,8 @@
 
 `box-id-cases.json` extends the version 1 event samples without changing the
 published `cases.json` or `README.md`. The production event encoder generates
-both permanent and supersession removals with an optional `box_id`, copied from
+both kinds of removal with an optional `box_id`: a permanent one, and one that a
+newer enrollment of the same device may supersede. The id is copied from
 `roster.peer_machine_id` in the tombstone transaction. It is the computer id
 bound at pairing, not the fingerprint of the removed public key.
 

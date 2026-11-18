@@ -1075,7 +1075,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-removed-v1/README.md",
     },
     "test-vectors/device-removed-v1/SHA256SUMS": {
-        "sha256": "e8e2d30f5d4c10ddd449a67a3db327145992851ae0f59e9ae8a866690dd80c91",
+        "sha256": "2fb591a6a13088835e4fd700296affe21fa957478b7a4b3f52d29ddd1b2bec27",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },
@@ -1085,7 +1085,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },
     "test-vectors/device-removed-v1/box-id-README.md": {
-        "sha256": "9ba0fe998ca47bcfa052b20fb32403a174d4ca83daadde2f3021fa76f5c3af28",
+        "sha256": "7d07f751353ce57e96858e1770ae8a419f57f8915bc89e1e862b2878a4a71a04",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
         "source_path": "test-vectors/device-removed-v1/box-id-README.md",
     },
