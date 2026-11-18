@@ -621,8 +621,10 @@ async fn follow(
                 .map_err(output_error)?,
             "connecting" => writeln!(
                 output,
-                "Waiting for the device to connect to the target computer."
+                "Ready. On {}, start pairing with {} now.",
+                selected.device_name, selected.target_name
             )
+            .and_then(|_| output.flush())
             .map_err(output_error)?,
             "code" if !asked => {
                 let code = event["code"]

@@ -353,7 +353,7 @@ async fn add_prompts_and_sends_yes_or_no_for_only_its_attempt() {
         for expected in [
             format!("Pairing {device_name} with Build box"),
             "Waiting for the target computer".into(),
-            "Waiting for the device".into(),
+            format!("Ready. On {device_name}, start pairing with Build box now."),
             "Code: 018 219".into(),
             format!("code shown on {device_name}"),
             "Do the codes match? [yes/no]".into(),

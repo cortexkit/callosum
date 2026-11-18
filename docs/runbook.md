@@ -194,11 +194,14 @@ to allow: `remote_pairing.profiles.phone` and `remote_pairing.profiles.app` in
    `phone` or `app` to allow one class. The list replaces the previous setting;
    `ck callosum remote-pair allow <computer> --off` turns off both classes
    without unpairing any devices.
-2. On the **phone or app**, start adding a computer and select the target.
-   On the **confirming computer**, run `ck callosum remote-pair devices` to
+2. On the **confirming computer**, run `ck callosum remote-pair devices` to
    list eligible devices by name, platform, class and short fingerprint. Then
    run `ck callosum remote-pair add <target-computer> <device>`; omit `--class`
    to use the listed class, or specify `--class phone` or `--class app`.
+   Wait for the CLI to print `Ready`. Then, on the **phone or app**, start
+   pairing with the target computer. Starting on the phone or app first fails
+   because the target hasn't opened its pairing window. If that happens,
+   try again on the phone or app after `add` says `Ready`.
    Compare the six-digit code with the one displayed on the phone or app,
    type `yes` only if they match, and follow any daemon confirmation prompt.
    Wait for the CLI to report whether the pairing was granted. Ctrl-C asks
