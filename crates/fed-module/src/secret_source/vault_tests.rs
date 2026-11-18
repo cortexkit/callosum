@@ -157,11 +157,17 @@ fn vault_import_absent_puts_compares_then_deletes_and_restart_is_idempotent() {
     let h = Harness::new();
     let key = h.identity_file();
     files::write_token_file(&h.token, "first-token").unwrap();
+    let writer_lock = h.root.join("token.json.lock");
+    fs::write(&writer_lock, b"").unwrap();
     let source = h.start().unwrap();
     assert_eq!(source.keypair().public(), key.public());
     assert_eq!(source.token().unwrap(), "first-token");
     assert!(!h.key.exists());
     assert!(!h.token.exists());
+    assert!(
+        !writer_lock.exists(),
+        "the file backend's writer lock goes with the imported token"
+    );
     assert_eq!(
         h.vault.get(IDENTITY).unwrap().bytes,
         key.secret_bytes().unwrap()
@@ -174,8 +180,13 @@ fn vault_import_absent_puts_compares_then_deletes_and_restart_is_idempotent() {
             (DEVICE_TOKEN.into(), None, false)
         ]
     );
+    fs::write(&writer_lock, b"").unwrap();
     let restarted = h.start().unwrap();
     assert_eq!(restarted.token().unwrap(), "first-token");
+    assert!(
+        !writer_lock.exists(),
+        "a lock left by an earlier import goes on the next start"
+    );
     assert_eq!(h.vault.state.lock().unwrap().puts.len(), 2);
 }
 #[test]

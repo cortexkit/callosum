@@ -158,7 +158,11 @@ impl SecretSource {
                 compare_or_create(&backend, DEVICE_TOKEN, token.as_bytes(), false)?;
                 state.token = Ok(Some(token));
                 remove_compared_copies(path, &copies)?;
+                remove_writer_lock(path);
             } else {
+                // A computer that imported its token before this cleanup
+                // existed still has the lock file.
+                remove_writer_lock(path);
                 state.token = current
                     .map(|b| {
                         String::from_utf8(b)
@@ -320,6 +324,24 @@ fn import_bytes(backend: &Backend, name: &str, path: &Path) -> Result<(), String
     }
     compare_or_create(backend, name, &bytes.expect("nonempty copies"), false)?;
     remove_compared_copies(path, &copies)
+}
+/// The file backend serialized token writes with an empty `<token file>.lock`
+/// beside the token. Once the vault holds the token nothing takes that lock,
+/// so it goes with the token file instead of lingering in the config folder.
+/// It holds nothing, so failing to remove it is logged, never fatal.
+fn remove_writer_lock(path: &Path) {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let lock = PathBuf::from(name);
+    match fs::remove_file(&lock) {
+        Ok(()) => {
+            tracing::info!(target: "secret-source", path = %lock.display(), "removed the legacy device-token writer lock");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(target: "secret-source", path = %lock.display(), %error, "could not remove the legacy device-token writer lock");
+        }
+    }
 }
 fn parent(path: &Path) -> &Path {
     path.parent()
