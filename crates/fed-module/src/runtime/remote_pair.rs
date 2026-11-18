@@ -1,0 +1,649 @@
+//! Computer roles for the standalone remote pairing ceremony.
+
+use crate::{
+    blocking::run_blocking,
+    cpair_runtime::CpairConfig,
+    store::{FedStore, RemotePairOpen, RemotePairWindow},
+};
+use fed_core::{
+    identity::PublicKey,
+    remote_pair::{self as wire, Class, Decision, Frame, RefusalCode},
+    session::{OutboundFrame, SessionHandle},
+};
+use rand::TryRngCore as _;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+#[path = "remote_pair/ceremony.rs"]
+mod ceremony;
+pub(crate) use ceremony::Accepted;
+#[path = "remote_pair/confirmer.rs"]
+pub(crate) mod confirmer;
+#[cfg(test)]
+#[path = "remote_pair/tests.rs"]
+mod tests;
+
+#[derive(Clone)]
+pub(crate) struct Control {
+    pub key: PublicKey,
+    pub name: String,
+    pub generation: u64,
+    pub session: [u8; 32],
+    pub handle: SessionHandle,
+    pub ended: CancellationToken,
+    pub unanswered_open: Arc<std::sync::atomic::AtomicBool>,
+    pub ambiguous_open: Arc<std::sync::atomic::AtomicBool>,
+    pub last_opened: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Control {
+    pub(crate) fn observe_driver<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        driver: &mut fed_core::session::SessionDriver<S>,
+    ) {
+        let ended = self.ended.clone();
+        driver.observe_retirement(move || ended.cancel());
+    }
+    async fn send(&self, frame: Frame) -> bool {
+        if self.ended.is_cancelled() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                self.handle.send(OutboundFrame {
+                    header_json: frame.header().into_bytes(),
+                    body: Vec::new(),
+                })
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    }
+}
+
+#[derive(Default)]
+struct TargetState {
+    leg: Option<Leg>,
+    claimed: bool,
+    direct_seen: bool,
+    transcript: Option<wire::Attempt>,
+    code_queued: bool,
+    decision: Option<Decision>,
+}
+
+struct Leg {
+    id: String,
+    mode: wire::Mode,
+    cancelled: CancellationToken,
+}
+
+struct TargetWindow {
+    row: RemotePairWindow,
+    control: Control,
+    binding: wire::Binding,
+    deadline: Instant,
+    opened: CancellationToken,
+    cancel: CancellationToken,
+    state: Mutex<TargetState>,
+    decision: tokio::sync::Notify,
+    ending: std::sync::atomic::AtomicBool,
+    terminal_sent: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy)]
+struct EndFailure {
+    code: Option<RefusalCode>,
+    cause: &'static str,
+    save_receipt: bool,
+}
+
+impl From<RefusalCode> for EndFailure {
+    fn from(code: RefusalCode) -> Self {
+        Self {
+            code: Some(code),
+            cause: code.as_str(),
+            save_receipt: true,
+        }
+    }
+}
+
+impl EndFailure {
+    const SESSION_LOST: Self = Self {
+        code: None,
+        cause: "control_session_lost",
+        save_receipt: false,
+    };
+
+    const fn untyped(cause: &'static str) -> Self {
+        Self {
+            code: None,
+            cause,
+            save_receipt: true,
+        }
+    }
+}
+
+impl TargetWindow {
+    async fn send_terminal(&self, outcome: wire::DoneOutcome, refusal: Option<RefusalCode>) {
+        use std::sync::atomic::Ordering;
+        if !self.opened.is_cancelled()
+            || self.control.ended.is_cancelled()
+            || self.terminal_sent.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Some(code) = refusal {
+            self.control
+                .send(Frame::WindowRefused {
+                    window: self.row.wire,
+                    code,
+                })
+                .await;
+        }
+        self.control
+            .send(Frame::Done {
+                window: self.row.wire,
+                outcome,
+            })
+            .await;
+    }
+    fn admit_leg(self: &Arc<Self>, mode: wire::Mode) -> (Option<ceremony::LegGuard>, bool) {
+        if self.cancel.is_cancelled()
+            || self.control.ended.is_cancelled()
+            || Instant::now() >= self.deadline
+        {
+            return (None, false);
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return (None, false);
+        };
+        if mode == wire::Mode::Direct {
+            state.direct_seen = true;
+        }
+        let crossed = state.leg.as_ref().is_some_and(|leg| leg.mode != mode);
+        if state.claimed {
+            return (None, crossed);
+        }
+        if let Some(leg) = &state.leg {
+            if mode != wire::Mode::Direct || leg.mode == wire::Mode::Direct {
+                return (None, crossed);
+            }
+            leg.cancelled.cancel();
+        }
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let cancelled = self.cancel.child_token();
+        state.leg = Some(Leg {
+            id: id.clone(),
+            mode,
+            cancelled: cancelled.clone(),
+        });
+        (
+            Some(ceremony::LegGuard {
+                window: Arc::clone(self),
+                id,
+                cancelled,
+            }),
+            crossed,
+        )
+    }
+
+    fn confirm(&self, attempt: wire::Attempt, decision: Decision) {
+        if let Ok(mut state) = self.state.lock() {
+            if !self.cancel.is_cancelled()
+                && Instant::now() < self.deadline
+                && state.transcript == Some(attempt)
+                && state.code_queued
+                && state.decision.is_none()
+            {
+                state.decision = Some(decision);
+                self.decision.notify_one();
+            }
+        }
+    }
+
+    async fn publish_code(&self, attempt: wire::Attempt) -> bool {
+        let frame = Frame::Code {
+            attempt,
+            code: wire::code(&attempt.transcript_hash),
+        };
+        let permit =
+            tokio::time::timeout(Duration::from_secs(3), self.control.handle.reserve_send()).await;
+        let (Ok(Ok(permit)), Ok(mut state)) = (permit, self.state.lock()) else {
+            return false;
+        };
+        if self.cancel.is_cancelled()
+            || self.control.ended.is_cancelled()
+            || Instant::now() >= self.deadline
+        {
+            return false;
+        }
+        state.code_queued = permit
+            .send(OutboundFrame {
+                header_json: frame.header().into_bytes(),
+                body: Vec::new(),
+            })
+            .is_ok();
+        state.code_queued
+    }
+}
+
+pub struct RemotePairHub {
+    pub(crate) store: Arc<FedStore>,
+    config: OnceLock<CpairConfig>,
+    notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
+    controls: Mutex<HashMap<PublicKey, Control>>,
+    targets: Mutex<HashMap<PublicKey, Arc<TargetWindow>>>,
+    status: Mutex<HashMap<PublicKey, Instant>>,
+    status_active: Mutex<std::collections::HashSet<PublicKey>>,
+    relay_half_open: tokio::sync::Semaphore,
+    relay_openers: Mutex<std::collections::HashSet<PublicKey>>,
+    pub(crate) confirmer: confirmer::Confirmer,
+    tasks: TaskTracker,
+    task_admission: Mutex<()>,
+    #[cfg(test)]
+    before_profile_settle: Mutex<Option<BlockingStage>>,
+    #[cfg(test)]
+    before_invalidate: Mutex<Option<AsyncStage>>,
+}
+
+#[cfg(test)]
+type BlockingStage = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+#[cfg(test)]
+type AsyncStage = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+pub fn recover_profile(
+    store: &FedStore,
+    path: &std::path::Path,
+    db: &std::path::Path,
+) -> Result<String, String> {
+    crate::cli::remote_pair::recover_profile(path, db, store).map_err(|error| error.to_string())
+}
+
+impl RemotePairHub {
+    async fn admit_leg(
+        &self,
+        window: &Arc<TargetWindow>,
+        mode: wire::Mode,
+    ) -> Option<ceremony::LegGuard> {
+        let (leg, crossed) = window.admit_leg(mode);
+        if crossed {
+            let store = Arc::clone(&self.store);
+            let window = window.row.wire;
+            let result = run_blocking("remote pairing crossed legs", move || {
+                store.remote_pair_mark_crossed(window)
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!(target: "runtime", "could not record overlapping remote pairing legs");
+            }
+        }
+        leg
+    }
+    pub fn new(store: Arc<FedStore>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            config: OnceLock::new(),
+            notices: OnceLock::new(),
+            controls: Mutex::default(),
+            targets: Mutex::default(),
+            status: Mutex::default(),
+            status_active: Mutex::default(),
+            relay_half_open: tokio::sync::Semaphore::new(crate::runtime::LISTENER_HALF_OPEN_CAP),
+            relay_openers: Mutex::default(),
+            confirmer: confirmer::Confirmer::default(),
+            tasks: TaskTracker::new(),
+            task_admission: Mutex::new(()),
+            #[cfg(test)]
+            before_profile_settle: Mutex::default(),
+            #[cfg(test)]
+            before_invalidate: Mutex::default(),
+        })
+    }
+
+    pub fn configure(&self, config: CpairConfig) {
+        let _ = self.config.set(config);
+    }
+
+    pub fn configure_notices(&self, client: Arc<dyn crate::subc::LocalManagementCall>) {
+        let _ = self.notices.set(Arc::new(
+            crate::config_consent::ManagementService::prefrontal(client),
+        ));
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.config.get().is_some()
+    }
+
+    pub(crate) fn config(&self) -> Option<&CpairConfig> {
+        self.config.get()
+    }
+
+    pub(crate) fn spawn_tracked(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> bool {
+        let Ok(_guard) = self.task_admission.lock() else {
+            return false;
+        };
+        if self.tasks.is_closed() {
+            return false;
+        }
+        self.tasks.spawn(work);
+        true
+    }
+
+    pub async fn drain(&self, budget: Duration) -> bool {
+        {
+            let Ok(_guard) = self.task_admission.lock() else {
+                return false;
+            };
+            self.tasks.close();
+        }
+        tokio::time::timeout(budget, self.tasks.wait())
+            .await
+            .is_ok()
+    }
+
+    pub(crate) fn register(self: &Arc<Self>, control: Control) -> bool {
+        let Ok(mut controls) = self.controls.lock() else {
+            return false;
+        };
+        if control.ended.is_cancelled() {
+            return false;
+        }
+        if controls
+            .get(&control.key)
+            .is_some_and(|old| old.session == control.session)
+        {
+            return true;
+        }
+        if let Some(old) = controls.insert(control.key, control.clone()) {
+            old.ended.cancel();
+        }
+        let hub = Arc::clone(self);
+        let shutdown = self.config.get().map(|config| config.shutdown.clone());
+        let retired = control.clone();
+        if !self.spawn_tracked(async move {
+            tokio::select! {
+                () = retired.ended.cancelled() => {},
+                () = async { if let Some(shutdown) = shutdown { shutdown.cancelled().await } else { std::future::pending().await } } => retired.ended.cancel(),
+            }
+            if let Ok(mut controls) = hub.controls.lock() {
+                if controls
+                    .get(&retired.key)
+                    .is_some_and(|entry| entry.session == retired.session)
+                {
+                    controls.remove(&retired.key);
+                }
+            }
+            hub.confirmer.lost(&retired);
+        }) {
+            controls.remove(&control.key);
+            return false;
+        }
+        true
+    }
+
+    fn target(&self, device: PublicKey) -> Option<Arc<TargetWindow>> {
+        self.targets.lock().ok()?.get(&device).cloned()
+    }
+
+    fn target_for_control(
+        &self,
+        control: &Control,
+        window: wire::Window,
+    ) -> Option<Arc<TargetWindow>> {
+        self.targets
+            .lock()
+            .ok()?
+            .values()
+            .find(|row| {
+                row.row.wire == window
+                    && row.control.key == control.key
+                    && row.control.session == control.session
+            })
+            .cloned()
+    }
+
+    pub(crate) async fn control_frame(self: &Arc<Self>, control: &Control, frame: Frame) {
+        if control.ended.is_cancelled()
+            || !self.controls.lock().is_ok_and(|controls| {
+                controls
+                    .get(&control.key)
+                    .is_some_and(|registered| registered.session == control.session)
+            })
+        {
+            return;
+        }
+        match frame {
+            Frame::Open { device_key, class } => match PublicKey::try_from_bytes(device_key) {
+                Ok(key) => self.open_target(control, key, class).await,
+                Err(_) => {
+                    control
+                        .send(Frame::OpenRefused(wire::OpenRefusal::Plain(
+                            RefusalCode::NotAccountDevice,
+                        )))
+                        .await;
+                }
+            },
+            Frame::Confirm { attempt, decision } => {
+                if let Some(window) = self.target_for_control(control, attempt.window) {
+                    window.confirm(attempt, decision);
+                }
+            }
+            Frame::Cancel(window) => {
+                if let Some(window) = self.target_for_control(control, window) {
+                    self.end_target(&window, RefusalCode::Expired.into()).await;
+                }
+            }
+            Frame::Code { .. } if !self.current_computer(control).await => {
+                self.confirmer.lost(control)
+            }
+            _ => self.confirmer.control_frame(control, frame).await,
+        }
+    }
+
+    pub(crate) async fn current_computer(&self, control: &Control) -> bool {
+        let store = Arc::clone(&self.store);
+        let key = control.key;
+        let read = run_blocking("remote pairing computer generation", move || {
+            store.remote_pair_computer_generation(key)
+        })
+        .await;
+        !control.ended.is_cancelled()
+            && matches!(read, Ok(Ok(Some(generation))) if generation == control.generation)
+    }
+
+    async fn open_target(self: &Arc<Self>, control: &Control, device: PublicKey, class: Class) {
+        let Some(config) = self.config.get() else {
+            return;
+        };
+        let profile = config
+            .profile
+            .as_ref()
+            .map(|paths| (paths.path.clone(), paths.store_path.clone()));
+        let store = Arc::clone(&self.store);
+        let bound = control.clone();
+        let own = config.keypair.public();
+        let opened = run_blocking("remote pairing open", move || {
+            let profile = profile.and_then(|(path, db)| {
+                crate::cli::remote_pair::remote_profile(&path, &db, class)
+                    .ok()
+                    .flatten()
+            });
+            let mut id = [0; 16];
+            rand::rngs::OsRng
+                .try_fill_bytes(&mut id)
+                .map_err(|error| error.to_string())?;
+            store
+                .remote_pair_open(RemotePairOpen {
+                    own,
+                    confirmer: bound.key,
+                    confirmer_generation: bound.generation,
+                    session_id: &hex::encode(bound.session),
+                    device,
+                    class,
+                    profile,
+                    id,
+                })
+                .map_err(|error| error.to_string())
+        })
+        .await;
+        let row = match opened {
+            Ok(Ok(Ok(row))) => row,
+            Ok(Ok(Err(refusal))) => {
+                control.send(Frame::OpenRefused(refusal)).await;
+                return;
+            }
+            _ => {
+                control
+                    .send(Frame::OpenRefused(wire::OpenRefusal::Plain(
+                        RefusalCode::TargetUnavailable,
+                    )))
+                    .await;
+                return;
+            }
+        };
+        let name = safe_name(&control.name, control.key);
+        let confirmer_name =
+            wire::ConfirmerName::new(name).expect("display-safe name or fingerprint");
+        let window = Arc::new(TargetWindow {
+            deadline: Instant::now()
+                + Duration::from_millis(row.deadline_ms.saturating_sub(fed_core::time::now_ms())),
+            binding: wire::Binding {
+                window: row.wire,
+                class,
+                confirmer_key: *control.key.as_bytes(),
+                confirmer_name,
+            },
+            row,
+            control: control.clone(),
+            opened: CancellationToken::new(),
+            cancel: CancellationToken::new(),
+            state: Mutex::default(),
+            decision: tokio::sync::Notify::new(),
+            ending: std::sync::atomic::AtomicBool::new(false),
+            terminal_sent: std::sync::atomic::AtomicBool::new(false),
+        });
+        let added = self.targets.lock().is_ok_and(|mut targets| {
+            targets.insert(device, Arc::clone(&window));
+            true
+        });
+        if !added || !control.send(Frame::Opened(window.row.wire)).await {
+            self.end_target(&window, EndFailure::SESSION_LOST).await;
+            return;
+        }
+        window.opened.cancel();
+        let hub = Arc::clone(self);
+        let watched = Arc::clone(&window);
+        let shutdown = config.shutdown.clone();
+        if !self.spawn_tracked(async move {
+            let failure = tokio::select! {
+                biased;
+                () = watched.control.ended.cancelled() => EndFailure::SESSION_LOST,
+                () = shutdown.cancelled() => EndFailure::SESSION_LOST,
+                () = watched.cancel.cancelled() => return,
+                () = tokio::time::sleep_until(watched.deadline) => RefusalCode::Expired.into(),
+            };
+            hub.end_target(&watched, failure).await;
+        }) {
+            self.end_target(&window, EndFailure::SESSION_LOST).await;
+            return;
+        }
+        if wire::mode(wire::Leg::Relay, device.as_bytes(), own.as_bytes())
+            == Ok(wire::Mode::TargetRelay)
+        {
+            let hub = Arc::clone(self);
+            self.spawn_tracked(async move {
+                hub.open_relay(window).await;
+            });
+        }
+    }
+
+    async fn end_target(&self, window: &TargetWindow, failure: EndFailure) {
+        use std::sync::atomic::Ordering;
+        if window.ending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let stage = self.before_invalidate.lock().unwrap().take();
+            if let Some((entered, release)) = stage {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        window.cancel.cancel();
+        let row = window.row.clone();
+        let store = Arc::clone(&self.store);
+        let outcome = run_blocking("remote pairing end", move || {
+            // Fence the durable row before writing its terminal audit or
+            // receipt. A slow or failed cleanup cannot restore authority.
+            for retry in 0..3 {
+                match store.remote_pair_mark_dead(row.wire, failure.save_receipt) {
+                    Ok(true) => break,
+                    Ok(false) => return store.remote_pair_was_granted(row.wire).map(|granted| {
+                        if granted { wire::DoneOutcome::Granted } else { wire::DoneOutcome::NotGranted }
+                    }),
+                    Err(error) if retry == 2 => {
+                        tracing::warn!(target: "runtime", "remote pairing window invalidation failed: {error}");
+                        return Err(error);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+            for retry in 0..3 {
+                match store.remote_pair_end(&row, failure.cause, failure.save_receipt) {
+                    Ok(_) => return Ok(wire::DoneOutcome::NotGranted),
+                    Err(error) if retry == 2 => tracing::warn!(target: "runtime", "remote pairing window cleanup failed: {error}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                }
+            }
+            Ok(wire::DoneOutcome::NotGranted)
+        }).await;
+        self.remove_target(window);
+        if let Ok(Ok(outcome)) = outcome {
+            let refusal = if outcome == wire::DoneOutcome::NotGranted {
+                failure.code
+            } else {
+                None
+            };
+            window.send_terminal(outcome, refusal).await;
+        }
+    }
+
+    fn remove_target(&self, window: &TargetWindow) {
+        if let Ok(mut targets) = self.targets.lock() {
+            if targets
+                .get(&window.row.device.key)
+                .is_some_and(|entry| entry.row.wire == window.row.wire)
+            {
+                targets.remove(&window.row.device.key);
+            }
+        }
+    }
+}
+
+pub(crate) fn safe_name(name: &str, key: PublicKey) -> String {
+    if name.trim().is_empty()
+        || name.chars().count() > wire::CONFIRMER_NAME_MAX_CHARS
+        || fed_core::pairing::display_safe(name) != name
+    {
+        key.fingerprint()[..8].to_owned()
+    } else {
+        name.to_owned()
+    }
+}

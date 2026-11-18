@@ -1462,4 +1462,97 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 WHERE state IN ('open','claimed','pending');
         ",
     },
+    Migration {
+        version: 75,
+        statements: "
+            ALTER TABLE rdv_registry_platform ADD COLUMN enrollment_id TEXT;
+            ALTER TABLE rdv_registry_platform ADD COLUMN supersession_generation TEXT;
+            ALTER TABLE rdv_registry_platform ADD COLUMN capabilities TEXT;
+            CREATE TABLE remote_pair_windows (
+                generation INTEGER PRIMARY KEY AUTOINCREMENT,
+                window_id BLOB NOT NULL UNIQUE CHECK (length(window_id) = 16),
+                confirmer TEXT NOT NULL,
+                confirmer_generation INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                device TEXT NOT NULL,
+                enrollment_id TEXT NOT NULL,
+                supersession TEXT NULL,
+                roster_version INTEGER NOT NULL,
+                class TEXT NOT NULL CHECK (class IN ('phone', 'app')),
+                profile TEXT NOT NULL,
+                profile_digest BLOB NOT NULL CHECK (length(profile_digest) = 32),
+                opened_ms INTEGER NOT NULL,
+                deadline_ms INTEGER NOT NULL,
+                owner TEXT NULL,
+                dead INTEGER NOT NULL DEFAULT 0 CHECK (dead IN (0, 1)),
+                terminal_receipt INTEGER NOT NULL DEFAULT 1 CHECK (terminal_receipt IN (0, 1)),
+                crossed INTEGER NOT NULL DEFAULT 0 CHECK (crossed IN (0, 1)),
+                transcript BLOB NULL CHECK (transcript IS NULL OR length(transcript) = 32),
+                consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0, 1))
+            );
+            CREATE UNIQUE INDEX remote_pair_window_confirmer ON remote_pair_windows(confirmer) WHERE dead = 0;
+            CREATE UNIQUE INDEX remote_pair_window_device ON remote_pair_windows(device) WHERE dead = 0;
+            CREATE TABLE remote_pair_opens (
+                confirmer TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                opened_ms INTEGER NOT NULL,
+                PRIMARY KEY (confirmer, generation)
+            );
+            CREATE INDEX remote_pair_opens_age ON remote_pair_opens(opened_ms);
+            CREATE TABLE remote_pair_receipts (
+                device TEXT NOT NULL,
+                window_id BLOB NOT NULL CHECK (length(window_id) = 16),
+                generation INTEGER NOT NULL,
+                transcript BLOB NULL CHECK (transcript IS NULL OR length(transcript) = 32),
+                pairing_id TEXT NULL,
+                expires_ms INTEGER NOT NULL,
+                PRIMARY KEY (device, window_id, generation)
+            );
+            CREATE INDEX remote_pair_receipts_age ON remote_pair_receipts(expires_ms);
+            CREATE TABLE remote_pair_profile_commits (
+                window_id BLOB NOT NULL CHECK (length(window_id) = 16),
+                generation INTEGER NOT NULL,
+                device TEXT NOT NULL,
+                pairing_generation INTEGER NOT NULL,
+                profile TEXT NOT NULL,
+                PRIMARY KEY (window_id, generation)
+            );
+            CREATE TABLE remote_pair_permissions (
+                peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
+                pairing_generation INTEGER NOT NULL,
+                phone INTEGER NOT NULL CHECK (phone IN (0, 1)),
+                app INTEGER NOT NULL CHECK (app IN (0, 1))
+            );
+            CREATE TABLE remote_pair_grants (
+                peer_pubkey_hex TEXT PRIMARY KEY REFERENCES roster(peer_pubkey_hex) ON DELETE CASCADE,
+                pairing_generation INTEGER NOT NULL,
+                confirmer TEXT NOT NULL,
+                vault_held INTEGER NOT NULL CHECK (vault_held IN (0, 1))
+            );
+            CREATE INDEX remote_pair_grants_confirmer ON remote_pair_grants(confirmer);
+
+            CREATE TRIGGER remote_pair_roster_update AFTER UPDATE ON roster
+            WHEN NEW.provenance IS NOT OLD.provenance
+                OR NEW.device_class IS NOT OLD.device_class
+                OR NEW.device_epoch != OLD.device_epoch
+                OR NEW.ceremony_counter != OLD.ceremony_counter
+            BEGIN
+                DELETE FROM remote_pair_permissions WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+                DELETE FROM remote_pair_grants WHERE peer_pubkey_hex = OLD.peer_pubkey_hex
+                    AND NEW.ceremony_counter != OLD.ceremony_counter;
+                DELETE FROM remote_pair_profile_commits WHERE device = OLD.peer_pubkey_hex;
+                DELETE FROM remote_pair_receipts WHERE device = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER remote_pair_roster_delete AFTER DELETE ON roster BEGIN
+                DELETE FROM remote_pair_permissions WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+                DELETE FROM remote_pair_grants WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+                DELETE FROM remote_pair_profile_commits WHERE device = OLD.peer_pubkey_hex;
+                DELETE FROM remote_pair_receipts WHERE device = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER remote_pair_tombstone AFTER INSERT ON rdv_tombstones BEGIN
+                DELETE FROM remote_pair_profile_commits WHERE device = NEW.x25519_pubkey_hex;
+                DELETE FROM remote_pair_receipts WHERE device = NEW.x25519_pubkey_hex;
+            END;
+        ",
+    },
 ];

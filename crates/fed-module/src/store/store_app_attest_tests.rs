@@ -52,6 +52,18 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
               DROP TRIGGER peer_catalogs_roster_delete;
               DROP TRIGGER peer_catalogs_tombstone;
               DROP TABLE peer_catalogs;
+              DROP TRIGGER remote_pair_roster_update;
+              DROP TRIGGER remote_pair_roster_delete;
+              DROP TRIGGER remote_pair_tombstone;
+              DROP TABLE remote_pair_permissions;
+              DROP TABLE remote_pair_grants;
+              DROP TABLE remote_pair_windows;
+              DROP TABLE remote_pair_opens;
+              DROP TABLE remote_pair_receipts;
+              DROP TABLE remote_pair_profile_commits;
+              ALTER TABLE rdv_registry_platform DROP COLUMN enrollment_id;
+              ALTER TABLE rdv_registry_platform DROP COLUMN supersession_generation;
+              ALTER TABLE rdv_registry_platform DROP COLUMN capabilities;
              ALTER TABLE dedup_ledger DROP COLUMN deferred;
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_row_count;
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_reserved_bytes;

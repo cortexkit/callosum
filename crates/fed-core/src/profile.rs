@@ -199,6 +199,53 @@ pub struct Profile {
     pub expose_profiles: BTreeMap<String, Vec<ExposeEntry>>,
     /// Additional operation allowlists for short-lived share sessions, by expose profile.
     pub share_operations: BTreeMap<String, Vec<ExposeEntry>>,
+    /// Initial exposure assignments for new remotely paired devices.
+    pub remote_pairing: RemotePairingProfiles,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemotePairingProfiles {
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    pub phone: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    pub app: Option<String>,
+}
+
+impl RemotePairingProfiles {
+    pub fn get(&self, class: crate::remote_pair::Class) -> Option<&str> {
+        match class {
+            crate::remote_pair::Class::Phone => self.phone.as_deref(),
+            crate::remote_pair::Class::App => self.app.as_deref(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn remote_pair_profiles_require_existing_class_compatible_assignments() {
+    let parse = |section: serde_json::Value| {
+        Profile::validate_configuration(
+            &serde_json::json!({
+                "device_key_path": "key.json",
+                "expose_profiles": {
+                    "mobile": {"expose": [{"module":"claustrum", "operation":"secret.home"}]},
+                    "desktop": {"expose": []},
+                },
+                "remote_pairing": section,
+            })
+            .to_string(),
+        )
+    };
+    assert!(parse(serde_json::json!({"profiles":{"phone":"mobile","app":"desktop"}})).is_ok());
+    for invalid in [
+        serde_json::json!({"profiles":{"phone":"missing"}}),
+        serde_json::json!({"profiles":{"app":"mobile"}}),
+        serde_json::json!({"profiles":{"computer":"desktop"}}),
+        serde_json::json!({"profiles":{"app":null}}),
+    ] {
+        assert!(parse(invalid.clone()).is_err(), "accepted {invalid}");
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -844,6 +891,14 @@ struct RawProfile {
     peers: Vec<RawPeer>,
     #[serde(default)]
     expose_profiles: BTreeMap<String, serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    remote_pairing: Option<RawRemotePairing>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRemotePairing {
+    profiles: RemotePairingProfiles,
 }
 
 #[derive(Deserialize)]
@@ -1334,7 +1389,24 @@ impl Profile {
             None => None,
         };
 
-        Ok(Self {
+        let remote_pairing = raw
+            .remote_pairing
+            .map(|raw| raw.profiles)
+            .unwrap_or_default();
+        for class in [
+            crate::remote_pair::Class::Phone,
+            crate::remote_pair::Class::App,
+        ] {
+            if let Some(name) = remote_pairing.get(class) {
+                if !expose_profiles.contains_key(name) {
+                    return Err(ProfileError::Parse(format!(
+                        "remote_pairing.profiles.{} references an unknown exposure profile: {name}",
+                        class.as_str()
+                    )));
+                }
+            }
+        }
+        let profile = Self {
             device_key_path: PathBuf::from(raw.device_key_path),
             listen_addr: raw.listen_addr,
             mdns_advertise: raw.mdns_advertise,
@@ -1345,7 +1417,14 @@ impl Profile {
             peers,
             expose_profiles,
             share_operations,
-        })
+            remote_pairing,
+        };
+        if let Some(app) = profile.remote_pairing.app.as_deref() {
+            profile.validate_app_expose_profile(app).map_err(|error| {
+                ProfileError::Parse(format!("remote_pairing.profiles.app: {error}"))
+            })?;
+        }
+        Ok(profile)
     }
 
     /// Every profile knob whose value differs from its built-in default, as
@@ -1376,6 +1455,7 @@ impl Profile {
             peers,
             expose_profiles: _,
             share_operations: _,
+            remote_pairing: _,
         } = self;
         let mut out = Vec::new();
         let flags = [

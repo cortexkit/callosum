@@ -112,6 +112,7 @@ async fn trial_from(
         SocketAddr::new(source, 40000),
         limits,
         Some((&b.hub, Instant::now())),
+        None,
     )
     .await;
     drop(theirs);
@@ -269,6 +270,7 @@ async fn the_grant_transaction_rechecks_the_deadline_with_a_fresh_clock() {
             &a.mid,
             &b.mid,
             "prompt",
+            false,
             claimed + 1_000,
         )
         .unwrap();

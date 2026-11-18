@@ -169,6 +169,7 @@ pub(crate) struct Accepted {
     pub pending: Option<Pending>,
     /// A computer pairing session (fed-wire §3.8) holding its window.
     pub cpair: Option<crate::cpair_runtime::CpairAccepted>,
+    pub remote_pairing: Option<crate::remote_pair_runtime::Accepted>,
 }
 
 pub(crate) struct Pending {
@@ -244,7 +245,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     source: std::net::SocketAddr,
     limits: &TrialLimits,
 ) -> Result<Accepted, AcceptError> {
-    accept_with_computer_pairing(stream, local, pins, store, source, limits, None).await
+    accept_with_computer_pairing(stream, local, pins, store, source, limits, None, None).await
 }
 
 /// [`accept`], with the computer pairing trial (fed-wire §3.8) after both
@@ -252,6 +253,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 /// under the computer pairing prologue, whether or not a window is open.
 /// `cpair` carries the hub and the instant the connection was accepted,
 /// which starts the hold's 10 s deadline.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &DeviceKeypair,
@@ -260,6 +262,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
     source: std::net::SocketAddr,
     limits: &TrialLimits,
     cpair: Option<(&crate::cpair_runtime::CpairHub, Instant)>,
+    remote_pairing: Option<(&Arc<crate::remote_pair_runtime::RemotePairHub>, Instant)>,
 ) -> Result<Accepted, AcceptError> {
     let message1 = read_handshake_record::<96>(stream)
         .await
@@ -278,6 +281,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                 noise,
                 pending: None,
                 cpair: None,
+                remote_pairing: None,
             });
         }
         PlainIkTrial::Unknown(key) => return Err(AcceptError::Unknown(key)),
@@ -365,6 +369,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                     handshake_hash,
                 }),
                 cpair: None,
+                remote_pairing: None,
             })
         }
         None => {
@@ -385,6 +390,29 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                         noise,
                         pending: None,
                         cpair: Some(accepted),
+                        remote_pairing: None,
+                    });
+                }
+            }
+            if let Some((hub, accepted_at)) =
+                remote_pairing.filter(|(hub, _)| hub.ready() && allowed)
+            {
+                if let Some((noise, accepted)) = hub
+                    .try_remote_accept(
+                        stream,
+                        &message1,
+                        local,
+                        fed_core::remote_pair::Mode::Direct,
+                        accepted_at,
+                        None,
+                    )
+                    .await
+                {
+                    return Ok(Accepted {
+                        noise,
+                        pending: None,
+                        cpair: None,
+                        remote_pairing: Some(accepted),
                     });
                 }
             }

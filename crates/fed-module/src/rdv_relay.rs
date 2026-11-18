@@ -257,6 +257,7 @@ async fn connect_relay_noise(
     connect_relay_noise_with_store(keypair, peer_key, ticket, role, None).await
 }
 
+#[cfg(test)]
 pub(crate) async fn connect_relay_noise_with_store(
     keypair: &DeviceKeypair,
     peer_key: PublicKey,
@@ -264,6 +265,19 @@ pub(crate) async fn connect_relay_noise_with_store(
     role: RelayNoiseRole,
     store: Option<&Arc<FedStore>>,
 ) -> Result<(RelayCarrier, NoiseSession), RelayDialError> {
+    connect_relay_granted(keypair, peer_key, ticket, role, store, None)
+        .await?
+        .ok_or_else(|| RelayDialError::Noise("unexpected standalone session".into()))
+}
+
+pub(crate) async fn connect_relay_granted(
+    keypair: &DeviceKeypair,
+    peer_key: PublicKey,
+    ticket: &RelayGrantTicket,
+    role: RelayNoiseRole,
+    store: Option<&Arc<FedStore>>,
+    remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
+) -> Result<Option<(RelayCarrier, NoiseSession)>, RelayDialError> {
     let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
         .map_err(|e| RelayDialError::BadGrant(format!("grant peer is not a public key: {e}")))?;
     if grant_peer != peer_key {
@@ -283,13 +297,66 @@ pub(crate) async fn connect_relay_noise_with_store(
                 .await
                 .map_err(map_noise_error)?,
             RelayNoiseRole::Responder => {
-                let pinned = [peer_key];
-                respond(&mut carrier, keypair, &pinned)
+                if let Some(hub) = remote_pairing.filter(|hub| hub.ready()) {
+                    use fed_core::pairing::{plain_ik_trial, PlainIkTrial};
+                    use fed_core::transport::{read_handshake_record, HANDSHAKE_TIMEOUT};
+                    let accepted = tokio::time::Instant::now();
+                    let verified = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                        let msg1 = read_handshake_record::<96>(&mut carrier)
+                            .await
+                            .map_err(map_noise_error)?;
+                        match plain_ik_trial(&msg1, keypair, &[peer_key])
+                            .map_err(|error| RelayDialError::Noise(error.to_string()))?
+                        {
+                            PlainIkTrial::Pinned(handshake) => {
+                                let complete = handshake
+                                    .finish()
+                                    .map_err(|error| RelayDialError::Noise(error.to_string()))?;
+                                Ok((
+                                    complete
+                                        .send_message2(&mut carrier)
+                                        .await
+                                        .map_err(map_noise_error)?,
+                                    None,
+                                ))
+                            }
+                            PlainIkTrial::Failed => hub
+                                .try_remote_accept(
+                                    &mut carrier,
+                                    &msg1,
+                                    keypair,
+                                    fed_core::remote_pair::Mode::DeviceRelay,
+                                    accepted,
+                                    Some(peer_key),
+                                )
+                                .await
+                                .map(|(noise, slot)| (noise, Some(slot)))
+                                .ok_or_else(|| {
+                                    RelayDialError::Noise("first message refused".into())
+                                }),
+                            PlainIkTrial::Unknown(_) => {
+                                Err(RelayDialError::Noise("first message refused".into()))
+                            }
+                        }
+                    })
                     .await
-                    .map_err(map_noise_error)?
+                    .map_err(|_| RelayDialError::Noise("handshake timed out".into()))??;
+                    if let Some(slot) = verified.1 {
+                        let worker = Arc::clone(hub);
+                        hub.spawn_tracked(async move {
+                            worker.run_accepted(carrier, verified.0, slot).await;
+                        });
+                        return Ok(None);
+                    }
+                    verified.0
+                } else {
+                    respond(&mut carrier, keypair, &[peer_key])
+                        .await
+                        .map_err(map_noise_error)?
+                }
             }
         };
-        Ok((carrier, noise))
+        Ok(Some((carrier, noise)))
     }
     .await;
     // The caller records the attempt's outcome next, and a stage stamp written
@@ -1462,6 +1529,96 @@ mod tests {
                 .collect(),
             connection_attempt_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn remote_pair_receipt_does_not_steal_an_ordinary_relay_reconnect() {
+        let (dir, store) = attempt_store();
+        let mut keys = [
+            DeviceKeypair::generate().unwrap(),
+            DeviceKeypair::generate().unwrap(),
+        ];
+        keys.sort_by_key(DeviceKeypair::public);
+        let [device, target] = keys;
+        let device_key = device.public();
+        let target_key = target.public();
+        store
+            .migrate_profile_verified(&[(device_key, true)])
+            .unwrap();
+        let db = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        db.execute(
+            "INSERT INTO remote_pair_receipts VALUES(?1, zeroblob(16), 1, zeroblob(32), NULL, ?2)",
+            rusqlite::params![device_key.to_hex(), fed_core::time::now_ms() + 60_000],
+        )
+        .unwrap();
+        let hub = crate::remote_pair_runtime::RemotePairHub::new(Arc::clone(&store));
+        let target = Arc::new(target);
+        hub.configure(crate::cpair_runtime::CpairConfig {
+            keypair: Arc::clone(&target),
+            relay_control: None,
+            profile: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ticket = ticket_for(&target, &device, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
+        ticket.grant.side = PipeSide::B;
+        assert!(
+            hub.redeem(&ticket, device_key).await,
+            "the stored receipt also admits a status trial"
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let challenge = ServerMessage::RelayChallenge(RelayChallenge {
+                challenge_id: "01JCHALLENGE000000000000000".into(),
+                nonce: "55".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::from(4_102_444_800_000),
+            });
+            ws.send(Message::Text(canonical_json(&challenge).unwrap().into()))
+                .await
+                .unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(
+                parse_client_message(hello.to_text().unwrap().as_bytes()),
+                Ok(ClientMessage::RelayHello(_))
+            ));
+            let ready = ServerMessage::RelayReady(RelayReady {
+                server_seq: Some(DecimalString::from(2)),
+            });
+            ws.send(Message::Text(canonical_json(&ready).unwrap().into()))
+                .await
+                .unwrap();
+            let mut carrier = WsCarrier::new(ws);
+            let mut noise = initiate(&mut carrier, &device, target_key).await.unwrap();
+            let hello = exchange_hello(&mut carrier, &mut noise, &hello_params("peer"))
+                .await
+                .unwrap();
+            assert_eq!(hello.peer_incarnation, CLIENT_INCARNATION);
+        });
+        timeout(Duration::from_secs(30), async {
+            let (mut carrier, mut noise) = connect_relay_granted(
+                &target,
+                device_key,
+                &ticket,
+                RelayNoiseRole::Responder,
+                Some(&store),
+                Some(&hub),
+            )
+            .await
+            .unwrap()
+            .expect("ordinary Noise carrier");
+            let hello = exchange_hello(&mut carrier, &mut noise, &hello_params("client"))
+                .await
+                .unwrap();
+            assert_eq!(hello.peer_incarnation, PEER_INCARNATION);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+        drop((db, hub, store));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // Setup-stage stamps are written beside the dial, not in its way. Kept in

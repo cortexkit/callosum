@@ -90,6 +90,58 @@ async fn small_duplex_driver() -> (
 }
 
 #[tokio::test(start_paused = true)]
+async fn standalone_frame_write_times_out_at_the_earlier_deadline() {
+    use crate::remote_pair::{Frame, Outcome};
+
+    for budget in [Duration::from_millis(50), BYE_WRITE_TIMEOUT * 2] {
+        let ((_, mut noise, _), _) = establish_pair(CarrierKind::Tcp).await;
+        let (stream, _nonreading_peer) = tokio::io::duplex(8);
+        let (mut stream, mut blocked) = WritePendingStream::new(Box::new(stream) as TestStream);
+        let frame = Frame::Result(Outcome::NotGranted).encode();
+        let deadline = Instant::now() + budget;
+        let send = send_standalone_frame_bounded(&mut stream, &mut noise, &frame, deadline);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        blocked.try_recv().expect("the write must stall mid-record");
+
+        tokio::time::advance(budget.min(BYE_WRITE_TIMEOUT)).await;
+        assert!(matches!(
+            futures_util::poll!(&mut send),
+            std::task::Poll::Ready(Err(ByeSendError::Timeout))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn retirement_observer_runs_once_at_rekey_and_cannot_panic_the_driver() {
+    let (mut driver, handle, mut events, peer, _, _) = small_duplex_driver().await;
+    let (signal, retired) = oneshot::channel();
+    driver.observe_retirement(|| {
+        signal.send(()).unwrap();
+        panic!("observer panic must not abort the connection task");
+    });
+    let trigger = driver.rekey_trigger();
+    let task = tokio::spawn(driver.run());
+    trigger.request();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap(),
+        Some(SessionEvent::RekeyDue { .. })
+    ));
+    retired.await.unwrap();
+    assert!(!handle.is_closed());
+    drop(peer);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap(),
+        Some(SessionEvent::Closed(CloseReason::Transport { .. }))
+    ));
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn violation_during_write_finishes_the_frame_then_sends_bye_and_eof() {
     let (driver, handle, mut events, mut peer, mut noise, mut blocked) =
         small_duplex_driver().await;

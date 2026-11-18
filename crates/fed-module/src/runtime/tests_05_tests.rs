@@ -768,6 +768,7 @@
         )
         .await;
         let prepared = PreparedSession {
+            remote_pairing_generation: None,
             stream: challenger_stream,
             noise: challenger_noise,
             negotiated: challenger_negotiated,
@@ -861,6 +862,7 @@
         )
         .await;
         let prepared = PreparedSession {
+            remote_pairing_generation: None,
             stream,
             noise,
             negotiated,
@@ -947,6 +949,7 @@
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            remote_pairing: Default::default(),
             secrets: Default::default(),
             health: Arc::clone(&health),
             shutdown: shutdown.clone(),
@@ -1092,6 +1095,7 @@
             pending: VecDeque::new(),
         };
         let prepared = PreparedSession {
+            remote_pairing_generation: None,
             stream: Box::new(local_two),
             noise: local_noise,
             negotiated: local_negotiated.unwrap(),

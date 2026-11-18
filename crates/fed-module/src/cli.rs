@@ -28,6 +28,7 @@ pub(crate) mod computer_pair;
 pub(crate) mod device_approval;
 mod device_approval_ops;
 pub(crate) mod enrollment;
+pub(crate) mod remote_pair;
 mod secret_ops;
 use enrollment::*;
 pub(crate) mod qr_pair;

@@ -274,6 +274,9 @@ fn export_table_rows(
         if spec.name == "fed_enrollment_state" && source_schema < 72 {
             return Ok(Vec::new());
         }
+        if is_remote_pair_trust_table(spec.name) && source_schema < 75 {
+            return Ok(Vec::new());
+        }
         return Err(trust_error(format!(
             "source store is missing trust table '{}'",
             spec.name
@@ -395,6 +398,10 @@ pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, S
     })
 }
 
+fn is_remote_pair_trust_table(name: &str) -> bool {
+    matches!(name, "remote_pair_permissions" | "remote_pair_grants")
+}
+
 fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
     let calculated = trust_digest(document)?;
     if calculated != document.digest {
@@ -423,6 +430,9 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
                 continue;
             }
             if spec.name == "fed_enrollment_state" && document.schema_version < 72 {
+                continue;
+            }
+            if is_remote_pair_trust_table(spec.name) && document.schema_version < 75 {
                 continue;
             }
             return Err(trust_error(format!(
@@ -644,6 +654,15 @@ fn prepared_trust_rows(
                     .iter()
                     .map(
                         |column| match row.get(*column).unwrap_or(&TrustSqlValue::Null) {
+                            // The restored roster starts every pairing at zero.
+                            // Keep its consent and vault hold, not the source
+                            // store's session generation.
+                            TrustSqlValue::Integer(_)
+                                if is_remote_pair_trust_table(spec.name)
+                                    && *column == "pairing_generation" =>
+                            {
+                                Ok(rusqlite::types::Value::Integer(0))
+                            }
                             TrustSqlValue::Null => Ok(rusqlite::types::Value::Null),
                             TrustSqlValue::Integer(value) => {
                                 Ok(rusqlite::types::Value::Integer(*value))

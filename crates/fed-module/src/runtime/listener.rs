@@ -34,6 +34,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
         limits,
         source,
         cpair,
+        remote_pairing,
     }) = pairing
     {
         match crate::qr_pairing::accept_with_computer_pairing(
@@ -44,6 +45,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
             source,
             limits,
             cpair,
+            remote_pairing,
         )
         .await
         {
@@ -83,6 +85,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
             noise,
             pending: None,
             cpair: None,
+            remote_pairing: None,
         }
     };
     Ok(Some((stream, session)))
@@ -97,6 +100,10 @@ pub(crate) struct ListenerPairing<'a> {
     pub(crate) source: SocketAddr,
     /// The computer pairing hub and the instant the connection was accepted.
     pub(crate) cpair: Option<(&'a crate::cpair_runtime::CpairHub, tokio::time::Instant)>,
+    pub(crate) remote_pairing: Option<(
+        &'a Arc<crate::remote_pair_runtime::RemotePairHub>,
+        tokio::time::Instant,
+    )>,
 }
 
 pub(super) async fn accept_with_backoff<T, F, Fut>(
@@ -206,6 +213,7 @@ pub(super) async fn run_listener_with_pairing_limits(
             // this task ends: routed, failed, timed out or closed.
             let _permit = permit;
             let cpair = router.cpair();
+            let remote_pairing = router.remote_pairing();
             let mut all_pins = static_pins;
             for key in router.pinned_keys() {
                 if !all_pins.contains(&key) {
@@ -225,6 +233,7 @@ pub(super) async fn run_listener_with_pairing_limits(
                         limits: &pairing_limits,
                         source: addr,
                         cpair: Some((&cpair, accepted_at)),
+                        remote_pairing: Some((&remote_pairing, accepted_at)),
                     }),
                 ),
             )
@@ -234,7 +243,14 @@ pub(super) async fn run_listener_with_pairing_limits(
             // failures are conspicuous; malformed traffic remains debug-only.
             match result {
                 Ok(Ok(Some((stream, session)))) => {
-                    if let Some(accepted) = session.cpair {
+                    if let Some(accepted) = session.remote_pairing {
+                        drop(_permit);
+                        drop(source_slot);
+                        let hub = Arc::clone(&remote_pairing);
+                        remote_pairing.spawn_tracked(async move {
+                            hub.run_accepted(stream, session.noise, accepted).await;
+                        });
+                    } else if let Some(accepted) = session.cpair {
                         // Tracked by the hub, so shutdown drains it; the
                         // session itself watches its window's cancellation.
                         let hub = Arc::clone(&cpair);

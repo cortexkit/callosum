@@ -20,6 +20,14 @@ impl VaultPeer {
         exposed: bool,
         release_build: Arc<AtomicBool>,
     ) -> Self {
+        Self::with_events(class, exposed, release_build).await.0
+    }
+
+    async fn with_events(
+        class: Option<DeviceClass>,
+        exposed: bool,
+        release_build: Arc<AtomicBool>,
+    ) -> (Self, mpsc::Receiver<SessionEvent>) {
         let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
         let exposure = if exposed {
             fed_core::profile::PHONE_VAULT_OPERATIONS
@@ -33,7 +41,7 @@ impl VaultPeer {
             Vec::new()
         };
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
-        let (session, _events, dispatch, _link) =
+        let (session, events, dispatch, _link) =
             harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
@@ -62,14 +70,17 @@ impl VaultPeer {
             u64::MAX,
             out,
         );
-        Self {
-            harness,
-            session,
-            dispatch,
-            forwarder,
-            output,
-            release_build,
-        }
+        (
+            Self {
+                harness,
+                session,
+                dispatch,
+                forwarder,
+                output,
+                release_build,
+            },
+            events,
+        )
     }
 
     async fn call(&mut self, seq: u64, method: &str) -> crate::forwarder::OutboundCallFrame {
@@ -139,6 +150,92 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
 }
 
 #[tokio::test]
+async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_until_cleared() {
+    let (mut peer, events) = VaultPeer::with_events(
+        Some(DeviceClass::Phone),
+        true,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    let key = peer.harness.peer_public;
+    let store = Arc::clone(&peer.harness.store);
+    store.migrate_profile_verified(&[(key, true)]).unwrap();
+    let version = store.roster_entry(key).unwrap().unwrap().roster_version;
+    let path = peer.harness.root.join("store.db");
+    crate::store::roster_cli_set_class(&path, key, version, None, "phone").unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute("INSERT INTO remote_pair_grants SELECT peer_pubkey_hex, ceremony_counter, ?2, 1 FROM roster WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![key.to_hex(), DeviceKeypair::generate().unwrap().public().to_hex()]).unwrap();
+    let local = sender_local_catalog(
+        1,
+        vec![sender_local_module(
+            "claustrum".into(),
+            vec![],
+            vec!["secret.home".into()],
+        )],
+    );
+
+    let dispatch = Arc::new(PeerDispatch::with_identity_provider(
+        Arc::clone(&peer.dispatch),
+        peer_bind_identity(
+            &peer.session.peer,
+            Arc::clone(&peer.harness.admission),
+            Arc::clone(&peer.release_build),
+        ),
+    ));
+    let (tx, rx) = mpsc::channel(8);
+    peer.forwarder = Forwarder::with_execution_budget_and_authority(
+        dispatch,
+        Arc::new(RingAdmission::new()),
+        Arc::clone(&store),
+        key.fingerprint(),
+        ExecutionBudget::new(8),
+        Duration::from_secs(30),
+        false,
+        u64::MAX,
+        Some(Arc::clone(&peer.harness.admission)),
+        watch::channel(None).1,
+        tx,
+    );
+    peer.output = rx;
+    assert_refused(&peer.call(1, "secret.home").await);
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+
+    peer.session
+        .shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(local))));
+    let shutdown = peer.session.shared.shutdown.clone();
+    Arc::make_mut(&mut peer.session.peer).keepalive_interval_ms = 300_000;
+    let mut passes = peer.session.snapshot_passes_completed.subscribe();
+    let mut harness = peer.harness;
+    let task = harness.spawn_production_session(peer.session, events);
+    assert_eq!(
+        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        serde_json::json!([])
+    );
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        passes.wait_for(|passes| *passes >= 2),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let generation = store.remote_pair_vault_hold(key).unwrap().unwrap();
+    assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
+    let modules = catalog_frame(harness.next_peer_catalog_frame().await).1["modules"].clone();
+    assert_eq!(
+        modules[0]["management"]["operations"][0]["name"],
+        "secret.home"
+    );
+    shutdown.cancel();
+    task.await.unwrap();
+    drop((db, store, peer.forwarder, peer.output, peer.dispatch));
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn phone_vault_secret_home_dispatches_for_phone_only() {
     let mut phone = VaultPeer::new(Some(DeviceClass::Phone), true).await;
     assert_eq!(phone.call(1, "secret.home").await.body, b"vault reply");
@@ -183,7 +280,8 @@ async fn phone_exposed_to_transfer_operation_is_refused() {
     peer.harness.admission.lock_state().static_expose = vec![ExposeEntry::Operation {
         module: "claustrum".into(),
         operation: "credential.public_key".into(),
-    }].into();
+    }]
+    .into();
     assert_refused(&peer.call(1, "credential.public_key").await);
     assert_eq!(peer.dispatch.dispatched_calls(), 0);
     peer.cleanup();
@@ -265,7 +363,11 @@ fn build_classes(peer: &VaultPeer) -> Vec<Option<String>> {
 #[tokio::test]
 async fn release_build_stamp_needs_a_verified_phone() {
     for (class, verified, expected) in [
-        (Some(DeviceClass::Phone), true, Some("production".to_string())),
+        (
+            Some(DeviceClass::Phone),
+            true,
+            Some("production".to_string()),
+        ),
         (Some(DeviceClass::Phone), false, None),
         (Some(DeviceClass::Sim), true, None),
         (Some(DeviceClass::App), true, None),
@@ -289,12 +391,19 @@ async fn release_build_stamp_needs_a_verified_phone() {
                 Arc::clone(&peer.harness.admission),
                 Arc::clone(&flag),
             )();
-            assert_eq!(identity.build_class, expected, "{class:?} verified={verified}");
+            assert_eq!(
+                identity.build_class, expected,
+                "{class:?} verified={verified}"
+            );
             peer.cleanup();
             continue;
         };
         assert_eq!(peer.call(1, operation).await.body, b"vault reply");
-        assert_eq!(build_classes(&peer), [expected], "{class:?} verified={verified}");
+        assert_eq!(
+            build_classes(&peer),
+            [expected],
+            "{class:?} verified={verified}"
+        );
         peer.cleanup();
     }
 }
@@ -303,8 +412,12 @@ async fn release_build_stamp_needs_a_verified_phone() {
 /// opens with, in both directions; the harness stamp itself never changes.
 #[tokio::test]
 async fn flipping_release_build_changes_the_next_bind() {
-    let mut peer =
-        VaultPeer::new_with_release_build(Some(DeviceClass::Phone), true, Arc::new(AtomicBool::new(false))).await;
+    let mut peer = VaultPeer::new_with_release_build(
+        Some(DeviceClass::Phone),
+        true,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
     assert_eq!(peer.call(1, "secret.deposit").await.body, b"vault reply");
     peer.release_build.store(true, Ordering::SeqCst);
     assert_eq!(peer.call(2, "secret.deposit").await.body, b"vault reply");
@@ -335,18 +448,16 @@ async fn release_build_stamp_applies_to_watch_binds() {
     let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
     for verified in [false, true] {
         let flag = Arc::new(AtomicBool::new(verified));
-        let watch = watch_bind_identity(
-            &session.peer,
-            Arc::clone(&harness.admission),
-            flag,
-        )();
+        let watch = watch_bind_identity(&session.peer, Arc::clone(&harness.admission), flag)();
         assert_eq!(
             watch.build_class,
             verified.then(|| "production".to_string()),
             "verified={verified}"
         );
         assert!(watch.harness.starts_with("fed-phone:"));
-        assert!(watch.session.ends_with(crate::subscription::WATCH_ROUTE_SESSION_SUFFIX));
+        assert!(watch
+            .session
+            .ends_with(crate::subscription::WATCH_ROUTE_SESSION_SUFFIX));
     }
     drop(session);
     harness.cleanup();
@@ -376,10 +487,19 @@ async fn watch_route_close_releases_both_build_class_binds() {
     const MODULE: &str = "quota";
     // A failed open still records the route to release. Repeated subscribes
     // with one bind count as one route, not one per attempt.
-    assert!(routes.subscribe(MODULE, "watch", vec![], None).await.is_err());
-    assert!(routes.subscribe(MODULE, "watch", vec![], None).await.is_err());
+    assert!(routes
+        .subscribe(MODULE, "watch", vec![], None)
+        .await
+        .is_err());
+    assert!(routes
+        .subscribe(MODULE, "watch", vec![], None)
+        .await
+        .is_err());
     flag.store(true, Ordering::SeqCst);
-    assert!(routes.subscribe(MODULE, "watch", vec![], None).await.is_err());
+    assert!(routes
+        .subscribe(MODULE, "watch", vec![], None)
+        .await
+        .is_err());
     let identities = routes.opened_identities(MODULE);
     assert_eq!(
         identities
@@ -410,7 +530,10 @@ async fn verified_phone_call_rebinds_its_route_on_the_wire() {
         daemon: &mut scripted_daemon::ScriptedDaemon,
     ) -> (subc_protocol::BindIdentity, u64) {
         let open = daemon.next_of(subc_protocol::FrameType::Request).await;
-        assert_eq!(open.header.channel, 0, "a route opens on the control channel");
+        assert_eq!(
+            open.header.channel, 0,
+            "a route opens on the control channel"
+        );
         let control: subc_control::ClientControlRequest =
             serde_json::from_slice(&open.body).expect("route.open decodes");
         let subc_control::ClientControlRequest::RouteOpen { identity, .. } = control else {
@@ -610,10 +733,7 @@ async fn share_call_leaves_the_verified_app_route_alone() {
     ));
     let share = Arc::new(PeerDispatch::with_identity_provider(
         Arc::clone(&consumer),
-        share_bind_identity(
-            &session.peer,
-            Arc::clone(&harness.admission),
-        ),
+        share_bind_identity(&session.peer, Arc::clone(&harness.admission)),
     ));
     let app_session = peer_bind_identity(
         &session.peer,
@@ -674,7 +794,10 @@ async fn share_call_leaves_the_verified_app_route_alone() {
     assert_eq!(identity.build_class, None);
     assert_eq!(
         identity.session,
-        format!("{app_session}{}", crate::subscription::SHARE_ROUTE_SESSION_SUFFIX)
+        format!(
+            "{app_session}{}",
+            crate::subscription::SHARE_ROUTE_SESSION_SUFFIX
+        )
     );
     let share_channel = FIRST_ROUTE_CHANNEL + 1;
     accept_route(&daemon, corr, share_channel);

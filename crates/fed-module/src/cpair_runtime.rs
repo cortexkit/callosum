@@ -150,7 +150,10 @@ pub fn display_name(row: &CpairWindow) -> String {
 pub enum OperatorAnswer {
     /// "They match", confirmed by the daemon's prompt (`prompt`) or, where
     /// the platform has no prompt, by the direct caller alone (`typed`).
-    Match { confirmed_with: &'static str },
+    Match {
+        confirmed_with: &'static str,
+        allow_remote_pairing: bool,
+    },
     /// "They don't match".
     NoMatch,
     /// The answer couldn't be collected: the prompt was refused, broke or
@@ -1385,11 +1388,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         );
         tracing::info!(target: "runtime",
             "computer pairing window {}: code shown; waiting up to 120 s for both operators", self.id);
-        let mut local: Option<&'static str> = None;
+        let mut local = None;
         let mut peer_confirmed = false;
         let mut answered = false;
         loop {
-            if let (Some(confirmed_with), true) = (local, peer_confirmed) {
+            if let (Some((confirmed_with, allow_remote_pairing)), true) = (local, peer_confirmed) {
                 // A frame already decoded behind the peer's confirmation (a
                 // second confirm in the same record, say) is out of order:
                 // refuse it before anything is granted.
@@ -1398,7 +1401,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                         .end(Some(ByeCode::Failed), CpairState::Failed, "protocol")
                         .await;
                 }
-                return self.grant(&exchange, confirmed_with, cancel).await;
+                return self
+                    .grant(&exchange, confirmed_with, allow_remote_pairing, cancel)
+                    .await;
             }
             enum Event {
                 Answer(Option<OperatorAnswer>),
@@ -1417,11 +1422,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 Event::Answer(answer) => {
                     answered = true;
                     match answer {
-                        Some(OperatorAnswer::Match { confirmed_with }) => {
+                        Some(OperatorAnswer::Match {
+                            confirmed_with,
+                            allow_remote_pairing,
+                        }) => {
                             if !self.send(CpairFrame::Confirm { matched: true }).await {
                                 return self.end(None, CpairState::Failed, "peer_failed").await;
                             }
-                            local = Some(confirmed_with);
+                            local = Some((confirmed_with, allow_remote_pairing));
                         }
                         Some(OperatorAnswer::NoMatch) => {
                             self.send(CpairFrame::Confirm { matched: false }).await;
@@ -1476,6 +1484,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         &mut self,
         exchange: &Exchange,
         confirmed_with: &'static str,
+        allow_remote_pairing: bool,
         cancel: CancellationToken,
     ) {
         if cancel.is_cancelled() {
@@ -1491,6 +1500,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 peer_mid,
                 exchange.own_mid.clone(),
                 confirmed_with,
+                allow_remote_pairing,
                 exchange.deadline,
                 &cancel,
             )
@@ -1574,6 +1584,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         peer_mid: MachineId,
         own_mid: MachineId,
         confirmed_with: &'static str,
+        allow_remote_pairing: bool,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> GrantWait {
@@ -1591,6 +1602,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 &own_mid,
                 &peer_mid,
                 confirmed_with,
+                allow_remote_pairing,
                 now_ms(),
             )
         };

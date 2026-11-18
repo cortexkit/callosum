@@ -1,0 +1,413 @@
+use super::*;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use tokio::sync::watch;
+
+#[derive(Default)]
+pub(crate) struct Confirmer {
+    current: Mutex<Option<Outgoing>>,
+    updates: watch::Sender<Value>,
+}
+
+struct Outgoing {
+    id: String,
+    target: Control,
+    target_name: String,
+    device_name: String,
+    device_platform: String,
+    device_key: PublicKey,
+    class: Class,
+    deadline: Instant,
+    window: Option<wire::Window>,
+    code: Option<(wire::Attempt, wire::Code)>,
+    refused: Option<RefusalCode>,
+    answering: bool,
+    cancelled: bool,
+    finished: bool,
+    prompt_ended: CancellationToken,
+}
+
+pub(crate) struct Answer {
+    pub ended: CancellationToken,
+    pub summary: String,
+}
+
+impl Confirmer {
+    fn publish(&self, outgoing: &Outgoing, state: &str, fields: Value) {
+        let mut value = json!({"attempt_id": outgoing.id, "state": state});
+        if let Some(fields) = fields.as_object() {
+            value
+                .as_object_mut()
+                .expect("watch object")
+                .extend(fields.clone());
+        }
+        self.updates.send_replace(value);
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Value> {
+        self.updates.subscribe()
+    }
+
+    pub(crate) fn lost(&self, control: &Control) {
+        let Ok(mut current) = self.current.lock() else {
+            return;
+        };
+        if let Some(outgoing) = current.as_mut().filter(|attempt| {
+            !attempt.finished
+                && attempt.target.session == control.session
+                && attempt.target.key == control.key
+        }) {
+            self.finish(outgoing, "declined", Some(RefusalCode::TargetUnavailable));
+        }
+    }
+
+    fn finish(&self, attempt: &mut Outgoing, state: &str, code: Option<RefusalCode>) {
+        attempt.finished = true;
+        attempt.prompt_ended.cancel();
+        let fields = code
+            .map(|code| json!({"reason": code.as_str()}))
+            .unwrap_or_default();
+        self.publish(attempt, state, fields);
+    }
+
+    pub(crate) async fn control_frame(&self, control: &Control, frame: Frame) {
+        if control.ambiguous_open.load(Ordering::Acquire) {
+            return;
+        }
+        let expired = self.current.lock().ok().and_then(|current| {
+            current
+                .as_ref()
+                .filter(|attempt| {
+                    !attempt.finished
+                        && attempt.matches(control)
+                        && Instant::now() >= attempt.deadline
+                })
+                .map(|attempt| attempt.id.clone())
+        });
+        if let Some(id) = expired {
+            return self.expire(&id).await;
+        }
+        if let Frame::Opened(window) = &frame {
+            let generation = window.generation.get();
+            if control.last_opened.fetch_max(generation, Ordering::AcqRel) >= generation {
+                return;
+            }
+        }
+        let cancel = {
+            let Ok(mut current) = self.current.lock() else {
+                return;
+            };
+            let Some(attempt) = current
+                .as_mut()
+                .filter(|attempt| !attempt.finished && attempt.matches(control))
+            else {
+                return;
+            };
+            if Instant::now() >= attempt.deadline {
+                return;
+            }
+            match frame {
+                Frame::Opened(window) if attempt.window.is_none() => {
+                    control.unanswered_open.store(false, Ordering::Release);
+                    attempt.window = Some(window);
+                    if attempt.cancelled {
+                        Some(window)
+                    } else {
+                        self.publish(attempt, "connecting", Value::Null);
+                        None
+                    }
+                }
+                Frame::OpenRefused(refusal) if attempt.window.is_none() => {
+                    control.unanswered_open.store(false, Ordering::Release);
+                    if attempt.cancelled {
+                        self.finish(attempt, "expired", Some(RefusalCode::Expired));
+                    } else {
+                        match refusal {
+                            wire::OpenRefusal::Plain(code) => {
+                                self.finish(attempt, "failed", Some(code))
+                            }
+                            wire::OpenRefusal::HourlyLimit(retry) => {
+                                attempt.finished = true;
+                                attempt.prompt_ended.cancel();
+                                self.publish(attempt, "failed", json!({"reason": RefusalCode::Busy.as_str(), "retry_after_s": retry.seconds()}));
+                            }
+                        }
+                    }
+                    None
+                }
+                Frame::Code {
+                    attempt: proof,
+                    code,
+                } if !attempt.cancelled
+                    && attempt.window == Some(proof.window)
+                    && attempt.code.is_none() =>
+                {
+                    attempt.code = Some((proof, code));
+                    let remaining = attempt.deadline.saturating_duration_since(Instant::now());
+                    self.publish(
+                        attempt,
+                        "code",
+                        json!({"code": code.render(),
+                        "confirm_by_ms": fed_core::time::now_ms() + remaining.as_millis() as u64}),
+                    );
+                    None
+                }
+                Frame::WindowRefused { window, code } if attempt.window == Some(window) => {
+                    attempt.refused.get_or_insert(code);
+                    None
+                }
+                Frame::Done { window, outcome } if attempt.window == Some(window) => {
+                    let state = match (outcome, attempt.refused) {
+                        (wire::DoneOutcome::Granted, _) => "granted",
+                        (_, Some(RefusalCode::Declined)) => "declined",
+                        (_, Some(RefusalCode::Expired)) => "expired",
+                        _ => "failed",
+                    };
+                    self.finish(attempt, state, attempt.refused);
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some(window) = cancel {
+            control.send(Frame::Cancel(window)).await;
+        }
+    }
+
+    pub(crate) fn take_answer(&self, id: &str) -> Result<Answer, &'static str> {
+        let mut current = self.current.lock().map_err(|_| "fed_pairing_expired")?;
+        let attempt = current
+            .as_mut()
+            .filter(|attempt| attempt.id == id && attempt.live())
+            .ok_or("fed_pairing_expired")?;
+        let (_, code) = attempt
+            .code
+            .filter(|_| !attempt.answering)
+            .ok_or("fed_pairing_not_pending")?;
+        attempt.answering = true;
+        let (category, vault) = match attempt.class {
+            Class::Phone => (
+                "standard phone access",
+                "Its vault actions wait for confirmation on",
+            ),
+            Class::App => ("standard desktop app access", "It gets no vault access on"),
+        };
+        let summary = format!("Does \"{}\" ({}, key {}) show {}? Pair it with \"{}\" with {}'s {category}? {vault} \"{}\".",
+            attempt.device_name, attempt.device_platform, &attempt.device_key.fingerprint()[..8], code.render(),
+            attempt.target_name, attempt.target_name, attempt.target_name);
+        Ok(Answer {
+            ended: attempt.prompt_ended.clone(),
+            summary,
+        })
+    }
+
+    pub(crate) async fn send_answer(
+        &self,
+        hub: &RemotePairHub,
+        id: &str,
+        decision: Decision,
+    ) -> Result<(), &'static str> {
+        let (control, attempt) = {
+            let mut current = self.current.lock().map_err(|_| "fed_pairing_expired")?;
+            let outgoing = current
+                .as_mut()
+                .filter(|attempt| attempt.id == id && attempt.live())
+                .ok_or("fed_pairing_expired")?;
+            let (attempt, _) = outgoing.code.ok_or("fed_pairing_not_pending")?;
+            (outgoing.target.clone(), attempt)
+        };
+        if decision == Decision::Confirm && !hub.current_computer(&control).await {
+            let _ = control
+                .send(Frame::Confirm {
+                    attempt,
+                    decision: Decision::Decline,
+                })
+                .await;
+            self.lost(&control);
+            return Err("fed_not_paired");
+        }
+        if !self.current.lock().is_ok_and(|current| {
+            current
+                .as_ref()
+                .is_some_and(|outgoing| outgoing.id == id && outgoing.live())
+        }) {
+            return Err("fed_pairing_expired");
+        }
+        if !control.send(Frame::Confirm { attempt, decision }).await {
+            self.lost(&control);
+            return Err("fed_target_unavailable");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn cancel(&self, id: &str) -> Result<(), &'static str> {
+        let (control, window) = {
+            let mut current = self.current.lock().map_err(|_| "fed_pairing_expired")?;
+            let attempt = current
+                .as_mut()
+                .filter(|attempt| !attempt.finished && attempt.id == id)
+                .ok_or("fed_pairing_expired")?;
+            if attempt.cancelled {
+                return Ok(());
+            }
+            attempt.cancelled = true;
+            attempt.prompt_ended.cancel();
+            // Cancellation can race a committed grant. Wait for the target's
+            // remote_pair_done before showing either outcome.
+            self.publish(attempt, "cancelling", Value::Null);
+            (attempt.target.clone(), attempt.window)
+        };
+        if let Some(window) = window {
+            if !control.send(Frame::Cancel(window)).await {
+                self.lost(&control);
+            }
+        }
+        Ok(())
+    }
+
+    async fn expire(&self, id: &str) {
+        let (control, window) = {
+            let Ok(mut current) = self.current.lock() else {
+                return;
+            };
+            let Some(outgoing) = current
+                .as_mut()
+                .filter(|outgoing| outgoing.id == id && !outgoing.finished)
+            else {
+                return;
+            };
+            if outgoing.window.is_none() {
+                // An open refusal carries no window id. Do not let a late
+                // response answer another open on this session.
+                outgoing
+                    .target
+                    .ambiguous_open
+                    .store(true, Ordering::Release);
+            }
+            self.finish(outgoing, "expired", Some(RefusalCode::Expired));
+            (outgoing.target.clone(), outgoing.window)
+        };
+        if let Some(window) = window {
+            control.send(Frame::Cancel(window)).await;
+        }
+    }
+}
+
+impl Outgoing {
+    fn matches(&self, control: &Control) -> bool {
+        self.target.session == control.session
+            && self.target.key == control.key
+            && !control.ended.is_cancelled()
+    }
+    fn live(&self) -> bool {
+        !self.finished
+            && !self.cancelled
+            && !self.target.ended.is_cancelled()
+            && Instant::now() < self.deadline
+    }
+}
+
+impl RemotePairHub {
+    pub(crate) async fn open_confirmer(
+        self: &Arc<Self>,
+        target: &str,
+        device: &str,
+        class: Class,
+    ) -> Result<String, &'static str> {
+        let config = self.config.get().ok_or("fed_not_ready")?;
+        let control = {
+            let controls = self.controls.lock().map_err(|_| "fed_target_unavailable")?;
+            controls
+                .values()
+                .find(|control| {
+                    control.key.fingerprint() == target
+                        && !control.ended.is_cancelled()
+                        && !control.handle.is_closed()
+                })
+                .cloned()
+                .ok_or("fed_target_unavailable")?
+        };
+        let store = Arc::clone(&self.store);
+        let own = config.keypair.public();
+        let device_fingerprint = device.to_owned();
+        let checked = run_blocking("remote pairing selection", move || {
+            let registry = store.remote_pair_devices(own)?;
+            let device = registry
+                .into_iter()
+                .find(|device| device.key.fingerprint() == device_fingerprint);
+            Ok::<_, cortexkit_store::StoreError>(device)
+        })
+        .await
+        .map_err(|_| "fed_not_ready")?
+        .map_err(|_| "fed_not_ready")?;
+        if !self.current_computer(&control).await {
+            return Err("fed_not_paired");
+        }
+        let device = checked
+            .filter(|device| device.key != control.key)
+            .ok_or("fed_not_account_device")?;
+        if device.class != Some(class) {
+            return Err("fed_class_not_allowed");
+        }
+        let mut id = [0; 16];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|_| "fed_not_ready")?;
+        let id = hex::encode(id);
+        let deadline = Instant::now() + Duration::from_secs(wire::WINDOW_LIFETIME_S);
+        {
+            let mut current = self.confirmer.current.lock().map_err(|_| "fed_not_ready")?;
+            if current.as_ref().is_some_and(|attempt| !attempt.finished) {
+                return Err("fed_pairing_busy");
+            }
+            if control.ambiguous_open.load(Ordering::Acquire)
+                || control.unanswered_open.swap(true, Ordering::AcqRel)
+            {
+                return Err("fed_pairing_busy");
+            }
+            let attempt = Outgoing {
+                id: id.clone(),
+                target: control.clone(),
+                target_name: safe_name(&control.name, control.key),
+                device_name: safe_name(device.name.as_deref().unwrap_or_default(), device.key),
+                device_platform: device.platform,
+                device_key: device.key,
+                class,
+                deadline,
+                window: None,
+                code: None,
+                refused: None,
+                answering: false,
+                cancelled: false,
+                finished: false,
+                prompt_ended: CancellationToken::new(),
+            };
+            self.confirmer.publish(&attempt, "open", Value::Null);
+            *current = Some(attempt);
+        }
+        if !control
+            .send(Frame::Open {
+                device_key: *device.key.as_bytes(),
+                class,
+            })
+            .await
+        {
+            control.unanswered_open.store(false, Ordering::Release);
+            self.confirmer.lost(&control);
+            return Err("fed_target_unavailable");
+        }
+        let hub = Arc::clone(self);
+        let expires = id.clone();
+        let session_ended = control.ended.clone();
+        if !self.spawn_tracked(async move {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => hub.confirmer.expire(&expires).await,
+                () = session_ended.cancelled() => {}
+            }
+        }) {
+            self.confirmer.expire(&id).await;
+            return Err("fed_not_ready");
+        }
+        Ok(id)
+    }
+}

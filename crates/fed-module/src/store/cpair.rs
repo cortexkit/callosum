@@ -596,6 +596,7 @@ impl FedStore {
         own_machine_id: &MachineId,
         peer_machine_id: &MachineId,
         confirmed_with: &str,
+        allow_remote_pairing: bool,
         now: u64,
     ) -> Result<CpairGrantOutcome, StoreError> {
         let mut journal = match lock_roster_retirement_journal(self.data_dir()) {
@@ -670,6 +671,13 @@ impl FedStore {
                 [&hex],
             )?;
             sharing::enable_paired_automatic_shares_tx(tx, &hex)?;
+            if allow_remote_pairing {
+                tx.execute(
+                    "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
+                     SELECT peer_pubkey_hex, ceremony_counter, 1, 1 FROM roster WHERE peer_pubkey_hex = ?1",
+                    [&hex],
+                )?;
+            }
             // Replacing the local grant also replaces its evidence. A result
             // from an older session must never confirm a later pairing.
             tx.execute(

@@ -1,9 +1,39 @@
 use super::*;
 
+fn write_remote_pair_coordinates(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    row: &fed_core::rdv::RegistryRow,
+) -> rusqlite::Result<()> {
+    let capabilities = serde_json::to_string(&row.capabilities)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    // Legacy signed rows can omit coordinates. They are not sufficient to
+    // pin an enrollment through a remote pairing grant.
+    let supersession = row
+        .supersession_generation
+        .as_ref()
+        .map(DecimalString::as_str);
+    tx.execute(
+        "UPDATE rdv_registry_platform SET enrollment_id = ?2, supersession_generation = ?3,
+            capabilities = ?4 WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![
+            peer.to_hex(),
+            (!row.enrollment_id.is_empty()).then_some(row.enrollment_id.as_str()),
+            supersession,
+            capabilities
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) struct DeviceMetadata {
     pub key: PublicKey,
     pub platform: Option<String>,
     pub pairing: Option<&'static str>,
+    pub confirm_classes: Vec<&'static str>,
+    pub confirmed_devices: Vec<String>,
+    pub vault_held: bool,
+    pub pairing_release_build: bool,
 }
 
 impl FedStore {
@@ -143,6 +173,22 @@ impl FedStore {
                  WHERE e.peer_pubkey_hex = ?1 AND e.roster_version = r.roster_version
                    AND r.device_class = 'computer'",
             )?;
+            let mut permission = snapshot.prepare_cached(
+                "SELECT p.phone, p.app FROM remote_pair_permissions p JOIN roster r USING (peer_pubkey_hex)
+                 WHERE p.peer_pubkey_hex = ?1 AND p.pairing_generation = r.ceremony_counter",
+            )?;
+            let mut confirmed = snapshot.prepare_cached(
+                "SELECT g.peer_pubkey_hex FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
+                 WHERE g.confirmer = ?1 AND g.pairing_generation = r.ceremony_counter ORDER BY g.peer_pubkey_hex",
+            )?;
+            let mut held = snapshot.prepare_cached(
+                "SELECT g.vault_held FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
+                 WHERE g.peer_pubkey_hex = ?1 AND g.pairing_generation = r.ceremony_counter",
+            )?;
+            let mut attested = snapshot.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1
+                 AND device_class = 'phone' AND build_class = 'production')",
+            )?;
             peers
                 .iter()
                 .map(|peer| {
@@ -162,6 +208,18 @@ impl FedStore {
                         key: *peer,
                         platform,
                         pairing,
+                        confirm_classes: {
+                            let (phone, app) = permission.query_row([&hex], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)))
+                                .optional()?.unwrap_or_default();
+                            [phone.then_some("phone"), app.then_some("app")].into_iter().flatten().collect()
+                        },
+                        confirmed_devices: {
+                            let keys = confirmed.query_map([&hex], |row| row.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            keys.into_iter().filter_map(|hex| PublicKey::from_hex(&hex).ok().map(|key| key.fingerprint())).collect()
+                        },
+                        vault_held: held.query_row([&hex], |row| row.get(0)).optional()?.unwrap_or(false),
+                        pairing_release_build: attested.query_row([&hex], |row| row.get(0))?,
                     })
                 })
                 .collect()
@@ -341,6 +399,7 @@ impl FedStore {
             binding,
             ed25519_keys,
             None,
+            None,
         )
     }
 
@@ -356,6 +415,7 @@ impl FedStore {
         binding: Option<&str>,
         ed25519_keys: &[(PublicKey, &str)],
         own: Option<PublicKey>,
+        verified_rows: Option<&std::collections::HashMap<PublicKey, fed_core::rdv::RegistryRow>>,
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
         #[cfg(feature = "fault-hooks")]
         if self
@@ -395,13 +455,22 @@ impl FedStore {
             replace_own_registry_name_tx(tx, own_name, binding)?;
             tx.execute("DELETE FROM rdv_registry_approval_keys", [])?;
             purge_candidates_absent_from(tx, &present)?;
-            tx.execute("UPDATE rdv_registry_platform SET registry_name = NULL", [])?;
+            tx.execute(
+                "UPDATE rdv_registry_platform SET registry_name = NULL,
+                enrollment_id = NULL, supersession_generation = NULL, capabilities = NULL",
+                [],
+            )?;
             for (peer, platform) in platforms {
                 upsert_registry_platform_tx(tx, *peer, platform)?;
             }
             for (peer, name) in names {
                 if Some(*peer) != own {
                     tx.execute("UPDATE rdv_registry_platform SET registry_name = ?2 WHERE peer_pubkey_hex = ?1", rusqlite::params![peer.to_hex(), name])?;
+                }
+            }
+            if let Some(verified_rows) = verified_rows {
+                for (peer, row) in verified_rows {
+                    write_remote_pair_coordinates(tx, *peer, row)?;
                 }
             }
             let mut reconciliations = Vec::new();
@@ -467,6 +536,7 @@ impl FedStore {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -488,6 +558,7 @@ impl FedStore {
             name,
             None,
             None,
+            None,
         )
     }
 
@@ -496,6 +567,7 @@ impl FedStore {
     ///
     /// The optional platform hint and name commit with the row and remain
     /// display hints: pairing still requires an out-of-band code comparison.
+    #[allow(clippy::too_many_arguments)]
     pub fn rdv_apply_authoritative_registry_row_bound(
         &self,
         row: RdvAuthoritativeRegistryRow<'_>,
@@ -504,6 +576,7 @@ impl FedStore {
         name: Option<&str>,
         binding: Option<&str>,
         ed25519_pubkey_hex: Option<&str>,
+        verified_row: Option<&fed_core::rdv::RegistryRow>,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
         let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
             row;
@@ -527,6 +600,15 @@ impl FedStore {
             }
             if let Some(name) = name {
                 tx.execute("UPDATE rdv_registry_platform SET registry_name = ?2 WHERE peer_pubkey_hex = ?1", rusqlite::params![peer.to_hex(), name])?;
+            }
+            if let Some(row) = verified_row {
+                write_remote_pair_coordinates(tx, peer, row)?;
+            } else {
+                tx.execute(
+                    "UPDATE rdv_registry_platform SET enrollment_id = NULL,
+                    supersession_generation = NULL, capabilities = NULL WHERE peer_pubkey_hex = ?1",
+                    [peer.to_hex()],
+                )?;
             }
             pairing::approval_key(tx, peer, None, binding)?;
             let Some(generation) = supersession_generation else {

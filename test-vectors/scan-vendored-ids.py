@@ -164,6 +164,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated call-origin-v1 vectors)",
         "source_path": "crates/fed-module/src/claims.rs:call_origin_vectors_match_production_builders",
     },
+    "test-vectors/remote-pairing-ops-v1/README.md": {
+        "sha256": "b0568c1a3e5a7364ad7eeb19f4635e275bc47ec6328f060c33ad717bd586c8dd",
+        "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",
+        "source_path": "test-vectors/remote-pairing-ops-v1/README.md",
+    },
+    "test-vectors/remote-pairing-ops-v1/SHA256SUMS": {
+        "sha256": "a4342b6e126a56246f3b607d7eb7b5b8dc4fc2112e4bae84f15fc7f39cb449b2",
+        "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",
+        "source_path": "test-vectors/remote-pairing-ops-v1/SHA256SUMS",
+    },
+    "test-vectors/remote-pairing-ops-v1/ops.json": {
+        "sha256": "3f1bbdbe1659037936adf19e14a529069a0a429957f8da22568b9eb3bb110c1e",
+        "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",
+        "source_path": "test-vectors/remote-pairing-ops-v1/ops.json",
+    },
     "test-vectors/remote-pairing-v1/README.md": {
         "sha256": "24b4ab95b149c7913470c1606fbdc34046350528baade237801135bff784e03b",
         "source_repo": "callosum (remote-pairing-v1 vectors)",

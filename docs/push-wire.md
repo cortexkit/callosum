@@ -1354,6 +1354,11 @@ first frame, a failed check or replayed counter, and before the first session.
 A new session starts `false`, and the mark ends with the session that earned
 it; it is never persisted and never changes `device_class`.
 
+`pairing_release_build: true` is separate pairing-time evidence: this phone's
+roster records a verified production App Attest proof from QR or remote
+pairing. The field is omitted without that proof. It does not assert anything
+about the current session or take the place of `release_build`.
+
 `self.fingerprint` is this computer's own static-key fingerprint (32 lowercase
 hex), from the same key the WAN listener serves with. `self.account_name` is
 this computer's name in the account's signed device list (the registry row for
@@ -1968,6 +1973,56 @@ pending QR session sends the phone the same. A window that already ended is
 left as it is. An id that names neither kind receives `fed_pairing_not_found`.
 Cancelling only narrows access, so it needs no prompt.
 
+## Local remote pairing
+
+These operations require a direct caller. They drive the computer roles in
+[fed-wire §3.10](fed-wire.md#310-remote-pairing-r614-remote-pair-v1); they cannot
+start the new device's side of the ceremony.
+
+- `callosum.remote_pairing_candidates_read {}` replies with `{"devices":[…]}`.
+  Each signed account device eligible as a phone or desktop app lists
+  `fingerprint`, `short_fingerprint`, `name`, `platform` and `class`. The
+  existing computer pairing candidate query is unchanged.
+- `callosum.remote_pairing_open {target, device, class}` takes full lowercase
+  32-hex fingerprints and a `phone` or `app` class. It requires the current
+  verified computer pairing to T on an ordinary session with `remote-pair-v1`.
+  It replies `{"attempt_id":"…"}` once the open is queued. The random 32-hex
+  attempt id is local; the wire window id and generation are not exposed.
+- `callosum.remote_pairing_watch {}` streams `idle` when no attempt exists, then
+  states `open`, `connecting`, `code`, `cancelling`, and a terminal `granted`, `declined`,
+  `expired` or `failed`. Non-idle states carry `attempt_id`. `code` carries the
+  grouped six-digit `code` and `confirm_by_ms`. A refusal can include `reason`
+  and, at the hourly limit, `retry_after_s`. A terminal state ends the watch.
+- `callosum.remote_pairing_confirm {attempt_id, decision}` takes `confirm` or
+  `decline`. Confirm raises the local enrollment prompt; typed confirmation
+  uses the explicit `decision: "confirm"` only when the daemon reports that
+  the platform does not support the prompt. Cancellation, timeout or
+  loss of the prompt declines. An obsolete attempt id gives
+  `fed_pairing_expired`. An accepted answer replies `{}`.
+- `callosum.remote_pairing_cancel {attempt_id}` cancels the named current
+  attempt and replies `{}`. An obsolete attempt id gives `fed_pairing_expired`.
+- `callosum.remote_pairing_permission_set {fingerprint, phone, app}` sets T's
+  permission for the paired computer. Both switches are booleans. Enabling
+  either requires local enrollment confirmation; disabling alone does not.
+  On a platform without the prompt, the explicit `true` enabling a previously
+  off class is the typed confirmation.
+  Success replies `{}`. The permission defaults off and does not survive a
+  re-pair. `callosum.pairing_computer_confirm` can also opt in locally with
+  the optional `allow_remote_pairing: true`, granting both classes at pairing.
+- `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
+  enrollment confirmation on the target computer, then clears the named
+  phone's hold and replies `{}`. If the target reports the platform does not
+  support the prompt, `clear: true` is the typed confirmation. A remotely
+  paired phone starts held; a QR-paired phone does not. While held, the vault
+  actions are omitted from its catalog and refuse with `fed_not_exposed`.
+
+T chooses the initial exposure profile from `remote_pairing.profiles.phone`
+or `.app` in `fed-profile.json`. Each configured value names an existing
+`expose_profiles` entry; a missing assignment disallows that class. The T
+device inventory and watch mark held phones with `vault_held: true`; computer
+rows with remote pairing activity list `remote_pairing.confirm_classes` and
+`remote_pairing.confirmed_devices` (fingerprints).
+
 ## Local target discovery: `callosum.push_targets_read`
 
 Before each send, prefrontal requests
@@ -2036,6 +2091,13 @@ peer exposure list names it.
 | `callosum.pairing_computer_open` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.pairing_computer_watch` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.pairing_computer_confirm` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.remote_pairing_open` | Direct caller | Never federated |
+| `callosum.remote_pairing_watch` | Direct caller | Never federated |
+| `callosum.remote_pairing_confirm` | Direct caller | Never federated |
+| `callosum.remote_pairing_cancel` | Direct caller | Never federated |
+| `callosum.remote_pairing_candidates_read` | Direct caller | Never federated |
+| `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
+| `callosum.vault_hold_clear` | Direct caller | Never federated |
 | `callosum.pairing_cancel` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal` (formerly `reserved:prefrontal-core`; both accepted during the rename) | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal` (formerly `reserved:prefrontal-core`; both accepted during the rename) | Never federated |

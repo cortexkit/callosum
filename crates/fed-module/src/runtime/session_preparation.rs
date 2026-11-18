@@ -285,6 +285,19 @@ impl SessionPreparation {
                     .into_iter()
                     .map(str::to_string),
                 )
+                .chain(
+                    (self
+                        .shared
+                        .remote_pairing
+                        .get()
+                        .is_some_and(|hub| hub.ready())
+                        && self
+                            .admission
+                            .roster_entry()
+                            .and_then(|entry| entry.device_class)
+                            == Some(DeviceClass::Computer))
+                    .then(|| fed_core::remote_pair::FEATURE.to_owned()),
+                )
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
         };
@@ -442,6 +455,8 @@ impl SessionPreparation {
             source: raw.source,
             carrier: raw.carrier,
             own_record_generation,
+            remote_pairing_generation: captured_ceremony_counter
+                .and_then(|counter| counter.try_into().ok()),
         })
     }
 }

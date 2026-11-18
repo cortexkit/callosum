@@ -236,6 +236,7 @@ mod tests {
                 Some(&binding),
                 &[],
                 Some(own),
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -383,6 +384,7 @@ pub(crate) mod fixture {
                 }],
             }))));
             let shared = Arc::new(Shared {
+                remote_pairing: Default::default(),
                 secrets: Default::default(),
                 keypair,
                 profile,

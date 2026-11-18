@@ -450,6 +450,13 @@ impl ConnectionManager {
         )
         .await
         {
+            if let Some(hub) = self.runtime.shared.remote_pairing.get() {
+                let key = self.peer().public_key;
+                if hub.redeem(&ticket, key).await {
+                    hub.accept_relay(ticket, key);
+                    return;
+                }
+            }
             // An account device this computer doesn't trust (unpaired, revoked
             // or tombstoned) still gets relay grants from the rendezvous when
             // it asks for a pipe. Record the refusal so the attempt row doesn't
@@ -1643,6 +1650,7 @@ impl ConnectionManager {
                     ticket,
                     Some(attempt_id),
                     candidate.source,
+                    None,
                 )
                 .await
                 {
@@ -1729,6 +1737,7 @@ impl ConnectionManager {
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let peer_key = self.peer().public_key;
         let store = Arc::clone(&self.runtime.shared.store);
+        let remote_pairing = self.runtime.shared.remote_pairing.get().cloned();
         #[cfg(test)]
         let test_attempt = self.take_test_relay_grant_attempt();
         async move {
@@ -1737,8 +1746,16 @@ impl ConnectionManager {
                 let _ = attempt.entered.send(());
                 return attempt.result.await.unwrap_or(None);
             }
-            Self::relay_ticket_to_raw(&keypair, &store, peer_key, ticket, local_attempt_id, source)
-                .await
+            Self::relay_ticket_to_raw(
+                &keypair,
+                &store,
+                peer_key,
+                ticket,
+                local_attempt_id,
+                source,
+                remote_pairing.as_ref(),
+            )
+            .await
         }
     }
 
@@ -1749,6 +1766,7 @@ impl ConnectionManager {
         ticket: RelayGrantTicket,
         local_attempt_id: Option<String>,
         source: CandidateSource,
+        remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
     ) -> Option<RawConnection> {
         let dial_started_monotonic = Instant::now();
         if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
@@ -1772,8 +1790,17 @@ impl ConnectionManager {
         }
 
         let role = RelayNoiseRole::for_side(ticket.grant.side);
-        match connect_relay_noise_with_store(keypair, peer_key, &ticket, role, Some(store)).await {
-            Ok((stream, noise)) => {
+        match crate::rdv_relay::connect_relay_granted(
+            keypair,
+            peer_key,
+            &ticket,
+            role,
+            Some(store),
+            remote_pairing,
+        )
+        .await
+        {
+            Ok(Some((stream, noise))) => {
                 if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
                     if let Ok(Err(error)) = run_blocking("relay success stamp", move || {
@@ -1796,6 +1823,7 @@ impl ConnectionManager {
                     remote_endpoint: RemoteEndpoint::Relay,
                 })
             }
+            Ok(None) => None,
             Err(error) => {
                 if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
@@ -2085,7 +2113,6 @@ impl ConnectionManager {
                 .last_seen_observer_for_peer(peer.public_key, &peer.name),
         );
         let rotate = driver.rekey_trigger();
-        let driver_task = tokio::spawn(driver.run());
         let poisoned = self
             .runtime
             .shared
@@ -2096,14 +2123,40 @@ impl ConnectionManager {
             &peer.name,
             poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
         );
-        let Some((admission_generation, authority_generation, session_fence)) = self
+        let (admission_generation, authority_generation, session_fence) = self
             .link
             .admission
-            .bind_session(handle.clone(), &negotiated, poisoned)
-        else {
-            driver_task.abort();
-            return None;
-        };
+            .bind_session(handle.clone(), &negotiated, poisoned)?;
+        let remote_pairing = prepared
+            .remote_pairing_generation
+            .filter(|_| {
+                negotiated.peer_supports_remote_pairing()
+                    && self
+                        .link
+                        .admission
+                        .roster_entry()
+                        .and_then(|entry| entry.device_class)
+                        == Some(DeviceClass::Computer)
+            })
+            .map(|generation| {
+                let control = crate::remote_pair_runtime::Control {
+                    key: peer.public_key,
+                    name: peer.name.clone(),
+                    generation,
+                    session: handshake_hash,
+                    handle: handle.clone(),
+                    ended: session_fence.child_token(),
+                    unanswered_open: Arc::new(AtomicBool::new(false)),
+                    ambiguous_open: Arc::new(AtomicBool::new(false)),
+                    last_opened: Arc::new(AtomicU64::new(0)),
+                };
+                control.observe_driver(&mut driver);
+                self.link
+                    .admission
+                    .track_remote_pairing_end(admission_generation, &control.ended);
+                control
+            });
+        let driver_task = tokio::spawn(driver.run());
         let local_membership_generation = self.runtime.shared.local_membership.generation();
         let store = Arc::clone(&self.runtime.shared.store);
         let watermark_peer = peer_fp.clone();
@@ -2153,6 +2206,7 @@ impl ConnectionManager {
             authority_generation,
             local_membership_generation,
             session_fence,
+            remote_pairing,
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),

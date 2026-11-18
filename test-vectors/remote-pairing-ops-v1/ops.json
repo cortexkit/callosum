@@ -1,0 +1,263 @@
+{
+  "cases": [
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_open",
+        "params": {
+          "class": "phone",
+          "device": "eedd883da0a9451593dc0a38e583fb77",
+          "target": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "message": "the selected computer does not have an available remote pairing session"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_open",
+        "params": {
+          "class": "phone",
+          "device": "eedd883da0a9451593dc0a38e583fb77",
+          "target": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "reply": {
+          "attempt_id": "abababababababababababababababab"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_open",
+        "params": {
+          "class": "phone",
+          "device": "eedd883da0a9451593dc0a38e583fb77",
+          "target": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_confirm",
+        "params": {
+          "attempt_id": "abababababababababababababababab",
+          "decision": "confirm"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "error": {
+          "code": "fed_pairing_expired",
+          "message": "the selected pairing attempt is no longer current"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_confirm",
+        "params": {
+          "attempt_id": "abababababababababababababababab",
+          "decision": "confirm"
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_cancel",
+        "params": {
+          "attempt_id": "abababababababababababababababab"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "error": {
+          "code": "fed_pairing_expired",
+          "message": "the selected pairing attempt is no longer current"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_cancel",
+        "params": {
+          "attempt_id": "abababababababababababababababab"
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_permission_set",
+        "params": {
+          "app": false,
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "phone": true
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "error": {
+          "code": "fed_not_paired",
+          "message": "the selected computer is not currently paired here"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_permission_set",
+        "params": {
+          "app": false,
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "phone": true
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.vault_hold_clear",
+        "params": {
+          "clear": true,
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "error": {
+          "code": "fed_not_allowed",
+          "message": "the phone does not have a vault hold for its current pairing"
+        }
+      },
+      "request": {
+        "method": "callosum.vault_hold_clear",
+        "params": {
+          "clear": true,
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.vault_hold_clear",
+        "params": {
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "error": {
+          "code": "fed_bad_request",
+          "message": "invalid remote pairing parameters"
+        }
+      },
+      "request": {
+        "method": "callosum.vault_hold_clear",
+        "params": {
+          "fingerprint": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_candidates_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "outcome": {
+        "reply": {
+          "devices": []
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_candidates_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "unstamped",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "remote pairing operations require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "notices": [
+        {
+          "state": "idle"
+        }
+      ],
+      "request": {
+        "method": "callosum.remote_pairing_watch",
+        "params": {}
+      }
+    }
+  ],
+  "description": "Callosum direct management operations for remote pairing"
+}

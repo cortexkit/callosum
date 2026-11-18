@@ -58,9 +58,7 @@ async fn registry_without_name_claims_and_watches_as_null() {
     for snapshot in [true, false] {
         let log_mark = crate::rdv_control::install_test_logger();
         let f = Fixture::new();
-        let binding = f.store.qr_account_binding()
-            .unwrap()
-            .unwrap();
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
         let registry_row = (f.phone, &[][..], None, None, false);
         if snapshot {
             f.store
@@ -81,6 +79,7 @@ async fn registry_without_name_claims_and_watches_as_null() {
                     None,
                     None,
                     Some(&binding),
+                    None,
                     None,
                 )
                 .unwrap();
@@ -277,7 +276,6 @@ fn generated_vectors() -> String {
         serde_json::to_string_pretty(&json!({"cases": cases})).unwrap()
     )
 }
-
 
 #[test]
 fn vectors_match_production_builder() {
