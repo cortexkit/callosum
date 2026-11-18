@@ -4300,8 +4300,12 @@ mod tests {
         let (mut local, mut remote) = tokio::io::duplex(capacity);
         let pins = [callosum.public()];
         let (noise, phone_noise) = tokio::join!(
-            fed_core::transport::initiate(&mut local, &callosum, phone.public()),
-            fed_core::transport::respond(&mut remote, &phone, &pins)
+            fed_core::transport::initiate(
+                &mut local,
+                std::sync::Arc::new(callosum.clone()),
+                phone.public()
+            ),
+            fed_core::transport::respond(&mut remote, std::sync::Arc::new(phone.clone()), &pins)
         );
         let features = vec![
             FEATURE_MGMT_V1.to_string(),

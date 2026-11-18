@@ -101,6 +101,7 @@ pub(crate) fn start_or_poll(
     )?;
     let proof_context = EnrollPopContext::new(
         &device,
+        &device,
         auth.account_id.clone(),
         &challenge,
         &device_name,
@@ -116,7 +117,7 @@ pub(crate) fn start_or_poll(
     // The server binds the capabilities it stored from the challenge, so the
     // proof must cover exactly the list this request sent.
     .with_capabilities(capabilities);
-    let pop = prove_enroll_context(&device, &proof_context)
+    let pop = prove_enroll_context(&device, &device, &proof_context)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("could not prove enrollment: {e}")))?;
     let enroll_request = EnrollRequest {
         challenge_id: challenge.challenge_id,

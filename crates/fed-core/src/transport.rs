@@ -11,17 +11,23 @@ use std::{
     error::Error,
     fmt, io,
     pin::Pin,
+    sync::Arc,
     task::{ready, Context, Poll},
     time::Duration,
 };
 
 use bytes::BytesMut;
 use futures_util::{Sink, Stream};
-use snow::{Builder, HandshakeState, TransportState};
+use snow::{HandshakeState, TransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 
-use crate::identity::{DeviceKeypair, PublicKey, KEY_LEN};
+use crate::identity::{IdentityProvider, ProviderError, PublicKey, KEY_LEN};
+#[cfg(test)]
+use {crate::identity::DeviceKeypair, snow::Builder};
+
+pub(crate) mod provider;
+use provider::ProviderHandshake;
 
 /// The one Noise pattern fed-wire speaks (§3.1).
 pub const NOISE_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -521,10 +527,10 @@ impl NoiseSession {
 /// completion (§3.3).
 pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    local: &DeviceKeypair,
+    local: Arc<dyn IdentityProvider>,
     responder_static: PublicKey,
 ) -> Result<NoiseSession, TransportError> {
-    initiate_with(stream, local, responder_static, builder()).await
+    initiate_with(stream, local, responder_static, NOISE_PATTERN, PROLOGUE).await
 }
 
 /// Dial-side handshake of a computer pairing session (fed-wire §3.8): the
@@ -532,56 +538,50 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
 /// neither side can take it for an ordinary session.
 pub async fn initiate_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    local: &DeviceKeypair,
+    local: Arc<dyn IdentityProvider>,
     responder_static: PublicKey,
 ) -> Result<NoiseSession, TransportError> {
-    let builder = Builder::new(
-        crate::cpair::CPAIR_PATTERN
-            .parse()
-            .expect("static pattern string parses"),
+    initiate_with(
+        stream,
+        local,
+        responder_static,
+        crate::cpair::CPAIR_PATTERN,
+        crate::cpair::CPAIR_PROLOGUE,
     )
-    .prologue(crate::cpair::CPAIR_PROLOGUE)
-    .expect("static prologue accepted");
-    initiate_with(stream, local, responder_static, builder).await
+    .await
 }
 
 /// Initiate a standalone remote pairing handshake. Callers enforce the
 /// carrier and key order specified by the Noise role table in fed-wire §3.10.
 pub async fn initiate_remote_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    local: &DeviceKeypair,
+    local: Arc<dyn IdentityProvider>,
     responder_static: PublicKey,
     purpose: crate::remote_pair::Purpose,
     mode: crate::remote_pair::Mode,
 ) -> Result<NoiseSession, TransportError> {
     let prologue = crate::remote_pair::prologue(purpose, mode)
         .map_err(|_| TransportError::HandshakePayload)?;
-    let builder = Builder::new(NOISE_PATTERN.parse().expect("static pattern string parses"))
-        .prologue(&prologue)
-        .map_err(TransportError::noise)?;
-    initiate_with(stream, local, responder_static, builder).await
+    initiate_with(stream, local, responder_static, NOISE_PATTERN, &prologue).await
 }
 
 async fn initiate_with<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    local: &DeviceKeypair,
+    local: Arc<dyn IdentityProvider>,
     responder_static: PublicKey,
-    builder: Builder<'_>,
+    pattern: &str,
+    prologue: &[u8],
 ) -> Result<NoiseSession, TransportError> {
     let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let mut hs = builder
-            .local_private_key(local.private_bytes())
-            .map_err(TransportError::noise)?
-            .remote_public_key(responder_static.as_bytes())
-            .map_err(TransportError::noise)?
-            .build_initiator()
-            .map_err(TransportError::noise)?;
+        let mut hs = ProviderHandshake::build(local, pattern, prologue, |builder| {
+            builder
+                .remote_public_key(responder_static.as_bytes())?
+                .build_initiator()
+        })?;
 
         // -> e, es, s, ss   (no payload, §3.1)
         let mut msg1 = [0u8; 96];
-        let n = hs
-            .write_message(&[], &mut msg1)
-            .map_err(TransportError::noise)?;
+        let n = hs.write_message(&[], &mut msg1)?;
         write_outer_record(stream, &msg1[..n]).await?;
 
         // <- e, ee, se   (no payload)
@@ -589,16 +589,14 @@ async fn initiate_with<S: AsyncRead + AsyncWrite + Unpin>(
         // docs/fed-wire.md §3 (no handshake payload) requires empty payloads,
         // so this handshake needs no plaintext scratch buffer.
         let mut payload = [];
-        let n = hs
-            .read_message(&msg2, &mut payload)
-            .map_err(TransportError::noise)?;
+        let n = hs.read_message(&msg2, &mut payload)?;
         if n != 0 {
             // fed-wire §3.1: handshake payloads are empty; data here is a
             // protocol violation from an authenticated peer.
             return Err(TransportError::HandshakePayload);
         }
 
-        finish(hs, responder_static, true)
+        finish(hs.state, responder_static, true)
     })
     .await
     .map_err(|_| TransportError::HandshakeTimeout)??;
@@ -614,48 +612,46 @@ async fn initiate_with<S: AsyncRead + AsyncWrite + Unpin>(
 /// The key is retained in the local error for refusal logging.
 pub async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    local: &DeviceKeypair,
+    local: Arc<dyn IdentityProvider>,
     pinned: &[PublicKey],
 ) -> Result<NoiseSession, TransportError> {
     let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let mut hs = builder()
-            .local_private_key(local.private_bytes())
-            .map_err(TransportError::noise)?
-            .build_responder()
-            .map_err(TransportError::noise)?;
+        let mut hs = ProviderHandshake::build(
+            local,
+            NOISE_PATTERN,
+            PROLOGUE,
+            snow::Builder::build_responder,
+        )?;
 
         // -> e, es, s, ss
         let msg1 = read_handshake_record::<96>(stream).await?;
         // docs/fed-wire.md §3 (no handshake payload) requires empty payloads,
         // so this handshake needs no plaintext scratch buffer.
         let mut payload = [];
-        let n = hs
-            .read_message(&msg1, &mut payload)
-            .map_err(TransportError::noise)?;
+        let n = hs.read_message(&msg1, &mut payload)?;
         if n != 0 {
             return Err(TransportError::HandshakePayload);
         }
 
         // Pin check BEFORE msg2: unknown static → drop, no response bytes.
-        let initiator_static = match pin_check(&hs, pinned)? {
+        let initiator_static = match pin_check(&hs.state, pinned)? {
             PinCheck::Pinned(key) => key,
             PinCheck::Unknown(key) => return Err(TransportError::UnknownInitiator { key }),
         };
 
         // <- e, ee, se
         let mut msg2 = [0u8; 48];
-        let n = hs
-            .write_message(&[], &mut msg2)
-            .map_err(TransportError::noise)?;
+        let n = hs.write_message(&[], &mut msg2)?;
         write_outer_record(stream, &msg2[..n]).await?;
 
-        finish(hs, initiator_static, false)
+        finish(hs.state, initiator_static, false)
     })
     .await
     .map_err(|_| TransportError::HandshakeTimeout)??;
     Ok(result)
 }
 
+#[cfg(test)]
 fn builder() -> Builder<'static> {
     Builder::new(NOISE_PATTERN.parse().expect("static pattern string parses"))
         .prologue(PROLOGUE)
@@ -1013,11 +1009,13 @@ pub enum TransportError {
     /// Noise-level failure: bad MAC, wrong key, malformed message. The inner
     /// error is deliberately reduced to a string without key material.
     Noise(String),
+    /// A local key provider could not complete a handshake operation.
+    Provider(ProviderError),
     Io(std::io::Error),
 }
 
 impl TransportError {
-    fn noise(e: snow::Error) -> Self {
+    pub(crate) fn noise(e: snow::Error) -> Self {
         Self::Noise(e.to_string())
     }
 
@@ -1056,12 +1054,20 @@ impl fmt::Display for TransportError {
             Self::WsClosed { code: None } => write!(f, "websocket closed without a close code"),
             Self::WsFraming(error) => write!(f, "websocket framing: {error}"),
             Self::Noise(e) => write!(f, "noise: {e}"),
+            Self::Provider(e) => write!(f, "noise identity provider: {e}"),
             Self::Io(e) => write!(f, "io: {e}"),
         }
     }
 }
 
-impl Error for TransportError {}
+impl Error for TransportError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Provider(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1348,8 +1354,16 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let responder_static = responder_kp.public();
         let (init_res, resp_res) = tokio::join!(
-            initiate(&mut a, initiator_kp, responder_static),
-            respond(&mut b, responder_kp, &pinned_on_responder),
+            initiate(
+                &mut a,
+                std::sync::Arc::new(initiator_kp.clone()),
+                responder_static
+            ),
+            respond(
+                &mut b,
+                std::sync::Arc::new(responder_kp.clone()),
+                &pinned_on_responder
+            ),
         );
         (init_res, resp_res, a, b)
     }
@@ -1583,8 +1597,8 @@ mod tests {
         let responder_static = bob.public();
         let pinned = [alice.public()];
         let (init, resp) = tokio::join!(
-            initiate(&mut a, &alice, responder_static),
-            respond(&mut b, &bob, &pinned),
+            initiate(&mut a, std::sync::Arc::new(alice.clone()), responder_static),
+            respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned),
         );
         let mut init = init.unwrap();
         let mut resp = resp.unwrap();
@@ -1652,7 +1666,7 @@ mod tests {
         let len = hs.write_message(&[], &mut msg).unwrap();
         write_outer_record(&mut peer, &msg[..len]).await.unwrap();
         assert!(matches!(
-            respond(&mut stream, &local, &[]).await,
+            respond(&mut stream, std::sync::Arc::new(local.clone()), &[]).await,
             Err(TransportError::UnknownInitiator { .. })
         ));
         drop(stream);
@@ -1675,13 +1689,13 @@ mod tests {
         let bob_static = bob.public();
         let pinned = [alice.public()];
         let responder = tokio::spawn(async move {
-            let result = respond(&mut b, &bob, &pinned).await;
+            let result = respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned).await;
             drop(b);
             result
         });
         let (mal_res, bob_res) = tokio::join!(
             async {
-                let r = initiate(&mut m, &mallory, bob_static).await;
+                let r = initiate(&mut m, std::sync::Arc::new(mallory.clone()), bob_static).await;
                 // Close mallory's write half so bob's read can't block forever
                 // if the assertion setup is wrong.
                 drop(m);
@@ -1711,11 +1725,14 @@ mod tests {
         let carol_static = carol.public();
         let pinned = [alice.public()];
         let responder = tokio::spawn(async move {
-            let result = respond(&mut b, &bob, &pinned).await;
+            let result = respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned).await;
             drop(b);
             result
         });
-        let (alice_res, bob_res) = tokio::join!(initiate(&mut a, &alice, carol_static), responder,);
+        let (alice_res, bob_res) = tokio::join!(
+            initiate(&mut a, std::sync::Arc::new(alice.clone()), carol_static),
+            responder,
+        );
         let bob_res = bob_res.unwrap();
         assert!(
             alice_res.is_err(),
@@ -2013,7 +2030,7 @@ mod tests {
         // of blocking forever (respond's failure alone does not close `b`).
         let responder_task = tokio::spawn(async move {
             let pinned = [alice_pub];
-            let res = respond(&mut b, &bob, &pinned).await;
+            let res = respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned).await;
             drop(b);
             res
         });

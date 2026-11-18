@@ -18,7 +18,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use fed_core::{identity::DeviceKeypair, rdv::AccountSigningKeyPin};
+use fed_core::{
+    identity::{
+        CloudSigner, DeviceKeypair, Ed25519Public, IdentityProvider, ProviderError, PublicKey,
+        SharedSecret, Signature,
+    },
+    rdv::AccountSigningKeyPin,
+};
 use serde_json::{json, Value};
 
 use crate::{rdv_control::RendezvousCredential, store::FedStore};
@@ -46,6 +52,26 @@ pub struct SecretSource {
     store: Arc<FedStore>,
     token: Mutex<TokenState>,
     backend: Option<Arc<vault::Backend>>,
+}
+
+impl IdentityProvider for SecretSource {
+    fn public_key(&self) -> PublicKey {
+        self.keypair.public()
+    }
+
+    fn dh(&self, peer_public: PublicKey) -> Result<SharedSecret, ProviderError> {
+        self.keypair.dh(peer_public)
+    }
+}
+
+impl CloudSigner for SecretSource {
+    fn public_key(&self) -> Result<Ed25519Public, ProviderError> {
+        CloudSigner::public_key(&self.keypair)
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Signature, ProviderError> {
+        self.keypair.sign(message)
+    }
 }
 
 impl SecretSource {

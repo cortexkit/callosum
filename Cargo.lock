@@ -817,10 +817,12 @@ dependencies = [
  "serde_json",
  "sha2",
  "snow",
+ "subtle",
  "tokio",
  "tokio-tungstenite",
  "unicode-normalization",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

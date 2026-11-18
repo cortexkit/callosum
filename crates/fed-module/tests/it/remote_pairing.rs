@@ -175,7 +175,7 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
             }
 
             let mut stream = TcpStream::connect(&address).await.unwrap();
-            let mut noise = initiate_remote_pairing(&mut stream, &d, t.public(), Purpose::Pair, Mode::Direct).await.unwrap();
+            let mut noise = initiate_remote_pairing(&mut stream, std::sync::Arc::new(d.clone()), t.public(), Purpose::Pair, Mode::Direct).await.unwrap();
             let Frame::Window(binding) = receive(&mut noise, &mut stream).await else { panic!("first frame was not the binding"); };
             assert_eq!(binding.confirmer_key, *c.public().as_bytes());
             let dh = noise.handshake_hash();

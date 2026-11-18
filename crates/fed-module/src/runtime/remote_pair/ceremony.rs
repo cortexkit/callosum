@@ -51,7 +51,7 @@ impl RemotePairHub {
         self: &Arc<Self>,
         stream: &mut S,
         message1: &[u8; 96],
-        local: &DeviceKeypair,
+        local: &Arc<DeviceKeypair>,
         mode: wire::Mode,
         accepted: Instant,
         expected: Option<PublicKey>,
@@ -90,7 +90,9 @@ impl RemotePairHub {
                     continue;
                 }
             }
-            let Some(handshake) = remote_pairing_trial(message1, local, purpose, mode).ok()? else {
+            let Some(handshake) =
+                remote_pairing_trial(message1, local.clone(), purpose, mode).ok()?
+            else {
                 continue;
             };
             let device = handshake.initiator_static;
@@ -278,7 +280,7 @@ impl RemotePairHub {
             let mode = wire::Mode::TargetRelay;
             let noise = initiate_remote_pairing(
                 &mut stream,
-                &config.keypair,
+                config.keypair.clone(),
                 device,
                 wire::Purpose::Pair,
                 mode,
@@ -892,7 +894,7 @@ mod tests {
                 .try_remote_accept(
                     &mut server,
                     &msg1,
-                    local,
+                    &Arc::new(local.clone()),
                     wire::Mode::Direct,
                     Instant::now(),
                     None,
@@ -903,7 +905,7 @@ mod tests {
         let initiate = async {
             let session = initiate_remote_pairing(
                 &mut client,
-                device,
+                Arc::new(device.clone()),
                 local.public(),
                 wire::Purpose::Status,
                 wire::Mode::Direct,

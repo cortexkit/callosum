@@ -31,8 +31,8 @@ async fn connect_peer(runtime: &RendezvousRuntime, phone: &DeviceKeypair) -> Act
     let (mut local, mut remote) = tokio::io::duplex(1 << 20);
     let pinned = [phone.public()];
     let (local_noise, remote_noise) = tokio::join!(
-        respond(&mut local, &runtime.shared.keypair, &pinned),
-        initiate(&mut remote, phone, runtime.shared.keypair.public()),
+        respond(&mut local, runtime.shared.keypair.clone(), &pinned),
+        initiate(&mut remote, std::sync::Arc::new(phone.clone()), runtime.shared.keypair.public()),
     );
     let accepted = runtime.router.inner.senders.lock().unwrap()[&phone.public()].clone();
     accepted

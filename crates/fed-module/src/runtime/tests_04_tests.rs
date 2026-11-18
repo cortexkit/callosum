@@ -1785,14 +1785,14 @@
         let peer_public = peer_key.public();
         let accept = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let session = respond(&mut stream, &listener_key, &[peer_public])
+            let session = respond(&mut stream, std::sync::Arc::new(listener_key.clone()), &[peer_public])
                 .await
                 .unwrap();
             router.route_checked(stream, session);
         };
         let dial = async {
             let mut stream = TcpStream::connect(address).await.unwrap();
-            let _session = initiate(&mut stream, peer_key, listener_public)
+            let _session = initiate(&mut stream, std::sync::Arc::new(peer_key.clone()), listener_public)
                 .await
                 .unwrap();
         };

@@ -385,7 +385,10 @@ fn responder_vectors_pure_trials_and_per_path_operations() {
             if pairing {
                 b = b.psk(1, &psk).unwrap();
             }
-            let result = read_first(b.build_responder().unwrap(), &message1);
+            let state = crate::transport::provider::ProviderHandshake::from_test_state(
+                b.build_responder().unwrap(),
+            );
+            let result = read_first(state, &message1).unwrap();
             assert_eq!(
                 result.is_none(),
                 !case[field]["error"].is_null(),
@@ -548,7 +551,7 @@ fn public_trial_with_device_keypair_stays_wire_free() {
     let mut msg1 = [0; 96];
     assert_eq!(initiator.write_message(&[], &mut msg1).unwrap(), 96);
     let TrialOutcome::PairingCandidate(hs) =
-        responder_trial(&msg1, &local, &[], Some(&psk)).unwrap()
+        responder_trial(&msg1, std::sync::Arc::new(local.clone()), &[], Some(&psk)).unwrap()
     else {
         panic!("expected candidate");
     };

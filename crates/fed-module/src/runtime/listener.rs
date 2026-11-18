@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
-    keypair: &DeviceKeypair,
+    keypair: &Arc<DeviceKeypair>,
     pins: &[PublicKey],
     probe_watch: &ProbeWatch,
     source_slot: &SourceSlot,
@@ -78,7 +78,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     } else {
-        let noise = respond(&mut stream, keypair, pins)
+        let noise = respond(&mut stream, keypair.clone(), pins)
             .await
             .map_err(ListenerHandshakeError::Transport)?;
         crate::qr_pairing::Accepted {

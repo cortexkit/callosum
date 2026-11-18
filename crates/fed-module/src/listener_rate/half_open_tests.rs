@@ -201,7 +201,9 @@ async fn silent_sources_release_every_slot_at_the_preface_timeout() {
         admit_inbound(server, well_behaved, &limits, &half_open, Instant::now())
             .expect("a well-behaved source is admitted once the silent slots are freed");
     let (local_public, peer_public) = (local.public(), peer.public());
-    let dial = tokio::spawn(async move { initiate(&mut dialer, &peer, local_public).await });
+    let dial = tokio::spawn(async move {
+        initiate(&mut dialer, std::sync::Arc::new(peer.clone()), local_public).await
+    });
     let accepted =
         inspect_listener_stream(server, &local, &[peer_public], &watch, &slot, None).await;
     assert!(
@@ -238,12 +240,12 @@ async fn late_but_legitimate_msg1_still_completes_the_handshake() {
 
     let dial = tokio::spawn(async move {
         tokio::time::sleep(late_msg1).await;
-        initiate(&mut dialer, &peer, local_public).await
+        initiate(&mut dialer, std::sync::Arc::new(peer.clone()), local_public).await
     });
     let start = Instant::now();
     let accepted = inspect_listener_stream(
         server,
-        &local,
+        &std::sync::Arc::new(local.clone()),
         &[peer_public],
         &ProbeWatch::default(),
         &slot,

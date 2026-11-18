@@ -382,8 +382,8 @@
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let pinned = [local.public()];
         let (local_noise, remote_noise) = tokio::join!(
-            initiate(&mut a, local, remote.public()),
-            respond(&mut b, remote, &pinned),
+            initiate(&mut a, std::sync::Arc::new(local.clone()), remote.public()),
+            respond(&mut b, std::sync::Arc::new(remote.clone()), &pinned),
         );
         let raw = RawConnection {
             stream: Box::new(a),
@@ -681,8 +681,8 @@
         let (mut a, mut b) = tokio::io::duplex(capacity);
         let pinned = [local.public()];
         let (local_noise, remote_noise) = tokio::join!(
-            initiate(&mut a, local, remote.public()),
-            respond(&mut b, remote, &pinned),
+            initiate(&mut a, std::sync::Arc::new(local.clone()), remote.public()),
+            respond(&mut b, std::sync::Arc::new(remote.clone()), &pinned),
         );
         let raw = RawConnection {
             stream: Box::new(a),
@@ -1714,8 +1714,8 @@
         let (mut stream_a, mut stream_b) = tokio::io::duplex(1 << 20);
         let pinned = [key_a.public()];
         let (noise_a, noise_b) = tokio::join!(
-            initiate(&mut stream_a, &key_a, key_b.public()),
-            respond(&mut stream_b, &key_b, &pinned),
+            initiate(&mut stream_a, std::sync::Arc::new(key_a.clone()), key_b.public()),
+            respond(&mut stream_b, std::sync::Arc::new(key_b.clone()), &pinned),
         );
         let raw = |stream: tokio::io::DuplexStream, noise: NoiseSession| RawConnection {
             stream: Box::new(stream),

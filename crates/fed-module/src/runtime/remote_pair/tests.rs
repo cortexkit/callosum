@@ -98,8 +98,16 @@ impl Rig {
         let (mut target, mut confirmer) = tokio::io::duplex(4096);
         let pinned = [self.confirmer.public()];
         let (ta, ca) = tokio::join!(
-            respond(&mut target, &self.fixture.local, &pinned),
-            initiate(&mut confirmer, &self.confirmer, self.fixture.local.public()),
+            respond(
+                &mut target,
+                std::sync::Arc::new(self.fixture.local.clone()),
+                &pinned
+            ),
+            initiate(
+                &mut confirmer,
+                std::sync::Arc::new(self.confirmer.clone()),
+                self.fixture.local.public()
+            ),
         );
         let (mut ta, mut ca) = (ta.unwrap(), ca.unwrap());
         let session = ta.handshake_hash();
@@ -195,7 +203,7 @@ impl Rig {
         }));
         let noise = initiate_remote_pairing(
             &mut client,
-            &self.device,
+            Arc::new(self.device.clone()),
             self.fixture.local.public(),
             wire::Purpose::Pair,
             wire::Mode::Direct,
@@ -1263,7 +1271,7 @@ async fn remote_pair_typed_device_bye_refuses_before_nonce_on_target_relay() {
         let msg = read_handshake_record::<96>(&mut client).await.unwrap();
         remote_pairing_trial(
             &msg,
-            &rig.device,
+            Arc::new(rig.device.clone()),
             wire::Purpose::Pair,
             wire::Mode::TargetRelay,
         )
@@ -1278,7 +1286,7 @@ async fn remote_pair_typed_device_bye_refuses_before_nonce_on_target_relay() {
     let (server_noise, client_noise) = tokio::join!(
         initiate_remote_pairing(
             &mut server,
-            &rig.fixture.local,
+            Arc::new(rig.fixture.local.clone()),
             rig.device.public(),
             wire::Purpose::Pair,
             wire::Mode::TargetRelay
