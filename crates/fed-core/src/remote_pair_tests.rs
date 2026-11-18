@@ -1,0 +1,487 @@
+use std::{fs, path::PathBuf};
+
+use serde_json::{json, Value};
+
+use super::*;
+
+fn bytes<const N: usize>(start: u8) -> [u8; N] {
+    std::array::from_fn(|index| start + index as u8)
+}
+
+fn binding(class: Class) -> Binding {
+    Binding {
+        window: Window {
+            id: bytes(0x70),
+            generation: NonZeroU64::new(9_007_199_254_740_993).unwrap(),
+        },
+        class,
+        confirmer_key: bytes(0x90),
+        confirmer_name: ConfirmerName::new("Example \"C\" café".into()).unwrap(),
+    }
+}
+
+fn derivation(leg: Leg, device_key: Key, target_key: Key, class: Class) -> (Attempt, Code, Value) {
+    let binding = binding(class);
+    let mode = mode(leg, &device_key, &target_key).unwrap();
+    let exchange = Exchange {
+        binding: &binding,
+        device_key: &device_key,
+        target_key: &target_key,
+        mode,
+        handshake_hash: &bytes(0xc0),
+    };
+    let (nonce_i, nonce_r) = if mode.device_initiates() {
+        (bytes(0x30), bytes(0x50))
+    } else {
+        (bytes(0x50), bytes(0x30))
+    };
+    let commit = exchange.commitment(&nonce_i);
+    assert!(exchange.verify_reveal(&commit, &nonce_r, &nonce_i));
+    let transcript_hash = exchange.transcript_hash(&commit, &nonce_r, &nonce_i);
+    let code = code(&transcript_hash);
+    let fixture = json!({
+        "leg": match leg { Leg::Direct => "direct", Leg::Relay => "relay" },
+        "mode": mode as u8,
+        "initiator": if mode.device_initiates() { "D" } else { "T" },
+        "device_key": hex::encode(device_key),
+        "target_key": hex::encode(target_key),
+        "window_id": hex::encode(binding.window.id),
+        "generation": binding.window.generation.to_string(),
+        "class": binding.class.as_str(),
+        "confirmer_key": hex::encode(binding.confirmer_key),
+        "confirmer_name": binding.confirmer_name.as_str(),
+        "handshake_hash": hex::encode(exchange.handshake_hash),
+        "nonce_i": hex::encode(nonce_i),
+        "nonce_r": hex::encode(nonce_r),
+        "pair_prologue": hex::encode(prologue(Purpose::Pair, mode).unwrap()),
+        "status_prologue": prologue(Purpose::Status, mode).ok().map(hex::encode),
+        "context": hex::encode(exchange.context()),
+        "commit": hex::encode(commit),
+        "transcript_hash": hex::encode(transcript_hash),
+        "code_digest": hex::encode(code_digest(&transcript_hash)),
+        "code": code.digits(),
+        "printed_code": code.render(),
+        "attestation_client_data_hash": hex::encode(attestation_client_data_hash(exchange.handshake_hash)),
+    });
+    (
+        Attempt {
+            window: binding.window,
+            transcript_hash,
+        },
+        code,
+        fixture,
+    )
+}
+
+const REFUSALS: [(RefusalCode, &str); 8] = [
+    (RefusalCode::Declined, "fed_pairing_declined"),
+    (RefusalCode::Expired, "fed_pairing_expired"),
+    (RefusalCode::Busy, "fed_pairing_busy"),
+    (RefusalCode::TargetUnavailable, "fed_target_unavailable"),
+    (RefusalCode::NotPaired, "fed_not_paired"),
+    (RefusalCode::NotAllowed, "fed_not_allowed"),
+    (RefusalCode::NotAccountDevice, "fed_not_account_device"),
+    (RefusalCode::ClassNotAllowed, "fed_class_not_allowed"),
+];
+
+const BYES: [(ByeCode, &str); 4] = [
+    (ByeCode::Failed, "fed_pairing_failed"),
+    (ByeCode::Declined, "fed_pairing_declined"),
+    (ByeCode::Expired, "fed_pairing_expired"),
+    (ByeCode::ClassNotAllowed, "fed_class_not_allowed"),
+];
+
+fn samples(attempt: Attempt, code: Code, commit: Hash) -> Vec<(String, Frame)> {
+    let window = attempt.window;
+    let frames = [
+        (
+            "open_phone",
+            Frame::Open {
+                device_key: bytes(0x10),
+                class: Class::Phone,
+            },
+        ),
+        (
+            "open_app",
+            Frame::Open {
+                device_key: bytes(0x10),
+                class: Class::App,
+            },
+        ),
+        ("opened", Frame::Opened(window)),
+        ("code", Frame::Code { attempt, code }),
+        (
+            "confirm",
+            Frame::Confirm {
+                attempt,
+                decision: Decision::Confirm,
+            },
+        ),
+        (
+            "decline",
+            Frame::Confirm {
+                attempt,
+                decision: Decision::Decline,
+            },
+        ),
+        (
+            "retry",
+            Frame::OpenRefused(OpenRefusal::HourlyLimit(RetryAfter::new(3600).unwrap())),
+        ),
+        ("window_phone", Frame::Window(binding(Class::Phone))),
+        ("window_app", Frame::Window(binding(Class::App))),
+        ("commit", Frame::Commit(commit)),
+        ("nonce", Frame::Nonce(bytes(0x50))),
+        ("reveal", Frame::Reveal(bytes(0x30))),
+        (
+            "attestation",
+            Frame::Attestation(
+                Attestation::new(
+                    bytes(0xa0),
+                    vec![0xa1, 0x63, 0x66, 0x6d, 0x74, 0x63, 0x62, 0x61, 0x64],
+                )
+                .unwrap(),
+            ),
+        ),
+        ("match", Frame::Match(true)),
+        ("no_match", Frame::Match(false)),
+        ("status", Frame::Status(attempt)),
+        (
+            "status_wrong_hash",
+            Frame::Status(Attempt {
+                transcript_hash: bytes(0xe0),
+                ..attempt
+            }),
+        ),
+        (
+            "granted",
+            Frame::Result(Outcome::Granted {
+                target_key: bytes(0x80),
+            }),
+        ),
+        (
+            "granted_wrong_key",
+            Frame::Result(Outcome::Granted {
+                target_key: bytes(0x20),
+            }),
+        ),
+        ("not_granted", Frame::Result(Outcome::NotGranted)),
+    ];
+    frames
+        .into_iter()
+        .map(|(name, frame)| (name.into(), frame))
+        .chain(REFUSALS.into_iter().flat_map(|(code, wire)| {
+            [
+                (
+                    format!("open_{wire}"),
+                    Frame::OpenRefused(OpenRefusal::Plain(code)),
+                ),
+                (
+                    format!("window_{wire}"),
+                    Frame::WindowRefused { window, code },
+                ),
+            ]
+        }))
+        .chain(
+            BYES.into_iter()
+                .map(|(code, wire)| (format!("bye_{wire}"), Frame::Bye(code))),
+        )
+        .collect()
+}
+
+fn malformed(frames: &[(String, Frame)]) -> Vec<(&'static str, Vec<u8>, FrameError)> {
+    let get = |name| frames.iter().find(|(n, _)| n == name).unwrap().1.header();
+    let opened = get("opened");
+    let open = get("open_phone");
+    let binding = get("window_phone");
+    let bye = get("bye_fed_class_not_allowed");
+    let to_wire = |header: &str| crate::frame::encode_frame(header.as_bytes(), &[]).unwrap();
+    let headers = [
+        (
+            "duplicate_type",
+            open.replace(r#"{"type"#, r#"{"type":"remote_pair_open","type"#),
+            FrameError::StrictJson,
+        ),
+        ("non_object", "[]".into(), FrameError::StrictJson),
+        (
+            "unknown_type",
+            r#"{"type":"pair_confirm","match":true}"#.into(),
+            FrameError::UnknownType,
+        ),
+        (
+            "wrong_class",
+            open.replace("phone", "computer"),
+            FrameError::BadField,
+        ),
+        ("upper_hex", open.replace("1a", "1A"), FrameError::BadField),
+        (
+            "short_key",
+            open.replace(&hex::encode(bytes::<32>(0x10)), "12"),
+            FrameError::BadField,
+        ),
+        (
+            "numeric_generation",
+            opened.replace(r#""9007199254740993""#, "42"),
+            FrameError::BadField,
+        ),
+        (
+            "leading_zero_generation",
+            opened.replace("9007199254740993", "010"),
+            FrameError::BadField,
+        ),
+        (
+            "overflow_generation",
+            opened.replace("9007199254740993", "18446744073709551616"),
+            FrameError::BadField,
+        ),
+        (
+            "missing_generation",
+            opened.replace(r#","generation":"9007199254740993""#, ""),
+            FrameError::Members,
+        ),
+        (
+            "hidden_name",
+            binding.replace("Example", "Ex\u{200b}ample"),
+            FrameError::BadField,
+        ),
+        (
+            "long_name",
+            binding.replace("Example", &"a".repeat(81)),
+            FrameError::BadField,
+        ),
+        (
+            "machine_id",
+            get("nonce").replace('}', r#","machine_id":"00000000000000000000000000000000"}"#),
+            FrameError::Members,
+        ),
+        (
+            "code_number",
+            get("code").replace(
+                &format!(
+                    r#""{}"}}"#,
+                    serde_json::from_str::<Value>(&get("code")).unwrap()["code"]
+                        .as_str()
+                        .unwrap()
+                ),
+                "123456}",
+            ),
+            FrameError::BadField,
+        ),
+        (
+            "unsupported_decision",
+            get("confirm").replace(r#""confirm""#, "true"),
+            FrameError::BadField,
+        ),
+        (
+            "unsupported_match",
+            r#"{"type":"remote_pair_match","match":1}"#.into(),
+            FrameError::BadField,
+        ),
+        (
+            "unknown_bye",
+            bye.replace("fed_class_not_allowed", "fed_goodbye"),
+            FrameError::BadField,
+        ),
+        (
+            "message_on_bye",
+            bye.replace('}', r#","message":"no"}"#),
+            FrameError::Members,
+        ),
+        (
+            "unknown_refusal",
+            get("open_fed_pairing_busy").replace("fed_pairing_busy", "fed_busy"),
+            FrameError::BadField,
+        ),
+        (
+            "retry_on_wrong_code",
+            get("retry").replace("fed_pairing_busy", "fed_not_paired"),
+            FrameError::BadField,
+        ),
+        (
+            "retry_out_of_range",
+            get("retry").replace("3600", "3601"),
+            FrameError::BadField,
+        ),
+        (
+            "retry_on_window",
+            get("window_fed_pairing_busy").replace('}', r#","retry_after_s":1}"#),
+            FrameError::Members,
+        ),
+        (
+            "key_on_non_grant",
+            get("granted").replace(r#""granted""#, r#""not_granted""#),
+            FrameError::Members,
+        ),
+        (
+            "bad_base64",
+            get("attestation").replace("oWNmbXRjYmFk", "AA=="),
+            FrameError::BadField,
+        ),
+        (
+            "long_header",
+            format!("{bye}{}", " ".repeat(1024)),
+            FrameError::HeaderTooLong,
+        ),
+    ];
+    headers
+        .into_iter()
+        .map(|(name, header, error)| (name, to_wire(&header), error))
+        .chain([
+            ("truncated", vec![12, 0, 0, 0, b'{'], FrameError::Truncated),
+            (
+                "very_long_header",
+                vec![1, 64, 0, 0],
+                FrameError::HeaderTooLong,
+            ),
+            (
+                "trailing",
+                [to_wire(&bye), vec![0]].concat(),
+                FrameError::TrailingBytes,
+            ),
+            (
+                "body",
+                crate::frame::encode_frame(bye.as_bytes(), &[0]).unwrap(),
+                FrameError::Body,
+            ),
+        ])
+        .collect()
+}
+
+fn vector_inputs() -> (Vec<Value>, Vec<(String, Frame)>) {
+    let (attempt, code, direct) = derivation(Leg::Direct, bytes(0x10), bytes(0x80), Class::Phone);
+    let (_, _, device_relay) = derivation(Leg::Relay, bytes(0x10), bytes(0x80), Class::Phone);
+    let (_, _, target_relay) = derivation(Leg::Relay, bytes(0x80), bytes(0x10), Class::App);
+    let commit = hex::decode(direct["commit"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    (
+        vec![direct, device_relay, target_relay],
+        samples(attempt, code, commit),
+    )
+}
+
+#[test]
+fn vectors_match_builders() {
+    let (derivations, frames) = vector_inputs();
+    let rejected = malformed(&frames).into_iter().map(|(name, frame, error)| {
+        json!({"name":name,"frame_hex":hex::encode(frame),"error":format!("{error:?}")})
+    }).collect::<Vec<_>>();
+    let frames = frames
+        .into_iter()
+        .map(|(name, frame)| {
+            (
+                name,
+                json!({"header":frame.header(),"frame_hex":hex::encode(frame.encode())}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let document = json!({"version":"remote-pairing-v1","derivations":derivations,"frames":frames,"rejected":rejected});
+    let generated = format!("{}\n", serde_json::to_string_pretty(&document).unwrap());
+    if let Some(path) = std::env::var_os("REMOTE_PAIR_VECTORS_OUT") {
+        fs::write(path, &generated).unwrap();
+    } else {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/remote-pairing-v1/cases.json");
+        assert!(
+            fs::read_to_string(&path).is_ok_and(|checked_in| checked_in == generated),
+            "{} differs from the production builders; see the vector README",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn decodes_each_frame_and_refusal() {
+    let (_, frames) = vector_inputs();
+    for (name, frame) in frames {
+        assert_eq!(Frame::decode(&frame.encode()), Ok(frame.clone()), "{name}");
+        let members: Map<String, Value> = serde_json::from_str(&frame.header()).unwrap();
+        if let Some(code) = name
+            .strip_prefix("open_fed_")
+            .or_else(|| name.strip_prefix("window_fed_"))
+            .or_else(|| name.strip_prefix("bye_fed_"))
+        {
+            assert_eq!(members["code"], format!("fed_{code}"), "{name}");
+        }
+        let reordered = serde_json::to_string_pretty(&members).unwrap();
+        assert_eq!(
+            Frame::decode_header(reordered.as_bytes()),
+            Ok(frame),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn refuses_malformed_frames() {
+    let (_, frames) = vector_inputs();
+    for (name, frame, error) in malformed(&frames) {
+        assert_eq!(Frame::decode(&frame), Err(error), "{name}");
+    }
+}
+
+#[test]
+fn enforces_roles_and_static_frame_directions() {
+    use Participant::{Confirmer, Device, Target};
+    let lo = bytes(0x20);
+    let hi = bytes(0x80);
+    assert_eq!(mode(Leg::Direct, &hi, &lo), Ok(Mode::Direct));
+    assert_eq!(mode(Leg::Relay, &lo, &hi), Ok(Mode::DeviceRelay));
+    assert_eq!(mode(Leg::Relay, &hi, &lo), Ok(Mode::TargetRelay));
+    for leg in [Leg::Direct, Leg::Relay] {
+        assert_eq!(mode(leg, &lo, &lo), Err(ModeError::OwnKey));
+    }
+    assert_eq!(
+        prologue(Purpose::Status, Mode::TargetRelay),
+        Err(ModeError::StatusRequiresDeviceInitiator)
+    );
+
+    let (_, frames) = vector_inputs();
+    let get = |name| &frames.iter().find(|(n, _)| n == name).unwrap().1;
+    assert!(get("confirm").allowed_from(Session::Computer, Confirmer));
+    assert!(!get("confirm").allowed_from(Session::Computer, Target));
+    assert!(get("retry").allowed_from(Session::Computer, Target));
+    assert!(get("window_phone").allowed_from(Session::Ceremony(Mode::TargetRelay), Target));
+    assert!(!get("window_phone").allowed_from(Session::Status, Target));
+    assert!(get("commit").allowed_from(Session::Ceremony(Mode::Direct), Device));
+    assert!(!get("commit").allowed_from(Session::Ceremony(Mode::TargetRelay), Device));
+    assert!(get("nonce").allowed_from(Session::Ceremony(Mode::TargetRelay), Device));
+    assert!(!get("nonce").allowed_from(Session::Ceremony(Mode::Direct), Device));
+    assert!(get("status").allowed_from(Session::Status, Device));
+    assert!(!get("status").allowed_from(Session::Ceremony(Mode::Direct), Device));
+    assert!(get("granted").allowed_from(Session::Status, Target));
+    assert!(!get("bye_fed_pairing_failed").allowed_from(Session::Status, Target));
+    assert!(get("bye_fed_class_not_allowed").allowed_from(Session::Ceremony(Mode::Direct), Device));
+    assert!(!get("bye_fed_class_not_allowed").allowed_from(Session::Ceremony(Mode::Direct), Target));
+}
+
+#[test]
+fn rejects_bad_reveal_equal_nonce_and_changed_binding() {
+    let mut binding = binding(Class::Phone);
+    let exchange = Exchange {
+        binding: &binding,
+        device_key: &bytes(0x10),
+        target_key: &bytes(0x80),
+        mode: Mode::Direct,
+        handshake_hash: &bytes(0xc0),
+    };
+    let ni = bytes(0x30);
+    let nr = bytes(0x50);
+    let commit = exchange.commitment(&ni);
+    assert!(exchange.verify_reveal(&commit, &nr, &ni));
+    assert!(!exchange.verify_reveal(&commit, &ni, &ni));
+    assert!(!exchange.verify_reveal(&commit, &nr, &bytes(0x31)));
+    let mut changed = binding.clone();
+    changed.confirmer_name = ConfirmerName::new("Different confirmer".into()).unwrap();
+    assert!(!Exchange {
+        binding: &changed,
+        ..exchange
+    }
+    .verify_reveal(&commit, &nr, &ni));
+
+    // The bounded name may use four UTF-8 bytes per scalar and still fits.
+    binding.confirmer_name = ConfirmerName::new("🦊".repeat(80)).unwrap();
+    let frame = Frame::Window(binding);
+    assert_eq!(Frame::decode(&frame.encode()), Ok(frame));
+}

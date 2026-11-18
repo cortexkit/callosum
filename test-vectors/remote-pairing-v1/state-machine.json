@@ -1,0 +1,121 @@
+{
+  "prefixes": {
+    "open": [["open", "C", "D", "phone", "ios"]],
+    "bound": [["use", "open"], ["m1", "a"], ["binding", "window_phone"]],
+    "owned": [["use", "bound"], ["commit", "a", true]],
+    "nonce_sent": [["use", "owned"], ["consume", "T", "a"], ["nonce", "a"]],
+    "ready": [["use", "nonce_sent"], ["consume", "D", "a"], ["reveal", "a"]],
+    "confirmed": [["use", "ready"], ["confirm", "confirm", "current"], ["match", "match"]]
+  },
+  "ceremonies": [
+    {
+      "name": "both screens match and the committed grant reaches D",
+      "steps": [["use", "confirmed"], ["grant"], ["result", "granted"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "writes": ["roster", "audit", "receipt"], "pin": true}
+    },
+    {
+      "name": "replayed message 1 holds but does not claim",
+      "steps": [["use", "open"], ["m1", "replay"], ["binding", "window_phone"], ["commit", "replay", false], ["lapse"], ["m1", "a"], ["binding", "window_phone"], ["commit", "a", true]],
+      "expect": {"message_2": 2, "claims": 1}
+    },
+    {
+      "name": "crash after durable consume and before the nonce",
+      "steps": [["use", "owned"], ["consume", "T", "a"], ["restart", "T"], ["nonce", "a"], ["m1", "b"], ["commit", "b", true]],
+      "expect": {"message_2": 1, "claims": 1, "end": "restart"}
+    },
+    {
+      "name": "D restarts after both disclosures and does not retry",
+      "steps": [["use", "ready"], ["restart", "D"], ["m1", "b"], ["commit", "b", true], ["result", "granted"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "end": "restart"}
+    },
+    {
+      "name": "restart of an owned window does not reopen it",
+      "steps": [["use", "owned"], ["restart", "T"], ["m1", "b"], ["commit", "b", true]],
+      "expect": {"message_2": 1, "claims": 1, "end": "restart"}
+    },
+    {
+      "name": "duplicate D connection cannot disclose a second nonce",
+      "steps": [["use", "bound"], ["m1", "b"], ["commit", "a", true], ["commit", "b", true], ["consume", "T", "b"], ["nonce", "b"], ["consume", "T", "a"], ["nonce", "a"], ["nonce", "a"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 1}
+    },
+    {
+      "name": "the same D is opened from two computers",
+      "steps": [["use", "open"], ["open", "Other C", "D", "phone", "ios"], ["m1", "a"]],
+      "expect": {"message_2": 1, "refusals": ["fed_pairing_busy"]}
+    },
+    {
+      "name": "stale confirm, stale generation and wrong session cannot grant",
+      "steps": [["use", "ready"], ["confirm", "confirm", "wrong_hash"], ["confirm", "confirm", "old_generation"], ["confirm", "confirm", "wrong_session"], ["match", "match"], ["grant"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2}
+    },
+    {
+      "name": "D was removed before grant",
+      "steps": [["use", "confirmed"], ["device_record", "removed"], ["grant"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "refusals": ["fed_not_account_device"]}
+    },
+    {
+      "name": "D was superseded before grant",
+      "steps": [["use", "confirmed"], ["device_record", "superseded"], ["grant"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "refusals": ["fed_not_account_device"]}
+    },
+    {
+      "name": "C was unpaired before grant",
+      "steps": [["use", "confirmed"], ["confirmer_record", "unpaired"], ["grant"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "refusals": ["fed_not_paired"]}
+    },
+    {
+      "name": "C was reclassified before grant",
+      "steps": [["use", "confirmed"], ["confirmer_record", "app"], ["grant"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "refusals": ["fed_not_paired"]}
+    },
+    {
+      "name": "C lost permission before grant",
+      "steps": [["use", "confirmed"], ["confirmer_record", "no_permission"], ["grant"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "refusals": ["fed_not_allowed"]}
+    },
+    {
+      "name": "desktop record cannot open as phone",
+      "steps": [["open", "C", "D", "phone", "macos"], ["m1", "a"]],
+      "expect": {"refusals": ["fed_class_not_allowed"]}
+    },
+    {
+      "name": "D refuses a binding claiming the wrong class",
+      "steps": [["use", "open"], ["m1", "a"], ["binding", "window_app"], ["commit", "a", true]],
+      "expect": {"message_2": 1, "end": "consumed_on_D", "bye": "bye_fed_class_not_allowed"}
+    },
+    {
+      "name": "T must send the binding before any other frame",
+      "steps": [["use", "open"], ["m1", "a"], ["first_t_frame", "granted"], ["binding", "window_phone"], ["commit", "a", true]],
+      "expect": {"message_2": 1, "end": "violation"}
+    },
+    {
+      "name": "D may not commit before receiving the binding",
+      "steps": [["use", "open"], ["m1", "a"], ["commit", "a", true], ["binding", "window_phone"]],
+      "expect": {"message_2": 1, "end": "violation"}
+    },
+    {
+      "name": "wrong T key in granted cannot pin even after D matched",
+      "steps": [["use", "ready"], ["match", "match"], ["result", "granted_wrong_key"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2}
+    },
+    {
+      "name": "fake T sends granted but D has seen no C code and has not matched",
+      "steps": [["use", "ready"], ["result", "granted"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2}
+    },
+    {
+      "name": "opening session rotation cancels an otherwise ready attempt",
+      "steps": [["use", "ready"], ["rotate"], ["confirm", "confirm", "current"], ["match", "match"], ["grant"]],
+      "expect": {"message_2": 1, "claims": 1, "releases": 2, "end": "rotation"}
+    }
+  ],
+  "status_sessions": [
+    {"name": "saved grant and recorded local match", "receipt": "granted", "local_match": true, "requests": ["status"], "expect": ["granted", true]},
+    {"name": "saved non-grant", "receipt": "not_granted", "local_match": true, "requests": ["status"], "expect": ["not_granted", false]},
+    {"name": "mismatched transcript hash", "receipt": "granted", "local_match": true, "requests": ["status_wrong_hash"], "expect": ["not_granted", false]},
+    {"name": "unknown D", "receipt": null, "local_match": true, "requests": ["status"], "expect": ["zero_bytes", false]},
+    {"name": "extra frame in a status exchange", "receipt": "granted", "local_match": true, "requests": ["status", "match"], "expect": ["violation", false]},
+    {"name": "no recorded match cannot pin", "receipt": "granted", "local_match": false, "requests": ["status"], "expect": ["granted", false]},
+    {"name": "wrong target key cannot pin", "receipt": "granted_wrong_key", "local_match": true, "requests": ["status"], "expect": ["granted_wrong_key", false]}
+  ]
+}

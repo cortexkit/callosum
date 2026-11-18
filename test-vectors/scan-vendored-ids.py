@@ -149,6 +149,31 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/remote-pairing-v1/README.md": {
+        "sha256": "b565b3bd8b91971b0e9607c74e06bfc0f3bb4a178d681f644905e9c16ddc5097",
+        "source_repo": "callosum (remote-pairing-v1 vectors)",
+        "source_path": "test-vectors/remote-pairing-v1/README.md",
+    },
+    "test-vectors/remote-pairing-v1/SHA256SUMS": {
+        "sha256": "69029d012650630192c8d62087ad2c4f2d0c1ec6095020287f92e3e80a00d44b",
+        "source_repo": "callosum (remote-pairing-v1 vectors)",
+        "source_path": "test-vectors/remote-pairing-v1/SHA256SUMS",
+    },
+    "test-vectors/remote-pairing-v1/cases.json": {
+        "sha256": "9b91cde87f5bfc36dc1dc04e926a35f0c87e853b4288e145de91e0f54ffef0fe",
+        "source_repo": "callosum (production-generated remote-pairing-v1 vectors)",
+        "source_path": "crates/fed-core/src/remote_pair_tests.rs",
+    },
+    "test-vectors/remote-pairing-v1/check.py": {
+        "sha256": "809651f7fa6ce0915fa7f3e4d7568bd7344df7cbfc567f2afe33e667ea3ba2d9",
+        "source_repo": "callosum (remote-pairing-v1 vectors)",
+        "source_path": "test-vectors/remote-pairing-v1/check.py",
+    },
+    "test-vectors/remote-pairing-v1/state-machine.json": {
+        "sha256": "3cf488ed1bb0833ca64259a29154e8721640cb307111f78659c1ca91aa93f719",
+        "source_repo": "callosum (remote-pairing-v1 vectors)",
+        "source_path": "test-vectors/remote-pairing-v1/state-machine.json",
+    },
     "test-vectors/remote-providers-v1/README.md": {
         "sha256": "07f32625eea67824d90222b02ac386da3e31d7a5444113a58e7ab3e1674e2962",
         "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
