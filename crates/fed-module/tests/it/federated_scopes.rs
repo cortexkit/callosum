@@ -252,7 +252,10 @@ async fn dial(rig: &ServingPeerRig) -> ConformancePeer {
     peer
 }
 
-async fn response_frame(peer: &mut ConformancePeer, seq: u64) -> fed_core::frame::FedFrame {
+async fn call_frame(
+    peer: &mut ConformancePeer,
+    seq: u64,
+) -> (CallFrameKind, fed_core::frame::FedFrame) {
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         assert!(
@@ -263,19 +266,24 @@ async fn response_frame(peer: &mut ConformancePeer, seq: u64) -> fed_core::frame
             ReadOutcome::Frame(frame) => {
                 if let FedHeader::CallFrame { effect, kind, .. } = &frame.header {
                     if effect.seq == seq {
-                        assert_eq!(
-                            *kind,
-                            CallFrameKind::Response,
-                            "forwarding failed: {}",
-                            String::from_utf8_lossy(&frame.body)
-                        );
-                        return *frame;
+                        return (*kind, *frame);
                     }
                 }
             }
             other => panic!("expected provider response: {other:?}"),
         }
     }
+}
+
+async fn response_frame(peer: &mut ConformancePeer, seq: u64) -> fed_core::frame::FedFrame {
+    let (kind, frame) = call_frame(peer, seq).await;
+    assert_eq!(
+        kind,
+        CallFrameKind::Response,
+        "forwarding failed: {}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    frame
 }
 
 async fn response(peer: &mut ConformancePeer, seq: u64) -> Value {
@@ -436,17 +444,46 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
     .await;
     assert!(renamed.scope_epoch > returned.scope_epoch);
     wait_file(&journal.join(format!("scope-probe-tool-{}-gone", returned.scope_epoch))).await;
-    peer.call(
-        3,
-        "scope-probe",
-        None,
-        Some(false),
-        None,
-        20_000,
-        &json!({"name":"stamp","arguments":{}}),
-    )
-    .await;
-    assert_base_bind(&response(&mut peer, 3).await, &renamed);
+    // The daemon can publish the new scope and close the old route before
+    // Callosum receives the acknowledgement and starts admitting calls again.
+    let observed = tokio::time::timeout(WAIT, async {
+        let mut seq = 3;
+        loop {
+            peer.call(
+                seq,
+                "scope-probe",
+                None,
+                Some(false),
+                None,
+                20_000,
+                &json!({"name":"stamp","arguments":{}}),
+            )
+            .await;
+            let (kind, frame) = call_frame(&mut peer, seq).await;
+            match kind {
+                CallFrameKind::Response => {
+                    break serde_json::from_slice::<Value>(&frame.body).unwrap()
+                }
+                CallFrameKind::Error => {
+                    let error: Value = serde_json::from_slice(&frame.body).unwrap();
+                    assert_eq!(error["code"], "fed_busy", "unexpected error: {error}");
+                    assert_eq!(
+                        error["message"], "scope rename is pending",
+                        "unexpected error: {error}"
+                    );
+                }
+                _ => panic!(
+                    "unexpected call frame {kind:?}: {}",
+                    String::from_utf8_lossy(&frame.body)
+                ),
+            }
+            seq += 1;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Callosum did not release the rename fence");
+    assert_base_bind(&observed, &renamed);
 
     change_roster(&store, &rig, "DELETE FROM roster WHERE peer_pubkey_hex=?1");
     let deadline = tokio::time::Instant::now() + WAIT;
