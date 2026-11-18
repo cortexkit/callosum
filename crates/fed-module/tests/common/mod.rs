@@ -6,6 +6,7 @@
 //! deadlines than loopback tests; sharing a module must not shorten them.
 
 pub(crate) mod binary_cache;
+mod claustrum;
 pub(crate) mod conformance;
 pub(crate) mod conformance_peer;
 pub(crate) mod modeflip;
@@ -268,6 +269,8 @@ pub(crate) async fn start_daemon_in_with_env(
     setup_timeout: Duration,
     environment: &[(&str, std::ffi::OsString)],
 ) -> DaemonRig {
+    let mut subc_jsonc = subc_jsonc;
+    claustrum::install(&mut subc_jsonc, &rig);
     assert_ckdev_programs(subc_core, &subc_jsonc);
     let deadline = Instant::now() + setup_timeout;
     if let Some(previous) = previous {
