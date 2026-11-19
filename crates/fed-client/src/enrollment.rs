@@ -188,6 +188,8 @@ pub enum EnrollmentError {
     Terminal(String),
     /// An input or service reply did not have the expected structure.
     Invalid(String),
+    /// The active credential does not name the requested account and device.
+    ActiveCredentialMismatch,
     /// The same account presented a key different from its established pin.
     AccountKeyMismatch {
         /// Key identifier of the existing account pin.
@@ -214,6 +216,9 @@ impl std::fmt::Display for EnrollmentError {
             } => write!(f, "enroll {stage} failed (HTTP {status}): {detail}"),
             Self::Terminal(reason) => f.write_str(reason),
             Self::Invalid(reason) => f.write_str(reason),
+            Self::ActiveCredentialMismatch => f.write_str(
+                "active enrollment credential does not match the requested account and device",
+            ),
             Self::AccountKeyMismatch { current, presented } => write!(
                 f,
                 "account_key_mismatch: pinned {current:?}, received {presented:?}"
@@ -342,7 +347,10 @@ impl EnrollmentClient {
             )
             .await?;
         match response {
-            EnrollmentSuccess::Active(active) => self.install_active(active, push_key).await,
+            EnrollmentSuccess::Active(active) => {
+                self.install_active(active, &params.account_id, push_key)
+                    .await
+            }
             EnrollmentSuccess::Pending {
                 enrollment,
                 enrollment_token,
@@ -393,7 +401,11 @@ impl EnrollmentClient {
             Poll::Waiting(card) => Ok(Some(card)),
             Poll::Ready(active) => {
                 let outcome = self
-                    .install_active(*active, pending.push_seal_pubkey_hex)
+                    .install_active(
+                        *active,
+                        &pending.enrollment.account,
+                        pending.push_seal_pubkey_hex,
+                    )
                     .await?;
                 self.delete_pending().await?;
                 Ok(Some(outcome))
@@ -667,7 +679,6 @@ impl EnrollmentClient {
                 "enrollment refused: {reason}"
             )));
         }
-        self.save_pending(pending).await?;
         if pending.enrollment.state == "active" && pending.enrollment.access_ready {
             let active = self.possession(http, pending, "collect", "collect").await?;
             let EnrollmentSuccess::Active(active) = active else {
@@ -684,6 +695,7 @@ impl EnrollmentClient {
             }
             return Ok(Poll::Ready(Box::new(active)));
         }
+        self.save_pending(pending).await?;
         pending_card(pending, delay(0, retry, jitter()).as_secs(), 0).map(Poll::Waiting)
     }
 }
