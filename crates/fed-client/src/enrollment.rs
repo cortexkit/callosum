@@ -1,0 +1,742 @@
+//! Staged rendezvous enrollment for devices with or without a push-seal key.
+
+mod http;
+mod install;
+
+use std::{sync::Arc, time::Duration};
+
+use fed_core::{
+    identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
+    rdv::{
+        approval_wire::{
+            ActiveEnrollment, EnrollmentResult, EnrollmentStatus, EnrollmentSuccess,
+            EnrollmentView, PossessionChallenge, RefreshedToken,
+        },
+        parse_challenge_body, prove_enroll_context, EnrollChallengeRequest, EnrollPopContext,
+        EnrollRequest, MessageError,
+    },
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::json;
+
+use crate::{work::Work, CoordinatorError, CredentialStore, StoreError};
+use http::{control_base, Http};
+
+pub use install::enrollment_account;
+
+/// Synchronous custody of secret-bearing enrollment records. These bytes must
+/// be protected like the active credential. The client accesses the store on
+/// the blocking pool.
+pub trait EnrollmentStore: Send + Sync + 'static {
+    /// Read the currently staged enrollment, if any.
+    fn read_pending(&self) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Durably replace the staged enrollment.
+    fn write_pending(&self, bytes: &[u8]) -> Result<(), StoreError>;
+    /// Durably remove the staged enrollment; absence is success.
+    fn delete_pending(&self) -> Result<(), StoreError>;
+    /// Read a sign-in transition interrupted before completion, if any.
+    fn read_transition(&self) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Durably record an install before it changes the active bearer or key.
+    fn write_transition(&self, bytes: &[u8]) -> Result<(), StoreError>;
+    /// Durably remove the completed transition; absence is success.
+    fn delete_transition(&self) -> Result<(), StoreError>;
+}
+
+/// Caller-owned push-seal key custody. These methods may block; they never
+/// hand private key material to the client.
+pub trait PushSealProvider: Send + Sync + 'static {
+    /// Generate and durably stage a fresh key without changing the active key.
+    fn stage(&self) -> Result<PublicKey, StoreError>;
+    /// Return the public key of the staged key found under this name.
+    fn find_staged(&self, public_hex: &str) -> Result<Option<PublicKey>, StoreError>;
+    /// Return the currently active public key, if any.
+    fn active(&self) -> Result<Option<PublicKey>, StoreError>;
+    /// Durably stage a copy of the active key without removing it yet.
+    fn demote_active(&self) -> Result<(), StoreError>;
+    /// Durably make the named staged key active.
+    fn activate(&self, public_hex: &str) -> Result<(), StoreError>;
+    /// Durably prune staged keys other than the new and previous keys.
+    fn prune(&self, public_hex: &str, previous_hex: Option<&str>) -> Result<(), StoreError>;
+}
+
+/// Inputs to the human-authorized enrollment exchange. The caller is
+/// responsible for obtaining a current sign-in bearer and its matching context.
+pub struct StartEnrollment {
+    /// Rendezvous HTTP base URL.
+    pub control_url: String,
+    /// Account bound into the device possession proof.
+    pub account_id: String,
+    /// Human sign-in bearer; not the active device or pending enrollment token.
+    pub account_token: String,
+    /// Device name to publish in the registry.
+    pub device_name: String,
+    /// Platform label to publish in the registry.
+    pub platform: String,
+    /// Capability claims bound into the proof. Dial-only apps omit `fed-serve`.
+    pub capabilities: Vec<String>,
+    /// Service-issued sign-in context, if supplied by the sign-in flow.
+    pub signin_context: Option<String>,
+    /// Optional operator header for development rendezvous deployments.
+    pub dev_operator_secret: Option<String>,
+}
+
+/// The non-secret state returned by an enrollment start or poll.
+pub enum EnrollmentOutcome {
+    /// Sign-in is installed and its transition is complete.
+    Active {
+        /// Identifier of the installed account pin.
+        key_id: String,
+    },
+    /// Approval is pending, or the service has not yet made account access ready.
+    Pending {
+        /// Public enrollment view.
+        enrollment: Box<EnrollmentView>,
+        /// Verification code to compare with the approving device.
+        code: String,
+        /// Earliest next poll in seconds.
+        retry_after_s: u64,
+        /// Consecutive transport failures used when computing the next poll.
+        poll_errors: u32,
+    },
+}
+
+/// A staged enrollment in the on-disk interchange format. This record contains
+/// a bearer secret; do not log it or use it as a public enrollment card.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingEnrollment {
+    /// Last validated view of the enrollment.
+    pub enrollment: EnrollmentView,
+    /// Bearer scoped to the pending enrollment.
+    pub enrollment_token: String,
+    /// Control base bound to the enrollment attempt.
+    pub control_url: String,
+    /// Public identifier of the staged key, absent for pushless enrollment.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_key"
+    )]
+    pub push_seal_pubkey_hex: Option<String>,
+}
+
+fn present_key<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+impl PendingEnrollment {
+    /// Parse and validate the current or pre-cutover record. A key is required
+    /// when this device uses a push-seal provider, not when the record says so.
+    pub fn decode(bytes: &[u8], requires_push_key: bool) -> Result<Self, EnrollmentError> {
+        if bytes.len() > 64 * 1024 {
+            return Err(invalid("pending enrollment exceeds the size limit"));
+        }
+        let pending: Self = serde_json::from_slice(bytes)
+            .map_err(|_| invalid("invalid pending enrollment payload"))?;
+        pending.enrollment.validate().map_err(invalid)?;
+        if pending.enrollment_token.is_empty() {
+            return Err(invalid("pending enrollment has an empty token"));
+        }
+        validate_key(
+            requires_push_key,
+            pending.push_seal_pubkey_hex.as_deref(),
+            "pending enrollment",
+        )?;
+        Ok(pending)
+    }
+
+    /// Whether the record names both currently configured public keys. This
+    /// check grants no authority to send a possession proof.
+    pub fn matches_keys(&self, x25519: PublicKey, ed25519_hex: Option<&str>) -> bool {
+        self.enrollment.device_id == x25519.to_hex()
+            && ed25519_hex == Some(self.enrollment.ed25519_pubkey_hex.as_str())
+    }
+}
+
+/// Enrollment could not advance or publish a credential.
+#[derive(Debug)]
+pub enum EnrollmentError {
+    /// A local key provider refused a cryptographic operation.
+    Provider(ProviderError),
+    /// The store or push provider refused or could not complete an operation.
+    Store(StoreError),
+    /// The blocking job did not run or did not complete successfully.
+    Task(CoordinatorError),
+    /// The request or response could not be transported.
+    Transport,
+    /// A pending-enrollment request was refused by the service.
+    Refusal {
+        /// Service error code.
+        code: String,
+        /// HTTP status.
+        status: u16,
+        /// Service-provided minimum retry delay in seconds.
+        retry: u64,
+    },
+    /// The human-authorized exchange was refused by the service.
+    StartRefusal {
+        /// Which exchange was refused.
+        stage: &'static str,
+        /// HTTP status.
+        status: u16,
+        /// Service refusal details.
+        detail: String,
+    },
+    /// This attempt cannot be continued.
+    Terminal(String),
+    /// An input or service reply did not have the expected structure.
+    Invalid(String),
+    /// The same account presented a key different from its established pin.
+    AccountKeyMismatch {
+        /// Key identifier of the existing account pin.
+        current: String,
+        /// Key identifier presented by the service.
+        presented: String,
+    },
+}
+
+impl std::fmt::Display for EnrollmentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Provider(error) => error.fmt(f),
+            Self::Store(error) => error.fmt(f),
+            Self::Task(error) => error.fmt(f),
+            Self::Transport => f.write_str("device approval transport failed"),
+            Self::Refusal { code, status, .. } => {
+                write!(f, "device approval refused: {code} (HTTP {status})")
+            }
+            Self::StartRefusal {
+                stage,
+                status,
+                detail,
+            } => write!(f, "enroll {stage} failed (HTTP {status}): {detail}"),
+            Self::Terminal(reason) => f.write_str(reason),
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::AccountKeyMismatch { current, presented } => write!(
+                f,
+                "account_key_mismatch: pinned {current:?}, received {presented:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EnrollmentError {}
+
+fn invalid(error: impl ToString) -> EnrollmentError {
+    EnrollmentError::Invalid(error.to_string())
+}
+
+fn proof_error(error: MessageError) -> EnrollmentError {
+    match error {
+        MessageError::Provider(error) => EnrollmentError::Provider(error),
+        other => invalid(format!("could not prove enrollment: {other}")),
+    }
+}
+
+/// Owns one device's enrollment workflow. Use a single instance at a time for
+/// each enrollment store, and serialize operator sign-in with install and
+/// recovery. After stopping callers, await `shutdown` before handing the
+/// store to a replacement instance.
+pub struct EnrollmentClient {
+    credentials: Arc<dyn CredentialStore>,
+    store: Arc<dyn EnrollmentStore>,
+    push: Option<Arc<dyn PushSealProvider>>,
+    identity: Arc<dyn IdentityProvider>,
+    signer: Arc<dyn CloudSigner>,
+    writer: tokio::sync::Mutex<()>,
+    work: Arc<Work>,
+}
+
+impl EnrollmentClient {
+    /// Construct an enrollment client around caller-owned keys and storage.
+    /// A client without a push provider neither stages nor installs push keys.
+    pub fn new(
+        credentials: Arc<dyn CredentialStore>,
+        store: Arc<dyn EnrollmentStore>,
+        identity: Arc<dyn IdentityProvider>,
+        signer: Arc<dyn CloudSigner>,
+        push: Option<Arc<dyn PushSealProvider>>,
+    ) -> Self {
+        Self {
+            credentials,
+            store,
+            push,
+            identity,
+            signer,
+            writer: Default::default(),
+            work: Arc::new(Work::default()),
+        }
+    }
+
+    /// Start a new enrollment or install an immediate active response. Recover
+    /// any interrupted install first. Resume or withdraw an existing pending
+    /// attempt instead of replacing it with a new one.
+    pub async fn start(
+        &self,
+        params: StartEnrollment,
+    ) -> Result<EnrollmentOutcome, EnrollmentError> {
+        let _writer = self.writer.lock().await;
+        if self.pending().await?.is_some() {
+            return Err(invalid("a pending enrollment already exists"));
+        }
+        let http = Http::new(&params.control_url)?;
+        let ed25519 = self
+            .signer
+            .public_key()
+            .map(hex::encode)
+            .map_err(EnrollmentError::Provider)?;
+        let push_key = match self.push.clone() {
+            // Retain the key across an uncertain HTTP outcome: the service may
+            // already have recorded it. Only install changes the active key.
+            Some(push) => Some(
+                self.storage(move || push.stage().map_err(EnrollmentError::Store))
+                    .await?
+                    .to_hex(),
+            ),
+            None => None,
+        };
+        let request = EnrollChallengeRequest {
+            x25519_pubkey_hex: self.identity.public_key().to_hex(),
+            ed25519_pubkey_hex: ed25519.clone(),
+            push_seal_pubkey_hex: push_key.clone(),
+            device_name: params.device_name.clone(),
+            platform: params.platform.clone(),
+            capabilities: params.capabilities.clone(),
+            signin_context: params.signin_context,
+        };
+        let (challenge, _) = http
+            .start_request(
+                "v1/device/enroll/challenge",
+                &params.account_token,
+                params.dev_operator_secret.as_deref(),
+                &request,
+                parse_challenge_body,
+                "challenge",
+            )
+            .await?;
+        let context = EnrollPopContext::new(
+            self.identity.as_ref(),
+            self.signer.as_ref(),
+            params.account_id.clone(),
+            &challenge,
+            params.device_name,
+            params.platform,
+            push_key.clone(),
+        )
+        .map_err(proof_error)?
+        .with_capabilities(params.capabilities);
+        let pop = prove_enroll_context(self.identity.as_ref(), self.signer.as_ref(), &context)
+            .map_err(proof_error)?;
+        let (response, retry) = http
+            .enroll(
+                &params.account_token,
+                params.dev_operator_secret.as_deref(),
+                &EnrollRequest {
+                    challenge_id: challenge.challenge_id,
+                    ed25519_sig_hex: pop.ed25519_sig_hex,
+                    x25519_proof_hex: pop.x25519_proof_hex,
+                    rotation_sig_hex: None,
+                },
+            )
+            .await?;
+        match response {
+            EnrollmentSuccess::Active(active) => self.install_active(active, push_key).await,
+            EnrollmentSuccess::Pending {
+                enrollment,
+                enrollment_token,
+                ..
+            } => {
+                if enrollment.account != params.account_id
+                    || enrollment.roster != "rendezvous"
+                    || enrollment.device_id != request.x25519_pubkey_hex
+                    || enrollment.ed25519_pubkey_hex != ed25519
+                    || enrollment.state != "pending"
+                    || enrollment_token.is_empty()
+                {
+                    return Err(invalid(
+                        "pending enrollment does not match this computer's request",
+                    ));
+                }
+                let pending = PendingEnrollment {
+                    enrollment: *enrollment,
+                    enrollment_token,
+                    control_url: params.control_url,
+                    push_seal_pubkey_hex: push_key,
+                };
+                let outcome = pending_card(&pending, retry, 0)?;
+                self.save_pending(&pending).await?;
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Poll a saved enrollment, if any, and install when it is ready. Recover
+    /// any interrupted install first. A requested base URL must match the URL
+    /// stored with the pending bearer.
+    pub async fn poll(
+        &self,
+        requested_base: Option<&str>,
+        poll_errors: u32,
+    ) -> Result<Option<EnrollmentOutcome>, EnrollmentError> {
+        let _writer = self.writer.lock().await;
+        let Some(mut pending) = self.pending().await? else {
+            return Ok(None);
+        };
+        if requested_base
+            .is_some_and(|url| control_base(url).ok() != control_base(&pending.control_url).ok())
+        {
+            return Err(invalid("stored enrollment uses a different control URL"));
+        }
+        match self.poll_once(&mut pending, poll_errors).await? {
+            Poll::Waiting(card) => Ok(Some(card)),
+            Poll::Ready(active) => {
+                let outcome = self
+                    .install_active(*active, pending.push_seal_pubkey_hex)
+                    .await?;
+                self.delete_pending().await?;
+                Ok(Some(outcome))
+            }
+        }
+    }
+
+    /// Withdraw the currently saved enrollment with a possession proof.
+    pub async fn withdraw(&self) -> Result<(), EnrollmentError> {
+        let _writer = self.writer.lock().await;
+        let mut pending = self
+            .pending()
+            .await?
+            .ok_or_else(|| invalid("no pending enrollment to withdraw"))?;
+        self.owner_matches(&pending)?;
+        let http = Http::new(&pending.control_url)?;
+        self.read_status(
+            &http,
+            &mut pending,
+            "withdrawal status changed enrollment identity",
+        )
+        .await?;
+        if pending.enrollment.state == "cancelled" {
+            self.delete_pending().await?;
+            return Err(EnrollmentError::Terminal(
+                "enrollment is already cancelled; this computer was not enrolled".into(),
+            ));
+        }
+        self.save_pending(&pending).await?;
+        let result: EnrollmentResult = self
+            .possession(&http, &pending, "withdraw", "cancel")
+            .await?;
+        result.enrollment.validate().map_err(invalid)?;
+        if result.enrollment.enrollment_id != pending.enrollment.enrollment_id
+            || result.enrollment.fingerprint != pending.enrollment.fingerprint
+            || result.enrollment.state != "cancelled"
+        {
+            return Err(invalid(
+                "withdrawal did not return this enrollment as cancelled",
+            ));
+        }
+        self.delete_pending().await
+    }
+
+    /// Fence new store work and drain blocking calls already started.
+    pub async fn shutdown(&self) {
+        self.work.drain().await;
+    }
+
+    async fn storage<T: Send + 'static>(
+        &self,
+        call: impl FnOnce() -> Result<T, EnrollmentError> + Send + 'static,
+    ) -> Result<T, EnrollmentError> {
+        self.work
+            .blocking(call)
+            .await
+            .map_err(EnrollmentError::Task)?
+    }
+
+    async fn pending(&self) -> Result<Option<PendingEnrollment>, EnrollmentError> {
+        let store = self.store.clone();
+        let requires_push = self.push.is_some();
+        self.storage(move || {
+            store
+                .read_pending()
+                .map_err(EnrollmentError::Store)?
+                .map(|bytes| PendingEnrollment::decode(&bytes, requires_push))
+                .transpose()
+        })
+        .await
+    }
+
+    async fn save_pending(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
+        let store = self.store.clone();
+        let bytes = serde_json::to_vec(pending).map_err(invalid)?;
+        self.storage(move || store.write_pending(&bytes).map_err(EnrollmentError::Store))
+            .await
+    }
+
+    async fn delete_pending(&self) -> Result<(), EnrollmentError> {
+        let store = self.store.clone();
+        self.storage(move || store.delete_pending().map_err(EnrollmentError::Store))
+            .await
+    }
+}
+
+#[cfg(feature = "test-probes")]
+#[doc(hidden)]
+pub mod test_probes {
+    use super::*;
+
+    pub use super::poll_step::Poll;
+
+    pub async fn poll_once(
+        client: &EnrollmentClient,
+        pending: &mut PendingEnrollment,
+        errors: u32,
+    ) -> Result<Poll, EnrollmentError> {
+        client.poll_once(pending, errors).await
+    }
+
+    pub fn poll_delay(errors: u32, retry: u64, jittered: u64) -> Duration {
+        delay(errors, retry, jittered)
+    }
+
+    pub async fn enroll(
+        base: &str,
+        bearer: &str,
+        body: &EnrollRequest,
+    ) -> Result<(EnrollmentSuccess, u64), EnrollmentError> {
+        Http::new(base)?.enroll(bearer, None, body).await
+    }
+}
+
+mod poll_step {
+    use super::*;
+
+    pub enum Poll {
+        Waiting(EnrollmentOutcome),
+        Ready(Box<ActiveEnrollment>),
+    }
+}
+
+use poll_step::Poll;
+
+impl EnrollmentClient {
+    fn owner_matches(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
+        pending.enrollment.validate().map_err(invalid)?;
+        let ed = self
+            .signer
+            .public_key()
+            .map(hex::encode)
+            .map_err(EnrollmentError::Provider)?;
+        if pending.enrollment.roster != "rendezvous"
+            || !pending.matches_keys(self.identity.public_key(), Some(&ed))
+        {
+            return Err(invalid("stored enrollment is not for this computer's keys"));
+        }
+        Ok(())
+    }
+
+    async fn possession<T: DeserializeOwned>(
+        &self,
+        http: &Http,
+        pending: &PendingEnrollment,
+        purpose: &str,
+        operation: &str,
+    ) -> Result<T, EnrollmentError> {
+        self.owner_matches(pending)?;
+        let path = format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id);
+        for attempt in 0..2 {
+            let challenge: PossessionChallenge = http
+                .request(
+                    &format!("{path}/proof/challenge"),
+                    &pending.enrollment_token,
+                    Some(&json!({"purpose":purpose})),
+                )
+                .await?
+                .value;
+            let transcript = challenge
+                .build(&pending.enrollment, purpose)
+                .map_err(invalid)?;
+            let signature = self
+                .signer
+                .sign(transcript.as_bytes())
+                .map_err(EnrollmentError::Provider)?;
+            let result = http.request(&format!("{path}/{operation}"), &pending.enrollment_token,
+                Some(&json!({"challenge_id":challenge.challenge_id, "ed25519_sig_hex":hex::encode(signature)})),
+            ).await;
+            match result {
+                Err(EnrollmentError::Refusal { ref code, .. })
+                    if attempt == 0
+                        && matches!(code.as_str(), "challenge_expired" | "challenge_spent") =>
+                {
+                    continue
+                }
+                result => return result.map(|reply| reply.value),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn refresh(
+        &self,
+        http: &Http,
+        pending: &mut PendingEnrollment,
+    ) -> Result<(), EnrollmentError> {
+        let refreshed: RefreshedToken =
+            self.possession(http, pending, "refresh", "refresh").await?;
+        refreshed
+            .expires_at_ms
+            .parse::<fed_core::rdv::device_approval::Decimal>()
+            .map_err(invalid)?;
+        if refreshed.enrollment_token.is_empty() {
+            return Err(invalid("refresh returned an empty enrollment token"));
+        }
+        pending.enrollment_token = refreshed.enrollment_token;
+        self.save_pending(pending).await
+    }
+
+    async fn read_status(
+        &self,
+        http: &Http,
+        pending: &mut PendingEnrollment,
+        changed: &'static str,
+    ) -> Result<u64, EnrollmentError> {
+        let path = format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id);
+        let reply: http::Reply<EnrollmentStatus> =
+            match http.request(&path, &pending.enrollment_token, None).await {
+                Err(EnrollmentError::Refusal {
+                    status: 401,
+                    ref code,
+                    ..
+                }) if code == "auth_failed" => {
+                    self.refresh(http, pending).await?;
+                    http.request(&path, &pending.enrollment_token, None).await?
+                }
+                other => other?,
+            };
+        let view = reply.value.enrollment;
+        if view.account != pending.enrollment.account
+            || view.enrollment_id != pending.enrollment.enrollment_id
+            || view.fingerprint != pending.enrollment.fingerprint
+            || view.predecessor != pending.enrollment.predecessor
+        {
+            return Err(invalid(changed));
+        }
+        pending.enrollment = view;
+        self.owner_matches(pending)?;
+        Ok(reply.retry)
+    }
+
+    async fn poll_once(
+        &self,
+        pending: &mut PendingEnrollment,
+        mut errors: u32,
+    ) -> Result<Poll, EnrollmentError> {
+        self.owner_matches(pending)?;
+        let http = Http::new(&pending.control_url)?;
+        match self.poll_status(&http, pending).await {
+            Ok(step) => Ok(step),
+            Err(error) => match retry_delay(&error, &mut errors) {
+                Some(next) => pending_card(pending, next.as_secs(), errors).map(Poll::Waiting),
+                None => {
+                    if matches!(error, EnrollmentError::Refusal { .. }) {
+                        self.delete_pending().await?;
+                    }
+                    Err(error)
+                }
+            },
+        }
+    }
+
+    async fn poll_status(
+        &self,
+        http: &Http,
+        pending: &mut PendingEnrollment,
+    ) -> Result<Poll, EnrollmentError> {
+        let retry = self
+            .read_status(http, pending, "status changed enrollment identity")
+            .await?;
+        if pending.enrollment.state == "cancelled" {
+            self.delete_pending().await?;
+            return Err(EnrollmentError::Terminal(
+                "enrollment cancelled; this computer was not enrolled".into(),
+            ));
+        }
+        if let Some(reason) = &pending.enrollment.projection_failure {
+            self.delete_pending().await?;
+            return Err(EnrollmentError::Terminal(format!(
+                "enrollment refused: {reason}"
+            )));
+        }
+        self.save_pending(pending).await?;
+        if pending.enrollment.state == "active" && pending.enrollment.access_ready {
+            let active = self.possession(http, pending, "collect", "collect").await?;
+            let EnrollmentSuccess::Active(active) = active else {
+                return Err(invalid(
+                    "collect returned pending instead of an active credential",
+                ));
+            };
+            if active.enrollment_id != pending.enrollment.enrollment_id
+                || active.device_token.is_empty()
+            {
+                return Err(invalid(
+                    "collect returned another enrollment or an empty device token",
+                ));
+            }
+            return Ok(Poll::Ready(Box::new(active)));
+        }
+        pending_card(pending, delay(0, retry, jitter()).as_secs(), 0).map(Poll::Waiting)
+    }
+}
+
+fn pending_card(
+    pending: &PendingEnrollment,
+    retry: u64,
+    errors: u32,
+) -> Result<EnrollmentOutcome, EnrollmentError> {
+    let code = pending.enrollment.validate().map_err(invalid)?;
+    Ok(EnrollmentOutcome::Pending {
+        enrollment: Box::new(pending.enrollment.clone()),
+        code,
+        retry_after_s: retry.max(1),
+        poll_errors: errors,
+    })
+}
+
+fn jitter() -> u64 {
+    rand::random_range(48..=72)
+}
+
+fn delay(errors: u32, retry: u64, jittered: u64) -> Duration {
+    let normal = if errors == 0 {
+        jittered
+    } else {
+        (60u64.saturating_mul(1u64 << errors.min(3))).min(300)
+    };
+    Duration::from_secs(normal.max(retry))
+}
+
+fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
+    match error {
+        EnrollmentError::Transport => {
+            *errors = errors.saturating_add(1);
+            Some(delay(*errors, 0, jitter()))
+        }
+        EnrollmentError::Refusal {
+            status: 429 | 503,
+            retry,
+            ..
+        } => Some(delay(*errors, *retry, jitter())),
+        EnrollmentError::Refusal { code, .. } if code == "device_pending" => {
+            Some(delay(0, 0, jitter()))
+        }
+        _ => None,
+    }
+}
+
+fn validate_key(required: bool, public: Option<&str>, record: &str) -> Result<(), EnrollmentError> {
+    match (required, public) {
+        (true, None) => Err(invalid(format!("{record} has no sealing key"))),
+        (false, Some(_)) => Err(invalid(format!("{record} requires a push-seal provider"))),
+        _ => Ok(()),
+    }
+}

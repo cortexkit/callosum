@@ -1126,7 +1126,7 @@ async fn resume_after_credential_expired(
             CheckOutcome::RetryAt(deadline) => {
                 deadline.min(Instant::now() + ACK_OUTBOX_POLL_INTERVAL)
             }
-            CheckOutcome::Terminal => {
+            CheckOutcome::Terminal | CheckOutcome::Provider(_) => {
                 // Local expiry is diagnostic, not authorization. A daemon-owned replacement
                 // credential still has to authenticate with the service.
                 Instant::now() + ACK_OUTBOX_POLL_INTERVAL
@@ -8453,7 +8453,7 @@ mod tests {
             Arc::clone(&runtime),
             relay_requests,
             candidate_updates,
-            Arc::new(Renewal::production(
+            Arc::new(crate::rdv_renew::production(
                 shared.secrets().unwrap(),
                 &config.control_url,
             )),

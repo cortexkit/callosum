@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 mod coordinator;
+pub mod enrollment;
 mod leaf_session;
 mod origin;
 mod recovery;
+pub mod renewal;
 mod store;
 mod terminal;
 mod watch;
@@ -23,8 +25,8 @@ pub use recovery::{
     EFFECT_STATUS_RATE_PER_SECOND,
 };
 pub use store::{
-    read_epoch_watermark, ClientStore, PeerEpoch, SendLogRow, SendLogState, SettlementTransition,
-    StoreError, StoreIdentity, UnrecordedSettlement,
+    read_epoch_watermark, ClientStore, CredentialStore, PeerEpoch, SendLogRow, SendLogState,
+    SettlementTransition, StoreError, StoreIdentity, UnrecordedSettlement,
 };
 pub use terminal::{
     ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition, Terminal,

@@ -375,3 +375,183 @@ impl crate::runtime::Shared {
             .ok_or_else(|| "daemon secrets are not ready".into())
     }
 }
+
+pub(crate) fn client_store_error(message: String) -> cortexkit_fed_client::StoreError {
+    cortexkit_fed_client::StoreError::Backend(message.into())
+}
+
+impl cortexkit_fed_client::CredentialStore for SecretSource {
+    fn renewal_blocked(&self) -> Result<bool, cortexkit_fed_client::StoreError> {
+        crate::rdv_pending::waiting_for_approval(self, &self.keypair).map_err(client_store_error)
+    }
+
+    fn renewal_token(&self) -> Result<String, cortexkit_fed_client::StoreError> {
+        self.authentication_credential()
+            .map(|credential| credential.device_token)
+            .map_err(client_store_error)
+    }
+
+    fn account_pin(
+        &self,
+    ) -> Result<Option<(String, AccountSigningKeyPin)>, cortexkit_fed_client::StoreError> {
+        let state = self
+            .token
+            .lock()
+            .map_err(|_| client_store_error("credential lock poisoned".into()))?;
+        let Ok(Some(token)) = &state.token else {
+            return Ok(None);
+        };
+        let Ok(account) = cortexkit_fed_client::enrollment::enrollment_account(token) else {
+            return Ok(None);
+        };
+        let pin = self
+            .store
+            .enrollment_field("account_signing_key")
+            .map_err(|error| client_store_error(error.to_string()))?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| client_store_error(error.to_string()))?;
+        Ok(pin.map(|pin| (account, pin)))
+    }
+
+    fn publish_sign_in(
+        &self,
+        token: String,
+        pin: AccountSigningKeyPin,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        SecretSource::publish_sign_in(self, token, pin).map_err(client_store_error)
+    }
+
+    fn renew(
+        &self,
+        expected: &str,
+        replacement: String,
+    ) -> Result<bool, cortexkit_fed_client::StoreError> {
+        self.renew_token(expected, replacement)
+            .map_err(client_store_error)
+    }
+
+    fn persist_renewal(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.persist().map_err(client_store_error)
+    }
+}
+
+impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
+    fn read_pending(&self) -> Result<Option<Vec<u8>>, cortexkit_fed_client::StoreError> {
+        self.read_secret(
+            vault::PENDING,
+            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+        )
+        .map_err(client_store_error)
+    }
+
+    fn write_pending(&self, bytes: &[u8]) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.write_secret(
+            vault::PENDING,
+            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+            bytes,
+        )
+        .map_err(client_store_error)
+    }
+
+    fn delete_pending(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.delete_secret(
+            vault::PENDING,
+            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+        )
+        .map_err(client_store_error)
+    }
+
+    fn read_transition(&self) -> Result<Option<Vec<u8>>, cortexkit_fed_client::StoreError> {
+        self.read_secret(vault::TRANSITION, &self.transition_path()?)
+            .map_err(client_store_error)
+    }
+
+    fn write_transition(&self, bytes: &[u8]) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.write_secret(vault::TRANSITION, &self.transition_path()?, bytes)
+            .map_err(client_store_error)
+    }
+
+    fn delete_transition(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.delete_secret(vault::TRANSITION, &self.transition_path()?)
+            .map_err(client_store_error)
+    }
+}
+
+impl SecretSource {
+    fn transition_path(&self) -> Result<PathBuf, cortexkit_fed_client::StoreError> {
+        self.credential_path()
+            .map(|path| enrollment_transition_path(&path))
+            .ok_or_else(|| client_store_error("rendezvous is not configured".into()))
+    }
+}
+
+pub(crate) fn enrollment_transition_path(credential_path: &Path) -> PathBuf {
+    credential_path.with_extension("enroll-transition.json")
+}
+
+pub(crate) struct PushSealVault {
+    pub(crate) secrets: Arc<SecretSource>,
+    pub(crate) device_key_path: PathBuf,
+}
+
+impl cortexkit_fed_client::enrollment::PushSealProvider for PushSealVault {
+    fn stage(&self) -> Result<PublicKey, cortexkit_fed_client::StoreError> {
+        let key = fed_core::identity::PushSealKeypair::generate();
+        self.secrets
+            .save_push_key(&self.device_key_path, &key, false)
+            .map_err(client_store_error)?;
+        Ok(key.public())
+    }
+
+    fn find_staged(
+        &self,
+        public_hex: &str,
+    ) -> Result<Option<PublicKey>, cortexkit_fed_client::StoreError> {
+        self.secrets
+            .push_key(&self.device_key_path, Some(public_hex))
+            .map(|key| key.map(|key| key.public()))
+            .map_err(client_store_error)
+    }
+
+    fn active(&self) -> Result<Option<PublicKey>, cortexkit_fed_client::StoreError> {
+        self.secrets
+            .push_key(&self.device_key_path, None)
+            .map(|key| key.map(|key| key.public()))
+            .map_err(client_store_error)
+    }
+
+    fn demote_active(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        if let Some(key) = self
+            .secrets
+            .push_key(&self.device_key_path, None)
+            .map_err(client_store_error)?
+        {
+            self.secrets
+                .save_push_key(&self.device_key_path, &key, false)
+                .map_err(client_store_error)?;
+        }
+        Ok(())
+    }
+
+    fn activate(&self, public_hex: &str) -> Result<(), cortexkit_fed_client::StoreError> {
+        let staged = self
+            .secrets
+            .push_key(&self.device_key_path, Some(public_hex))
+            .map_err(client_store_error)?
+            .ok_or_else(|| client_store_error("staged enrollment key missing".into()))?;
+        self.secrets
+            .save_push_key(&self.device_key_path, &staged, true)
+            .map_err(|error| client_store_error(format!("publish enrollment key: {error}")))
+    }
+
+    fn prune(
+        &self,
+        public_hex: &str,
+        previous_hex: Option<&str>,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.secrets
+            .prune_push_keys(&self.device_key_path, public_hex, previous_hex)
+            .map_err(client_store_error)
+    }
+}

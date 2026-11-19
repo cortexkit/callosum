@@ -9,17 +9,15 @@ use base64::{
     engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
+#[cfg(test)]
+use fed_core::identity::PushSealKeypair;
 use fed_core::identity::{
-    verification_code, verification_code_with_machine_ids, DeviceKeypair, PublicKey,
-    PushSealKeypair, MACHINE_ID_LEN,
+    verification_code, verification_code_with_machine_ids, DeviceKeypair, PublicKey, MACHINE_ID_LEN,
 };
 use fed_core::profile::{ExposeEntry, Profile};
-use fed_core::rdv::{
-    parse_challenge_body, prove_enroll_context, AccountSigningKeyPin, ChallengeBody,
-    EnrollChallengeRequest, EnrollPopContext, EnrollRequest, EnrollmentResponse,
-};
+use fed_core::rdv::AccountSigningKeyPin;
 use fed_core::time::now_ms as unix_now_ms;
-use reqwest::{blocking::Client, StatusCode, Url};
+use reqwest::{blocking::Client, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use subc_protocol::MachineId;
@@ -30,14 +28,14 @@ mod device_approval_ops;
 pub(crate) mod enrollment;
 pub(crate) mod remote_pair;
 mod secret_ops;
-use enrollment::*;
+#[cfg(test)]
+use enrollment::{enrollment_key_path, enrollment_transition_path, push_seal_key_path};
 pub(crate) mod qr_pair;
 mod registry_pair;
 pub(crate) mod unpair;
 
-use crate::rdv_control::RendezvousCredential;
 #[cfg(test)]
-use crate::rdv_control::{write_credential, DeviceJoinedNotice};
+use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
     export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
@@ -2019,70 +2017,6 @@ fn parse_control_base(control_url: &str) -> Result<Url, CliError> {
     Ok(url)
 }
 
-fn send_rendezvous_request<T, R>(
-    client: &Client,
-    url: Url,
-    bearer_token: &str,
-    dev_secret: Option<&str>,
-    body: &T,
-    parse: fn(&[u8]) -> Result<R, fed_core::rdv::MessageError>,
-    stage: &str,
-) -> Result<R, CliError>
-where
-    T: serde::Serialize,
-{
-    let mut request = client.post(url).bearer_auth(bearer_token).json(body);
-    if let Some(secret) = dev_secret {
-        request = request.header("x-dev-enroll-secret", secret);
-    }
-    let response = request
-        .send()
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("enroll {stage} request failed: {e}")))?;
-    parse_rendezvous_response(response, parse, stage)
-}
-
-fn parse_rendezvous_response<R>(
-    response: reqwest::blocking::Response,
-    parse: fn(&[u8]) -> Result<R, fed_core::rdv::MessageError>,
-    stage: &str,
-) -> Result<R, CliError> {
-    let status = response.status();
-    let bytes = response.bytes().map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("could not read enroll {stage} response: {e}"),
-        )
-    })?;
-    if !status.is_success() {
-        return Err(server_error(status, &bytes, stage));
-    }
-    parse(&bytes).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("enroll {stage} response was invalid: {e}"),
-        )
-    })
-}
-
-fn server_error(status: StatusCode, bytes: &[u8], stage: &str) -> CliError {
-    if let Ok(body) = serde_json::from_slice::<ServerErrorBody>(bytes) {
-        return CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "enroll {stage} failed (HTTP {}): {{\"error\":\"{}\",\"message\":\"{}\"}}",
-                status.as_u16(),
-                body.error,
-                body.message
-            ),
-        );
-    }
-    let raw = String::from_utf8_lossy(bytes);
-    CliError::new(
-        EXIT_FAILURE,
-        format!("enroll {stage} failed (HTTP {}): {raw}", status.as_u16()),
-    )
-}
-
 #[derive(Debug)]
 struct EnrollmentAuth {
     account_id: String,
@@ -2095,12 +2029,6 @@ struct AccountJwtPayload {
     account_id: Option<String>,
     #[serde(default)]
     sub: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ServerErrorBody {
-    error: String,
-    message: String,
 }
 
 struct LoadedProfile {
@@ -2494,8 +2422,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn confirmed_enrollment_prunes_older_attempts_and_replays_switch() {
+    #[tokio::test]
+    async fn confirmed_enrollment_prunes_older_attempts_and_replays_switch() {
         let dir = std::env::temp_dir().join(format!("enroll-recovery-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         let device = dir.join("device.key");
@@ -2526,7 +2454,8 @@ mod tests {
         });
         let bytes = serde_json::to_vec(&journal).unwrap();
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&secrets, &credential, &device).unwrap();
+        let client = enrollment::client(secrets.clone(), &device);
+        client.recover().await.unwrap();
         assert_eq!(
             PushSealKeypair::load(&push_seal_key_path(&device))
                 .unwrap()
@@ -2537,7 +2466,7 @@ mod tests {
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
         assert!(!enrollment_transition_path(&credential).exists());
         atomic_replace(&enrollment_transition_path(&credential), &bytes).unwrap();
-        recover_enrollment(&secrets, &credential, &device).unwrap();
+        client.recover().await.unwrap();
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
         assert_eq!(secrets.credential().unwrap().device_token, token);
         fs::remove_dir_all(dir).unwrap();

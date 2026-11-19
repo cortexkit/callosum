@@ -1,0 +1,647 @@
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_fed_client::{
+    enrollment::{
+        EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore, PushSealProvider,
+        StartEnrollment,
+    },
+    renewal::{
+        CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
+    },
+    CredentialStore, StoreError,
+};
+use fed_core::{
+    identity::{DeviceKeypair, ProviderError, PublicKey},
+    rdv::{
+        approval_wire::{
+            fingerprint_code, ActiveEnrollment, EnrollmentStatus, EnrollmentSuccess,
+            EnrollmentView, PossessionChallenge,
+        },
+        AccountSigningKeyPair, AccountSigningKeyPin, ChallengeBody, DecimalString,
+        RawSignedEnvelope,
+    },
+};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+
+const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const ENROLLMENT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+const CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const NOW: u64 = 1_800_000_000_000;
+const EXPIRY: u64 = 2_000_000_000_000;
+
+#[derive(Default)]
+struct State {
+    active: Option<(String, AccountSigningKeyPin)>,
+    pending: Option<Vec<u8>>,
+    transition: Option<Vec<u8>>,
+    staged_key: Option<PublicKey>,
+    active_key: Option<PublicKey>,
+    failed_replacement: Option<String>,
+    fail_one_renewal_write: bool,
+    renew_writes: Vec<String>,
+    events: Vec<&'static str>,
+}
+
+#[derive(Default)]
+struct Memory(Mutex<State>);
+
+fn store_failure() -> StoreError {
+    StoreError::Backend("scripted store failure".into())
+}
+
+impl CredentialStore for Memory {
+    fn renewal_token(&self) -> Result<String, StoreError> {
+        self.0
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|(token, _)| token.clone())
+            .ok_or_else(store_failure)
+    }
+    fn account_pin(&self) -> Result<Option<(String, AccountSigningKeyPin)>, StoreError> {
+        let mut state = self.0.lock().unwrap();
+        state.events.push("read pin");
+        Ok(state
+            .active
+            .as_ref()
+            .map(|(_, pin)| (ACCOUNT.to_owned(), pin.clone())))
+    }
+    fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), StoreError> {
+        let mut state = self.0.lock().unwrap();
+        state.events.push("publish sign-in");
+        state.active = Some((token, pin));
+        state.failed_replacement = None;
+        Ok(())
+    }
+    fn renew(&self, expected: &str, replacement: String) -> Result<bool, StoreError> {
+        let mut state = self.0.lock().unwrap();
+        if state.active.as_ref().map(|(token, _)| token.as_str()) != Some(expected) {
+            return Ok(false);
+        }
+        state.renew_writes.push(replacement.clone());
+        if std::mem::take(&mut state.fail_one_renewal_write) {
+            state.failed_replacement = Some(replacement);
+            return Err(store_failure());
+        }
+        state.active.as_mut().unwrap().0 = replacement;
+        Ok(true)
+    }
+    fn persist_renewal(&self) -> Result<(), StoreError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(replacement) = state.failed_replacement.take() {
+            state.renew_writes.push(replacement.clone());
+            state.active.as_mut().unwrap().0 = replacement;
+        }
+        Ok(())
+    }
+}
+
+impl EnrollmentStore for Memory {
+    fn read_pending(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.0.lock().unwrap().pending.clone())
+    }
+    fn write_pending(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        self.0.lock().unwrap().pending = Some(bytes.to_vec());
+        Ok(())
+    }
+    fn delete_pending(&self) -> Result<(), StoreError> {
+        let mut state = self.0.lock().unwrap();
+        assert!(state.active.is_some());
+        assert!(state.transition.is_none());
+        state.pending = None;
+        state.events.push("delete pending");
+        Ok(())
+    }
+    fn read_transition(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.0.lock().unwrap().transition.clone())
+    }
+    fn write_transition(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        let mut state = self.0.lock().unwrap();
+        if state.staged_key.is_none() {
+            let journal: Value = serde_json::from_slice(bytes).unwrap();
+            assert!(journal.get("push_seal_pubkey_hex").is_none());
+        }
+        state.transition = Some(bytes.to_vec());
+        Ok(())
+    }
+    fn delete_transition(&self) -> Result<(), StoreError> {
+        let mut state = self.0.lock().unwrap();
+        state.events.push("delete journal");
+        state.transition = None;
+        Ok(())
+    }
+}
+
+impl PushSealProvider for Memory {
+    fn stage(&self) -> Result<PublicKey, StoreError> {
+        panic!("journal recovery must not stage a new private key");
+    }
+    fn find_staged(&self, public_hex: &str) -> Result<Option<PublicKey>, StoreError> {
+        let mut state = self.0.lock().unwrap();
+        state.events.push("find staged key");
+        Ok(state.staged_key.filter(|key| key.to_hex() == public_hex))
+    }
+    fn active(&self) -> Result<Option<PublicKey>, StoreError> {
+        Ok(self.0.lock().unwrap().active_key)
+    }
+    fn demote_active(&self) -> Result<(), StoreError> {
+        self.0.lock().unwrap().events.push("demote key");
+        Ok(())
+    }
+    fn activate(&self, public_hex: &str) -> Result<(), StoreError> {
+        let mut state = self.0.lock().unwrap();
+        state.events.push("activate key");
+        assert_eq!(state.staged_key.unwrap().to_hex(), public_hex);
+        state.active_key = state.staged_key;
+        Ok(())
+    }
+    fn prune(&self, new: &str, previous: Option<&str>) -> Result<(), StoreError> {
+        let mut state = self.0.lock().unwrap();
+        state.events.push("prune to new and previous");
+        assert_eq!(state.active_key.unwrap().to_hex(), new);
+        assert_eq!(previous, Some("11".repeat(32).as_str()));
+        assert!(
+            state.transition.is_some(),
+            "the journal must outlive pruning"
+        );
+        Ok(())
+    }
+}
+
+fn token(device: &DeviceKeypair, expires_at_ms: u64, seal: &str) -> String {
+    format!("{}.{seal}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+        "account_id":ACCOUNT, "x25519_pubkey_hex":device.public().to_hex(), "token_id":ENROLLMENT,
+        "expires_at_ms":expires_at_ms.to_string(), "token_version":"1"
+    })).unwrap()))
+}
+
+fn pin() -> AccountSigningKeyPin {
+    AccountSigningKeyPair::from_seed("account-key", [7; 32]).pin()
+}
+
+fn client(store: Arc<Memory>, device: Arc<DeviceKeypair>, use_push: bool) -> EnrollmentClient {
+    let push = use_push.then(|| store.clone() as Arc<dyn PushSealProvider>);
+    EnrollmentClient::new(store.clone(), store, device.clone(), device, push)
+}
+
+async fn exchange(
+    listener: &TcpListener,
+    line: &str,
+    bearer: &str,
+    reply: impl serde::Serialize,
+) -> (String, Value) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = BufReader::new(socket);
+    let mut request = String::new();
+    socket.read_line(&mut request).await.unwrap();
+    assert_eq!(request.trim_end(), line);
+    let mut headers = String::new();
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        assert_ne!(socket.read_line(&mut header).await.unwrap(), 0);
+        if header == "\r\n" {
+            break;
+        }
+        if let Some(raw) = header.strip_prefix("content-length:") {
+            length = raw.trim().parse::<usize>().unwrap();
+        }
+        headers.push_str(&header);
+    }
+    assert!(
+        headers.contains(&format!("authorization: Bearer {bearer}\r\n")),
+        "incorrect bearer for {line}"
+    );
+    let mut body = vec![0; length];
+    socket.read_exact(&mut body).await.unwrap();
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    let reply = serde_json::to_vec(&reply).unwrap();
+    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
+    socket.write_all(&reply).await.unwrap();
+    (headers, body)
+}
+
+fn view(device: &DeviceKeypair, active: bool) -> EnrollmentView {
+    let public = device.public().to_hex();
+    let ed = device.require_cloud_signing_key().unwrap().public_key_hex();
+    EnrollmentView {
+        enrollment_id: ENROLLMENT.into(),
+        account: ACCOUNT.into(),
+        roster: "rendezvous".into(),
+        device_id: public.clone(),
+        fingerprint: fingerprint_code("rendezvous", &public, &ed, Some(&public))
+            .unwrap()
+            .0,
+        ed25519_pubkey_hex: ed,
+        x25519_pubkey_hex: Some(public),
+        device_name: "Desk app".into(),
+        platform: "example-os".into(),
+        signin_method: "email".into(),
+        created_at_ms: "1000".into(),
+        activate_after_ms: "172801000".into(),
+        state: if active { "active" } else { "pending" }.into(),
+        state_version: if active { "2" } else { "1" }.into(),
+        installation_acknowledged: active,
+        access_ready: active,
+        automatic_hold: None,
+        predecessor: None,
+        projection_failure: None,
+    }
+}
+
+fn collect_challenge(ready: &EnrollmentView) -> PossessionChallenge {
+    PossessionChallenge {
+        purpose: "collect".into(), challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: EXPIRY.to_string(),
+        account: ACCOUNT.into(), lifecycle_generation: "0".into(), enrollment_id: ENROLLMENT.into(),
+        enrollment_version: ready.state_version.clone(), target_approval_generation: "1".into(),
+        owner_generation: "1".into(), target_roster: ready.roster.clone(), target_device_id: ready.device_id.clone(),
+        target_approval_fingerprint: ready.fingerprint.clone(), ed25519_pubkey_hex: ready.ed25519_pubkey_hex.clone(),
+        x25519_pubkey_hex: ready.x25519_pubkey_hex.clone(),
+        transcript: format!("ck-device-collect-v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT}|2|1|1|{}|{CHALLENGE}|{NONCE}|{EXPIRY}", ready.fingerprint),
+    }
+}
+
+async fn app_rendezvous(listener: TcpListener, device: Arc<DeviceKeypair>) {
+    let challenge = ChallengeBody {
+        challenge_id: CHALLENGE.into(),
+        nonce: NONCE.into(),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::from(EXPIRY),
+    };
+    let (headers, request) = exchange(
+        &listener,
+        "POST /v1/device/enroll/challenge HTTP/1.1",
+        "human",
+        &challenge,
+    )
+    .await;
+    assert!(headers.contains("x-dev-enroll-secret: operator\r\n"));
+    assert_eq!(request["platform"], "example-os");
+    assert_eq!(request["device_name"], "Desk app");
+    assert_eq!(request["signin_context"], "current-signin-context");
+    assert_eq!(request["capabilities"], json!(["fed-dial"]));
+    assert!(!request["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("fed-serve")));
+    assert!(request.get("push_seal_pubkey_hex").is_none());
+    let (headers, proof) = exchange(
+        &listener,
+        "POST /v1/device/enroll HTTP/1.1",
+        "human",
+        EnrollmentSuccess::Pending {
+            enrollment: Box::new(view(&device, false)),
+            enrollment_token: "staged".into(),
+            retry_after_s: 60,
+        },
+    )
+    .await;
+    assert!(headers.contains("x-dev-enroll-secret: operator\r\n"));
+    assert_eq!(proof["challenge_id"], CHALLENGE);
+    assert_eq!(proof["ed25519_sig_hex"].as_str().unwrap().len(), 128);
+    assert_eq!(proof["x25519_proof_hex"].as_str().unwrap().len(), 64);
+    assert!(proof.get("rotation_sig_hex").is_none());
+
+    let ready = view(&device, true);
+    let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+    exchange(
+        &listener,
+        &format!("GET {path} HTTP/1.1"),
+        "staged",
+        EnrollmentStatus {
+            enrollment: ready.clone(),
+            retry_after_s: 1,
+        },
+    )
+    .await;
+    let (_, request) = exchange(
+        &listener,
+        &format!("POST {path}/proof/challenge HTTP/1.1"),
+        "staged",
+        collect_challenge(&ready),
+    )
+    .await;
+    assert_eq!(request, json!({"purpose":"collect"}));
+    let signer = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+    let payload = json!({"type":"registry_snapshot", "devices":[]});
+    let signed = RawSignedEnvelope {
+        key_id: signer.key_id().into(),
+        sig_hex: signer.sign_value(&payload).unwrap(),
+        payload,
+    };
+    let (_, proof) = exchange(
+        &listener,
+        &format!("POST {path}/collect HTTP/1.1"),
+        "staged",
+        EnrollmentSuccess::Active(ActiveEnrollment {
+            enrollment_id: ENROLLMENT.into(),
+            device_token: token(&device, EXPIRY, "installed"),
+            token_expires_at_ms: DecimalString::from(EXPIRY),
+            account_signing_key: signer.pin(),
+            registry_snapshot: signed,
+        }),
+    )
+    .await;
+    assert_eq!(proof["challenge_id"], CHALLENGE);
+    assert_eq!(proof["ed25519_sig_hex"].as_str().unwrap().len(), 128);
+}
+
+#[tokio::test]
+async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer = tokio::spawn(app_rendezvous(listener, device.clone()));
+        let store = Arc::new(Memory::default());
+        let first = client(store.clone(), device.clone(), false);
+        let outcome = first
+            .start(StartEnrollment {
+                control_url: url,
+                account_id: ACCOUNT.into(),
+                account_token: "human".into(),
+                device_name: "Desk app".into(),
+                platform: "example-os".into(),
+                capabilities: vec!["fed-dial".into()],
+                signin_context: Some("current-signin-context".into()),
+                dev_operator_secret: Some("operator".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, EnrollmentOutcome::Pending { .. }));
+        {
+            let state = store.0.lock().unwrap();
+            assert!(state.active.is_none());
+            let pending: Value = serde_json::from_slice(state.pending.as_ref().unwrap()).unwrap();
+            assert_eq!(pending["enrollment_token"], "staged");
+            assert!(pending.get("push_seal_pubkey_hex").is_none());
+        }
+        first.shutdown().await;
+        drop(first);
+        let second = client(store.clone(), device.clone(), false);
+        assert!(matches!(
+            second.poll(None, 0).await.unwrap(),
+            Some(EnrollmentOutcome::Active { .. })
+        ));
+        peer.await.unwrap();
+        let state = store.0.lock().unwrap();
+        assert_eq!(
+            state.active,
+            Some((token(&device, EXPIRY, "installed"), pin()))
+        );
+        assert!(state.pending.is_none());
+        assert!(state.transition.is_none());
+        assert_eq!(
+            state.events,
+            [
+                "read pin",
+                "read pin",
+                "publish sign-in",
+                "delete journal",
+                "delete pending"
+            ]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn journal_recovery_refuses_keyless_computer_and_replays_callosum_order() {
+    let store = Arc::new(Memory::default());
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let client = client(store.clone(), device.clone(), true);
+    let old_token = token(&device, NOW, "previous");
+    let new_token = token(&device, EXPIRY, "confirmed");
+    let previous = PublicKey::from_hex(&"11".repeat(32)).unwrap();
+    let staged = PublicKey::from_hex(&"22".repeat(32)).unwrap();
+    let mut journal = json!({
+        "previous_push_seal_pubkey_hex":previous.to_hex(),
+        "credential":{"device_token":new_token, "account_signing_key":pin(), "device_joined":[], "acked_device_fingerprints":[], "tombstones":[]},
+    });
+    {
+        let mut state = store.0.lock().unwrap();
+        state.active = Some((old_token.clone(), pin()));
+        state.active_key = Some(previous);
+        state.staged_key = Some(staged);
+    }
+    for invalid_key in [None, Some(json!(23))] {
+        let mut bad = journal.clone();
+        if let Some(key) = invalid_key {
+            bad["push_seal_pubkey_hex"] = key;
+        }
+        let raw = serde_json::to_vec(&bad).unwrap();
+        store.0.lock().unwrap().transition = Some(raw.clone());
+        assert!(matches!(
+            client.recover().await,
+            Err(EnrollmentError::Invalid(_))
+        ));
+        let state = store.0.lock().unwrap();
+        assert_eq!(state.active, Some((old_token.clone(), pin())));
+        assert_eq!(state.active_key, Some(previous));
+        assert_eq!(state.transition.as_deref(), Some(raw.as_slice()));
+        assert!(
+            state.events.is_empty(),
+            "no key lookup or pin read before key validation"
+        );
+    }
+    journal["push_seal_pubkey_hex"] = json!(staged.to_hex());
+    store.0.lock().unwrap().transition = Some(serde_json::to_vec(&journal).unwrap());
+    client.recover().await.unwrap();
+    let state = store.0.lock().unwrap();
+    assert_eq!(state.active, Some((new_token, pin())));
+    assert_eq!(state.active_key, Some(staged));
+    assert!(state.transition.is_none());
+    assert_eq!(
+        state.events,
+        [
+            "find staged key",
+            "read pin",
+            "demote key",
+            "publish sign-in",
+            "activate key",
+            "prune to new and previous",
+            "delete journal"
+        ]
+    );
+}
+
+struct Clock;
+impl RenewalClock for Clock {
+    fn now_ms(&self) -> u64 {
+        NOW
+    }
+}
+
+type DuringRenew = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+struct ScriptedRenewal {
+    old: String,
+    replacement: String,
+    requests: Mutex<Vec<String>>,
+    during_proof: Mutex<Option<DuringRenew>>,
+}
+
+#[async_trait]
+impl RenewalHttp for ScriptedRenewal {
+    async fn post(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: Option<RenewRequest>,
+    ) -> Result<HttpReply, TransportFailure> {
+        assert_eq!(bearer, self.old);
+        self.requests.lock().unwrap().push(url.to_owned());
+        let body = if let Some(proof) = body {
+            assert_eq!(proof.challenge_id, CHALLENGE);
+            let hook = self.during_proof.lock().unwrap().take();
+            if let Some((arrived, resume)) = hook {
+                arrived.send(()).unwrap();
+                resume.await.unwrap();
+            }
+            json!({"device_token": self.replacement, "token_expires_at_ms":EXPIRY.to_string()})
+        } else {
+            json!({"challenge_id":CHALLENGE,"nonce":NONCE,"expires_at_ms":(NOW+300_000).to_string()})
+        };
+        Ok(HttpReply {
+            status: 200,
+            retry_after_s: None,
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    }
+}
+
+fn renewal(store: &Arc<Memory>, device: &Arc<DeviceKeypair>) -> (Renewal, Arc<ScriptedRenewal>) {
+    let old = token(device, NOW, "old");
+    store.0.lock().unwrap().active = Some((old.clone(), pin()));
+    let script = Arc::new(ScriptedRenewal {
+        old,
+        replacement: token(device, EXPIRY, "new"),
+        requests: Mutex::default(),
+        during_proof: Mutex::default(),
+    });
+    (
+        Renewal::new(
+            store.clone(),
+            device.clone(),
+            device.clone(),
+            "wss://rdv.example/v1/ws",
+            script.clone(),
+            Arc::new(Clock),
+        ),
+        script,
+    )
+}
+
+#[tokio::test]
+async fn renewal_race_login_during_http_refuses_stale_replacement() {
+    let store = Arc::new(Memory::default());
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let (renewal, cloud) = renewal(&store, &device);
+    let (arrived, wait) = tokio::sync::oneshot::channel();
+    let (resume, ready) = tokio::sync::oneshot::channel();
+    *cloud.during_proof.lock().unwrap() = Some((arrived, ready));
+    let checking = tokio::spawn(async move { renewal.check(true).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+        .await
+        .unwrap()
+        .unwrap();
+    let login = token(&device, EXPIRY + 1000, "login");
+    let login_pin = AccountSigningKeyPair::from_seed("new-pin", [8; 32]).pin();
+    store
+        .publish_sign_in(login.clone(), login_pin.clone())
+        .unwrap();
+    resume.send(()).unwrap();
+    assert!(matches!(checking.await.unwrap(), CheckOutcome::RetryAt(_)));
+    let state = store.0.lock().unwrap();
+    assert_eq!(state.active, Some((login, login_pin)));
+    assert!(state.renew_writes.is_empty());
+    assert_eq!(cloud.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn renewal_race_retries_exact_failed_persist_without_second_exchange() {
+    let store = Arc::new(Memory::default());
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let (renewal, cloud) = renewal(&store, &device);
+    store.0.lock().unwrap().fail_one_renewal_write = true;
+    assert!(matches!(
+        renewal.check(true).await,
+        CheckOutcome::RetryAt(_)
+    ));
+    {
+        let state = store.0.lock().unwrap();
+        assert_eq!(state.active.as_ref().unwrap().0, cloud.old);
+        assert_eq!(
+            state.failed_replacement.as_deref(),
+            Some(cloud.replacement.as_str())
+        );
+    }
+    assert_eq!(renewal.check(true).await, CheckOutcome::Usable);
+    let state = store.0.lock().unwrap();
+    assert_eq!(state.active, Some((cloud.replacement.clone(), pin())));
+    assert_eq!(
+        state.renew_writes,
+        [cloud.replacement.clone(), cloud.replacement.clone()]
+    );
+    assert_eq!(
+        *cloud.requests.lock().unwrap(),
+        [
+            "https://rdv.example/v1/device/token/renew/challenge",
+            "https://rdv.example/v1/device/token/renew"
+        ]
+    );
+}
+
+struct MissingSigner;
+impl fed_core::identity::CloudSigner for MissingSigner {
+    fn public_key(&self) -> Result<fed_core::identity::Ed25519Public, ProviderError> {
+        Err(ProviderError::MissingSigner)
+    }
+    fn sign(&self, _message: &[u8]) -> Result<fed_core::identity::Signature, ProviderError> {
+        panic!("enrollment must refuse before building the proof")
+    }
+}
+
+#[tokio::test]
+async fn enrollment_refuses_missing_signer_before_staging_or_network() {
+    let store = Arc::new(Memory::default());
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let client = EnrollmentClient::new(
+        store.clone(),
+        store.clone(),
+        device,
+        Arc::new(MissingSigner),
+        Some(store),
+    );
+    let result = client
+        .start(StartEnrollment {
+            control_url: "http://127.0.0.1:1".into(),
+            account_id: ACCOUNT.into(),
+            account_token: "human".into(),
+            device_name: "Device".into(),
+            platform: "example-os".into(),
+            capabilities: vec![],
+            signin_context: None,
+            dev_operator_secret: None,
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(EnrollmentError::Provider(ProviderError::MissingSigner))
+    ));
+}

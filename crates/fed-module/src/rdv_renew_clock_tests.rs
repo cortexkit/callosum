@@ -21,7 +21,7 @@ impl RenewalClock for SkewedClock {
 }
 
 fn skewed(h: &Harness, skew_ms: i64) -> Arc<Renewal> {
-    isolated_renewal(Renewal::new(h.secrets.clone(),
+    isolated_renewal(with_transport(h.secrets.clone(),
 "wss://rdv.example/v1/ws",
 h.http.clone(),
 Arc::new(SkewedClock {
@@ -139,15 +139,20 @@ async fn oversized_retry_after_is_capped_at_one_hour_for_forced_recovery() {
 /// stays stopped without contacting the service and logged one ERROR naming
 /// the cause.
 async fn assert_local_terminal(h: &Harness, mark: usize, reason: &str) {
+    let expected = if reason == "exchange.missing_signing_key" {
+        CheckOutcome::Provider(fed_core::identity::ProviderError::MissingSigner)
+    } else {
+        CheckOutcome::Terminal
+    };
     assert_eq!(
         h.renewal.check(true).await,
-        CheckOutcome::Terminal,
+        expected,
         "{reason}"
     );
     tokio::time::advance(MAX_BACKOFF * 2).await;
     assert_eq!(
         h.renewal.check(true).await,
-        CheckOutcome::Terminal,
+        expected,
         "{reason}: retrying cannot help, so renewal stays stopped"
     );
     assert_eq!(h.http.count(), 0, "{reason}: no request can succeed");
@@ -194,7 +199,11 @@ async fn device_key_without_signing_half_stops_renewal() {
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     key.as_object_mut().unwrap().remove("ed25519_private_hex");
     std::fs::write(&path, serde_json::to_vec(&key).unwrap()).unwrap();
-    Arc::get_mut(&mut h.renewal).unwrap().keypair = Arc::new(DeviceKeypair::load(&path).unwrap());
+    let legacy = Arc::new(DeviceKeypair::load(&path).unwrap());
+    h.renewal = isolated_renewal(Renewal::new(
+        h.secrets.clone(), legacy.clone(), legacy, "wss://rdv.example/v1/ws",
+        h.http.clone(), Arc::new(PausedClock { origin: Instant::now() }),
+    ));
     assert_local_terminal(&h, mark, "exchange.missing_signing_key").await;
 }
 
@@ -206,7 +215,7 @@ async fn control_url_without_renewal_endpoint_stops_renewal() {
     ] {
         let mark = crate::rdv_control::install_test_logger();
         let mut h = Harness::new(-1);
-        Arc::get_mut(&mut h.renewal).unwrap().base = renewal_base(url);
+        probes::override_base(Arc::get_mut(&mut h.renewal).unwrap(), url);
         assert_local_terminal(&h, mark, reason).await;
     }
 }

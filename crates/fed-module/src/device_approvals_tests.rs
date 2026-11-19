@@ -673,7 +673,7 @@ async fn failures_are_not_empty_lists_and_fingerprint_is_checked() {
     let cloud = Cloud::new(
         h.secrets.clone(),
         "wss://example.invalid/v1/ws".into(),
-        Arc::new(crate::rdv_renew::Renewal::production(
+        Arc::new(crate::rdv_renew::production(
             h.secrets.clone(),
             "wss://example.invalid/v1/ws",
         )),
@@ -726,7 +726,7 @@ fn self_rotation_can_be_cancelled_but_not_approved_here() {
     let cloud = Cloud::new(
         h.secrets.clone(),
         "wss://example.invalid/v1/ws".into(),
-        Arc::new(crate::rdv_renew::Renewal::production(
+        Arc::new(crate::rdv_renew::production(
             h.secrets.clone(),
             "wss://example.invalid/v1/ws",
         )),

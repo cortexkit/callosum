@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 
-use fed_core::{frame::EffectRef, identity::PublicKey};
+use fed_core::{frame::EffectRef, identity::PublicKey, rdv::AccountSigningKeyPin};
 
 /// A persistence operation could not establish its requested result.
 #[derive(Debug)]
@@ -30,6 +30,36 @@ impl Error for StoreError {
             Self::Unsupported => None,
         }
     }
+}
+
+/// Synchronous custody of the rendezvous bearer and its account pin. The client
+/// invokes these methods on the blocking pool, never on a session reader.
+pub trait CredentialStore: Send + Sync + 'static {
+    /// Whether a staged enrollment suppresses renewal for this identity.
+    fn renewal_blocked(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Read the active bearer for a renewal check.
+    fn renewal_token(&self) -> Result<String, StoreError>;
+
+    /// Read the account-signing key pinned on first use for the active account. `None`
+    /// means no readable account and pin have been established together.
+    fn account_pin(&self) -> Result<Option<(String, AccountSigningKeyPin)>, StoreError>;
+
+    /// Publish the bearer and account pin as a single sign-in. Other readers
+    /// must not observe half of a sign-in; an acknowledged sign-in is durable.
+    fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), StoreError>;
+
+    /// Replace only the matching active bearer and keep its public metadata.
+    /// `Ok(false)` means a different login won. On a persistence failure after
+    /// accepting the replacement, retain that exact token for `persist_renewal`.
+    /// `Ok(true)` acknowledges a durable replacement.
+    fn renew(&self, expected: &str, replacement: String) -> Result<bool, StoreError>;
+
+    /// Durably finish an accepted replacement whose preceding persist failed.
+    /// A superseding login discards that pending replacement.
+    fn persist_renewal(&self) -> Result<(), StoreError>;
 }
 
 /// The durable identity of the local store, advertised in hello.

@@ -155,7 +155,11 @@ mod logger_name_tests {
             include_str!("rdv_control.rs"),
             "rdv-control",
         ),
-        ("rdv_renew.rs", include_str!("rdv_renew.rs"), "rdv-renew"),
+        (
+            "fed-client/renewal.rs",
+            include_str!("../../fed-client/src/renewal.rs"),
+            "rdv-renew",
+        ),
         (
             "secret_source.rs",
             include_str!("secret_source.rs"),

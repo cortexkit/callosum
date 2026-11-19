@@ -1,909 +1,56 @@
-//! Possession-proved renewal of the enrolled rendezvous device credential.
-//! Local expiry is a scheduling hint; only the service authorizes renewal.
+//! Daemon wiring for the shared renewal engine.
 
-use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex as StdMutex, OnceLock},
-    time::Duration,
-};
+use crate::secret_source::SecretSource;
+use std::sync::Arc;
 
-use async_trait::async_trait;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use fed_core::identity::DeviceKeypair;
-use fed_core::rdv::DecimalString;
-use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, time::Instant};
-use tokio_util::sync::CancellationToken;
+pub use cortexkit_fed_client::renewal::Renewal;
+pub(crate) use cortexkit_fed_client::renewal::{decode_token_claims, CheckOutcome};
 
-use crate::{rdv_control::RendezvousCredential, secret_source::SecretSource};
-
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-const RENEW_WINDOW_MS: u64 = 30 * DAY_MS;
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const INITIAL_BACKOFF: Duration = Duration::from_secs(30);
-const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
-/// The longest server-requested delay the client honours. The service's own
-/// Retry-After values stay at or below one hour (its once-per-hour renewal
-/// limit), so a larger value is a fault in a proxy or CDN. Honouring it as-is
-/// would freeze renewal and credential-expired recovery for that long, because
-/// recovery waits for the same retry deadline.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
-const MAX_CHALLENGES: usize = 3;
-
-/// The longest reply body renewal reads. Every service reply is a small JSON
-/// object; anything larger is refused rather than buffered.
-const MAX_REPLY_BODY: usize = 64 * 1024;
-
-/// The transport seam deliberately returns raw bodies, so malformed replies
-/// exercise the same parser as production without opening a socket.
-#[async_trait]
-pub(crate) trait RenewalHttp: Send + Sync {
-    async fn post(
-        &self,
-        url: &str,
-        bearer: &str,
-        body: Option<RenewRequest>,
-    ) -> Result<HttpReply, TransportFailure>;
+/// Build renewal over the daemon's existing vault and loaded device keys.
+pub fn production(secrets: Arc<SecretSource>, control_url: &str) -> Renewal {
+    Renewal::production(secrets.clone(), secrets.clone(), secrets, control_url)
 }
 
-pub(crate) struct HttpReply {
-    pub(crate) status: u16,
-    pub(crate) retry_after_s: Option<u64>,
-    pub(crate) body: Vec<u8>,
-}
+#[cfg(test)]
+pub(crate) use cortexkit_fed_client::renewal::{RenewalClock, RenewalHttp};
 
-#[derive(Clone, Serialize)]
-pub(crate) struct RenewRequest {
-    pub(crate) challenge_id: String,
-    pub(crate) ed25519_sig_hex: String,
-}
-
-/// Why an HTTP exchange produced no reply. Only the kind is kept: reqwest's
-/// error text can include the request URL, and renewal diagnostics never
-/// carry anything the server or the network supplied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TransportFailure {
-    /// No connection was made: name resolution, TCP or TLS setup failed.
-    Connect,
-    /// The client's overall request timeout elapsed.
-    Timeout,
-    /// The request failed for another reason after it was built.
-    Request,
-    /// The reply body could not be read to the end.
-    Body,
-    /// The reply body was larger than `MAX_REPLY_BODY`.
-    BodyTooLarge,
-}
-
-impl TransportFailure {
-    fn classify(error: &reqwest::Error, otherwise: Self) -> Self {
-        if error.is_timeout() {
-            Self::Timeout
-        } else if error.is_connect() {
-            Self::Connect
-        } else {
-            otherwise
-        }
-    }
-}
-
-struct NativeHttp(reqwest::Client);
-
-#[async_trait]
-impl RenewalHttp for NativeHttp {
-    async fn post(
-        &self,
-        url: &str,
-        bearer: &str,
-        body: Option<RenewRequest>,
-    ) -> Result<HttpReply, TransportFailure> {
-        let mut request = self.0.post(url).bearer_auth(bearer);
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|error| TransportFailure::classify(&error, TransportFailure::Request))?;
-        let status = response.status().as_u16();
-        let retry_after_s = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok());
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| TransportFailure::classify(&error, TransportFailure::Body))?
-        {
-            if body.len() + chunk.len() > MAX_REPLY_BODY {
-                return Err(TransportFailure::BodyTooLarge);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(HttpReply {
-            status,
-            retry_after_s,
-            body,
-        })
-    }
-}
-
-/// Stands in for the HTTP client when none could be built. It is never
-/// called: `Renewal::with_client` also records a local terminal failure in
-/// `base`, and every exchange stops there before sending anything.
-struct NoHttpClient;
-
-#[async_trait]
-impl RenewalHttp for NoHttpClient {
-    async fn post(
-        &self,
-        _url: &str,
-        _bearer: &str,
-        _body: Option<RenewRequest>,
-    ) -> Result<HttpReply, TransportFailure> {
-        Err(TransportFailure::Request)
-    }
-}
-
-pub(crate) trait RenewalClock: Send + Sync {
-    fn now_ms(&self) -> u64;
-}
-
-struct WallClock;
-impl RenewalClock for WallClock {
-    fn now_ms(&self) -> u64 {
-        fed_core::time::now_ms()
-    }
-}
-
-#[derive(Deserialize)]
-struct Claims {
-    account_id: String,
-    x25519_pubkey_hex: String,
-    token_id: String,
-    token_version: String,
-    expires_at_ms: DecimalString,
-}
-
-#[derive(Deserialize)]
-struct Challenge {
-    challenge_id: String,
-    nonce: String,
-    expires_at_ms: DecimalString,
-}
-
-#[derive(Deserialize)]
-struct RenewReply {
-    device_token: String,
-    token_expires_at_ms: DecimalString,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RetryReason {
-    site: &'static str,
-    http_status: Option<u16>,
-    refusal_code: Option<&'static str>,
-    transport: Option<TransportFailure>,
-}
-
-impl RetryReason {
-    fn at(site: &'static str) -> Self {
-        Self {
-            site,
-            http_status: None,
-            refusal_code: None,
-            transport: None,
-        }
-    }
-
-    fn transport(site: &'static str, failure: TransportFailure) -> Self {
-        Self {
-            transport: Some(failure),
-            ..Self::at(site)
-        }
-    }
-
-    fn http(site: &'static str, status: u16, code: Option<&str>) -> Self {
-        // Server strings are untrusted and may echo credentials. Only known
-        // protocol codes can enter diagnostics or the process-wide dedup set.
-        let refusal_code = code.map(|code| match code {
-            "auth_failed" => "auth_failed",
-            "revoked" => "revoked",
-            "device_removed" => "device_removed",
-            "account_not_active" => "account_not_active",
-            "signature_invalid" => "signature_invalid",
-            "challenge_expired" => "challenge_expired",
-            "challenge_spent" => "challenge_spent",
-            "rate_limited" => "rate_limited",
-            "challenge_limit" => "challenge_limit",
-            "account_check_unavailable" => "account_check_unavailable",
-            _ => "unrecognized",
-        });
-        Self {
-            site,
-            http_status: Some(status),
-            refusal_code,
-            transport: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Failure {
-    Terminal(String),
-    /// This device can never complete a renewal with its current credential
-    /// and configuration: the control URL has no usable renewal endpoint, or
-    /// the token is bound to a different key, or the device key has no signing
-    /// half. Retrying cannot help, so renewal stops until the credential
-    /// changes. The string names the local cause in the log.
-    LocalTerminal(&'static str),
-    FreshChallenge(RetryReason),
-    Retry {
-        delay: Option<Duration>,
-        reason: RetryReason,
-    },
-}
-
-fn retry(site: &'static str) -> Failure {
-    Failure::Retry {
-        delay: None,
-        reason: RetryReason::at(site),
-    }
-}
-
-fn retry_http(site: &'static str, status: u16) -> Failure {
-    Failure::Retry {
-        delay: None,
-        reason: RetryReason::http(site, status, None),
-    }
-}
-
-fn retry_transport(site: &'static str, failure: TransportFailure) -> Failure {
-    Failure::Retry {
-        delay: None,
-        reason: RetryReason::transport(site, failure),
-    }
-}
-
-fn decode_json<T: serde::de::DeserializeOwned>(
-    bytes: &[u8],
-    syntax: RetryReason,
-    schema: RetryReason,
-) -> Result<T, Failure> {
-    let value = fed_core::strict_json::parse(bytes).map_err(|_| Failure::Retry {
-        delay: None,
-        reason: syntax,
-    })?;
-    serde_json::from_value(value).map_err(|_| Failure::Retry {
-        delay: None,
-        reason: schema,
-    })
-}
-
-fn valid_ulid(value: &str) -> bool {
-    value.len() == 26
-        && matches!(value.as_bytes()[0], b'0'..=b'7')
-        && value
-            .bytes()
-            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
-}
-
-fn claims(token: &str) -> Result<Claims, Failure> {
-    claims_at(token, false)
-}
-
-/// The step at which a device token failed to decode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TokenDefect {
-    /// Not `<body>.<seal>` with a non-empty seal and no further `.`.
-    Shape,
-    /// The body is not unpadded base64url.
-    Base64,
-    /// The decoded body is not strict JSON.
-    Json,
-    /// The JSON lacks a claim, or a claim has the wrong type.
-    Schema,
-}
-
-impl std::fmt::Display for TokenDefect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Shape => "shape",
-            Self::Base64 => "body encoding",
-            Self::Json => "claims JSON",
-            Self::Schema => "claims schema",
-        })
-    }
-}
-
-/// Decodes the claims of a device token: the one decoder for renewal and the
-/// rendezvous control session, so a token one of them can read is never
-/// refused by the other. The seal is not verified: the token is the
-/// service's credential, and decoding it is not verification (rdv-wire.md
-/// §3.3). Claim values are not validated here either; renewal checks the
-/// fields it signs before building its proof.
-pub(crate) fn decode_token_claims<T: serde::de::DeserializeOwned>(
-    token: &str,
-) -> Result<T, TokenDefect> {
-    let (body, seal) = token.split_once('.').ok_or(TokenDefect::Shape)?;
-    if seal.is_empty() || seal.contains('.') {
-        return Err(TokenDefect::Shape);
-    }
-    let bytes = URL_SAFE_NO_PAD
-        .decode(body)
-        .map_err(|_| TokenDefect::Base64)?;
-    let value = fed_core::strict_json::parse(&bytes).map_err(|_| TokenDefect::Json)?;
-    serde_json::from_value(value).map_err(|_| TokenDefect::Schema)
-}
-
-fn claims_at(token: &str, renewed: bool) -> Result<Claims, Failure> {
-    let sites = if renewed {
-        [
-            "renewed_token.shape",
-            "renewed_token.base64",
-            "renewed_token.json",
-            "renewed_token.schema",
-            "renewed_token.fields",
-        ]
-    } else {
-        [
-            "current_token.shape",
-            "current_token.base64",
-            "current_token.json",
-            "current_token.schema",
-            "current_token.fields",
-        ]
-    };
-    let reason = |index: usize| {
-        if renewed {
-            RetryReason::http(sites[index], 200, None)
-        } else {
-            RetryReason::at(sites[index])
-        }
-    };
-    let fail = |index| Failure::Retry {
-        delay: None,
-        reason: reason(index),
-    };
-    let claims: Claims = decode_token_claims(token).map_err(|defect| {
-        fail(match defect {
-            TokenDefect::Shape => 0,
-            TokenDefect::Base64 => 1,
-            TokenDefect::Json => 2,
-            TokenDefect::Schema => 3,
-        })
-    })?;
-    // These are the claims the renewal transcript signs, in the forms
-    // rdv-wire.md §3.3 requires before signing. `token_version` is not
-    // signed, so its format is the service's business.
-    if !valid_ulid(&claims.account_id)
-        || !valid_ulid(&claims.token_id)
-        || claims.x25519_pubkey_hex.len() != 64
-        || !claims
-            .x25519_pubkey_hex
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(fail(4));
-    }
-    Ok(claims)
-}
-
-fn transcript(claims: &Claims, challenge: &Challenge) -> Result<Vec<u8>, Failure> {
-    if !valid_ulid(&challenge.challenge_id)
-        || challenge.nonce.len() != 43
-        || !challenge
-            .nonce
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        || URL_SAFE_NO_PAD
-            .decode(&challenge.nonce)
-            .map_or(true, |bytes| bytes.len() != 32)
-    {
-        return Err(retry_http("transcript.challenge_fields", 200));
-    }
-    Ok(format!(
-        "cortexkit-device-renew|v1|rdv.cortexkit.io|{}|{}|{}|{}|{}",
-        claims.account_id,
-        claims.x25519_pubkey_hex,
-        claims.token_id,
-        challenge.challenge_id,
-        challenge.nonce
-    )
-    .into_bytes())
-}
-
-fn parse_reply<T: serde::de::DeserializeOwned>(
-    reply: HttpReply,
-    challenge_step: bool,
-) -> Result<T, Failure> {
-    let json_site = if challenge_step {
-        "challenge.reply_json"
-    } else {
-        "renew.reply_json"
-    };
-    let schema_site = if challenge_step {
-        "challenge.reply_schema"
-    } else {
-        "renew.reply_schema"
-    };
-    let decode = |site| RetryReason::http(site, reply.status, None);
-    if reply.status == 200 {
-        return decode_json(&reply.body, decode(json_site), decode(schema_site));
-    }
-    // rdv-wire.md gives a Retry-After header precedence over our backoff for
-    // every retryable failure. A proxy or CDN in front of the service can
-    // answer 429 or 503 with an HTML or empty body, so the header must be
-    // honoured even when the body is not a refusal object.
-    let header_delay = reply.retry_after_s.map(Duration::from_secs);
-    #[derive(Deserialize)]
-    struct Refusal {
-        error: String,
-        retry_after_s: Option<u64>,
-    }
-    let refusal: Refusal = decode_json(&reply.body, decode(json_site), decode(schema_site))
-        .map_err(|failure| match failure {
-            Failure::Retry { delay: _, reason } => Failure::Retry {
-                delay: header_delay,
-                reason,
-            },
-            other => other,
-        })?;
-    let refusal_site = if challenge_step {
-        "challenge.refusal"
-    } else {
-        "renew.refusal"
-    };
-    let reason = RetryReason::http(refusal_site, reply.status, Some(&refusal.error));
-    match (reply.status, refusal.error.as_str()) {
-        (401, "auth_failed" | "revoked") if challenge_step => Err(Failure::Terminal(refusal.error)),
-        // The signature is only checked on the renew POST. The challenge
-        // endpoint has no proof to refuse, so the same code there is an
-        // unknown refusal and backs off like one.
-        (401, "signature_invalid") if !challenge_step => Err(Failure::Terminal(refusal.error)),
-        (401, "device_removed") | (403, "account_not_active") => {
-            Err(Failure::Terminal(refusal.error))
-        }
-        (409, "challenge_expired" | "challenge_spent") => Err(Failure::FreshChallenge(reason)),
-        // Throttling, an unavailable account check and every unknown
-        // refusal honour a server delay alike: the header first, then the
-        // body's `retry_after_s`, else our backoff.
-        _ => Err(Failure::Retry {
-            delay: header_delay.or(refusal.retry_after_s.map(Duration::from_secs)),
-            reason,
-        }),
-    }
-}
-
-fn renewal_base(control_url: &str) -> Result<String, Failure> {
-    let mut url =
-        reqwest::Url::parse(control_url).map_err(|_| Failure::LocalTerminal("renewal_base.url"))?;
-    let scheme = match url.scheme() {
-        "wss" | "https" => "https",
-        "ws" | "http" => "http",
-        _ => return Err(Failure::LocalTerminal("renewal_base.scheme")),
-    };
-    url.set_scheme(scheme)
-        .map_err(|_| Failure::LocalTerminal("renewal_base.set_scheme"))?;
-    url.set_path("/v1/device/token/renew");
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url.to_string())
-}
-
-#[derive(Default)]
-struct State {
-    observed_token: Option<String>,
-    terminal: bool,
-    next_attempt: Option<Instant>,
-    backoff: Option<Duration>,
-    renewed_token: Option<String>,
-    failed_attempts: u64,
-    refusal: Option<RetryReason>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CheckOutcome {
-    Usable,
-    RetryAt(Instant),
-    Terminal,
-}
-
-/// One instance is shared by the timer, approval operations and expired-token
-/// recovery on control WebSocket connections. Holding its mutex through an
-/// exchange prevents duplicate challenges and ensures all callers observe the
-/// same terminal refusal and retry deadline.
-pub struct Renewal {
+#[cfg(test)]
+pub(crate) fn with_transport(
     secrets: Arc<SecretSource>,
-    base: Result<String, Failure>,
-    keypair: Arc<DeviceKeypair>,
+    control_url: &str,
     http: Arc<dyn RenewalHttp>,
     clock: Arc<dyn RenewalClock>,
-    state: Mutex<State>,
-    warned: Arc<StdMutex<HashSet<RetryReason>>>,
-}
-
-pub(crate) struct ApprovalRenewalRefusal {
-    pub code: &'static str,
-    pub status: Option<u16>,
-    pub retry_after_s: Option<u64>,
-}
-
-impl Renewal {
-    pub(crate) fn new(
-        secrets: Arc<SecretSource>,
-        control_url: &str,
-        http: Arc<dyn RenewalHttp>,
-        clock: Arc<dyn RenewalClock>,
-    ) -> Self {
-        // Warning history belongs to the process, not to a credential;
-        // a successful renewal clears it.
-        static WARNED: OnceLock<Arc<StdMutex<HashSet<RetryReason>>>> = OnceLock::new();
-        Self {
-            keypair: secrets.keypair(),
-            secrets,
-            base: renewal_base(control_url),
-            http,
-            clock,
-            state: Mutex::new(State::default()),
-            warned: WARNED
-                .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
-                .clone(),
-        }
-    }
-
-    pub fn production(secrets: Arc<SecretSource>, control_url: &str) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
-        Self::with_client(secrets, control_url, client)
-    }
-
-    /// Builds the production renewal around `client`. A client that could not
-    /// be built (for example, no usable TLS backend) must not take the daemon
-    /// down: renewal stops as a local terminal state instead, which logs one
-    /// ERROR naming the cause and reports `Terminal` to credential-expired
-    /// recovery, while the rest of the daemon keeps running.
-    fn with_client<E>(
-        secrets: Arc<SecretSource>,
-        control_url: &str,
-        client: Result<reqwest::Client, E>,
-    ) -> Self {
-        let clock = Arc::new(WallClock);
-        match client {
-            Ok(client) => Self::new(secrets, control_url, Arc::new(NativeHttp(client)), clock),
-            Err(_) => Self {
-                base: Err(Failure::LocalTerminal("http_client.build")),
-                ..Self::new(secrets, control_url, Arc::new(NoHttpClient), clock)
-            },
-        }
-    }
-
-    async fn exchange(&self, old_token: &str, old: &Claims) -> Result<(String, u64), Failure> {
-        let base = self.base.as_ref().map_err(Clone::clone)?;
-        if old.x25519_pubkey_hex != self.keypair.public().to_hex() {
-            return Err(Failure::LocalTerminal("exchange.keypair_mismatch"));
-        }
-        let signing = self
-            .keypair
-            .require_cloud_signing_key()
-            .map_err(|_| Failure::LocalTerminal("exchange.missing_signing_key"))?;
-        let mut exhausted = RetryReason::at("exchange.challenge_attempts_exhausted");
-        for _ in 0..MAX_CHALLENGES {
-            let result = async {
-                let challenge: Challenge = parse_reply(
-                    self.http
-                        .post(&format!("{base}/challenge"), old_token, None)
-                        .await
-                        .map_err(|failure| retry_transport("challenge.transport", failure))?,
-                    true,
-                )?;
-                // The expiry is parsed only to check the reply's shape. It is
-                // never compared with local time: a device clock running more
-                // than the challenge's 300-second life ahead would otherwise
-                // discard every valid challenge and never renew. If the
-                // challenge really expired, the service answers the renew POST
-                // with 409 challenge_expired and the loop fetches a fresh one.
-                challenge
-                    .expires_at_ms
-                    .parse_u64()
-                    .map_err(|_| retry_http("challenge.expiry", 200))?;
-                let bytes = transcript(old, &challenge)?;
-                let body = RenewRequest {
-                    challenge_id: challenge.challenge_id,
-                    ed25519_sig_hex: hex::encode(signing.sign(&bytes)),
-                };
-                let reply: RenewReply = parse_reply(
-                    self.http
-                        .post(base, old_token, Some(body))
-                        .await
-                        .map_err(|failure| retry_transport("renew.transport", failure))?,
-                    false,
-                )?;
-                let new = claims_at(&reply.device_token, true)?;
-                let expiry = reply
-                    .token_expires_at_ms
-                    .parse_u64()
-                    .map_err(|_| retry_http("renew_reply.expiry", 200))?;
-                if new.token_id != old.token_id
-                    || new.account_id != old.account_id
-                    || new.x25519_pubkey_hex != old.x25519_pubkey_hex
-                    || new.token_version != old.token_version
-                {
-                    return Err(retry_http("renew_reply.identity_binding", 200));
-                }
-                if new.expires_at_ms != reply.token_expires_at_ms {
-                    return Err(retry_http("renew_reply.expiry_mismatch", 200));
-                }
-                // Only the service's own expiries are compared here, never
-                // local time: the replacement must outlast the token it
-                // replaces.
-                if expiry
-                    <= old
-                        .expires_at_ms
-                        .parse_u64()
-                        .map_err(|_| retry("current_token.expiry"))?
-                {
-                    return Err(retry_http("renew_reply.expiry_not_extended", 200));
-                }
-                Ok((reply.device_token, expiry))
-            }
-            .await;
-            match result {
-                Err(Failure::FreshChallenge(reason)) => {
-                    exhausted = RetryReason {
-                        site: "exchange.challenge_attempts_exhausted",
-                        ..reason
-                    };
-                }
-                other => return other,
-            }
-        }
-        Err(Failure::Retry {
-            delay: None,
-            reason: exhausted,
-        })
-    }
-
-    pub(crate) async fn check(&self, force: bool) -> CheckOutcome {
-        let mut state = self.state.lock().await;
-        self.check_locked(force, &mut state).await
-    }
-
-    pub(crate) async fn check_for_approval(&self) -> Result<(), ApprovalRenewalRefusal> {
-        let mut state = self.state.lock().await;
-        let outcome = self.check_locked(true, &mut state).await;
-        if outcome == CheckOutcome::Usable {
-            return Ok(());
-        }
-        let retry_after_s = match outcome {
-            CheckOutcome::RetryAt(deadline) => {
-                let delay = deadline.saturating_duration_since(Instant::now());
-                Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
-            }
-            _ => None,
-        };
-        Err(ApprovalRenewalRefusal {
-            code: state
-                .refusal
-                .and_then(|r| r.refusal_code)
-                .unwrap_or_else(|| {
-                    if state.refusal.and_then(|r| r.http_status) == Some(429) {
-                        "rate_limited"
-                    } else {
-                        "renewal_unavailable"
-                    }
-                }),
-            status: state.refusal.and_then(|r| r.http_status),
-            retry_after_s,
-        })
-    }
-
-    async fn check_locked(&self, force: bool, state: &mut State) -> CheckOutcome {
-        let secrets = Arc::clone(&self.secrets);
-        let credential = crate::blocking::run_blocking("rendezvous renewal read", move || {
-            if crate::rdv_pending::waiting_for_approval(secrets.as_ref(), &secrets.keypair())? {
-                return Ok(None);
-            }
-            secrets.persist()?;
-            secrets.authentication_credential().map(Some)
-        })
-        .await;
-        let snapshot = match credential {
-            Ok(Ok(Some(credential))) => credential,
-            Ok(Ok(None)) => return CheckOutcome::RetryAt(Instant::now() + CHECK_INTERVAL),
-            Ok(Err(_)) => return self.retry_later(state, retry("credential.read")),
-            Err(_) => return self.retry_later(state, retry("credential.read_task")),
-        };
-        let token = snapshot.device_token.clone();
-        if state.observed_token.as_ref() != Some(&token) {
-            *state = State {
-                observed_token: Some(token.clone()),
-                failed_attempts: state.failed_attempts,
-                ..State::default()
-            };
-        }
-        if state.terminal {
-            return CheckOutcome::Terminal;
-        }
-        if let Some(deadline) = state
-            .next_attempt
-            .filter(|deadline| *deadline > Instant::now())
-        {
-            return CheckOutcome::RetryAt(deadline);
-        }
-        let old = match claims(&token) {
-            Ok(old) => old,
-            Err(failure) => return self.retry_later(state, failure),
-        };
-        let expiry = match old.expires_at_ms.parse_u64() {
-            Ok(expiry) => expiry,
-            Err(_) => return self.retry_later(state, retry("current_token.expiry")),
-        };
-        // Local time only schedules the timer's renewal. A forced check comes
-        // from credential-expired recovery; it skips the service only when this
-        // instance has already renewed exactly this token, for example when
-        // the timer renewed it while the refused session was still open.
-        // Whether that token is still valid is not judged on the local clock:
-        // the next dial lets the service decide.
-        if (!force && expiry.saturating_sub(self.clock.now_ms()) > RENEW_WINDOW_MS)
-            || (force && state.renewed_token.as_ref() == Some(&token))
-        {
-            return CheckOutcome::Usable;
-        }
-        match self.exchange(&token, &old).await {
-            Ok((new_token, expiry)) => {
-                let secrets = Arc::clone(&self.secrets);
-                let replacement = new_token.clone();
-                let write = crate::blocking::run_blocking("rendezvous renewal write", move || {
-                    commit_renewal(&secrets, &snapshot, replacement)
-                })
-                .await;
-                match write {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => return self.retry_later(state, retry("credential.write")),
-                    Err(_) => return self.retry_later(state, retry("credential.write_task")),
-                }
-                let failed_attempts = state.failed_attempts;
-                *state = State {
-                    observed_token: Some(new_token.clone()),
-                    renewed_token: Some(new_token),
-                    ..State::default()
-                };
-                // Warnings are deduplicated within a failure streak only. A
-                // reason that returns after a successful renewal, weeks later,
-                // is a new problem and must reach WARN again.
-                self.warned.lock().unwrap().clear();
-                if failed_attempts > 0 {
-                    tracing::info!(target: "rdv-renew", "rendezvous device credential renewal recovered; failed_attempts={failed_attempts}; expiry {}; device={}", expiry_date(expiry), self.keypair.public().fingerprint());
-                } else {
-                    tracing::info!(target: "rdv-renew", "rendezvous device credential renewed; expiry {}", expiry_date(expiry));
-                }
-                CheckOutcome::Usable
-            }
-            Err(Failure::Terminal(code)) => {
-                state.terminal = true;
-                state.refusal = Some(RetryReason::http(
-                    "renew.refusal",
-                    if code == "account_not_active" {
-                        403
-                    } else {
-                        401
-                    },
-                    Some(&code),
-                ));
-                state.failed_attempts = state.failed_attempts.saturating_add(1);
-                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
-                CheckOutcome::Terminal
-            }
-            Err(Failure::LocalTerminal(site)) => {
-                // Stored like a service refusal: a changed credential resets
-                // the state above, so a re-enrolled device is evaluated again.
-                state.terminal = true;
-                state.refusal = None;
-                state.failed_attempts = state.failed_attempts.saturating_add(1);
-                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.keypair.public().fingerprint());
-                CheckOutcome::Terminal
-            }
-            Err(failure @ Failure::Retry { .. }) => self.retry_later(state, failure),
-            Err(Failure::FreshChallenge(reason)) => self.retry_later(
-                state,
-                Failure::Retry {
-                    delay: None,
-                    reason,
-                },
-            ),
-        }
-    }
-
-    fn retry_later(&self, state: &mut State, failure: Failure) -> CheckOutcome {
-        let Failure::Retry {
-            delay: minimum,
-            reason,
-        } = failure
-        else {
-            unreachable!("retry scheduling requires a retryable failure")
-        };
-        let backoff = state.backoff.unwrap_or(INITIAL_BACKOFF);
-        state.backoff = Some((backoff * 2).min(MAX_BACKOFF));
-        // A server delay replaces our backoff, whether shorter or longer, as
-        // rdv-wire.md says ("take precedence"). It is capped at
-        // MAX_RETRY_AFTER, and even a zero delay waits one second.
-        let delay = minimum
-            .map_or(backoff, |delay| delay.min(MAX_RETRY_AFTER))
-            .max(Duration::from_secs(1));
-        let now = Instant::now();
-        let deadline = now.checked_add(delay).unwrap_or(now + CHECK_INTERVAL);
-        state.next_attempt = Some(deadline);
-        state.refusal = Some(reason);
-        state.failed_attempts = state.failed_attempts.saturating_add(1);
-        if self.warned.lock().unwrap().insert(reason) {
-            tracing::warn!(target: "rdv-renew", "rendezvous device credential renewal retry: reason={} http_status={:?} refusal_code={:?} transport={:?}; next attempt in {}s; device={}", reason.site, reason.http_status, reason.refusal_code, reason.transport, (deadline - now).as_secs(), self.keypair.public().fingerprint());
-        }
-        CheckOutcome::RetryAt(deadline)
-    }
-
-    pub(crate) async fn run(&self, shutdown: &CancellationToken) {
-        loop {
-            let result = tokio::select! {
-                () = shutdown.cancelled() => return,
-                result = self.check(false) => result,
-            };
-            let deadline = match result {
-                CheckOutcome::RetryAt(deadline) => deadline.min(Instant::now() + CHECK_INTERVAL),
-                _ => Instant::now() + CHECK_INTERVAL,
-            };
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep_until(deadline) => {},
-            }
-        }
-    }
-}
-
-fn commit_renewal(
-    secrets: &SecretSource,
-    snapshot: &RendezvousCredential,
-    replacement: String,
-) -> Result<(), String> {
-    if secrets.renew_token(&snapshot.device_token, replacement)? {
-        Ok(())
-    } else {
-        Err("credential changed during renewal".into())
-    }
-}
-
-fn expiry_date(ms: u64) -> String {
-    let days = (ms / DAY_MS) as i64 + 719468;
-    let era = days / 146097;
-    let day_of_era = days - era * 146097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    let seconds = ms / 1000;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        seconds / 3600 % 24,
-        seconds / 60 % 60,
-        seconds % 60
+) -> Renewal {
+    Renewal::new(
+        secrets.clone(),
+        secrets.clone(),
+        secrets,
+        control_url,
+        http,
+        clock,
     )
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::rdv_control::{write_credential, DeviceJoinedNotice};
+    use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
+    use async_trait::async_trait;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use cortexkit_fed_client::renewal::{
+        test_probes as probes, HttpReply, RenewRequest, TransportFailure,
+    };
     use ed25519_dalek::{Signature, VerifyingKey};
     use fed_core::rdv::{AccountSigningKeyPair, LocalTombstoneRecord};
+    use fed_core::{identity::DeviceKeypair, rdv::DecimalString};
+    use probes::{
+        CHECK_INTERVAL, DAY_MS, INITIAL_BACKOFF, MAX_BACKOFF, MAX_CHALLENGES, MAX_REPLY_BODY,
+        MAX_RETRY_AFTER,
+    };
+    use std::time::Duration;
     use std::{collections::VecDeque, sync::Mutex as StdMutex};
+    use tokio::time::Instant;
+    use tokio_util::sync::CancellationToken;
 
     const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     const TOKEN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -924,11 +71,14 @@ pub(crate) mod tests {
         include!("rdv_renew_hygiene_tests.rs");
     }
 
-    fn isolated_renewal(mut renewal: Renewal) -> Arc<Renewal> {
-        // Parallel unit tests represent independent daemon runs. Give each
-        // harness its own warning history without changing production wiring.
-        renewal.warned = Arc::new(StdMutex::new(HashSet::new()));
-        Arc::new(renewal)
+    use probes::isolated as isolated_renewal;
+
+    fn with_client<E>(
+        secrets: Arc<SecretSource>,
+        url: &str,
+        client: Result<reqwest::Client, E>,
+    ) -> Renewal {
+        probes::with_client(secrets.clone(), secrets.clone(), secrets, url, client)
     }
 
     type RecordedRequest = (String, String, Option<RenewRequest>);
@@ -1029,7 +179,7 @@ pub(crate) mod tests {
             let secrets = SecretSource::for_test(&path, Arc::clone(&keypair)).unwrap();
             original.device_joined.clear();
             original.acked_device_fingerprints.clear();
-            let renewal = isolated_renewal(Renewal::new(
+            let renewal = isolated_renewal(with_transport(
                 Arc::clone(&secrets),
                 "wss://rdv.example/v1/ws?discard=1",
                 http.clone(),
@@ -1048,7 +198,7 @@ pub(crate) mod tests {
             }
         }
         pub(crate) fn success(&self) -> String {
-            let now = self.renewal.clock.now_ms();
+            let now = probes::now_ms(&self.renewal);
             let replacement = token(&self.keypair, now + 90 * DAY_MS);
             self.http.push(Ok(reply(200, serde_json::json!({"challenge_id": CHALLENGE_ID, "nonce": NONCE, "expires_at_ms": (now + 300_000).to_string()}))));
             self.http.push(Ok(reply(200, serde_json::json!({"device_token": replacement, "token_expires_at_ms": (now + 90 * DAY_MS).to_string()}))));
@@ -1101,10 +251,8 @@ pub(crate) mod tests {
         let sent = requests[1].2.as_ref().unwrap();
         assert_eq!(sent.challenge_id, CHALLENGE_ID);
         let expected = format!("cortexkit-device-renew|v1|rdv.cortexkit.io|01ARZ3NDEKTSV4RRFFQ69G5FAV|{}|01ARZ3NDEKTSV4RRFFQ69G5FAW|01ARZ3NDEKTSV4RRFFQ69G5FAX|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", harness.keypair.public().to_hex());
-        let old = claims(&harness.original.device_token).unwrap();
-        let fixture: Challenge = parse_reply(challenge(), true).unwrap();
         assert_eq!(
-            transcript(&old, &fixture).unwrap(),
+            probes::challenge_transcript(&harness.original.device_token, challenge()),
             expected.as_bytes(),
             "renewal transcript order must match the server contract"
         );
@@ -1126,7 +274,10 @@ pub(crate) mod tests {
             serde_json::to_value(harness.secrets.credential().unwrap()).unwrap(),
             expected_file
         );
-        assert_eq!(expiry_date(NOW + 90 * DAY_MS), "2027-04-15T08:00:00Z");
+        assert_eq!(
+            probes::expiry_date(NOW + 90 * DAY_MS),
+            "2027-04-15T08:00:00Z"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1358,7 +509,7 @@ pub(crate) mod tests {
         // outcome instead, with a real-time bound so a check that never runs
         // fails here rather than hanging.
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while harness.renewal.state.lock().await.observed_token.is_none() {
+        while probes::observed_token(&harness.renewal).await.is_none() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "startup check must read the credential"
@@ -1381,8 +532,7 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         tokio::time::advance(CHECK_INTERVAL).await;
-        let guard = harness.renewal.state.lock().await;
-        drop(guard);
+        let _ = probes::observed_token(&harness.renewal).await;
         assert_eq!(
             harness.http.count(),
             2,
@@ -1866,21 +1016,21 @@ pub(crate) mod tests {
     async fn renewal_retry_warning_history_is_shared_across_production_instances() {
         let mark = crate::rdv_control::install_test_logger();
         let h = Harness::new(-1);
-        let first = Renewal::new(
+        let first = with_transport(
             h.secrets.clone(),
             "wss://rdv.example/v1/ws",
             h.http.clone(),
             Arc::new(VectorClock),
         );
-        let second = Renewal::new(
+        let second = with_transport(
             h.secrets.clone(),
             "wss://rdv.example/v1/ws",
             h.http.clone(),
             Arc::new(VectorClock),
         );
-        assert!(Arc::ptr_eq(&first.warned, &second.warned));
-        first.retry_later(&mut State::default(), retry("test.process_shared_reason"));
-        second.retry_later(&mut State::default(), retry("test.process_shared_reason"));
+        assert!(probes::shares_warning_history(&first, &second));
+        probes::retry_once(&first, "test.process_shared_reason");
+        probes::retry_once(&second, "test.process_shared_reason");
         assert_eq!(
             retry_logs(&h, mark).len(),
             1,
@@ -2046,7 +1196,7 @@ pub(crate) mod tests {
             &key_path,
             serde_json::to_vec(&serde_json::json!({
                 "private_key_hex": "02".repeat(32),
-                "public_key_hex": claims(bearer).unwrap().x25519_pubkey_hex,
+                "public_key_hex": probes::claim_key(bearer).unwrap(),
                 "ed25519_private_hex": hex::encode(seed),
             }))
             .unwrap(),
@@ -2060,7 +1210,7 @@ pub(crate) mod tests {
             h.secrets.store_for_test(),
         ));
         h.secrets.initialize_credential(&h.path).unwrap();
-        h.renewal = isolated_renewal(Renewal::new(
+        h.renewal = isolated_renewal(with_transport(
             h.secrets.clone(),
             "wss://rdv.example/v1/ws?discard=1",
             h.http.clone(),
@@ -2138,7 +1288,7 @@ pub(crate) mod tests {
                 reply.status, reply.body.len()).as_bytes()).await.unwrap();
             socket.write_all(&reply.body).await.unwrap();
         });
-        let native = NativeHttp(
+        let native = probes::native_http(
             reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(10))
@@ -2169,6 +1319,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cloud_vendored_renewal_vectors() {
+        use probes::{Failure, RetryReason};
         let fixture = cloud_vectors();
         let vectors = fixture["vectors"].as_array().unwrap();
         let accepted_challenge = &vectors[0];
@@ -2177,10 +1328,11 @@ pub(crate) mod tests {
             .find(|v| v["step"] == "renew" && v["name"] == "accepted")
             .unwrap();
         let h = vector_harness(&fixture);
-        let old = claims(&h.original.device_token).unwrap();
-        let challenge: Challenge = parse_reply(vector_reply(accepted_challenge), true).unwrap();
         assert_eq!(
-            transcript(&old, &challenge).unwrap(),
+            probes::challenge_transcript(
+                &h.original.device_token,
+                vector_reply(accepted_challenge)
+            ),
             fixture["transcript"].as_str().unwrap().as_bytes(),
             "CLOUD possession transcript bytes"
         );
@@ -2262,11 +1414,7 @@ pub(crate) mod tests {
                 }
                 other => panic!("unclassified CLOUD vector: {other}"),
             };
-            let actual = if challenge_step {
-                parse_reply::<Challenge>(reply, true).map(|_| ()).err()
-            } else {
-                parse_reply::<RenewReply>(reply, false).map(|_| ()).err()
-            };
+            let actual = probes::parse_wire_reply(reply, challenge_step);
             assert_eq!(actual, expected, "CLOUD reply classification: {label}");
             let h = vector_harness(&fixture);
             let before = h.bytes();

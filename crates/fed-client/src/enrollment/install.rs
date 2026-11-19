@@ -1,0 +1,195 @@
+use std::sync::Arc;
+
+use fed_core::{
+    identity::PublicKey,
+    rdv::{
+        approval_wire::ActiveEnrollment, verify_payload_signature, AccountSigningKeyPin,
+        EnrollmentResponse,
+    },
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{
+    renewal::{decode_token_claims, TokenDefect},
+    CredentialStore,
+};
+
+use super::{
+    invalid, validate_key, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
+    PushSealProvider,
+};
+
+#[derive(Deserialize)]
+struct Credential {
+    device_token: String,
+    account_signing_key: AccountSigningKeyPin,
+}
+
+#[derive(Deserialize)]
+struct AccountClaims {
+    account_id: String,
+}
+
+/// Read only the account claim for enrollment pinning. Legacy credentials
+/// need not contain the claims required for a control session or renewal.
+/// Decoding does not authenticate the bearer.
+pub fn enrollment_account(token: &str) -> Result<String, TokenDefect> {
+    decode_token_claims::<AccountClaims>(token).map(|claims| claims.account_id)
+}
+
+fn check_pin(store: &dyn CredentialStore, credential: &Credential) -> Result<(), EnrollmentError> {
+    let account = enrollment_account(&credential.device_token)
+        .map_err(|error| invalid(format!("enrollment token account: {error}")))?;
+    if let Some((pinned_account, current)) = store.account_pin().map_err(EnrollmentError::Store)? {
+        if pinned_account == account && current != credential.account_signing_key {
+            return Err(EnrollmentError::AccountKeyMismatch {
+                current: current.key_id,
+                presented: credential.account_signing_key.key_id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+impl EnrollmentClient {
+    /// Complete an interrupted transition before starting or resuming a local
+    /// enrollment. A computer's journal must name an available staged key.
+    pub async fn recover(&self) -> Result<(), EnrollmentError> {
+        let _writer = self.writer.lock().await;
+        let store = self.store.clone();
+        let credentials = self.credentials.clone();
+        let push = self.push.clone();
+        self.storage(move || recover(store.as_ref(), credentials.as_ref(), push.as_deref()))
+            .await
+    }
+
+    /// Verify and install an active response already obtained from rendezvous.
+    /// For a push-capable device, `public` must name the staged key bound in
+    /// that enrollment's proof. The registry signature is checked before any
+    /// durable write; the stored pin, if applicable, must match the reply.
+    pub async fn install(
+        &self,
+        response: EnrollmentResponse,
+        public: Option<String>,
+    ) -> Result<(), EnrollmentError> {
+        let _writer = self.writer.lock().await;
+        self.install_unlocked(response, public).await
+    }
+
+    pub(super) async fn install_active(
+        &self,
+        active: ActiveEnrollment,
+        public: Option<String>,
+    ) -> Result<EnrollmentOutcome, EnrollmentError> {
+        let response = active.into_credential_response();
+        let key_id = response.account_signing_key.key_id.clone();
+        self.install_unlocked(response, public).await?;
+        Ok(EnrollmentOutcome::Active { key_id })
+    }
+
+    async fn install_unlocked(
+        &self,
+        response: EnrollmentResponse,
+        public: Option<String>,
+    ) -> Result<(), EnrollmentError> {
+        let store = self.store.clone();
+        let credentials = self.credentials.clone();
+        let push = self.push.clone();
+        self.storage(move || install(store, credentials, push, response, public))
+            .await
+    }
+}
+
+fn install(
+    store: Arc<dyn EnrollmentStore>,
+    credentials: Arc<dyn CredentialStore>,
+    push: Option<Arc<dyn PushSealProvider>>,
+    enrollment: EnrollmentResponse,
+    public: Option<String>,
+) -> Result<(), EnrollmentError> {
+    let credential = Credential {
+        device_token: enrollment.device_token,
+        account_signing_key: enrollment.account_signing_key,
+    };
+    check_pin(credentials.as_ref(), &credential)?;
+    // HTTP snapshots have no account field; the pinned reply key authenticates them.
+    let snapshot = enrollment.registry_snapshot;
+    verify_payload_signature(
+        &credential.account_signing_key,
+        &snapshot.key_id,
+        &snapshot.payload,
+        &snapshot.sig_hex,
+    )
+    .map_err(|error| invalid(format!("enrollment registry snapshot: {error}")))?;
+    validate_key(push.is_some(), public.as_deref(), "enrollment transition")?;
+    let mut transition = json!({"credential": {
+        "device_token": credential.device_token,
+        "account_signing_key": credential.account_signing_key,
+        "device_joined": [], "acked_device_fingerprints": [], "tombstones": [],
+    }});
+    if let (Some(push), Some(public)) = (&push, public) {
+        let previous = push
+            .active()
+            .map_err(EnrollmentError::Store)?
+            .map(|key| key.to_hex());
+        transition["push_seal_pubkey_hex"] = public.into();
+        transition["previous_push_seal_pubkey_hex"] = json!(previous);
+    }
+    let bytes = serde_json::to_vec(&transition).map_err(invalid)?;
+    store
+        .write_transition(&bytes)
+        .map_err(EnrollmentError::Store)?;
+    recover(store.as_ref(), credentials.as_ref(), push.as_deref())
+}
+
+fn recover(
+    store: &dyn EnrollmentStore,
+    credentials: &dyn CredentialStore,
+    push: Option<&dyn PushSealProvider>,
+) -> Result<(), EnrollmentError> {
+    let Some(raw) = store.read_transition().map_err(EnrollmentError::Store)? else {
+        return Ok(());
+    };
+    let transition: Value = serde_json::from_slice(&raw)
+        .map_err(|error| invalid(format!("parse enrollment transition: {error}")))?;
+    let public = transition
+        .get("push_seal_pubkey_hex")
+        .map(|key| {
+            key.as_str()
+                .ok_or_else(|| invalid("enrollment transition has no sealing key"))
+        })
+        .transpose()?;
+    validate_key(push.is_some(), public, "enrollment transition")?;
+    let sealing = push.zip(public);
+    if let Some((push, public)) = sealing {
+        PublicKey::from_hex(public)
+            .map_err(|error| invalid(format!("enrollment transition key: {error}")))?;
+        let staged = push
+            .find_staged(public)
+            .map_err(EnrollmentError::Store)?
+            .ok_or_else(|| invalid("staged enrollment key missing"))?;
+        if staged.to_hex() != public {
+            return Err(invalid(
+                "staged enrollment key does not match confirmed key",
+            ));
+        }
+    }
+    let credential: Credential = serde_json::from_value(transition["credential"].clone())
+        .map_err(|error| invalid(format!("enrollment transition credential: {error}")))?;
+    check_pin(credentials, &credential)?;
+    if let Some((push, _)) = sealing {
+        push.demote_active().map_err(EnrollmentError::Store)?;
+    }
+    credentials
+        .publish_sign_in(credential.device_token, credential.account_signing_key)
+        .map_err(EnrollmentError::Store)?;
+    // A crash after sign-in still leaves the previous key staged. Keep the
+    // journal until activation and prune have both durably finished.
+    if let Some((push, public)) = sealing {
+        push.activate(public).map_err(EnrollmentError::Store)?;
+        push.prune(public, transition["previous_push_seal_pubkey_hex"].as_str())
+            .map_err(EnrollmentError::Store)?;
+    }
+    store.delete_transition().map_err(EnrollmentError::Store)
+}
