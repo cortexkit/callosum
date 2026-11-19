@@ -392,7 +392,7 @@ pub(crate) async fn with_local_name(
         }});
         records
             .call_management(
-                records.prefrontal_module_id(),
+                "prefrontal",
                 request.to_string().into_bytes(),
                 std::time::Duration::from_secs(2),
             )

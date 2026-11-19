@@ -207,7 +207,6 @@ pub struct IncompatibleTerminal {
 }
 
 pub type CatalogWatchValue = Option<Result<Arc<LocalCatalog>, IncompatibleTerminal>>;
-pub(crate) use catalog::prefrontal_module_id;
 
 /// Where the authority boot projection stands.
 ///
