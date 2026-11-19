@@ -310,6 +310,8 @@ fn assert_not_replayed(store: &Path, leaf: &str, original: &EffectRef) {
             row.peer_fingerprint == leaf
                 && row.incarnation == original.incarnation
                 && row.seq == original.seq
+                // Subscription IDs share the seq column but are not effect sequences.
+                && !row.decision.starts_with("subscription_")
         })
         .map(|row| row.decision)
         .collect();
