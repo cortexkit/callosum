@@ -52,7 +52,7 @@ fn relay_grant_deadline_uses_service_lifetime_not_local_expiry() {
         issued_at_ms,
         expires_at_ms,
     );
-    let received_at = ticket.receipt.received_at;
+    let received_at = ticket.receipt.received_at();
     let deadline = relay_setup_deadline(&ticket);
     assert!(
         deadline.is_ok(),

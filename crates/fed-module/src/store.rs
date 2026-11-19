@@ -73,7 +73,6 @@ pub(crate) use consent_key::{pairing_id, ConsentKeyRegistration};
 
 #[path = "store/enrollment.rs"]
 mod enrollment;
-pub(crate) use enrollment::account_binding_for_pin;
 pub use enrollment::{
     enrollment_cli_account_binding, identity_cli_public_key, identity_cli_signing_key,
 };

@@ -1,4 +1,5 @@
 use super::*;
+use cortexkit_fed_client::control::{ControlError, RegistryMirror};
 
 /// Persist grant receipt before routing it to the dial worker.
 ///
@@ -2030,12 +2031,15 @@ impl RendezvousRuntime {
             return Ok(());
         };
         if pubkey == self.shared.keypair.public() {
-            let store = Arc::clone(&self.shared.store);
             let name = row.name.clone();
             return self
-                .run_peer_publication(pubkey, "own registry name publication", move || {
-                    store.rdv_apply_own_registry_name_bound(pubkey, &name, binding.as_deref())
-                })
+                .run_registry_publication(
+                    Some(pubkey),
+                    "own registry name publication",
+                    move |store| {
+                        store.rdv_apply_own_registry_name_bound(pubkey, &name, binding.as_deref())
+                    },
+                )
                 .await
                 .map_err(|error| StoreError::Backend(error.to_string()))?;
         }
@@ -2075,26 +2079,23 @@ impl RendezvousRuntime {
         }
         let runtime = self.clone();
         let persisted_row = row.clone();
-        self.run_peer_publication(pubkey, "registry row publication", move || {
+        self.run_registry_publication(Some(pubkey), "registry row publication", move |store| {
             let row = &persisted_row;
-            let reconciliation = runtime
-                .shared
-                .store
-                .rdv_apply_authoritative_registry_row_bound(
-                    (
-                        pubkey,
-                        &row.candidates,
-                        supersession_generation,
-                        supersession_generation.map(|_| row.enrollment_id.as_str()),
-                        row.reenrolled_after_tombstone,
-                    ),
-                    authoritative_server_seq,
-                    Some(&row.platform),
-                    Some(&row.name),
-                    binding.as_deref(),
-                    Some(&row.ed25519_pubkey_hex),
-                    Some(row),
-                )?;
+            let reconciliation = store.rdv_apply_authoritative_registry_row_bound(
+                (
+                    pubkey,
+                    &row.candidates,
+                    supersession_generation,
+                    supersession_generation.map(|_| row.enrollment_id.as_str()),
+                    row.reenrolled_after_tombstone,
+                ),
+                authoritative_server_seq,
+                Some(&row.platform),
+                Some(&row.name),
+                binding.as_deref(),
+                Some(&row.ed25519_pubkey_hex),
+                Some(row),
+            )?;
             if let Some(reconciliation) = reconciliation {
                 runtime.apply_supersession_reconciliation(reconciliation);
             }
@@ -2509,7 +2510,7 @@ impl RendezvousRuntime {
             .collect::<HashMap<_, _>>();
         let retained = retained.clone();
         let runtime = self.clone();
-        let publication = run_supervised_blocking(&self.shared, "registry snapshot publication", move || {
+        let publication = self.run_registry_publication(None, "registry snapshot publication", move |store| {
         let _lifecycle = lifecycle;
         let persisted = match authoritative_rows {
             Some(authoritative_rows) => {
@@ -2519,9 +2520,7 @@ impl RendezvousRuntime {
                 let platforms = platforms.iter().map(|(key, platform)| (*key, platform.as_str())).collect::<Vec<_>>();
                 let names = names.iter().map(|(key, name)| (*key, name.as_str())).collect::<Vec<_>>();
                 let ed25519_keys = ed25519_keys.iter().map(|(key, ed)| (*key, ed.as_str())).collect::<Vec<_>>();
-                match runtime
-                    .shared
-                    .store
+                match store
                     .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
                         &authoritative_rows,
                         authoritative_server_seq,
@@ -2688,6 +2687,30 @@ impl RendezvousRuntime {
     pub async fn apply_roster_change(&self, pubkey: PublicKey, new_entry: RosterEntry) -> bool {
         self.apply_roster_change_with_freshness(pubkey, new_entry, None)
             .await
+    }
+
+    pub(crate) async fn run_registry_publication<T: Send + 'static>(
+        &self,
+        peer: Option<PublicKey>,
+        label: &'static str,
+        work: impl FnOnce(Arc<FedStore>) -> T + Send + 'static,
+    ) -> Result<T, ControlError> {
+        let mirror = RegistryMirror::new(Arc::clone(&self.shared.store));
+        let peers = Arc::clone(&self.peers);
+        let shutdown = self.shared.shutdown.clone();
+        let remote = peer.filter(|key| *key != self.shared.keypair.public());
+        let result = mirror
+            .commit_prepared(work, move || match remote {
+                Some(key) => fence_peer_publication(&peers, &shutdown, key),
+                // An incomplete local or account-wide publication has no single
+                // peer gate to close. Stop the supervisor instead.
+                None => shutdown.cancel(),
+            })
+            .await;
+        if let Err(error) = &result {
+            tracing::error!(target: "runtime", "{label} failed: {error}");
+        }
+        result
     }
 
     pub(crate) async fn run_peer_publication<T, F>(
@@ -4044,14 +4067,19 @@ impl RendezvousRuntime {
 
         let runtime = self.clone();
         let record = record.clone();
-        run_supervised_blocking(&self.shared, "local tombstone publication", move || {
-            runtime.apply_local_tombstone(pubkey, &record)
+        self.run_registry_publication(None, "local tombstone publication", move |store| {
+            runtime.apply_local_tombstone(&store, pubkey, &record)
         })
         .await
         .unwrap_or(false)
     }
 
-    fn apply_local_tombstone(&self, pubkey: PublicKey, record: &LocalTombstoneRecord) -> bool {
+    fn apply_local_tombstone(
+        &self,
+        store: &Arc<FedStore>,
+        pubkey: PublicKey,
+        record: &LocalTombstoneRecord,
+    ) -> bool {
         let entry = self
             .shared
             .local_membership
@@ -4067,7 +4095,7 @@ impl RendezvousRuntime {
             return false;
         }
         self.publish_local_membership_to_peers(true);
-        match self.shared.store.rdv_append_tombstone_classified(record) {
+        match store.rdv_append_tombstone_classified(record) {
             Ok(crate::store::TombstoneAppend::Refused(refusal)) => {
                 // Retrying cannot change a permanent refusal, so no retry runs
                 // and the caller may acknowledge the record. The hard fence
@@ -4113,7 +4141,7 @@ impl RendezvousRuntime {
                 // existing durable retry worker retries the append. No remote
                 // PeerAdmission or remote transport tombstone is published.
                 spawn_tombstone_retry(
-                    Arc::clone(&self.shared.store),
+                    Arc::clone(store),
                     Arc::clone(&self.peers),
                     self.router.clone(),
                     self.shared.shutdown.clone(),
@@ -4214,7 +4242,7 @@ pub(super) async fn apply_tombstone_inner(
     shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
 ) -> bool {
-    let store = Arc::clone(store);
+    let mirror = RegistryMirror::new(Arc::clone(store));
     let peers = Arc::clone(peers);
     let router = router.clone();
     let shutdown = shutdown.clone();
@@ -4222,19 +4250,22 @@ pub(super) async fn apply_tombstone_inner(
     let failed_peers = Arc::clone(&peers);
     let failed_shutdown = shutdown.clone();
     let pubkey = PublicKey::from_hex(&record.x25519_pubkey_hex).ok();
-    crate::blocking::run_blocking_guarded(
-        "peer tombstone publication",
-        move || apply_tombstone_blocking(&store, &peers, &router, &shutdown, &record),
-        move || {
-            if let Some(pubkey) = pubkey {
-                fence_peer_publication(&failed_peers, &failed_shutdown, pubkey);
-            } else {
-                failed_shutdown.cancel();
-            }
-        },
-    )
-    .await
-    .unwrap_or(false)
+    mirror
+        .commit_prepared(
+            move |store| apply_tombstone_blocking(&store, &peers, &router, &shutdown, &record),
+            move || {
+                if let Some(pubkey) = pubkey {
+                    fence_peer_publication(&failed_peers, &failed_shutdown, pubkey);
+                } else {
+                    failed_shutdown.cancel();
+                }
+            },
+        )
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(target: "runtime", "peer tombstone publication failed: {error}");
+            false
+        })
 }
 
 fn fence_peer_publication(

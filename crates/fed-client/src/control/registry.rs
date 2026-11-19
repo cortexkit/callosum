@@ -1,0 +1,174 @@
+use super::*;
+use fed_core::rdv::RegistryChange;
+
+use crate::{ClientStore, StoreError};
+
+/// A verified change to an account's signed rendezvous registry.
+///
+/// A snapshot replaces the previous view. The exceptions in its retained set
+/// are peers the service still listed but whose rows did not fit protocol caps.
+#[derive(Debug)]
+pub enum RegistryUpdate {
+    /// Replace the durable registry in one transaction.
+    Snapshot {
+        /// Sequence of the authoritative snapshot.
+        server_seq: u64,
+        /// The rows accepted by the wire parser.
+        rows: Vec<RegistryRow>,
+        /// Peers whose oversized rows were omitted by the wire parser.
+        retained: HashSet<PublicKey>,
+    },
+    /// Apply one change to a device row.
+    Delta {
+        /// Sequence of the authoritative delta.
+        server_seq: u64,
+        /// The registry event kind.
+        change: RegistryChange,
+        /// The device described by the event.
+        row: RegistryRow,
+    },
+    /// Record a revocation before acknowledging it to the service.
+    Tombstone(LocalTombstoneRecord),
+}
+
+/// Synchronous registry storage adjunct to [`ClientStore`]. The control
+/// engine never treats a registry row as a pairing pin.
+pub trait RegistryStore: ClientStore {
+    /// Apply an authenticated change durably before returning success. A
+    /// snapshot must be atomic; a replay or lost write acknowledgment must
+    /// not revive a tombstoned device. A permanent tombstone conflict can be
+    /// acknowledged only if an equally strong durable refusal remains.
+    fn apply_registry(
+        &self,
+        account_binding: &str,
+        local_key: PublicKey,
+        update: RegistryUpdate,
+    ) -> Result<(), StoreError>;
+
+    /// Read the current durable row for a peer. Refuse if its authority cannot
+    /// be established, including on a tombstone lookup error.
+    fn registry_row(
+        &self,
+        account_binding: &str,
+        peer: PublicKey,
+    ) -> Result<Option<RegistryRow>, StoreError>;
+}
+
+/// Durable registry operations for a rendezvous control connection. An async
+/// caller never invokes the synchronous store directly.
+pub struct RegistryMirror<S> {
+    store: Arc<S>,
+}
+
+impl<S: RegistryStore> RegistryMirror<S> {
+    /// Commit an already authenticated registry update on the blocking pool.
+    pub async fn apply(
+        &self,
+        account_binding: String,
+        local_key: PublicKey,
+        update: RegistryUpdate,
+    ) -> Result<(), ControlError> {
+        self.commit_prepared(
+            move |store| store.apply_registry(&account_binding, local_key, update),
+            || {},
+        )
+        .await?
+        .map_err(ControlError::Store)
+    }
+
+    /// Read the persisted registry row. A tombstoned peer is not returned,
+    /// and a lookup error is reported rather than treated as an absent tombstone.
+    pub async fn row(
+        &self,
+        account_binding: String,
+        peer: PublicKey,
+    ) -> Result<Option<RegistryRow>, ControlError> {
+        let store = Arc::clone(&self.store);
+        blocking_control_unit(move || {
+            if store.is_tombstoned(peer)? {
+                return Ok(None);
+            }
+            store.registry_row(&account_binding, peer)
+        })
+        .await?
+        .map_err(ControlError::Store)
+    }
+}
+
+impl<S: ClientStore> RegistryMirror<S> {
+    /// Use this store for the account's durable registry.
+    pub fn new(store: Arc<S>) -> Self {
+        Self { store }
+    }
+
+    /// Execute a serving integration's prepared registry transaction and
+    /// publication. Capture any required lifecycle guard in the operation so
+    /// it remains held until both steps finish on the blocking pool.
+    pub async fn commit_prepared<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Arc<S>) -> T + Send + 'static,
+        on_panic: impl FnOnce() + Send + 'static,
+    ) -> Result<T, ControlError> {
+        let store = Arc::clone(&self.store);
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
+        blocking_control_unit(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                let _entered = span.enter();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(store))) {
+                    Ok(result) => result,
+                    Err(panic) => {
+                        // The worker may have committed before it panicked; a
+                        // dropped waiter cannot be responsible for fencing it.
+                        on_panic();
+                        std::panic::resume_unwind(panic);
+                    }
+                }
+            })
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl<S: RegistryStore> ControlHooks for RegistryMirror<S> {
+    type Candidates = ();
+
+    async fn apply_registry(
+        &self,
+        account_binding: Option<&str>,
+        local_key: PublicKey,
+        update: RegistryUpdate,
+    ) -> Result<(), ControlError> {
+        let binding = account_binding.ok_or_else(|| {
+            ControlError::Protocol("registry update before authenticated account binding".into())
+        })?;
+        self.apply(binding.to_owned(), local_key, update).await
+    }
+
+    async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError> {
+        let store = Arc::clone(&self.store);
+        match blocking_control_unit(move || store.is_tombstoned(peer)).await {
+            Ok(Ok(false)) => Ok(()),
+            _ => Err(RelayControlError::AdmissionRefused),
+        }
+    }
+}
+
+/// Compute the durable registry binding for an account and its pinned signing
+/// key. The binding is lower-case BLAKE3 hex of the JSON tuple `(account, pin)`.
+pub fn account_binding_for_pin(account: &str, pin: &AccountSigningKeyPin) -> String {
+    let identity = serde_json::to_vec(&(account, pin)).expect("string tuple serializes");
+    blake3::hash(&identity).to_hex().to_string()
+}
+
+pub(super) fn qr_binding_for_account(credential: &ControlCredential, account: &str) -> String {
+    #[cfg(feature = "test-probes")]
+    QR_BINDING_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+    account_binding_for_pin(account, &credential.account_signing_key)
+}
+
+#[cfg(feature = "test-probes")]
+thread_local! {
+    pub static QR_BINDING_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}

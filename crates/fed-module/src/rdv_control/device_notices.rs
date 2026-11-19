@@ -1,6 +1,7 @@
 use super::*;
 use fed_core::time::card_time_utc;
 
+#[cfg(test)]
 pub(super) async fn handle<W>(
     ws: &mut W,
     shared: &Arc<Shared>,
@@ -11,19 +12,25 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    let notice = payload.notice_context().expect("typed device notice");
-    let ack = notice.ack(state.next_seq()?);
-    record_and_log(shared, state, &payload).await?;
-    send_client_message(ws, &ack).await?;
-    Ok(())
+    let binding = state.qr_binding.clone();
+    cortexkit_fed_client::control::probes::write_notice_ack(
+        ws,
+        state,
+        payload,
+        |payload| async move {
+            record_and_log(shared, binding.as_deref(), &payload).await?;
+            Ok(true)
+        },
+    )
+    .await
 }
 
-async fn record_and_log(
+pub(super) async fn record_and_log(
     shared: &Arc<Shared>,
-    state: &SessionState,
+    binding: Option<&str>,
     payload: &SignedPayload,
 ) -> Result<(), ControlError> {
-    let binding = state.qr_binding.clone().ok_or_else(|| {
+    let binding = binding.map(str::to_owned).ok_or_else(|| {
         ControlError::Protocol("device notice before authenticated account binding".into())
     })?;
     let store = Arc::clone(&shared.store);

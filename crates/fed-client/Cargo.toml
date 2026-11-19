@@ -11,6 +11,7 @@ description = "Client-side federation for devices that dial peers without servin
 [dependencies]
 async-trait = "0.1"
 base64 = { workspace = true }
+blake3 = { workspace = true }
 fed-core = { path = "../fed-core" }
 futures-util = { workspace = true }
 hex = { workspace = true }
@@ -20,6 +21,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = "0.1"
 

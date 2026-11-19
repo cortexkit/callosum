@@ -1,0 +1,1598 @@
+const TAILNET_ULA_PREFIX: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
+/// Twelve 30-second refreshes give a network transition six minutes to recover,
+/// well beyond the observed 90-second default-route outage.
+const CANDIDATE_ENUMERATION_FAILURE_BOUND: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CandidateEnumerationError {
+    Other(String),
+}
+
+impl fmt::Display for CandidateEnumerationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceTable {
+    default_interface: String,
+    interfaces: Vec<InterfaceRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceRecord {
+    name: String,
+    index: u32,
+    addresses: Vec<IpAddr>,
+    ipv4_subnets: Vec<Ipv4Subnet>,
+    ipv6_subnets: Vec<PrivateSubnet>,
+    deprecated_addresses: HashSet<IpAddr>,
+    temporary_addresses: HashSet<IpAddr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv4Subnet {
+    address: Ipv4Addr,
+    netmask: Ipv4Addr,
+}
+
+impl Ipv4Subnet {
+    fn contains(self, address: Ipv4Addr) -> bool {
+        let mask = u32::from(self.netmask);
+        u32::from(self.address) & mask == u32::from(address) & mask
+    }
+
+    fn network(self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.address) & u32::from(self.netmask))
+    }
+
+    fn prefix_len(self) -> u8 {
+        u32::from(self.netmask).count_ones() as u8
+    }
+
+    fn is_network_or_broadcast(self) -> bool {
+        if self.prefix_len() > 30 {
+            return false;
+        }
+        let address = u32::from(self.address);
+        let mask = u32::from(self.netmask);
+        let network = address & mask;
+        address == network || address == (network | !mask)
+    }
+}
+
+/// The candidate advertisement this node would publish: the listen port plus the
+/// LAN and public candidate vectors. Compared as a SET (order-independent) so that
+/// a reordering of the OS interface table does not look like a change, while two
+/// addresses swapping simultaneously -- the DHCP-reassignment shape -- still does.
+#[derive(Debug, Clone)]
+pub struct CandidateSet {
+    listen_port: u16,
+    lan_candidates: Vec<LanCandidate>,
+    public_candidates: Vec<PublicCandidate>,
+    inventory_lan_addrs: Vec<String>,
+}
+
+impl CandidateSet {
+    /// Current advertised LAN socket addresses, without enumerating interfaces again.
+    pub fn lan_addrs(&self) -> Vec<String> {
+        sorted_candidate_addrs(&self.lan_candidates)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// LAN addresses for the local inventory, preferring the OS default-route interface.
+    pub fn devices_read_lan_addrs(&self) -> Vec<String> {
+        self.inventory_lan_addrs.clone()
+    }
+
+    fn empty() -> Self {
+        Self {
+            listen_port: 0,
+            lan_candidates: Vec::new(),
+            public_candidates: Vec::new(),
+            inventory_lan_addrs: Vec::new(),
+        }
+    }
+}
+
+impl PartialEq for CandidateSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.listen_port == other.listen_port
+            && sorted_candidate_addrs(&self.lan_candidates)
+                == sorted_candidate_addrs(&other.lan_candidates)
+            && sorted_public_candidate_addrs(&self.public_candidates)
+                == sorted_public_candidate_addrs(&other.public_candidates)
+    }
+}
+
+impl Eq for CandidateSet {}
+
+/// Tracks the last cloud and mDNS advertisement plus a candidate set awaiting
+/// confirmation by the next interface poll.
+#[derive(Default)]
+struct CandidatePublicationState {
+    last_published: Option<CandidateSet>,
+    pending: Option<CandidateSet>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidatePublicationMode {
+    /// Interface polls wait one interval to absorb a one-poll address flap.
+    Settle,
+    /// A sustained route-enumeration failure withdraws candidates for safety.
+    Immediate,
+}
+
+const MDNS_SERVICE_TYPE: &str = "_cortexkit._tcp.local.";
+const MDNS_TXT_FINGERPRINT: &str = "fingerprint";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MdnsAdvertisement {
+    port: u16,
+    addresses: Vec<IpAddr>,
+    txt_fingerprint: String,
+}
+
+impl MdnsAdvertisement {
+    fn from_candidates(candidates: &CandidateSet, transport_pubkey: PublicKey) -> Option<Self> {
+        if candidates.listen_port == 0 {
+            return None;
+        }
+        // mDNS is link-scoped by definition: only addresses a same-segment
+        // peer can reach belong in the record. A public candidate resolves to
+        // the WAN side and would send a LAN resolver out through the edge
+        // router and back, or into a void where hairpin NAT is unsupported.
+        let mut addresses = Vec::new();
+        for candidate in candidates
+            .lan_candidates
+            .iter()
+            .map(|candidate| candidate.addr.as_str())
+        {
+            let Ok(address) = candidate.parse::<SocketAddr>() else {
+                continue;
+            };
+            if !addresses.contains(&address.ip()) {
+                addresses.push(address.ip());
+            }
+        }
+        if addresses.is_empty() {
+            return None;
+        }
+
+        // Use the same transport-key fingerprint derivation everywhere so one
+        // identity cannot silently acquire incompatible truncation schemes.
+        Some(Self {
+            port: candidates.listen_port,
+            addresses,
+            txt_fingerprint: transport_pubkey.fingerprint(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MdnsPublicationOutcome {
+    Registered,
+    Withdrawn,
+    Disabled,
+    Failed,
+}
+
+trait MdnsPublisher {
+    fn set_advertisement(
+        &mut self,
+        advertisement: Option<MdnsAdvertisement>,
+    ) -> MdnsPublicationOutcome;
+
+    fn shutdown(&mut self) {}
+}
+
+enum LocalMdnsPublisher {
+    Disabled,
+    Active(MdnsSdPublisher),
+}
+
+impl LocalMdnsPublisher {
+    fn new(enabled: bool) -> Self {
+        if !enabled {
+            return Self::Disabled;
+        }
+        match MdnsSdPublisher::new() {
+            Ok(publisher) => Self::Active(publisher),
+            Err(error) => {
+                tracing::warn!(target: "rdv-control", "could not start local mDNS advertiser: {error}");
+                Self::Disabled
+            }
+        }
+    }
+}
+
+impl MdnsPublisher for LocalMdnsPublisher {
+    fn set_advertisement(
+        &mut self,
+        advertisement: Option<MdnsAdvertisement>,
+    ) -> MdnsPublicationOutcome {
+        match self {
+            Self::Active(publisher) => publisher.set_advertisement(advertisement),
+            Self::Disabled => MdnsPublicationOutcome::Disabled,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Self::Active(publisher) = self {
+            publisher.shutdown();
+        }
+    }
+}
+
+struct MdnsSdPublisher {
+    daemon: ServiceDaemon,
+    fullname: Option<String>,
+}
+
+impl MdnsSdPublisher {
+    fn new() -> Result<Self, mdns_sd::Error> {
+        Ok(Self {
+            daemon: ServiceDaemon::new()?,
+            fullname: None,
+        })
+    }
+
+    fn set_advertisement(
+        &mut self,
+        advertisement: Option<MdnsAdvertisement>,
+    ) -> MdnsPublicationOutcome {
+        let Some(advertisement) = advertisement else {
+            return self.withdraw();
+        };
+        let instance_name = format!("cortexkit-{}", advertisement.txt_fingerprint);
+        let host_name = format!("{instance_name}.local.");
+        let properties = [(MDNS_TXT_FINGERPRINT, advertisement.txt_fingerprint.as_str())];
+        let service = match ServiceInfo::new(
+            MDNS_SERVICE_TYPE,
+            &instance_name,
+            &host_name,
+            advertisement.addresses.as_slice(),
+            advertisement.port,
+            properties.as_slice(),
+        ) {
+            Ok(service) => service,
+            Err(error) => {
+                tracing::warn!(target: "rdv-control", "could not construct local mDNS advertisement: {error}");
+                return MdnsPublicationOutcome::Failed;
+            }
+        };
+        let fullname = service.get_fullname().to_string();
+        if let Err(error) = self.daemon.register(service) {
+            tracing::warn!(target: "rdv-control", "could not publish local mDNS advertisement: {error}");
+            return MdnsPublicationOutcome::Failed;
+        }
+        self.fullname = Some(fullname);
+        MdnsPublicationOutcome::Registered
+    }
+
+    fn withdraw(&mut self) -> MdnsPublicationOutcome {
+        let Some(fullname) = self.fullname.take() else {
+            return MdnsPublicationOutcome::Withdrawn;
+        };
+        if let Err(error) = self.daemon.unregister(&fullname) {
+            tracing::warn!(target: "rdv-control", "could not withdraw local mDNS advertisement: {error}");
+            return MdnsPublicationOutcome::Failed;
+        }
+        MdnsPublicationOutcome::Withdrawn
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.withdraw();
+        if let Err(error) = self.daemon.shutdown() {
+            tracing::warn!(target: "rdv-control", "could not stop local mDNS advertiser: {error}");
+        }
+    }
+}
+
+/// Enumerates once and publishes the resulting set to both consumers. The first
+/// successful enumeration publishes immediately; later enumerated changes must
+/// remain unchanged for one full poll interval. mDNS is a hint, so failure to
+/// announce it cannot block cloud candidate publication.
+fn publish_changed_local_candidates<M, F>(
+    state: &mut CandidatePublicationState,
+    mode: CandidatePublicationMode,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    enumerate: F,
+) -> Result<Option<CandidateSet>, CandidateEnumerationError>
+where
+    M: MdnsPublisher,
+    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
+{
+    let current = enumerate()?;
+    let had_previous_candidates = state.last_published.is_some();
+    if state.last_published.as_ref() == Some(&current) {
+        // Route-only changes update the local inventory, not cloud or mDNS data.
+        state.last_published = Some(current);
+        state.pending = None;
+        return Ok(None);
+    }
+    if had_previous_candidates
+        && mode == CandidatePublicationMode::Settle
+        && state.pending.as_ref() != Some(&current)
+    {
+        state.pending = Some(current);
+        return Ok(None);
+    }
+
+    state.pending = None;
+    if mdns_advertise {
+        let advertisement = MdnsAdvertisement::from_candidates(&current, transport_pubkey);
+        let registration = advertisement.as_ref().map(|advertisement| {
+            (
+                format!("cortexkit-{}", advertisement.txt_fingerprint),
+                advertisement.port,
+                advertisement.addresses.len(),
+            )
+        });
+        let absence_reason = registration
+            .is_none()
+            .then_some(if current.listen_port == 0 {
+                "the listen port is zero"
+            } else {
+                "there are no usable candidate addresses"
+            });
+        match (mdns.set_advertisement(advertisement), registration) {
+            (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
+                tracing::info!(target: "rdv-control",
+                    "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
+                );
+            }
+            (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
+                tracing::info!(target: "rdv-control",
+                    "withdrew local mDNS advertisement: {}",
+                    absence_reason.expect("an absent advertisement has a reason")
+                );
+            }
+            (MdnsPublicationOutcome::Withdrawn, None) => {
+                tracing::info!(target: "rdv-control",
+                    "did not register local mDNS advertisement: {}",
+                    absence_reason.expect("an absent advertisement has a reason")
+                );
+            }
+            (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
+            (outcome, registration) => {
+                tracing::warn!(target: "rdv-control",
+                    "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
+                    registration.is_some()
+                );
+            }
+        }
+    }
+    state.last_published = Some(current.clone());
+    Ok(Some(current))
+}
+
+/// Starts the one local interface enumeration loop used by cloud candidate
+/// publication and mDNS. It runs before control-WS connection attempts, so LAN
+/// discovery remains available when the internet is not.
+pub async fn spawn_local_candidate_advertiser(
+    shared: Arc<Shared>,
+    listener_families: ListenerFamilies,
+) -> (watch::Receiver<CandidateSet>, tokio::task::JoinHandle<()>) {
+    let mdns_advertise = shared.profile.mdns_advertise && shared.profile.listen_addr.is_some();
+    let transport_pubkey = shared.keypair.public();
+    let (updates, receiver) = watch::channel(CandidateSet::empty());
+    let (ready, ready_receiver) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut mdns = LocalMdnsPublisher::new(mdns_advertise);
+        let mut candidate_publication = CandidatePublicationState::default();
+        let mut consecutive_failures = 0;
+        let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
+        let mut mapping = mapping_controller(&shared);
+        candidate_refresh.tick().await;
+        // The caller waits for `ready` before starting the control client, so it
+        // fires after the first enumeration pass has been handed to
+        // publication, without waiting for the WAN mapping refresh that
+        // follows it.
+        let _ = advertiser_refresh(
+            &shared.shutdown,
+            refresh_local_candidates_with_mapping(
+                &shared,
+                &mut candidate_publication,
+                mdns_advertise,
+                transport_pubkey,
+                &mut mdns,
+                &updates,
+                &mut consecutive_failures,
+                mapping.as_mut(),
+                listener_families,
+                Some(ready),
+            ),
+        )
+        .await;
+        loop {
+            tokio::select! {
+                biased;
+                () = shared.shutdown.cancelled() => break,
+                _ = candidate_refresh.tick() => {
+                    if !advertiser_refresh(&shared.shutdown, refresh_local_candidates_with_mapping(
+                        &shared, &mut candidate_publication, mdns_advertise, transport_pubkey,
+                        &mut mdns, &updates, &mut consecutive_failures, mapping.as_mut(), listener_families,
+                        None,
+                    )).await { break; }
+                }
+            }
+        }
+        if let Some(mapping) = mapping.as_mut() {
+            mapping.shutdown().await;
+        }
+        mdns.shutdown();
+    });
+    let _ = ready_receiver.await;
+    (receiver, task)
+}
+
+/// How long teardown waits for the advertiser before aborting it. After the
+/// advertiser leaves its loop it deletes any WAN mapping it holds, and that
+/// delete may itself take a full `SOAP_TIMEOUT`. An equal outer budget could
+/// abort the advertiser while a router is still answering the delete, leaving
+/// the mapping active until its lease expires, so the outer budget adds a
+/// margin.
+pub const ADVERTISER_SHUTDOWN_TIMEOUT: Duration =
+    crate::wan_mapping::SOAP_TIMEOUT.saturating_add(ADVERTISER_SHUTDOWN_MARGIN);
+
+/// Time beyond the mapping delete for the advertiser to leave its loop and
+/// stop mDNS.
+const ADVERTISER_SHUTDOWN_MARGIN: Duration = Duration::from_secs(1);
+
+async fn advertiser_refresh(
+    shutdown: &tokio_util::sync::CancellationToken,
+    operation: impl std::future::Future<Output = ()>,
+) -> bool {
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => false,
+        () = operation => true,
+    }
+}
+
+fn mapping_controller(
+    shared: &Shared,
+) -> Option<
+    PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho, StoredReachabilityMemory>,
+> {
+    let listen_port = shared
+        .profile
+        .wan_port_mapping
+        .then(|| {
+            shared
+                .profile
+                .listen_addr
+                .as_deref()?
+                .parse::<SocketAddr>()
+                .ok()
+        })
+        .flatten()
+        .map(|address| address.port())
+        .filter(|port| *port != 0)?;
+    let rendezvous = shared.profile.rendezvous.as_ref()?;
+    let echo = RendezvousAddressEcho::from_control_url(
+        &rendezvous.control_url,
+        shared.secrets().ok()?,
+    )
+    .map_err(
+        |error| tracing::debug!(target: "rdv-control", "WAN mapping echo unavailable: {error}"),
+    )
+    .ok()?;
+    Some(PortMappingController::new(
+        NativeIgdPortMapper::new(),
+        echo,
+        StoredReachabilityMemory::new(Arc::clone(&shared.store)),
+        shared.probe_watch.clone(),
+        listen_port,
+        Instant::now(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn refresh_local_candidates_with_mapping<M>(
+    shared: &Shared,
+    candidate_publication: &mut CandidatePublicationState,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    updates: &watch::Sender<CandidateSet>,
+    consecutive_failures: &mut usize,
+    mapping: Option<
+        &mut PortMappingController<
+            NativeIgdPortMapper,
+            RendezvousAddressEcho,
+            StoredReachabilityMemory,
+        >,
+    >,
+    listener_families: ListenerFamilies,
+    published: Option<tokio::sync::oneshot::Sender<()>>,
+) where
+    M: MdnsPublisher,
+{
+    let listen_addr = shared.profile.listen_addr.clone();
+    let base = enumerate_local_candidates_with(move || {
+        local_candidate_advertisement(listen_addr.as_deref(), listener_families)
+    })
+    .await;
+    publish_candidates_around_mapping_refresh(
+        shared,
+        candidate_publication,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        updates,
+        consecutive_failures,
+        mapping,
+        base,
+        published,
+    )
+    .await;
+}
+
+/// Publishes one enumeration's candidates, then refreshes the WAN mapping and
+/// publishes again only if the mapped public candidate changed.
+///
+/// A mapping refresh can take up to `MAPPING_REFRESH_TIMEOUT` (UPnP discovery
+/// alone can take about eleven seconds on a network without a router that
+/// answers), so publishing only after it would hold back a LAN address change,
+/// and at startup the whole first advertisement, for that long. The first
+/// publication therefore carries the mapped candidate as it stood before the
+/// refresh, which is what was already published, so a stable mapping causes no
+/// extra change and each enumeration still counts once towards the one-interval
+/// settle rule. `published` fires right after that first publication.
+#[allow(clippy::too_many_arguments)]
+async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
+    shared: &Shared,
+    candidate_publication: &mut CandidatePublicationState,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    updates: &watch::Sender<CandidateSet>,
+    consecutive_failures: &mut usize,
+    mapping: Option<&mut PortMappingController<C, E, R>>,
+    base: Result<CandidateSet, CandidateEnumerationError>,
+    published: Option<tokio::sync::oneshot::Sender<()>>,
+) where
+    M: MdnsPublisher,
+    C: IgdPortMapper,
+    E: ObservedAddressEcho + ReachabilityProbe + Sync,
+    R: ReachabilityMemory,
+{
+    let signal_published = |published: Option<tokio::sync::oneshot::Sender<()>>| {
+        if let Some(published) = published {
+            let _ = published.send(());
+        }
+    };
+    let (base, mapping) = match (base, mapping) {
+        (Ok(base), Some(mapping)) => (base, mapping),
+        (base, _) => {
+            refresh_local_candidates_with(
+                shared,
+                candidate_publication,
+                CandidatePublicationMode::Settle,
+                mdns_advertise,
+                transport_pubkey,
+                mdns,
+                updates,
+                consecutive_failures,
+                || base,
+            );
+            signal_published(published);
+            return;
+        }
+    };
+    // Nothing has been published yet, so the first publication goes out
+    // without settling. If the refresh that follows then finds a mapped
+    // public candidate, publish it at once too rather than after another
+    // settle interval, so startup advertises the mapping as soon as it exists.
+    let first_publication = candidate_publication.last_published.is_none();
+    let with_mapped = |candidate: Option<PublicCandidate>| {
+        let mut candidates = base.clone();
+        candidates.public_candidates.extend(candidate);
+        candidates
+    };
+    let mapped_before = mapping.candidate();
+    let before_refresh = with_mapped(mapped_before.clone());
+    refresh_local_candidates_with(
+        shared,
+        candidate_publication,
+        CandidatePublicationMode::Settle,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        updates,
+        consecutive_failures,
+        || Ok(before_refresh),
+    );
+    signal_published(published);
+
+    let update = mapping
+        .refresh(Instant::now(), &mapping_lan_ips(&base))
+        .await;
+    shared
+        .health
+        .set_wan_port_mapping(mapping.state().clone(), mapping.reachability());
+    let mapped_after = mapping.candidate();
+    if mapped_after == mapped_before {
+        return;
+    }
+    let mode = if update.withdraw_immediately || first_publication {
+        CandidatePublicationMode::Immediate
+    } else {
+        CandidatePublicationMode::Settle
+    };
+    let after_refresh = with_mapped(mapped_after);
+    refresh_local_candidates_with(
+        shared,
+        candidate_publication,
+        mode,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        updates,
+        consecutive_failures,
+        || Ok(after_refresh),
+    );
+}
+
+fn mapping_lan_ips(candidates: &CandidateSet) -> Vec<IpAddr> {
+    // A stable first IPv4 (for example, a tailnet address) can hide a newly
+    // available Wi-Fi interface, so discovery backoff uses the entire LAN set.
+    candidates
+        .lan_candidates
+        .iter()
+        .filter_map(|candidate| candidate.addr.parse::<SocketAddr>().ok())
+        .map(|address| address.ip())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_local_candidates_with<M, F>(
+    shared: &Shared,
+    candidate_publication: &mut CandidatePublicationState,
+    mode: CandidatePublicationMode,
+    mdns_advertise: bool,
+    transport_pubkey: PublicKey,
+    mdns: &mut M,
+    updates: &watch::Sender<CandidateSet>,
+    consecutive_failures: &mut usize,
+    enumerate: F,
+) where
+    M: MdnsPublisher,
+    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
+{
+    let previously_had_no_candidates = candidate_publication
+        .pending
+        .as_ref()
+        .or(candidate_publication.last_published.as_ref())
+        .is_some_and(configured_listener_has_no_candidates);
+    match publish_changed_local_candidates(
+        candidate_publication,
+        mode,
+        mdns_advertise,
+        transport_pubkey,
+        mdns,
+        enumerate,
+    ) {
+        Ok(Some(candidates)) => {
+            update_candidate_publication_health(shared, &candidates, previously_had_no_candidates);
+            *consecutive_failures = 0;
+            let _ = updates.send(candidates);
+        }
+        Ok(None) => {
+            if let Some(published) = &candidate_publication.last_published {
+                updates.send_if_modified(|snapshot| {
+                    snapshot.inventory_lan_addrs = published.inventory_lan_addrs.clone();
+                    // The advertised endpoints are unchanged; do not wake cloud publication.
+                    false
+                });
+            }
+            if let Some(candidates) = candidate_publication
+                .pending
+                .as_ref()
+                .or(candidate_publication.last_published.as_ref())
+            {
+                update_candidate_publication_health(
+                    shared,
+                    candidates,
+                    previously_had_no_candidates,
+                );
+            }
+            *consecutive_failures = 0;
+        }
+        Err(error) => {
+            *consecutive_failures = consecutive_failures.saturating_add(1);
+            tracing::warn!(target: "rdv-control", "could not enumerate local interfaces for candidate publication: {error}");
+            if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
+                shared
+                    .health
+                    .set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
+                if *consecutive_failures == CANDIDATE_ENUMERATION_FAILURE_BOUND {
+                    tracing::error!(target: "rdv-control",
+                        "local candidate enumeration reached the failure bound after {} consecutive failures; candidate publication health is being escalated",
+                        CANDIDATE_ENUMERATION_FAILURE_BOUND
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn configured_listener_has_no_candidates(candidates: &CandidateSet) -> bool {
+    candidates.listen_port != 0
+        && candidates.lan_candidates.is_empty()
+        && candidates.public_candidates.is_empty()
+}
+
+fn candidate_publication_health(candidates: &CandidateSet) -> CandidatePublicationHealth {
+    if configured_listener_has_no_candidates(candidates) {
+        CandidatePublicationHealth::NoCandidates
+    } else {
+        CandidatePublicationHealth::Healthy
+    }
+}
+
+fn update_candidate_publication_health(
+    shared: &Shared,
+    candidates: &CandidateSet,
+    previously_had_no_candidates: bool,
+) {
+    if configured_listener_has_no_candidates(candidates) && !previously_had_no_candidates {
+        tracing::warn!(target: "rdv-control", "configured listener has no usable candidates to advertise");
+    }
+    shared
+        .health
+        .set_candidate_publication(candidate_publication_health(candidates));
+}
+
+fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
+    let mut addrs: Vec<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.addr.as_str())
+        .collect();
+    addrs.sort_unstable();
+    addrs
+}
+
+fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
+    let mut addrs: Vec<&str> = candidates
+        .iter()
+        .map(|candidate| candidate.addr.as_str())
+        .collect();
+    addrs.sort_unstable();
+    addrs
+}
+
+/// Enumerates this machine's interfaces once, publishes their private subnets to
+/// the dialer, and builds the candidate set. Synchronous: callers run it on the
+/// blocking pool through `enumerate_local_candidates_with`.
+fn local_candidate_advertisement(
+    listen_addr: Option<&str>,
+    listener_families: ListenerFamilies,
+) -> Result<CandidateSet, CandidateEnumerationError> {
+    // Outbound LAN policy needs every interface even when the listener is
+    // concrete or disabled. Publishing prefixes never advertises extra endpoints.
+    let table = match enumerate_interface_table() {
+        Ok(table) => table,
+        Err(error) => {
+            own_private_subnets().send_replace(Vec::new());
+            return Err(error);
+        }
+    };
+    publish_private_subnets(own_private_subnets(), &table);
+    // Keep the route-table preference separate from the existing advertisement
+    // ranking hint so this display change cannot reorder cloud or mDNS data.
+    let default_interface = default_route::interface_name(&table.interfaces);
+    local_candidate_advertisement_from_table(
+        listen_addr,
+        listener_families,
+        table,
+        default_interface.as_deref(),
+    )
+}
+
+fn local_candidate_advertisement_from_table(
+    listen_addr: Option<&str>,
+    listener_families: ListenerFamilies,
+    table: InterfaceTable,
+    default_interface: Option<&str>,
+) -> Result<CandidateSet, CandidateEnumerationError> {
+    let mut candidates =
+        candidate_advertisement_from_listen_addr(listen_addr, || Ok(table.clone()))?;
+    retain_listener_families(&mut candidates, listener_families);
+    cache_inventory_lan_addrs(&mut candidates, default_interface, &table.interfaces);
+    Ok(candidates)
+}
+
+fn cache_inventory_lan_addrs(
+    candidates: &mut CandidateSet,
+    default_interface: Option<&str>,
+    interfaces: &[InterfaceRecord],
+) {
+    candidates.inventory_lan_addrs = prioritize_default_route_addresses(
+        candidates.lan_addrs(),
+        default_interface.unwrap_or_default(),
+        interfaces,
+    );
+}
+
+/// QR hints use the same interface and endpoint filters as rendezvous LAN
+/// publication, but are transient IPv4 dial hints rather than saved addresses.
+pub(crate) fn qr_lan_hints(
+    listen_addr: Option<&str>,
+) -> Result<Vec<std::net::SocketAddrV4>, String> {
+    let candidates =
+        candidate_advertisement_from_listen_addr(listen_addr, enumerate_interface_table)
+            .map_err(|e| e.to_string())?;
+    Ok(candidates
+        .lan_candidates
+        .iter()
+        .filter_map(|candidate| candidate.addr.parse().ok())
+        .take(4)
+        .collect())
+}
+
+fn publish_private_subnets(updates: &watch::Sender<Vec<PrivateSubnet>>, table: &InterfaceTable) {
+    updates.send_replace(private_subnets_from_interface_table(table));
+}
+
+fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSubnet> {
+    let mut subnets = Vec::new();
+    for interface in &table.interfaces {
+        for subnet in &interface.ipv4_subnets {
+            if subnet.address.is_private() {
+                let prefix = subnet.prefix_len();
+                // A non-contiguous mask cannot describe a CIDR subnet.
+                if u32::from(subnet.netmask)
+                    != u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0)
+                {
+                    continue;
+                }
+                if let Ok(subnet) = PrivateSubnet::new(IpAddr::V4(subnet.address), prefix) {
+                    if !subnets.contains(&subnet) {
+                        subnets.push(subnet);
+                    }
+                }
+            }
+        }
+        for subnet in &interface.ipv6_subnets {
+            if matches!(subnet.network, IpAddr::V6(ip) if ip.segments()[0] & 0xfe00 == 0xfc00)
+                && !subnets.contains(subnet)
+            {
+                subnets.push(subnet.clone());
+            }
+        }
+    }
+    subnets
+}
+
+async fn enumerate_local_candidates_with<F>(
+    enumerate: F,
+) -> Result<CandidateSet, CandidateEnumerationError>
+where
+    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError> + Send + 'static,
+{
+    blocking_control_unit(enumerate)
+        .await
+        .map_err(|error| CandidateEnumerationError::Other(error.to_string()))?
+}
+
+/// Families accepted by the bound socket, rather than inferred from OS defaults.
+#[derive(Clone, Copy, Default)]
+pub struct ListenerFamilies {
+    ipv4: bool,
+    ipv6: bool,
+}
+
+impl ListenerFamilies {
+    pub fn from_listener(listener: &tokio::net::TcpListener) -> std::io::Result<Self> {
+        let address = listener.local_addr()?;
+        Ok(Self {
+            ipv4: address.is_ipv4()
+                || (address.ip().is_unspecified()
+                    && !socket2::SockRef::from(listener).only_v6()?),
+            ipv6: address.is_ipv6(),
+        })
+    }
+
+    fn accepts(self, address: &str) -> bool {
+        address.parse::<SocketAddr>().is_ok_and(|address| {
+            if address.is_ipv4() {
+                self.ipv4
+            } else {
+                self.ipv6
+            }
+        })
+    }
+}
+
+fn retain_listener_families(candidates: &mut CandidateSet, families: ListenerFamilies) {
+    candidates
+        .lan_candidates
+        .retain(|c| families.accepts(&c.addr));
+    candidates
+        .public_candidates
+        .retain(|c| families.accepts(&c.addr));
+}
+
+/// Request dual-stack explicitly; if the OS refuses, advertise only what the
+/// resulting socket accepts. Concrete IPv6 binds remain IPv6-only.
+pub async fn bind_candidate_listener(address: &str) -> std::io::Result<tokio::net::TcpListener> {
+    let address: SocketAddr = address
+        .parse()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    if address.is_ipv6() {
+        if let Err(error) = socket.set_only_v6(!address.ip().is_unspecified()) {
+            tracing::warn!(target: "rdv-control", "could not set listener IPv6-only policy: {error}");
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    tokio::net::TcpListener::from_std(socket.into())
+}
+
+fn candidate_advertisement_from_listen_addr<F>(
+    listen_addr: Option<&str>,
+    enumerate: F,
+) -> Result<CandidateSet, CandidateEnumerationError>
+where
+    F: FnOnce() -> Result<InterfaceTable, CandidateEnumerationError>,
+{
+    let Some(addr) = listen_addr else {
+        return Ok(CandidateSet::empty());
+    };
+    let Ok(socket) = addr.parse::<SocketAddr>() else {
+        return Ok(CandidateSet::empty());
+    };
+    if socket.port() == 0 {
+        // An ephemeral port cannot be dialled across a restart, so it has no
+        // stable endpoint to advertise.
+        return Ok(CandidateSet::empty());
+    }
+
+    if !socket.ip().is_unspecified() && socket.is_ipv4() {
+        let (lan, public) = candidates_for_ip(socket.ip(), socket.port(), false);
+        return Ok(CandidateSet {
+            listen_port: socket.port(),
+            lan_candidates: lan,
+            public_candidates: public,
+            inventory_lan_addrs: Vec::new(),
+        });
+    }
+
+    match enumerate() {
+        Ok(table) => {
+            let (port, lan, public) = candidates_from_interface_table(socket.port(), &table);
+            let mut candidates = CandidateSet {
+                listen_port: port,
+                lan_candidates: lan,
+                public_candidates: public,
+                inventory_lan_addrs: Vec::new(),
+            };
+            // An IPv4 wildcard is never dual-stack. IPv6 wildcards request
+            // dual-stack at bind time; the live option is checked separately.
+            retain_listener_families(
+                &mut candidates,
+                ListenerFamilies {
+                    ipv4: true,
+                    ipv6: socket.is_ipv6(),
+                },
+            );
+            if !socket.ip().is_unspecified() {
+                // A configured IPv6 address still needs authoritative privacy
+                // flags. Explicit configuration cannot make unknown status stable.
+                let bound = socket.to_string();
+                candidates.lan_candidates.retain(|c| c.addr == bound);
+                candidates.public_candidates.retain(|c| c.addr == bound);
+            }
+            Ok(candidates)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationError> {
+    #[cfg(test)]
+    assert!(
+        !INTERFACE_ENUMERATION_FORBIDDEN.get(),
+        "device inventory must not enumerate interfaces on the request thread"
+    );
+    let interfaces = default_net::get_interfaces();
+    interface_table_with_optional_default(
+        interfaces,
+        default_net::get_default_interface().map(|i| i.name),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERFACE_ENUMERATION_FORBIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn prioritize_default_route_addresses(
+    addresses: Vec<String>,
+    default_interface: &str,
+    interfaces: &[InterfaceRecord],
+) -> Vec<String> {
+    if default_interface.is_empty() {
+        return addresses;
+    }
+    let Some(default_addresses) = interfaces
+        .iter()
+        .find(|interface| interface.name == default_interface)
+        .map(|interface| interface.addresses.iter().copied().collect::<HashSet<_>>())
+    else {
+        return addresses;
+    };
+    if default_addresses.is_empty() {
+        return addresses;
+    }
+
+    let mut preferred = Vec::new();
+    let mut remaining = Vec::new();
+    for address in addresses {
+        if address
+            .parse::<SocketAddr>()
+            .is_ok_and(|socket_addr| default_addresses.contains(&socket_addr.ip()))
+        {
+            preferred.push(address);
+        } else {
+            remaining.push(address);
+        }
+    }
+    preferred.extend(remaining);
+    preferred
+}
+
+fn interface_table_with_optional_default(
+    interfaces: Vec<default_net::Interface>,
+    default_interface: Result<String, String>,
+) -> Result<InterfaceTable, CandidateEnumerationError> {
+    // A route to an unrelated public IPv4 address is only a ranking hint.
+    // LAN-only hosts and gateway subnet matching still need the full table.
+    let flags = ipv6_address_flags_by_interface(&interfaces);
+    Ok(InterfaceTable {
+        default_interface: default_interface.unwrap_or_default(),
+        interfaces: interface_records(interfaces, flags),
+    })
+}
+
+/// Unknown per-address flags are not evidence of stability. Withhold IPv6
+/// when the flag source is unavailable, leaving IPv4 and relay usable.
+fn interface_records(
+    interfaces: Vec<default_net::Interface>,
+    address_flags: Result<Ipv6AddressFlagsByInterface, String>,
+) -> Vec<InterfaceRecord> {
+    let (address_flags, flags_unreadable) = match address_flags {
+        Ok(flags) => (flags, false),
+        Err(error) => {
+            warn_ipv6_flags_unavailable(&error);
+            (Ipv6AddressFlagsByInterface::default(), true)
+        }
+    };
+    interfaces
+        .into_iter()
+        .map(|interface| {
+            let name = interface.name;
+            let index = interface.index;
+            let ipv4_subnets = interface
+                .ipv4
+                .iter()
+                .map(|network| Ipv4Subnet {
+                    address: network.addr,
+                    netmask: network.netmask,
+                })
+                .collect();
+            let ipv6_addresses: Vec<IpAddr> = interface
+                .ipv6
+                .iter()
+                .map(|network| IpAddr::V6(network.addr))
+                .collect();
+            let ipv6_subnets = interface
+                .ipv6
+                .iter()
+                .filter_map(|network| {
+                    PrivateSubnet::new(IpAddr::V6(network.addr), network.prefix_len).ok()
+                })
+                .collect();
+            let addresses = interface
+                .ipv4
+                .into_iter()
+                .map(|network| IpAddr::V4(network.addr))
+                .chain(ipv6_addresses.iter().copied())
+                .collect();
+            let mut temporary_addresses = if flags_unreadable {
+                ipv6_addresses.into_iter().collect()
+            } else {
+                address_flags
+                    .temporary
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if let Some(observed) = &address_flags.observed {
+                // The interface and flag snapshots can race an address change.
+                // An address missing from the flag snapshot has unknown status.
+                temporary_addresses.extend(interface.ipv6.iter().filter_map(|network| {
+                    let ip = IpAddr::V6(network.addr);
+                    (!observed
+                        .get(&name)
+                        .is_some_and(|addresses| addresses.contains(&ip)))
+                    .then(|| {
+                        warn_ipv6_flags_unavailable("address absent from the native flag snapshot");
+                        ip
+                    })
+                }));
+            }
+            InterfaceRecord {
+                deprecated_addresses: address_flags
+                    .deprecated
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default(),
+                temporary_addresses,
+                name,
+                index,
+                addresses,
+                ipv4_subnets,
+                ipv6_subnets,
+            }
+        })
+        .collect()
+}
+
+fn warn_ipv6_flags_unavailable(error: &str) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(target: "rdv-control",
+            "could not read IPv6 address flags; withholding unclassified IPv6 addresses from candidate publication until the read succeeds: {error}"
+        );
+    }
+}
+
+/// Privacy and deprecation belong to individual IPv6 addresses, not the
+/// interface flags returned by `getifaddrs`.
+#[derive(Default)]
+struct Ipv6AddressFlagsByInterface {
+    deprecated: HashMap<String, HashSet<IpAddr>>,
+    temporary: HashMap<String, HashSet<IpAddr>>,
+    observed: Option<HashMap<String, HashSet<IpAddr>>>,
+}
+
+/// A command for a fixed system binary, by absolute path, with the module's
+/// supervisor launch nonce removed from its environment. The nonce is a bearer
+/// credential: any process holding it can open a daemon connection as
+/// `reserved:callosum`, so nothing callosum spawns may inherit it, even a
+/// system tool that would never use it. The descriptor variable goes too: once
+/// the nonce has been read the pipe it names is closed, so a child would only
+/// inherit a dangling number. Only macOS code spawns tools today; the test gate
+/// keeps the helper and its test compiling on every platform.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(absolute_path);
+    command.env_remove("SUBC_LAUNCH_NONCE");
+    command.env_remove("SUBC_LAUNCH_NONCE_FD");
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn ipv6_address_flags_by_interface(
+    _interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    let output = system_tool_command("/sbin/ifconfig")
+        .arg("-a")
+        .output()
+        .map_err(|error| format!("run /sbin/ifconfig: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("/sbin/ifconfig exited with {}", output.status));
+    }
+    let output = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("decode /sbin/ifconfig output: {error}"))?;
+    Ok(parse_ipv6_address_flags_by_interface(output))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInterface {
+    let mut address_flags = Ipv6AddressFlagsByInterface::default();
+    let mut current_interface = None;
+    for line in output.lines() {
+        if !line.chars().next().is_some_and(char::is_whitespace) {
+            current_interface = line
+                .split_once(':')
+                .map(|(interface, _)| interface.to_string());
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("inet6") {
+            continue;
+        }
+        let Some(raw_address) = fields.next() else {
+            continue;
+        };
+        let flags: HashSet<_> = fields.collect();
+        if !flags.contains("deprecated") && !flags.contains("temporary") {
+            continue;
+        }
+        let Some(interface) = current_interface.as_ref() else {
+            continue;
+        };
+        let Ok(address) = raw_address.split('%').next().unwrap_or(raw_address).parse() else {
+            continue;
+        };
+        let address = IpAddr::V6(address);
+        if flags.contains("deprecated") {
+            address_flags
+                .deprecated
+                .entry(interface.clone())
+                .or_default()
+                .insert(address);
+        }
+        if flags.contains("temporary") {
+            address_flags
+                .temporary
+                .entry(interface.clone())
+                .or_default()
+                .insert(address);
+        }
+    }
+    address_flags
+}
+
+#[cfg(windows)]
+fn ipv6_address_flags_by_interface(
+    _interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    // Windows exposes IPv6 privacy origin and deprecation lifetime through
+    // the IP Helper API. That reader is deferred until it can be executed on
+    // a Windows test runner. Without those flags rotating privacy addresses
+    // cannot be distinguished from stable dial targets, so withhold IPv6
+    // rather than guess; IPv4 and relay remain usable.
+    Err("Windows IPv6 address flags are unavailable".into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_ipv6_flags(flags: u32, preferred_lifetime: Option<u32>) -> (bool, bool) {
+    // Linux IFA_F_TEMPORARY aliases IFA_F_SECONDARY, but the reader calls
+    // this classifier only for IPv6. A zero preferred lifetime is deprecated
+    // even if the kernel has not yet updated IFA_F_DEPRECATED.
+    const TEMPORARY: u32 = 0x01;
+    const DEPRECATED: u32 = 0x20;
+    (
+        flags & TEMPORARY != 0,
+        flags & DEPRECATED != 0 || preferred_lifetime == Some(0),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn ipv6_address_flags_by_interface(
+    interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    read_linux_ipv6_flags(interfaces).map_err(|error| format!("read rtnetlink IPv6 flags: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_ipv6_flags(
+    interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    use netlink_packet_core::{
+        NetlinkMessage, NetlinkPayload, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
+    };
+    use netlink_packet_route::{address::nlas::Nla, AddressMessage, RtnlMessage, AF_INET6};
+    use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr as NetlinkAddr};
+
+    let mut socket = Socket::new(NETLINK_ROUTE).map_err(|e| e.to_string())?;
+    socket.bind_auto().map_err(|e| e.to_string())?;
+    socket
+        .connect(&NetlinkAddr::new(0, 0))
+        .map_err(|e| e.to_string())?;
+    socket2::SockRef::from(&socket)
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(|e| e.to_string())?;
+    let mut address = AddressMessage::default();
+    address.header.family = AF_INET6 as u8;
+    let mut request = NetlinkMessage::from(RtnlMessage::GetAddress(address));
+    request.header.flags = NLM_F_REQUEST | NLM_F_DUMP;
+    request.header.sequence_number = 1;
+    request.finalize();
+    let mut bytes = vec![0; request.buffer_len()];
+    request.serialize(&mut bytes);
+    if socket.send(&bytes, 0).map_err(|e| e.to_string())? != bytes.len() {
+        return Err("short netlink request".into());
+    }
+    let names: HashMap<_, _> = interfaces
+        .iter()
+        .map(|i| (i.index, i.name.as_str()))
+        .collect();
+    let mut result = Ipv6AddressFlagsByInterface {
+        observed: Some(HashMap::new()),
+        ..Default::default()
+    };
+    // Bound both receive time and total work. A truncated, interrupted or
+    // incomplete dump must not be mistaken for an authoritative empty set.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut buffer = vec![0; 64 * 1024];
+    for _ in 0..1024 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let (length, sender) = socket
+            .recv_from(&mut &mut buffer[..], 0)
+            .map_err(|e| e.to_string())?;
+        if sender.port_number() != 0 || length == 0 || length >= buffer.len() {
+            return Err("invalid or truncated netlink datagram".into());
+        }
+        let mut offset = 0;
+        while offset < length {
+            let message = NetlinkMessage::<RtnlMessage>::deserialize(&buffer[offset..length])
+                .map_err(|e| e.to_string())?;
+            let size = message.header.length as usize;
+            if size < 16
+                || size > length - offset
+                || message.header.sequence_number != 1
+                || message.header.flags & NLM_F_DUMP_INTR != 0
+            {
+                return Err("invalid or interrupted netlink dump".into());
+            }
+            offset += (size + 3) & !3;
+            match message.payload {
+                NetlinkPayload::Done(done) => {
+                    if done.code != 0 {
+                        return Err(format!("netlink dump error: {}", done.code));
+                    }
+                    return Ok(result);
+                }
+                NetlinkPayload::Error(error) => return Err(format!("netlink error: {error:?}")),
+                NetlinkPayload::InnerMessage(RtnlMessage::NewAddress(address)) => {
+                    if address.header.family != AF_INET6 as u8 {
+                        continue;
+                    }
+                    let Some(name) = names.get(&address.header.index) else {
+                        continue;
+                    };
+                    let mut flags = u32::from(address.header.flags);
+                    let mut preferred = None;
+                    let mut ip = None;
+                    for nla in address.nlas {
+                        match nla {
+                            Nla::Address(bytes) => {
+                                let octets: [u8; 16] =
+                                    bytes.try_into().map_err(|_| "invalid IPv6 address")?;
+                                ip = Some(IpAddr::V6(octets.into()));
+                            }
+                            Nla::Flags(value) => flags = value,
+                            Nla::CacheInfo(bytes) => {
+                                let bytes: [u8; 16] =
+                                    bytes.try_into().map_err(|_| "invalid IPv6 cache info")?;
+                                preferred =
+                                    Some(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let ip = ip.ok_or("missing IPv6 address")?;
+                    let (temporary, deprecated) = classify_linux_ipv6_flags(flags, preferred);
+                    result
+                        .observed
+                        .as_mut()
+                        .unwrap()
+                        .entry((*name).into())
+                        .or_default()
+                        .insert(ip);
+                    if temporary {
+                        result
+                            .temporary
+                            .entry((*name).into())
+                            .or_default()
+                            .insert(ip);
+                    }
+                    if deprecated {
+                        result
+                            .deprecated
+                            .entry((*name).into())
+                            .or_default()
+                            .insert(ip);
+                    }
+                }
+                _ => return Err("unexpected netlink dump message".into()),
+            }
+        }
+    }
+    Err("incomplete netlink address dump".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn ipv6_address_flags_by_interface(
+    _interfaces: &[default_net::Interface],
+) -> Result<Ipv6AddressFlagsByInterface, String> {
+    Err("IPv6 address flags are unsupported on this operating system".into())
+}
+
+pub(crate) async fn bound_interface_for_gateway(
+    gateway: Ipv4Addr,
+) -> Result<BoundInterface, String> {
+    blocking_control_unit(move || {
+        let table = enumerate_interface_table().map_err(|error| error.to_string())?;
+        table
+            .interfaces
+            .iter()
+            .find_map(|interface| {
+                interface
+                    .ipv4_subnets
+                    .iter()
+                    .copied()
+                    .find(|subnet| subnet.contains(gateway))
+                    .map(|subnet| BoundInterface {
+                        name: interface.name.clone(),
+                        index: interface.index,
+                        gateway_ip: gateway,
+                        subnet: subnet.network(),
+                        prefix_len: subnet.prefix_len(),
+                    })
+            })
+            .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn candidates_from_interface_table(
+    port: u16,
+    table: &InterfaceTable,
+) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>) {
+    let tailnet_interfaces: HashSet<&str> = table
+        .interfaces
+        .iter()
+        .filter(|interface| interface.addresses.iter().copied().any(is_tailnet_address))
+        .map(|interface| interface.name.as_str())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut lan = Vec::new();
+    let mut public = Vec::new();
+
+    // The control WebSocket's local address is not retained at this point, so
+    // using it as a first-choice signal would require invasive connection-state
+    // plumbing. Prefer the operating system's deprecation flag, then its known
+    // default-route interface, before deterministic address order.
+    //
+    // Enumerate every interface. The default route ranks candidates but must not
+    // admit them exclusively: a peer only dials LAN candidates on its own subnet,
+    // and a non-default bridge can be that peer's only reachable link.
+    for interface in &table.interfaces {
+        let is_default_route = interface.name == table.default_interface;
+        for &ip in &interface.addresses {
+            // A bridge interface can hold its subnet's network address (all
+            // host bits 0) or broadcast address (all host bits 1), and no peer
+            // can dial either. Decide that from the interface's own netmask,
+            // not from the address's last octet. /31 and /32 subnets have no
+            // network or broadcast address (RFC 3021), so they are kept.
+            if let IpAddr::V4(address) = ip {
+                if interface
+                    .ipv4_subnets
+                    .iter()
+                    .any(|subnet| subnet.address == address && subnet.is_network_or_broadcast())
+                {
+                    continue;
+                }
+            }
+            // RFC 4941 privacy addresses rotate by design, so they cannot remain
+            // dependable inbound dial candidates for either cloud discovery or mDNS.
+            if interface.temporary_addresses.contains(&ip) || !seen.insert(ip) {
+                continue;
+            }
+            let is_tailnet_interface = tailnet_interfaces.contains(interface.name.as_str());
+            let (address_lan, address_public) = candidates_for_ip(ip, port, is_tailnet_interface);
+            let is_deprecated = interface.deprecated_addresses.contains(&ip);
+            lan.extend(
+                address_lan
+                    .into_iter()
+                    .map(|candidate| (candidate, is_deprecated, is_default_route)),
+            );
+            public.extend(
+                address_public
+                    .into_iter()
+                    .map(|candidate| (candidate, is_deprecated, is_default_route)),
+            );
+        }
+    }
+
+    lan.sort_by(|left, right| {
+        (left.1, !left.2, left.0.addr.as_str()).cmp(&(right.1, !right.2, right.0.addr.as_str()))
+    });
+    public.sort_by(|left, right| {
+        (left.1, !left.2, left.0.addr.as_str()).cmp(&(right.1, !right.2, right.0.addr.as_str()))
+    });
+
+    (
+        port,
+        lan.into_iter().map(|(candidate, _, _)| candidate).collect(),
+        public
+            .into_iter()
+            .map(|(candidate, _, _)| candidate)
+            .collect(),
+    )
+}
+
+fn candidates_for_ip(
+    ip: IpAddr,
+    port: u16,
+    is_tailnet_interface: bool,
+) -> (Vec<LanCandidate>, Vec<PublicCandidate>) {
+    let addr = SocketAddr::new(ip, port).to_string();
+    // A tailnet CGNAT address goes out as `lan` (rdv-wire.md section 6.5.1):
+    // the rendezvous accepts 100.64.0.0/10 there and refuses it as `public`.
+    let lan = if (is_lan_advertisable(ip) || (is_tailnet_interface && is_carrier_grade_nat(ip)))
+        && !is_link_local(ip)
+    {
+        vec![LanCandidate { addr: addr.clone() }]
+    } else {
+        Vec::new()
+    };
+    let public = if is_global_unicast(ip) {
+        vec![PublicCandidate { addr }]
+    } else {
+        Vec::new()
+    };
+    (lan, public)
+}
+
+fn is_carrier_grade_nat(ip: IpAddr) -> bool {
+    const CGNAT_NETWORK: u32 = (100 << 24) | (64 << 16);
+    const CGNAT_MASK: u32 = 0xffc0_0000;
+
+    matches!(ip, IpAddr::V4(v4) if u32::from(v4) & CGNAT_MASK == CGNAT_NETWORK)
+}
+
+fn is_tailnet_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => false,
+        IpAddr::V6(v6) => v6.octets()[..TAILNET_ULA_PREFIX.len()] == TAILNET_ULA_PREFIX,
+    }
+}
+
+// Link-local addresses of either family are never advertised. An IPv4
+// 169.254/16 address is self-assigned when DHCP failed, so nothing else on the
+// segment can be assumed to share it; a peer that also self-assigned would pass
+// its own-subnet filter and dial a dead address. IPv6 fe80:: needs a scope id
+// the wire cannot carry. `is_lan_advertisable` still classifies both as LAN so
+// the exclusion stays explicit here rather than hidden in the predicate.
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    }
+}
+
+fn is_lan_advertisable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_unspecified() && (v4.is_private() || v4.is_link_local()),
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified() && (v6.is_unicast_link_local() || v6.is_unique_local())
+        }
+    }
+}
+
+impl CandidateAdvertisement for CandidateSet {
+    fn advertisement(&self) -> (u16, &[LanCandidate], &[PublicCandidate]) {
+        (
+            self.listen_port,
+            &self.lan_candidates,
+            &self.public_candidates,
+        )
+    }
+}
