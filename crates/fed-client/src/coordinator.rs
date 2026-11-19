@@ -147,8 +147,9 @@ async fn feature_stability<S: ClientStore>(
 /// the coordinator, await [`Self::shutdown`] before opening the next one.
 /// Dropping it signals the same stop without waiting for any work to finish.
 pub struct ClientCoordinator<S> {
-    store: Arc<S>,
+    pub(crate) store: Arc<S>,
     pub(crate) work: Arc<Work>,
+    pub(crate) pairing: Arc<crate::remote_pairing::ActivePairing>,
     lanes: Mutex<HashMap<String, Arc<PeerLane>>>,
     catalog_history: CatalogHistory,
 }
@@ -186,6 +187,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         Self {
             store,
             work: Arc::default(),
+            pairing: Arc::default(),
             lanes: Mutex::default(),
             catalog_history: Mutex::default(),
         }

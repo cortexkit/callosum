@@ -15,7 +15,7 @@ use futures_util::SinkExt;
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::Notify};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
-fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
+pub(super) fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
     let a = DeviceKeypair::generate().unwrap();
     loop {
         let b = DeviceKeypair::generate().unwrap();
@@ -161,7 +161,7 @@ async fn leaf_dial_higher_key_cannot_open_ordinary_relay() {
 
 const PIPE_ID: &str = "01JTESTREAYZPJPE0000000000";
 
-fn ticket(listener: &TcpListener, peer: PublicKey) -> RelayGrantTicket {
+pub(super) fn ticket(listener: &TcpListener, peer: PublicKey) -> RelayGrantTicket {
     let address = listener.local_addr().unwrap();
     RelayGrantTicket::received_now(
         "test-account".into(),
@@ -200,7 +200,7 @@ impl TargetRelayPairing for Ceremony {
     }
 }
 
-async fn accept_pipe(
+pub(super) async fn accept_pipe(
     listener: &TcpListener,
 ) -> WsCarrier<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
     let (tcp, _) = listener.accept().await.unwrap();

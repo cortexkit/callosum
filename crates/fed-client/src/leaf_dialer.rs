@@ -265,6 +265,12 @@ pub trait TargetRelayPairing: Send + Sync {
     /// loaded from a different engine or recover from uncertain state.
     fn current_attempt(&self, peer: PublicKey) -> Option<u64>;
 
+    /// Confirm that the nonblocking lookup still names the durable pending start.
+    /// A backend read error must decline. No store work may run on the relay reader.
+    async fn admit_attempt(&self, peer: PublicKey, attempt: u64) -> bool {
+        self.current_attempt(peer) == Some(attempt)
+    }
+
     /// Run the rest of the pairing ceremony on the pipe opened by the target
     /// computer. This transport does not exchange ordinary hello.
     /// Before sending pairing secrets, verify the target's first encrypted
@@ -326,6 +332,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             open_relay_pipe(identity.as_ref(), signer.as_ref(), peer, &ticket, |_| {})
                 .await
                 .map_err(LeafSessionError::Relay)?;
+        let mut hold = None;
         let noise = timeout(HANDSHAKE_TIMEOUT, async {
             let msg1 = read_handshake_record::<96>(&mut carrier)
                 .await
@@ -341,6 +348,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
             {
                 return Ok(None);
             }
+            let Ok(permit) = self.pairing.side_b_hold.try_acquire() else {
+                return Ok(None);
+            };
+            hold = Some(permit);
             let noise = handshake
                 .finish()
                 .map_err(map_relay_noise_error)?
@@ -356,6 +367,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             return Ok(false);
         };
         pairing.accept(attempt, carrier, noise).await;
+        drop(hold);
         Ok(true)
     }
 
@@ -369,6 +381,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             self.store_call(move |store| store.is_tombstoned(peer))
                 .await,
             Ok(false)
-        ) && pairing.current_attempt(peer) == Some(attempt)
+        ) && pairing.admit_attempt(peer, attempt).await
+            && pairing.current_attempt(peer) == Some(attempt)
     }
 }

@@ -74,14 +74,7 @@ pub async fn connect_direct_candidate(
     address: &str,
     admitted: impl Future<Output = bool>,
 ) -> Result<(TcpStream, NoiseSession), DialError> {
-    if !admitted.await {
-        return Err(DialError::NotAdmitted);
-    }
-    let mut stream = timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(address))
-        .await
-        .map_err(|_| DialError::DirectTimeout)?
-        .map_err(DialError::Connect)?;
-    let _ = stream.set_nodelay(true);
+    let mut stream = connect_direct_socket(address, admitted).await?;
     let noise = timeout(
         DIRECT_CANDIDATE_BUDGET,
         initiate(&mut stream, identity, peer),
@@ -90,6 +83,21 @@ pub async fn connect_direct_candidate(
     .map_err(|_| DialError::DirectTimeout)?
     .map_err(DialError::Noise)?;
     Ok((stream, noise))
+}
+
+pub(crate) async fn connect_direct_socket(
+    address: &str,
+    admitted: impl Future<Output = bool>,
+) -> Result<TcpStream, DialError> {
+    if !admitted.await {
+        return Err(DialError::NotAdmitted);
+    }
+    let stream = timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(address))
+        .await
+        .map_err(|_| DialError::DirectTimeout)?
+        .map_err(DialError::Connect)?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 /// Acquire an outbound relay grant only while admission is current. Admission is

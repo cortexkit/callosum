@@ -35,6 +35,8 @@ use tokio::{
 
 #[path = "dial/ordinary.rs"]
 mod dial_ordinary;
+#[path = "remote_pairing/device.rs"]
+mod remote_pairing_device;
 #[path = "control/scripted_cloud.rs"]
 mod scripted_cloud;
 
@@ -58,6 +60,7 @@ struct State {
     registry_commits: usize,
     tombstones: HashSet<PublicKey>,
     tombstone_lookup_failed: bool,
+    pairing: Option<cortexkit_fed_client::remote_pairing::PairingRecord>,
 }
 
 struct CommitPause {
@@ -70,6 +73,8 @@ struct MemoryStore {
     state: Mutex<State>,
     next_settlement_pause: Mutex<Option<CommitPause>>,
     next_intent_pause: Mutex<Option<CommitPause>>,
+    next_pair_consume_pause: Mutex<Option<CommitPause>>,
+    next_pair_commit_pause: Mutex<Option<CommitPause>>,
 }
 
 impl MemoryStore {
@@ -79,6 +84,8 @@ impl MemoryStore {
             state: Mutex::default(),
             next_settlement_pause: Mutex::default(),
             next_intent_pause: Mutex::default(),
+            next_pair_consume_pause: Mutex::default(),
+            next_pair_commit_pause: Mutex::default(),
         })
     }
 

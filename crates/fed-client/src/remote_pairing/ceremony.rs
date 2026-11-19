@@ -1,0 +1,312 @@
+use std::future::ready;
+
+use fed_core::remote_pair::{self, ByeCode, Exchange, Frame, Outcome};
+use tokio::time::sleep_until;
+
+use super::{connect::LegResult, wire::Wire, *};
+
+struct Closed {
+    reason: PairingFailure,
+    discard_receipt: bool,
+}
+
+impl From<PairingFailure> for Closed {
+    fn from(reason: PairingFailure) -> Self {
+        Self {
+            reason,
+            discard_receipt: false,
+        }
+    }
+}
+
+impl<S: RemotePairingStore> Context<S> {
+    pub(super) async fn drive(
+        self: &Arc<Self>,
+        active: &Arc<Active>,
+        target: PairingTarget,
+        incoming: mpsc::Receiver<LegResult>,
+    ) -> PairingState {
+        let mut matched = None;
+        let result = tokio::select! {
+            biased;
+            () = self.work.stopping() => return PairingState::Cancelled,
+            () = active.cancel.cancelled() => return PairingState::Cancelled,
+            () = sleep_until(active.deadline) => Err(PairingFailure::Expired.into()),
+            result = self.ceremony(active, &target, incoming, &mut matched) => result,
+        };
+        match result {
+            Ok(receipt) => match self.commit(receipt, Some(&active.cancel)).await {
+                Ok(()) => PairingState::Granted,
+                Err(PairingFailure::NotAdmitted)
+                    if active.cancel.is_cancelled() || self.work.is_stopped() =>
+                {
+                    PairingState::Cancelled
+                }
+                Err(reason) => refused(reason),
+            },
+            Err(closed) => {
+                if closed.discard_receipt {
+                    if let Some(receipt) = matched {
+                        if let Err(reason) =
+                            self.replace(PairingRecord::Matched(receipt), None).await
+                        {
+                            return refused(reason);
+                        }
+                    }
+                }
+                refused(closed.reason)
+            }
+        }
+    }
+
+    /// Check cancellation when the durable operation begins. Once the backend
+    /// starts committing, cancellation cannot report that the pin did not land.
+    pub(super) async fn commit(
+        &self,
+        receipt: PairingReceipt,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), PairingFailure> {
+        let cancel = cancel.cloned();
+        let committed = self
+            .call(move |store| {
+                if cancel.is_some_and(|token| token.is_cancelled()) || !receipt.is_unexpired() {
+                    return Ok(false);
+                }
+                store.commit_pairing_grant(&receipt)
+            })
+            .await
+            .map_err(|error| match error {
+                CoordinatorError::Stopped => PairingFailure::NotAdmitted,
+                _ => PairingFailure::Store,
+            })?;
+        committed.then_some(()).ok_or(PairingFailure::NotAdmitted)
+    }
+
+    async fn ceremony(
+        self: &Arc<Self>,
+        active: &Arc<Active>,
+        target: &PairingTarget,
+        incoming: mpsc::Receiver<LegResult>,
+        matched: &mut Option<PairingReceipt>,
+    ) -> Result<PairingReceipt, Closed> {
+        let leg = self.choose(active, target, incoming).await?;
+        let super::connect::Leg {
+            mut wire,
+            binding,
+            commit,
+        } = leg;
+        let peer = wire.noise.peer_static();
+        let mode = wire.mode();
+        if peer != active.start.target || mode.device_initiates() != wire.noise.is_initiator() {
+            return Err(PairingFailure::Protocol.into());
+        }
+        let deadline = active.deadline;
+        let claim = PairingClaim {
+            start: active.start,
+            binding,
+            handshake_hash: wire.noise.handshake_hash(),
+        };
+        let pending = PairingRecord::Pending(active.start);
+        let consumed = PairingRecord::Consumed(claim.clone());
+        if claim.binding.class != active.start.class {
+            self.replace(pending, Some(consumed)).await?;
+            let _ = wire
+                .send(Frame::Bye(ByeCode::ClassNotAllowed), deadline)
+                .await;
+            return Err(PairingFailure::ClassNotAllowed.into());
+        }
+
+        let claimed = PairingRecord::Claimed(claim.clone());
+        // For a responder, only a valid authenticated commit makes the leg
+        // eligible here. The initiator claims before writing its commitment.
+        self.replace(pending, Some(claimed.clone())).await?;
+        let device = self.identity.public_key();
+        let exchange = Exchange {
+            binding: &claim.binding,
+            device_key: device.as_bytes(),
+            target_key: peer.as_bytes(),
+            mode,
+            handshake_hash: &claim.handshake_hash,
+        };
+        let mut own_nonce = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut own_nonce)
+            .map_err(|_| PairingFailure::Entropy)?;
+        let transcript = if mode.device_initiates() {
+            let commit = exchange.commitment(&own_nonce);
+            wire.send(Frame::Commit(commit), deadline).await?;
+            let Frame::Nonce(nonce_r) = next_exchange(&mut wire).await? else {
+                return Err(PairingFailure::Protocol.into());
+            };
+            if nonce_r == own_nonce {
+                return Err(PairingFailure::Protocol.into());
+            }
+            self.replace(claimed, Some(consumed.clone())).await?;
+            wire.send(Frame::Reveal(own_nonce), deadline).await?;
+            exchange.transcript_hash(&commit, &nonce_r, &own_nonce)
+        } else {
+            let commit = commit.ok_or(PairingFailure::Protocol)?;
+            self.replace(claimed, Some(consumed.clone())).await?;
+            wire.send(Frame::Nonce(own_nonce), deadline).await?;
+            let Frame::Reveal(nonce_i) = next_exchange(&mut wire).await? else {
+                return Err(PairingFailure::Protocol.into());
+            };
+            if !exchange.verify_reveal(&commit, &own_nonce, &nonce_i) {
+                return Err(PairingFailure::Protocol.into());
+            }
+            exchange.transcript_hash(&commit, &own_nonce, &nonce_i)
+        };
+
+        if active.start.class == Class::Phone {
+            let proof = tokio::select! {
+                biased;
+                frame = wire.receive() => return Err(unexpected(frame)),
+                proof = phone_attestation(self.hooks.as_ref(), &claim.handshake_hash) => proof,
+            };
+            if let Some(proof) = proof {
+                wire.send(Frame::Attestation(proof), deadline).await?;
+            }
+        }
+        let details = PairingDetails {
+            target_name: target.name.clone(),
+            target_fingerprint: peer.fingerprint(),
+            confirmer_name: claim.binding.confirmer_name.as_str().to_owned(),
+            class: claim.binding.class,
+            code: remote_pair::code(&transcript),
+        };
+        active
+            .states
+            .send_replace(PairingState::AwaitingConfirmation(details.clone()));
+        let decision = tokio::select! {
+            biased;
+            frame = wire.receive() => return Err(unexpected(frame)),
+            decision = self.hooks.confirm(details) => decision,
+        };
+        if decision != Decision::Confirm {
+            wire.send(Frame::Match(false), deadline).await?;
+            return Err(PairingFailure::Declined.into());
+        }
+
+        let receipt = PairingReceipt {
+            start: active.start,
+            attempt: remote_pair::Attempt {
+                window: claim.binding.window,
+                transcript_hash: transcript,
+            },
+            matched_at: SystemTime::now(),
+        };
+        // An affirmative match may result in a grant even if the connection
+        // fails. Save the matching receipt before that write can reach the target.
+        self.replace(consumed, Some(PairingRecord::Matched(receipt)))
+            .await?;
+        *matched = Some(receipt);
+        tokio::select! {
+            biased;
+            frame = wire.receive() => return Err(unexpected(frame)),
+            () = ready(()) => {},
+        }
+        if wire.has_buffered_frame_bytes() {
+            return Err(PairingFailure::Protocol.into());
+        }
+        wire.send(Frame::Match(true), deadline).await?;
+        active.states.send_replace(PairingState::AwaitingGrant);
+        let response = wire.receive().await;
+        match response {
+            Ok(Some(Frame::Result(Outcome::Granted { target_key }))) => {
+                if target_key != *peer.as_bytes() {
+                    Err(PairingFailure::WrongTarget.into())
+                } else if wire.has_buffered_frame_bytes() {
+                    Err(PairingFailure::Protocol.into())
+                } else {
+                    Ok(receipt)
+                }
+            }
+            other => Err(unexpected(other)),
+        }
+    }
+}
+
+async fn phone_attestation(hooks: &dyn PairingHooks, handshake_hash: &Hash) -> Option<Attestation> {
+    hooks
+        .attest(remote_pair::attestation_client_data_hash(handshake_hash))
+        .await
+}
+
+fn refused(reason: PairingFailure) -> PairingState {
+    PairingState::NotGranted {
+        reason,
+        retry_after: None,
+    }
+}
+
+async fn next_exchange(wire: &mut Wire) -> Result<Frame, Closed> {
+    match wire.receive().await {
+        Ok(Some(frame @ (Frame::Commit(_) | Frame::Nonce(_) | Frame::Reveal(_)))) => Ok(frame),
+        other => Err(unexpected(other)),
+    }
+}
+
+fn unexpected(frame: Result<Option<Frame>, PairingFailure>) -> Closed {
+    match frame {
+        Ok(Some(Frame::Bye(code))) => Closed {
+            reason: match code {
+                ByeCode::Declined => PairingFailure::Declined,
+                ByeCode::Expired => PairingFailure::Expired,
+                _ => PairingFailure::PeerRefused,
+            },
+            discard_receipt: true,
+        },
+        Ok(Some(Frame::Result(Outcome::NotGranted))) => Closed {
+            reason: PairingFailure::PeerRefused,
+            discard_receipt: true,
+        },
+        Ok(Some(_)) => PairingFailure::Protocol.into(),
+        Ok(None) => PairingFailure::Transport.into(),
+        Err(error) => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct HashObserver(Mutex<Vec<Hash>>);
+
+    #[async_trait]
+    impl PairingHooks for HashObserver {
+        async fn confirm(&self, _: PairingDetails) -> Decision {
+            unreachable!()
+        }
+
+        async fn attest(&self, hash: Hash) -> Option<Attestation> {
+            self.0.lock().unwrap().push(hash);
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn d_role_phone_hook_receives_each_published_client_data_hash() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../test-vectors/remote-pairing-v1/cases.json"
+        ))
+        .unwrap();
+        for vector in vectors["derivations"].as_array().unwrap() {
+            let decode = |key: &str| -> Hash {
+                hex::decode(vector[key].as_str().unwrap())
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            };
+            let observer = HashObserver::default();
+            assert!(phone_attestation(&observer, &decode("handshake_hash"))
+                .await
+                .is_none());
+            assert_eq!(
+                *observer.0.lock().unwrap(),
+                [decode("attestation_client_data_hash")]
+            );
+        }
+    }
+}

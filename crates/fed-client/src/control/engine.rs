@@ -675,14 +675,21 @@ where
                         break;
                     }
                 }
-                request = relay_requests.recv_request() => {
-                    let Some(request) = request else { return Err(ControlError::Protocol("relay request producer closed".into())); };
+                queued = relay_requests.recv_request() => {
+                    let Some(queued) = queued else { return Err(ControlError::Protocol("relay request producer closed".into())); };
+                    let request = queued.request;
                     if !request.response.is_closed() {
                         if let Err(error) = client.host.before_relay_open(request.peer).await {
                             let _ = request.response.send(Err(error));
-                        } else {
-                            send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
+                            continue;
                         }
+                        if let Some(admission) = queued.admission {
+                            if !admission.await {
+                                let _ = request.response.send(Err(RelayControlError::AdmissionRefused));
+                                continue;
+                            }
+                        }
+                        send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
                     }
                 }
             }
