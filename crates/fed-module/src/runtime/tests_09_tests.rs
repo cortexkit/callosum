@@ -1371,29 +1371,42 @@
         production_raw_write_sites(&crate::source_scan_context::production_text(source))
     }
 
-    /// Read every client source file, including new modules that have not yet
-    /// been wired into the crate root.
+    /// Read client production source, including files not yet wired into the crate root.
     fn fed_client_sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        fed_client_sources_from(root)
+    }
+
+    fn fed_client_sources_from(root: &std::path::Path) -> Vec<(String, String)> {
         use std::path::{Path, PathBuf};
 
-        fn walk(dir: &Path, files: &mut Vec<PathBuf>) {
+        fn walk(dir: &Path, test_dirs: &[PathBuf], files: &mut Vec<PathBuf>) {
             for entry in
                 std::fs::read_dir(dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
             {
                 let entry = entry.unwrap();
                 let kind = entry.file_type().unwrap();
+                let path = entry.path();
                 if kind.is_dir() {
-                    walk(&entry.path(), files);
-                } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "rs")
-                {
-                    files.push(entry.path());
+                    if !test_dirs.contains(&path) {
+                        walk(&path, test_dirs, files);
+                    }
+                } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
                 }
             }
         }
 
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let src = root.join("fed-client/src");
+        let lib = std::fs::read_to_string(src.join("lib.rs")).expect("read fed-client crate root");
+        let test_dirs = client_test_module_dirs(&lib)
+            .into_iter()
+            .map(|dir| src.join(dir))
+            .collect::<Vec<_>>();
         let mut files = Vec::new();
-        walk(&root.join("fed-client/src"), &mut files);
+        walk(&src, &test_dirs, &mut files);
         assert!(!files.is_empty(), "scan must read fed-client source");
         files.sort();
         files
@@ -1407,6 +1420,35 @@
                 let source = std::fs::read_to_string(&path)
                     .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
                 (name, client_production_code(&source))
+            })
+            .collect()
+    }
+
+    fn client_test_module_dirs(lib: &str) -> Vec<String> {
+        // Only skip a direct `*_tests/mod.rs` subtree explicitly declared as
+        // a test-only module in the crate root. A directory name alone never
+        // excludes production files from the scan.
+        let source = crate::source_scan::without_comments(lib);
+        let code = crate::source_scan::code(lib);
+        top_level_test_gated_ranges(&source)
+            .into_iter()
+            .filter_map(|range| {
+                if !code[range.clone()].starts_with("#[cfg(test)]") {
+                    return None;
+                }
+                let item = &source[range];
+                let declaration = item.lines().last()?.trim();
+                if !declaration.starts_with("mod ") || !declaration.ends_with(';') {
+                    return None;
+                }
+                let path = item.lines().find_map(|line| {
+                    line.trim().strip_prefix("#[path = \"")?.strip_suffix("\"]")
+                })?;
+                let (dir, file) = path.split_once('/')?;
+                (file == "mod.rs"
+                    && dir.ends_with("_tests")
+                    && dir.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+                    .then(|| dir.to_owned())
             })
             .collect()
     }
@@ -1633,6 +1675,40 @@
         assert!(
             violations.is_empty(),
             "fed-client has raw network writes without a deadline helper: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn client_raw_write_guard_follows_only_test_gated_module_paths() {
+        let root = std::env::temp_dir().join(format!("client-source-guard-{}", uuid::Uuid::new_v4()));
+        let src = root.join("fed-client/src");
+        std::fs::create_dir_all(src.join("fixture_tests/nested")).unwrap();
+        std::fs::create_dir_all(src.join("ungated_tests")).unwrap();
+        std::fs::write(
+            src.join("lib.rs"),
+            concat!(
+                "#[cfg(test)]\n#[path = \"fixture_tests/mod.rs\"]\nmod fixture;\n",
+                "#[path = \"ungated_tests/mod.rs\"]\nmod ungated;\n",
+            ),
+        )
+        .unwrap();
+        let forbidden = "fn raw(stream: &mut S) { stream.send_all(&bytes); }";
+        std::fs::write(src.join("fixture_tests/mod.rs"), "mod nested;").unwrap();
+        std::fs::write(src.join("fixture_tests/nested/mod.rs"), forbidden).unwrap();
+        std::fs::write(src.join("ungated_tests/mod.rs"), forbidden).unwrap();
+        std::fs::write(src.join("not_yet_wired.rs"), forbidden).unwrap();
+
+        let mut sites = Vec::new();
+        for (path, code) in fed_client_sources_from(&root) {
+            sites.extend(client_raw_write_sites(&code).iter().map(|site| format!("{path}: {site}")));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            sites,
+            [
+                "fed-client/src/not_yet_wired.rs: .send_all(",
+                "fed-client/src/ungated_tests/mod.rs: .send_all(",
+            ]
         );
     }
     /// Whether `on_frame_inner` in `source` releases the execution permit,

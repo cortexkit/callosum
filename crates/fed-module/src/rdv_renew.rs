@@ -545,35 +545,42 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn renewal_interleaves_public_store_writes_without_stale_token() {
         let harness = Harness::new(-1);
+        let pin = &harness.original.account_signing_key;
+        harness
+            .secrets
+            .publish_sign_in(harness.original.device_token.clone(), pin.clone())
+            .unwrap();
         let store = harness.secrets.store_for_test();
-        let during_pin = AccountSigningKeyPair::from_seed("during-http", [8; 32]).pin();
-        let mut extra = harness.original.tombstones[0].clone();
-        extra.x25519_pubkey_hex = DeviceKeypair::generate().unwrap().public().to_hex();
+        let mut during = harness.original.tombstones[0].clone();
+        during.x25519_pubkey_hex = "33".repeat(32);
+        let mut after = during.clone();
+        after.x25519_pubkey_hex = "44".repeat(32);
+        let store_during_http = store.clone();
         *harness.http.on_renew.lock().unwrap() = Some(Box::new(move || {
-            store
-                .set_enrollment_field("account_signing_key", &serde_json::json!(during_pin))
-                .unwrap();
-            store.rdv_append_tombstone(&extra).unwrap();
+            store_during_http.rdv_append_tombstone(&during).unwrap();
         }));
         let replacement = harness.success();
         assert_eq!(harness.renewal.check(true).await, CheckOutcome::Usable);
-        let later_pin = AccountSigningKeyPair::from_seed("after-renewal", [7; 32]).pin();
-        harness
-            .secrets
-            .store_for_test()
-            .set_enrollment_field("account_signing_key", &serde_json::json!(later_pin))
-            .unwrap();
+        store.rdv_append_tombstone(&after).unwrap();
         let current = harness.secrets.credential().unwrap();
         assert_eq!(
             current.device_token, replacement,
             "public metadata cannot republish a stale bearer"
         );
-        assert_eq!(current.account_signing_key, later_pin);
-        assert_eq!(current.tombstones.len(), 2);
+        assert_eq!(&current.account_signing_key, pin);
+        assert_eq!(current.tombstones.len(), 3);
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&harness.bytes()).unwrap(),
-            serde_json::json!({"device_token": replacement})
+            serde_json::json!({
+                "device_token": replacement,
+                "pin_digest": cortexkit_fed_client::credential_pin_digest(ACCOUNT, pin),
+            })
         );
+        let reopened = SecretSource::from_keypair(harness.keypair.clone(), store);
+        reopened.initialize_credential(&harness.path).unwrap();
+        let reopened = reopened.credential().unwrap();
+        assert_eq!(reopened.device_token, replacement);
+        assert_eq!(&reopened.account_signing_key, pin);
     }
 
     #[tokio::test(start_paused = true)]
