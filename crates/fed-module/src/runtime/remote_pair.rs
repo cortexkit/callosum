@@ -13,7 +13,7 @@ use fed_core::{
 use rand::TryRngCore as _;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -239,6 +239,7 @@ impl TargetWindow {
 pub struct RemotePairHub {
     pub(crate) store: Arc<FedStore>,
     config: OnceLock<CpairConfig>,
+    runtime: OnceLock<Weak<crate::runtime::RendezvousRuntime>>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
     controls: Mutex<HashMap<PublicKey, Control>>,
     targets: Mutex<HashMap<PublicKey, Arc<TargetWindow>>>,
@@ -298,6 +299,7 @@ impl RemotePairHub {
         Arc::new(Self {
             store,
             config: OnceLock::new(),
+            runtime: OnceLock::new(),
             notices: OnceLock::new(),
             controls: Mutex::default(),
             targets: Mutex::default(),
@@ -317,6 +319,33 @@ impl RemotePairHub {
 
     pub fn configure(&self, config: CpairConfig) {
         let _ = self.config.set(config);
+    }
+
+    pub(crate) fn attach_runtime(&self, runtime: &Arc<crate::runtime::RendezvousRuntime>) {
+        // The router owns the hub; a strong link back would keep it alive.
+        let _ = self.runtime.set(Arc::downgrade(runtime));
+    }
+
+    async fn wait_for_grant_publication(&self, device: PublicKey, result_deadline: Instant) {
+        let Some(runtime) = self.runtime.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        // Reconciliation is not part of the durable grant transaction. Keep
+        // time for the bounded result write, even if publication is delayed.
+        let now = Instant::now();
+        let publication_deadline = (now + Duration::from_secs(10)).min(
+            result_deadline
+                .checked_sub(Duration::from_millis(500))
+                .unwrap_or(now),
+        );
+        if publication_deadline <= now
+            || !runtime
+                .wait_for_remote_pairing_peer(device, publication_deadline)
+                .await
+        {
+            tracing::warn!(target: "runtime", device = %device.fingerprint(),
+                "remote pairing grant is durable but the listener peer is not yet published");
+        }
     }
 
     pub fn configure_notices(&self, client: Arc<dyn crate::subc::LocalManagementCall>) {
