@@ -392,10 +392,16 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     config.direct = vec![listener.local_addr().unwrap().to_string()];
     let link = leaf.reconnect_leaf(config).unwrap();
-    let carrier = timeout(WAIT, Carrier::accept(&listener, target_addr))
+    let mut carrier = timeout(WAIT, Carrier::accept(&listener, target_addr))
         .await
         .expect("leaf did not dial using its grant");
-    let (session, response) = ordinary_call(&leaf, &link).await;
+    // Only the first socket is forwarded here, so a reconnect could not
+    // prove that the peer was ready when it sent the grant.
+    let (session, response) = tokio::select! {
+        biased;
+        () = carrier.closed() => panic!("target closed the first ordinary dial after granting pairing"),
+        response = ordinary_call(&leaf, &link) => response,
+    };
     assert_response(&response, false, br#"{"daemon":"target"}"#);
     let payload = [0xff, 0x00, 0x80, 0x01];
     let framed = leaf

@@ -187,12 +187,13 @@ async fn origin_call_and_watch_on_listener_accepted_session() {
     let address = crate::common::wait_for_callosum_listener(&daemon, SETUP_TIMEOUT).await;
     let mut hello = crate::common::conformance::serving::hello_params(
         &uuid::Uuid::new_v4().to_string(),
-        &["mgmt-v1", "subscribe-v1"],
+        &["mgmt-v1", "subscribe-v1", "effects-v1"],
         &uuid::Uuid::new_v4().to_string(),
     );
     hello.max_subscriptions = 1;
     let mut peer = ConformancePeer::dial(&address, &keys.peer_key, &keys.origin_pub, hello).await;
-    peer.hello().await;
+    // Only an effects-v1 session requires the explicit mutating marker.
+    assert!(peer.hello().await.peer_supports_effects());
     peer.keepalives_during_hold(true);
     let mut entry = ListeningPeer::catalog_entry("accepted", true, true);
     entry["tools"][0]["execution_mode"] = json!("pure");

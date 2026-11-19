@@ -160,8 +160,12 @@ impl Carrier {
         self.downstream.send_replace(enabled);
     }
 
+    pub(super) async fn closed(&mut self) {
+        (&mut self.task.0).await.unwrap();
+    }
+
     pub(super) async fn disconnect(mut self) {
         self.cut.cancel();
-        (&mut self.task.0).await.unwrap();
+        self.closed().await;
     }
 }
