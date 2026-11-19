@@ -85,9 +85,28 @@ async fn unauthorized_caller_is_refused_before_its_params_are_validated() {
 }
 
 #[tokio::test]
+async fn push_submit_refuses_retired_prefrontal_caller() {
+    let caller = Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    let request = json!({"method": PUSH_SUBMIT_OPERATION, "params": valid_params()});
+    let outcome = handle_value(None, Some(&caller), &request).await;
+    match outcome {
+        HandlerOutcome::Error { code, message } => {
+            assert_eq!(code, "fed_not_authorized");
+            assert_eq!(
+                message,
+                "callosum.push_submit refuses caller reserved:prefrontal-core"
+            );
+        }
+        other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn authorized_caller_still_gets_bad_request_for_malformed_params() {
     let caller = Principal::Reserved {
-        module_id: crate::PREFRONTAL_MODULE_IDS[0].into(),
+        module_id: "prefrontal".into(),
     };
     for request in malformed_requests() {
         assert_eq!(

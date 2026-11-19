@@ -1268,9 +1268,8 @@ reliable pending count exists.
 The `ck` terminal's Devices and Home screens request
 `{"method":"callosum.devices_read","params":{}}` on the local management
 surface. This query accepts only the daemon-stamped `Principal::Direct` route
-principal. All module principals (including `reserved:prefrontal`, formerly
-`reserved:prefrontal-core`),
-unverified callers, and absent principals receive the typed `fed_not_authorized`
+principal. All module principals (including `reserved:prefrontal`), unverified
+callers, and absent principals receive the typed `fed_not_authorized`
 refusal. JSON cannot supply caller authority. Missing, non-object or non-empty
 params receive `fed_bad_request`. Federation always receives `fed_not_exposed`,
 even if an expose list includes the operation. Startup returns `fed_not_ready`;
@@ -2027,8 +2026,7 @@ rows with remote pairing activity list `remote_pairing.confirm_classes` and
 
 Before each send, prefrontal requests
 `{"method":"callosum.push_targets_read","params":{}}`. This local-only query
-accepts only the daemon-stamped `reserved:prefrontal` caller (formerly
-`reserved:prefrontal-core`; both accepted during the rename); other callers
+accepts only the daemon-stamped `reserved:prefrontal` caller; other callers
 receive `fed_not_authorized`, and non-empty or non-object params receive
 `fed_bad_request`. It is never federated, even when exposed.
 
@@ -2099,16 +2097,16 @@ peer exposure list names it.
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
 | `callosum.pairing_cancel` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.push_device_read` | `reserved:prefrontal` (formerly `reserved:prefrontal-core`; both accepted during the rename) | Never federated |
-| `callosum.push_targets_read` | `reserved:prefrontal` (formerly `reserved:prefrontal-core`; both accepted during the rename) | Never federated |
-| `callosum.push_submit` | `reserved:prefrontal` (formerly `reserved:prefrontal-core`; both accepted during the rename) | Never federated |
+| `callosum.push_device_read` | `reserved:prefrontal` | Never federated |
+| `callosum.push_targets_read` | `reserved:prefrontal` | Never federated |
+| `callosum.push_submit` | `reserved:prefrontal` | Never federated |
 | `federation_call_when_online` (tool) | Claimed source, except run claims; re-export principal checks and daemon route authorization | Never federated |
 | `federation_call_status` (tool) | Request namespace or Direct caller | Never federated |
 | `federation_call_cancel` (tool) | Request namespace or Direct caller | Never federated |
 | `callosum.paired_devices_read` | reserved:claustrum or reserved:ckbus; returns caller-scoped paired devices, account tombstones and this computer's serving static public key in `self` | Never federated |
 | `callosum.paired_devices_watch` | reserved:claustrum or reserved:ckbus; watches the same caller-scoped pairing inventory | Never federated |
-| `callosum.remote_providers_read` | reserved:prefrontal or reserved:prefrontal-core; local reserved principal only, returns verified computers and registered re-exports | Never federated |
-| `callosum.remote_providers_watch` | reserved:prefrontal or reserved:prefrontal-core; local reserved principal only, watches the same remote-provider inventory | Never federated |
+| `callosum.remote_providers_read` | `reserved:prefrontal`; local reserved principal only, returns verified computers and registered re-exports | Never federated |
+| `callosum.remote_providers_watch` | `reserved:prefrontal`; local reserved principal only, watches the same remote-provider inventory | Never federated |
 
 `callosum.remote_providers_read {}` is a query for prefrontal's remote tool
 targets. `callosum.remote_providers_watch {}` has `delivery: "watch"`: it sends
@@ -2454,10 +2452,9 @@ there are no `title` or `body` fields.
 
 This local management operation is a **mutate**, not a query. Callosum retains
 the SDK's daemon-stamped `RouteBindRequest.principal` by channel and epoch and
-uses `RequestCtx.route_handle()` to find it. Only `reserved:prefrontal` (formerly
-`reserved:prefrontal-core`; both accepted during the rename) may submit; all
-other or missing principals return `fed_not_authorized` naming
-the caller before HTTP. Route teardown removes the retained principal. The
+uses `RequestCtx.route_handle()` to find it. Only `reserved:prefrontal` may
+submit; all other or missing principals return `fed_not_authorized` naming the
+caller before HTTP. Route teardown removes the retained principal. The
 operation is never federated, even if included in an expose list.
 
 HTTP 200 response bytes are read through an explicit **64 KiB cap** and returned

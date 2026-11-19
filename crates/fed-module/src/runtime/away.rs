@@ -24,7 +24,7 @@ impl MachineScopes {
     fn eligible(scope: &subc_protocol::scope::ScopeStamp) -> bool {
         use subc_protocol::{scope::ScopeKind, Principal};
         scope.owner_authorized
-            && matches!(&scope.owner, Principal::Reserved { module_id } if crate::PREFRONTAL_MODULE_IDS.contains(&module_id.as_str()))
+            && matches!(&scope.owner, Principal::Reserved { module_id } if module_id == "prefrontal")
             && matches!(scope.kind, ScopeKind::Head | ScopeKind::Worker)
             && scope.attributes.flow_id.is_none()
             && scope.attributes.run_id.is_none()
@@ -203,8 +203,7 @@ impl PeerAdmission {
         };
         // The daemon credits acknowledged re-export binds to callosum itself
         // (subconscious/docs/federation.md, scoped re-export service credit).
-        // prefrontal/crates/prefrontal-core-module/src/inbox/module_post.rs
-        // validates the exact live epoch before insertion; its published
+        // Prefrontal validates the exact live epoch before insertion; its published
         // test-vectors/agent-inbox-v1/posts.json supplies this scope/notice shape.
         // Quiet delivery means `ride`, not wake, per Attention in
         // commons/crates/cortexkit-role-agent-inbox/src/post.rs.
@@ -233,7 +232,7 @@ impl PeerAdmission {
                     }});
                     let result = client
                         .call_management_with_error(
-                            client.prefrontal_module_id(),
+                            "prefrontal",
                             body.to_string().into_bytes(),
                             Duration::from_secs(1),
                         )

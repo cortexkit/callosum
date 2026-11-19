@@ -64,10 +64,6 @@ pub const REMOTE_PROVIDERS_WATCH_OPERATION: &str = "callosum.remote_providers_wa
 /// Local management operation that submits a sealed push through rendezvous.
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
-// The fleet renames prefrontal; accept both ids until every deployment uses the
-// new name, then remove the old one. The modules never run at the same time.
-pub const PREFRONTAL_MODULE_IDS: [&str; 2] = ["prefrontal", "prefrontal-core"];
-
 pub mod admission;
 mod backoff;
 pub mod blocking;

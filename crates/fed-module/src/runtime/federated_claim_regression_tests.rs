@@ -12,7 +12,7 @@ fn fed_claim_test_bind_request(
     };
     let stamp = ScopeStamp::new(
         subc_protocol::Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         },
         "claim-scope",
         1,

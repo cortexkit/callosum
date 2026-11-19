@@ -132,7 +132,7 @@ mod tests {
 
     fn caller() -> Principal {
         Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         }
     }
 
@@ -155,7 +155,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn push_targets_refuses_nonempty_params_and_non_core_callers() {
+    async fn push_targets_refuses_nonempty_params_and_non_prefrontal_callers() {
         for params in [
             json!({"extra":1}),
             json!({"target_x25519_pubkey_hex":"12".repeat(32)}),
@@ -177,11 +177,11 @@ mod tests {
             }),
         ] {
             let mut value = request();
-            value["principal"] = json!({"reserved":"prefrontal-core"});
+            value["principal"] = json!({"reserved":"prefrontal"});
             assert_eq!(
                 refusal(handle_value(None, None, principal.as_ref(), &value).await)["code"],
                 "fed_not_authorized",
-                "only prefrontal-core may discover push targets"
+                "only prefrontal may discover push targets"
             );
         }
         assert_eq!(
@@ -388,34 +388,32 @@ mod tests {
         let mixed = response_value(build_reply(replies));
         let mut bad_params = request();
         bad_params["params"] = json!({"unexpected":true});
-        let other = Principal::Direct;
-        let renamed_caller = Principal::Reserved {
-            module_id: "prefrontal".into(),
+        let retired = Principal::Reserved {
+            module_id: "prefrontal-core".into(),
         };
         assert!(super::super::push_submit::authorize_caller(
-            Some(&renamed_caller),
+            Some(&caller()),
             PUSH_TARGETS_READ_OPERATION
         )
         .is_ok());
         let value = json!({
             "cases":[
-                {"name":"ready-no-route-and-error", "request":request(), "caller":"reserved:prefrontal-core", "reply":mixed},
-                {"name":"empty-roster", "request":request(), "caller":"reserved:prefrontal-core", "reply":response_value(build_reply(vec![]))},
-                {"name":"nonempty-params", "request":bad_params, "caller":"reserved:prefrontal-core", "refusal":refusal(handle_value(None, None, Some(&caller()), &bad_params).await)},
-                {"name":"wrong-caller", "request":request(), "caller":"direct", "refusal":refusal(handle_value(None, None, Some(&other), &request()).await)},
-                {"name":"ready-no-route-and-error-prefrontal", "request":request(), "caller":"reserved:prefrontal", "reply":mixed},
+                {"name":"ready-no-route-and-error", "request":request(), "caller":"reserved:prefrontal", "reply":mixed},
+                {"name":"empty-roster", "request":request(), "caller":"reserved:prefrontal", "reply":response_value(build_reply(vec![]))},
+                {"name":"nonempty-params", "request":bad_params, "caller":"reserved:prefrontal", "refusal":refusal(handle_value(None, None, Some(&caller()), &bad_params).await)},
+                {"name":"wrong-caller", "request":request(), "caller":"direct", "refusal":refusal(handle_value(None, None, Some(&Principal::Direct), &request()).await)},
+                {"name":"retired-caller", "request":request(), "caller":"reserved:prefrontal-core", "refusal":refusal(handle_value(None, None, Some(&retired), &request()).await)},
             ]
         });
         let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/push-targets");
-        if std::env::var_os("UPDATE_PUSH_TARGETS_VECTORS").is_some() {
-            std::fs::create_dir_all(&root).unwrap();
-            std::fs::write(root.join("cases.json"), &generated).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Some(output) = std::env::var_os("UPDATE_PUSH_TARGETS_VECTORS") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::create_dir_all(&output).unwrap();
+            std::fs::write(output.join("cases-v1.2.json"), generated).unwrap();
+        } else {
+            let cases = root.join("../../test-vectors/push-targets/cases-v1.2.json");
+            assert_eq!(std::fs::read_to_string(cases).unwrap(), generated);
         }
-        assert_eq!(
-            std::fs::read_to_string(root.join("cases.json")).unwrap(),
-            generated
-        );
     }
 }
