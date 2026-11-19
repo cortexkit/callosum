@@ -842,6 +842,7 @@ async fn quarantine_deadline_is_fixed_at_claim_even_with_late_bytes() {
         accepted.noise,
         pending,
         fixture.store.clone(),
+        Arc::default(),
     ));
     tokio::time::advance(Duration::from_secs(119)).await;
     phone
@@ -1198,6 +1199,7 @@ async fn quarantine_store_error_at_deadline_sends_expired_frame() {
         accepted.noise,
         accepted.pending.unwrap(),
         fixture.store.clone(),
+        Arc::default(),
     ));
     tokio::time::advance(Duration::from_secs(120)).await;
     let cipher = record(&mut phone).await.unwrap();

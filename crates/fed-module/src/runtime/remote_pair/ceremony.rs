@@ -313,7 +313,11 @@ impl RemotePairHub {
         };
         let work = async {
             let mut transport = Transport::new(noise, stream);
-            let wire::ReceivedFrame::Frame(Frame::Status(attempt)) = transport.next().await? else {
+            let wire::ReceivedFrame::Frame(Frame::Status(attempt)) =
+                tokio::time::timeout_at(deadline, transport.next())
+                    .await
+                    .ok()??
+            else {
                 return None;
             };
             if transport.pending() {
@@ -332,20 +336,43 @@ impl RemotePairHub {
                 }
                 status.insert(device, now);
             }
-            let store = Arc::clone(&self.store);
             let own = config.keypair.public();
-            let result = run_blocking("remote pairing status", move || {
-                store.remote_pair_status(device, attempt, own)
-            })
-            .await
-            .ok()?
-            .ok()?;
-            transport.send(Frame::Result(result), deadline).await
+            let lookup = || {
+                let store = Arc::clone(&self.store);
+                run_blocking("remote pairing status", move || {
+                    store.remote_pair_status(device, attempt, own)
+                })
+            };
+            let mut result = tokio::time::timeout_at(deadline, lookup())
+                .await
+                .ok()?
+                .ok()?
+                .ok()?;
+            if matches!(result, wire::Outcome::Granted { .. }) {
+                result = if self
+                    .grant_publisher
+                    .publish_granted_peer(&self.store, device)
+                    .await
+                    == crate::runtime::GrantPublication::Withdrawn
+                {
+                    wire::Outcome::NotGranted
+                } else {
+                    // An unpair followed by a new grant can verify the key
+                    // again without making this receipt current.
+                    lookup().await.ok()?.ok()?
+                };
+            }
+            transport
+                .send(
+                    Frame::Result(result),
+                    Instant::now() + fed_core::session::BYE_WRITE_TIMEOUT,
+                )
+                .await
         };
         tokio::select! {
             biased;
             () = config.shutdown.cancelled() => {},
-            _ = tokio::time::timeout_at(deadline, work) => {},
+            _ = work => {},
         }
     }
 
@@ -394,6 +421,18 @@ impl RemotePairHub {
             Ok(()) => {
                 window.cancel.cancel();
                 self.remove_target(&window);
+                if self
+                    .grant_publisher
+                    .publish_granted_peer(&self.store, window.row.device.key)
+                    .await
+                    == crate::runtime::GrantPublication::Withdrawn
+                {
+                    session.send_settled_result(wire::Outcome::NotGranted).await;
+                    window
+                        .send_terminal(wire::DoneOutcome::NotGranted, None)
+                        .await;
+                    return;
+                }
                 let name = safe_name(
                     window.row.device.name.as_deref().unwrap_or_default(),
                     window.row.device.key,
@@ -418,7 +457,7 @@ impl RemotePairHub {
                     }
                 }
                 session
-                    .send_result(wire::Outcome::Granted {
+                    .send_settled_result(wire::Outcome::Granted {
                         target_key: *config.keypair.public().as_bytes(),
                     })
                     .await;
@@ -742,6 +781,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         let _ = self
             .transport
             .send(Frame::Result(outcome), self.leg.window.deadline)
+            .await;
+    }
+
+    async fn send_settled_result(&mut self, outcome: wire::Outcome) {
+        // The ceremony deadline guards the grant transaction, not publication
+        // of a grant that has already committed.
+        let _ = self
+            .transport
+            .send(
+                Frame::Result(outcome),
+                Instant::now() + fed_core::session::BYE_WRITE_TIMEOUT,
+            )
             .await;
     }
 

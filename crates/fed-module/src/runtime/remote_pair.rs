@@ -238,6 +238,7 @@ impl TargetWindow {
 
 pub struct RemotePairHub {
     pub(crate) store: Arc<FedStore>,
+    grant_publisher: Arc<crate::runtime::GrantPublisher>,
     config: OnceLock<CpairConfig>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
     controls: Mutex<HashMap<PublicKey, Control>>,
@@ -295,8 +296,16 @@ impl RemotePairHub {
         leg
     }
     pub fn new(store: Arc<FedStore>) -> Arc<Self> {
+        Self::with_grant_publisher(store, Arc::default())
+    }
+
+    pub(crate) fn with_grant_publisher(
+        store: Arc<FedStore>,
+        grant_publisher: Arc<crate::runtime::GrantPublisher>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            grant_publisher,
             config: OnceLock::new(),
             notices: OnceLock::new(),
             controls: Mutex::default(),
@@ -620,7 +629,18 @@ impl RemotePairHub {
             Ok(wire::DoneOutcome::NotGranted)
         }).await;
         self.remove_target(window);
-        if let Ok(Ok(outcome)) = outcome {
+        if let Ok(Ok(mut outcome)) = outcome {
+            // Cancellation can race a commit. A durable grant reported by
+            // cleanup must meet the same barrier as the ceremony result.
+            if outcome == wire::DoneOutcome::Granted
+                && self
+                    .grant_publisher
+                    .publish_granted_peer(&self.store, window.row.device.key)
+                    .await
+                    == crate::runtime::GrantPublication::Withdrawn
+            {
+                outcome = wire::DoneOutcome::NotGranted;
+            }
             let refusal = if outcome == wire::DoneOutcome::NotGranted {
                 failure.code
             } else {

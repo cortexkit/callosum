@@ -244,5 +244,4 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
         .find(|row| row["fingerprint"] == d.public().fingerprint())
         .unwrap();
     assert!(phone["vault_held"].is_null());
-
 }

@@ -828,6 +828,7 @@ struct AcceptRouterInner {
     /// are admitted through it, and the management operations drive it.
     cpair: Arc<crate::cpair_runtime::CpairHub>,
     remote_pairing: Arc<crate::remote_pair_runtime::RemotePairHub>,
+    grant_publisher: Arc<GrantPublisher>,
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
@@ -2351,6 +2352,9 @@ pub use rendezvous::build_runtimes_with_control;
 pub(crate) use rendezvous::capture_relay_attempt_receipt;
 use rendezvous::*;
 
+mod grant_publication;
+pub(crate) use grant_publication::{GrantPublication, GrantPublisher};
+
 mod session_preparation;
 #[cfg(test)]
 use session_preparation::*;
@@ -2396,6 +2400,7 @@ source_files!(
         "runtime/cpair_dial.rs",
         "runtime/dial.rs",
         "runtime/health.rs",
+        "runtime/grant_publication.rs",
         "runtime/hub.rs",
         "runtime/leaf_bridge.rs",
         "runtime/listener.rs",

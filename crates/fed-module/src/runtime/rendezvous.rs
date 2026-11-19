@@ -243,10 +243,18 @@ impl AcceptRouter {
         roster: Arc<RosterAuthority>,
         local_membership: Option<Arc<LocalMembershipAuthority>>,
     ) -> Self {
+        let grant_publisher = Arc::new(GrantPublisher::default());
         Self {
             inner: Arc::new(AcceptRouterInner {
-                cpair: crate::cpair_runtime::CpairHub::new(Arc::clone(&store)),
-                remote_pairing: crate::remote_pair_runtime::RemotePairHub::new(Arc::clone(&store)),
+                cpair: crate::cpair_runtime::CpairHub::with_grant_publisher(
+                    Arc::clone(&store),
+                    Arc::clone(&grant_publisher),
+                ),
+                remote_pairing: crate::remote_pair_runtime::RemotePairHub::with_grant_publisher(
+                    Arc::clone(&store),
+                    Arc::clone(&grant_publisher),
+                ),
+                grant_publisher,
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::new(HashMap::new()),
                 transient_tombstones: StdMutex::new(HashMap::new()),
@@ -4442,6 +4450,7 @@ pub fn build_runtimes_with_control(
     );
     let _ = shared.remote_pairing.set(router.remote_pairing());
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
+    router.inner.grant_publisher.attach(&control);
     let mut runtimes = Vec::new();
     for peer in &shared.profile.peers {
         runtimes

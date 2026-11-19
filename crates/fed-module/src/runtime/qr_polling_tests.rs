@@ -237,6 +237,7 @@ async fn deadline_answers_with_a_grant_the_store_reports_late() {
         accepted.noise,
         pending,
         fixture.store.clone(),
+        Arc::default(),
     ));
     let cipher = tokio::time::timeout(Duration::from_secs(10), record(&mut phone))
         .await

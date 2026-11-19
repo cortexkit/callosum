@@ -370,8 +370,10 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
                 &["mgmt-v1"],
                 "e1e1e1e1-e1e1-41e1-81e1-e1e1e1e1e1e1",
             );
-            let mut peer = ConformancePeer::try_dial(&address, &phone_key, &local.public().to_hex(), params)
-                .await.expect("first ordinary dial immediately after the QR grant");
+            let mut peer =
+                ConformancePeer::try_dial(&address, &phone_key, &local.public().to_hex(), params)
+                    .await
+                    .expect("first ordinary dial immediately after the QR grant");
             assert!(peer.hello().await.peer_supports_mgmt());
         }
         prompts += 1;
