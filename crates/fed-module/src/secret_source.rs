@@ -72,16 +72,17 @@ impl VaultToken {
         })
     }
 
-    fn write(backend: &vault::Backend, token: &str, digest: Option<&str>) -> Result<(), String> {
+    fn encode(token: &str, digest: Option<&str>) -> Result<Vec<u8>, String> {
         match digest {
-            Some(digest) => {
-                let bytes = serde_json::to_vec(&json!({"device_token":token,"pin_digest":digest}))
-                    .map_err(|_| "could not encode bound device credential")?;
-                backend.write(vault::DEVICE_TOKEN, &bytes, false)
-            }
+            Some(digest) => serde_json::to_vec(&json!({"device_token":token,"pin_digest":digest}))
+                .map_err(|_| "could not encode bound device credential".into()),
             // Without an account pin there is no credential to bind yet.
-            None => backend.write(vault::DEVICE_TOKEN, token.as_bytes(), false),
+            None => Ok(token.as_bytes().to_vec()),
         }
+    }
+
+    fn write(backend: &vault::Backend, token: &str, digest: Option<&str>) -> Result<(), String> {
+        backend.write(vault::DEVICE_TOKEN, &Self::encode(token, digest)?, false)
     }
 }
 
@@ -158,6 +159,7 @@ impl SecretSource {
     fn initialize_credential_file(&self, path: &Path, strip: bool) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
+        state.pin_digest = None;
         match fs::metadata(path) {
             Ok(_) => files::check_secret_file_permissions(path)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -193,6 +195,15 @@ impl SecretSource {
             serde_json::from_str(&raw).map_err(|error| malformed(&error.to_string()))?;
         if !document.is_object() {
             return Err(malformed("expected a JSON object"));
+        }
+        if document.get("pin_digest").is_some() {
+            state.token = serde_json::from_value::<VaultToken>(document)
+                .map(|record| {
+                    state.pin_digest = record.pin_digest;
+                    Some(record.device_token)
+                })
+                .map_err(|_| CREDENTIAL_BINDING_ERROR.to_owned());
+            return Ok(());
         }
         let token = document.get("device_token").and_then(Value::as_str);
         let mut fields = Vec::new();
@@ -249,7 +260,7 @@ impl SecretSource {
         // Join notices and acknowledgements already have authoritative store
         // tables. The unused legacy lists are deliberately discarded here.
         if strip && document.as_object().is_some_and(|object| object.len() != 1) {
-            files::write_token_file(path, token)?;
+            files::write_token_record(path, token, None)?;
         }
         Ok(())
     }
@@ -344,7 +355,7 @@ impl SecretSource {
         if self.checked_token(&state)? != Some(expected) {
             return Ok(false);
         }
-        if state.backend.is_some() && state.pin_digest.is_none() {
+        if state.pin_digest.is_none() {
             if let Some(pin) = self.read_pin()? {
                 let account = self.stored_account()?;
                 state.pin_digest = Some(credential_pin_digest(
@@ -366,11 +377,7 @@ impl SecretSource {
                 .as_deref()
                 .ok_or("rendezvous is not configured")?;
             let token = self.checked_token(state)?.ok_or("no device token")?;
-            if let Some(backend) = &state.backend {
-                VaultToken::write(backend, token, state.pin_digest.as_deref())?;
-            } else {
-                files::write_token_file(path, token)?;
-            }
+            Self::write_token_record(state, path, token, state.pin_digest.as_deref())?;
             state.dirty = false;
         }
         Ok(())
@@ -383,38 +390,31 @@ impl SecretSource {
 
     pub fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        if state.path.is_none() {
-            return Err("rendezvous is not configured".into());
-        }
+        let path = state
+            .path
+            .as_deref()
+            .ok_or("rendezvous is not configured")?;
         let account = enrollment_account(&token).ok();
-        let digest = state
-            .backend
-            .as_ref()
-            .map(|_| credential_pin_digest(account.as_deref().unwrap_or_default(), &pin));
-        self.store
-            .set_enrollment_fields(&[
-                ("account_signing_key", json!(pin)),
-                ("account_id", json!(account)),
-            ])
-            .map_err(|e| e.to_string())?;
-        let written = if let Some(backend) = &state.backend {
-            VaultToken::write(backend, &token, digest.as_deref())
-        } else {
-            files::write_token_file(
-                state.path.as_deref().expect("checked credential path"),
-                &token,
-            )
-        };
-        // A failed login must not publish an unacknowledged bearer or retry
-        // the old login's queued renewal under the now different pin.
+        let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), &pin);
+        // Write the bound bearer first. If the pin commit is interrupted, even
+        // a sign-in over a legacy unbound record reopens with a digest mismatch.
+        let written =
+            Self::write_token_record(&state, path, &token, Some(&digest)).and_then(|()| {
+                self.store
+                    .set_enrollment_fields(&[
+                        ("account_signing_key", json!(pin)),
+                        ("account_id", json!(account)),
+                    ])
+                    .map_err(|e| e.to_string())
+            });
+        // Do not serve an unacknowledged bearer or retry a superseded renewal.
         state.dirty = false;
+        state.pin_digest = Some(digest);
         if let Err(error) = written {
             state.token = Err(CREDENTIAL_BINDING_ERROR.into());
-            state.pin_digest = digest;
             return Err(error);
         }
         state.token = Ok(Some(token));
-        state.pin_digest = digest;
         if !state.legacy_unimportable.is_empty() {
             let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
             let raw = backend
@@ -440,6 +440,19 @@ impl SecretSource {
             tracing::info!(target: "secret-source", "login confirmed the vault device token and removed the superseded invalid legacy token file");
         }
         Ok(())
+    }
+
+    fn write_token_record(
+        state: &TokenState,
+        path: &Path,
+        token: &str,
+        digest: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(backend) = &state.backend {
+            VaultToken::write(backend, token, digest)
+        } else {
+            files::write_token_record(path, token, digest)
+        }
     }
 
     pub fn account_id(&self) -> Result<Option<String>, String> {

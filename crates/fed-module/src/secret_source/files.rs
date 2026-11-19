@@ -239,11 +239,20 @@ pub(crate) fn protect_credential_file(path: &Path) -> Result<(), String> {
     })
 }
 
-pub(crate) fn write_token_file(path: &Path, token: &str) -> Result<(), String> {
+#[cfg(test)]
+pub(super) fn write_token_file(path: &Path, token: &str) -> Result<(), String> {
+    write_token_record(path, token, None)
+}
+
+pub(super) fn write_token_record(
+    path: &Path,
+    token: &str,
+    digest: Option<&str>,
+) -> Result<(), String> {
     let _writer = credential_writer(path)?;
-    write_credential_locked_with(
-        path,
-        &serde_json::json!({"device_token": token}),
-        protect_credential_file,
-    )
+    let mut record = serde_json::json!({"device_token": token});
+    if let Some(digest) = digest {
+        record["pin_digest"] = digest.into();
+    }
+    write_credential_locked_with(path, &record, protect_credential_file)
 }
