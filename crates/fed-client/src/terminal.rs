@@ -87,20 +87,24 @@ pub fn ledgered_terminal_disposition(
     };
     match error.code.as_str() {
         "fed_body_too_large" => Recorded,
+        // fed-wire §8.8 lists the non-dispatch proofs. A ledgered
+        // fed_target_unavailable requires a durable non-dispatch proof (§8.5);
+        // a generic fed_internal from an older peer does not establish one.
         "fed_not_exposed"
         | "fed_unknown_module"
         | "fed_bad_call"
         | "fed_claim_unsupported"
         | "fed_not_deferrable"
         | "fed_deferred_quota_full"
-        | "fed_peer_away"
+        | "fed_payload_not_accepted"
+        | "fed_payload_too_large"
         | "fed_busy"
         | "fed_duplicate_effect"
         | "fed_ledger_full"
         | "fed_not_ready"
-        | "fed_target_unavailable"
-        | "fed_internal" => NotSent,
-        "fed_seq_fenced"
+        | "fed_target_unavailable" => NotSent,
+        "fed_internal"
+        | "fed_seq_fenced"
         | "fed_outcome_expired"
         | "fed_claim_mismatch"
         | fed_core::rdv::FED_SUSPENDED_TERMINAL => Ambiguous,
@@ -111,6 +115,34 @@ pub fn ledgered_terminal_disposition(
                 effect.incarnation, effect.seq
             );
             Ambiguous
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_wire_non_dispatch_refusals_settle_not_sent() {
+        use LedgeredTerminalDisposition::{Ambiguous, NotSent};
+        let effect = EffectRef {
+            incarnation: "origin".into(),
+            seq: 1,
+        };
+        for (code, expected) in [
+            ("fed_internal", Ambiguous),
+            ("fed_peer_away", Ambiguous),
+            ("fed_payload_not_accepted", NotSent),
+            ("fed_payload_too_large", NotSent),
+            ("fed_target_unavailable", NotSent),
+        ] {
+            let body = serde_json::json!({"code": code, "message": "refused"}).to_string();
+            assert_eq!(
+                ledgered_terminal_disposition(&effect, CallFrameKind::Error, body.as_bytes()),
+                expected,
+                "{code}"
+            );
         }
     }
 }

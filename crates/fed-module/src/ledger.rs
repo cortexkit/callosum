@@ -646,7 +646,7 @@ fn admission_decision(decision: LedgerAdmitDecision) -> AdmissionDecision {
         LedgerAdmitDecision::ReplayRecorded { kind, body, binary } => match recorded_kind(&kind) {
             Some(kind) => AdmissionDecision::ReplayRecorded { kind, body, binary },
             None => AdmissionDecision::Refuse {
-                code: "fed_internal",
+                code: "fed_dispatch_ambiguous",
                 message: "unknown recorded outcome".into(),
             },
         },
@@ -679,6 +679,22 @@ fn recorded_kind(kind: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::store::LedgerAnswer;
+
+    #[test]
+    fn unreadable_recorded_outcome_is_uncertain() {
+        let decision = admission_decision(LedgerAdmitDecision::ReplayRecorded {
+            kind: "unrecognized".into(),
+            body: Vec::new(),
+            binary: false,
+        });
+        assert!(matches!(
+            decision,
+            AdmissionDecision::Refuse {
+                code: "fed_dispatch_ambiguous",
+                ..
+            }
+        ));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn retention_store_wait_keeps_async_peer_tasks_running() {
