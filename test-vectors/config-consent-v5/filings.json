@@ -1,0 +1,2419 @@
+{
+  "cases": [
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {},
+          "policy_changes": []
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "plain-change",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:d90caddaf9b4c0312cb2d724544bb0a85986c30cbfb4639980e0244442340356"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:d90caddaf9b4c0312cb2d724544bb0a85986c30cbfb4639980e0244442340356"
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {
+            "example-module": {
+              "origin": "project",
+              "program:bin/tool": {
+                "new": {
+                  "args": [
+                    "--safe"
+                  ],
+                  "program": "bin/tool"
+                },
+                "old": null
+              }
+            }
+          },
+          "policy_changes": [
+            {
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "path": "declaration",
+              "reason": "Allow project reads"
+            },
+            {
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              },
+              "path": "subc.jsonc"
+            },
+            {
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null,
+              "path": "reviewed_program"
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "change-all-sections",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:3ebfaa30519da0490408f673a9c382d223b461a77658e99b54a21dc4f4bead3c"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "launch_manifests": [
+            {
+              "module_id": "example-module",
+              "origin": "project",
+              "programs": [
+                {
+                  "input": "bin/tool",
+                  "new": {
+                    "args": [
+                      "--safe"
+                    ],
+                    "program": "bin/tool"
+                  },
+                  "old": null
+                }
+              ]
+            }
+          ],
+          "plan_digest": "sha256:3ebfaa30519da0490408f673a9c382d223b461a77658e99b54a21dc4f4bead3c",
+          "policy_changes": [
+            {
+              "kind": "declaration",
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "reason": "Allow project reads"
+            },
+            {
+              "kind": "subc_jsonc",
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              }
+            },
+            {
+              "kind": "reviewed_program",
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [],
+          "launch_manifests": {
+            "example-module": {
+              "origin": "project",
+              "program:bin/tool": {
+                "new": {
+                  "args": [
+                    "--safe"
+                  ],
+                  "program": "bin/tool"
+                },
+                "old": null
+              }
+            }
+          },
+          "policy_changes": []
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "program-only",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:1de7cefdaad095bd1a714323e303e94a8d1428ca6b1e40ecc2dc394009dd5df4"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [],
+          "launch_manifests": [
+            {
+              "module_id": "example-module",
+              "origin": "project",
+              "programs": [
+                {
+                  "input": "bin/tool",
+                  "new": {
+                    "args": [
+                      "--safe"
+                    ],
+                    "program": "bin/tool"
+                  },
+                  "old": null
+                }
+              ]
+            }
+          ],
+          "plan_digest": "sha256:1de7cefdaad095bd1a714323e303e94a8d1428ca6b1e40ecc2dc394009dd5df4"
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {},
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "fields": [],
+          "launch_manifests": {},
+          "policy_changes": [
+            {
+              "kind": "layer_file",
+              "layer": "user",
+              "module_id": "example-module",
+              "new": {
+                "absent": true
+              },
+              "old": {
+                "bytes": 42,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "layer-file-only",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:d9980837dd4d594164c6ca74519fbb7ea5382025ab61b8ad4bbda23583fc0b05"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [],
+          "plan_digest": "sha256:d9980837dd4d594164c6ca74519fbb7ea5382025ab61b8ad4bbda23583fc0b05",
+          "policy_changes": [
+            {
+              "kind": "layer_file",
+              "layer": "user",
+              "module_id": "example-module",
+              "new": {
+                "absent": true
+              },
+              "old": {
+                "bytes": 42,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "rollback",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_programs": [
+              {
+                "approved_then": {
+                  "program": "bin/tool",
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "input": "bin/tool",
+                "module_id": "example-module",
+                "on_disk_now": {
+                  "program": "bin/tool",
+                  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                },
+                "reason": "program changed since that version"
+              }
+            ],
+            "rollback_to": 41,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {
+            "example-module": {
+              "origin": "project",
+              "program:bin/tool": {
+                "new": {
+                  "args": [
+                    "--safe"
+                  ],
+                  "program": "bin/tool"
+                },
+                "old": null
+              },
+              "program_changed_since_active": true,
+              "program_changed_since_target": true
+            }
+          },
+          "policy_changes": [
+            {
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "path": "declaration",
+              "reason": "Allow project reads"
+            },
+            {
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              },
+              "path": "subc.jsonc"
+            },
+            {
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null,
+              "path": "reviewed_program"
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "rollback",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:18c688da627a79f795fec5e5380ece3d60186cafd5849cfa76fc96132b1976b7"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "rollback",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_programs": [
+              {
+                "approved_then": {
+                  "program": "bin/tool",
+                  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                "input": "bin/tool",
+                "module_id": "example-module",
+                "on_disk_now": {
+                  "program": "bin/tool",
+                  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }
+              }
+            ],
+            "rollback_to": "41"
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "launch_manifests": [
+            {
+              "module_id": "example-module",
+              "origin": "project",
+              "program_changed_since_active": true,
+              "program_changed_since_target": true,
+              "programs": [
+                {
+                  "input": "bin/tool",
+                  "new": {
+                    "args": [
+                      "--safe"
+                    ],
+                    "program": "bin/tool"
+                  },
+                  "old": null
+                }
+              ]
+            }
+          ],
+          "plan_digest": "sha256:18c688da627a79f795fec5e5380ece3d60186cafd5849cfa76fc96132b1976b7",
+          "policy_changes": [
+            {
+              "kind": "declaration",
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "reason": "Allow project reads"
+            },
+            {
+              "kind": "subc_jsonc",
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              }
+            },
+            {
+              "kind": "reviewed_program",
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "future",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {
+            "example-module": {
+              "origin": "project",
+              "program:bin/tool": {
+                "new": {
+                  "args": [
+                    "--safe"
+                  ],
+                  "program": "bin/tool"
+                },
+                "old": null
+              }
+            }
+          },
+          "policy_changes": [
+            {
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "path": "declaration",
+              "reason": "Allow project reads"
+            },
+            {
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              },
+              "path": "subc.jsonc"
+            },
+            {
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null,
+              "path": "reviewed_program"
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "unknown-transition",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:90c8405ffb21861b0339b813e7675a62fc6dfd949d11ebc07663440206080243"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "launch_manifests": [
+            {
+              "module_id": "example-module",
+              "origin": "project",
+              "programs": [
+                {
+                  "input": "bin/tool",
+                  "new": {
+                    "args": [
+                      "--safe"
+                    ],
+                    "program": "bin/tool"
+                  },
+                  "old": null
+                }
+              ]
+            }
+          ],
+          "other_sections": {
+            "apply_plan": {
+              "module_transitions": {
+                "example-module": {
+                  "deferred_live_fields": [
+                    "settings.enabled"
+                  ],
+                  "explanation": "Restart the module to apply its new settings.",
+                  "transition": "future",
+                  "waits_for_daemon_restart": false,
+                  "waits_for_next_start": false,
+                  "whole_generation": true
+                }
+              }
+            }
+          },
+          "plan_digest": "sha256:90c8405ffb21861b0339b813e7675a62fc6dfd949d11ebc07663440206080243",
+          "policy_changes": [
+            {
+              "kind": "declaration",
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "reason": "Allow project reads"
+            },
+            {
+              "kind": "subc_jsonc",
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              }
+            },
+            {
+              "kind": "reviewed_program",
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {
+            "example-module": {
+              "origin": "project",
+              "program:bin/tool": {
+                "new": {
+                  "args": [
+                    "--safe"
+                  ],
+                  "program": "bin/tool"
+                },
+                "old": null
+              },
+              "program_changed_since_target": true
+            }
+          },
+          "policy_changes": [
+            {
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "path": "declaration",
+              "reason": "Allow project reads"
+            },
+            {
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              },
+              "path": "subc.jsonc"
+            },
+            {
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null,
+              "path": "reviewed_program"
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "target-flag",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:ed023554e71eb91f5f189f87999de2252ce1d1fc8d1fac9965be85c5ff4b5128"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "launch_manifests": [
+            {
+              "module_id": "example-module",
+              "origin": "project",
+              "program_changed_since_target": true,
+              "programs": [
+                {
+                  "input": "bin/tool",
+                  "new": {
+                    "args": [
+                      "--safe"
+                    ],
+                    "program": "bin/tool"
+                  },
+                  "old": null
+                }
+              ]
+            }
+          ],
+          "plan_digest": "sha256:ed023554e71eb91f5f189f87999de2252ce1d1fc8d1fac9965be85c5ff4b5128",
+          "policy_changes": [
+            {
+              "kind": "declaration",
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "reason": "Allow project reads"
+            },
+            {
+              "kind": "subc_jsonc",
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              }
+            },
+            {
+              "kind": "reviewed_program",
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {
+            "example-module": {
+              "origin": "project",
+              "program:bin/tool": {
+                "new": {
+                  "args": [
+                    "--safe"
+                  ],
+                  "program": "bin/tool"
+                },
+                "old": null
+              },
+              "program_changed_since_active": true
+            }
+          },
+          "policy_changes": [
+            {
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "path": "declaration",
+              "reason": "Allow project reads"
+            },
+            {
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              },
+              "path": "subc.jsonc"
+            },
+            {
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null,
+              "path": "reviewed_program"
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "active-flag",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:e0678455e1377db9b1df6cbf445f528124e75d6ccd2a807b7850b799f0e4247b"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "launch_manifests": [
+            {
+              "module_id": "example-module",
+              "origin": "project",
+              "program_changed_since_active": true,
+              "programs": [
+                {
+                  "input": "bin/tool",
+                  "new": {
+                    "args": [
+                      "--safe"
+                    ],
+                    "program": "bin/tool"
+                  },
+                  "old": null
+                }
+              ]
+            }
+          ],
+          "plan_digest": "sha256:e0678455e1377db9b1df6cbf445f528124e75d6ccd2a807b7850b799f0e4247b",
+          "policy_changes": [
+            {
+              "kind": "declaration",
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "reason": "Allow project reads"
+            },
+            {
+              "kind": "subc_jsonc",
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              }
+            },
+            {
+              "kind": "reviewed_program",
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [],
+          "launch_manifests": {
+            "example-module": {
+              "program_changed_since_active": true
+            }
+          },
+          "policy_changes": []
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "flag-only",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:f5bb975278a8c0941dac355cb111946014ce0b32634f74123a764772dec3b32e"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [],
+          "launch_manifests": [
+            {
+              "module_id": "example-module",
+              "program_changed_since_active": true,
+              "programs": []
+            }
+          ],
+          "plan_digest": "sha256:f5bb975278a8c0941dac355cb111946014ce0b32634f74123a764772dec3b32e"
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "This module's open connections close and reopen under the new settings.",
+                "transition": "route_rebind",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": false
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {},
+          "policy_changes": [
+            {
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "path": "declaration",
+              "reason": "Allow project reads"
+            },
+            {
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              },
+              "path": "subc.jsonc"
+            },
+            {
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null,
+              "path": "reviewed_program"
+            }
+          ]
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "route-rebind",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:0f809f768ce1ec3c7db868578dedcda7fd5f3fb47848878ce742976fa37a7145"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "This module's open connections close and reopen under the new settings.",
+                "module_id": "example-module",
+                "transition": "route_rebind",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": false
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:0f809f768ce1ec3c7db868578dedcda7fd5f3fb47848878ce742976fa37a7145",
+          "policy_changes": [
+            {
+              "kind": "declaration",
+              "module_id": "example-module",
+              "new": {
+                "read": true
+              },
+              "old": null,
+              "reason": "Allow project reads"
+            },
+            {
+              "kind": "subc_jsonc",
+              "new": {
+                "redacted": true
+              },
+              "old": {
+                "redacted": true
+              }
+            },
+            {
+              "kind": "reviewed_program",
+              "module_id": "example-module",
+              "new": "bin/tool",
+              "old": null
+            }
+          ]
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": {
+                  "a": {
+                    "nested": false
+                  },
+                  "z": [
+                    true,
+                    {
+                      "a": 1000,
+                      "b": 1.1
+                    }
+                  ]
+                }
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": {
+                  "previous": true
+                }
+              },
+              "old_source": "default",
+              "path": "settings.json",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {},
+          "policy_changes": []
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "json-object",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:36bfc8d0f3c0258631852767e43f7e8fdadfde2745aeffeab775904a69698ba3"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "a": {
+                  "nested": false
+                },
+                "z": [
+                  true,
+                  {
+                    "a": 1000,
+                    "b": 1.1
+                  }
+                ]
+              },
+              "new_source": "project",
+              "old": {
+                "previous": true
+              },
+              "old_source": "default",
+              "path": "settings.json",
+              "project_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:36bfc8d0f3c0258631852767e43f7e8fdadfde2745aeffeab775904a69698ba3"
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": true
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": false
+              },
+              "old_source": "default",
+              "path": "settings.json",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {},
+          "policy_changes": []
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "json-boolean",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:39083591900eb4f61e605b50664225ec6737d483bc0026c8f62695e74c3cf98d"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.json",
+              "project_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:39083591900eb4f61e605b50664225ec6737d483bc0026c8f62695e74c3cf98d"
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": 1.1
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "automatic"
+              },
+              "old_source": "default",
+              "path": "settings.choice",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {},
+          "policy_changes": []
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "string-or-number",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:f124fe6b269090866c5034f38a9f0ca45b3ab1df56ecbca2c47f699e468fb64d"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": 1.1,
+              "new_source": "project",
+              "old": "automatic",
+              "old_source": "default",
+              "path": "settings.choice",
+              "project_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:f124fe6b269090866c5034f38a9f0ca45b3ab1df56ecbca2c47f699e468fb64d"
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    },
+    {
+      "daemon_plan": {
+        "active_generations": {
+          "sample": 3
+        },
+        "base_generation": 3,
+        "base_revision": 42,
+        "changeset": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply_plan": {
+            "module_transitions": {
+              "example-module": {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            },
+            "operation": "change",
+            "previous": {
+              "private_commit_material": true
+            },
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "reviewed_programs": {
+              "private_commit_material": true
+            },
+            "rollback_to": null,
+            "snapshot": {
+              "private_commit_material": true
+            }
+          },
+          "fields": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": 1000.0
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "previous"
+              },
+              "old_source": "default",
+              "path": "settings.thousand",
+              "project_id": "example-project",
+              "reasons": []
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": 1.1
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "previous"
+              },
+              "old_source": "default",
+              "path": "settings.fraction",
+              "project_id": "example-project",
+              "reasons": []
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": 1e-6
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "previous"
+              },
+              "old_source": "default",
+              "path": "settings.small_fixed",
+              "project_id": "example-project",
+              "reasons": []
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": 1e-7
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "previous"
+              },
+              "old_source": "default",
+              "path": "settings.small_exponent",
+              "project_id": "example-project",
+              "reasons": []
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": 123456789012.5
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "previous"
+              },
+              "old_source": "default",
+              "path": "settings.large_fraction",
+              "project_id": "example-project",
+              "reasons": []
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": 9007199254740991
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "previous"
+              },
+              "old_source": "default",
+              "path": "settings.max_safe_integer",
+              "project_id": "example-project",
+              "reasons": []
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": {
+                "kind": "value",
+                "value": -0.5
+              },
+              "new_source": "project",
+              "old": {
+                "kind": "value",
+                "value": "previous"
+              },
+              "old_source": "default",
+              "path": "settings.negative",
+              "project_id": "example-project",
+              "reasons": []
+            }
+          ],
+          "launch_manifests": {},
+          "policy_changes": []
+        },
+        "daemon_incarnation": "test-daemon",
+        "input_vector": {
+          "inputs": {
+            "subc.jsonc": {
+              "state": "absent"
+            }
+          }
+        }
+      },
+      "name": "number-layout",
+      "params": {
+        "binding": {
+          "base_revision": "42",
+          "correlation": "fake-correlation",
+          "input_vector": {
+            "inputs": {
+              "subc.jsonc": {
+                "state": "absent"
+              }
+            }
+          },
+          "plan_digest": "sha256:7cc7e7798d24bca8d83ca78bd1437b12bb31e3d11be55fe1198420b957be3069"
+        },
+        "config_plan": {
+          "affected_projects": [
+            "example-project"
+          ],
+          "apply": {
+            "modules": [
+              {
+                "deferred_live_fields": [
+                  "settings.enabled"
+                ],
+                "explanation": "Restart the module to apply its new settings.",
+                "module_id": "example-module",
+                "transition": "module_restart",
+                "waits_for_daemon_restart": false,
+                "waits_for_next_start": false,
+                "whole_generation": true
+              }
+            ],
+            "operation": "change",
+            "review": {
+              "supervisor_reconcile": true
+            },
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": 1000.0,
+              "new_source": "project",
+              "old": "previous",
+              "old_source": "default",
+              "path": "settings.thousand",
+              "project_id": "example-project"
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": 1.1,
+              "new_source": "project",
+              "old": "previous",
+              "old_source": "default",
+              "path": "settings.fraction",
+              "project_id": "example-project"
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": 1e-6,
+              "new_source": "project",
+              "old": "previous",
+              "old_source": "default",
+              "path": "settings.small_fixed",
+              "project_id": "example-project"
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": 1e-7,
+              "new_source": "project",
+              "old": "previous",
+              "old_source": "default",
+              "path": "settings.small_exponent",
+              "project_id": "example-project"
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": 123456789012.5,
+              "new_source": "project",
+              "old": "previous",
+              "old_source": "default",
+              "path": "settings.large_fraction",
+              "project_id": "example-project"
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": 9007199254740991,
+              "new_source": "project",
+              "old": "previous",
+              "old_source": "default",
+              "path": "settings.max_safe_integer",
+              "project_id": "example-project"
+            },
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": -0.5,
+              "new_source": "project",
+              "old": "previous",
+              "old_source": "default",
+              "path": "settings.negative",
+              "project_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:7cc7e7798d24bca8d83ca78bd1437b12bb31e3d11be55fe1198420b957be3069"
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      }
+    }
+  ],
+  "version": 5
+}
