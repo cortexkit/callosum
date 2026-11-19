@@ -109,10 +109,17 @@ pub enum OriginCallError {
     BodyTooLarge,
     /// The deadline is outside the configured wire range.
     InvalidDeadline,
-    /// The call deadline elapsed; for a sent mutation this does not prove non-dispatch.
+    /// The call deadline elapsed before it was enqueued.
     Deadline,
-    /// The session closed before a pure reply was received.
+    /// The session closed before a call could be enqueued.
     SessionClosed,
+    /// A call was enqueued, but its outcome could not be established.
+    OutcomeUnknown {
+        /// The original effect ID; allocating a fresh ID may repeat an effect.
+        effect: EffectRef,
+        /// The reason the origin could not determine the outcome.
+        reason: String,
+    },
     /// A terminal replay omitted its body.
     BodyOmitted,
     /// Recovery durably established that the operation did not dispatch.
@@ -140,6 +147,13 @@ impl fmt::Display for OriginCallError {
             Self::InvalidDeadline => "deadline is outside the allowed range",
             Self::Deadline => "call deadline elapsed",
             Self::SessionClosed => "call session closed",
+            Self::OutcomeUnknown { effect, reason } => {
+                return write!(
+                    f,
+                    "call outcome unknown: {reason} [effect:{}:{}]",
+                    effect.incarnation, effect.seq
+                )
+            }
             Self::BodyOmitted => "peer omitted the terminal body",
             Self::NotSent => "recovery established that the call did not dispatch",
             Self::Ambiguous => "recovery could not establish whether the call dispatched",
@@ -698,20 +712,48 @@ impl<S: ClientStore> ClientCoordinator<S> {
         };
         mutation.mark_queued();
         match self.wait_reply(deadline, live).await {
-            Ok(reply) => match mutation
-                .settle_live(reply.terminal, reply.body_omitted)
-                .await
-            {
-                Ok(terminal) => return Ok(terminal),
-                Err(CoordinatorError::NonSettling { .. }) => {}
-                Err(error) => return Err(error.into()),
-            },
+            Ok(reply) => {
+                let advisory = if reply.body_omitted || !reply.terminal.binary {
+                    crate::nonsettling_terminal(
+                        reply.terminal.kind,
+                        &reply.terminal.body,
+                        reply.body_omitted,
+                    )
+                } else {
+                    None
+                };
+                if let Some((code, message)) = advisory {
+                    // Revoke this exact transport while the mutation still
+                    // owns the lane. A successor can recover the durable row.
+                    session.close();
+                    return Err(OriginCallError::OutcomeUnknown {
+                        effect,
+                        reason: format!("{code}: {message}"),
+                    });
+                }
+                return mutation
+                    .settle_live(reply.terminal, reply.body_omitted)
+                    .await
+                    .map_err(Into::into);
+            }
             Err(OriginCallError::SessionClosed) => drop(mutation),
-            Err(error) => return Err(error),
+            Err(error) => {
+                session.close();
+                return Err(OriginCallError::OutcomeUnknown {
+                    effect,
+                    reason: error.to_string(),
+                });
+            }
         }
         // The lane must be released before waiting: the successor takes that
         // same lane and delivers only after reconciliation has committed.
-        match self.wait_reply(deadline, recovered).await? {
+        match self
+            .wait_reply(deadline, recovered)
+            .await
+            .map_err(|error| OriginCallError::OutcomeUnknown {
+                effect,
+                reason: error.to_string(),
+            })? {
             RecoverySettlement::Recorded { kind, binary, body } => {
                 Ok(Terminal { kind, binary, body })
             }

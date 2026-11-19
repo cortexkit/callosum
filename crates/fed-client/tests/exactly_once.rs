@@ -1372,6 +1372,68 @@ async fn origin_call_framed_pure_replies_keep_binary_and_json_bytes_unchanged() 
 }
 
 #[tokio::test]
+async fn nonsettling_mutation_retires_transport_for_recovery() {
+    assert_uncertain_mutation_retires_transport(true).await;
+}
+
+#[tokio::test]
+async fn timed_out_written_mutation_retires_transport_for_recovery() {
+    assert_uncertain_mutation_retires_transport(false).await;
+}
+
+async fn assert_uncertain_mutation_retires_transport(reply: bool) {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let call = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), 500)
+                .await
+        }
+    });
+    let effect = wire.chunk(true).await;
+    if reply {
+        wire.write_terminal(
+            &effect,
+            &Terminal {
+                kind: CallFrameKind::Error,
+                binary: false,
+                body: br#"{"code":"fed_dispatch_ambiguous","message":"outcome unknown"}"#.to_vec(),
+            },
+        )
+        .await;
+    }
+    let error = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "{error}"
+    );
+    assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let install = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    assert!(timeout(GUARD, install).await.unwrap().unwrap().is_ok());
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::Recorded { .. }
+    ));
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn origin_call_recovers_an_opaque_response_without_resending() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
