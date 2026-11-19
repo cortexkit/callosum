@@ -158,6 +158,322 @@ async fn origin_watch_session_drop_ends_locally_without_resubscribe() {
 }
 
 #[tokio::test]
+async fn origin_watch_duplicate_incumbent_delivers_error_before_provider_disconnect() {
+    timeout(
+        Duration::from_secs(30),
+        origin_watch_provider_session_loss(true),
+    )
+    .await
+    .expect("duplicate-session replacement did not finish");
+}
+
+#[tokio::test]
+async fn origin_watch_computer_transport_drop_delivers_error_and_keeps_provider() {
+    timeout(
+        Duration::from_secs(30),
+        origin_watch_provider_session_loss(false),
+    )
+    .await
+    .expect("computer transport drop did not finish");
+}
+
+#[tokio::test]
+async fn origin_watch_provider_session_loss_aborts_stuck_stops_at_shared_deadline() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let (_session, _events, _, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let first = provider_reconcile_test_module();
+    let mut second = first.clone();
+    second.module_id = "also-stuck".into();
+    link.reconcile_providers(1, vec![first, second]).await;
+    let tasks = {
+        let mut providers = link.providers.lock().unwrap();
+        let entries = &mut providers.as_mut().unwrap().providers;
+        assert_eq!(entries.len(), 2);
+        entries
+            .values_mut()
+            .map(|entry| {
+                // The fake task never observes the SDK stop request.
+                entry.stop = Some(ModuleStopHandle::new());
+                (entry.authority_generation, entry.task.abort_handle())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let teardown = link.teardown_reachable_close_inner(false, ProviderStopMode::FlushReplies);
+    tokio::pin!(teardown);
+    assert!(futures_util::poll!(&mut teardown).is_pending());
+    tokio::time::advance(Duration::from_millis(1_999)).await;
+    assert!(futures_util::poll!(&mut teardown).is_pending());
+    assert!(tasks.iter().all(|(_, task)| !task.is_finished()));
+    // The Tokio timer wheel rounds deadlines up to a millisecond tick.
+    tokio::time::timeout_at(started + Duration::from_millis(2_005), &mut teardown)
+        .await
+        .expect("both provider stops must share the two-second deadline");
+    tokio::time::resume();
+
+    for (generation, task) in tasks {
+        timeout(Duration::from_secs(30), async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("provider {generation} was not aborted"));
+    }
+    harness.cleanup();
+}
+
+async fn origin_watch_provider_session_loss(duplicate: bool) {
+    use crate::subc::scripted_daemon::reply;
+    use subc_protocol::session::ModuleControlRequest;
+    use subc_protocol::FrameType;
+    use subc_transport::{connection_file, read_frame, write_frame};
+    use tokio::io::AsyncWriteExt;
+
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let (mut session, events, _, _) = harness.peer_session(None, None);
+    let (_, accepted_rx) = mpsc::channel(1);
+    let (_, control_rx) = mpsc::channel(1);
+    let mut manager = ConnectionManager::new(PeerRuntime {
+        shared: Arc::clone(&session.shared),
+        peer: Arc::clone(&session.peer),
+        origin: PeerOrigin::StaticProfile,
+        admission: Arc::clone(&harness.admission),
+        mutating_lane: Arc::clone(&harness.lane),
+        accepted_rx,
+        control_rx,
+    });
+    session.link = Arc::clone(&manager.link);
+    manager.link.session.install(harness.handle.clone());
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let key = [7; connection_file::MIN_KEY_LEN];
+    let daemon_id = [0; connection_file::DAEMON_ID_LEN];
+    connection_file::write_atomic(
+        &session.shared.connection_file,
+        &connection_file::ConnectionInfo {
+            schema: connection_file::SCHEMA_VERSION,
+            wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+            endpoints: vec![connection_file::Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: key.to_vec(),
+            daemon_id,
+            pid: std::process::id(),
+            daemon_ver: "0.39.0".into(),
+        },
+    )
+    .unwrap();
+    let modules = fed_core::catalog::translate_snapshot(
+        &provider_catalog_body(vec![serde_json::json!({
+            "module_id": "fixture-module", "module_version": "1",
+            "management": {"operations": [
+                {"name": "fixture.watch", "kind": "query", "delivery": "watch"}
+            ]}
+        })]),
+        fed_core::catalog::CatalogNegotiation {
+            subscriptions: true,
+            deferred_v1: false,
+        },
+    )
+    .unwrap();
+    let (_, mut local) = tokio::join!(manager.link.reconcile_providers(1, modules), async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        subc_transport::authenticate_server(
+            &mut stream,
+            &key,
+            &daemon_id,
+            "test",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        let hello = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let ack = subc_protocol::ModuleHelloAckBody {
+            negotiated_ver: subc_protocol::PROTOCOL_VERSION,
+            subc_ops: Vec::new(),
+            subc_capabilities: Vec::new(),
+            storage: None,
+            machine_id: None,
+        };
+        write_frame(
+            &mut stream,
+            &reply(
+                FrameType::HelloAck,
+                0,
+                0,
+                hello.header.corr,
+                serde_json::to_vec(&ack).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        stream
+    });
+    assert_eq!(
+        harness
+            .admission
+            .provider_lifecycle_count(ProviderLifecycle::Active),
+        1
+    );
+
+    let route = origin_watch_bind(subc_client_rs::RouteHandle::detached(12, 1));
+    let bind = ModuleControlRequest::RouteBind {
+        route_channel: route.handle.channel,
+        epoch: route.handle.epoch,
+        target: route.target,
+        identity: route.identity,
+        principal: None,
+        consumer_capabilities: None,
+        role_versions: None,
+        admission_facts: None,
+        scope: None,
+        call_mode: Some(route.call_mode),
+    };
+    write_frame(
+        &mut local,
+        &reply(
+            FrameType::Request,
+            0,
+            0,
+            1,
+            serde_json::to_vec(&bind).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let bound = read_frame(&mut local).await.unwrap().unwrap();
+    assert_eq!(
+        bound.header.ty,
+        FrameType::Response,
+        "route bind: {bound:?}"
+    );
+    write_frame(
+        &mut local,
+        &reply(FrameType::Request, 12, 1, 2, origin_watch_body()),
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(session.run(events));
+    let id = origin_watch_open(&mut harness).await;
+    origin_watch_send(
+        &mut harness,
+        serde_json::json!({"type":"notice","id":id}),
+        b"ready",
+    )
+    .await;
+    let notice = read_frame(&mut local).await.unwrap().unwrap();
+    assert_eq!(notice.header.ty, FrameType::StreamData);
+    assert_eq!(notice.body, b"ready");
+
+    let mut active = None;
+    let mut dormant = None;
+    if duplicate {
+        let (stream, noise, negotiated, ours, initiator_pubkey, replacement_peer) =
+            established_session(
+                ArbitrationCarrier::Tcp,
+                1_000,
+                "0000000000000000000000000000000a",
+            )
+            .await;
+        manager.install_active_session(
+            &mut active,
+            ActivePeerSession {
+                candidate: SessionCandidate {
+                    connection_attempt_id_hex: Some("0000000000000000000000000000000b".into()),
+                    initiator_pubkey,
+                },
+                handle: harness.handle.clone(),
+                task,
+                notices: mpsc::channel(1).1,
+                carrier: CarrierKind::Tcp,
+                negotiated: harness.negotiated.clone(),
+            },
+        );
+        let challenger = PreparedSession {
+            stream,
+            noise,
+            negotiated,
+            ours,
+            candidate: SessionCandidate {
+                connection_attempt_id_hex: Some("0000000000000000000000000000000a".into()),
+                initiator_pubkey,
+            },
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+            own_record_generation: 0,
+            remote_pairing_generation: None,
+        };
+        let ((), ()) = tokio::join!(
+            manager.admit_prepared(&mut active, &mut dormant, challenger),
+            async {
+                assert_origin_watch_session_closed(&mut local).await;
+                let close = read_frame(&mut local).await.unwrap();
+                assert_eq!(
+                    close.map(|frame| (frame.header.ty, frame.header.channel)),
+                    Some((FrameType::Goodbye, 0)),
+                    "the provider must flush its terminal before orderly deregistration, not disconnect bare"
+                );
+                local.shutdown().await.unwrap();
+            }
+        );
+        let winner = manager.take_active_session(&mut active).unwrap();
+        assert_eq!(
+            winner.candidate.connection_attempt_id_hex.as_deref(),
+            Some("0000000000000000000000000000000a")
+        );
+        winner.handle.bye(SHUTDOWN_BYE).await.unwrap();
+        let _ = winner.task.await.unwrap();
+        replacement_peer.abort();
+    } else {
+        harness.peer_stream.shutdown().await.unwrap();
+        let reason = task.await.unwrap();
+        assert!(
+            matches!(reason, CloseReason::Transport { .. }),
+            "{reason:?}"
+        );
+        assert_eq!(
+            manager.after_session_close(&reason, CarrierKind::Tcp).await,
+            SessionCloseClass::Dormant
+        );
+        let dormant = manager.enter_dormant(harness.negotiated.clone());
+        assert_origin_watch_session_closed(&mut local).await;
+        assert_eq!(
+            harness
+                .admission
+                .provider_lifecycle_count(ProviderLifecycle::Active),
+            1
+        );
+        drop(dormant);
+        local.shutdown().await.unwrap();
+    }
+    harness.cleanup();
+}
+
+async fn assert_origin_watch_session_closed(local: &mut TcpStream) {
+    let frame = subc_transport::read_frame(local)
+        .await
+        .expect("provider connection reset before the watch terminal")
+        .expect("provider connection closed before the watch terminal");
+    assert_eq!(frame.header.ty, subc_protocol::FrameType::Error);
+    assert_eq!(
+        (frame.header.channel, frame.header.epoch, frame.header.corr),
+        (12, 1, 2)
+    );
+    let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(error.code, "fed_subscription_ended");
+    assert_eq!(
+        error.detail,
+        Some(serde_json::json!({"reason":"session_closed"}))
+    );
+}
+
+#[tokio::test]
 async fn origin_watch_cap_counts_pending_across_providers_and_sends_nothing_at_cap() {
     let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
     harness.negotiated.peer_max_subscriptions = Some(1);

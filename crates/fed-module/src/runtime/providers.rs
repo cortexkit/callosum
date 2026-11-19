@@ -721,6 +721,7 @@ impl ProviderSet {
                     module_version: registered_module_version.clone(),
                     handle: Box::new(FakeProviderModuleHandle),
                     task,
+                    stop: None,
                     concurrency: module.concurrency,
                     tool_modes,
                     ops_modes,
@@ -730,14 +731,20 @@ impl ProviderSet {
             });
         }
 
-        let (handle, serve_future) = match serve_with_handle(
-            &self.shared.connection_file,
-            manifest,
-            reexport::DeferredProviderHandler(handler),
-        )
-        .await
+        let stop = ModuleStopHandle::new();
+        let (handle, serve_future) = match ServeOptions::default()
+            .with_stop_handle(stop.clone())
+            // The SDK uses this budget once for handlers and once for the writer.
+            .with_writer_drain_timeout(PROVIDER_SESSION_LOSS_STOP_BUDGET / 2)
+            .serve_with_handle(
+                &self.shared.connection_file,
+                manifest,
+                reexport::DeferredProviderHandler(handler),
+            )
+            .await
         {
-            Ok(provider) => provider,
+            Ok(Some(provider)) => provider,
+            Ok(None) => return Err("re-export provider stopped before registration".into()),
             Err(error) => return Err(error.to_string()),
         };
         if !self
@@ -771,6 +778,7 @@ impl ProviderSet {
                 module_version: registered_module_version,
                 handle: Box::new(handle),
                 task,
+                stop: Some(stop),
                 concurrency: module.concurrency,
                 tool_modes,
                 ops_modes,
@@ -780,13 +788,22 @@ impl ProviderSet {
         })
     }
 
-    pub(super) async fn teardown_all(&mut self) {
+    pub(super) async fn teardown_all(&mut self, mode: ProviderStopMode) {
+        let deadline = tokio::time::Instant::now() + PROVIDER_SESSION_LOSS_STOP_BUDGET;
+        let mut stopping = Vec::new();
         for (id, entry) in self.providers.drain() {
             let generation = entry.authority_generation;
             self.admission.freeze_provider(generation);
             self.admission.force_cancel_provider(generation);
-            entry.task.abort();
-            drop(entry.task);
+            match (mode, entry.stop) {
+                (ProviderStopMode::FlushReplies, Some(stop)) => {
+                    // Returning a watch outcome does not mean it is on the wire.
+                    // Let the SDK send it before closing its registration.
+                    stop.stop();
+                    stopping.push(tokio_util::task::AbortOnDropHandle::new(entry.task));
+                }
+                _ => entry.task.abort(),
+            }
             drop(entry.handle);
             let admission = Arc::clone(&self.admission);
             tokio::spawn(async move {
@@ -794,7 +811,7 @@ impl ProviderSet {
                 let _ = admission.retire_provider(generation);
             });
             tracing::info!(target: "runtime",
-                "re-export fed:{}:{id} torn down (session loss)",
+                "re-export fed:{}:{id} retiring (session loss)",
                 self.fingerprint
             );
         }
@@ -802,6 +819,14 @@ impl ProviderSet {
         self.shared
             .health
             .release_catalog_modules(&self.fingerprint);
+        // Give the registrations one shared deadline; dropping the handles
+        // aborts any task the SDK did not stop in time.
+        let _ = join_all(
+            stopping
+                .iter_mut()
+                .map(|task| tokio::time::timeout_at(deadline, task)),
+        )
+        .await;
     }
 }
 
