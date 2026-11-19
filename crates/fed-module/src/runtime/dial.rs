@@ -2433,7 +2433,11 @@ impl ConnectionManager {
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
     ) -> ReconcileResult {
-        let permit = RecoveryPermit::acquire(Arc::clone(&self.link.recovery_lock)).await;
+        let permit = RecoveryPermit::acquire_with_poison(
+            Arc::clone(&self.link.recovery_lock),
+            Arc::clone(&self.link.recovery_poison),
+        )
+        .await;
         let result = if negotiated.peer_supports_effects() {
             match handle {
                 Some(handle) => {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio::{sync::Notify, task::JoinHandle};
 
-use crate::CoordinatorError;
+use crate::{recovery::RecoveryPoisonLatch, CoordinatorError};
 
 const STOPPED: usize = 1 << (usize::BITS - 1);
 
@@ -14,9 +14,17 @@ const STOPPED: usize = 1 << (usize::BITS - 1);
 pub(crate) struct Work {
     state: AtomicUsize,
     changed: Notify,
+    pub(crate) recovery_poison: Arc<RecoveryPoisonLatch>,
 }
 
 impl Work {
+    pub(crate) fn with_recovery_poison(recovery_poison: Arc<RecoveryPoisonLatch>) -> Self {
+        Self {
+            recovery_poison,
+            ..Self::default()
+        }
+    }
+
     fn register(self: &Arc<Self>) -> Result<Registration, CoordinatorError> {
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {

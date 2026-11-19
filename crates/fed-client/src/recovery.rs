@@ -11,7 +11,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
@@ -234,6 +234,13 @@ impl Default for EffectStatusQueryPacer {
     }
 }
 
+/// Process-local poison alarms whose durable writes still need to succeed.
+/// Keep one latch across recovery passes for the lifetime of the host's store.
+#[derive(Default)]
+pub struct RecoveryPoisonLatch {
+    pending: StdMutex<HashMap<(String, String), String>>,
+}
+
 /// Exclusive ownership of this peer's reconciliation pass.
 pub struct RecoveryPermit {
     /// Shared so a store unit on the blocking pool can keep the peer's
@@ -276,7 +283,7 @@ pub trait RecoveryWaiters: Send + Sync {
     fn effects(&self) -> Vec<EffectRef>;
     /// Resolve an obligation that has no durable intent.
     fn resolve_vacuous(&self, effect: &EffectRef);
-    /// Reflect a durably persisted poison in the admission gate.
+    /// Immediately fence this epoch in the admission gate, even if the durable write fails.
     fn poison_epoch(&self, epoch: &str);
     /// Deliver a durably acknowledged settlement to its waiter, if still owned.
     fn deliver(
@@ -307,9 +314,21 @@ pub struct RecoveryContext<A = (), O = ()> {
 }
 
 impl RecoveryPermit {
-    /// Acquire the same peer lock used by the host across all its sessions.
+    /// Acquire a peer lock for a standalone pass. Hosts that recover across
+    /// successive transports should use [`Self::acquire_with_poison`].
     pub async fn acquire(lock: Arc<Mutex<()>>) -> Self {
-        Self::with_guard(lock.lock_owned().await, Arc::default())
+        Self::acquire_with_poison(lock, Arc::default()).await
+    }
+
+    /// Acquire the host's peer lock while retaining poison across transports.
+    pub async fn acquire_with_poison(
+        lock: Arc<Mutex<()>>,
+        recovery_poison: Arc<RecoveryPoisonLatch>,
+    ) -> Self {
+        Self::with_guard(
+            lock.lock_owned().await,
+            Arc::new(Work::with_recovery_poison(recovery_poison)),
+        )
     }
 
     pub(crate) fn with_guard(guard: OwnedMutexGuard<()>, work: Arc<Work>) -> Self {
@@ -334,11 +353,19 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
     context: RecoveryContext<A, O>,
     permit: &RecoveryPermit,
 ) -> ReconcileResult {
-    if let Some(owner) = context.owner.as_ref() {
-        if !owner.matches_peer(&peer_fp) {
-            tracing::error!(target: "recovery", "recovery owner peer does not match reconciliation target {peer_fp}");
-            return ReconcileResult::Incomplete;
-        }
+    let owner = context.owner.as_ref();
+    if owner.is_some_and(|owner| !owner.matches_peer(&peer_fp)) {
+        tracing::error!(target: "recovery", "recovery owner peer does not match reconciliation target {peer_fp}");
+        return ReconcileResult::Incomplete;
+    }
+    let epoch_key = (peer_fp.clone(), peer_ledger_epoch.clone());
+    // A later plausible sentinel reply cannot disprove an earlier contradiction.
+    // Retry any failed poison write before trusting the next transport.
+    if !persist_pending_poison(&store, permit, owner, &epoch_key).await {
+        handle.fence();
+        return ReconcileResult::Incomplete;
+    }
+    if let Some(owner) = owner {
         // Every owned effect's row is read in one blocking unit, then the
         // answers are delivered in the owner's effect order.
         let effects = owner.effects();
@@ -430,29 +457,22 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                     "same-epoch complete miss for recorded sentinel {}:{}",
                     effect.incarnation, effect.seq
                 );
-                let persisted = {
-                    let (peer_fp, peer_ledger_epoch, reason) =
-                        (peer_fp.clone(), peer_ledger_epoch.clone(), reason.clone());
-                    store_unit(&store, permit, move |store| {
-                        store.poison_epoch(&peer_fp, &peer_ledger_epoch, &reason)
-                    })
-                    .await
-                };
-                match persisted {
-                    Some(Ok(())) => {
-                        if let Some(owner) = context.owner.as_ref() {
-                            owner.poison_epoch(&peer_ledger_epoch);
-                        }
-                    }
-                    Some(Err(error)) => {
-                        tracing::error!(target: "recovery", "failed to persist epoch poison for peer {peer_fp}: {error}");
-                        return ReconcileResult::Incomplete;
-                    }
-                    None => return ReconcileResult::Incomplete,
-                }
                 tracing::error!(target: "recovery",
                     "FED_LEDGER_EPOCH_POISON peer={peer_fp} epoch={peer_ledger_epoch}: {reason}"
                 );
+                let latched = permit
+                    .work
+                    .recovery_poison
+                    .pending
+                    .lock()
+                    .map(|mut pending| {
+                        pending.insert(epoch_key.clone(), reason);
+                    })
+                    .is_ok();
+                if !latched || !persist_pending_poison(&store, permit, owner, &epoch_key).await {
+                    handle.fence();
+                    return ReconcileResult::Incomplete;
+                }
                 poisoned = true;
             }
         }
@@ -617,6 +637,51 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
 /// session's activation deadline can drop the recovery future while a unit is
 /// still settling rows; the unit then finishes on its own, and the peer's next
 /// recovery cannot take the lock and scan the send log until it has.
+async fn persist_pending_poison<S: ClientStore, O: RecoveryWaiters>(
+    store: &Arc<S>,
+    permit: &RecoveryPermit,
+    owner: Option<&O>,
+    key: &(String, String),
+) -> bool {
+    let alarm = Arc::clone(&permit.work.recovery_poison);
+    let Ok(reason) = alarm
+        .pending
+        .lock()
+        .map(|pending| pending.get(key).cloned())
+    else {
+        return false;
+    };
+    let Some(reason) = reason else {
+        return true;
+    };
+    if let Some(owner) = owner {
+        owner.poison_epoch(&key.1);
+    }
+    let key = key.clone();
+    match store_unit(store, permit, move |store| {
+        store.poison_epoch(&key.0, &key.1, &reason)?;
+        // Only a durable write can discharge the alarm, even if the async
+        // recovery pass is cancelled while the blocking job still runs.
+        alarm
+            .pending
+            .lock()
+            .map_err(|_| {
+                crate::StoreError::Backend("pending epoch poison latch unavailable".into())
+            })?
+            .remove(&key);
+        Ok::<_, crate::StoreError>(())
+    })
+    .await
+    {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            tracing::error!(target: "recovery", "failed to persist pending epoch poison: {error}");
+            false
+        }
+        None => false,
+    }
+}
+
 async fn store_unit<S: ClientStore, T: Send + 'static>(
     store: &Arc<S>,
     permit: &RecoveryPermit,

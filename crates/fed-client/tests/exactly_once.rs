@@ -55,6 +55,7 @@ struct State {
     catalog: u64,
     rows: BTreeMap<u64, (String, SendLogRow)>,
     poisoned: HashSet<(String, String)>,
+    poison_failures: usize,
     pins: HashSet<PublicKey>,
     registry: BTreeMap<(String, PublicKey), fed_core::rdv::RegistryRow>,
     registry_commits: usize,
@@ -248,11 +249,12 @@ impl ClientStore for MemoryStore {
     }
 
     fn poison_epoch(&self, peer: &str, epoch: &str, _: &str) -> Result<(), StoreError> {
-        self.state
-            .lock()
-            .unwrap()
-            .poisoned
-            .insert((peer.into(), epoch.into()));
+        let mut state = self.state.lock().unwrap();
+        if state.poison_failures != 0 {
+            state.poison_failures -= 1;
+            return Err(StoreError::Backend("injected poison write failure".into()));
+        }
+        state.poisoned.insert((peer.into(), epoch.into()));
         Ok(())
     }
 
@@ -953,6 +955,88 @@ async fn durable_poison_survives_handover_and_fences_same_epoch_miss_and_waterma
         None
     );
     reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_poison_write_is_retried_before_trusting_the_same_epoch() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut original = Wire::connect(&client, true).await;
+    let session = original.install(&client).await;
+    let (sentinel, mutation) = start_mutation(&client, &session, &mut original).await;
+    mutation
+        .settle_live(
+            Terminal {
+                kind: CallFrameKind::Response,
+                binary: false,
+                body: b"{}".to_vec(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    drop(original);
+    store.state.lock().unwrap().poison_failures = 2;
+
+    let mut contradiction = Wire::connect(&client, true).await;
+    let pass = contradiction.spawn_install(Arc::clone(&client));
+    contradiction.expect_status(&sentinel).await;
+    contradiction
+        .status(&sentinel, EffectStatusKind::NotFound, true)
+        .await;
+    assert!(matches!(
+        timeout(GUARD, pass).await.unwrap().unwrap(),
+        Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+    ));
+    drop(contradiction);
+
+    let mut retry = Wire::connect(&client, true).await;
+    let mut pass = retry.spawn_install(Arc::clone(&client));
+    let result = timeout(GUARD, async {
+        tokio::select! {
+            biased;
+            result = &mut pass => result,
+            event = retry.at_peer.recv() => {
+                if let Some(SessionEvent::Frame(FedFrame {
+                    header: FedHeader::EffectStatus { effect }, ..
+                })) = event {
+                    assert_eq!(effect, sentinel);
+                    retry.status(&sentinel, EffectStatusKind::Recorded, true).await;
+                }
+                pass.await
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+        ),
+        "a plausible reply must not clear a pending poison alarm"
+    );
+    assert_eq!(store.state.lock().unwrap().poison_failures, 0);
+    drop(retry);
+
+    let mut retry = Wire::connect(&client, true).await;
+    let pass = retry.spawn_install(Arc::clone(&client));
+    retry.expect_status(&sentinel).await;
+    assert!(store
+        .state
+        .lock()
+        .unwrap()
+        .poisoned
+        .contains(&(PEER.into(), EPOCH.into())));
+    retry
+        .status(&sentinel, EffectStatusKind::Recorded, true)
+        .await;
+    assert!(matches!(
+        timeout(GUARD, pass).await.unwrap().unwrap(),
+        Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+    ));
+    client.shutdown().await;
 }
 
 const ORIGIN_DEADLINE_MS: u64 = 30_000;
