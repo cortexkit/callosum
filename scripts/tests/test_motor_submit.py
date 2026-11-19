@@ -154,6 +154,9 @@ class SubmissionTests(unittest.TestCase):
         # The job runs the daemon e2e suites, which need the subconscious checkout.
         self.assertEqual(pathlib.Path(run[run.index("--sibling") + 1]).resolve(),
                          pathlib.Path(self.env["SUBCONSCIOUS_ROOT"]).resolve())
+        # ...and builds ck-subc outside the read-only sibling.
+        self.assertIn("CALLOSUM_SUBC_TARGET_DIR=", run[-1])
+        self.assertIn("SUBCONSCIOUS_ROOT=", run[-1])
 
     def test_remote_gate_refuses_a_checkout_inside_the_repository(self):
         # The build server refuses a workspace nested in another one, and that

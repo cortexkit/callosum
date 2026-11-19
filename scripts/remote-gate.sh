@@ -72,10 +72,14 @@ sibling=$(cd "$sibling" && pwd -P) || die "could not find the subconscious check
 gate_run_once() {
     local status
     rm -f "$tmp/secret"
+    # The sibling is mounted read-only in the job, so its ck-subc builds go to a
+    # target directory inside this checkout instead (as motor_submit.sh does).
+    local command
+    printf -v command 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 SUBCONSCIOUS_ROOT=%q CALLOSUM_SUBC_TARGET_DIR="$PWD/target/subc" scripts/local-gates.sh --e2e' "$sibling"
     {
         ck motor run --vcpus 16 --timeout 5400 --secret-file "$tmp/secret" --cwd "$gate" \
             --sibling "$sibling" \
-            -- 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 scripts/local-gates.sh --e2e' \
+            -- "$command" \
             2>&1 1>&3 3>&- | tee "$tmp/stderr" >&2 3>&-
         status=${PIPESTATUS[0]}
     } 3>&1
