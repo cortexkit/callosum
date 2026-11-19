@@ -8195,7 +8195,7 @@ mod tests {
 
         assert_eq!(
             error_code(&rx.recv().await.expect("defensive promotion refusal")),
-            "fed_internal"
+            "fed_dispatch_ambiguous"
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert!(!occupant.is_cancelled());

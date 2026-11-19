@@ -1284,7 +1284,6 @@
             "fed_not_exposed",
             "fed_busy",
             "fed_duplicate_effect",
-            "fed_internal",
             // Sent only before ledger admission and before dispatch.
             "fed_not_ready",
         ] {
@@ -1434,8 +1433,8 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn fenced_and_expired_terminals_settle_ambiguous() {
-        for code in ["fed_seq_fenced", "fed_outcome_expired"] {
+    async fn unproven_execution_terminals_settle_ambiguous() {
+        for code in ["fed_seq_fenced", "fed_outcome_expired", "fed_internal"] {
             let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
             assert!(matches!(
                 outcome,
