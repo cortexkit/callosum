@@ -463,15 +463,24 @@ impl FedStore {
         before_transaction();
         let peer_hex = peer.to_hex();
         let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
-        let outcome = with_write_transaction(self, |tx| {
+        let (outcome, facts_changed) = with_write_transaction(self, |tx| {
             let Some(entry) = roster_entry_conn(tx, &peer_hex)? else {
-                return Ok(SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent));
+                return Ok((
+                    SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent),
+                    false,
+                ));
             };
             if !entry.effective_verified() {
-                return Ok(SessionFactsOutcome::Skipped(SessionFactsSkip::NotVerified));
+                return Ok((
+                    SessionFactsOutcome::Skipped(SessionFactsSkip::NotVerified),
+                    false,
+                ));
             }
             if rdv_is_tombstoned_conn(tx, &peer_hex)? {
-                return Ok(SessionFactsOutcome::Skipped(SessionFactsSkip::Tombstoned));
+                return Ok((
+                    SessionFactsOutcome::Skipped(SessionFactsSkip::Tombstoned),
+                    false,
+                ));
             }
             let (ceremony_counter, bound_machine_id): (i64, Option<String>) = tx.query_row(
                 "SELECT ceremony_counter, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
@@ -479,8 +488,9 @@ impl FedStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             if ceremony_counter != captured_ceremony_counter {
-                return Ok(SessionFactsOutcome::Skipped(
-                    SessionFactsSkip::CeremonySinceCapture,
+                return Ok((
+                    SessionFactsOutcome::Skipped(SessionFactsSkip::CeremonySinceCapture),
+                    false,
                 ));
             }
             let stored_withheld = tx
@@ -533,7 +543,8 @@ impl FedStore {
                 }
             }
 
-            if name_withheld != stored_withheld || next_keys != stored_keys {
+            let facts_changed = name_withheld != stored_withheld || next_keys != stored_keys;
+            if facts_changed {
                 if next_keys.is_empty() && !name_withheld {
                     // Nothing left to hold: the row goes, and its key rows
                     // with it by explicit DELETE, not by cascade.
@@ -589,17 +600,23 @@ impl FedStore {
                     }
                 }
             }
-            Ok(SessionFactsOutcome::Applied {
-                name_conflict,
-                keys: outcomes,
-                hub_changed: match (&announced.hub, entry.device_class) {
-                    (Some(hub), Some(DeviceClass::Computer)) => {
-                        super::hub::merge(tx, &peer.fingerprint(), hub)?
-                    }
-                    _ => false,
+            Ok((
+                SessionFactsOutcome::Applied {
+                    name_conflict,
+                    keys: outcomes,
+                    hub_changed: match (&announced.hub, entry.device_class) {
+                        (Some(hub), Some(DeviceClass::Computer)) => {
+                            super::hub::merge(tx, &peer.fingerprint(), hub)?
+                        }
+                        _ => false,
+                    },
                 },
-            })
+                facts_changed,
+            ))
         })?;
+        if facts_changed {
+            self.management_signals.pairing_changed();
+        }
         if matches!(
             &outcome,
             SessionFactsOutcome::Applied {

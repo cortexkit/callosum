@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 const BACKSTOP: Duration = Duration::from_secs(300);
 const CACHE_GRACE: Duration = Duration::from_secs(30);
-const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
+pub(crate) const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
 
 /// Revisions carry no account data. They only wake readers after a commit.
 #[derive(Default)]
@@ -26,6 +26,22 @@ pub struct Signals {
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
 }
+/// Run one local management read on the blocking pool. These reads hold no
+/// state worth keeping across a failure, so a panicked or cancelled lookup
+/// answers `fed_internal` (already logged by `run_blocking`) instead of
+/// taking the management handler down with it.
+pub async fn blocking_management_read(
+    label: &'static str,
+    read: impl FnOnce() -> HandlerOutcome + Send + 'static,
+) -> HandlerOutcome {
+    crate::blocking::run_blocking(label, read)
+        .await
+        .unwrap_or_else(|_| HandlerOutcome::Error {
+            code: "fed_internal".to_string(),
+            message: format!("{label} failed"),
+        })
+}
+
 impl Signals {
     pub(crate) fn hub_changed(&self) {
         self.hub
@@ -39,6 +55,9 @@ impl Signals {
     pub fn pairing_changed(&self) {
         self.candidates
             .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn subscribe_pairing(&self) -> watch::Receiver<u64> {
+        self.candidates.subscribe()
     }
     pub(crate) fn remote_pairing_changed(&self) {
         self.pairing_changed();
@@ -120,7 +139,7 @@ where
             };
             candidates(
                 pairing,
-                runtime.management_signals().candidates.subscribe(),
+                runtime.management_signals().subscribe_pairing(),
                 emit,
                 ended,
             )

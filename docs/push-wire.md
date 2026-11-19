@@ -2069,6 +2069,7 @@ peer exposure list names it.
 | `callosum.hub_set` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
 | `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus`, `reserved:claustrum` and `reserved:engram` | Never federated |
+| `callosum.peer_keys_watch` | Any local caller; same filtering as `callosum.peer_keys_read`; params ignored | Never federated |
 | `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
 | `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
 | `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
@@ -2181,18 +2182,27 @@ using the same class and opaque `<incarnation>:<ceremony counter>` pairing
 identity as `callosum.paired_devices_read`. These values and the key records
 come from the same store snapshot, so a re-pair cannot mix their identities.
 Other callers receive neither member. The NATS bus seal public key,
-`bus_seal_x25519`, is visible only to `reserved:ckbus` and `reserved:claustrum`
-and comes from the vault's `kem:bus-seal:1`. Other key kinds, including
-`msgsig_ed25519`, `fleet_record_ed25519` and unknown future kinds, retain their
-existing visibility for all local callers. The fleet epoch-wrap public key
-comes from the vault's `kem:fleet-epoch-wrap:1`; the fleet-record verification
-key comes from `signing:fleet-record:1`. Each uses its own vault generation as
-its decimal-string `version` in hello. A key not yet minted is omitted, and
-omission never clears a key already stored for a peer.
+`bus_seal_x25519`, is visible only to `reserved:ckbus`, `reserved:claustrum`
+and `reserved:engram`. It comes from the vault's `kem:bus-seal:1`. Other key
+kinds, including `msgsig_ed25519`, `fleet_record_ed25519` and unknown future
+kinds, retain their existing visibility for all local callers. The fleet
+epoch-wrap public key comes from the vault's `kem:fleet-epoch-wrap:1`; the
+fleet-record verification key comes from `signing:fleet-record:1`. Each uses
+its own vault generation as its decimal-string `version` in hello. A key not
+yet minted is omitted; omission never clears a key already stored for a peer.
 If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
 Generated responses and the not-ready refusal live in
 `test-vectors/peer-keys-v3/cases.json`; the `peer-keys/` and `peer-keys-v2/`
 samples remain published unchanged.
+
+`callosum.peer_keys_watch` uses `delivery: "watch"`. On open it emits the same
+complete body as `callosum.peer_keys_read` for the opener. It checks again after
+committed key-record and roster changes, with a slow fallback, and emits only
+when the filtered bytes differ from the last body sent. Updating a key the
+opener cannot read does not emit if the opener's snapshot is unchanged. If
+peer runtimes are not ready, the watch returns the same `fed_not_ready` refusal
+as the read. Generated watch samples live in
+`test-vectors/peer-keys-watch-v1/cases.json`.
 
 ## Local hub discovery and choice
 

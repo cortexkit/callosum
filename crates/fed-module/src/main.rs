@@ -25,15 +25,21 @@ use fed_core::rdv::LocalTombstoneRecord;
 use fed_module::blocking::run_blocking;
 use fed_module::devices_watch;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
+use fed_module::management_watch::blocking_management_read;
+use fed_module::peer_keys::{self, local_peer_keys_read};
+#[cfg(test)]
+use fed_module::peer_keys::{handle_local_peer_keys_read, peer_keys_response, PEER_KEYS_LOOKUP};
 use fed_module::rdv_control::{
     bind_candidate_listener, spawn_control_client, spawn_local_candidate_advertiser,
     ListenerFamilies,
 };
 use fed_module::rdv_relay::relay_control_channel;
+#[cfg(test)]
+use fed_module::runtime::PeerKeys;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
-    spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, PeerKeys,
-    RendezvousHealth, RendezvousRuntime, Shared,
+    spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, RendezvousHealth,
+    RendezvousRuntime, Shared,
 };
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
@@ -45,9 +51,9 @@ use fed_module::{
     PAIRING_CANDIDATES_READ_OPERATION, PAIRING_CANDIDATES_WATCH_OPERATION,
     PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
     PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
-    PAIRING_QR_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION,
-    PUSH_TARGETS_READ_OPERATION, REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION,
-    SHARING_SET_OPERATION, UNPAIR_OPERATION,
+    PAIRING_QR_WATCH_OPERATION, PEER_KEYS_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION,
+    PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION, REMOTE_PROVIDERS_READ_OPERATION,
+    REMOTE_PROVIDERS_WATCH_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read};
 use fed_module::{
@@ -437,6 +443,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: PEER_KEYS_WATCH_OPERATION.to_string(),
+                    description: Some("Watches the caller's peer key snapshot; local only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: PUSH_SUBMIT_OPERATION.to_string(),
                     description: Some("Sends an already-sealed push through rendezvous; local only.".to_string()),
                     kind: ManagementOperationKind::Mutate,
@@ -600,6 +611,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         PAIRING_CANDIDATES_WATCH_OPERATION,
         device_approvals::WATCH,
         PAIRED_DEVICES_WATCH_OPERATION,
+        PEER_KEYS_WATCH_OPERATION,
         REMOTE_PROVIDERS_WATCH_OPERATION,
         PAIRING_COMPUTER_WATCH_OPERATION,
     ] {
@@ -1753,6 +1765,15 @@ impl ModuleHandler for FedModuleHandler {
                     .clone();
                 local_peer_keys_read(runtime, caller.clone()).await
             }
+            PEER_KEYS_WATCH_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                peer_keys::handle_watch(runtime.as_ref(), caller.clone(), &ctx).await
+            }
             PAIRING_QR_OPEN_OPERATION
             | PAIRING_QR_WATCH_OPERATION
             | PAIRING_QR_CONFIRM_OPERATION => {
@@ -2371,23 +2392,6 @@ fn handle_local_identity_read(keypair: Option<&DeviceKeypair>) -> HandlerOutcome
 
 const EFFECT_STATUS_LOOKUP: &str = "effect status lookup";
 const ACCOUNT_CREDENTIAL_READ: &str = "account credential read";
-const PEER_KEYS_LOOKUP: &str = "peer keys lookup";
-
-/// Run one local management read on the blocking pool. These reads hold no
-/// state worth keeping across a failure, so a panicked or cancelled lookup
-/// answers `fed_internal` (already logged by `run_blocking`) instead of
-/// taking the management handler down with it.
-async fn blocking_management_read(
-    label: &'static str,
-    read: impl FnOnce() -> HandlerOutcome + Send + 'static,
-) -> HandlerOutcome {
-    run_blocking(label, read)
-        .await
-        .unwrap_or_else(|_| HandlerOutcome::Error {
-            code: "fed_internal".to_string(),
-            message: format!("{label} failed"),
-        })
-}
 
 async fn local_effect_status(store: Arc<FedStore>, value: Value) -> HandlerOutcome {
     blocking_management_read(EFFECT_STATUS_LOOKUP, move || {
@@ -2402,16 +2406,6 @@ async fn local_account_read(
 ) -> HandlerOutcome {
     blocking_management_read(ACCOUNT_CREDENTIAL_READ, move || {
         handle_local_account_read_value(&value, source.as_deref())
-    })
-    .await
-}
-
-async fn local_peer_keys_read(
-    runtime: Option<Arc<RendezvousRuntime>>,
-    caller: Option<subc_protocol::Principal>,
-) -> HandlerOutcome {
-    blocking_management_read(PEER_KEYS_LOOKUP, move || {
-        handle_local_peer_keys_read(runtime.as_deref(), caller.as_ref())
     })
     .await
 }
@@ -2447,87 +2441,6 @@ fn local_account_not_enrolled() -> HandlerOutcome {
         code: "not_enrolled".to_string(),
         message: "this device has no enrolled account credential".to_string(),
     }
-}
-
-fn handle_local_peer_keys_read(
-    runtime: Option<&RendezvousRuntime>,
-    caller: Option<&subc_protocol::Principal>,
-) -> HandlerOutcome {
-    let Some(runtime) = runtime else {
-        return HandlerOutcome::Error {
-            code: "fed_not_ready".to_string(),
-            message: "peer runtimes are not ready yet".to_string(),
-        };
-    };
-    HandlerOutcome::Response(
-        serde_json::to_vec(&peer_keys_response(&runtime.peer_keys_read(), caller))
-            .expect("peer keys response serialization cannot fail"),
-    )
-}
-
-/// `{"peers":[{fingerprint, machine_id?, key_record?, registry_platform?, class?, pairing_id?}]}`, where `key_record`
-/// is `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`, each kind with
-/// its own version. A field is omitted when the
-/// accessor serves none for that peer, never sent empty.
-fn peer_keys_response(peers: &[PeerKeys], caller: Option<&subc_protocol::Principal>) -> Value {
-    const RESTRICTED_KINDS: &[(&str, &[&str])] = &[
-        (fed_module::runtime::VAULT_TRANSFER_KIND, &["claustrum"]),
-        (fed_module::runtime::FLEET_EPOCH_WRAP_KIND, &["claustrum"]),
-        // Engram seals agent-move keys to the same public key. The vault keeps
-        // the two uses apart: `credential.open` requires a per-caller HPKE
-        // `info` prefix, so neither module can open the other's payloads.
-        (
-            fed_module::runtime::BUS_SEAL_KIND,
-            &["ckbus", "claustrum", "engram"],
-        ),
-    ];
-    let reserved_module = match caller {
-        Some(subc_protocol::Principal::Reserved { module_id }) => Some(module_id.as_str()),
-        _ => None,
-    };
-    let vault = matches!(caller, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "claustrum");
-    let peers: Vec<Value> = peers
-        .iter()
-        .map(|peer| {
-            let mut entry = serde_json::json!({ "fingerprint": peer.public_key.fingerprint() });
-            if vault {
-                let class = peer.device_class.map_or("unknown", |class| class.as_str());
-                entry["class"] = Value::String(class.to_string());
-                entry["pairing_id"] = Value::String(peer.pairing_id.clone());
-            }
-            if let Some(machine_id) = &peer.machine_id {
-                entry["machine_id"] = Value::String(machine_id.clone());
-            }
-            if let Some(record) = &peer.key_record {
-                let mut record = record.to_wire();
-                {
-                    let keys = record["keys"]
-                        .as_object_mut()
-                        .expect("key record keys are an object");
-                    for (kind, allowed) in RESTRICTED_KINDS {
-                        if !reserved_module.is_some_and(|module| allowed.contains(&module)) {
-                            keys.remove(*kind);
-                        }
-                    }
-                }
-                if record["keys"]
-                    .as_object()
-                    .is_some_and(|keys| !keys.is_empty())
-                {
-                    entry["key_record"] = record;
-                }
-            }
-            if let Some(platform) = peer
-                .registry_platform
-                .as_ref()
-                .filter(|value| !value.is_empty())
-            {
-                entry["registry_platform"] = Value::String(platform.clone());
-            }
-            entry
-        })
-        .collect();
-    serde_json::json!({ "peers": peers })
 }
 
 async fn handle_local_push_device_read_value(
@@ -3365,7 +3278,11 @@ mod tests {
     fn management_watches_manifest_declares_watch_queries() {
         let manifest = local_manifest("callosum");
         let wire = serde_json::to_value(&manifest).unwrap();
-        for name in [PAIRING_CANDIDATES_WATCH_OPERATION, device_approvals::WATCH] {
+        for name in [
+            PAIRING_CANDIDATES_WATCH_OPERATION,
+            device_approvals::WATCH,
+            PEER_KEYS_WATCH_OPERATION,
+        ] {
             let operation = wire["provides"][0]["operations"]
                 .as_array()
                 .unwrap()

@@ -56,6 +56,8 @@ pub mod remote_pairing;
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";
 pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
+/// Local watch of the caller-filtered `callosum.peer_keys_read` snapshot.
+pub const PEER_KEYS_WATCH_OPERATION: &str = "callosum.peer_keys_watch";
 pub const PAIRED_DEVICES_READ_OPERATION: &str = "callosum.paired_devices_read";
 pub const PAIRED_DEVICES_WATCH_OPERATION: &str = "callosum.paired_devices_watch";
 pub const REMOTE_PROVIDERS_READ_OPERATION: &str = "callosum.remote_providers_read";
@@ -89,6 +91,7 @@ mod lock_poison;
 pub mod management_watch;
 pub mod paired_devices_read;
 pub mod pairing_qr;
+pub mod peer_keys;
 mod profile_health;
 mod qr_pairing;
 pub mod rdv_control;
