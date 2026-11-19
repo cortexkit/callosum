@@ -1430,13 +1430,53 @@
                 let call = format!("{prefix}{method}");
                 if code.match_indices(&call).any(|(at, _)| {
                     // RwLock::write() takes no arguments and does not write to a stream.
-                    method != "write(" || !code[at + call.len()..].starts_with(')')
+                    (method != "write(" || !code[at + call.len()..].starts_with(')'))
+                        && (method != "flush(" || !flush_is_timeout_future(code, at, &call))
                 }) {
                     sites.push(method);
                 }
             }
         }
         sites
+    }
+
+    // Check the immediate argument shape, not whether a timeout happens to
+    // precede the write. A closure or helper can defer creating the future.
+    fn flush_is_timeout_future(code: &str, at: usize, call: &str) -> bool {
+        let receiver_start = if call.starts_with('.') {
+            code[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len()
+        } else {
+            at
+        };
+        let Some(prefix) = code[..receiver_start].strip_suffix(',') else {
+            return false;
+        };
+        let after_open = &code[at + call.len()..];
+        let Some(args) = before_group_close(after_open, '(', ')') else {
+            return false;
+        };
+        let after_flush = &after_open[args.len() + 1..];
+        if !(after_flush.starts_with(')') || after_flush.starts_with(",)")) {
+            return false;
+        }
+        let mut depth = 0;
+        for (open, token) in prefix.char_indices().rev() {
+            match token {
+                ')' => depth += 1,
+                '(' if depth == 0 => {
+                    return ["timeout_at", "timeout"].into_iter().any(|name| {
+                        prefix[..open].strip_suffix(name).is_some_and(|before| {
+                            before.chars().next_back().is_none_or(|c| {
+                                !(c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                            })
+                        })
+                    });
+                }
+                '(' => depth -= 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn before_group_close(code: &str, open: char, close: char) -> Option<&str> {
@@ -1575,6 +1615,15 @@
             client_raw_write_sites(&client_production_code(fixture)),
             ["write_all(", "write(", "write_vectored(", "flush("]
         );
+        for (source, expected) in [
+            ("tokio::time::timeout_at(deadline(), ws.flush()).await", &[][..]),
+            ("timeout(budget, AsyncWriteExt::flush(ws),).await", &[][..]),
+            ("timeout_at(deadline, async { ws.flush().await }).await", &["flush("][..]),
+            ("timeout_at(deadline, relay(ws.flush())).await", &["flush("][..]),
+            ("timeout_at(deadline, make_write()).await; ws.flush().await", &["flush("][..]),
+        ] {
+            assert_eq!(client_raw_write_sites(&client_production_code(source)), expected, "{source}");
+        }
         let mut violations = Vec::new();
         for (path, code) in fed_client_sources() {
             for site in client_raw_write_sites(&code) {

@@ -4,10 +4,14 @@
 
 pub mod control;
 mod coordinator;
+/// Shared dial and hello mechanisms for hosts that own their session driver.
+pub mod dial;
 pub mod enrollment;
+mod leaf_dialer;
 mod leaf_session;
 mod origin;
 mod recovery;
+mod relay_pipe;
 pub mod renewal;
 mod store;
 mod terminal;
@@ -17,6 +21,7 @@ mod work;
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginMutation, OriginSession,
 };
+pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
 pub use origin::{classify_call, CallMutability, OriginCallError, OriginRequest};
 pub use recovery::{
@@ -24,6 +29,10 @@ pub use recovery::{
     ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoverySettlement,
     RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
     EFFECT_STATUS_RATE_PER_SECOND,
+};
+pub use relay_pipe::{
+    initiate_relay_noise, map_relay_noise_error, open_relay_pipe, RelayCarrier, RelayDialError,
+    RelayPipeStage,
 };
 pub use store::{
     credential_pin_digest, read_epoch_watermark, ClientStore, CredentialStore, PeerEpoch,
@@ -41,5 +50,10 @@ pub mod test_probes {
     pub use crate::recovery::{
         advance_watermark, owned_row_action, settle_recorded, settle_state, EffectStatusQueryPacer,
         OwnedRowAction, TestRecoveryProbe,
+    };
+    pub use crate::relay_pipe::{
+        connect_relay_carrier_with_ready_deadline, known_close_reason, relay_pipe_url,
+        relay_pop_deadline, relay_setup_deadline, relay_websocket_config, setup_stage_deadline,
+        RELAY_CONNECT_TIMEOUT, RELAY_POP_TIMEOUT,
     };
 }

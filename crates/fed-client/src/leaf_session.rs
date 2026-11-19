@@ -4,28 +4,40 @@ use std::{fmt, sync::Arc};
 
 use fed_core::{
     frame::FedHeader,
+    identity::PublicKey,
     profile::{DEFAULT_KEEPALIVE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT},
     session::{
-        catalog_header, exchange_leaf_hello, send_hello_refusal_bye, HelloError, HelloParams,
-        NegotiatedSession, OutboundFrame, SessionDriver, SessionEvent, SessionHandle,
-        FEATURE_EFFECTS_V1, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
+        catalog_header, HelloError, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
+        SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1,
+        FEATURE_SUBSCRIBE_V1,
     },
     share::SessionKind,
     transport::NoiseSession,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    task::JoinHandle,
     time::timeout,
 };
 
 use crate::{
-    coordinator::QUEUE_TIMEOUT, pending_status_queries, route_status_reply, ClientCoordinator,
-    ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
+    coordinator::QUEUE_TIMEOUT,
+    dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
+    pending_status_queries, route_status_reply, ClientCoordinator, ClientStore, CoordinatorError,
+    OriginCallError, OriginSession, PendingStatusQueries,
 };
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
 #[derive(Debug)]
 pub enum LeafSessionError {
+    /// The peer is unpinned, tombstoned, or its authority could not be read.
+    NotAdmitted,
+    /// A direct transport or relay grant could not be obtained.
+    Dial(DialError),
+    /// A granted relay pipe or its Noise exchange failed.
+    Relay(crate::RelayDialError),
+    /// No configured carrier is eligible for this peer.
+    NoCandidates,
     /// The authenticated hello was refused or could not be exchanged.
     Hello(HelloError),
     /// Store, driver, or recovery work could not complete.
@@ -41,6 +53,10 @@ pub enum LeafSessionError {
 impl fmt::Display for LeafSessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotAdmitted => f.write_str("leaf peer not admitted"),
+            Self::Dial(error) => write!(f, "leaf dial failed: {error}"),
+            Self::Relay(error) => write!(f, "leaf relay failed: {error}"),
+            Self::NoCandidates => f.write_str("no eligible leaf dial candidates"),
             Self::Hello(error) => write!(f, "leaf hello failed: {error}"),
             Self::Coordinator(error) => write!(f, "leaf session setup failed: {error}"),
             Self::Catalog(error) => write!(f, "leaf catalog rejected: {error}"),
@@ -60,7 +76,7 @@ impl From<CoordinatorError> for LeafSessionError {
 
 impl<S: ClientStore> ClientCoordinator<S> {
     /// Open an ordinary origin-only session over an authenticated Noise transport.
-    /// The caller must apply peer admission before handing over the transport.
+    /// The coordinator checks the peer's pin and tombstone before and after hello.
     /// The returned session has passed recovery, but calls still require an
     /// applied peer catalog. On loss or rotation, open a new transport; watches
     /// end rather than moving to the replacement.
@@ -73,12 +89,35 @@ impl<S: ClientStore> ClientCoordinator<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.open_leaf_with_attempt(stream, noise, device_name, None)
+            .await
+            .map(|(session, _)| session)
+    }
+
+    pub(crate) async fn leaf_peer_admitted(&self, peer: PublicKey) -> bool {
+        matches!(
+            self.store_call(move |store| Ok(store.is_pinned(peer)? && !store.is_tombstoned(peer)?))
+                .await,
+            Ok(true)
+        )
+    }
+
+    pub(crate) async fn open_leaf_with_attempt<T>(
+        &self,
+        stream: T,
+        noise: NoiseSession,
+        device_name: String,
+        attempt_id: Option<String>,
+    ) -> Result<(OriginSession, JoinHandle<()>), LeafSessionError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         self.work
             .run_ordered(async {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = self.open_leaf(stream, noise, device_name) => session,
+                    session = self.open_leaf(stream, noise, device_name, attempt_id) => session,
                 }
             })
             .await?
@@ -89,11 +128,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
         mut stream: T,
         mut noise: NoiseSession,
         device_name: String,
-    ) -> Result<OriginSession, LeafSessionError>
+        attempt_id: Option<String>,
+    ) -> Result<(OriginSession, JoinHandle<()>), LeafSessionError>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let peer = noise.peer_static().fingerprint();
+        let peer = noise.peer_static();
         let identity = self.store_call(ClientStore::local_identity).await?;
         let ours = HelloParams {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -111,15 +151,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
             ]
             .map(str::to_owned)
             .to_vec(),
-            connection_attempt_id: None,
+            connection_attempt_id: attempt_id,
         };
-        let negotiated = match exchange_leaf_hello(&mut stream, &mut noise, &ours).await {
-            Ok(negotiated) => negotiated,
-            Err(error) => {
-                let _ = send_hello_refusal_bye(&mut stream, &mut noise, &error).await;
-                return Err(LeafSessionError::Hello(error));
-            }
-        };
+        let negotiated = exchange_admitted_hello(&mut stream, &mut noise, &ours, None, |_| {
+            self.leaf_peer_admitted(peer)
+        })
+        .await
+        .map_err(|error| match error {
+            AdmittedHelloError::NotAdmitted => LeafSessionError::NotAdmitted,
+            AdmittedHelloError::Hello(error) => LeafSessionError::Hello(error),
+        })?;
         if negotiated.peer_session_kind != SessionKind::Ordinary {
             return Err(LeafSessionError::Protocol);
         }
@@ -148,7 +189,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .map_err(|_| CoordinatorError::WriteTimedOut)?
         .map_err(CoordinatorError::Send)?;
 
-        let install = self.install_session(peer, &negotiated, handle, router.pending.clone());
+        let install = self.install_session(
+            peer.fingerprint(),
+            &negotiated,
+            handle,
+            router.pending.clone(),
+        );
         tokio::pin!(install);
         let result = loop {
             tokio::select! {
@@ -178,7 +224,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         }
 
         let work = Arc::clone(&self.work);
-        self.work.spawn(async move {
+        let route_task = self.work.spawn(async move {
             loop {
                 tokio::select! {
                     biased;
@@ -192,7 +238,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 }
             }
         })?;
-        Ok(session)
+        Ok((session, route_task))
     }
 }
 

@@ -64,14 +64,13 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello_announcing, send_bye_bounded,
-        send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
-        CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionClosed, SessionDriver, SessionEvent, SessionHandle, SessionSendError,
-        FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
-        SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
+        effect_status_result_header, send_bye_bounded, send_hello_refusal_bye, ByeSendError,
+        CatalogCredit, CatalogCreditPool, CatalogCreditReacquirer, CloseReason, HelloParams,
+        NegotiatedSession, OutboundFrame, SessionClosed, SessionDriver, SessionEvent,
+        SessionHandle, SessionSendError, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1,
+        RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
-    transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
+    transport::{respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
 use futures_util::{future::join_all, StreamExt};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -150,7 +149,6 @@ use crate::store::LedgerAnswer;
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = crate::backoff::PEER_DIAL.initial;
 const DIAL_BACKOFF_CAP: Duration = crate::backoff::PEER_DIAL.cap;
-const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
 /// A provider generation gets five seconds to finish requests accepted before a
 /// catalog reclassification freezes it. Expiry requests cooperative force-cancel;
 /// activation still waits for observable quiescence rather than treating the
@@ -1717,7 +1715,7 @@ struct SessionPreparation {
 
 type PreparationResult = Result<(tokio::task::Id, Option<PreparedSession>), tokio::task::JoinError>;
 
-const DIRECT_CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
+use cortexkit_fed_client::dial::DIRECT_CANDIDATE_BUDGET;
 const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 /// Sent when the peer RUNTIME is going away, not when a session turns over.
@@ -2382,6 +2380,8 @@ pub(crate) use rendezvous::capture_relay_attempt_receipt;
 use rendezvous::*;
 
 mod session_preparation;
+#[cfg(test)]
+use fed_core::{session::exchange_hello_announcing, transport::initiate};
 #[cfg(test)]
 use session_preparation::*;
 
