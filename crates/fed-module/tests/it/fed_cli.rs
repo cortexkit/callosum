@@ -3686,7 +3686,7 @@ fn daemon_enroll(
         fed_module::secret_source::SecretSource::load_identity(key, store).unwrap(),
     );
     source.initialize_credential(credential).unwrap();
-    let renewal = std::sync::Arc::new(fed_module::rdv_renew::Renewal::production(
+    let renewal = std::sync::Arc::new(fed_module::rdv_renew::production(
         source.clone(),
         control_url,
     ));

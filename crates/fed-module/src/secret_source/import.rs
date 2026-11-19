@@ -124,14 +124,17 @@ impl SecretSource {
         if let Some(path) = token_path {
             let copies = import_copies(path)?;
             let current = backend.read(DEVICE_TOKEN)?;
+            let decoded = current.as_deref().map(VaultToken::decode).transpose();
             let mut token = None;
             let mut uncomparable = false;
             for copy in &copies {
                 if let Some(candidate) = token_copy(copy)? {
                     if token.as_ref().is_some_and(|known| known != &candidate)
-                        || current
+                        || decoded
                             .as_ref()
-                            .is_some_and(|known| known != candidate.as_bytes())
+                            .map_err(|error| error.clone())?
+                            .as_ref()
+                            .is_some_and(|known| known.device_token != candidate)
                     {
                         return Err("legacy device-token differs from vault or staging copy; keeping the file".into());
                     }
@@ -155,7 +158,10 @@ impl SecretSource {
                 state.legacy_unimportable = copies;
                 tracing::warn!(target: "secret-source", path = %path.display(), "legacy device token cannot be imported; keeping the file and disabling cloud credentials; repair with ck callosum login");
             } else if let Some(token) = token {
-                compare_or_create(&backend, DEVICE_TOKEN, token.as_bytes(), false)?;
+                // An equal legacy copy cannot replace an already bound vault record.
+                let expected = current.as_deref().unwrap_or(token.as_bytes());
+                compare_or_create(&backend, DEVICE_TOKEN, expected, false)?;
+                state.pin_digest = decoded?.and_then(|record| record.pin_digest);
                 state.token = Ok(Some(token));
                 remove_compared_copies(path, &copies)?;
                 remove_writer_lock(path);
@@ -163,12 +169,15 @@ impl SecretSource {
                 // A computer that imported its token before this cleanup
                 // existed still has the lock file.
                 remove_writer_lock(path);
-                state.token = current
-                    .map(|b| {
-                        String::from_utf8(b)
-                            .map_err(|_| "invalid device token vault payload".to_string())
+                state.token = decoded.map(|record| {
+                    record.map(|record| {
+                        state.pin_digest = record.pin_digest;
+                        record.device_token
                     })
-                    .transpose();
+                });
+            }
+            if let Err(error) = source.checked_token(&state) {
+                state.token = Err(error);
             }
             state.backend = Some(backend.clone());
             drop(state);

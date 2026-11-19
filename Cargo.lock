@@ -423,11 +423,18 @@ dependencies = [
 name = "cortexkit-fed-client"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "base64",
  "fed-core",
  "futures-util",
+ "hex",
+ "rand 0.9.4",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 

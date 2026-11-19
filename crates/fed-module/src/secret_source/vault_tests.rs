@@ -13,6 +13,7 @@ struct FakeState {
     lost_put_reply: bool,
     crash_after_put: bool,
     fail_get: bool,
+    fail_bearer_write: bool,
 }
 #[derive(Default)]
 struct FakeVault {
@@ -65,6 +66,9 @@ impl Vault for FakeVault {
     ) -> Result<u64, VaultError> {
         let mut state = self.state.lock().unwrap();
         state.puts.push((name.into(), expected, protected));
+        if name == DEVICE_TOKEN && std::mem::take(&mut state.fail_bearer_write) {
+            return Err(VaultError::Unavailable);
+        }
         if state.items.get(name).map(|i| i.1) != expected {
             return Err(VaultError::Conflict);
         }
@@ -257,6 +261,54 @@ fn vault_token_renewal_uses_version_and_conflict_never_overwrites_winner() {
     let state = h.vault.state.lock().unwrap();
     assert_eq!(state.puts.last().unwrap().1, Some(2));
     assert!(!h.token.exists());
+}
+
+#[test]
+fn vault_sign_in_crash_refuses_old_bearer_under_new_pin_and_login_repairs() {
+    use fed_core::rdv::AccountSigningKeyPair;
+
+    let h = Harness::new();
+    let key = h.identity_file();
+    let token = |expiry| crate::rdv_renew::tests::token(&key, expiry);
+    let old = token(1_900_000_000_000);
+    let new = token(2_000_000_000_000);
+    // Keep the account and key identifier the same. The signing key bytes
+    // alone change, so an account-id or identifier comparison cannot help.
+    let old_pin = AccountSigningKeyPair::from_seed("account", [1; 32]).pin();
+    let new_pin = AccountSigningKeyPair::from_seed("account", [2; 32]).pin();
+    let source = h.start().unwrap();
+    source.publish_sign_in(old.clone(), old_pin).unwrap();
+    let before = h.vault.get(DEVICE_TOKEN).unwrap().bytes;
+    h.vault.state.lock().unwrap().fail_bearer_write = true;
+    assert!(source
+        .publish_sign_in(new.clone(), new_pin.clone())
+        .is_err());
+    assert_eq!(h.vault.get(DEVICE_TOKEN).unwrap().bytes, before);
+    assert_eq!(
+        h.store.enrollment_field("account_signing_key").unwrap(),
+        Some(json!(new_pin))
+    );
+    assert_eq!(
+        source.token().err().as_deref(),
+        Some(CREDENTIAL_BINDING_ERROR)
+    );
+    drop(source);
+
+    let restarted = h
+        .start()
+        .expect("a broken cloud credential must not stop startup");
+    let Err(error) = restarted.authentication_credential() else {
+        panic!("the old vault bearer must not be served under the new SQLite pin");
+    };
+    assert!(error.contains("ck callosum login"));
+    assert!(!error.contains(&old));
+    assert!(restarted.token().is_err());
+    restarted
+        .publish_sign_in(new.clone(), new_pin.clone())
+        .unwrap();
+    let credential = h.start().unwrap().authentication_credential().unwrap();
+    assert_eq!(credential.device_token, new);
+    assert_eq!(credential.account_signing_key, new_pin);
 }
 #[test]
 fn vault_fresh_install_generates_one_protected_identity_without_any_file() {
@@ -485,7 +537,9 @@ fn vault_login_supersedes_unimportable_token_only_after_read_back() {
         source.publish_sign_in("login-token".into(), pin).unwrap();
         assert!(!h.token.exists());
         assert_eq!(source.token().unwrap(), "login-token");
-        assert_eq!(h.vault.get(DEVICE_TOKEN).unwrap().bytes, b"login-token");
+        let saved = VaultToken::decode(&h.vault.get(DEVICE_TOKEN).unwrap().bytes).unwrap();
+        assert_eq!(saved.device_token, "login-token");
+        assert!(saved.pin_digest.is_some());
         assert_eq!(h.start().unwrap().token().unwrap(), "login-token");
     }
 }
@@ -692,5 +746,67 @@ fn vault_legacy_import_cannot_regenerate_an_already_recorded_companion() {
     assert_eq!(
         h.store.recorded_public_companion().unwrap(),
         original.cloud_signing_public_hex()
+    );
+}
+
+#[test]
+fn vault_legacy_bearer_is_read_then_bound_on_renewal() {
+    let h = Harness::new();
+    let key = h.identity_file();
+    let old = crate::rdv_renew::tests::token(&key, 1_900_000_000_000);
+    let renewed = crate::rdv_renew::tests::token(&key, 2_000_000_000_000);
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("old-pin", [1; 32]).pin();
+    let account = enrollment_account(&old).unwrap();
+    h.store
+        .set_enrollment_fields(&[
+            ("account_signing_key", json!(pin)),
+            ("account_id", json!(account)),
+        ])
+        .unwrap();
+    for legacy in [
+        old.as_bytes().to_vec(),
+        serde_json::to_vec(&json!({"device_token":old})).unwrap(),
+    ] {
+        h.vault.insert(DEVICE_TOKEN, legacy.clone(), false);
+        let source = h.start().unwrap();
+        assert_eq!(
+            source.authentication_credential().unwrap().device_token,
+            old
+        );
+        assert_eq!(
+            h.vault.get(DEVICE_TOKEN).unwrap().bytes,
+            legacy,
+            "opening a legacy record must not rewrite it"
+        );
+        assert!(source.renew_token(&old, renewed.clone()).unwrap());
+        let raw = h.vault.get(DEVICE_TOKEN).unwrap().bytes;
+        let stored: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stored["device_token"], renewed);
+        assert_eq!(stored["pin_digest"], credential_pin_digest(&account, &pin));
+        let active = h.start().unwrap().authentication_credential().unwrap();
+        assert_eq!(active.device_token, renewed);
+        assert_eq!(active.account_signing_key, pin);
+    }
+}
+
+#[test]
+fn vault_bound_bearer_is_rechecked_when_account_changes_while_live() {
+    let h = Harness::new();
+    let key = h.identity_file();
+    let bearer = crate::rdv_renew::tests::token(&key, 2_000_000_000_000);
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("same-pin", [1; 32]).pin();
+    let source = h.start().unwrap();
+    source.publish_sign_in(bearer, pin).unwrap();
+    assert!(source.authentication_credential().is_ok());
+    h.store
+        .set_enrollment_field("account_id", &json!("another-account"))
+        .unwrap();
+    assert_eq!(
+        source.authentication_credential().err().as_deref(),
+        Some(CREDENTIAL_BINDING_ERROR)
+    );
+    assert_eq!(
+        source.token().err().as_deref(),
+        Some(CREDENTIAL_BINDING_ERROR)
     );
 }

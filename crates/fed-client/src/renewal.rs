@@ -1,0 +1,1066 @@
+//! Possession-proved renewal of the enrolled rendezvous device credential.
+//! Local expiry is a scheduling hint; only the service authorizes renewal.
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fed_core::identity::{CloudSigner, IdentityProvider, ProviderError};
+use fed_core::rdv::DecimalString;
+use serde::{Deserialize, Serialize};
+use tokio::{sync::Mutex, time::Instant};
+use tokio_util::sync::CancellationToken;
+
+use crate::{work::Work, CredentialStore};
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const RENEW_WINDOW_MS: u64 = 30 * DAY_MS;
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
+/// The longest server-requested delay the client honours. The service's own
+/// Retry-After values stay at or below one hour (its once-per-hour renewal
+/// limit), so a larger value is a fault in a proxy or CDN. Honouring it as-is
+/// would freeze renewal and credential-expired recovery for that long, because
+/// recovery waits for the same retry deadline.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+const MAX_CHALLENGES: usize = 3;
+
+/// The longest reply body renewal reads. Every service reply is a small JSON
+/// object; anything larger is refused rather than buffered.
+const MAX_REPLY_BODY: usize = 64 * 1024;
+
+/// The transport seam deliberately returns raw bodies, so malformed replies
+/// exercise the same parser as production without opening a socket.
+#[async_trait]
+pub trait RenewalHttp: Send + Sync {
+    /// Send a challenge or renewal POST and return its bounded raw response.
+    async fn post(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: Option<RenewRequest>,
+    ) -> Result<HttpReply, TransportFailure>;
+}
+
+/// Raw response to a renewal challenge or proof.
+pub struct HttpReply {
+    /// HTTP status code.
+    pub status: u16,
+    /// Delay requested via the HTTP Retry-After header, in seconds.
+    pub retry_after_s: Option<u64>,
+    /// Response body bytes.
+    pub body: Vec<u8>,
+}
+
+/// Possession proof submitted to finish a renewal.
+#[derive(Clone, Serialize)]
+pub struct RenewRequest {
+    /// Identifier of the service challenge.
+    pub challenge_id: String,
+    /// Hex-encoded Ed25519 signature over the renewal transcript.
+    pub ed25519_sig_hex: String,
+}
+
+/// Why an HTTP exchange produced no reply. Only the kind is kept: reqwest's
+/// error text can include the request URL, and renewal diagnostics never
+/// carry anything the server or the network supplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransportFailure {
+    /// No connection was made: name resolution, TCP or TLS setup failed.
+    Connect,
+    /// The client's overall request timeout elapsed.
+    Timeout,
+    /// The request failed for another reason after it was built.
+    Request,
+    /// The reply body could not be read to the end.
+    Body,
+    /// The reply body was larger than `MAX_REPLY_BODY`.
+    BodyTooLarge,
+}
+
+impl TransportFailure {
+    fn classify(error: &reqwest::Error, otherwise: Self) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else if error.is_connect() {
+            Self::Connect
+        } else {
+            otherwise
+        }
+    }
+}
+
+struct NativeHttp(reqwest::Client);
+
+#[async_trait]
+impl RenewalHttp for NativeHttp {
+    async fn post(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: Option<RenewRequest>,
+    ) -> Result<HttpReply, TransportFailure> {
+        let mut request = self.0.post(url).bearer_auth(bearer);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let mut response = request
+            .send()
+            .await
+            .map_err(|error| TransportFailure::classify(&error, TransportFailure::Request))?;
+        let status = response.status().as_u16();
+        let retry_after_s = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok());
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| TransportFailure::classify(&error, TransportFailure::Body))?
+        {
+            if body.len() + chunk.len() > MAX_REPLY_BODY {
+                return Err(TransportFailure::BodyTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(HttpReply {
+            status,
+            retry_after_s,
+            body,
+        })
+    }
+}
+
+/// Stands in for the HTTP client when none could be built. It is never
+/// called: `Renewal::with_client` also records a local terminal failure in
+/// `base`, and every exchange stops there before sending anything.
+struct NoHttpClient;
+
+#[async_trait]
+impl RenewalHttp for NoHttpClient {
+    async fn post(
+        &self,
+        _url: &str,
+        _bearer: &str,
+        _body: Option<RenewRequest>,
+    ) -> Result<HttpReply, TransportFailure> {
+        Err(TransportFailure::Request)
+    }
+}
+
+/// Clock used only to schedule the next automatic renewal.
+pub trait RenewalClock: Send + Sync {
+    /// Return wall-clock milliseconds since the Unix epoch.
+    fn now_ms(&self) -> u64;
+}
+
+struct WallClock;
+impl RenewalClock for WallClock {
+    fn now_ms(&self) -> u64 {
+        fed_core::time::now_ms()
+    }
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    account_id: String,
+    x25519_pubkey_hex: String,
+    token_id: String,
+    token_version: String,
+    expires_at_ms: DecimalString,
+}
+
+#[derive(Deserialize)]
+struct Challenge {
+    challenge_id: String,
+    nonce: String,
+    expires_at_ms: DecimalString,
+}
+
+#[derive(Deserialize)]
+struct RenewReply {
+    device_token: String,
+    token_expires_at_ms: DecimalString,
+}
+
+mod failure {
+    use super::{Duration, ProviderError, TransportFailure};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct RetryReason {
+        pub(super) site: &'static str,
+        pub(super) http_status: Option<u16>,
+        pub(super) refusal_code: Option<&'static str>,
+        pub(super) transport: Option<TransportFailure>,
+    }
+
+    impl RetryReason {
+        pub(super) fn at(site: &'static str) -> Self {
+            Self {
+                site,
+                http_status: None,
+                refusal_code: None,
+                transport: None,
+            }
+        }
+
+        pub(super) fn transport(site: &'static str, failure: TransportFailure) -> Self {
+            Self {
+                transport: Some(failure),
+                ..Self::at(site)
+            }
+        }
+
+        pub fn http(site: &'static str, status: u16, code: Option<&str>) -> Self {
+            // Server strings are untrusted and may echo credentials. Only known
+            // protocol codes can enter diagnostics or the process-wide dedup set.
+            let refusal_code = code.map(|code| match code {
+                "auth_failed" => "auth_failed",
+                "revoked" => "revoked",
+                "device_removed" => "device_removed",
+                "account_not_active" => "account_not_active",
+                "signature_invalid" => "signature_invalid",
+                "challenge_expired" => "challenge_expired",
+                "challenge_spent" => "challenge_spent",
+                "rate_limited" => "rate_limited",
+                "challenge_limit" => "challenge_limit",
+                "account_check_unavailable" => "account_check_unavailable",
+                _ => "unrecognized",
+            });
+            Self {
+                site,
+                http_status: Some(status),
+                refusal_code,
+                transport: None,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Failure {
+        Terminal(String),
+        /// This device can never complete a renewal with its current credential
+        /// and configuration: the control URL has no usable renewal endpoint, or
+        /// the token is bound to a different key, or the device key has no signing
+        /// half. Retrying cannot help, so renewal stops until the credential
+        /// changes. The string names the local cause in the log.
+        LocalTerminal(&'static str),
+        Provider(ProviderError),
+        FreshChallenge(RetryReason),
+        Retry {
+            delay: Option<Duration>,
+            reason: RetryReason,
+        },
+    }
+}
+
+use failure::{Failure, RetryReason};
+
+fn retry(site: &'static str) -> Failure {
+    Failure::Retry {
+        delay: None,
+        reason: RetryReason::at(site),
+    }
+}
+
+fn retry_http(site: &'static str, status: u16) -> Failure {
+    Failure::Retry {
+        delay: None,
+        reason: RetryReason::http(site, status, None),
+    }
+}
+
+fn retry_transport(site: &'static str, failure: TransportFailure) -> Failure {
+    Failure::Retry {
+        delay: None,
+        reason: RetryReason::transport(site, failure),
+    }
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    syntax: RetryReason,
+    schema: RetryReason,
+) -> Result<T, Failure> {
+    let value = fed_core::strict_json::parse(bytes).map_err(|_| Failure::Retry {
+        delay: None,
+        reason: syntax,
+    })?;
+    serde_json::from_value(value).map_err(|_| Failure::Retry {
+        delay: None,
+        reason: schema,
+    })
+}
+
+fn valid_ulid(value: &str) -> bool {
+    value.len() == 26
+        && matches!(value.as_bytes()[0], b'0'..=b'7')
+        && value
+            .bytes()
+            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+}
+
+fn claims(token: &str) -> Result<Claims, Failure> {
+    claims_at(token, false)
+}
+
+/// The step at which a device token failed to decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenDefect {
+    /// Not `<body>.<seal>` with a non-empty seal and no further `.`.
+    Shape,
+    /// The body is not unpadded base64url.
+    Base64,
+    /// The decoded body is not strict JSON.
+    Json,
+    /// The JSON lacks a claim, or a claim has the wrong type.
+    Schema,
+}
+
+impl std::fmt::Display for TokenDefect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Shape => "shape",
+            Self::Base64 => "body encoding",
+            Self::Json => "claims JSON",
+            Self::Schema => "claims schema",
+        })
+    }
+}
+
+impl std::error::Error for TokenDefect {}
+
+/// Decodes the claims of a device token: the one decoder for renewal and the
+/// rendezvous control session, so a token one of them can read is never
+/// refused by the other. The seal is not verified: the token is the
+/// service's credential, and decoding it is not verification (rdv-wire.md
+/// §3.3). Claim values are not validated here either; renewal checks the
+/// fields it signs before building its proof.
+pub fn decode_token_claims<T: serde::de::DeserializeOwned>(token: &str) -> Result<T, TokenDefect> {
+    let (body, seal) = token.split_once('.').ok_or(TokenDefect::Shape)?;
+    if seal.is_empty() || seal.contains('.') {
+        return Err(TokenDefect::Shape);
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(body)
+        .map_err(|_| TokenDefect::Base64)?;
+    let value = fed_core::strict_json::parse(&bytes).map_err(|_| TokenDefect::Json)?;
+    serde_json::from_value(value).map_err(|_| TokenDefect::Schema)
+}
+
+fn claims_at(token: &str, renewed: bool) -> Result<Claims, Failure> {
+    let sites = if renewed {
+        [
+            "renewed_token.shape",
+            "renewed_token.base64",
+            "renewed_token.json",
+            "renewed_token.schema",
+            "renewed_token.fields",
+        ]
+    } else {
+        [
+            "current_token.shape",
+            "current_token.base64",
+            "current_token.json",
+            "current_token.schema",
+            "current_token.fields",
+        ]
+    };
+    let reason = |index: usize| {
+        if renewed {
+            RetryReason::http(sites[index], 200, None)
+        } else {
+            RetryReason::at(sites[index])
+        }
+    };
+    let fail = |index| Failure::Retry {
+        delay: None,
+        reason: reason(index),
+    };
+    let claims: Claims = decode_token_claims(token).map_err(|defect| {
+        fail(match defect {
+            TokenDefect::Shape => 0,
+            TokenDefect::Base64 => 1,
+            TokenDefect::Json => 2,
+            TokenDefect::Schema => 3,
+        })
+    })?;
+    // These are the claims the renewal transcript signs, in the forms
+    // rdv-wire.md §3.3 requires before signing. `token_version` is not
+    // signed, so its format is the service's business.
+    if !valid_ulid(&claims.account_id)
+        || !valid_ulid(&claims.token_id)
+        || claims.x25519_pubkey_hex.len() != 64
+        || !claims
+            .x25519_pubkey_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(fail(4));
+    }
+    Ok(claims)
+}
+
+fn transcript(claims: &Claims, challenge: &Challenge) -> Result<Vec<u8>, Failure> {
+    if !valid_ulid(&challenge.challenge_id)
+        || challenge.nonce.len() != 43
+        || !challenge
+            .nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || URL_SAFE_NO_PAD
+            .decode(&challenge.nonce)
+            .map_or(true, |bytes| bytes.len() != 32)
+    {
+        return Err(retry_http("transcript.challenge_fields", 200));
+    }
+    Ok(format!(
+        "cortexkit-device-renew|v1|rdv.cortexkit.io|{}|{}|{}|{}|{}",
+        claims.account_id,
+        claims.x25519_pubkey_hex,
+        claims.token_id,
+        challenge.challenge_id,
+        challenge.nonce
+    )
+    .into_bytes())
+}
+
+fn parse_reply<T: serde::de::DeserializeOwned>(
+    reply: HttpReply,
+    challenge_step: bool,
+) -> Result<T, Failure> {
+    let json_site = if challenge_step {
+        "challenge.reply_json"
+    } else {
+        "renew.reply_json"
+    };
+    let schema_site = if challenge_step {
+        "challenge.reply_schema"
+    } else {
+        "renew.reply_schema"
+    };
+    let decode = |site| RetryReason::http(site, reply.status, None);
+    if reply.status == 200 {
+        return decode_json(&reply.body, decode(json_site), decode(schema_site));
+    }
+    // rdv-wire.md gives a Retry-After header precedence over our backoff for
+    // every retryable failure. A proxy or CDN in front of the service can
+    // answer 429 or 503 with an HTML or empty body, so the header must be
+    // honoured even when the body is not a refusal object.
+    let header_delay = reply.retry_after_s.map(Duration::from_secs);
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+        retry_after_s: Option<u64>,
+    }
+    let refusal: Refusal = decode_json(&reply.body, decode(json_site), decode(schema_site))
+        .map_err(|failure| match failure {
+            Failure::Retry { delay: _, reason } => Failure::Retry {
+                delay: header_delay,
+                reason,
+            },
+            other => other,
+        })?;
+    let refusal_site = if challenge_step {
+        "challenge.refusal"
+    } else {
+        "renew.refusal"
+    };
+    let reason = RetryReason::http(refusal_site, reply.status, Some(&refusal.error));
+    match (reply.status, refusal.error.as_str()) {
+        (401, "auth_failed" | "revoked") if challenge_step => Err(Failure::Terminal(refusal.error)),
+        // The signature is only checked on the renew POST. The challenge
+        // endpoint has no proof to refuse, so the same code there is an
+        // unknown refusal and backs off like one.
+        (401, "signature_invalid") if !challenge_step => Err(Failure::Terminal(refusal.error)),
+        (401, "device_removed") | (403, "account_not_active") => {
+            Err(Failure::Terminal(refusal.error))
+        }
+        (409, "challenge_expired" | "challenge_spent") => Err(Failure::FreshChallenge(reason)),
+        // Throttling, an unavailable account check and every unknown
+        // refusal honour a server delay alike: the header first, then the
+        // body's `retry_after_s`, else our backoff.
+        _ => Err(Failure::Retry {
+            delay: header_delay.or(refusal.retry_after_s.map(Duration::from_secs)),
+            reason,
+        }),
+    }
+}
+
+fn renewal_base(control_url: &str) -> Result<String, Failure> {
+    let mut url =
+        reqwest::Url::parse(control_url).map_err(|_| Failure::LocalTerminal("renewal_base.url"))?;
+    let scheme = match url.scheme() {
+        "wss" | "https" => "https",
+        "ws" | "http" => "http",
+        _ => return Err(Failure::LocalTerminal("renewal_base.scheme")),
+    };
+    url.set_scheme(scheme)
+        .map_err(|_| Failure::LocalTerminal("renewal_base.set_scheme"))?;
+    url.set_path("/v1/device/token/renew");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.to_string())
+}
+
+#[derive(Default)]
+struct State {
+    observed_token: Option<String>,
+    terminal: bool,
+    provider_error: Option<ProviderError>,
+    pending_replacement: Option<String>,
+    next_attempt: Option<Instant>,
+    backoff: Option<Duration>,
+    renewed_token: Option<String>,
+    failed_attempts: u64,
+    refusal: Option<RetryReason>,
+}
+
+/// Result of a scheduled or forced credential check.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    /// A usable bearer is available; any replacement has been made durable.
+    Usable,
+    /// The check should be retried no earlier than this instant.
+    RetryAt(Instant),
+    /// The current credential and configuration cannot complete renewal.
+    Terminal,
+    /// The signer refused the proof. No proof was submitted.
+    Provider(ProviderError),
+}
+
+/// Serializes timer, approval and expired-token renewal checks for one device.
+/// Use one instance for a credential store; after stopping its callers, await
+/// shutdown before reusing the store with a replacement instance.
+pub struct Renewal {
+    store: Arc<dyn CredentialStore>,
+    base: Result<String, Failure>,
+    identity: Arc<dyn IdentityProvider>,
+    signer: Arc<dyn CloudSigner>,
+    http: Arc<dyn RenewalHttp>,
+    clock: Arc<dyn RenewalClock>,
+    state: Mutex<State>,
+    work: Arc<Work>,
+    warned: Arc<StdMutex<HashSet<RetryReason>>>,
+}
+
+/// Safe-to-display refusal for a service operation that required renewal.
+#[derive(Debug)]
+pub struct ApprovalRenewalRefusal {
+    /// Recognized protocol code, or a generic local failure code.
+    pub code: &'static str,
+    /// HTTP refusal status, if available.
+    pub status: Option<u16>,
+    /// Wait before retrying, rounded up to whole seconds.
+    pub retry_after_s: Option<u64>,
+}
+
+impl Renewal {
+    /// Build a renewal engine with an injected transport and scheduling clock.
+    pub fn new(
+        store: Arc<dyn CredentialStore>,
+        identity: Arc<dyn IdentityProvider>,
+        signer: Arc<dyn CloudSigner>,
+        control_url: &str,
+        http: Arc<dyn RenewalHttp>,
+        clock: Arc<dyn RenewalClock>,
+    ) -> Self {
+        // Warning history belongs to the process, not to a credential;
+        // a successful renewal clears it.
+        static WARNED: OnceLock<Arc<StdMutex<HashSet<RetryReason>>>> = OnceLock::new();
+        Self {
+            store,
+            identity,
+            signer,
+            base: renewal_base(control_url),
+            http,
+            clock,
+            state: Mutex::new(State::default()),
+            work: Arc::new(Work::default()),
+            warned: WARNED
+                .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
+                .clone(),
+        }
+    }
+
+    /// Build a renewal engine with bounded, redirect-free HTTP and the system clock.
+    pub fn production(
+        store: Arc<dyn CredentialStore>,
+        identity: Arc<dyn IdentityProvider>,
+        signer: Arc<dyn CloudSigner>,
+        control_url: &str,
+    ) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build();
+        Self::with_client(store, identity, signer, control_url, client)
+    }
+
+    /// Builds the production renewal around `client`. A client that could not
+    /// be built (for example, no usable TLS backend) must not take the daemon
+    /// down: renewal stops as a local terminal state instead, which logs one
+    /// ERROR naming the cause and reports `Terminal` to credential-expired
+    /// recovery, while the rest of the daemon keeps running.
+    fn with_client<E>(
+        store: Arc<dyn CredentialStore>,
+        identity: Arc<dyn IdentityProvider>,
+        signer: Arc<dyn CloudSigner>,
+        control_url: &str,
+        client: Result<reqwest::Client, E>,
+    ) -> Self {
+        let clock = Arc::new(WallClock);
+        match client {
+            Ok(client) => Self::new(
+                store,
+                identity,
+                signer,
+                control_url,
+                Arc::new(NativeHttp(client)),
+                clock,
+            ),
+            Err(_) => Self {
+                base: Err(Failure::LocalTerminal("http_client.build")),
+                ..Self::new(
+                    store,
+                    identity,
+                    signer,
+                    control_url,
+                    Arc::new(NoHttpClient),
+                    clock,
+                )
+            },
+        }
+    }
+
+    async fn exchange(&self, old_token: &str, old: &Claims) -> Result<(String, u64), Failure> {
+        let base = self.base.as_ref().map_err(Clone::clone)?;
+        if old.x25519_pubkey_hex != self.identity.public_key().to_hex() {
+            return Err(Failure::LocalTerminal("exchange.keypair_mismatch"));
+        }
+        self.signer.public_key().map_err(Failure::Provider)?;
+        let mut exhausted = RetryReason::at("exchange.challenge_attempts_exhausted");
+        for _ in 0..MAX_CHALLENGES {
+            let result = async {
+                let challenge: Challenge = parse_reply(
+                    self.http
+                        .post(&format!("{base}/challenge"), old_token, None)
+                        .await
+                        .map_err(|failure| retry_transport("challenge.transport", failure))?,
+                    true,
+                )?;
+                // The expiry is parsed only to check the reply's shape. It is
+                // never compared with local time: a device clock running more
+                // than the challenge's 300-second life ahead would otherwise
+                // discard every valid challenge and never renew. If the
+                // challenge really expired, the service answers the renew POST
+                // with 409 challenge_expired and the loop fetches a fresh one.
+                challenge
+                    .expires_at_ms
+                    .parse_u64()
+                    .map_err(|_| retry_http("challenge.expiry", 200))?;
+                let bytes = transcript(old, &challenge)?;
+                let body = RenewRequest {
+                    challenge_id: challenge.challenge_id,
+                    ed25519_sig_hex: hex::encode(
+                        self.signer.sign(&bytes).map_err(Failure::Provider)?,
+                    ),
+                };
+                let reply: RenewReply = parse_reply(
+                    self.http
+                        .post(base, old_token, Some(body))
+                        .await
+                        .map_err(|failure| retry_transport("renew.transport", failure))?,
+                    false,
+                )?;
+                let new = claims_at(&reply.device_token, true)?;
+                let expiry = reply
+                    .token_expires_at_ms
+                    .parse_u64()
+                    .map_err(|_| retry_http("renew_reply.expiry", 200))?;
+                if new.token_id != old.token_id
+                    || new.account_id != old.account_id
+                    || new.x25519_pubkey_hex != old.x25519_pubkey_hex
+                    || new.token_version != old.token_version
+                {
+                    return Err(retry_http("renew_reply.identity_binding", 200));
+                }
+                if new.expires_at_ms != reply.token_expires_at_ms {
+                    return Err(retry_http("renew_reply.expiry_mismatch", 200));
+                }
+                // Only the service's own expiries are compared here, never
+                // local time: the replacement must outlast the token it
+                // replaces.
+                if expiry
+                    <= old
+                        .expires_at_ms
+                        .parse_u64()
+                        .map_err(|_| retry("current_token.expiry"))?
+                {
+                    return Err(retry_http("renew_reply.expiry_not_extended", 200));
+                }
+                Ok((reply.device_token, expiry))
+            }
+            .await;
+            match result {
+                Err(Failure::FreshChallenge(reason)) => {
+                    exhausted = RetryReason {
+                        site: "exchange.challenge_attempts_exhausted",
+                        ..reason
+                    };
+                }
+                other => return other,
+            }
+        }
+        Err(Failure::Retry {
+            delay: None,
+            reason: exhausted,
+        })
+    }
+
+    /// Check the renewal schedule, or force a check after the service reports expiry.
+    pub async fn check(&self, force: bool) -> CheckOutcome {
+        let mut state = self.state.lock().await;
+        self.check_locked(force, &mut state).await
+    }
+
+    /// Force a check and translate a failure into a service-facing refusal.
+    pub async fn check_for_approval(&self) -> Result<(), ApprovalRenewalRefusal> {
+        let mut state = self.state.lock().await;
+        let outcome = self.check_locked(true, &mut state).await;
+        if outcome == CheckOutcome::Usable {
+            return Ok(());
+        }
+        let retry_after_s = match outcome {
+            CheckOutcome::RetryAt(deadline) => {
+                let delay = deadline.saturating_duration_since(Instant::now());
+                Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
+            }
+            _ => None,
+        };
+        Err(ApprovalRenewalRefusal {
+            code: state
+                .refusal
+                .and_then(|r| r.refusal_code)
+                .unwrap_or_else(|| {
+                    if state.refusal.and_then(|r| r.http_status) == Some(429) {
+                        "rate_limited"
+                    } else {
+                        "renewal_unavailable"
+                    }
+                }),
+            status: state.refusal.and_then(|r| r.http_status),
+            retry_after_s,
+        })
+    }
+
+    async fn check_locked(&self, force: bool, state: &mut State) -> CheckOutcome {
+        let store = Arc::clone(&self.store);
+        let credential = self
+            .work
+            .blocking(move || {
+                if store.renewal_blocked()? {
+                    return Ok(None);
+                }
+                store.persist_renewal()?;
+                store.renewal_token().map(Some)
+            })
+            .await;
+        let token = match credential {
+            Ok(Ok(Some(token))) => token,
+            Ok(Ok(None)) => return CheckOutcome::RetryAt(Instant::now() + CHECK_INTERVAL),
+            Ok(Err(crate::StoreError::Backend(_))) | Ok(Err(crate::StoreError::Unsupported)) => {
+                return self.retry_later(state, retry("credential.read"));
+            }
+            Err(crate::CoordinatorError::Stopped) => return CheckOutcome::Terminal,
+            Err(_) => return self.retry_later(state, retry("credential.read_task")),
+        };
+        if state.pending_replacement.take().as_ref() == Some(&token) {
+            // The read above could only succeed after the exact replacement was
+            // persisted. A forced check must not send a second cloud exchange.
+            self.record_success(state, token.clone(), None);
+        }
+        if state.observed_token.as_ref() != Some(&token) {
+            *state = State {
+                observed_token: Some(token.clone()),
+                failed_attempts: state.failed_attempts,
+                ..State::default()
+            };
+        }
+        if let Some(error) = state.provider_error {
+            return CheckOutcome::Provider(error);
+        }
+        if state.terminal {
+            return CheckOutcome::Terminal;
+        }
+        if let Some(deadline) = state
+            .next_attempt
+            .filter(|deadline| *deadline > Instant::now())
+        {
+            return CheckOutcome::RetryAt(deadline);
+        }
+        let old = match claims(&token) {
+            Ok(old) => old,
+            Err(failure) => return self.retry_later(state, failure),
+        };
+        let expiry = match old.expires_at_ms.parse_u64() {
+            Ok(expiry) => expiry,
+            Err(_) => return self.retry_later(state, retry("current_token.expiry")),
+        };
+        // Local time only schedules the timer's renewal. A forced check comes
+        // from credential-expired recovery; it skips the service only when this
+        // instance has already renewed exactly this token, for example when
+        // the timer renewed it while the refused session was still open.
+        // Whether that token is still valid is not judged on the local clock:
+        // the next dial lets the service decide.
+        if (!force && expiry.saturating_sub(self.clock.now_ms()) > RENEW_WINDOW_MS)
+            || (force && state.renewed_token.as_ref() == Some(&token))
+        {
+            return CheckOutcome::Usable;
+        }
+        match self.exchange(&token, &old).await {
+            Ok((new_token, expiry)) => {
+                let store = Arc::clone(&self.store);
+                let replacement = new_token.clone();
+                state.pending_replacement = Some(new_token.clone());
+                let write = self
+                    .work
+                    .blocking(move || store.renew(&token, replacement))
+                    .await;
+                match write {
+                    Ok(Ok(true)) => self.record_success(state, new_token, Some(expiry)),
+                    Ok(Ok(false)) => {
+                        state.pending_replacement = None;
+                        return self.retry_later(state, retry("credential.write"));
+                    }
+                    Ok(Err(_)) => return self.retry_later(state, retry("credential.write")),
+                    Err(crate::CoordinatorError::Stopped) => return CheckOutcome::Terminal,
+                    Err(_) => return self.retry_later(state, retry("credential.write_task")),
+                }
+                CheckOutcome::Usable
+            }
+            Err(Failure::Provider(error)) => {
+                state.provider_error = Some(error);
+                state.refusal = None;
+                state.failed_attempts = state.failed_attempts.saturating_add(1);
+                let site = if error == ProviderError::MissingSigner {
+                    "exchange.missing_signing_key"
+                } else {
+                    "exchange.signing_provider"
+                };
+                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.identity.public_key().fingerprint());
+                CheckOutcome::Provider(error)
+            }
+            Err(Failure::Terminal(code)) => {
+                state.terminal = true;
+                state.refusal = Some(RetryReason::http(
+                    "renew.refusal",
+                    if code == "account_not_active" {
+                        403
+                    } else {
+                        401
+                    },
+                    Some(&code),
+                ));
+                state.failed_attempts = state.failed_attempts.saturating_add(1);
+                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
+                CheckOutcome::Terminal
+            }
+            Err(Failure::LocalTerminal(site)) => {
+                // Stored like a service refusal: a changed credential resets
+                // the state above, so a re-enrolled device is evaluated again.
+                state.terminal = true;
+                state.refusal = None;
+                state.failed_attempts = state.failed_attempts.saturating_add(1);
+                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.identity.public_key().fingerprint());
+                CheckOutcome::Terminal
+            }
+            Err(failure @ Failure::Retry { .. }) => self.retry_later(state, failure),
+            Err(Failure::FreshChallenge(reason)) => self.retry_later(
+                state,
+                Failure::Retry {
+                    delay: None,
+                    reason,
+                },
+            ),
+        }
+    }
+
+    fn record_success(&self, state: &mut State, token: String, expiry: Option<u64>) {
+        let expiry = expiry.or_else(|| claims(&token).ok()?.expires_at_ms.parse_u64().ok());
+        let failed_attempts = state.failed_attempts;
+        *state = State {
+            observed_token: Some(token.clone()),
+            renewed_token: Some(token),
+            ..State::default()
+        };
+        // Warning history is scoped to a failure streak, not to process uptime.
+        self.warned.lock().unwrap().clear();
+        let expiry = expiry.map(expiry_date).unwrap_or_default();
+        if failed_attempts > 0 {
+            tracing::info!(target: "rdv-renew", "rendezvous device credential renewal recovered; failed_attempts={failed_attempts}; expiry {expiry}; device={}", self.identity.public_key().fingerprint());
+        } else {
+            tracing::info!(target: "rdv-renew", "rendezvous device credential renewed; expiry {expiry}");
+        }
+    }
+
+    fn retry_later(&self, state: &mut State, failure: Failure) -> CheckOutcome {
+        let Failure::Retry {
+            delay: minimum,
+            reason,
+        } = failure
+        else {
+            unreachable!("retry scheduling requires a retryable failure")
+        };
+        let backoff = state.backoff.unwrap_or(INITIAL_BACKOFF);
+        state.backoff = Some((backoff * 2).min(MAX_BACKOFF));
+        // A server delay replaces our backoff, whether shorter or longer, as
+        // rdv-wire.md says ("take precedence"). It is capped at
+        // MAX_RETRY_AFTER, and even a zero delay waits one second.
+        let delay = minimum
+            .map_or(backoff, |delay| delay.min(MAX_RETRY_AFTER))
+            .max(Duration::from_secs(1));
+        let now = Instant::now();
+        let deadline = now.checked_add(delay).unwrap_or(now + CHECK_INTERVAL);
+        state.next_attempt = Some(deadline);
+        state.refusal = Some(reason);
+        state.failed_attempts = state.failed_attempts.saturating_add(1);
+        if self.warned.lock().unwrap().insert(reason) {
+            tracing::warn!(target: "rdv-renew", "rendezvous device credential renewal retry: reason={} http_status={:?} refusal_code={:?} transport={:?}; next attempt in {}s; device={}", reason.site, reason.http_status, reason.refusal_code, reason.transport, (deadline - now).as_secs(), self.identity.public_key().fingerprint());
+        }
+        CheckOutcome::RetryAt(deadline)
+    }
+
+    /// Run startup and periodic checks until cancellation or engine shutdown.
+    pub async fn run(&self, shutdown: &CancellationToken) {
+        loop {
+            let result = tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = self.work.stopping() => return,
+                result = self.check(false) => result,
+            };
+            let deadline = match result {
+                CheckOutcome::RetryAt(deadline) => deadline.min(Instant::now() + CHECK_INTERVAL),
+                _ => Instant::now() + CHECK_INTERVAL,
+            };
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = self.work.stopping() => return,
+                () = tokio::time::sleep_until(deadline) => {},
+            }
+        }
+    }
+
+    /// Fence new store work and wait for already-started blocking calls to finish.
+    pub async fn shutdown(&self) {
+        self.work.drain().await;
+    }
+}
+
+fn expiry_date(ms: u64) -> String {
+    let days = (ms / DAY_MS) as i64 + 719468;
+    let era = days / 146097;
+    let day_of_era = days - era * 146097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let seconds = ms / 1000;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+#[cfg(feature = "test-probes")]
+#[doc(hidden)]
+pub mod test_probes {
+    pub use super::failure::{Failure, RetryReason};
+    use super::*;
+
+    pub fn parse_wire_reply(reply: HttpReply, challenge: bool) -> Option<Failure> {
+        if challenge {
+            parse_reply::<Challenge>(reply, true).err()
+        } else {
+            parse_reply::<RenewReply>(reply, false).err()
+        }
+    }
+
+    pub fn retry_once(renewal: &Renewal, site: &'static str) {
+        renewal.retry_later(&mut State::default(), retry(site));
+    }
+
+    pub const DAY_MS: u64 = super::DAY_MS;
+    pub const RENEW_WINDOW_MS: u64 = super::RENEW_WINDOW_MS;
+    pub const CHECK_INTERVAL: Duration = super::CHECK_INTERVAL;
+    pub const INITIAL_BACKOFF: Duration = super::INITIAL_BACKOFF;
+    pub const MAX_BACKOFF: Duration = super::MAX_BACKOFF;
+    pub const MAX_RETRY_AFTER: Duration = super::MAX_RETRY_AFTER;
+    pub const MAX_CHALLENGES: usize = super::MAX_CHALLENGES;
+    pub const MAX_REPLY_BODY: usize = super::MAX_REPLY_BODY;
+
+    pub fn isolated(mut renewal: Renewal) -> Arc<Renewal> {
+        renewal.warned = Arc::new(StdMutex::default());
+        Arc::new(renewal)
+    }
+
+    pub fn shares_warning_history(a: &Renewal, b: &Renewal) -> bool {
+        Arc::ptr_eq(&a.warned, &b.warned)
+    }
+
+    pub fn now_ms(renewal: &Renewal) -> u64 {
+        renewal.clock.now_ms()
+    }
+
+    pub async fn observed_token(renewal: &Renewal) -> Option<String> {
+        renewal.state.lock().await.observed_token.clone()
+    }
+
+    pub fn override_base(renewal: &mut Renewal, control_url: &str) {
+        renewal.base = renewal_base(control_url);
+    }
+
+    pub fn base(renewal: &Renewal) -> Option<&str> {
+        renewal.base.as_ref().ok().map(String::as_str)
+    }
+
+    pub fn expiry_date(ms: u64) -> String {
+        super::expiry_date(ms)
+    }
+
+    pub fn claim_key(token: &str) -> Option<String> {
+        claims(token).ok().map(|claims| claims.x25519_pubkey_hex)
+    }
+
+    pub fn challenge_transcript(token: &str, reply: HttpReply) -> Vec<u8> {
+        let old = claims(token).expect("valid device token fixture");
+        let challenge = parse_reply(reply, true).expect("valid challenge fixture");
+        transcript(&old, &challenge).expect("valid transcript fixture")
+    }
+
+    pub fn native_http(client: reqwest::Client) -> impl RenewalHttp {
+        NativeHttp(client)
+    }
+
+    pub fn with_client<E>(
+        store: Arc<dyn CredentialStore>,
+        identity: Arc<dyn IdentityProvider>,
+        signer: Arc<dyn CloudSigner>,
+        control_url: &str,
+        client: Result<reqwest::Client, E>,
+    ) -> Renewal {
+        Renewal::with_client(store, identity, signer, control_url, client)
+    }
+}

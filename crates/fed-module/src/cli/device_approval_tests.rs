@@ -1,4 +1,68 @@
 use super::*;
+use crate::rdv_pending::{self, PendingEnrollment};
+use cortexkit_fed_client::enrollment::{test_probes, EnrollmentOutcome};
+use fed_core::rdv::{EnrollRequest, EnrollmentResponse};
+
+fn test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn install_fixture(
+    secrets: Arc<crate::secret_source::SecretSource>,
+    key: &Path,
+    response: EnrollmentResponse,
+    public: &str,
+) -> Result<(), CliError> {
+    test_runtime()
+        .block_on(
+            super::super::enrollment::client(secrets, key)
+                .install(response, Some(public.to_owned())),
+        )
+        .map_err(super::super::enrollment::cli_error)
+}
+
+use test_probes::poll_delay as delay;
+
+fn wait_with(
+    credential: &Path,
+    device: &DeviceKeypair,
+    mut pending: PendingEnrollment,
+    retry: u64,
+    mut sleep: impl FnMut(Duration),
+    mut install: impl FnMut(ActiveEnrollment, &PendingEnrollment) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let secrets =
+        crate::secret_source::SecretSource::for_test(credential, Arc::new(device.clone())).unwrap();
+    let client =
+        super::super::enrollment::client(secrets, &credential.with_file_name("device.key"));
+    let runtime = test_runtime();
+    let mut next = delay(0, retry, rand::random_range(48..=72));
+    let mut errors = 0;
+    loop {
+        sleep(next);
+        match runtime
+            .block_on(test_probes::poll_once(&client, &mut pending, errors))
+            .map_err(super::super::enrollment::cli_error)?
+        {
+            test_probes::Poll::Ready(active) => {
+                install(*active, &pending)?;
+                return rdv_pending::delete(credential).map_err(cli_error);
+            }
+            test_probes::Poll::Waiting(EnrollmentOutcome::Pending {
+                retry_after_s,
+                poll_errors,
+                ..
+            }) => {
+                next = Duration::from_secs(retry_after_s);
+                errors = poll_errors;
+            }
+            test_probes::Poll::Waiting(EnrollmentOutcome::Active { .. }) => unreachable!(),
+        }
+    }
+}
 use ed25519_dalek::{Signature, VerifyingKey};
 use fed_core::rdv::{AccountSigningKeyPair, DecimalString, RawSignedEnvelope};
 use std::{
@@ -286,7 +350,7 @@ fn pending(server: &Server, device: &DeviceKeypair) -> PendingEnrollment {
         enrollment: view(device, "pending"),
         enrollment_token: "enrollment-secret".into(),
         control_url: server.url.clone(),
-        push_seal_pubkey_hex: "11".repeat(32),
+        push_seal_pubkey_hex: Some("11".repeat(32)),
     }
 }
 
@@ -387,7 +451,7 @@ fn enrollment_refuses_changed_account_pin_without_writes() {
         AccountSigningKeyPair::from_seed("previous-key", [8; 32]).pin(),
     ] {
         let dir = Dir::new();
-        let (device, path, public) = install_keys(&dir);
+        let (_device, path, public) = install_keys(&dir);
         write_enrollment_credential(&dir, ACCOUNT, old_pin.clone());
         fs::write(
             enrollment_transition_path(&dir.credential()),
@@ -395,15 +459,7 @@ fn enrollment_refuses_changed_account_pin_without_writes() {
         )
         .unwrap();
         let before = install_file_bytes(&dir);
-        let error = install(
-            dir.secrets().as_ref(),
-            &dir.credential(),
-            &path,
-            &device,
-            reply.clone(),
-            &public,
-        )
-        .unwrap_err();
+        let error = install_fixture(dir.secrets(), &path, reply.clone(), &public).unwrap_err();
         assert_eq!(error.kind, CliErrorKind::AccountKeyMismatch);
         let message = error.to_string();
         assert!(message.contains("account_key_mismatch"));
@@ -423,18 +479,10 @@ fn enrollment_refuses_changed_account_pin_without_writes() {
 #[test]
 fn enrollment_accepts_same_account_and_same_pin() {
     let dir = Dir::new();
-    let (device, path, public) = install_keys(&dir);
+    let (_device, path, public) = install_keys(&dir);
     let reply = active().into_credential_response();
     write_enrollment_credential(&dir, ACCOUNT, reply.account_signing_key.clone());
-    install(
-        dir.secrets().as_ref(),
-        &dir.credential(),
-        &path,
-        &device,
-        reply.clone(),
-        &public,
-    )
-    .unwrap();
+    install_fixture(dir.secrets(), &path, reply.clone(), &public).unwrap();
     let credential = dir.secrets().credential().unwrap();
     assert_eq!(credential.device_token, reply.device_token);
     assert_eq!(credential.account_signing_key, reply.account_signing_key);
@@ -451,22 +499,14 @@ fn enrollment_accepts_same_account_and_same_pin() {
 #[test]
 fn enrollment_pins_fresh_for_a_different_account() {
     let dir = Dir::new();
-    let (device, path, public) = install_keys(&dir);
+    let (_device, path, public) = install_keys(&dir);
     let reply = active().into_credential_response();
     write_enrollment_credential(
         &dir,
         ID,
         AccountSigningKeyPair::from_seed("other-account", [8; 32]).pin(),
     );
-    install(
-        dir.secrets().as_ref(),
-        &dir.credential(),
-        &path,
-        &device,
-        reply.clone(),
-        &public,
-    )
-    .unwrap();
+    install_fixture(dir.secrets(), &path, reply.clone(), &public).unwrap();
     let credential = dir.secrets().credential().unwrap();
     assert_eq!(credential.device_token, reply.device_token);
     assert_eq!(credential.account_signing_key, reply.account_signing_key);
@@ -480,20 +520,12 @@ fn enrollment_pins_fresh_without_a_readable_account_credential() {
         Some(b"{}".as_slice()),
     ] {
         let dir = Dir::new();
-        let (device, path, public) = install_keys(&dir);
+        let (_device, path, public) = install_keys(&dir);
         if let Some(bytes) = previous {
             fs::write(dir.credential(), bytes).unwrap();
         }
         let reply = active().into_credential_response();
-        install(
-            dir.secrets().as_ref(),
-            &dir.credential(),
-            &path,
-            &device,
-            reply.clone(),
-            &public,
-        )
-        .unwrap();
+        install_fixture(dir.secrets(), &path, reply.clone(), &public).unwrap();
         let credential = dir.secrets().credential().unwrap();
         assert_eq!(credential.account_signing_key, reply.account_signing_key);
     }
@@ -503,7 +535,7 @@ fn enrollment_pins_fresh_without_a_readable_account_credential() {
 fn enrollment_refuses_bad_snapshot_signature_without_writes() {
     for existing in [false, true] {
         let dir = Dir::new();
-        let (device, path, public) = install_keys(&dir);
+        let (_device, path, public) = install_keys(&dir);
         let mut reply = active().into_credential_response();
         if existing {
             write_enrollment_credential(&dir, ACCOUNT, reply.account_signing_key.clone());
@@ -515,15 +547,7 @@ fn enrollment_refuses_bad_snapshot_signature_without_writes() {
         }
         reply.registry_snapshot.sig_hex = "00".repeat(64);
         let before = install_file_bytes(&dir);
-        let error = install(
-            dir.secrets().as_ref(),
-            &dir.credential(),
-            &path,
-            &device,
-            reply,
-            &public,
-        )
-        .unwrap_err();
+        let error = install_fixture(dir.secrets(), &path, reply, &public).unwrap_err();
         assert!(
             error.to_string().contains(
                 "enrollment registry snapshot: signed payload signature verification failed"
@@ -541,7 +565,7 @@ fn enrollment_refuses_bad_snapshot_signature_without_writes() {
 #[test]
 fn enrollment_pins_fresh_when_previous_token_claims_are_unreadable() {
     let dir = Dir::new();
-    let (device, path, public) = install_keys(&dir);
+    let (_device, path, public) = install_keys(&dir);
     write_enrollment_credential(
         &dir,
         ACCOUNT,
@@ -554,15 +578,7 @@ fn enrollment_pins_fresh_when_previous_token_claims_are_unreadable() {
         })
         .unwrap();
     let reply = active().into_credential_response();
-    install(
-        dir.secrets().as_ref(),
-        &dir.credential(),
-        &path,
-        &device,
-        reply.clone(),
-        &public,
-    )
-    .unwrap();
+    install_fixture(dir.secrets(), &path, reply.clone(), &public).unwrap();
     assert_eq!(
         dir.secrets().credential().unwrap().account_signing_key,
         reply.account_signing_key
@@ -572,19 +588,11 @@ fn enrollment_pins_fresh_when_previous_token_claims_are_unreadable() {
 #[test]
 fn enrollment_refuses_unreadable_reply_account_without_writes() {
     let dir = Dir::new();
-    let (device, path, public) = install_keys(&dir);
+    let (_device, path, public) = install_keys(&dir);
     let mut reply = active().into_credential_response();
     reply.device_token = "not-a-device-token".into();
     let before = install_file_bytes(&dir);
-    let error = install(
-        dir.secrets().as_ref(),
-        &dir.credential(),
-        &path,
-        &device,
-        reply,
-        &public,
-    )
-    .unwrap_err();
+    let error = install_fixture(dir.secrets(), &path, reply, &public).unwrap_err();
     assert!(error.to_string().contains("enrollment token account:"));
     assert_eq!(install_file_bytes(&dir), before);
 }
@@ -593,20 +601,12 @@ fn enrollment_refuses_unreadable_reply_account_without_writes() {
 fn enrollment_refuses_snapshot_from_another_key_without_writes() {
     for key_id in ["another-account", "account-key"] {
         let dir = Dir::new();
-        let (device, path, public) = install_keys(&dir);
+        let (_device, path, public) = install_keys(&dir);
         let mut reply = active().into_credential_response();
         let other = AccountSigningKeyPair::from_seed(key_id, [9; 32]);
         reply.registry_snapshot = enrollment_snapshot(&other);
         let before = install_file_bytes(&dir);
-        let error = install(
-            dir.secrets().as_ref(),
-            &dir.credential(),
-            &path,
-            &device,
-            reply,
-            &public,
-        )
-        .unwrap_err();
+        let error = install_fixture(dir.secrets(), &path, reply, &public).unwrap_err();
         assert!(
             error.to_string().contains("enrollment registry snapshot:"),
             "{error}"
@@ -642,7 +642,11 @@ fn enrollment_recovery_refuses_changed_pin_on_disk_without_writes() {
         AccountSigningKeyPair::from_seed("new-local-pin", [8; 32]).pin(),
     );
     let before = install_file_bytes(&dir);
-    let error = recover_enrollment(dir.secrets().as_ref(), &dir.credential(), &path).unwrap_err();
+    let client = super::super::enrollment::client(dir.secrets(), &path);
+    let error = test_runtime()
+        .block_on(client.recover())
+        .map_err(super::super::enrollment::cli_error)
+        .unwrap_err();
     assert_eq!(error.kind, CliErrorKind::AccountKeyMismatch);
     assert_eq!(
         install_file_bytes(&dir),
@@ -695,7 +699,7 @@ fn pending_then_active_collects_with_verified_signature_and_installs_before_toke
                 .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
         ]);
     let mut pending = pending(&server, &device);
-    pending.push_seal_pubkey_hex = seal.public().to_hex();
+    pending.push_seal_pubkey_hex = Some(seal.public().to_hex());
     rdv_pending::save(&dir.credential(), &pending).unwrap();
     let mut sleeps = Vec::new();
     wait_with(
@@ -709,13 +713,11 @@ fn pending_then_active_collects_with_verified_signature_and_installs_before_toke
                 rdv_pending::pending_path(&dir.credential()).exists(),
                 "token must remain until credential installation succeeds"
             );
-            install(
-                dir.secrets().as_ref(),
-                &dir.credential(),
+            install_fixture(
+                dir.secrets(),
                 &key,
-                &device,
                 a.into_credential_response(),
-                &p.push_seal_pubkey_hex,
+                p.push_seal_pubkey_hex.as_deref().unwrap(),
             )
         },
     )
@@ -742,7 +744,7 @@ fn collect_preserves_typed_pin_mismatch_and_pending_token() {
     ]);
     let mut pending = pending(&server, &device);
     pending.enrollment = ready;
-    pending.push_seal_pubkey_hex = public;
+    pending.push_seal_pubkey_hex = Some(public);
     rdv_pending::save(&dir.credential(), &pending).unwrap();
     write_enrollment_credential(
         &dir,
@@ -766,17 +768,14 @@ fn collect_preserves_typed_pin_mismatch_and_pending_token() {
             assert_eq!(sleeps, 1, "a pin mismatch must not retry");
         },
         |active, pending| {
-            install(
-                dir.secrets().as_ref(),
-                &dir.credential(),
+            install_fixture(
+                dir.secrets(),
                 &key,
-                &device,
                 active.into_credential_response(),
-                &pending.push_seal_pubkey_hex,
+                pending.push_seal_pubkey_hex.as_deref().unwrap(),
             )
         },
     )
-    .map_err(Failure::into_cli_error)
     .unwrap_err();
     assert_eq!(error.kind, CliErrorKind::AccountKeyMismatch);
     assert_eq!(
@@ -959,31 +958,21 @@ fn enrollment_union_preserves_active_and_pending_and_retry_after() {
     let v = view(&device, "pending");
     let server = Server::new(vec![Step::post("/v1/device/enroll", json!({"status":"pending","enrollment":v,"enrollment_token":"enrollment-secret","retry_after_s":60})).bearer(Some("human-secret")).retry(90),
         Step::post("/v1/device/enroll", EnrollmentSuccess::Active(active())).bearer(Some("human-secret"))]);
-    let http = Http::new(&server.url).unwrap();
+    let runtime = test_runtime();
     let req = EnrollRequest {
         challenge_id: CHALLENGE.into(),
         ed25519_sig_hex: "11".repeat(64),
         x25519_proof_hex: "22".repeat(32),
         rotation_sig_hex: None,
     };
-    let (reply, retry) = enroll(
-        &http.client,
-        http.base.join("v1/device/enroll").unwrap(),
-        "human-secret",
-        None,
-        &req,
-    )
-    .unwrap();
+    let (reply, retry) = runtime
+        .block_on(test_probes::enroll(&server.url, "human-secret", &req))
+        .unwrap();
     assert!(matches!(reply, EnrollmentSuccess::Pending { .. }));
     assert_eq!(retry, 90);
-    let (reply, _) = enroll(
-        &http.client,
-        http.base.join("v1/device/enroll").unwrap(),
-        "human-secret",
-        None,
-        &req,
-    )
-    .unwrap();
+    let (reply, _) = runtime
+        .block_on(test_probes::enroll(&server.url, "human-secret", &req))
+        .unwrap();
     assert!(matches!(reply, EnrollmentSuccess::Active(_)));
     assert_eq!(server.finish(), 2);
 }
@@ -1329,10 +1318,10 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
         key,
         &server.url,
         dir.0.join("store.db"),
-        Arc::new(crate::rdv_renew::Renewal::production(source, &server.url)),
+        Arc::new(crate::rdv_renew::production(source, &server.url)),
     )
     .unwrap();
-    daemon_withdraw(&context).unwrap();
+    test_runtime().block_on(daemon_withdraw(&context)).unwrap();
     assert!(!rdv_pending::pending_path(&dir.credential()).exists());
     assert!(!dir.credential().exists());
     assert_eq!(server.finish(), 3);
@@ -1760,7 +1749,7 @@ async fn daemon_bad_code_cannot_renew_sign_or_post_for_either_kind_or_decision()
             let cloud = crate::device_approvals::Cloud::new(
                 dir.source_with(device.clone()),
                 server.url.clone(),
-                Arc::new(crate::rdv_renew::Renewal::production(
+                Arc::new(crate::rdv_renew::production(
                     dir.source_with(device.clone()),
                     &server.url,
                 )),
@@ -2120,4 +2109,69 @@ async fn daemon_action_revocation_and_repeated_expiry_refuse_without_extra_renew
             if code == "device_token_expired" { 2 } else { 0 }
         );
     }
+}
+
+#[tokio::test]
+async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
+    let dir = Dir::new();
+    let (device, key, public) = install_keys(&dir);
+    let ready = view(&device, "active");
+    let challenge = p_challenge(&ready, "collect");
+    let server =
+        Server::new(vec![
+            Step::get(&path(""), status(&ready)),
+            Step::post(&path("/proof/challenge"), &challenge),
+            Step::post(&path("/collect"), EnrollmentSuccess::Active(active())).check(
+                signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
+            ),
+        ]);
+    let pending_path = rdv_pending::pending_path(&dir.credential());
+    // Write the historical format, not bytes emitted by the new serializer.
+    let raw = serde_json::to_vec(&json!({
+        "enrollment":view(&device, "pending"), "enrollment_token":"enrollment-secret",
+        "control_url":server.url, "push_seal_pubkey_hex":public,
+    }))
+    .unwrap();
+    atomic_replace(&pending_path, &raw).unwrap();
+    let source = dir.secrets();
+    let context = Arc::new(
+        crate::secret_ops::Context::new(
+            source.clone(),
+            key.clone(),
+            &server.url,
+            dir.0.join("store.db"),
+            Arc::new(crate::rdv_renew::production(source.clone(), &server.url)),
+        )
+        .unwrap(),
+    );
+    let reply = context
+        .handle(
+            crate::secret_ops::ENROLL,
+            Some(&subc_protocol::Principal::Direct),
+            json!({"resume":true}),
+        )
+        .await;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = reply else {
+        panic!("daemon did not install staged enrollment: {reply:?}");
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({"state":"active"})
+    );
+    assert_eq!(
+        source.credential().unwrap().device_token,
+        enrollment_token(ACCOUNT, "installed")
+    );
+    assert_eq!(
+        source
+            .push_key(&key, None)
+            .unwrap()
+            .unwrap()
+            .public()
+            .to_hex(),
+        public
+    );
+    assert!(!pending_path.exists());
+    assert!(!enrollment_transition_path(&dir.credential()).exists());
+    assert_eq!(server.finish(), 3);
 }

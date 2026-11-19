@@ -148,8 +148,8 @@ async fn transport_failures_are_reported_by_kind() {
     assert!(warns[1].contains("transport=Some(Connect)"), "{}", warns[1]);
 }
 
-fn native(timeout: Duration) -> NativeHttp {
-    NativeHttp(
+fn native(timeout: Duration) -> impl RenewalHttp {
+    probes::native_http(
         reqwest::Client::builder()
             .no_proxy()
             .timeout(timeout)
@@ -275,7 +275,7 @@ async fn renewal_and_control_read_device_tokens_alike() {
             "control and renewal disagree on a {label} token"
         );
         assert_eq!(
-            claims(&token).is_ok(),
+            probes::claim_key(&token).is_some(),
             readable,
             "renewal misread a {label} token"
         );
@@ -286,7 +286,7 @@ async fn renewal_and_control_read_device_tokens_alike() {
 async fn renewal_without_an_http_client_stops_instead_of_panicking() {
     let mark = crate::rdv_control::install_test_logger();
     let mut h = Harness::new(-1);
-    h.renewal = isolated_renewal(Renewal::with_client(h.secrets.clone(),
+    h.renewal = isolated_renewal(with_client(h.secrets.clone(),
 "wss://rdv.example/v1/ws",
 Err::<reqwest::Client, _>("no TLS backend")));
     assert_eq!(
@@ -304,11 +304,11 @@ Err::<reqwest::Client, _>("no TLS backend")));
         .count();
     assert_eq!(errors, 1, "one ERROR must name the missing HTTP client");
 
-    let built = Renewal::with_client(h.secrets.clone(),
+    let built = with_client(h.secrets.clone(),
 "wss://rdv.example/v1/ws",
 Ok::<_, ()>(reqwest::Client::new()));
     assert_eq!(
-        built.base.as_ref().ok().map(String::as_str),
+        probes::base(&built),
         Some("https://rdv.example/v1/device/token/renew")
     );
 }
