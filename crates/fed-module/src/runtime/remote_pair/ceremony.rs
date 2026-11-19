@@ -342,6 +342,9 @@ impl RemotePairHub {
             .await
             .ok()?
             .ok()?;
+            if matches!(result, wire::Outcome::Granted { .. }) {
+                self.wait_for_grant_publication(device, deadline).await;
+            }
             transport.send(Frame::Result(result), deadline).await
         };
         tokio::select! {
@@ -396,6 +399,8 @@ impl RemotePairHub {
             Ok(()) => {
                 window.cancel.cancel();
                 self.remove_target(&window);
+                self.wait_for_grant_publication(window.row.device.key, window.deadline)
+                    .await;
                 let name = safe_name(
                     window.row.device.name.as_deref().unwrap_or_default(),
                     window.row.device.key,

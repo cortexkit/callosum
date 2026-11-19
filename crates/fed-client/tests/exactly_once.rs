@@ -19,8 +19,8 @@ use fed_core::{
     session::{
         call_frame_header, call_header, catalog_header, effect_status_result_header, encode_hello,
         exchange_hello, CloseReason, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
-        SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1,
-        FEATURE_SUBSCRIBE_V1,
+        SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2,
+        FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
     },
     transport::{initiate, respond, NoiseSession},
 };
@@ -1474,14 +1474,17 @@ impl LeafPeer {
         client: &Arc<Client>,
     ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
         let (local, remote) = leaf_transport().await;
-        Self::connect_transport(client, local, remote).await
+        Self::connect_transport(client, local, remote, serving_hello()).await
     }
 
     async fn connect_transport(
         client: &Arc<Client>,
-        (local, leaf_noise): (DuplexStream, NoiseSession),
-        (mut remote, mut server_noise): (DuplexStream, NoiseSession),
+        local: (DuplexStream, NoiseSession),
+        remote: (DuplexStream, NoiseSession),
+        params: HelloParams,
     ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+        let (local, leaf_noise) = local;
+        let (mut remote, mut server_noise) = remote;
         let client = Arc::clone(client);
         let peer = leaf_noise.peer_static();
         client
@@ -1493,7 +1496,6 @@ impl LeafPeer {
                 .open_leaf_session(local, leaf_noise, "leaf".into())
                 .await
         });
-        let params = serving_hello();
         let hello = exchange_hello(&mut remote, &mut server_noise, &params)
             .await
             .unwrap();
@@ -1554,6 +1556,11 @@ impl LeafPeer {
 
 #[tokio::test]
 async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
+    assert_leaf_startup_recovery(false).await;
+    assert_leaf_startup_recovery(true).await;
+}
+
+async fn assert_leaf_startup_recovery(v2: bool) {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let (local, remote) = leaf_transport().await;
     let peer = PeerEpoch {
@@ -1572,7 +1579,13 @@ async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
         })
         .await
         .unwrap();
-    let (mut opened, mut peer) = LeafPeer::connect_transport(&client, local, remote).await;
+    let mut params = serving_hello();
+    if v2 {
+        params.features.push(FEATURE_EFFECTS_V2.to_owned());
+    }
+    let (mut opened, mut peer) = LeafPeer::connect_transport(&client, local, remote, params).await;
+    assert!(peer.hello.peer_supports_effects());
+    assert_eq!(peer.hello.peer_supports_effects_v2(), v2);
     peer.empty_catalog().await;
     assert_eq!(
         peer.next_frame().await.header,
@@ -1590,6 +1603,15 @@ async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
     )
     .await;
     assert!(timeout(ABSENCE, &mut opened).await.is_err());
+    let (status, kind, body) = if v2 {
+        (EffectStatusKind::Confirmed, None, Vec::new())
+    } else {
+        (
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            b"{}".to_vec(),
+        )
+    };
     timeout(
         GUARD,
         peer.handle.send(OutboundFrame {
@@ -1597,12 +1619,12 @@ async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
                 &unsettled.incarnation,
                 unsettled.seq,
                 EPOCH,
-                EffectStatusKind::Recorded,
-                Some(CallFrameKind::Response),
+                status,
+                kind,
                 false,
                 true,
             ),
-            body: b"{}".to_vec(),
+            body,
         }),
     )
     .await
@@ -1610,6 +1632,21 @@ async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
     .unwrap();
 
     let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    let recovered = row_state(&client, unsettled.clone()).await;
+    if v2 {
+        assert!(
+            matches!(recovered, SendLogState::Ambiguous),
+            "{recovered:?}"
+        );
+    } else {
+        let SendLogState::Recorded { kind, body, binary } = recovered else {
+            panic!("expected a recovered response, got {recovered:?}");
+        };
+        assert_eq!(kind.as_deref(), Some("response"));
+        assert_eq!(body.as_deref(), Some(b"{}".as_slice()));
+        // Status does not say whether the response was binary; retain opaque bytes.
+        assert!(binary);
+    }
     assert_eq!(
         client.keepalive_confirmations(&session).await.unwrap(),
         (Some(unsettled), None)

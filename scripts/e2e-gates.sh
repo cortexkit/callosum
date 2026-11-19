@@ -7,7 +7,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 source scripts/lib/gates.sh
 init_gates || exit 1
-# qr_pairing's operator rig needs a daemon whose Touch ID provider is scripted;
+# Pairing operator rigs need a daemon whose Touch ID provider is scripted;
 # only the test-support build of ck-subc has one. Build it where the other rigs
 # build ck-subc, and hand the test its path.
 subc_root="${SUBCONSCIOUS_ROOT:-$(cd .. && pwd)/subconscious}"
@@ -64,7 +64,7 @@ spawn two-daemon cargo test --locked -p fed-module --test it -- --ignored two_da
 spawn identity-read cargo test --locked -p fed-module --test identity_read_e2e -- --ignored
 for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
     fed_wire_conformance_surface fed_wire_conformance_dedup \
-    fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class federated_scopes rig_ports qr_pairing \
+    fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class federated_scopes rig_ports qr_pairing reference_leaf \
     fed_wire_conformance_origin_smoke fed_wire_conformance_origin_14 \
     fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c share_coexistence deferred tool_provider_conformance; do
     spawn "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::"

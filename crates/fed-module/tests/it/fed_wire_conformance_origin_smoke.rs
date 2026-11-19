@@ -151,3 +151,165 @@ async fn origin_smoke_listening_role() {
     drop(daemon);
     drop(keys);
 }
+
+#[tokio::test]
+#[ignore = "builds a sibling daemon and binds a loopback federation listener"]
+async fn origin_call_and_watch_on_listener_accepted_session() {
+    use crate::common::conformance_peer::{ConformancePeer, ReadOutcome};
+    use fed_core::{frame::subscription_header, session::call_frame_header};
+    use subc_client_rs::{ConsumerOptions, SubcConsumer, SubscribeOptions};
+    use subc_protocol::{BindIdentity, RouteTarget};
+
+    let subc = crate::common::ckdev_subc();
+    let keys = ScriptedOriginKeys::new("fed-origin-accepted-keys");
+    let profile = keys.dir.join("origin-profile.json");
+    // There is no address for the pinned peer: only the scripted peer can
+    // initiate this connection, and both origin operations must use its socket.
+    std::fs::write(
+        &profile,
+        serde_json::to_vec(&crate::common::rig_profile(json!({
+            "device_key_path": keys.origin_key,
+            "listen_addr": "127.0.0.1:0",
+            "peers": [{"name":"scripted", "public_key_hex":keys.peer_pub,
+                       "bind_identity":{"session":"scripted-peer"}}]
+        })))
+        .unwrap(),
+    )
+    .unwrap();
+    let daemon = crate::common::start_daemon_with_computer_peer(
+        &subc,
+        "fed-origin-accepted",
+        callosum_daemon_config(&profile),
+        SETUP_TIMEOUT,
+        &keys.peer_pub,
+    )
+    .await;
+    let address = crate::common::wait_for_callosum_listener(&daemon, SETUP_TIMEOUT).await;
+    let mut hello = crate::common::conformance::serving::hello_params(
+        &uuid::Uuid::new_v4().to_string(),
+        &["mgmt-v1", "subscribe-v1", "effects-v1"],
+        &uuid::Uuid::new_v4().to_string(),
+    );
+    hello.max_subscriptions = 1;
+    let mut peer = ConformancePeer::dial(&address, &keys.peer_key, &keys.origin_pub, hello).await;
+    // Only an effects-v1 session requires the explicit mutating marker.
+    assert!(peer.hello().await.peer_supports_effects());
+    peer.keepalives_during_hold(true);
+    let mut entry = ListeningPeer::catalog_entry("accepted", true, true);
+    entry["tools"][0]["execution_mode"] = json!("pure");
+    entry["management"]["operations"] =
+        json!([{"name":"watch", "kind":"query", "delivery":"watch"}]);
+    peer.catalog(1, &json!({"modules":[entry]})).await;
+
+    let module_id = format!("fed:{}:accepted", keys.peer_fp);
+    let mut consumer = connect_consumer(&daemon.connection_file).await;
+    let driver = async {
+        let mut corr = 1100;
+        loop {
+            let modules = catalog_modules(&mut consumer, corr, READ_TIMEOUT).await;
+            if modules.iter().any(|module| {
+                module["module_id"] == module_id && module["operation_delivery"]["watch"] == "watch"
+            }) {
+                break;
+            }
+            corr += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let route = route_open(&mut consumer, &module_id, 1, READ_TIMEOUT).await;
+        let response = tool_call(&mut consumer, route, 2, "write", READ_TIMEOUT).await;
+        assert_eq!(
+            response.header.ty,
+            FrameType::Response,
+            "{:?}",
+            response.body
+        );
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["content"][0]["text"], "accepted-call");
+
+        let session = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+            .await
+            .unwrap();
+        let mut watch = session
+            .subscribe(
+                RouteTarget::ManagementSurface { module_id },
+                BindIdentity::new("listener-origin", "listener-origin"),
+                br#"{"method":"watch","params":{}}"#.to_vec(),
+                SubscribeOptions::default(),
+            )
+            .await
+            .unwrap();
+        let event: Value = serde_json::from_slice(&watch.events().recv().await.unwrap()).unwrap();
+        assert_eq!(event, json!({"source":"accepted-session"}));
+        assert!(
+            watch.events().recv().await.is_none(),
+            "watch must end after its notice"
+        );
+    };
+    let remote = async {
+        loop {
+            let ReadOutcome::Frame(frame) = peer.read(READ_TIMEOUT).await else {
+                panic!("accepted session ended before the origin call and watch");
+            };
+            match frame.header {
+                FedHeader::Call {
+                    effect,
+                    module,
+                    mutating,
+                    ..
+                } => {
+                    assert_eq!(module, "accepted");
+                    assert_eq!(mutating, Some(false));
+                    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+                    assert_eq!(body["name"], "write");
+                    peer.send_frame(
+                        &call_frame_header(
+                            &effect.incarnation,
+                            effect.seq,
+                            "response",
+                            false,
+                            true,
+                            false,
+                        ),
+                        br#"{"content":[{"type":"text","text":"accepted-call"}],"isError":false}"#,
+                    )
+                    .await;
+                }
+                FedHeader::Subscribe { id, module, op } => {
+                    assert_eq!(module, "accepted");
+                    assert_eq!(op, "watch");
+                    for (header, body) in [
+                        (FedHeader::Open { id }, None),
+                        (
+                            FedHeader::Notice { id },
+                            Some(br#"{"source":"accepted-session"}"#.as_slice()),
+                        ),
+                        (
+                            FedHeader::End {
+                                id,
+                                reason: "completed".into(),
+                            },
+                            None,
+                        ),
+                    ] {
+                        peer.send_frame(
+                            &subscription_header(&header).unwrap(),
+                            body.unwrap_or_default(),
+                        )
+                        .await;
+                    }
+                    break;
+                }
+                frame => assert!(
+                    matches!(
+                        frame,
+                        FedHeader::Catalog { .. } | FedHeader::Keepalive { .. }
+                    ),
+                    "unexpected frame: {frame:?}"
+                ),
+            }
+        }
+    };
+    tokio::time::timeout(SETUP_TIMEOUT, async { tokio::join!(driver, remote) })
+        .await
+        .expect("call and watch did not complete on the listener-accepted session");
+}

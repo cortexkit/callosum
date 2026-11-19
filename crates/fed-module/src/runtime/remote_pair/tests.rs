@@ -19,6 +19,7 @@ struct Rig {
     generation: u64,
     profile: std::path::PathBuf,
     shutdown: CancellationToken,
+    class: Class,
 }
 
 impl Rig {
@@ -73,17 +74,7 @@ impl Rig {
             "remote_pairing":{"profiles":{"phone":"phone"}}, "expose_profiles":{"phone":{"expose":[{"module":"claustrum","operation":"secret.home"}]}}}).to_string()).unwrap();
         let shutdown = CancellationToken::new();
         let hub = RemotePairHub::new(Arc::clone(store));
-        hub.configure(CpairConfig {
-            keypair: Arc::clone(&fixture.local),
-            relay_control: None,
-            profile: Some(CpairProfile {
-                path: profile.clone(),
-                store_path: fixture.path.clone(),
-                lock: Arc::default(),
-            }),
-            shutdown: shutdown.clone(),
-        });
-        Self {
+        let rig = Self {
             fixture,
             hub,
             confirmer,
@@ -91,6 +82,22 @@ impl Rig {
             generation,
             profile,
             shutdown,
+            class: Class::Phone,
+        };
+        rig.hub.configure(rig.config());
+        rig
+    }
+
+    fn config(&self) -> CpairConfig {
+        CpairConfig {
+            keypair: Arc::clone(&self.fixture.local),
+            relay_control: None,
+            profile: Some(CpairProfile {
+                path: self.profile.clone(),
+                store_path: self.fixture.path.clone(),
+                lock: Arc::default(),
+            }),
+            shutdown: self.shutdown.clone(),
         }
     }
 
@@ -170,7 +177,7 @@ impl Rig {
                 &link.control,
                 Frame::Open {
                     device_key: *self.device.public().as_bytes(),
-                    class: Class::Phone,
+                    class: self.class,
                 },
             )
             .await;
@@ -1406,4 +1413,134 @@ impl DeviceLeg {
         self.send(Frame::Commit(commit)).await;
         assert!(matches!(self.next().await, Frame::Nonce(_)));
     }
+}
+
+async fn ordinary_dial_after_app_grant(recover_status: bool) {
+    use crate::runtime::{build_runtimes_with_control, run_listener, Shared};
+    use fed_core::profile::Profile;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let mut rig = Rig::new();
+    rig.class = Class::App;
+    rig.db().execute("UPDATE rdv_registry_platform SET platform='linux', registry_name='An app' WHERE peer_pubkey_hex=?1", [rig.device.public().to_hex()]).unwrap();
+    rig.fixture
+        .store
+        .remote_pair_permission_set(
+            rig.confirmer.public(),
+            rig.generation,
+            crate::store::RemotePairPermission {
+                phone: true,
+                app: false,
+            },
+            crate::store::RemotePairPermission {
+                phone: false,
+                app: true,
+            },
+        )
+        .unwrap();
+    let profile = serde_json::json!({"device_key_path":"test.key", "peers":[],
+        "remote_pairing":{"profiles":{"app":"desktop"}}, "expose_profiles":{"desktop":{"expose":[]}}}).to_string();
+    std::fs::write(&rig.profile, &profile).unwrap();
+    let own = rig.fixture.local.clone();
+    let shared = Arc::new(Shared::for_test(
+        own.clone(),
+        Profile::parse(&profile, own.public()).unwrap(),
+        rig.fixture.store.clone(),
+        &rig.fixture.dir,
+    ));
+    shared
+        .health
+        .set_profile(rig.profile.clone(), profile.as_bytes(), own.public());
+    let (_, router, runtime) = build_runtimes_with_control(shared.clone());
+    shared.health.install_exposure_applier(runtime.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Arc::new(router);
+    let serving = router.remote_pairing();
+    serving.configure(rig.config());
+    let listener = tokio::spawn(run_listener(
+        listener,
+        own.clone(),
+        Vec::new(),
+        router.clone(),
+        Default::default(),
+        shared.shutdown.clone(),
+    ));
+
+    // The status variant seeds a settled receipt through a store-backed hub
+    // with no live runtime, so the status responder alone must publish it.
+    if !recover_status {
+        rig.hub = serving;
+    }
+    let mut link = rig.control().await;
+    let mut device = rig.opened(&mut link).await;
+    let attempt = rig.confirm(&mut link, &mut device).await;
+    device.send(Frame::Match(true)).await;
+    let granted = Frame::Result(wire::Outcome::Granted {
+        target_key: *own.public().as_bytes(),
+    });
+    assert_eq!(device.next().await, granted);
+    if recover_status {
+        assert!(!router.pinned_keys().contains(&rig.device.public()));
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut noise = initiate_remote_pairing(
+            &mut stream,
+            Arc::new(rig.device.clone()),
+            own.public(),
+            wire::Purpose::Status,
+            wire::Mode::Direct,
+        )
+        .await
+        .unwrap();
+        noise
+            .send_all(&mut stream, &Frame::Status(attempt).encode())
+            .await
+            .unwrap();
+        let mut decoder = wire::Decoder::new();
+        let result = loop {
+            let mut bytes = Vec::new();
+            noise.recv_chunk(&mut stream, &mut bytes).await.unwrap();
+            let (used, frame) = decoder.feed(&bytes).unwrap();
+            assert_eq!(used, bytes.len());
+            if let Some(frame) = frame {
+                break frame;
+            }
+        };
+        assert_eq!(result, wire::ReceivedFrame::Frame(granted));
+    }
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut noise = initiate(&mut stream, Arc::new(rig.device.clone()), own.public())
+        .await
+        .expect("the listener must admit the app's first ordinary dial immediately after Granted");
+    let hello = HelloParams {
+        max_subscriptions: 0,
+        max_body_bytes: 16_384,
+        max_in_flight: 16,
+        keepalive_interval_ms: 60_000,
+        incarnation: uuid::Uuid::new_v4().to_string(),
+        ledger_epoch: uuid::Uuid::new_v4().to_string(),
+        device_name: "app".into(),
+        features: Vec::new(),
+        connection_attempt_id: None,
+    };
+    exchange_hello(&mut stream, &mut noise, &hello)
+        .await
+        .expect("accepted app must finish ordinary hello");
+    shared.shutdown.cancel();
+    listener.await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_pair_granted_admits_first_ordinary_app_dial() {
+    timeout(WAIT, ordinary_dial_after_app_grant(false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn remote_pair_status_granted_admits_first_ordinary_app_dial() {
+    timeout(WAIT, ordinary_dial_after_app_grant(true))
+        .await
+        .unwrap();
 }

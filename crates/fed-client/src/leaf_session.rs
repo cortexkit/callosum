@@ -8,8 +8,8 @@ use fed_core::{
     profile::{DEFAULT_KEEPALIVE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT},
     session::{
         catalog_header, HelloError, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
-        SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1,
-        FEATURE_SUBSCRIBE_V1,
+        SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2,
+        FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
     },
     share::SessionKind,
     transport::NoiseSession,
@@ -146,6 +146,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             features: [
                 FEATURE_MGMT_V1,
                 FEATURE_EFFECTS_V1,
+                FEATURE_EFFECTS_V2,
                 FEATURE_SUBSCRIBE_V1,
                 FEATURE_FRAMED_CALLS_V1,
             ]
