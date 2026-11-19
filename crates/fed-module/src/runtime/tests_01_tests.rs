@@ -1250,8 +1250,8 @@
         let (mut local, mut remote) = tokio::io::duplex(1 << 20);
         let pins = [alice.public()];
         let (noise, _) = tokio::join!(
-            initiate(&mut local, &alice, bob.public()),
-            respond(&mut remote, &bob, &pins)
+            initiate(&mut local, std::sync::Arc::new(alice.clone()), bob.public()),
+            respond(&mut remote, std::sync::Arc::new(bob.clone()), &pins)
         );
         let (driver, handle, _events) = SessionDriver::new(
             local,

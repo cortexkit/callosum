@@ -1,0 +1,266 @@
+//! Synchronous persistence required by the federation client.
+
+use std::error::Error;
+use std::fmt;
+
+use fed_core::{frame::EffectRef, identity::PublicKey, rdv::AccountSigningKeyPin};
+use sha2::{Digest, Sha256};
+
+/// A persistence operation could not establish its requested result.
+#[derive(Debug)]
+pub enum StoreError {
+    /// The backend refused or failed the operation.
+    Backend(Box<dyn Error + Send + Sync>),
+    /// The backend does not permit this operation.
+    Unsupported,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Backend(error) => write!(f, "{error}"),
+            Self::Unsupported => f.write_str("store operation is not supported"),
+        }
+    }
+}
+
+impl Error for StoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Backend(error) => Some(error.as_ref()),
+            Self::Unsupported => None,
+        }
+    }
+}
+
+/// Synchronous custody of the rendezvous bearer and its account pin. The client
+/// invokes these methods on the blocking pool, never on a session reader.
+/// If the bearer and pin live in separate stores, bind each newly written
+/// bearer to its account and pin with [`credential_pin_digest`]. Recheck the
+/// binding before using a loaded bearer so an interrupted sign-in cannot pair
+/// it with a different account or key. Accept unbound legacy records until the
+/// next bearer write upgrades them.
+pub trait CredentialStore: Send + Sync + 'static {
+    /// Whether a staged enrollment suppresses renewal for this identity.
+    fn renewal_blocked(&self) -> Result<bool, StoreError> {
+        Ok(false)
+    }
+
+    /// Read the active bearer for a renewal check.
+    fn renewal_token(&self) -> Result<String, StoreError>;
+
+    /// Read the account-signing key pinned on first use for the active account. `None`
+    /// means no readable account and pin have been established together.
+    fn account_pin(&self) -> Result<Option<(String, AccountSigningKeyPin)>, StoreError>;
+
+    /// Publish the bearer and account pin as a single sign-in. Other readers
+    /// must not observe half of a sign-in; an acknowledged sign-in is durable.
+    fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), StoreError>;
+
+    /// Replace only the matching active bearer and keep its public metadata.
+    /// `Ok(false)` means a different login won. On a persistence failure after
+    /// accepting the replacement, retain that exact token for `persist_renewal`.
+    /// `Ok(true)` acknowledges a durable replacement.
+    fn renew(&self, expected: &str, replacement: String) -> Result<bool, StoreError>;
+
+    /// Durably finish an accepted replacement whose preceding persist failed.
+    /// A superseding login discards that pending replacement.
+    fn persist_renewal(&self) -> Result<(), StoreError>;
+}
+
+/// Bind a stored bearer to the account and signing-key pin that accompanied it.
+/// The digest is lower-case SHA-256 hex over the `ck-callosum-token-pin/v1`
+/// domain tag, account ID, key ID and pinned public-key hex, in that order.
+/// Each field is its UTF-8 bytes prefixed with a big-endian 64-bit byte length.
+pub fn credential_pin_digest(account: &str, pin: &AccountSigningKeyPin) -> String {
+    let mut digest = Sha256::new();
+    for field in [
+        "ck-callosum-token-pin/v1",
+        account,
+        &pin.key_id,
+        &pin.ed25519_pubkey_hex,
+    ] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+/// The durable identity of the local store, advertised in hello.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreIdentity {
+    /// The origin incarnation in which this store allocates effect sequences.
+    pub incarnation: String,
+    /// The local ledger epoch. This is never the destination's ledger epoch.
+    pub ledger_epoch: String,
+}
+
+/// The destination identity facts from the authenticated, negotiated session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerEpoch {
+    /// The destination's static-key fingerprint.
+    pub fingerprint: String,
+    /// The destination's advertised incarnation.
+    pub incarnation: String,
+    /// The destination's advertised ledger epoch.
+    pub ledger_epoch: String,
+}
+
+/// Durable send-log fields needed to recover or deliver an earlier mutation.
+#[derive(Debug, Clone)]
+pub struct SendLogRow {
+    /// The local incarnation of the effect.
+    pub incarnation: String,
+    /// The effect sequence within that incarnation.
+    pub seq: u64,
+    /// The destination incarnation captured before transmission, if known.
+    pub peer_incarnation: Option<String>,
+    /// The destination ledger epoch captured before transmission, if known.
+    pub peer_ledger_epoch: Option<String>,
+    /// The row's durable send or settlement state.
+    pub state: SendLogState,
+}
+
+/// The state of a mutation in the origin send log.
+#[derive(Debug, Clone)]
+pub enum SendLogState {
+    /// No terminal has been durably recorded.
+    Unsettled,
+    /// An outcome is known; its body may have been compacted after delivery.
+    Recorded {
+        /// The wire terminal kind as stored by the backend.
+        kind: Option<String>,
+        /// The saved terminal bytes, if still retained.
+        body: Option<Vec<u8>>,
+        /// Whether the saved bytes were declared binary.
+        binary: bool,
+    },
+    /// There is proof that dispatch did not happen.
+    NotSent,
+    /// Dispatch cannot safely be ruled out.
+    Ambiguous,
+}
+
+/// Result of a conditional durable settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettlementTransition {
+    /// The terminal is now durably recorded.
+    Applied,
+    /// The same terminal was already durably recorded; nothing was overwritten.
+    AlreadyTerminal,
+    /// No row exists, or a different terminal won. Nothing was overwritten.
+    Conflict,
+}
+
+/// A terminal state that does not carry an outcome body.
+#[derive(Debug, Clone, Copy)]
+pub enum UnrecordedSettlement {
+    /// One of the protocol's proofs rules out dispatch.
+    NotSent,
+    /// The peer might have dispatched the mutation.
+    Ambiguous,
+}
+
+/// Persistence for origin effects, local hello state, and peer pins.
+///
+/// Methods are synchronous and may block. The client invokes them on the
+/// blocking pool. A backend that acknowledges a write before it is durable
+/// breaks exactly-once. A read must not report uncommitted data, and must
+/// return an error when its result cannot be established.
+pub trait ClientStore: Send + Sync + 'static {
+    /// Read the persisted incarnation and local ledger epoch together. If the
+    /// store is new, both values must be durable before they are returned.
+    fn local_identity(&self) -> Result<StoreIdentity, StoreError>;
+
+    /// Allocate a unique, increasing sequence in the local incarnation. The
+    /// allocation is durable before success, even if no intent uses it.
+    fn next_sequence(&self) -> Result<u64, StoreError>;
+
+    /// Allocate the next catalog generation for this incarnation. It must be
+    /// durable before success; reopening the store must not reuse it.
+    fn next_catalog_generation(&self) -> Result<u64, StoreError>;
+
+    /// Atomically record the intent and both destination hello facts. Success
+    /// must mean all of them are durable before any mutation write can begin.
+    fn record_intent(
+        &self,
+        peer: &PeerEpoch,
+        effect: &EffectRef,
+        module: &str,
+        name: &str,
+    ) -> Result<(), StoreError>;
+
+    /// Read one durable row by its effect identity.
+    fn effect(&self, effect: &EffectRef) -> Result<Option<SendLogRow>, StoreError>;
+
+    /// Read the destination's durable unsettled rows in effect order.
+    fn unsettled(&self, peer: &str) -> Result<Vec<SendLogRow>, StoreError>;
+
+    /// Check for any durable unsettled row without loading its body.
+    fn has_unsettled(&self, peer: &str) -> Result<bool, StoreError>;
+
+    /// Read the identity of the highest durably recorded row for this peer and
+    /// epoch. A complete miss for this effect at the same epoch proves that the
+    /// destination's ledger lost a known outcome; its body is not needed.
+    fn recorded_sentinel(&self, peer: &str, epoch: &str) -> Result<Option<EffectRef>, StoreError>;
+
+    /// Durably record an outcome before acknowledging it. Never replace a
+    /// different terminal that already won, even if its body was compacted.
+    fn settle_recorded(
+        &self,
+        effect: &EffectRef,
+        kind: fed_core::frame::CallFrameKind,
+        body: &[u8],
+        binary: bool,
+    ) -> Result<SettlementTransition, StoreError>;
+
+    /// Durably settle an effect as not sent or ambiguous before acknowledging
+    /// it. Never replace a different terminal that already won.
+    fn settle_without_outcome(
+        &self,
+        effect: &EffectRef,
+        state: UnrecordedSettlement,
+    ) -> Result<SettlementTransition, StoreError>;
+
+    /// Durably and idempotently poison `(peer, epoch)` before returning success.
+    /// The poison survives reopen; there is no in-process clear operation.
+    fn poison_epoch(&self, peer: &str, epoch: &str, reason: &str) -> Result<(), StoreError>;
+
+    /// Read the durable poison for this peer and epoch. An uncertain result must
+    /// not be reported as unpoisoned.
+    fn is_epoch_poisoned(&self, peer: &str, epoch: &str) -> Result<bool, StoreError>;
+
+    /// Read the highest durably settled effect before the first unsettled one.
+    /// The client fences publication when the connected epoch is poisoned;
+    /// callers must not advertise an unfenced value to such a session.
+    fn settled_watermark(&self, peer: &str) -> Result<Option<EffectRef>, StoreError>;
+
+    /// Read the durable pin for an authenticated static key. Lookup failure is
+    /// not a negative result and must refuse admission.
+    fn is_pinned(&self, peer: PublicKey) -> Result<bool, StoreError>;
+
+    /// Read whether the static key has a durable tombstone. Lookup failure
+    /// must refuse admission.
+    fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError>;
+
+    /// Durably publish an already-authorized pin before success. A backend may
+    /// refuse if it requires its own pairing transaction to grant peer trust.
+    fn pin_peer(&self, peer: PublicKey) -> Result<(), StoreError>;
+}
+
+/// Read the durable settlement prefix that may be advertised to this peer at
+/// its current epoch. A poisoned epoch has no publishable watermark.
+/// This synchronous helper must run on the blocking pool in an async host.
+pub fn read_epoch_watermark<S: ClientStore>(
+    store: &S,
+    peer: &str,
+    epoch: &str,
+) -> Result<Option<EffectRef>, StoreError> {
+    // Read the prefix first: a concurrent recovery might publish its
+    // poison and settle another row while this read is running.
+    let watermark = store.settled_watermark(peer)?;
+    if store.is_epoch_poisoned(peer, epoch)? {
+        return Ok(None);
+    }
+    Ok(watermark)
+}

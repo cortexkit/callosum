@@ -169,8 +169,8 @@
         let pinned = [peer_key.public()];
         let (mut local, mut peer) = tokio::io::duplex(1 << 20);
         let (local_noise, peer_noise) = tokio::join!(
-            respond(&mut local, &local_key, &pinned),
-            initiate(&mut peer, &peer_key, local_public)
+            respond(&mut local, std::sync::Arc::new(local_key.clone()), &pinned),
+            initiate(&mut peer, std::sync::Arc::new(peer_key.clone()), local_public)
         );
         let mut peer_noise = peer_noise.unwrap();
         let peer_task = tokio::spawn(async move {

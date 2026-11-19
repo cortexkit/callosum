@@ -1371,6 +1371,241 @@
         production_raw_write_sites(&crate::source_scan_context::production_text(source))
     }
 
+    /// Read client production source, including files not yet wired into the crate root.
+    fn fed_client_sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        fed_client_sources_from(root)
+    }
+
+    fn fed_client_sources_from(root: &std::path::Path) -> Vec<(String, String)> {
+        use std::path::{Path, PathBuf};
+
+        fn walk(dir: &Path, test_dirs: &[PathBuf], files: &mut Vec<PathBuf>) {
+            for entry in
+                std::fs::read_dir(dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()))
+            {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                let path = entry.path();
+                if kind.is_dir() {
+                    if !test_dirs.contains(&path) {
+                        walk(&path, test_dirs, files);
+                    }
+                } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+
+        let src = root.join("fed-client/src");
+        let lib = std::fs::read_to_string(src.join("lib.rs")).expect("read fed-client crate root");
+        let test_dirs = client_test_module_dirs(&lib)
+            .into_iter()
+            .map(|dir| src.join(dir))
+            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        walk(&src, &test_dirs, &mut files);
+        assert!(!files.is_empty(), "scan must read fed-client source");
+        files.sort();
+        files
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let source = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+                (name, client_production_code(&source))
+            })
+            .collect()
+    }
+
+    fn client_test_module_dirs(lib: &str) -> Vec<String> {
+        // Only skip a direct `*_tests/mod.rs` subtree explicitly declared as
+        // a test-only module in the crate root. A directory name alone never
+        // excludes production files from the scan.
+        let source = crate::source_scan::without_comments(lib);
+        let code = crate::source_scan::code(lib);
+        top_level_test_gated_ranges(&source)
+            .into_iter()
+            .filter_map(|range| {
+                if !code[range.clone()].starts_with("#[cfg(test)]") {
+                    return None;
+                }
+                let item = &source[range];
+                let declaration = item.lines().last()?.trim();
+                if !declaration.starts_with("mod ") || !declaration.ends_with(';') {
+                    return None;
+                }
+                let path = item.lines().find_map(|line| {
+                    line.trim().strip_prefix("#[path = \"")?.strip_suffix("\"]")
+                })?;
+                let (dir, file) = path.split_once('/')?;
+                (file == "mod.rs"
+                    && dir.ends_with("_tests")
+                    && dir.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+                    .then(|| dir.to_owned())
+            })
+            .collect()
+    }
+
+    fn client_production_code(source: &str) -> String {
+        crate::source_scan::code(&crate::source_scan_context::production_text(source))
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    fn client_raw_write_sites(code: &str) -> Vec<&str> {
+        let methods = ["write_all(", "write(", "write_vectored(", "flush("];
+        let mut sites: Vec<&str> = RAW_WRITE_CALLS
+            .iter()
+            .copied()
+            .filter(|call| code.contains(call))
+            .collect();
+        for method in methods {
+            for prefix in [".", "AsyncWriteExt::"] {
+                let call = format!("{prefix}{method}");
+                if code.match_indices(&call).any(|(at, _)| {
+                    // RwLock::write() takes no arguments and does not write to a stream.
+                    (method != "write(" || !code[at + call.len()..].starts_with(')'))
+                        && (method != "flush(" || !flush_is_timeout_future(code, at, &call))
+                }) {
+                    sites.push(method);
+                }
+            }
+        }
+        sites
+    }
+
+    // Check the immediate argument shape, not whether a timeout happens to
+    // precede the write. A closure or helper can defer creating the future.
+    fn flush_is_timeout_future(code: &str, at: usize, call: &str) -> bool {
+        let receiver_start = if call.starts_with('.') {
+            code[..at].trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len()
+        } else {
+            at
+        };
+        let Some(prefix) = code[..receiver_start].strip_suffix(',') else {
+            return false;
+        };
+        let after_open = &code[at + call.len()..];
+        let Some(args) = before_group_close(after_open, '(', ')') else {
+            return false;
+        };
+        let after_flush = &after_open[args.len() + 1..];
+        if !(after_flush.starts_with(')') || after_flush.starts_with(",)")) {
+            return false;
+        }
+        let mut depth = 0;
+        for (open, token) in prefix.char_indices().rev() {
+            match token {
+                ')' => depth += 1,
+                '(' if depth == 0 => {
+                    return ["timeout_at", "timeout"].into_iter().any(|name| {
+                        prefix[..open].strip_suffix(name).is_some_and(|before| {
+                            before.chars().next_back().is_none_or(|c| {
+                                !(c.is_ascii_alphanumeric() || c == '_' || c == '.')
+                            })
+                        })
+                    });
+                }
+                '(' => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn before_group_close(code: &str, open: char, close: char) -> Option<&str> {
+        let mut depth = 0;
+        for (at, c) in code.char_indices() {
+            if c == open {
+                depth += 1;
+            } else if c == close {
+                if depth == 0 {
+                    return Some(&code[..at]);
+                }
+                depth -= 1;
+            }
+        }
+        None
+    }
+
+    fn client_poison_recovery_sites(code: &str) -> Vec<&str> {
+        let direct = "PoisonError::into_inner";
+        let mut sites: Vec<&str> = code.match_indices(direct).map(|(_, site)| site).collect();
+        for lock in [
+            ".lock()",
+            ".try_lock()",
+            ".read()",
+            ".try_read()",
+            ".write()",
+            ".try_write()",
+        ] {
+            for (at, _) in code.match_indices(lock) {
+                let tail = &code[at + lock.len()..];
+                for method in [".unwrap_or_else(", ".or_else(", ".map_or_else("] {
+                    if let Some(body) = tail
+                        .strip_prefix(method)
+                        .and_then(|args| before_group_close(args, '(', ')'))
+                    {
+                        if body.contains(".into_inner()") {
+                            sites.push(&code[at..at + lock.len() + method.len() + body.len() + 1]);
+                        }
+                    }
+                }
+                if let Some(arms) = tail
+                    .strip_prefix('{')
+                    .and_then(|body| before_group_close(body, '{', '}'))
+                {
+                    if arms.contains("Err(") && arms.contains(".into_inner()") {
+                        sites.push(&code[at..at + lock.len() + arms.len() + 2]);
+                    }
+                }
+            }
+        }
+        sites
+    }
+
+    #[test]
+    fn fed_client_does_not_recover_poisoned_locks() {
+        let fixture = "fn recover() {\n    lock.lock().unwrap_or_else(|e| { log(); e.into_inner() });\n\
+            let _guard = match lock.read() { Ok(ok) => ok, Err(e) => e.into_inner() };\n\
+            lock.write().unwrap_or_else(PoisonError::into_inner);\n}\n\
+            #[cfg(test)]\nmod tests { fn ignored() { lock.lock().unwrap_or_else(|e| e.into_inner()); } }\n\
+            fn refusal() { lock.write().ok(); reader.into_inner(); }";
+        assert_eq!(
+            client_poison_recovery_sites(&client_production_code(fixture)),
+            [
+                "PoisonError::into_inner",
+                ".lock().unwrap_or_else(|e|{log();e.into_inner()})",
+                ".read(){Ok(ok)=>ok,Err(e)=>e.into_inner()}",
+            ]
+        );
+
+        // Name the file and recovery expression for each cache or bookkeeping
+        // exception. Explain why a panic leaving that data half-updated cannot
+        // let the client trust an unauthorized peer or replay an unsafe call.
+        const ALLOW: &[(&str, &str)] = &[];
+        let mut violations = Vec::new();
+        for (path, code) in fed_client_sources() {
+            for site in client_poison_recovery_sites(&code) {
+                if !ALLOW.contains(&(path.as_str(), site)) {
+                    violations.push(format!("{path}: {site}"));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "fed-client must refuse poisoned safety locks: {violations:?}"
+        );
+    }
+
     /// The runtime writes to a peer only through bounded writers in
     /// `fed_core::session`: a driven session's outbound queue, the deadlined
     /// hello exchange, and `send_bye_bounded` for a closing bye. A raw write
@@ -1392,7 +1627,8 @@
         );
 
         let forbidden = "fn forbidden_production(stream: &mut S) { stream.send_all(&bytes); }";
-        for (tests, production) in crate::source_scan_context::source_after_test_modules(forbidden) {
+        for (tests, production) in crate::source_scan_context::source_after_test_modules(forbidden)
+        {
             assert!(
                 runtime_raw_write_sites(&tests).is_empty(),
                 "raw writes inside test modules must not be scanned"
@@ -1412,6 +1648,67 @@
              Extending this list only to make this test pass is the WRONG response by default. \
              If a write genuinely cannot be bounded, explain why at its call site and \
              deliberately extend this list."
+        );
+
+        let fixture = "fn raw() { stream.write_all(&buf); stream\n .write(&buf);\n\
+            stream.write_vectored(&buf); AsyncWriteExt::flush(stream); lock.write(); }\n\
+            #[cfg(test)]\nfn test_only() { stream.send_all(&buf); }";
+        assert_eq!(
+            client_raw_write_sites(&client_production_code(fixture)),
+            ["write_all(", "write(", "write_vectored(", "flush("]
+        );
+        for (source, expected) in [
+            ("tokio::time::timeout_at(deadline(), ws.flush()).await", &[][..]),
+            ("timeout(budget, AsyncWriteExt::flush(ws),).await", &[][..]),
+            ("timeout_at(deadline, async { ws.flush().await }).await", &["flush("][..]),
+            ("timeout_at(deadline, relay(ws.flush())).await", &["flush("][..]),
+            ("timeout_at(deadline, make_write()).await; ws.flush().await", &["flush("][..]),
+        ] {
+            assert_eq!(client_raw_write_sites(&client_production_code(source)), expected, "{source}");
+        }
+        let mut violations = Vec::new();
+        for (path, code) in fed_client_sources() {
+            for site in client_raw_write_sites(&code) {
+                violations.push(format!("{path}: {site}"));
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "fed-client has raw network writes without a deadline helper: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn client_raw_write_guard_follows_only_test_gated_module_paths() {
+        let root = std::env::temp_dir().join(format!("client-source-guard-{}", uuid::Uuid::new_v4()));
+        let src = root.join("fed-client/src");
+        std::fs::create_dir_all(src.join("fixture_tests/nested")).unwrap();
+        std::fs::create_dir_all(src.join("ungated_tests")).unwrap();
+        std::fs::write(
+            src.join("lib.rs"),
+            concat!(
+                "#[cfg(test)]\n#[path = \"fixture_tests/mod.rs\"]\nmod fixture;\n",
+                "#[path = \"ungated_tests/mod.rs\"]\nmod ungated;\n",
+            ),
+        )
+        .unwrap();
+        let forbidden = "fn raw(stream: &mut S) { stream.send_all(&bytes); }";
+        std::fs::write(src.join("fixture_tests/mod.rs"), "mod nested;").unwrap();
+        std::fs::write(src.join("fixture_tests/nested/mod.rs"), forbidden).unwrap();
+        std::fs::write(src.join("ungated_tests/mod.rs"), forbidden).unwrap();
+        std::fs::write(src.join("not_yet_wired.rs"), forbidden).unwrap();
+
+        let mut sites = Vec::new();
+        for (path, code) in fed_client_sources_from(&root) {
+            sites.extend(client_raw_write_sites(&code).iter().map(|site| format!("{path}: {site}")));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            sites,
+            [
+                "fed-client/src/not_yet_wired.rs: .send_all(",
+                "fed-client/src/ungated_tests/mod.rs: .send_all(",
+            ]
         );
     }
     /// Whether `on_frame_inner` in `source` releases the execution permit,

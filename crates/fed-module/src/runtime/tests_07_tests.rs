@@ -314,8 +314,8 @@
         let (mut local_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
         let pinned_local = [local_public];
         let (local_noise, peer_noise) = tokio::join!(
-            initiate(&mut local_stream, &local_key, peer_public),
-            respond(&mut peer_stream, &peer_key, &pinned_local),
+            initiate(&mut local_stream, std::sync::Arc::new(local_key.clone()), peer_public),
+            respond(&mut peer_stream, std::sync::Arc::new(peer_key.clone()), &pinned_local),
         );
         let mut peer_noise = peer_noise.unwrap();
         let peer_params = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
@@ -459,14 +459,14 @@
         let address = listener.local_addr().unwrap();
         let accept = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let noise = respond(&mut stream, &peer_key, &[local_public])
+            let noise = respond(&mut stream, std::sync::Arc::new(peer_key.clone()), &[local_public])
                 .await
                 .unwrap();
             (stream, noise)
         };
         let dial = async {
             let mut stream = TcpStream::connect(address).await.unwrap();
-            let noise = initiate(&mut stream, &local_key, peer_public)
+            let noise = initiate(&mut stream, std::sync::Arc::new(local_key.clone()), peer_public)
                 .await
                 .unwrap();
             (stream, noise)
@@ -585,7 +585,7 @@
         );
         let accept = async {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut noise = respond(&mut stream, &peer_key, &[local_public])
+            let mut noise = respond(&mut stream, std::sync::Arc::new(peer_key.clone()), &[local_public])
                 .await
                 .unwrap();
             let negotiated = exchange_hello(&mut stream, &mut noise, &peer_hello)
@@ -600,7 +600,7 @@
         };
         let dial = async {
             let mut stream = TcpStream::connect(address).await.unwrap();
-            let mut noise = initiate(&mut stream, &local_key, peer_public)
+            let mut noise = initiate(&mut stream, std::sync::Arc::new(local_key.clone()), peer_public)
                 .await
                 .unwrap();
             let negotiated = exchange_hello(&mut stream, &mut noise, &local_hello)

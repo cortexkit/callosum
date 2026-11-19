@@ -1,4 +1,173 @@
 use super::*;
+
+use cortexkit_fed_client as client;
+
+impl client::ClientStore for FedStore {
+    fn local_identity(&self) -> Result<client::StoreIdentity, client::StoreError> {
+        Ok(client::StoreIdentity {
+            incarnation: self.incarnation().to_owned(),
+            ledger_epoch: self.ledger_epoch().to_owned(),
+        })
+    }
+
+    fn next_sequence(&self) -> Result<u64, client::StoreError> {
+        self.next_seq().map_err(client_store_error)
+    }
+
+    fn next_catalog_generation(&self) -> Result<u64, client::StoreError> {
+        self.next_catalog_generation().map_err(client_store_error)
+    }
+
+    fn record_intent(
+        &self,
+        peer: &client::PeerEpoch,
+        effect: &EffectRef,
+        module: &str,
+        name: &str,
+    ) -> Result<(), client::StoreError> {
+        self.send_log_intent(
+            &peer.fingerprint,
+            &peer.incarnation,
+            &peer.ledger_epoch,
+            effect,
+            module,
+            name,
+        )
+        .map_err(client_store_error)
+    }
+
+    fn effect(&self, effect: &EffectRef) -> Result<Option<client::SendLogRow>, client::StoreError> {
+        self.send_log_get(effect)
+            .map_err(client_store_error)?
+            .map(TryInto::try_into)
+            .transpose()
+    }
+
+    fn unsettled(&self, peer: &str) -> Result<Vec<client::SendLogRow>, client::StoreError> {
+        self.send_log_unsettled_for_peer(peer)
+            .map_err(client_store_error)?
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect()
+    }
+
+    fn has_unsettled(&self, peer: &str) -> Result<bool, client::StoreError> {
+        self.send_log_has_unsettled_for_peer(peer)
+            .map_err(client_store_error)
+    }
+
+    fn recorded_sentinel(
+        &self,
+        peer: &str,
+        epoch: &str,
+    ) -> Result<Option<EffectRef>, client::StoreError> {
+        self.send_log_recorded_sentinel_meta(peer, epoch)
+            .map(|sentinel| sentinel.map(|(incarnation, seq)| EffectRef { incarnation, seq }))
+            .map_err(client_store_error)
+    }
+
+    fn settle_recorded(
+        &self,
+        effect: &EffectRef,
+        kind: fed_core::frame::CallFrameKind,
+        body: &[u8],
+        binary: bool,
+    ) -> Result<client::SettlementTransition, client::StoreError> {
+        self.send_log_settle_with_binary(effect, kind.as_str(), body, binary)
+            .map(client_settlement_transition)
+            .map_err(client_store_error)
+    }
+
+    fn settle_without_outcome(
+        &self,
+        effect: &EffectRef,
+        state: client::UnrecordedSettlement,
+    ) -> Result<client::SettlementTransition, client::StoreError> {
+        let state = match state {
+            client::UnrecordedSettlement::NotSent => "not_sent",
+            client::UnrecordedSettlement::Ambiguous => "ambiguous",
+        };
+        self.send_log_settle_state(effect, state)
+            .map(client_settlement_transition)
+            .map_err(client_store_error)
+    }
+
+    fn poison_epoch(
+        &self,
+        peer: &str,
+        epoch: &str,
+        reason: &str,
+    ) -> Result<(), client::StoreError> {
+        self.poison_peer_epoch(peer, epoch, reason)
+            .map_err(client_store_error)
+    }
+
+    fn is_epoch_poisoned(&self, peer: &str, epoch: &str) -> Result<bool, client::StoreError> {
+        Ok(self.is_peer_epoch_poisoned(peer, epoch))
+    }
+
+    fn settled_watermark(&self, peer: &str) -> Result<Option<EffectRef>, client::StoreError> {
+        self.send_log_settled_watermark(peer)
+            .map_err(client_store_error)
+    }
+
+    fn is_pinned(&self, peer: PublicKey) -> Result<bool, client::StoreError> {
+        self.roster_entry(peer)
+            .map(|entry| entry.is_some_and(|entry| entry.effective_verified()))
+            .map_err(client_store_error)
+    }
+
+    fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, client::StoreError> {
+        self.rdv_is_tombstoned(peer).map_err(client_store_error)
+    }
+
+    fn pin_peer(&self, _peer: PublicKey) -> Result<(), client::StoreError> {
+        // Only the daemon's pairing ceremonies can grant trust in its roster.
+        Err(client::StoreError::Unsupported)
+    }
+}
+
+fn client_store_error(error: StoreError) -> client::StoreError {
+    client::StoreError::Backend(Box::new(error))
+}
+
+fn client_settlement_transition(transition: SettlementTransition) -> client::SettlementTransition {
+    match transition {
+        SettlementTransition::Applied => client::SettlementTransition::Applied,
+        SettlementTransition::AlreadyTerminal(_) => client::SettlementTransition::AlreadyTerminal,
+        SettlementTransition::Conflict => client::SettlementTransition::Conflict,
+    }
+}
+
+impl TryFrom<SendLogRow> for client::SendLogRow {
+    type Error = client::StoreError;
+
+    fn try_from(row: SendLogRow) -> Result<Self, Self::Error> {
+        let state = match row.state.as_str() {
+            "intent" | "sent" => client::SendLogState::Unsettled,
+            "recorded" => client::SendLogState::Recorded {
+                kind: row.outcome_kind,
+                body: row.outcome_body,
+                binary: row.outcome_binary,
+            },
+            "not_sent" => client::SendLogState::NotSent,
+            "ambiguous" => client::SendLogState::Ambiguous,
+            _ => {
+                return Err(client_store_error(StoreError::Backend(
+                    "invalid send-log state".into(),
+                )))
+            }
+        };
+        Ok(Self {
+            incarnation: row.incarnation,
+            seq: row.seq,
+            peer_incarnation: row.peer_incarnation,
+            peer_ledger_epoch: row.peer_ledger_epoch,
+            state,
+        })
+    }
+}
+
 impl FedStore {
     /// Insert the durable origin intent before the first network write.
     ///
@@ -287,33 +456,6 @@ impl FedStore {
             .with_conn(|conn| send_log_settled_watermark_conn(conn, peer_fp))
     }
 
-    /// Read the durable settled prefix that may be advertised to this peer epoch.
-    /// A poisoned epoch has no publishable watermark.
-    pub(crate) fn read_epoch_watermark(
-        &self,
-        peer_fp: &str,
-        peer_ledger_epoch: &str,
-    ) -> Result<Option<EffectRef>, StoreError> {
-        self.store.with_conn(|conn| {
-            // A concurrent recovery can poison the epoch and settle more rows.
-            // Use one snapshot so a newer prefix can't bypass an older poison check.
-            let transaction = conn.unchecked_transaction()?;
-            let poisoned: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM peer_epoch_poison
-                   WHERE peer_fp = ?1 AND peer_ledger_epoch = ?2)",
-                rusqlite::params![peer_fp, peer_ledger_epoch],
-                |row| row.get(0),
-            )?;
-            let watermark = if poisoned {
-                None
-            } else {
-                send_log_settled_watermark_conn(&transaction, peer_fp)?
-            };
-            transaction.commit()?;
-            Ok(watermark)
-        })
-    }
-
     /// Epochs with age-eligible retained bodies for one origin peer.
     ///
     /// Rows without an epoch are deliberately skipped: no epoch-scoped fence can
@@ -564,15 +706,27 @@ impl FedStore {
     /// Append an epoch poison alarm. Poison history is intentionally never
     /// deleted.
     ///
-    /// The epoch cache decides whether a mutation may be admitted, so it is
-    /// tier 2 in `lock_poison`: a poisoned cache keeps refusing to change, and
-    /// its reads keep it fail-closed, exactly as before that policy existed.
+    /// The epoch cache decides whether a mutation may be admitted, so after a
+    /// panic under its lock it stays refused: it is never changed again, and
+    /// every read reports all epochs poisoned.
     pub fn poison_peer_epoch(
         &self,
         peer_fp: &str,
         peer_ledger_epoch: &str,
         reason: &str,
     ) -> Result<(), StoreError> {
+        // Fence readers before the database write. An INSERT failure must not
+        // undo the alarm; recovery retains it and retries the durable write.
+        let cached = self
+            .poisoned_epochs
+            .lock()
+            .map(|mut epochs| {
+                epochs
+                    .entry(peer_fp.to_string())
+                    .or_default()
+                    .insert(peer_ledger_epoch.to_string());
+            })
+            .is_ok();
         self.store.with_conn(|conn| {
             conn.execute(
                 "INSERT OR IGNORE INTO peer_epoch_poison
@@ -587,18 +741,14 @@ impl FedStore {
             )?;
             Ok(())
         })?;
-        // Tier 2 (see lock_poison): a cache that may be missing an alarm must
-        // not be trusted, so a poisoned one keeps its refusal. The alarm is
-        // already durable, and recovery retries the call.
-        self.poisoned_epochs
-            .lock()
-            .map_err(|_| {
-                StoreError::Backend("epoch cache poisoned; durable poison retained".into())
-            })?
-            .entry(peer_fp.to_string())
-            .or_default()
-            .insert(peer_ledger_epoch.to_string());
-        Ok(())
+        // A poisoned cache refuses all reads even though the alarm is durable.
+        if cached {
+            Ok(())
+        } else {
+            Err(StoreError::Backend(
+                "epoch cache poisoned; durable poison retained".into(),
+            ))
+        }
     }
 
     pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {

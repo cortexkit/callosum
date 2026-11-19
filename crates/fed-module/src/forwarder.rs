@@ -749,7 +749,10 @@ impl PureDedupTracker {
     }
 
     pub(crate) fn new_owner(&self) -> PureOwner {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut state) = self.state.lock() else {
+            // This sentinel is never allocated and cannot own a reservation.
+            return PureOwner(u64::MAX);
+        };
         let owner = PureOwner(state.next_owner);
         state.next_owner = state
             .next_owner
@@ -765,7 +768,7 @@ impl PureDedupTracker {
         owner: PureOwner,
         cancel: CancellationToken,
     ) -> Option<PureReservation> {
-        self.reserve_claim(effect, owner, cancel, None)
+        self.reserve_claim(effect, owner, cancel, None).ok()
     }
 
     pub(crate) fn reserve_claim(
@@ -774,11 +777,11 @@ impl PureDedupTracker {
         owner: PureOwner,
         cancel: CancellationToken,
         claim: Option<Value>,
-    ) -> Option<PureReservation> {
+    ) -> Result<PureReservation, AdmissionDecision> {
         let claim = crate::claims::identity(&claim);
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect) {
-            return None;
+        let mut state = self.state.lock().map_err(|_| Self::unavailable())?;
+        if let Some(refusal) = Self::refusal(&state, effect, &claim) {
+            return Err(refusal);
         }
         let token = state.next_token;
         state.next_token = state
@@ -794,33 +797,65 @@ impl PureDedupTracker {
                 cancel,
             },
         );
-        Some(PureReservation {
+        Ok(PureReservation {
             effect: effect.clone(),
             token,
         })
     }
 
-    pub(crate) fn contains(&self, effect: &EffectRef) -> bool {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect)
+    // A poisoned tracker cannot establish either a free ID or a duplicate.
+    // Neither dispatching the call nor answering that it never ran is safe then.
+    fn unavailable() -> AdmissionDecision {
+        AdmissionDecision::Refuse {
+            code: "fed_dispatch_ambiguous",
+            message: "effect replay state is unavailable".into(),
+        }
     }
 
-    pub(crate) fn claim_mismatch(&self, call: &CallMeta) -> bool {
+    pub(crate) fn classify(&self, call: &CallMeta) -> AdmissionDecision {
         let incoming = crate::claims::identity(&call.on_behalf_of);
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state
+        self.state.lock().map_or_else(
+            |_| Self::unavailable(),
+            |state| {
+                Self::refusal(&state, &call.effect, &incoming).unwrap_or(AdmissionDecision::Admit)
+            },
+        )
+    }
+
+    fn refusal(
+        state: &PureDedupState,
+        effect: &EffectRef,
+        incoming: &Option<Value>,
+    ) -> Option<AdmissionDecision> {
+        let claim = state
             .in_flight
-            .get(&call.effect)
+            .get(effect)
             .map(|entry| &entry.claim)
-            .or_else(|| state.settled_members.get(&call.effect))
-            .is_some_and(|claim| claim != &incoming)
+            .or_else(|| state.settled_members.get(effect))?;
+        Some(if claim != incoming {
+            AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                message: "effect claim differs from the original call".into(),
+            }
+        } else {
+            AdmissionDecision::Refuse {
+                code: "fed_duplicate_effect",
+                message: "effect id already used".into(),
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, effect: &EffectRef) -> bool {
+        let state = self.state.lock().unwrap();
+        state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect)
     }
 
     #[cfg(test)]
     pub(crate) fn is_settled(&self, effect: &EffectRef) -> bool {
         self.state
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap()
             .settled_members
             .contains_key(effect)
     }
@@ -832,7 +867,7 @@ impl PureDedupTracker {
     ) -> Option<CancellationToken> {
         self.state
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .ok()?
             .in_flight
             .get(effect)
             .filter(|entry| entry.owner == owner)
@@ -840,7 +875,9 @@ impl PureDedupTracker {
     }
 
     pub(crate) fn settle_and_release(&self, reservation: &PureReservation) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
         let claim = state
             .in_flight
             .get(&reservation.effect)
@@ -853,20 +890,20 @@ impl PureDedupTracker {
     }
 
     pub(crate) fn release_ambiguous(&self, reservation: &PureReservation) -> bool {
-        Self::remove_matching(
-            &mut self.state.lock().unwrap_or_else(|p| p.into_inner()),
-            reservation,
-        )
+        self.state
+            .lock()
+            .is_ok_and(|mut state| Self::remove_matching(&mut state, reservation))
     }
 
     pub(crate) fn in_flight_for(&self, owner: PureOwner) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .in_flight
-            .values()
-            .filter(|entry| entry.owner == owner)
-            .count()
+        // A drain must not infer idleness from an unreadable tracker.
+        self.state.lock().map_or(1, |state| {
+            state
+                .in_flight
+                .values()
+                .filter(|entry| entry.owner == owner)
+                .count()
+        })
     }
 
     fn remove_matching(state: &mut PureDedupState, reservation: &PureReservation) -> bool {
@@ -880,9 +917,17 @@ impl PureDedupTracker {
         state.in_flight.remove(&reservation.effect).is_some()
     }
 
-    pub(crate) fn settle_without_reservation(&self, effect: &EffectRef, claim: Option<Value>) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+    pub(crate) fn settle_without_reservation(
+        &self,
+        effect: &EffectRef,
+        claim: Option<Value>,
+    ) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "effect replay state is unavailable".to_string())?;
         Self::remember_settled(&mut state, effect, claim);
+        Ok(())
     }
 
     fn remember_settled(state: &mut PureDedupState, effect: &EffectRef, claim: Option<Value>) {
@@ -933,7 +978,9 @@ impl RingAdmission {
     /// Record `effect` in the settled ring. No I/O.
     #[cfg(test)]
     pub(crate) fn settle_pure(&self, effect: &EffectRef) {
-        self.pure_dedup.settle_without_reservation(effect, None);
+        self.pure_dedup
+            .settle_without_reservation(effect, None)
+            .unwrap();
     }
 }
 
@@ -943,19 +990,7 @@ impl EffectAdmission for RingAdmission {
     }
 
     fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        if self.pure_dedup.claim_mismatch(call) {
-            AdmissionDecision::Refuse {
-                code: "fed_claim_mismatch",
-                message: "effect claim differs from the original call".into(),
-            }
-        } else if self.pure_dedup.contains(&call.effect) {
-            AdmissionDecision::Refuse {
-                code: "fed_duplicate_effect",
-                message: "effect id already used".to_string(),
-            }
-        } else {
-            AdmissionDecision::Admit
-        }
+        self.pure_dedup.classify(call)
     }
 
     fn settle(
@@ -967,8 +1002,7 @@ impl EffectAdmission for RingAdmission {
         _binary: bool,
     ) -> Result<(), String> {
         self.pure_dedup
-            .settle_without_reservation(&call.effect, call.on_behalf_of.clone());
-        Ok(())
+            .settle_without_reservation(&call.effect, call.on_behalf_of.clone())
     }
 }
 
@@ -1183,39 +1217,51 @@ impl PrecommitState {
     }
 
     fn acquire(&self, slot: AdmissionSlot) -> bool {
-        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut phase) = self.phase.lock() else {
+            return false;
+        };
         if matches!(*phase, PrecommitPhase::Classifying) {
             *phase = PrecommitPhase::Acquired(slot);
             true
         } else {
-            drop(slot);
             false
         }
     }
 
-    /// Returns false when the async owner already released its side of the race.
-    fn commit(&self) -> bool {
-        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+    /// Returns `Ok(false)` if the call stopped waiting and released the slot before commit.
+    fn commit(&self) -> Result<bool, &'static str> {
+        let mut phase = self
+            .phase
+            .lock()
+            .map_err(|_| "precommit phase is poisoned")?;
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
             PrecommitPhase::Acquired(slot) => {
                 *phase = PrecommitPhase::Committed(slot);
-                true
+                Ok(true)
             }
             PrecommitPhase::Released => {
                 *phase = PrecommitPhase::Released;
-                false
+                Ok(false)
             }
             other => {
-                *phase = other;
-                panic!("admission committed without an acquired execution permit")
+                // Do not panic while holding the phase or make an unexpected
+                // slot transferable. Drop any such slot outside the lock.
+                drop(phase);
+                drop(other);
+                Err("admission committed without an acquired execution permit")
             }
         }
     }
 
     fn fail(&self) {
-        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut phase) = self.phase.lock() else {
+            return;
+        };
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
-            PrecommitPhase::Acquired(slot) | PrecommitPhase::Committed(slot) => drop(slot),
+            PrecommitPhase::Acquired(slot) | PrecommitPhase::Committed(slot) => {
+                drop(phase);
+                drop(slot);
+            }
             PrecommitPhase::Transferred => *phase = PrecommitPhase::Transferred,
             PrecommitPhase::Released => *phase = PrecommitPhase::Released,
             PrecommitPhase::Classifying | PrecommitPhase::Failed => {}
@@ -1224,13 +1270,20 @@ impl PrecommitState {
 
     /// Returns true when a committed row lost its only possible dispatcher.
     fn release(&self) -> bool {
-        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        let Ok(mut phase) = self.phase.lock() else {
+            // An unreadable phase cannot prove that the committed admission
+            // lost its dispatcher. Leave the ledger row alone; the slot is
+            // dropped with the precommit state.
+            return false;
+        };
         match std::mem::replace(&mut *phase, PrecommitPhase::Released) {
             PrecommitPhase::Committed(slot) => {
+                drop(phase);
                 drop(slot);
                 true
             }
             PrecommitPhase::Acquired(slot) => {
+                drop(phase);
                 drop(slot);
                 false
             }
@@ -1244,7 +1297,7 @@ impl PrecommitState {
     }
 
     fn transfer(&self) -> Option<AdmissionSlot> {
-        let mut phase = self.phase.lock().unwrap_or_else(|p| p.into_inner());
+        let mut phase = self.phase.lock().ok()?;
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
             PrecommitPhase::Committed(slot) => {
                 *phase = PrecommitPhase::Transferred;
@@ -1773,11 +1826,8 @@ impl<D: LocalDispatch> Forwarder<D> {
     pub(crate) async fn classify_existing_call(&self, call: &InboundCall) -> AdmissionDecision {
         let metadata = CallMeta::from(call);
         let decision = self.lookup_existing_decision(&metadata).await;
-        if matches!(decision, AdmissionDecision::Admit) && self.pure_dedup.contains(&call.effect) {
-            AdmissionDecision::Refuse {
-                code: "fed_duplicate_effect",
-                message: "effect id already used".into(),
-            }
+        if matches!(decision, AdmissionDecision::Admit) {
+            self.pure_dedup.classify(&metadata)
         } else {
             decision
         }
@@ -1837,13 +1887,19 @@ impl<D: LocalDispatch> Forwarder<D> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .claim_mismatch(metadata);
-        if local_mismatch || self.pure_dedup.claim_mismatch(metadata) {
+        if local_mismatch {
             AdmissionDecision::Refuse {
                 code: "fed_claim_mismatch",
                 message: "effect claim differs from the original call".into(),
             }
         } else {
-            AdmissionDecision::Admit
+            match self.pure_dedup.classify(metadata) {
+                AdmissionDecision::Refuse {
+                    code: "fed_duplicate_effect",
+                    ..
+                } => AdmissionDecision::Admit,
+                decision => decision,
+            }
         }
     }
 
@@ -2414,7 +2470,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
 
         let cancel = CancellationToken::new();
-        let (pending_id, pending_mismatch) = {
+        let pending_id = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             // docs/fed-wire.md §8.8 requires rejecting an incoming ledgered call
             // whose effect key is pure-owned, before SQLite or dispatch. A
@@ -2422,10 +2478,16 @@ impl<D: LocalDispatch> Forwarder<D> {
             // it as a replay, fence, or expiry instead of a cross-class duplicate.
             // Lock order is session-local ForwarderState, then the peer-wide
             // pure tracker. Pure admission uses the same order below.
-            if state.claim_mismatch(&call_meta) {
-                (None, true)
-            } else if self.pure_dedup.contains(&effect) {
-                (None, self.pure_dedup.claim_mismatch(&call_meta))
+            let decision = if state.claim_mismatch(&call_meta) {
+                AdmissionDecision::Refuse {
+                    code: "fed_claim_mismatch",
+                    message: "effect claim differs from the original call".into(),
+                }
+            } else {
+                self.pure_dedup.classify(&call_meta)
+            };
+            if let AdmissionDecision::Refuse { code, message } = decision {
+                Err((code, message))
             } else {
                 let id = state.next_pending_id;
                 state.next_pending_id = state
@@ -2441,24 +2503,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                         cancel: cancel.clone(),
                         claim: call_meta.on_behalf_of.clone(),
                     });
-                (Some(id), false)
+                Ok(id)
             }
         };
-        let Some(pending_id) = pending_id else {
-            return Some(
-                self.refuse(
-                    &effect,
-                    &call,
-                    &canonical.name,
-                    if pending_mismatch {
-                        "fed_claim_mismatch"
-                    } else {
-                        "fed_duplicate_effect"
-                    },
-                    "effect id already used",
+        let pending_id = match pending_id {
+            Ok(id) => id,
+            Err((code, message)) => {
+                return Some(
+                    self.refuse(&effect, &call, &canonical.name, code, &message)
+                        .await,
                 )
-                .await,
-            );
+            }
         };
         let precommit = PrecommitState::new();
         let mut owner_guard = PendingOwnerGuard {
@@ -2552,7 +2607,19 @@ impl<D: LocalDispatch> Forwarder<D> {
             };
             match &result {
                 Ok(result) if result.committed => {
-                    let owner_alive = blocking_precommit.commit();
+                    let owner_alive = match blocking_precommit.commit() {
+                        Ok(alive) => alive,
+                        Err(reason) => {
+                            tracing::error!(target: "forwarder", "committed admission cannot promote {}:{}: {reason}", late_effect.incarnation, late_effect.seq);
+                            return Ok(TypedAdmissionResult {
+                                decision: AdmissionDecision::Refuse {
+                                    code: "fed_dispatch_ambiguous",
+                                    message: INTERNAL_WIRE_MESSAGE.into(),
+                                },
+                                committed: true,
+                            });
+                        }
+                    };
                     failure_guard.committed();
                     if !owner_alive || !matches!(result.decision, AdmissionDecision::Admit) {
                         log_refused_abandon(
@@ -2701,7 +2768,10 @@ impl<D: LocalDispatch> Forwarder<D> {
             } else {
                 match state.in_flight.entry(effect.clone()) {
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        if self.pure_dedup.contains(&effect) {
+                        if !matches!(
+                            self.pure_dedup.classify(&call_meta),
+                            AdmissionDecision::Admit
+                        ) {
                             (None, true)
                         } else if let Some(slot) = precommit.transfer() {
                             entry.insert(InFlightEntry {
@@ -2736,7 +2806,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     &effect,
                     &call,
                     &canonical.name,
-                    "fed_internal",
+                    "fed_dispatch_ambiguous",
                     INTERNAL_WIRE_MESSAGE,
                 )
                 .await,
@@ -2857,21 +2927,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 });
             };
             let cancel = CancellationToken::new();
-            let Some(reservation) = self.pure_dedup.reserve_claim(
+            let reservation = match self.pure_dedup.reserve_claim(
                 &effect,
                 self.pure_owner,
                 cancel.clone(),
                 call_meta.on_behalf_of.clone(),
-            ) else {
-                drop(permit);
-                break 'admission Err(AdmissionDecision::Refuse {
-                    code: if self.pure_dedup.claim_mismatch(&call_meta) {
-                        "fed_claim_mismatch"
-                    } else {
-                        "fed_duplicate_effect"
-                    },
-                    message: "effect id already used".to_string(),
-                });
+            ) {
+                Ok(reservation) => reservation,
+                Err(refusal) => break 'admission Err(refusal),
             };
             let reservation = PureReservationGuard::new(Arc::clone(&self.pure_dedup), reservation);
             break 'admission Ok((cancel, permit, reservation));
@@ -6260,6 +6323,7 @@ mod tests {
                 tools: Vec::new(),
                 management: Some(fed_core::catalog::ManagementSurface {
                     operations: vec![ManagementOp {
+                        payload_max_bytes: None,
                         deferrable: false,
                         name: "usage.set".to_string(),
                         kind,
@@ -6852,6 +6916,50 @@ mod tests {
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pure_dedup_poison_refuses_fresh_reservation_and_classification() {
+        let tracker = PureDedupTracker::new();
+        let owner = tracker.new_owner();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = tracker.state.lock().unwrap();
+            panic!("poison pure reservation authority");
+        }))
+        .is_err());
+        let call = CallMeta::from(&call(1, "demo", "run"));
+        let decision = RingAdmission::with_tracker(Arc::clone(&tracker)).admit("peer", &call);
+        assert!(matches!(
+            decision,
+            AdmissionDecision::Refuse {
+                code: "fed_dispatch_ambiguous",
+                ..
+            }
+        ));
+        assert!(tracker
+            .reserve(&call.effect, owner, CancellationToken::new())
+            .is_none());
+    }
+
+    #[test]
+    fn precommit_poison_cannot_transfer_admitted_slot() {
+        let phase = PrecommitState::new();
+        let budget = ExecutionBudget::new(1);
+        let drain = ServingDrain::new();
+        assert!(phase.acquire(AdmissionSlot {
+            permit: budget.try_acquire().unwrap(),
+            ledgered: drain.hold_ledgered(),
+        }));
+        assert!(phase.commit().unwrap());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = phase.phase.lock().unwrap();
+            panic!("poison precommit phase");
+        }))
+        .is_err());
+        assert!(phase.transfer().is_none());
+        drop(phase);
+        assert_eq!(budget.available_permits(), 1);
+        assert_eq!(drain.ledgered_in_flight(), 0);
     }
 
     #[test]
@@ -8087,7 +8195,7 @@ mod tests {
 
         assert_eq!(
             error_code(&rx.recv().await.expect("defensive promotion refusal")),
-            "fed_internal"
+            "fed_dispatch_ambiguous"
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert!(!occupant.is_cancelled());

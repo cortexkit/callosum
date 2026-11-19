@@ -57,9 +57,9 @@ struct EmptyParams {}
 
 pub struct Context {
     pub(crate) secrets: Arc<SecretSource>,
-    pub(crate) credential_path: PathBuf,
     pub(crate) device_key_path: PathBuf,
     pub(crate) control_url: String,
+    pub(crate) allow_insecure_enrollment: bool,
     pub(crate) store_path: PathBuf,
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
@@ -72,6 +72,7 @@ impl Context {
         secrets: Arc<SecretSource>,
         device_key_path: PathBuf,
         control_url: &str,
+        allow_insecure_enrollment: bool,
         store_path: PathBuf,
         renewal: Arc<Renewal>,
     ) -> Result<Self, String> {
@@ -86,14 +87,14 @@ impl Context {
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
-        let credential_path = secrets
-            .credential_path()
-            .ok_or("rendezvous is not configured")?;
+        if secrets.credential_path().is_none() {
+            return Err("rendezvous is not configured".into());
+        }
         Ok(Self {
             secrets,
-            credential_path,
             device_key_path,
             control_url: base.to_string(),
+            allow_insecure_enrollment,
             store_path,
             renewal,
             writer: Default::default(),
@@ -135,10 +136,15 @@ impl Context {
         }
         let context = Arc::clone(self);
         let operation = operation.to_owned();
-        let result = crate::blocking::run_blocking("local secret operation", move || {
-            context.execute(&operation, params)
-        })
-        .await;
+        let result = match operation.as_str() {
+            ENROLL | WITHDRAW => Ok(context.run_enrollment_operation(&operation, params).await),
+            _ => {
+                crate::blocking::run_blocking("local secret operation", move || {
+                    context.execute(&operation, params)
+                })
+                .await
+            }
+        };
         match result {
             Ok(Ok(value)) => {
                 HandlerOutcome::Response(serde_json::to_vec(&value).expect("local operation reply"))
@@ -151,15 +157,27 @@ impl Context {
         }
     }
 
+    async fn run_enrollment_operation(
+        &self,
+        operation: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let decode =
+            |error: serde_json::Error| format!("invalid local operation parameters: {error}");
+        let result = if operation == ENROLL {
+            let params: EnrollParams = serde_json::from_value(params).map_err(decode)?;
+            crate::cli::enrollment::start_or_poll(self, params).await
+        } else {
+            let _: EmptyParams = serde_json::from_value(params).map_err(decode)?;
+            crate::cli::device_approval::daemon_withdraw(self).await
+        };
+        result.map_err(|error| error.to_string())
+    }
+
     fn execute(&self, operation: &str, params: Value) -> Result<Value, String> {
         let decode =
             |error: serde_json::Error| format!("invalid local operation parameters: {error}");
         match operation {
-            ENROLL => {
-                let params: EnrollParams = serde_json::from_value(params).map_err(decode)?;
-                crate::cli::enrollment::start_or_poll(self, params)
-                    .map_err(|error| error.to_string())
-            }
             LOGIN => {
                 let params: LoginParams = serde_json::from_value(params).map_err(decode)?;
                 if params.device_token.trim().is_empty() {
@@ -181,11 +199,6 @@ impl Context {
                     operation == REMOVAL_CANCEL,
                 )
                 .map_err(|error| error.to_string())
-            }
-            WITHDRAW => {
-                let _: EmptyParams = serde_json::from_value(params).map_err(decode)?;
-                crate::cli::device_approval::daemon_withdraw(self)
-                    .map_err(|error| error.to_string())
             }
             _ => Err("unknown local secret operation".into()),
         }
@@ -264,6 +277,7 @@ mod login_tests {
                 source.clone(),
                 h.path.with_extension("identity"),
                 "https://rdv.example/",
+                false,
                 h.path.with_extension("store"),
                 h.renewal.clone(),
             )
@@ -284,6 +298,13 @@ mod login_tests {
         assert_eq!(current.account_signing_key, pin);
         assert_eq!(current.tombstones, h.original.tombstones);
         let file: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
-        assert_eq!(file, json!({"device_token":token}));
+        let account = crate::rdv_control::decode_device_token_account_id(&token).unwrap();
+        assert_eq!(
+            file,
+            json!({
+                "device_token": token,
+                "pin_digest": cortexkit_fed_client::credential_pin_digest(&account, &pin),
+            })
+        );
     }
 }

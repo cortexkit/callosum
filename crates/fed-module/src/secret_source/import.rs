@@ -126,19 +126,28 @@ impl SecretSource {
             let current = backend.read(DEVICE_TOKEN)?;
             let decoded = current.as_deref().map(VaultToken::decode).transpose();
             let mut token = None;
+            let mut file_digest: Option<String> = None;
             let mut uncomparable = false;
             for copy in &copies {
                 if let Some(candidate) = token_copy(copy)? {
-                    if token.as_ref().is_some_and(|known| known != &candidate)
+                    if token
+                        .as_ref()
+                        .is_some_and(|known| known != &candidate.device_token)
                         || decoded
                             .as_ref()
                             .map_err(|error| error.clone())?
                             .as_ref()
-                            .is_some_and(|known| known.device_token != candidate)
+                            .is_some_and(|known| known.device_token != candidate.device_token)
                     {
                         return Err("legacy device-token differs from vault or staging copy; keeping the file".into());
                     }
-                    token = Some(candidate);
+                    if let Some(digest) = candidate.pin_digest {
+                        if file_digest.as_ref().is_some_and(|known| *known != digest) {
+                            return Err("credential bindings differ between import copies; keeping the files".into());
+                        }
+                        file_digest = Some(digest);
+                    }
+                    token = Some(candidate.device_token);
                 } else {
                     uncomparable = true;
                 }
@@ -158,10 +167,26 @@ impl SecretSource {
                 state.legacy_unimportable = copies;
                 tracing::warn!(target: "secret-source", path = %path.display(), "legacy device token cannot be imported; keeping the file and disabling cloud credentials; repair with ck callosum login");
             } else if let Some(token) = token {
-                // An equal legacy copy cannot replace an already bound vault record.
-                let expected = current.as_deref().unwrap_or(token.as_bytes());
-                compare_or_create(&backend, DEVICE_TOKEN, expected, false)?;
-                state.pin_digest = decoded?.and_then(|record| record.pin_digest);
+                let vault_record = decoded?;
+                let vault_digest = vault_record
+                    .as_ref()
+                    .and_then(|record| record.pin_digest.as_ref());
+                if file_digest
+                    .as_ref()
+                    .is_some_and(|digest| vault_record.is_some() && vault_digest != Some(digest))
+                {
+                    return Err(
+                        "credential bindings differ between the file and vault; keeping the file"
+                            .into(),
+                    );
+                }
+                // Importing a file-backed credential must preserve its binding.
+                let expected = match current {
+                    Some(bytes) => bytes,
+                    None => VaultToken::encode(&token, file_digest.as_deref())?,
+                };
+                compare_or_create(&backend, DEVICE_TOKEN, &expected, false)?;
+                state.pin_digest = vault_digest.cloned().or(file_digest);
                 state.token = Ok(Some(token));
                 remove_compared_copies(path, &copies)?;
                 remove_writer_lock(path);
@@ -263,7 +288,7 @@ impl SecretSource {
     }
 }
 
-fn token_copy(path: &Path) -> Result<Option<String>, String> {
+fn token_copy(path: &Path) -> Result<Option<VaultToken>, String> {
     files::check_secret_file_permissions(path)?;
     let raw = fs::read_to_string(path).map_err(|_| "read legacy device-token copy")?;
     if !raw.contains(['{', '[']) {
@@ -276,10 +301,18 @@ fn token_copy(path: &Path) -> Result<Option<String>, String> {
     if !document.is_object() {
         return Err(invalid());
     }
+    if document.get("pin_digest").is_some() {
+        return serde_json::from_value(document)
+            .map(Some)
+            .map_err(|_| invalid());
+    }
     Ok(document
         .get("device_token")
         .and_then(Value::as_str)
-        .map(str::to_owned))
+        .map(|token| VaultToken {
+            device_token: token.to_owned(),
+            pin_digest: None,
+        }))
 }
 
 fn compare_or_create(

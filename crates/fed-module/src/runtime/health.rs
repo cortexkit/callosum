@@ -695,12 +695,12 @@ impl HealthState {
 
     #[cfg(test)]
     pub(super) fn reconcile_profile_now_for_test(&self) {
-        if let Some(gauge) = self
+        let gauge = self
             .profile
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
+            .clone();
+        if let Some(gauge) = gauge {
             gauge.reconcile_now();
         }
     }

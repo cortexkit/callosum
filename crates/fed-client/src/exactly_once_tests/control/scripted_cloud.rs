@@ -1,0 +1,431 @@
+use super::{MemoryStore, StoreError, ABSENCE, GUARD};
+use std::sync::Arc;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_fed_client::control::{
+    account_binding_for_pin, relay_control_channel, ControlClient, ControlCredential,
+    ControlCredentials, ControlError, RegistryMirror, RegistryStore, RegistryUpdate,
+    RegistryUpdateView, RelayControlError,
+};
+use fed_core::{
+    identity::{DeviceKeypair, PublicKey},
+    profile::RendezvousConfig,
+    rdv::{
+        canonical_json, AccountSigningKeyPair, AccountSigningKeyPin, ClientMessage, DecimalString,
+        HelloChallenge, RegistryChange, RegistryRow, RegistrySnapshot, ServerMessage,
+        SignedEnvelope, SignedPayload, Tombstone,
+    },
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::{
+        handshake::server::{Request, Response},
+        http::header::SEC_WEBSOCKET_PROTOCOL,
+        Message,
+    },
+    WebSocketStream,
+};
+use tokio_util::sync::CancellationToken;
+
+const ACCOUNT: &str = "scripted-account";
+
+impl RegistryStore for MemoryStore {
+    fn apply_registry(
+        &self,
+        binding: &str,
+        _: PublicKey,
+        update: RegistryUpdate,
+    ) -> Result<(), StoreError> {
+        // Entering the Tokio handle would panic if the engine ran this inline.
+        self.runtime.block_on(async {
+            let mut state = self.state.lock().unwrap();
+            state.registry_commits += 1;
+            match update.into_view() {
+                RegistryUpdateView::Snapshot { rows, retained, .. } => {
+                    state
+                        .registry
+                        .retain(|(account, peer), _| account != binding || retained.contains(peer));
+                    for row in rows {
+                        let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
+                        if !state.tombstones.contains(&peer) {
+                            state.registry.insert((binding.to_owned(), peer), row);
+                        }
+                    }
+                }
+                RegistryUpdateView::Delta { change, row, .. } => {
+                    let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
+                    if matches!(change, RegistryChange::Removed) {
+                        state.registry.remove(&(binding.to_owned(), peer));
+                    } else if !state.tombstones.contains(&peer) {
+                        state.registry.insert((binding.to_owned(), peer), row);
+                    }
+                }
+                RegistryUpdateView::Tombstone(record) => {
+                    let peer = PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap();
+                    state.tombstones.insert(peer);
+                    state.registry.remove(&(binding.to_owned(), peer));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn registry_row(
+        &self,
+        binding: &str,
+        peer: PublicKey,
+    ) -> Result<Option<RegistryRow>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .registry
+            .get(&(binding.to_owned(), peer))
+            .cloned())
+    }
+}
+
+struct Credentials(String, AccountSigningKeyPin);
+
+impl ControlCredentials for Credentials {
+    fn credential(&self) -> Result<ControlCredential, ControlError> {
+        Ok(ControlCredential {
+            device_token: self.0.clone(),
+            account_signing_key: self.1.clone(),
+        })
+    }
+}
+
+pub(super) struct CloudScript {
+    listener: TcpListener,
+    account_key: AccountSigningKeyPair,
+    pub(super) identity: DeviceKeypair,
+    pub(super) peer: DeviceKeypair,
+    pub(super) config: RendezvousConfig,
+}
+
+impl CloudScript {
+    pub(super) async fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        Self {
+            listener,
+            account_key: AccountSigningKeyPair::from_seed("cloud-key", [24; 32]),
+            identity: DeviceKeypair::generate().unwrap(),
+            peer: DeviceKeypair::generate().unwrap(),
+            config: RendezvousConfig {
+                account: true,
+                control_url: format!("ws://{address}/v1/ws"),
+                relay_base_url: format!("ws://{address}"),
+                allow_insecure_relay: false,
+                allow_insecure_enrollment: false,
+                device_token_path: Default::default(),
+            },
+        }
+    }
+
+    pub(super) fn client<'a>(
+        &'a self,
+        mirror: &'a RegistryMirror<MemoryStore>,
+        stop: &'a CancellationToken,
+    ) -> ControlClient<'a, RegistryMirror<MemoryStore>> {
+        let body = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "account_id": ACCOUNT, "x25519_pubkey_hex": self.identity.public().to_hex(),
+                "token_id": "script", "token_version": "1", "expires_at_ms": "1",
+            }))
+            .unwrap(),
+        );
+        ControlClient::new(
+            &self.config,
+            &self.identity,
+            &self.identity,
+            Arc::new(Credentials(
+                format!("{body}.signature"),
+                self.account_key.pin(),
+            )),
+            mirror,
+            stop,
+        )
+    }
+
+    // The handshake callback must use tungstenite's HTTP error type.
+    #[allow(clippy::result_large_err)]
+    pub(super) async fn accept_hello(&self) -> WebSocketStream<TcpStream> {
+        let (tcp, _) = self.listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(tcp, |request: &Request, mut response: Response| {
+            assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], "rdv-v1");
+            response
+                .headers_mut()
+                .insert(SEC_WEBSOCKET_PROTOCOL, "rdv-v1".parse().unwrap());
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        send_server(
+            &mut ws,
+            ServerMessage::HelloChallenge(HelloChallenge {
+                challenge_id: "01J4K9M3T2D0RZ1P1A9P7D6V5Q".into(),
+                nonce: "0a".repeat(32),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::from(1_u64),
+            }),
+        )
+        .await;
+        let hello = ws.next().await.unwrap().unwrap();
+        assert!(
+            matches!(serde_json::from_str::<ClientMessage>(hello.to_text().unwrap()).unwrap(), ClientMessage::Hello(hello) if hello.seq.as_str() == "1")
+        );
+        ws
+    }
+
+    fn row(&self) -> RegistryRow {
+        RegistryRow {
+            x25519_pubkey_hex: self.peer.public().to_hex(),
+            ed25519_pubkey_hex: "a3".repeat(32),
+            name: "Scripted peer".into(),
+            platform: "linux".into(),
+            capabilities: Vec::new(),
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(1_u64),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: "peer-enrollment".into(),
+            supersession_generation: Some(DecimalString::from(0_u64)),
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> SignedPayload {
+        SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1_u64),
+            devices: vec![self.row()],
+        })
+    }
+
+    pub(super) fn signed(&self, payload: SignedPayload) -> ServerMessage {
+        ServerMessage::Signed(
+            SignedEnvelope::sign(payload, &self.account_key)
+                .unwrap()
+                .to_raw()
+                .unwrap(),
+        )
+    }
+}
+
+pub(super) async fn send_server(ws: &mut WebSocketStream<TcpStream>, message: ServerMessage) {
+    ws.send(Message::Text(canonical_json(&message).unwrap().into()))
+        .await
+        .unwrap();
+}
+
+async fn assert_no_additional_client_frame(ws: &mut WebSocketStream<TcpStream>) {
+    if let Ok(Some(Ok(frame))) = timeout(ABSENCE, ws.next()).await {
+        panic!("refused control input produced a frame: {frame:?}");
+    }
+}
+
+#[tokio::test]
+async fn control_bad_signature_cannot_commit_a_snapshot_or_write() {
+    let cloud = CloudScript::new().await;
+    let store = MemoryStore::new();
+    let mirror = RegistryMirror::new(Arc::clone(&store));
+    let stop = CancellationToken::new();
+    let (_relay, mut requests) = relay_control_channel();
+    let client = cloud.client(&mirror, &stop);
+    let server = async {
+        let mut ws = cloud.accept_hello().await;
+        let ServerMessage::Signed(mut bad) = cloud.signed(cloud.snapshot()) else {
+            unreachable!()
+        };
+        bad.sig_hex = "00".repeat(64);
+        send_server(&mut ws, ServerMessage::Signed(bad)).await;
+        assert_no_additional_client_frame(&mut ws).await;
+    };
+    let (result, ()) = timeout(GUARD, async {
+        tokio::join!(client.run_once(&mut requests, None), server)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(ControlError::BadSignature(_))),
+        "{result:?}"
+    );
+    assert_eq!(store.state.lock().unwrap().registry_commits, 0);
+}
+
+#[tokio::test]
+async fn control_sequence_gap_cannot_commit_or_ack_a_tombstone() {
+    let cloud = CloudScript::new().await;
+    let store = MemoryStore::new();
+    let mirror = RegistryMirror::new(Arc::clone(&store));
+    let stop = CancellationToken::new();
+    let (_relay, mut requests) = relay_control_channel();
+    let client = cloud.client(&mirror, &stop);
+    let server = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        let tombstone = SignedPayload::Tombstone(Tombstone {
+            server_seq: DecimalString::from(3_u64),
+            x25519_pubkey_hex: cloud.peer.public().to_hex(),
+            enrollment_id: "peer-enrollment".into(),
+            generation: DecimalString::from(1_u64),
+            supersession_generation: Some(DecimalString::from(1_u64)),
+            issued_at_ms: DecimalString::from(1_u64),
+        });
+        send_server(&mut ws, cloud.signed(tombstone)).await;
+        assert_no_additional_client_frame(&mut ws).await;
+    };
+    let (result, ()) = timeout(GUARD, async {
+        tokio::join!(client.run_once(&mut requests, None), server)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(result, Err(ControlError::SequenceViolation)),
+        "{result:?}"
+    );
+    assert_eq!(
+        store.state.lock().unwrap().registry_commits,
+        1,
+        "only the verified barrier committed"
+    );
+    let reopened = RegistryMirror::new(Arc::clone(&store));
+    assert_eq!(
+        reopened
+            .row(
+                account_binding_for_pin(ACCOUNT, &cloud.account_key.pin()),
+                cloud.peer.public()
+            )
+            .await
+            .unwrap(),
+        Some(cloud.row())
+    );
+}
+
+#[tokio::test]
+async fn control_tombstone_lookup_error_prevents_a_relay_open_write() {
+    let mut cloud = CloudScript::new().await;
+    if !fed_core::rdv::lower_pubkey_initiates(cloud.identity.public(), cloud.peer.public()) {
+        std::mem::swap(&mut cloud.identity, &mut cloud.peer);
+    }
+    let store = MemoryStore::new();
+    store.state.lock().unwrap().tombstone_lookup_failed = true;
+    let mirror = RegistryMirror::new(Arc::clone(&store));
+    let stop = CancellationToken::new();
+    let (relay, mut requests) = relay_control_channel();
+    let client = cloud.client(&mirror, &stop);
+    let server = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        let result = relay.request_grant(cloud.peer.public()).await;
+        assert!(
+            matches!(result, Err(RelayControlError::AdmissionRefused)),
+            "{result:?}"
+        );
+        assert_no_additional_client_frame(&mut ws).await;
+        stop.cancel();
+    };
+    let (result, ()) = timeout(GUARD, async {
+        tokio::join!(client.run_once(&mut requests, None), server)
+    })
+    .await
+    .unwrap();
+    assert!(
+        result.is_ok(),
+        "refusing a relay open need not disconnect: {result:?}"
+    );
+    assert_eq!(store.state.lock().unwrap().registry_commits, 1);
+    let error = mirror
+        .row(
+            account_binding_for_pin(ACCOUNT, &cloud.account_key.pin()),
+            cloud.peer.public(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ControlError::Store(StoreError::Unsupported)
+    ));
+}
+
+#[tokio::test]
+async fn leaf_dial_revoked_between_relay_request_and_grant_does_not_redeem() {
+    use cortexkit_fed_client::{ClientCoordinator, LeafDialConfig, LeafSessionError};
+    use fed_core::rdv::{lower_pubkey_initiates, PipeSide, RelayGrant};
+
+    let mut cloud = CloudScript::new().await;
+    if !lower_pubkey_initiates(cloud.identity.public(), cloud.peer.public()) {
+        std::mem::swap(&mut cloud.identity, &mut cloud.peer);
+    }
+    let pipe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cloud.config.relay_base_url = format!("ws://{}", pipe.local_addr().unwrap());
+    cloud.config.allow_insecure_relay = true;
+    let store = MemoryStore::new();
+    store.state.lock().unwrap().pins.insert(cloud.peer.public());
+    let mirror = RegistryMirror::new(Arc::clone(&store));
+    let stop = CancellationToken::new();
+    let (relay, mut requests) = relay_control_channel();
+    let client = cloud.client(&mirror, &stop);
+    let coordinator = ClientCoordinator::new(Arc::clone(&store));
+    let config = LeafDialConfig {
+        identity: Arc::new(cloud.identity.clone()),
+        peer: cloud.peer.public(),
+        device_name: "leaf".into(),
+        direct: vec![],
+        relay: Some((relay, Arc::new(cloud.identity.clone()))),
+    };
+    let (ready, start_dial) = tokio::sync::oneshot::channel();
+    let server = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        ready.send(()).unwrap();
+        let open = ws.next().await.unwrap().unwrap();
+        let ClientMessage::RelayOpen(open) = serde_json::from_str(open.to_text().unwrap()).unwrap()
+        else {
+            panic!("expected relay_open");
+        };
+        store
+            .state
+            .lock()
+            .unwrap()
+            .tombstones
+            .insert(cloud.peer.public());
+        const PIPE_ID: &str = "01JTESTREAYZPJPE0000000000";
+        send_server(
+            &mut ws,
+            ServerMessage::RelayGrant(RelayGrant {
+                server_seq: DecimalString::from(2_u64),
+                of_seq: Some(open.seq.to_string()),
+                pipe_id: PIPE_ID.into(),
+                relay_url: format!("{}/v1/pipe/{PIPE_ID}", cloud.config.relay_base_url),
+                pipe_token: "dGVzdC10b2tlbg".into(),
+                side: PipeSide::A,
+                peer: cloud.peer.public().to_hex(),
+                issued_at_ms: DecimalString::from(1_u64),
+                expires_at_ms: DecimalString::from(60_001_u64),
+            }),
+        )
+        .await;
+        assert!(
+            timeout(ABSENCE, pipe.accept()).await.is_err(),
+            "revoked grant reached its relay pipe"
+        );
+    };
+    let dial = async {
+        start_dial.await.unwrap();
+        let result = coordinator.dial_leaf(&config).await;
+        stop.cancel();
+        assert!(matches!(result, Err(LeafSessionError::NotAdmitted)));
+    };
+    let (control, (), ()) = timeout(GUARD, async {
+        tokio::join!(client.run_once(&mut requests, None), server, dial)
+    })
+    .await
+    .unwrap();
+    assert!(control.is_ok(), "{control:?}");
+}

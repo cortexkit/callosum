@@ -104,6 +104,28 @@ fn notice_state() -> SessionState {
 }
 
 #[tokio::test]
+async fn declined_notice_ack_does_not_consume_a_client_sequence() {
+    use cortexkit_fed_client::control::probes::write_notice_ack;
+
+    let payload = parse_signed_payload_value(notice_payloads()[0].clone()).unwrap();
+    let mut sink = RecordingSink::default();
+    let mut state = notice_state();
+    let previous = state.next_seq().unwrap();
+    write_notice_ack(&mut sink, &mut state, payload.clone(), |_| async { Ok(false) })
+        .await
+        .unwrap();
+    assert!(sink.sent.is_empty());
+    write_notice_ack(&mut sink, &mut state, payload, |_| async { Ok(true) })
+        .await
+        .unwrap();
+    let bytes = message_bytes(sink.sent[0].clone()).unwrap();
+    let ClientMessage::DeviceApprovalAck(ack) = parse_client_message(&bytes).unwrap() else {
+        panic!("expected device approval acknowledgement");
+    };
+    assert_eq!(ack.seq.as_str(), "2", "sequence {} was already sent", previous.as_str());
+}
+
+#[tokio::test]
 async fn receipt_follows_durable_notice_processing() {
     let (root, shared, runtime) = test_runtime("notice-order");
     let mut sink = NoticeSink {

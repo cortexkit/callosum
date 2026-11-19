@@ -34,6 +34,8 @@ futures-util = { workspace = true }
 # record can be frozen into a message without giving up the buffer's storage.
 bytes = { workspace = true }
 unicode-normalization = "0.1"
+subtle = "2.6.1"
+zeroize = "1.9.0"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

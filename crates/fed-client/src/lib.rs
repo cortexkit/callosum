@@ -1,0 +1,70 @@
+//! Client-side federation for devices that dial peers without serving requests.
+//!
+//! `daemon-host` is for trusted hosts only; it exposes raw relay setup and
+//! registry transactions that skip the leaf client's checks on which peers are
+//! paired, revoked or allowed to open a relay.
+
+#![forbid(unsafe_code)]
+
+pub mod control;
+mod coordinator;
+/// Shared dial and hello mechanisms for hosts that own their session driver.
+pub mod dial;
+pub mod enrollment;
+mod leaf_dialer;
+mod leaf_session;
+mod origin;
+mod recovery;
+mod relay_pipe;
+pub mod remote_pairing;
+pub mod renewal;
+mod store;
+mod terminal;
+mod watch;
+mod work;
+
+pub use coordinator::{
+    check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
+};
+pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
+pub use leaf_session::LeafSessionError;
+pub use origin::{classify_call, CallMutability, OriginCallError, OriginRequest};
+pub use recovery::{
+    pending_status_queries, reconcile_peer, route_status_reply, PendingStatusQueries,
+    ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoveryPoisonLatch,
+    RecoverySettlement, RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
+    EFFECT_STATUS_RATE_PER_SECOND,
+};
+#[cfg(feature = "daemon-host")]
+pub use relay_pipe::{initiate_relay_noise, open_relay_pipe};
+pub use relay_pipe::{map_relay_noise_error, RelayCarrier, RelayDialError, RelayPipeStage};
+pub use store::{
+    credential_pin_digest, read_epoch_watermark, ClientStore, CredentialStore, PeerEpoch,
+    SendLogRow, SendLogState, SettlementTransition, StoreError, StoreIdentity,
+    UnrecordedSettlement,
+};
+pub use terminal::{
+    ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition, Terminal,
+};
+pub use watch::{Watch, WatchError, WatchSession};
+
+#[cfg(test)]
+extern crate self as cortexkit_fed_client;
+
+#[cfg(test)]
+#[path = "exactly_once_tests/mod.rs"]
+mod exactly_once;
+
+#[cfg(feature = "test-probes")]
+#[doc(hidden)]
+pub mod test_probes {
+    pub use crate::recovery::{
+        advance_watermark, owned_row_action, settle_recorded, settle_state, EffectStatusQueryPacer,
+        OwnedRowAction, TestRecoveryProbe,
+    };
+    pub use crate::relay_pipe::{
+        connect_relay_carrier_with_ready_deadline, known_close_reason, relay_pipe_url,
+        relay_pop_deadline, relay_setup_deadline, relay_websocket_config, setup_stage_deadline,
+        RELAY_CONNECT_TIMEOUT, RELAY_POP_TIMEOUT,
+    };
+}

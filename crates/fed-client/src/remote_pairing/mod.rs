@@ -1,0 +1,463 @@
+//! Standalone remote pairing and recovery for a phone or desktop device (D).
+
+mod ceremony;
+mod connect;
+mod store;
+mod wire;
+
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, SystemTime},
+};
+
+use async_trait::async_trait;
+use fed_core::{
+    identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
+    remote_pair::{
+        Attestation, Class, Code, Decision, Hash, RetryAfter, RECEIPT_LIFETIME_S, WINDOW_LIFETIME_S,
+    },
+};
+use rand::{rngs::OsRng, TryRngCore};
+use tokio::{
+    sync::{mpsc, oneshot, watch, Semaphore},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    control::{RelayControlHandle, RelayGrantTicket},
+    work::Work,
+    ClientCoordinator, CoordinatorError, LeafSessionError, StoreError, TargetRelayPairing,
+};
+
+pub use store::{PairingClaim, PairingReceipt, PairingRecord, PairingStart, RemotePairingStore};
+
+/// The selected target and its current signed registry coordinates. Its key is
+/// authenticated by Noise; the display name and addresses are not credentials.
+#[derive(Clone, Debug)]
+pub struct PairingTarget {
+    /// Expected static key of the target computer.
+    pub key: PublicKey,
+    /// Name shown in the target picker.
+    pub name: String,
+    /// Direct TCP addresses from the target's signed registry row, in preference order.
+    pub direct: Vec<String>,
+    /// Whether the target advertises a relay candidate for a device-opened pipe.
+    pub relay: bool,
+}
+
+/// What the device shows when asking its operator to compare both screens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingDetails {
+    /// The selected target's display name.
+    pub target_name: String,
+    /// The authenticated target key's short fingerprint.
+    pub target_fingerprint: String,
+    /// The confirmer's display name, bound to the transcript by the target.
+    pub confirmer_name: String,
+    /// The class appearing on both screens.
+    pub class: Class,
+    /// The code computed locally. Use [`Code::render`] for display.
+    pub code: Code,
+}
+
+/// The device's user interaction and optional phone attestation provider.
+#[async_trait]
+pub trait PairingHooks: Send + Sync {
+    /// Ask the user to compare this code with the one on the genuine confirmer.
+    /// Return `Decline` for an error, dismissed prompt or missing consent. The
+    /// client may drop the future when the target closes or the attempt ends.
+    async fn confirm(&self, details: PairingDetails) -> Decision;
+
+    /// Optionally create a phone proof for the supplied App Attest client-data
+    /// hash. Apps never call this hook or send a proof. [`Attestation::new`]
+    /// checks the wire size; return `None` if proof creation fails.
+    async fn attest(&self, _client_data_hash: Hash) -> Option<Attestation> {
+        None
+    }
+}
+
+/// Why a start could not be installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingStartError {
+    /// This engine already owns an attempt, including one awaiting a result.
+    Busy,
+    /// A device cannot pair with its own key.
+    OwnKey,
+    /// The operating system did not provide randomness.
+    Entropy,
+    /// The engine is stopped or the task could not run.
+    Stopped,
+    /// The durable start could not be saved or local state is unavailable.
+    Store,
+}
+
+impl std::fmt::Display for PairingStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "remote pairing start: {self:?}")
+    }
+}
+
+impl std::error::Error for PairingStartError {}
+
+/// A terminal local or peer refusal; no peer pin was published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingFailure {
+    /// The target announced a different device class.
+    ClassNotAllowed,
+    /// The device or its confirming computer declined.
+    Declined,
+    /// The local deadline or target window expired.
+    Expired,
+    /// The target sent a terminal refusal without a more specific reason.
+    PeerRefused,
+    /// The start was superseded or target authority was revoked.
+    NotAdmitted,
+    /// A durable read, claim, consume, receipt or pin operation failed.
+    Store,
+    /// The connection ended or failed before a valid final result.
+    Transport,
+    /// The local identity or signer could not authenticate a leg.
+    Provider(ProviderError),
+    /// The target sent an invalid or out-of-order frame.
+    Protocol,
+    /// A grant did not name the selected, authenticated target key.
+    WrongTarget,
+    /// The operating system did not provide a fresh nonce.
+    Entropy,
+}
+
+/// Observable state of one ceremony. Only `Granted` means a pin is durable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairingState {
+    /// Waiting for the target to open a window and authenticate a carrier.
+    Connecting,
+    /// The local code is ready and the operator has not yet answered.
+    AwaitingConfirmation(PairingDetails),
+    /// The operator matched the codes and the target's decision is outstanding.
+    AwaitingGrant,
+    /// The matched grant was durably committed.
+    Granted,
+    /// The ceremony ended without a pin.
+    NotGranted {
+        /// The reason known to the device.
+        reason: PairingFailure,
+        /// A retry hint, when available. The device-to-target protocol does not carry the
+        /// hourly-limit hint sent separately to the confirmer.
+        retry_after: Option<RetryAfter>,
+    },
+    /// The caller cancelled, dropped the handle or stopped the engine.
+    Cancelled,
+}
+
+/// A single user-started attempt. Dropping it cancels it, not the entire engine.
+pub struct PairingHandle {
+    start: PairingStart,
+    state: watch::Receiver<PairingState>,
+    cancel: CancellationToken,
+}
+
+impl PairingHandle {
+    /// The local reference needed to check status if the result is lost.
+    pub fn attempt_ref(&self) -> PairingStart {
+        self.start
+    }
+
+    /// Subscribe to the state of this attempt. Observers do not keep it alive.
+    pub fn states(&self) -> watch::Receiver<PairingState> {
+        self.state.clone()
+    }
+
+    /// Request cancellation. A pin transaction that already began can still win;
+    /// observe the terminal state before deciding what happened.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Drop for PairingHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Result of the separate, non-resuming status query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairingStatus {
+    /// The target authenticated this grant and the matching receipt was committed.
+    Granted,
+    /// The authenticated target explicitly refused the saved receipt.
+    NotGranted,
+    /// No current receipt, permitted route, or trustworthy affirmative result.
+    Unknown,
+}
+
+/// Device-side pairing for one coordinator and identity. Retain the coordinator
+/// until handover and await its shutdown before replacing it. Only receipts,
+/// never pending or consumed starts, can be used by the replacement.
+pub struct RemotePairing<S> {
+    engine: Arc<ClientCoordinator<S>>,
+    context: Arc<Context<S>>,
+}
+
+impl<S> Clone for RemotePairing<S> {
+    fn clone(&self) -> Self {
+        Self {
+            engine: Arc::clone(&self.engine),
+            context: Arc::clone(&self.context),
+        }
+    }
+}
+
+impl<S: RemotePairingStore> RemotePairing<S> {
+    /// Configure the local Noise identity and optional control/signer for relay.
+    /// The identity must be the same one used by the coordinator's other clients.
+    pub fn new(
+        engine: Arc<ClientCoordinator<S>>,
+        identity: Arc<dyn IdentityProvider>,
+        relay: Option<(RelayControlHandle, Arc<dyn CloudSigner>)>,
+        hooks: Arc<dyn PairingHooks>,
+    ) -> Self {
+        let context = Arc::new(Context {
+            work: Arc::clone(&engine.work),
+            store: Arc::clone(&engine.store),
+            active: Arc::clone(&engine.pairing),
+            identity,
+            relay,
+            hooks,
+        });
+        Self { engine, context }
+    }
+
+    /// Save a fresh start, superseding any older receipt, and drive eligible
+    /// outbound legs while waiting for the target. Busy starts never supersede.
+    /// The actual confirmer name always comes from the authenticated window.
+    pub async fn start(
+        &self,
+        target: PairingTarget,
+        class: Class,
+    ) -> Result<PairingHandle, PairingStartError> {
+        let context = &self.context;
+        if target.key == context.identity.public_key() {
+            return Err(PairingStartError::OwnKey);
+        }
+        let mut id = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|_| PairingStartError::Entropy)?;
+        let start = PairingStart {
+            id,
+            target: target.key,
+            class,
+        };
+        let (states, state) = watch::channel(PairingState::Connecting);
+        let (incoming, received) = mpsc::channel(1);
+        let guard = context.active.reserve(start, states, incoming)?;
+        let handle = PairingHandle {
+            start,
+            state,
+            cancel: guard.active.cancel.clone(),
+        };
+        let (started, begin) = oneshot::channel();
+        let task = Arc::clone(context);
+        context
+            .work
+            .spawn(async move {
+                let active = Arc::clone(&guard.active);
+                let result = task.call(move |store| store.begin_pairing(start)).await;
+                if let Err(error) = result {
+                    drop(guard);
+                    let _ = started.send(Err(error));
+                    return;
+                }
+                active.ready.store(true, Ordering::Release);
+                let _ = started.send(Ok(()));
+                let state = task.drive(&active, target, received).await;
+                drop(guard);
+                active.states.send_replace(state);
+            })
+            .map_err(|_| PairingStartError::Stopped)?;
+        begin
+            .await
+            .map_err(|_| PairingStartError::Stopped)?
+            .map_err(|error| match error {
+                CoordinatorError::Stopped => PairingStartError::Stopped,
+                _ => PairingStartError::Store,
+            })?;
+        Ok(handle)
+    }
+
+    /// Forward the rendezvous control hook's unsolicited grant. The task returns
+    /// false without opening a pipe unless the pending start names its opener.
+    pub fn route_relay(
+        &self,
+        ticket: RelayGrantTicket,
+    ) -> Result<tokio::task::JoinHandle<Result<bool, LeafSessionError>>, CoordinatorError> {
+        let Some((_, signer)) = &self.context.relay else {
+            return self.context.work.spawn(async { Ok(false) });
+        };
+        self.engine.route_leaf_relay(
+            Arc::clone(&self.context.identity),
+            Arc::clone(signer),
+            ticket,
+            Some(self.context.clone()),
+        )
+    }
+
+    /// Read the current, unexpired lookup receipt (including after a restart).
+    /// This never reads a previous pending start into the live engine.
+    pub async fn receipt(&self) -> Result<Option<PairingReceipt>, CoordinatorError> {
+        self.context
+            .call(|s| {
+                Ok(match s.pairing_record()? {
+                    Some(PairingRecord::Matched(receipt)) if receipt.is_unexpired() => {
+                        Some(receipt)
+                    }
+                    _ => None,
+                })
+            })
+            .await
+    }
+
+    /// Ask the saved target about one exact previous attempt. This authenticates
+    /// against the receipt, not a replacement key supplied with new coordinates.
+    pub async fn status(&self, target: &PairingTarget, attempt_ref: PairingStart) -> PairingStatus {
+        let context = &self.context;
+        context
+            .work
+            .run_ordered(context.lookup(target, attempt_ref))
+            .await
+            .unwrap_or(PairingStatus::Unknown)
+    }
+}
+
+pub(crate) struct ActivePairing {
+    slot: Mutex<Option<Arc<Active>>>,
+    generation: AtomicU64,
+    pub(crate) side_b_hold: Semaphore,
+}
+
+impl Default for ActivePairing {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::default(),
+            generation: AtomicU64::default(),
+            side_b_hold: Semaphore::new(1),
+        }
+    }
+}
+
+impl ActivePairing {
+    fn reserve(
+        self: &Arc<Self>,
+        start: PairingStart,
+        states: watch::Sender<PairingState>,
+        incoming: mpsc::Sender<connect::LegResult>,
+    ) -> Result<ActiveGuard, PairingStartError> {
+        let mut slot = self.slot.lock().map_err(|_| PairingStartError::Store)?;
+        if slot.is_some() {
+            return Err(PairingStartError::Busy);
+        }
+        let generation = self
+            .generation
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| PairingStartError::Stopped)?;
+        let active = Arc::new(Active {
+            start,
+            generation,
+            states,
+            incoming,
+            ready: std::sync::atomic::AtomicBool::new(false),
+            cancel: CancellationToken::new(),
+            relay_end: CancellationToken::new(),
+            deadline: Instant::now() + Duration::from_secs(WINDOW_LIFETIME_S),
+        });
+        *slot = Some(Arc::clone(&active));
+        Ok(ActiveGuard {
+            slot: Arc::clone(self),
+            active,
+        })
+    }
+}
+
+struct ActiveGuard {
+    slot: Arc<ActivePairing>,
+    active: Arc<Active>,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.active.relay_end.cancel();
+        if let Ok(mut slot) = self.slot.slot.lock() {
+            *slot = None;
+        }
+    }
+}
+
+struct Active {
+    start: PairingStart,
+    generation: u64,
+    ready: std::sync::atomic::AtomicBool,
+    cancel: CancellationToken,
+    relay_end: CancellationToken,
+    states: watch::Sender<PairingState>,
+    incoming: mpsc::Sender<connect::LegResult>,
+    deadline: Instant,
+}
+
+struct Context<S> {
+    store: Arc<S>,
+    work: Arc<Work>,
+    active: Arc<ActivePairing>,
+    identity: Arc<dyn IdentityProvider>,
+    relay: Option<(RelayControlHandle, Arc<dyn CloudSigner>)>,
+    hooks: Arc<dyn PairingHooks>,
+}
+
+impl<S: RemotePairingStore> Context<S> {
+    async fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&S) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, CoordinatorError> {
+        let store = Arc::clone(&self.store);
+        Ok(self.work.blocking(move || f(&store)).await??)
+    }
+
+    async fn check(&self, expected: PairingRecord, peer: PublicKey) -> Result<(), PairingFailure> {
+        let admitted = self
+            .call(move |store| {
+                let current = store.pairing_record()?;
+                Ok(!store.is_tombstoned(peer)? && current.as_ref() == Some(&expected))
+            })
+            .await
+            .map_err(|_| PairingFailure::Store)?;
+        admitted.then_some(()).ok_or(PairingFailure::NotAdmitted)
+    }
+
+    async fn replace(
+        &self,
+        expected: PairingRecord,
+        next: Option<PairingRecord>,
+    ) -> Result<(), PairingFailure> {
+        let replaced = self
+            .call(move |store| store.replace_pairing(&expected, next))
+            .await
+            .map_err(|_| PairingFailure::Store)?;
+        replaced.then_some(()).ok_or(PairingFailure::NotAdmitted)
+    }
+}
+
+impl PairingReceipt {
+    /// Whether wall-clock time is within the receipt's permitted lookup life.
+    /// A clock before the recorded match does not establish freshness.
+    pub fn is_unexpired(&self) -> bool {
+        SystemTime::now()
+            .duration_since(self.matched_at)
+            .is_ok_and(|age| age < Duration::from_secs(RECEIPT_LIFETIME_S))
+    }
+}

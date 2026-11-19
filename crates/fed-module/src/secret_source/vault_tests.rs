@@ -13,7 +13,6 @@ struct FakeState {
     lost_put_reply: bool,
     crash_after_put: bool,
     fail_get: bool,
-    fail_bearer_write: bool,
 }
 #[derive(Default)]
 struct FakeVault {
@@ -66,9 +65,6 @@ impl Vault for FakeVault {
     ) -> Result<u64, VaultError> {
         let mut state = self.state.lock().unwrap();
         state.puts.push((name.into(), expected, protected));
-        if name == DEVICE_TOKEN && std::mem::take(&mut state.fail_bearer_write) {
-            return Err(VaultError::Unavailable);
-        }
         if state.items.get(name).map(|i| i.1) != expected {
             return Err(VaultError::Conflict);
         }
@@ -262,54 +258,86 @@ fn vault_token_renewal_uses_version_and_conflict_never_overwrites_winner() {
     assert_eq!(state.puts.last().unwrap().1, Some(2));
     assert!(!h.token.exists());
 }
+
 #[test]
-fn vault_sign_in_crash_refuses_old_bearer_under_new_pin_and_login_repairs() {
+fn sign_in_pin_write_failure_refuses_interrupted_legacy_upgrade_and_login_repairs() {
     use fed_core::rdv::AccountSigningKeyPair;
 
-    let h = Harness::new();
-    let key = h.identity_file();
-    let token = |expiry| crate::rdv_renew::tests::token(&key, expiry);
-    let old = token(1_900_000_000_000);
-    let new = token(2_000_000_000_000);
-    // Keep the account and key identifier the same. The signing key bytes
-    // alone change, so an account-id or identifier comparison cannot help.
-    let old_pin = AccountSigningKeyPair::from_seed("account", [1; 32]).pin();
-    let new_pin = AccountSigningKeyPair::from_seed("account", [2; 32]).pin();
-    let source = h.start().unwrap();
-    source.publish_sign_in(old.clone(), old_pin).unwrap();
-    let before = h.vault.get(DEVICE_TOKEN).unwrap().bytes;
-    h.vault.state.lock().unwrap().fail_bearer_write = true;
-    assert!(source
-        .publish_sign_in(new.clone(), new_pin.clone())
-        .is_err());
-    assert_eq!(h.vault.get(DEVICE_TOKEN).unwrap().bytes, before);
-    assert_eq!(
-        h.store.enrollment_field("account_signing_key").unwrap(),
-        Some(json!(new_pin))
-    );
-    let live_error = source.token().err();
-    drop(source);
-
-    let restarted = h
-        .start()
-        .expect("a broken cloud credential must not stop startup");
-    let Err(error) = restarted.authentication_credential() else {
-        panic!("the old vault bearer must not be served under the new SQLite pin");
-    };
-    let binding_error =
-        "device credential does not match the stored account signing pin; repair with ck callosum login";
-    assert_eq!(error, binding_error);
-    assert!(!error.contains(&old));
-    assert_eq!(live_error.as_deref(), Some(binding_error));
-    assert_eq!(restarted.token().err().as_deref(), Some(binding_error));
-    restarted
-        .publish_sign_in(new.clone(), new_pin.clone())
+    for (initial_vault, reopen_vault) in [(true, true), (false, false), (false, true)] {
+        let h = Harness::new();
+        let key = Arc::new(h.identity_file());
+        let token = |expiry| crate::rdv_renew::tests::token(&key, expiry);
+        let old = token(1_900_000_000_000);
+        let new = token(2_000_000_000_000);
+        // Only the signing key bytes change, not the account or key identifier.
+        let old_pin = AccountSigningKeyPair::from_seed("account", [1; 32]).pin();
+        let new_pin = AccountSigningKeyPair::from_seed("account", [2; 32]).pin();
+        h.store
+            .set_enrollment_fields(&[
+                ("account_signing_key", json!(old_pin)),
+                ("account_id", json!(enrollment_account(&old).unwrap())),
+            ])
+            .unwrap();
+        files::write_token_file(&h.token, &old).unwrap();
+        let start = |use_vault| {
+            if use_vault {
+                h.start().unwrap()
+            } else {
+                let source = SecretSource::from_keypair(key.clone(), h.store.clone());
+                source.initialize_credential(&h.token).unwrap();
+                source
+            }
+        };
+        let source = start(initial_vault);
+        assert_eq!(
+            source.authentication_credential().unwrap().device_token,
+            old
+        );
+        let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER interrupt_sign_in BEFORE UPDATE ON fed_enrollment_state
+             WHEN NEW.name = 'account_signing_key'
+             BEGIN SELECT RAISE(ABORT, 'interrupted pin write'); END;",
+        )
         .unwrap();
-    let credential = h.start().unwrap().authentication_credential().unwrap();
-    assert_eq!(credential.device_token, new);
-    assert_eq!(credential.account_signing_key, new_pin);
-}
+        assert!(source
+            .publish_sign_in(new.clone(), new_pin.clone())
+            .is_err());
+        drop(source);
 
+        let restarted = start(reopen_vault);
+        assert_eq!(
+            restarted.authentication_credential().err().as_deref(),
+            Some(CREDENTIAL_BINDING_ERROR),
+            "a new bearer must not be served under the old SQLite pin (vault before={initial_vault}, vault after={reopen_vault})",
+        );
+        assert_eq!(
+            restarted.token().err().as_deref(),
+            Some(CREDENTIAL_BINDING_ERROR)
+        );
+        assert_eq!(
+            h.store.enrollment_field("account_signing_key").unwrap(),
+            Some(json!(old_pin))
+        );
+        let raw = if reopen_vault {
+            h.vault.get(DEVICE_TOKEN).unwrap().bytes
+        } else {
+            fs::read(&h.token).unwrap()
+        };
+        let record = VaultToken::decode(&raw).unwrap();
+        assert_eq!(record.device_token, new);
+        assert!(record.pin_digest.is_some());
+
+        conn.execute_batch("DROP TRIGGER interrupt_sign_in")
+            .unwrap();
+        restarted
+            .publish_sign_in(new.clone(), new_pin.clone())
+            .unwrap();
+        let credential = start(reopen_vault).authentication_credential().unwrap();
+        assert_eq!(credential.device_token, new);
+        assert_eq!(credential.account_signing_key, new_pin);
+    }
+}
 #[test]
 fn vault_fresh_install_generates_one_protected_identity_without_any_file() {
     let h = Harness::new();
@@ -756,7 +784,7 @@ fn vault_legacy_bearer_is_read_then_bound_on_renewal() {
     let old = crate::rdv_renew::tests::token(&key, 1_900_000_000_000);
     let renewed = crate::rdv_renew::tests::token(&key, 2_000_000_000_000);
     let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("old-pin", [1; 32]).pin();
-    let account = crate::rdv_control::decode_device_token_account_id(&old).unwrap();
+    let account = enrollment_account(&old).unwrap();
     h.store
         .set_enrollment_fields(&[
             ("account_signing_key", json!(pin)),
@@ -808,17 +836,5 @@ fn vault_bound_bearer_is_rechecked_when_account_changes_while_live() {
     assert_eq!(
         source.token().err().as_deref(),
         Some(CREDENTIAL_BINDING_ERROR)
-    );
-}
-
-#[test]
-fn credential_pin_digest_uses_documented_length_prefixes() {
-    let pin = AccountSigningKeyPin {
-        key_id: "pin".into(),
-        ed25519_pubkey_hex: "11".repeat(32),
-    };
-    assert_eq!(
-        credential_pin_digest("account", &pin),
-        "543c0852602d3d53ba36eaa0805ab1f49ca9e604aab658377783c695941a5b3d"
     );
 }

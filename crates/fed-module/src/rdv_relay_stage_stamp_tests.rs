@@ -85,7 +85,7 @@ async fn dial_timing_relay_hello(store: &Arc<FedStore>, dial: StandInDial) -> Du
         .unwrap();
         let mut carrier = WsCarrier::new(ws);
         let pinned = [client_pub];
-        let _noise = respond(&mut carrier, &peer, &pinned).await.unwrap();
+        let _noise = respond(&mut carrier, std::sync::Arc::new(peer.clone()), &pinned).await.unwrap();
         hello_wait
     });
 

@@ -95,7 +95,8 @@ pub mod rdv_control;
 pub mod rdv_relay;
 pub mod rdv_renew;
 pub mod reachability;
-pub mod recovery;
+#[cfg(test)]
+mod recovery;
 pub mod reexport;
 pub mod remote_providers;
 pub mod roster;
@@ -150,7 +151,46 @@ mod logger_name_tests {
             include_str!("rdv_control.rs"),
             "rdv-control",
         ),
-        ("rdv_renew.rs", include_str!("rdv_renew.rs"), "rdv-renew"),
+        (
+            "rdv_control/candidates.rs",
+            include_str!("rdv_control/candidates.rs"),
+            "rdv-control",
+        ),
+        (
+            "rdv_control/device_notices.rs",
+            include_str!("rdv_control/device_notices.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/engine.rs",
+            include_str!("../../fed-client/src/control/engine.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/relay.rs",
+            include_str!("../../fed-client/src/control/relay.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/signaling.rs",
+            include_str!("../../fed-client/src/control/signaling.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/state.rs",
+            include_str!("../../fed-client/src/control/state.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/wire.rs",
+            include_str!("../../fed-client/src/control/wire.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/renewal.rs",
+            include_str!("../../fed-client/src/renewal.rs"),
+            "rdv-renew",
+        ),
         (
             "secret_source.rs",
             include_str!("secret_source.rs"),
@@ -166,7 +206,16 @@ mod logger_name_tests {
             include_str!("reachability.rs"),
             "reachability",
         ),
-        ("recovery.rs", include_str!("recovery.rs"), "recovery"),
+        (
+            "fed-client/recovery.rs",
+            include_str!("../../fed-client/src/recovery.rs"),
+            "recovery",
+        ),
+        (
+            "fed-client/terminal.rs",
+            include_str!("../../fed-client/src/terminal.rs"),
+            "recovery",
+        ),
         ("reexport.rs", include_str!("reexport.rs"), "reexport"),
         ("runtime.rs", crate::runtime::SOURCE, "runtime"),
         ("store.rs", crate::store::SOURCE, "store"),

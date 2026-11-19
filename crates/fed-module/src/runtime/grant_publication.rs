@@ -92,8 +92,8 @@ impl GrantPublisher {
 impl RendezvousRuntime {
     /// Whether a runtime already exists, and whether this grant can use it.
     fn granted_peer_readiness(&self, peer: PublicKey) -> (bool, bool) {
-        // A discovered runtime could be verified but about to lose its sender
-        // to profile promotion. Only the configured runtime is the handoff.
+        // A discovered runtime can already be verified, but adding the peer to
+        // the profile replaces its sender. Wait for the configured runtime.
         let (admission, registered) = {
             let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             let Some(entry) = peers.get(&peer) else {

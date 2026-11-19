@@ -2,49 +2,32 @@
 //! the control-socket or device-credential paths.
 
 use super::*;
-use crate::rdv_pending::{self, PendingEnrollment};
 use fed_core::rdv::{approval_wire::*, device_approval::Transcript};
 use fed_core::time::card_time_utc;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::io::BufRead as _;
-use std::{
-    io::Read,
-    time::{Duration, Instant},
-};
+use std::{io::Read, time::Duration};
 
 #[derive(Debug)]
 pub(crate) enum Failure {
     Transport,
-    Terminal(String),
     Refusal {
         code: String,
         status: u16,
         retry: u64,
     },
     Invalid(String),
-    Install(CliError),
-}
-
-impl Failure {
-    fn into_cli_error(self) -> CliError {
-        match self {
-            Self::Install(error) => error,
-            other => cli_error(other),
-        }
-    }
 }
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport => f.write_str("device approval transport failed"),
-            Self::Terminal(s) => f.write_str(s),
             Self::Refusal { code, status, .. } => {
                 write!(f, "device approval refused: {code} (HTTP {status})")
             }
             Self::Invalid(s) => write!(f, "invalid device approval context: {s}"),
-            Self::Install(error) => error.fmt(f),
         }
     }
 }
@@ -56,39 +39,8 @@ fn cli_error(e: impl ToString) -> CliError {
     CliError::new(EXIT_FAILURE, e.to_string())
 }
 
-pub(super) fn enroll(
-    client: &Client,
-    url: Url,
-    bearer: &str,
-    dev_secret: Option<&str>,
-    request: &EnrollRequest,
-) -> Result<(EnrollmentSuccess, u64), CliError> {
-    let mut request = client.post(url).bearer_auth(bearer).json(request);
-    if let Some(secret) = dev_secret {
-        request = request.header("x-dev-enroll-secret", secret);
-    }
-    let response = request
-        .send()
-        .map_err(|_| cli_error("enrollment transport failed; no device credential was written"))?;
-    let retry = response
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    Ok((
-        parse_rendezvous_response(
-            response,
-            fed_core::rdv::approval_wire::parse_enrollment_success,
-            "enrollment",
-        )?,
-        retry,
-    ))
-}
-
 pub(crate) struct Reply<T> {
     pub(crate) value: T,
-    retry: u64,
 }
 pub(crate) struct Http {
     client: Client,
@@ -155,7 +107,6 @@ impl Http {
         }
         Ok(Reply {
             value: serde_json::from_value(value).map_err(invalid)?,
-            retry,
         })
     }
 }
@@ -171,317 +122,6 @@ fn sign(device: &DeviceKeypair, transcript: &Transcript) -> Result<String, Failu
             .map_err(invalid)?
             .sign(transcript.as_bytes()),
     ))
-}
-
-fn owner_matches(pending: &PendingEnrollment, device: &DeviceKeypair) -> Result<(), Failure> {
-    pending.enrollment.validate().map_err(invalid)?;
-    if pending.enrollment.roster != "rendezvous"
-        || pending.enrollment.device_id != device.public().to_hex()
-        || pending.enrollment.ed25519_pubkey_hex
-            != device
-                .require_cloud_signing_key()
-                .map_err(invalid)?
-                .public_key_hex()
-    {
-        return Err(invalid("stored enrollment is not for this computer's keys"));
-    }
-    Ok(())
-}
-
-fn possession<T: DeserializeOwned>(
-    http: &Http,
-    pending: &PendingEnrollment,
-    device: &DeviceKeypair,
-    purpose: &str,
-    operation: &str,
-) -> Result<Reply<T>, Failure> {
-    owner_matches(pending, device)?;
-    let path = format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id);
-    for attempt in 0..2 {
-        let c: PossessionChallenge = http
-            .request(
-                &format!("{path}/proof/challenge"),
-                Some(&pending.enrollment_token),
-                Some(&json!({"purpose":purpose})),
-            )?
-            .value;
-        let transcript = c.build(&pending.enrollment, purpose).map_err(invalid)?;
-        let result = http.request(&format!("{path}/{operation}"), Some(&pending.enrollment_token), Some(&json!({"challenge_id": c.challenge_id, "ed25519_sig_hex": sign(device, &transcript)?})));
-        match result {
-            Err(e) if attempt == 0 && stale(&e) => continue,
-            other => return other,
-        }
-    }
-    unreachable!()
-}
-
-fn refresh(
-    http: &Http,
-    credential: &(impl rdv_pending::PendingStorage + ?Sized),
-    pending: &mut PendingEnrollment,
-    device: &DeviceKeypair,
-) -> Result<(), Failure> {
-    let refreshed: RefreshedToken = possession(http, pending, device, "refresh", "refresh")?.value;
-    refreshed
-        .expires_at_ms
-        .parse::<fed_core::rdv::device_approval::Decimal>()
-        .map_err(invalid)?;
-    if refreshed.enrollment_token.is_empty() {
-        return Err(invalid("refresh returned an empty enrollment token"));
-    }
-    pending.enrollment_token = refreshed.enrollment_token;
-    rdv_pending::save(credential, pending).map_err(invalid)
-}
-
-fn jitter() -> u64 {
-    rand::random_range(48..=72)
-}
-
-fn delay(errors: u32, retry: u64, jittered: u64) -> Duration {
-    let normal = if errors == 0 {
-        jittered
-    } else {
-        (60u64.saturating_mul(1u64 << errors.min(3))).min(300)
-    };
-    Duration::from_secs(normal.max(retry))
-}
-
-fn retry_delay(error: &Failure, errors: &mut u32) -> Option<Duration> {
-    match error {
-        Failure::Transport => {
-            *errors = errors.saturating_add(1);
-            Some(delay(*errors, 0, jitter()))
-        }
-        Failure::Refusal {
-            status: 429 | 503,
-            retry,
-            ..
-        } => Some(delay(*errors, *retry, jitter())),
-        Failure::Refusal { code, .. } if code == "device_pending" => Some(delay(0, 0, jitter())),
-        _ => None,
-    }
-}
-
-pub(super) fn pending_card(
-    pending: &PendingEnrollment,
-    retry: u64,
-    errors: u32,
-) -> Result<Value, CliError> {
-    let code = pending.enrollment.validate().map_err(cli_error)?;
-    Ok(
-        json!({"state":"pending", "enrollment":pending.enrollment, "code":code, "retry_after_s":retry.max(1), "poll_errors":errors}),
-    )
-}
-
-pub(super) fn poll(
-    secrets: &crate::secret_source::SecretSource,
-    credential: &Path,
-    key: &Path,
-    device: &DeviceKeypair,
-    mut pending: PendingEnrollment,
-    mut errors: u32,
-) -> Result<Value, CliError> {
-    owner_matches(&pending, device).map_err(Failure::into_cli_error)?;
-    let http = Http::new(&pending.control_url).map_err(Failure::into_cli_error)?;
-    let mut refreshed = Instant::now();
-    let result = poll_status(
-        &http,
-        secrets,
-        device,
-        &mut pending,
-        &mut refreshed,
-        &mut |active, pending| {
-            install(
-                secrets,
-                credential,
-                key,
-                device,
-                active.into_credential_response(),
-                &pending.push_seal_pubkey_hex,
-            )
-        },
-    );
-    match result {
-        Ok(None) => Ok(json!({"state":"active"})),
-        Ok(Some(next)) => pending_card(&pending, next.as_secs(), 0),
-        Err(error) => match retry_delay(&error, &mut errors) {
-            Some(next) => pending_card(&pending, next.as_secs(), errors),
-            None => {
-                if matches!(error, Failure::Refusal { .. }) {
-                    rdv_pending::delete(secrets).map_err(cli_error)?;
-                }
-                Err(error.into_cli_error())
-            }
-        },
-    }
-}
-
-fn poll_status(
-    http: &Http,
-    credential: &(impl rdv_pending::PendingStorage + ?Sized),
-    device: &DeviceKeypair,
-    pending: &mut PendingEnrollment,
-    refreshed_at: &mut Instant,
-    install: &mut impl FnMut(ActiveEnrollment, &PendingEnrollment) -> Result<(), CliError>,
-) -> Result<Option<Duration>, Failure> {
-    if refreshed_at.elapsed() >= Duration::from_secs(6 * 24 * 3600) {
-        refresh(http, credential, pending, device)?;
-        *refreshed_at = Instant::now();
-    }
-    let path = format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id);
-    let status: Reply<EnrollmentStatus> =
-        match http.request(&path, Some(&pending.enrollment_token), None) {
-            Err(Failure::Refusal {
-                status: 401,
-                ref code,
-                ..
-            }) if code == "auth_failed" => {
-                refresh(http, credential, pending, device)?;
-                *refreshed_at = Instant::now();
-                http.request(&path, Some(&pending.enrollment_token), None)?
-            }
-            other => other?,
-        };
-    status.value.enrollment.validate().map_err(invalid)?;
-    let view = status.value.enrollment;
-    if view.account != pending.enrollment.account
-        || view.enrollment_id != pending.enrollment.enrollment_id
-        || view.fingerprint != pending.enrollment.fingerprint
-        || view.predecessor != pending.enrollment.predecessor
-    {
-        return Err(invalid("status changed enrollment identity"));
-    }
-    pending.enrollment = view;
-    owner_matches(pending, device)?;
-    if pending.enrollment.state == "cancelled" {
-        rdv_pending::delete(credential).map_err(invalid)?;
-        return Err(Failure::Terminal(
-            "enrollment cancelled; this computer was not enrolled".into(),
-        ));
-    }
-    if let Some(reason) = &pending.enrollment.projection_failure {
-        let reason = reason.clone();
-        rdv_pending::delete(credential).map_err(invalid)?;
-        return Err(Failure::Terminal(format!("enrollment refused: {reason}")));
-    }
-    rdv_pending::save(credential, pending).map_err(invalid)?;
-    if pending.enrollment.state == "active" && pending.enrollment.access_ready {
-        let active: EnrollmentSuccess =
-            possession(http, pending, device, "collect", "collect")?.value;
-        let EnrollmentSuccess::Active(active) = active else {
-            return Err(invalid(
-                "collect returned pending instead of an active credential",
-            ));
-        };
-        if active.enrollment_id != pending.enrollment.enrollment_id
-            || active.device_token.is_empty()
-        {
-            return Err(invalid(
-                "collect returned another enrollment or an empty device token",
-            ));
-        }
-        install(active, pending).map_err(Failure::Install)?;
-        rdv_pending::delete(credential).map_err(invalid)?;
-        return Ok(None);
-    }
-    Ok(Some(delay(0, status.retry, jitter())))
-}
-#[cfg(test)]
-fn wait_with(
-    credential: &Path,
-    device: &DeviceKeypair,
-    mut pending: PendingEnrollment,
-    retry: u64,
-    mut sleep: impl FnMut(Duration),
-    mut install: impl FnMut(ActiveEnrollment, &PendingEnrollment) -> Result<(), CliError>,
-) -> Result<(), Failure> {
-    owner_matches(&pending, device)?;
-    println!(
-        "Verification code: {}",
-        pending.enrollment.validate().map_err(invalid)?
-    );
-    println!("Waiting for approval. Approve this computer on another device. Ctrl-C keeps the enrollment for a later enroll invocation.");
-    show_enrollment(&pending.enrollment).map_err(invalid)?;
-    let http = Http::new(&pending.control_url)?;
-    let mut errors = 0;
-    let mut next = delay(0, retry, jitter());
-    let mut refreshed_at = Instant::now();
-    loop {
-        sleep(next);
-        let result = poll_status(
-            &http,
-            credential,
-            device,
-            &mut pending,
-            &mut refreshed_at,
-            &mut install,
-        );
-        match result {
-            Ok(None) => return Ok(()),
-            Ok(Some(d)) => {
-                errors = 0;
-                next = d;
-            }
-            Err(e) => {
-                if let Some(d) = retry_delay(&e, &mut errors) {
-                    eprintln!("{e}; retrying in {} s", d.as_secs());
-                    next = d;
-                } else {
-                    if matches!(e, Failure::Refusal { .. }) {
-                        rdv_pending::delete(credential).map_err(invalid)?;
-                    }
-                    return Err(e);
-                }
-            }
-        }
-    }
-}
-pub(super) fn install(
-    secrets: &crate::secret_source::SecretSource,
-    credential_path: &Path,
-    device_key_path: &Path,
-    device: &DeviceKeypair,
-    enrollment: EnrollmentResponse,
-    public: &str,
-) -> Result<(), CliError> {
-    let account = enrollment_account(&enrollment.device_token)?;
-    check_enrollment_pin(secrets, &account, &enrollment.account_signing_key)?;
-    let snapshot = &enrollment.registry_snapshot;
-    // HTTP snapshots have no account field; the reply's account key authenticates their origin.
-    fed_core::rdv::verify_payload_signature(
-        &enrollment.account_signing_key,
-        &snapshot.key_id,
-        &snapshot.payload,
-        &snapshot.sig_hex,
-    )
-    .map_err(|e| cli_error(format!("enrollment registry snapshot: {e}")))?;
-    let credential = RendezvousCredential {
-        device_token: enrollment.device_token,
-        account_signing_key: enrollment.account_signing_key.clone(),
-        device_joined: Vec::new(),
-        acked_device_fingerprints: Vec::new(),
-        tombstones: Vec::new(),
-    };
-    let previous_public = secrets
-        .push_key(device_key_path, None)
-        .map_err(cli_error)?
-        .map(|key| key.public().to_hex());
-    let transition = json!({"push_seal_pubkey_hex": public, "previous_push_seal_pubkey_hex": previous_public, "credential": credential});
-    secrets
-        .write_secret(
-            crate::secret_source::vault::TRANSITION,
-            &enrollment_transition_path(credential_path),
-            &serde_json::to_vec(&transition).map_err(cli_error)?,
-        )
-        .map_err(cli_error)?;
-    recover_enrollment(secrets, credential_path, device_key_path)?;
-    println!("stored rendezvous credential");
-    println!(
-        "account_signing_key_id: {}",
-        enrollment.account_signing_key.key_id
-    );
-    println!("fingerprint:            {}", device.public().fingerprint());
-    Ok(())
 }
 
 #[cfg(test)]
@@ -842,66 +482,21 @@ pub(super) fn withdraw(args: &[OsString]) -> Result<(), CliError> {
     super::secret_ops::run("withdraw", args)
 }
 
-pub(crate) fn daemon_withdraw(context: &crate::secret_ops::Context) -> Result<Value, CliError> {
-    let credential = context.secrets.as_ref();
-    let device = context.secrets.keypair();
-    let mut pending = rdv_pending::load(credential)
-        .map_err(cli_error)?
-        .ok_or_else(|| cli_error("no pending enrollment to withdraw"))?;
-    let http = Http::new(&pending.control_url).map_err(cli_error)?;
-    owner_matches(&pending, &device).map_err(cli_error)?;
-    let status: Reply<EnrollmentStatus> = match http.request(
-        &format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id),
-        Some(&pending.enrollment_token),
-        None,
-    ) {
-        Err(Failure::Refusal {
-            status: 401,
-            ref code,
-            ..
-        }) if code == "auth_failed" => {
-            refresh(&http, credential, &mut pending, &device).map_err(cli_error)?;
-            http.request(
-                &format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id),
-                Some(&pending.enrollment_token),
-                None,
-            )
-            .map_err(cli_error)?
-        }
-        other => other.map_err(cli_error)?,
-    };
-    let current = status.value.enrollment;
-    if current.enrollment_id != pending.enrollment.enrollment_id
-        || current.account != pending.enrollment.account
-        || current.fingerprint != pending.enrollment.fingerprint
-        || current.predecessor != pending.enrollment.predecessor
-    {
-        return Err(cli_error("withdrawal status changed enrollment identity"));
-    }
-    pending.enrollment = current;
-    owner_matches(&pending, &device).map_err(cli_error)?;
-    if pending.enrollment.state == "cancelled" {
-        rdv_pending::delete(credential).map_err(cli_error)?;
-        return Err(cli_error(
-            "enrollment is already cancelled; this computer was not enrolled",
-        ));
-    }
-    rdv_pending::save(credential, &pending).map_err(cli_error)?;
-    let result: EnrollmentResult = possession(&http, &pending, &device, "withdraw", "cancel")
-        .map_err(cli_error)?
-        .value;
-    result.enrollment.validate().map_err(cli_error)?;
-    if result.enrollment.enrollment_id != pending.enrollment.enrollment_id
-        || result.enrollment.fingerprint != pending.enrollment.fingerprint
-        || result.enrollment.state != "cancelled"
-    {
-        return Err(cli_error(
-            "withdrawal did not return this enrollment as cancelled",
-        ));
-    }
-    rdv_pending::delete(credential).map_err(cli_error)?;
-    println!("Enrollment withdrawn; this computer was not enrolled.");
-    Ok(serde_json::json!({"state":"withdrawn"}))
+pub(crate) async fn daemon_withdraw(
+    context: &crate::secret_ops::Context,
+) -> Result<Value, CliError> {
+    let client = super::enrollment::client(context.secrets.clone(), &context.device_key_path)
+        .with_insecure_http(context.allow_insecure_enrollment);
+    client
+        .withdraw()
+        .await
+        .map_err(super::enrollment::cli_error)?;
+    crate::blocking::run_blocking("enrollment withdrawal confirmation", || {
+        println!("Enrollment withdrawn; this computer was not enrolled.");
+    })
+    .await
+    .map_err(cli_error)?;
+    Ok(json!({"state":"withdrawn"}))
 }
 
 #[cfg(test)]

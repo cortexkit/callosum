@@ -26,10 +26,10 @@
 // clippy reads as a module named after its parent. That is the shipped layout.
 #![allow(clippy::module_inception)]
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::source_scan::{strip_comments, test_only_mask};
+use crate::source_scan::strip_comments;
+use crate::test_includes::{not_compiled_cover, test_files};
 
 /// Names that exist only for tests: a test seam, or an item marked
 /// `#[allow(dead_code)]` so a production build stops warning about a test-only
@@ -72,9 +72,6 @@ const ALLOWED_UNUSED: &[(&str, &str)] = &[
 
 /// One shipped source file.
 struct Source {
-    /// The name the module tree refers to it by; an `include!` names its
-    /// target this way.
-    name: String,
     /// The path relative to the crate, for failure messages.
     path: String,
     text: String,
@@ -83,16 +80,14 @@ struct Source {
 impl Source {
     fn new(path: &str, text: &str) -> Self {
         Self {
-            name: file_name(path),
             path: path.to_owned(),
             text: text.to_owned(),
         }
     }
-}
 
-/// The file name a path ends in.
-fn file_name(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_owned()
+    fn as_input(&self) -> (&Path, &str) {
+        (Path::new(&self.path), &self.text)
+    }
 }
 
 /// Every `.rs` file under the crate's `src/` and `tests/`.
@@ -113,7 +108,6 @@ fn load_sources() -> Vec<Source> {
                     .to_string_lossy()
                     .replace('\\', "/");
                 out.push(Source {
-                    name: path.file_name().unwrap().to_string_lossy().into_owned(),
                     path: relative,
                     text: std::fs::read_to_string(&path).unwrap(),
                 });
@@ -147,155 +141,6 @@ fn uncovered_names(text: &str, cover: &[bool]) -> Vec<(usize, String)> {
         line_start += line.len() + 1;
     }
     uncovered
-}
-
-/// Every file that is test code from its first line: its own `#[cfg(test)]`
-/// items, and every `include!` inside one of them.
-///
-/// An included file's own `include!` sits inside no gate of its own, but the
-/// gate that covers the file covers those too, so each round rescans with the
-/// files found so far. `forwarder.rs` includes its test files from a
-/// `#[cfg(test)] mod tests`, and those files name the seams.
-fn test_files(sources: &[Source]) -> BTreeSet<String> {
-    let mut test_files = BTreeSet::new();
-    loop {
-        let mut discovered = test_files.clone();
-        for source in sources {
-            let (code, _) = strip_comments(&source.text);
-            let cover = production_cover(source, &test_files);
-            let text: String = code.iter().collect();
-            for (offset, _) in text.match_indices("include!(") {
-                // `cover` is true where the file is not production: its own
-                // gates, or the whole file when an included one.
-                let at = text[..offset].chars().count();
-                if !cover.get(at).copied().unwrap_or(false) {
-                    continue;
-                }
-                // `at` counts chars for the cover; slice by the byte offset.
-                if let Some(target) = include_target(&text[offset..]) {
-                    discovered.insert(file_name(&target));
-                }
-            }
-        }
-        if discovered == test_files {
-            return test_files;
-        }
-        test_files = discovered;
-    }
-}
-
-/// The string an `include!("...")` names, from `text` starting at the macro.
-fn include_target(text: &str) -> Option<String> {
-    let rest = text
-        .strip_prefix("include!(")?
-        .trim_start()
-        .strip_prefix('"')?;
-    Some(rest[..rest.find('"')?].to_owned())
-}
-
-/// The cover of `source` in the whole module tree: `true` where a production
-/// build does not compile the file's text.
-fn production_cover(source: &Source, test_files: &BTreeSet<String>) -> Vec<bool> {
-    if test_files.contains(&source.name) {
-        return vec![true; strip_comments(&source.text).0.len()];
-    }
-    let (code, in_literal) = strip_comments(&source.text);
-    not_compiled_cover(&code, &in_literal)
-}
-
-/// `true` where the text is not compiled into a production build. Two
-/// attributes do that: `#[cfg(test)]`, and any `#[cfg(... feature =
-/// "fault-hooks" ...)]`. The feature is off in every production build, so this
-/// guard reads the second as the first. `#[allow(dead_code)]` does not gate
-/// compilation, so an item marked with it stays in the scan: the mark is
-/// itself one of the names it looks for.
-fn not_compiled_cover(code: &[char], in_literal: &[bool]) -> Vec<bool> {
-    let mut cover = test_only_mask(code, in_literal);
-    // The shared skipper above only looks for `#[cfg(test)]`, so each combined
-    // attribute and the item it gates are covered here.
-    for start in every_complete_config_any(code) {
-        let item_start = after_attributes(code, start);
-        cover[start..item_end(code, item_start)].fill(true);
-    }
-    cover
-}
-
-/// Where every `#[cfg(...)]` attribute naming the `fault-hooks` feature
-/// starts.
-fn every_complete_config_any(code: &[char]) -> Vec<usize> {
-    let text: String = code.iter().collect();
-    let mut starts = Vec::new();
-    for (at, _) in text.match_indices("#[cfg") {
-        let attribute: String = text[at..].chars().take_while(|c| *c != ']').collect();
-        if attribute.contains("fault-hooks") {
-            starts.push(text[..at].chars().count());
-        }
-    }
-    starts
-}
-
-/// Where the item after a complete attribute chain begins: past every `#[...]`
-/// and the whitespace between them.
-fn after_attributes(code: &[char], mut at: usize) -> usize {
-    loop {
-        while code.get(at).is_some_and(|c| c.is_whitespace()) {
-            at += 1;
-        }
-        if code.get(at) != Some(&'#') || code.get(at + 1) != Some(&'[') {
-            return at;
-        }
-        at = closing_bracket(code, at + 1) + 1;
-    }
-}
-
-/// The index of the `]` matching the `[` at `open`.
-fn closing_bracket(code: &[char], open: usize) -> usize {
-    let mut depth = 0usize;
-    for (at, character) in code.iter().enumerate().skip(open) {
-        if *character == '[' {
-            depth += 1;
-        } else if *character == ']' {
-            depth -= 1;
-            if depth == 0 {
-                return at;
-            }
-        }
-    }
-    code.len() - 1
-}
-
-/// Where the item that starts at `at` ends: at the close of its first
-/// top-level `{ ... }` body, or at the `;` that ends a bodyless one.
-fn item_end(code: &[char], at: usize) -> usize {
-    let mut depth = 0i64;
-    for index in at..code.len() {
-        match code[index] {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            '{' if depth == 0 => return group_end(code, index),
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            ';' if depth == 0 => return index + 1,
-            _ => {}
-        }
-    }
-    code.len()
-}
-
-/// The index just past the `}` matching the `{` at `open`.
-fn group_end(code: &[char], open: usize) -> usize {
-    let mut depth = 0usize;
-    for (at, character) in code.iter().enumerate().skip(open) {
-        if *character == '{' {
-            depth += 1;
-        } else if *character == '}' {
-            depth -= 1;
-            if depth == 0 {
-                return at + 1;
-            }
-        }
-    }
-    code.len()
 }
 
 /// Whether the marker line at `index` is one of the named, reasoned exemptions
@@ -429,28 +274,39 @@ fn shipped_after() {
 /// carries no gate of its own, so read alone its seams look production.
 #[test]
 fn a_cfg_test_module_covers_the_files_it_includes() {
-    let sources = vec![
+    let sources = [
         Source::new(
-            "src/included_tests.rs",
+            "src/test_support/included_tests.rs",
+            "include!(\"../nested/included_tests.rs\");\n",
+        ),
+        Source::new(
+            "src/nested/included_tests.rs",
             "pub async fn start() {\n    scripted_daemon::start(\"x\");\n}\n",
         ),
+        Source::new("src/included_tests.rs", "fn shipped() {}\n"),
         Source::new(
             "src/including.rs",
             "\
-fn shipped() {}
+fn shipped() { let _ = \"Cancelling…\"; }
 #[cfg(test)]
 mod tests {
     mod included {
-        include!(\"included_tests.rs\");
+        include!(\"test_support/included_tests.rs\");
     }
 }
 ",
         ),
     ];
     assert_eq!(
-        test_files(&sources),
-        BTreeSet::from(["included_tests.rs".to_owned()]),
-        "the include under `#[cfg(test)]` must be found"
+        test_files(sources.iter().map(Source::as_input), not_compiled_cover),
+        [
+            "src/test_support/included_tests.rs",
+            "src/nested/included_tests.rs"
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect(),
+        "the gated includes must be found transitively without hiding a matching basename"
     );
 
     // The same shape with a shipped line after the test module: the gate ends
@@ -523,7 +379,7 @@ fn the_owner_ruling_exemption_is_narrow() {
 #[test]
 fn no_test_seam_reaches_a_production_build() {
     let sources = load_sources();
-    let test_files = test_files(&sources);
+    let test_files = test_files(sources.iter().map(Source::as_input), not_compiled_cover);
     let mut faults = Vec::new();
     for source in &sources {
         // Every file under `tests/` is a test target, which cargo compiles
@@ -532,11 +388,16 @@ fn no_test_seam_reaches_a_production_build() {
         if source.path.starts_with("tests/") {
             continue;
         }
-        let code = strip_comments(&source.text).0;
+        let (code, in_literal) = strip_comments(&source.text);
         let text: String = code.iter().collect();
         let raw_lines: Vec<&str> = source.text.split('\n').collect();
         let code_lines: Vec<&str> = text.split('\n').collect();
-        for (line, named) in uncovered_names(&text, &production_cover(source, &test_files)) {
+        let cover = if test_files.contains(Path::new(&source.path)) {
+            vec![true; code.len()]
+        } else {
+            not_compiled_cover(&code, &in_literal)
+        };
+        for (line, named) in uncovered_names(&text, &cover) {
             if is_allowed_unused(&source.path, &raw_lines, &code_lines, line - 1) {
                 continue;
             }

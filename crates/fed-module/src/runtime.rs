@@ -64,14 +64,13 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, exchange_hello_announcing, send_bye_bounded,
-        send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
-        CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionClosed, SessionDriver, SessionEvent, SessionHandle, SessionSendError,
-        FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
-        SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
+        effect_status_result_header, send_bye_bounded, send_hello_refusal_bye, ByeSendError,
+        CatalogCredit, CatalogCreditPool, CatalogCreditReacquirer, CloseReason, HelloParams,
+        NegotiatedSession, OutboundFrame, SessionClosed, SessionDriver, SessionEvent,
+        SessionHandle, SessionSendError, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1,
+        RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
-    transport::{initiate, respond, NoiseSession, HANDSHAKE_TIMEOUT},
+    transport::{respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
 use futures_util::{future::join_all, StreamExt};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -102,10 +101,6 @@ use crate::{
     profile_health::ProfileHealthGauge,
     rdv_relay::{RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole},
     reachability::{PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES},
-    recovery::{
-        pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
-        RecoveryContext, RecoveryPermit, RecoverySettlement, StatusQueryAnswer,
-    },
     reexport::{
         preflight_manifests, reexportable_for_peer, validate_class_a, CatalogCapViolation,
         CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,
@@ -122,6 +117,16 @@ use crate::{
     },
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
+
+#[cfg(test)]
+use cortexkit_fed_client::StatusQueryAnswer;
+use cortexkit_fed_client::{
+    pending_status_queries, reconcile_peer, LedgeredTerminalDisposition, PendingStatusQueries,
+    ReconcileResult, RecoveryAccounting, RecoveryPermit, RecoverySettlement, RecoveryWaiters,
+    EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+};
+
+type RecoveryContext = cortexkit_fed_client::RecoveryContext<PeerAdmission, RecoveryOwner>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteEndpoint {
@@ -144,7 +149,6 @@ use crate::store::LedgerAnswer;
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = crate::backoff::PEER_DIAL.initial;
 const DIAL_BACKOFF_CAP: Duration = crate::backoff::PEER_DIAL.cap;
-const RELAY_GRANT_BUDGET: Duration = Duration::from_secs(5);
 /// A provider generation gets five seconds to finish requests accepted before a
 /// catalog reclassification freezes it. Expiry requests cooperative force-cancel;
 /// activation still waits for observable quiescence rather than treating the
@@ -175,8 +179,6 @@ const AUDIT_MAX_BATCHES_PER_WAKE: usize = 8;
 const _: () = assert!(AUDIT_PRUNE_BATCH_ROWS > 0);
 const _: () = assert!(AUDIT_MAX_BATCHES_PER_WAKE > 0);
 
-pub(crate) const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
-pub(crate) const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
 const EFFECT_STATUS_RATE_BURST: f64 = 32.0;
 const STARTUP_BUFFER_OVERFLOW_BYE: &str = "fed_startup_buffer_overflow";
 const FORWARDER_OUTPUT_CHANNEL_CAPACITY: usize = 64;
@@ -1097,7 +1099,7 @@ type TestDormantDialAttempts = mpsc::UnboundedSender<oneshot::Sender<Option<RawC
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
     changed: Arc<Notify>,
-    origin_subscriptions: Arc<StdMutex<HashMap<u64, Arc<origin_subscriptions::OriginSession>>>>,
+    watches: Arc<StdMutex<HashMap<u64, Arc<cortexkit_fed_client::WatchSession>>>>,
     #[cfg(test)]
     after_snapshot: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -1651,6 +1653,7 @@ struct PeerLink {
     #[cfg(test)]
     fail_next_activation: AtomicBool,
     recovery_lock: Arc<Mutex<()>>,
+    recovery_poison: Arc<cortexkit_fed_client::RecoveryPoisonLatch>,
 }
 
 type RelayDialResult = Result<(tokio::task::Id, Option<RawConnection>), tokio::task::JoinError>;
@@ -1714,7 +1717,7 @@ struct SessionPreparation {
 
 type PreparationResult = Result<(tokio::task::Id, Option<PreparedSession>), tokio::task::JoinError>;
 
-const DIRECT_CANDIDATE_BUDGET: Duration = Duration::from_secs(2);
+use cortexkit_fed_client::dial::DIRECT_CANDIDATE_BUDGET;
 const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 /// Sent when the peer RUNTIME is going away, not when a session turns over.
@@ -1887,13 +1890,6 @@ struct OutboundTerminal {
     body_omitted: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LedgeredTerminalDisposition {
-    Recorded,
-    NotSent,
-    Ambiguous,
-}
-
 enum OutboundReply {
     Terminal(OutboundTerminal),
     Recovery(RecoverySettlement),
@@ -1906,6 +1902,38 @@ pub(crate) struct RecoveryOwner {
     peer_fp: String,
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+}
+
+impl RecoveryAccounting for PeerAdmission {
+    fn record_origin_terminal(&self, effect: &EffectRef, bytes: u64) {
+        Self::record_origin_terminal(self, effect, bytes);
+    }
+
+    fn release_origin_reservation(&self, effect: &EffectRef) {
+        Self::release_origin_reservation(self, effect);
+    }
+}
+
+impl RecoveryWaiters for RecoveryOwner {
+    fn matches_peer(&self, peer: &str) -> bool {
+        Self::matches_peer(self, peer)
+    }
+
+    fn effects(&self) -> Vec<EffectRef> {
+        Self::effects(self)
+    }
+
+    fn resolve_vacuous(&self, effect: &EffectRef) {
+        Self::resolve_vacuous(self, effect);
+    }
+
+    fn poison_epoch(&self, epoch: &str) {
+        Self::poison_epoch(self, epoch);
+    }
+
+    async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
+        Self::deliver(self, effect, settlement).await;
+    }
 }
 
 /// A session's subscription authority: the peer admission state, pinned to
@@ -2365,10 +2393,11 @@ pub(crate) use grant_publication::{GrantPublication, GrantPublisher};
 
 mod session_preparation;
 #[cfg(test)]
+use fed_core::{session::exchange_hello_announcing, transport::initiate};
+#[cfg(test)]
 use session_preparation::*;
 
 pub(crate) mod device_removed;
-mod origin_subscriptions;
 mod subscriptions;
 use subscriptions::*;
 
@@ -2425,7 +2454,6 @@ source_files!(
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
         "runtime/subscriptions.rs",
-        "runtime/origin_subscriptions.rs",
     ],
     tests: [
         "runtime/remote_pair/tests.rs",

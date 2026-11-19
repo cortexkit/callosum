@@ -420,6 +420,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-fed-client"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "blake3",
+ "fed-core",
+ "futures-util",
+ "hex",
+ "rand 0.9.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "cortexkit-lease"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -817,10 +838,12 @@ dependencies = [
  "serde_json",
  "sha2",
  "snow",
+ "subtle",
  "tokio",
  "tokio-tungstenite",
  "unicode-normalization",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -833,6 +856,7 @@ dependencies = [
  "bytes",
  "cortexkit-bus-client",
  "cortexkit-claustrum-client",
+ "cortexkit-fed-client",
  "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-role-agent-inbox",

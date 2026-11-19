@@ -1,0 +1,1385 @@
+use super::*;
+use fed_core::rdv::lower_pubkey_initiates;
+use fed_core::rdv::message::CandidateKind;
+use fed_core::time::now_ms as unix_now_ms;
+
+/// One consistent snapshot of the bearer and its account signing pin.
+pub struct ControlCredential {
+    /// The active device bearer.
+    pub device_token: String,
+    /// The signing key against which to verify the service's signed frames.
+    pub account_signing_key: AccountSigningKeyPin,
+}
+
+/// Synchronous credential source. The engine calls it on the blocking pool.
+pub trait ControlCredentials: Send + Sync + 'static {
+    /// Read the active bearer and its pin together. A login must not be able to
+    /// change one without changing the other in this snapshot.
+    fn credential(&self) -> Result<ControlCredential, ControlError>;
+
+    /// Read the current device bearer when watching for an interactive login.
+    fn current_token(&self) -> Result<String, ControlError> {
+        self.credential().map(|credential| credential.device_token)
+    }
+
+    /// Whether pending approval should defer connection attempts.
+    fn waiting_for_approval(&self) -> bool {
+        false
+    }
+}
+
+/// Connection health observed by the host. A connected socket must still
+/// receive and apply its signed snapshot before sequenced updates can proceed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlStatus {
+    /// The local enrollment is still pending.
+    WaitingForApproval,
+    /// Hello was sent and reconnect preparation finished.
+    Connected,
+    /// The control socket is not connected.
+    Unreachable,
+    /// The service or local credential repeatedly refused a connection.
+    Refused,
+    /// The pinned signing key did not match; the loop stopped.
+    AccountKeyMismatch,
+}
+
+/// Integration callbacks for a single control engine. The engine owns all
+/// sequencing and wire writes; callbacks receive parsed, authenticated events
+/// and must not write to the socket. Methods that use a synchronous store must
+/// invoke it on the blocking pool and await its result.
+#[async_trait]
+pub trait ControlHooks: Send + Sync {
+    /// Host-owned watch value containing the current advertisement.
+    type Candidates: CandidateAdvertisement;
+
+    /// Fence serving authority before a new connection attempt, returning a
+    /// host-specific generation to pass to `commit_reconnect`.
+    fn begin_reconnect(&self) -> u64 {
+        0
+    }
+
+    /// Durably prepare the host for the new snapshot before reporting Connected.
+    async fn commit_reconnect(&self, _generation: u64) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    /// Observe a connection health transition.
+    fn status(&self, _status: ControlStatus) {}
+
+    /// Observe whether the local credential is usable.
+    fn credential_error(&self, _invalid: bool) {}
+
+    /// Observe closure of the host candidate producer; its last value remains live.
+    fn candidate_producer_closed(&self) {}
+
+    /// Apply an authenticated registry update before any dependent write.
+    async fn apply_registry(
+        &self,
+        account_binding: Option<&str>,
+        local_key: PublicKey,
+        update: RegistryUpdate,
+    ) -> Result<(), ControlError>;
+
+    /// Publish a row already committed by the snapshot transaction to the host.
+    async fn snapshot_row_committed(&self, _row: &RegistryRow) {}
+
+    /// A locally configured peer name for diagnostics, if any.
+    fn peer_name(&self, _peer: PublicKey) -> &str {
+        "unconfigured"
+    }
+
+    /// React to this device's signed capability list, if serving.
+    fn self_capabilities(
+        &self,
+        _capabilities: &[String],
+        _config: &RendezvousConfig,
+        _bearer: &str,
+        _shutdown: &CancellationToken,
+    ) {
+    }
+
+    /// Persist or apply an authenticated notice. Return `true` to send a device
+    /// approval/removal/merge receipt; the notice mark must already be durable.
+    async fn notice(
+        &self,
+        _binding: Option<&str>,
+        _payload: SignedPayload,
+    ) -> Result<bool, ControlError> {
+        Ok(false)
+    }
+
+    /// Read pending device-joined acknowledgments in publication order.
+    async fn ack_outbox(&self) -> Result<Vec<String>, ControlError> {
+        Ok(Vec::new())
+    }
+
+    /// Decide whether this peer may exchange serving candidates now. `offer`
+    /// distinguishes a new inbound offer from an accept or deferred handoff.
+    async fn candidate_exchange_allowed(&self, _peer: PublicKey, _offer: bool) -> bool {
+        false
+    }
+
+    /// Whether a deferred candidate handoff has room in its destination queue.
+    fn live_candidates_send_ready(&self, _peer: PublicKey) -> bool {
+        false
+    }
+
+    /// Try to hand candidates to the serving runtime without blocking. `false`
+    /// retains the handoff for a later admission check and retry.
+    fn try_live_candidates(&self, _peer: PublicKey, _candidates: Vec<Candidate>) -> bool {
+        true
+    }
+
+    /// Recheck authority just before sending a queued relay open. A read error
+    /// must refuse. This step never grants permission to redeem the response.
+    async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError>;
+
+    /// Attach local receipt metadata before the grant waiter can observe it.
+    async fn capture_relay_attempt(
+        &self,
+        ticket: RelayGrantTicket,
+    ) -> Result<RelayGrantTicket, ControlError> {
+        Ok(ticket)
+    }
+
+    /// Handle the target side's unsolicited grant. The default drops it.
+    async fn unsolicited_grant(&self, _ticket: RelayGrantTicket) {}
+}
+
+/// Runs a single account control connection, reconnecting with backoff. A
+/// caller must not run another controller with the same device identity.
+pub struct ControlClient<'a, H> {
+    config: &'a RendezvousConfig,
+    identity: &'a dyn IdentityProvider,
+    signer: &'a dyn CloudSigner,
+    credentials: Arc<dyn ControlCredentials>,
+    host: &'a H,
+    shutdown: &'a CancellationToken,
+}
+
+impl<'a, H: ControlHooks> ControlClient<'a, H> {
+    /// Configure the account's control endpoint, local providers and integration hooks.
+    pub fn new(
+        config: &'a RendezvousConfig,
+        identity: &'a dyn IdentityProvider,
+        signer: &'a dyn CloudSigner,
+        credentials: Arc<dyn ControlCredentials>,
+        host: &'a H,
+        shutdown: &'a CancellationToken,
+    ) -> Self {
+        Self {
+            config,
+            identity,
+            signer,
+            credentials,
+            host,
+            shutdown,
+        }
+    }
+
+    /// Run until cancellation or a pinned account-key mismatch. Pass `None`
+    /// for candidates on a dial-only device; it will not publish addresses or
+    /// send candidate exchange requests. Cancel and await this future to let
+    /// in-progress registry commits finish before reopening the store. Dropping
+    /// it stops the socket but does not wait for a running store operation.
+    pub async fn run(
+        &self,
+        renewal: &Renewal,
+        relay_requests: &mut RelayControlReceiver,
+        candidates: Option<&mut watch::Receiver<H::Candidates>>,
+    ) {
+        let stop = self.shutdown.child_token();
+        let client = ControlClient {
+            shutdown: &stop,
+            credentials: Arc::clone(&self.credentials),
+            ..*self
+        };
+        let control = client.reconnect(renewal, relay_requests, candidates);
+        tokio::pin!(control);
+        tokio::select! {
+            () = &mut control => {},
+            () = renewal.run(&stop) => {
+                stop.cancel();
+                control.await;
+            }
+        }
+    }
+
+    async fn reconnect(
+        &self,
+        renewal: &Renewal,
+        relay_requests: &mut RelayControlReceiver,
+        mut candidates: Option<&mut watch::Receiver<H::Candidates>>,
+    ) {
+        {
+            let mut backoff = CONTROL_BACKOFF_INITIAL;
+            let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
+            loop {
+                if self.shutdown.is_cancelled() {
+                    return;
+                }
+                let credentials = Arc::clone(&self.credentials);
+                if matches!(
+                    blocking_control_unit(move || credentials.waiting_for_approval()).await,
+                    Ok(true)
+                ) {
+                    self.host.status(ControlStatus::WaitingForApproval);
+                    deterministic_refusal.reset();
+                    tokio::select! {
+                        () = sleep(ACK_OUTBOX_POLL_INTERVAL) => continue,
+                        () = self.shutdown.cancelled() => return,
+                    }
+                }
+                let mut healthy_since = None;
+                let outcome = self
+                    .run_session(
+                        relay_requests,
+                        candidates.as_deref_mut(),
+                        &mut healthy_since,
+                    )
+                    .await;
+                backoff = backoff_after_session(
+                    backoff,
+                    outcome.is_ok(),
+                    healthy_since.map_or(Duration::ZERO, |since| since.elapsed()),
+                );
+                match outcome {
+                    Ok(()) => {
+                        deterministic_refusal.reset();
+                        self.host.status(ControlStatus::Unreachable);
+                    }
+                    Err(ControlError::AccountKeyMismatch) => {
+                        tracing::error!(target: "rdv-control",
+                            "rendezvous account signing key mismatch; cloud state is locked out until interactive reset");
+                        self.host.status(ControlStatus::AccountKeyMismatch);
+                        return;
+                    }
+                    Err(ControlError::CredentialExpired) => {
+                        self.host.status(ControlStatus::Refused);
+                        if !resume_after_credential_expired(
+                            renewal,
+                            &self.credentials,
+                            self.shutdown,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {error}");
+                        if matches!(error, ControlError::LocalCredential(_)) {
+                            self.host.credential_error(true);
+                        }
+                        if deterministic_refusal.observe(&error) {
+                            self.host.status(ControlStatus::Refused);
+                            tracing::error!(target: "rdv-control",
+                                "rendezvous control plane is down after {} consecutive identical refusals: {error}",
+                                DETERMINISTIC_REFUSAL_THRESHOLD);
+                        } else {
+                            self.host.status(ControlStatus::Unreachable);
+                        }
+                    }
+                }
+                // Jitter spreads reconnects over 80–120% of the capped delay.
+                let wait = backoff.mul_f64(1.0 + (rand::random::<f64>() - 0.5) * 0.4);
+                backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
+                tokio::select! {
+                    () = sleep(wait) => {},
+                    () = self.shutdown.cancelled() => return,
+                }
+            }
+        }
+    }
+}
+
+impl<H: ControlHooks> ControlClient<'_, H> {
+    /// Connect and run one session without retrying or starting renewal.
+    pub async fn run_once(
+        &self,
+        relay_requests: &mut RelayControlReceiver,
+        candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
+    ) -> Result<(), ControlError> {
+        self.run_session(relay_requests, candidate_updates, &mut None)
+            .await
+    }
+
+    async fn run_session(
+        &self,
+        relay_requests: &mut RelayControlReceiver,
+        candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
+        healthy_since: &mut Option<Instant>,
+    ) -> Result<(), ControlError> {
+        let reconnect_generation = self.host.begin_reconnect();
+        let credentials = Arc::clone(&self.credentials);
+        let credential = blocking_control_unit(move || credentials.credential())
+            .await
+            .map_err(|error| ControlError::LocalCredential(error.to_string()))??;
+        // Dial even when the token's expiry is in the local past: the service
+        // judges expiry, and a 401 or 4003 device_token_expired enters renewal.
+        let claims = decode_device_token_claims(&credential.device_token)?;
+        let local_pubkey = self.identity.public_key();
+        if claims.x25519_pubkey_hex != local_pubkey.to_hex() {
+            self.host.credential_error(true);
+            return Err(ControlError::Protocol(
+                "device token is bound to a different X25519 public key".to_string(),
+            ));
+        }
+        self.host.credential_error(false);
+
+        let mut request = self
+            .config
+            .control_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| ControlError::Protocol(format!("bad rendezvous URL: {e}")))?;
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            format!("Bearer {}", credential.device_token)
+                .parse()
+                .map_err(|e| ControlError::Protocol(format!("bad Authorization header: {e}")))?,
+        );
+        request.headers_mut().insert(
+            SEC_WEBSOCKET_PROTOCOL,
+            RDV_SUBPROTOCOL.parse().map_err(|e| {
+                ControlError::Protocol(format!("bad websocket protocol header: {e}"))
+            })?,
+        );
+
+        let (mut ws, response) =
+            tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect_async(request))
+                .await
+                .map_err(|_| ControlError::Protocol("connect timeout".to_string()))?
+                .map_err(control_connect_error)?;
+        if !negotiated_rdv_subprotocol(response.headers().get(SEC_WEBSOCKET_PROTOCOL)) {
+            return Err(ControlError::Protocol(
+                "rendezvous server did not negotiate rdv-v1".to_string(),
+            ));
+        }
+
+        let challenge = tokio::time::timeout(CONTROL_CHALLENGE_TIMEOUT, async {
+            loop {
+                let first = ws
+                    .next()
+                    .await
+                    .ok_or_else(|| {
+                        ControlError::Protocol("websocket closed before hello challenge".into())
+                    })?
+                    .map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+                match first {
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    first => {
+                        let bytes = message_bytes(first)?;
+                        return match parse_server_message(&bytes).map_err(ControlError::Message)? {
+                            ServerMessage::HelloChallenge(challenge) => Ok(ChallengeBody {
+                                challenge_id: challenge.challenge_id,
+                                nonce: challenge.nonce,
+                                server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey,
+                                expires_at_ms: challenge.expires_at_ms,
+                            }),
+                            other => Err(ControlError::Protocol(format!(
+                                "expected hello_challenge, got {other:?}"
+                            ))),
+                        };
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| ControlError::Protocol("hello challenge timeout".to_string()))??;
+
+        run_authenticated_control_session(
+            &mut ws,
+            self,
+            &credential,
+            &claims,
+            challenge,
+            reconnect_generation,
+            relay_requests,
+            candidate_updates,
+            healthy_since,
+        )
+        .await
+    }
+}
+
+/// The backoff to wait with after a control session ends.
+///
+/// Only a session that stayed connected for at least `CONTROL_HEALTHY_SESSION`
+/// resets it, even on clean EOF: accepting and closing immediately is still a
+/// failure loop. Without a healthy-session reset, a connection lost after
+/// hours of healthy service waited as long as the last failure streak left
+/// the backoff, and on a long-running daemon that ratchets to the 60s cap and
+/// stays there, keeping this computer out of the directory (and unreachable by
+/// relay) for about a minute after every network blip.
+pub fn backoff_after_session(current: Duration, _ended_ok: bool, lasted: Duration) -> Duration {
+    if lasted >= CONTROL_HEALTHY_SESSION {
+        CONTROL_BACKOFF_INITIAL
+    } else {
+        current
+    }
+}
+
+pub async fn resume_after_credential_expired(
+    renewal: &Renewal,
+    credentials: &Arc<dyn ControlCredentials>,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> bool {
+    if shutdown.is_cancelled() {
+        return false;
+    }
+    let rejected_token = current_token(credentials, shutdown).await;
+    loop {
+        if current_token(credentials, shutdown)
+            .await
+            .is_some_and(|token| {
+                Some(&token) != rejected_token.as_ref()
+                    && decode_device_token_claims(&token).is_ok()
+            })
+        {
+            return true;
+        }
+        let outcome = tokio::select! {
+            () = shutdown.cancelled() => return false,
+            outcome = renewal.check(true) => outcome,
+        };
+        let deadline = match outcome {
+            CheckOutcome::Usable => return true,
+            CheckOutcome::RetryAt(deadline) => {
+                deadline.min(Instant::now() + ACK_OUTBOX_POLL_INTERVAL)
+            }
+            CheckOutcome::Terminal | CheckOutcome::Provider(_) => {
+                // Local expiry is diagnostic, not authorization. A daemon-owned replacement
+                // credential still has to authenticate with the service.
+                Instant::now() + ACK_OUTBOX_POLL_INTERVAL
+            }
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            () = sleep_until(deadline) => {},
+        }
+    }
+}
+
+async fn current_token(
+    credentials: &Arc<dyn ControlCredentials>,
+    shutdown: &CancellationToken,
+) -> Option<String> {
+    let credentials = Arc::clone(credentials);
+    tokio::select! {
+        () = shutdown.cancelled() => None,
+        result = blocking_control_unit(move || credentials.current_token()) => result.ok()?.ok(),
+    }
+}
+
+/// rdv-wire.md requires the upgrade to select exactly one subprotocol the
+/// client offered. This client offers only `rdv-v1`, so any other answer,
+/// including a list that merely contains it, is a server speaking something
+/// else.
+pub fn negotiated_rdv_subprotocol(
+    header: Option<&tokio_tungstenite::tungstenite::http::HeaderValue>,
+) -> bool {
+    header.is_some_and(|value| value.as_bytes() == RDV_SUBPROTOCOL.as_bytes())
+}
+
+pub struct ControlSocketLiveness {
+    last_ping_at: Instant,
+    last_pong_at: Instant,
+}
+
+impl Default for ControlSocketLiveness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlSocketLiveness {
+    pub fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            last_ping_at: now,
+            last_pong_at: now,
+        }
+    }
+
+    fn record_pong(&mut self) {
+        self.last_pong_at = Instant::now();
+    }
+
+    // Returns whether this scheduler tick must send a Ping. A Pong only updates
+    // `last_pong_at`; it is never awaited, so a swallowed response cannot stall
+    // the session loop.
+    fn ping_due(&mut self) -> Result<bool, ControlError> {
+        let now = Instant::now();
+        if self.last_pong_at < self.last_ping_at
+            && now.duration_since(self.last_ping_at) >= CONTROL_PONG_STALENESS
+        {
+            return Err(ControlError::ControlPongStale);
+        }
+        if now.duration_since(self.last_ping_at) >= CONTROL_PING_INTERVAL {
+            self.last_ping_at = now;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_authenticated_control_session<W, E, H: ControlHooks>(
+    ws: &mut W,
+    client: &ControlClient<'_, H>,
+    credential: &ControlCredential,
+    claims: &DeviceTokenClaims,
+    challenge: ChallengeBody,
+    reconnect_generation: u64,
+    relay_requests: &mut RelayControlReceiver,
+    mut candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
+    healthy_since: &mut Option<Instant>,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
+    W::Error: fmt::Display,
+    E: fmt::Display,
+{
+    let result = async {
+        let local_pubkey = client.identity.public_key();
+        let mut state = SessionState::new();
+        let context = HelloPopContext::new(
+            client.identity,
+            claims.account_id.clone(),
+            claims.token_id.clone(),
+            claims.token_version.clone(),
+            &challenge,
+        );
+        let proof = prove_hello_context(client.identity, client.signer, &context)
+            .map_err(ControlError::Message)?;
+        let hello = ClientMessage::Hello(Hello {
+            seq: state.next_seq()?,
+            challenge_id: challenge.challenge_id,
+            ed25519_sig_hex: proof.ed25519_sig_hex,
+            x25519_proof_hex: proof.x25519_proof_hex,
+        });
+        send_client_message(ws, &hello).await?;
+        let advertised = if let Some(updates) = candidate_updates.as_deref_mut() {
+            let initial_candidates = updates.borrow_and_update().clone();
+            send_candidate_update(ws, &mut state, &initial_candidates).await?
+        } else { 0 };
+        let mut next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
+        // The reconnect-generation guard is installed before handshaking. Its roster
+        // resync mark must be durable before the loop accepts freshness or reports Connected.
+        client.host.commit_reconnect(reconnect_generation).await?;
+        client.host.status(ControlStatus::Connected);
+        *healthy_since = Some(Instant::now());
+        // The count is what this node SENT, returned by send_candidate_update.
+        // `state.local_candidates` is NOT that: it is the service's mirror of us,
+        // assigned only from the registry row matching our own key, which arrives
+        // later in the message loop. Reading it here printed 0 unconditionally on
+        // every connect regardless of what was advertised — a mislabelled read that
+        // agreed with a real defect while being unable to observe it.
+        tracing::info!(target: "rdv-control",
+            "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
+            claims.account_id,
+            advertised
+        );
+
+        let mut pending_relay = PendingRelayGrants::new();
+        let mut ack_outbox_poll = tokio::time::interval(ACK_OUTBOX_POLL_INTERVAL);
+        // Tokio intervals fire once immediately; drop the ACK tick so polling waits
+        // for reconnect setup and the first verified snapshot.
+        ack_outbox_poll.tick().await;
+        let mut heartbeat_tick = tokio::time::interval(CONTROL_PONG_STALENESS);
+        heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The first probe is due after the full ping interval, not immediately
+        // after authentication.
+        heartbeat_tick.tick().await;
+        let mut liveness = ControlSocketLiveness::new();
+        let mut candidate_retry = tokio::time::interval(Duration::from_secs(1));
+        candidate_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The advertiser closes its channel only by dying. Reconnecting cannot
+        // revive it, and ending the session would also stop tombstones and
+        // signaling, so the session keeps running and goes on republishing the
+        // last advertisement it received.
+        let serving = candidate_updates.is_some();
+        let mut candidate_producer_open = serving;
+        loop {
+            tokio::select! {
+                () = client.shutdown.cancelled() => return Ok(()),
+                _ = candidate_retry.tick(), if !state.pending_candidates.is_empty() => {
+                    retry_pending_candidates(ws, client.host, &mut state).await?;
+                }
+                changed = async { candidate_updates.as_deref_mut().expect("candidate producer present").changed().await }, if candidate_producer_open => {
+                    if changed.is_err() {
+                        candidate_producer_open = false;
+                        tracing::error!(target: "rdv-control",
+                            "local candidate advertiser stopped; keeping the last advertisement until the daemon restarts"
+                        );
+                        client.host.candidate_producer_closed();
+                        continue;
+                    }
+                    let candidates = candidate_updates.as_deref_mut().expect("candidate producer present").borrow_and_update().clone();
+                    let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
+                    next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
+                    tracing::info!(target: "rdv-control",
+                        "local address change detected; re-advertised {} candidate(s)",
+                        advertised
+                    );
+                }
+                // Re-send the last settled advertisement so a stable address set
+                // cannot expire out of discovery while this socket stays up, and
+                // sooner when the service asked for a retry after a transient
+                // refusal.
+                _ = sleep_until(
+                    state
+                        .candidate_republish_at
+                        .map_or(next_candidate_keepalive, |at| at.min(next_candidate_keepalive)),
+                ) , if serving => {
+                    let candidates = candidate_updates.as_deref().expect("candidate producer present").borrow().clone();
+                    let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
+                    next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
+                    tracing::debug!(target: "rdv-control",
+                        "candidate advertisement keepalive; re-advertised {} candidate(s)",
+                        advertised
+                    );
+                }
+                _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() => {
+                    pending_relay.prune_expired();
+                    drain_ack_outbox(ws, client.host, &mut state).await?;
+                }
+                _ = sleep_until(state.earliest_requested_deadline().unwrap_or_else(Instant::now)),
+                    if state.earliest_requested_deadline().is_some() => {
+                    state.expire_requested_into_retries(local_pubkey);
+                }
+                _ = sleep_until(state.retry_not_before.unwrap_or_else(Instant::now)),
+                    if state.retry_not_before.is_some() && !state.connect_retries.is_empty() => {
+                    send_next_connect_retry(ws, local_pubkey, &mut state).await?;
+                }
+                _ = heartbeat_tick.tick() => {
+                    // Read only already-buffered frames, with a fixed budget so
+                    // continuous input cannot starve heartbeat adjudication.
+                    for _ in 0..32 {
+                        let Some(message) = ws.next().now_or_never() else { break; };
+                        let context = ControlSessionContext { client, credential, claims, serving };
+                        if !process_control_message(ws, context, &mut state, &mut pending_relay, &mut liveness, message).await? {
+                            return Ok(());
+                        }
+                    }
+                    if liveness.ping_due()? {
+                        write_control_message(ws, Message::Ping(Vec::new().into())).await?;
+                    }
+                }
+                message = ws.next() => {
+                    let context = ControlSessionContext { client, credential, claims, serving };
+                    if !process_control_message(ws, context, &mut state, &mut pending_relay, &mut liveness, message).await? {
+                        break;
+                    }
+                }
+                queued = relay_requests.recv_request() => {
+                    let Some(queued) = queued else { return Err(ControlError::Protocol("relay request producer closed".into())); };
+                    let request = queued.request;
+                    if !request.response.is_closed() {
+                        if !lower_pubkey_initiates(local_pubkey, request.peer) {
+                            let _ = request.response.send(Err(RelayControlError::AdmissionRefused));
+                            continue;
+                        }
+                        if let Some(admission) = queued.admission {
+                            if !admission.await {
+                                let _ = request.response.send(Err(RelayControlError::AdmissionRefused));
+                                continue;
+                            }
+                        }
+                        if let Err(error) = client.host.before_relay_open(request.peer).await {
+                            let _ = request.response.send(Err(error));
+                            continue;
+                        }
+                        send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    // Once the authenticated loop has ended, the socket cannot carry authority
+    // updates. Clear Connected before the caller enters reconnect backoff.
+    client.host.status(ControlStatus::Unreachable);
+    result
+}
+
+pub async fn process_control_message<W, E, H: ControlHooks>(
+    ws: &mut W,
+    context: ControlSessionContext<'_, '_, H>,
+    state: &mut SessionState,
+    pending_relay: &mut PendingRelayGrants,
+    liveness: &mut ControlSocketLiveness,
+    message: Option<Result<Message, E>>,
+) -> Result<bool, ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+    E: fmt::Display,
+{
+    let Some(message) = message else {
+        return Ok(false);
+    };
+    let message = message.map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+    if let Message::Close(Some(frame)) = &message {
+        if frame.code == CloseCode::from(4008) {
+            tracing::warn!(target: "rdv-control",
+                "rendezvous control closed with 4008; retaining ACK outbox rows and reconnecting with backoff"
+            );
+            return Err(ControlError::Protocol(
+                "rendezvous control closed with 4008".into(),
+            ));
+        }
+        if frame.code == CloseCode::from(4002) {
+            // A short superseded session must retain its failure backoff.
+            // Log the device-key collision separately from network failures.
+            //
+            // Logged specifically because the generic text is
+            // "websocket closed", which reads as a network fault. The
+            // The rendezvous service evicts on 4002 only when another connection
+            // completes hello with THIS device key, so the cause is
+            // always a second holder of the key, never the network.
+            tracing::warn!(target: "rdv-control",
+                "rendezvous evicted this control session (4002 superseded): another \
+                 connection authenticated with this device key. Two clients sharing one \
+                 enrolled key will evict each other indefinitely. Reconnecting with backoff."
+            );
+        }
+    }
+    let bytes = match message {
+        Message::Ping(_) => return Ok(true),
+        Message::Pong(_) => {
+            liveness.record_pong();
+            return Ok(true);
+        }
+        message => message_bytes(message)?,
+    };
+    let server = match parse_server_message(&bytes) {
+        Ok(server) => server,
+        // The service answers a text `ping` with a text `pong` at the
+        // WebSocket layer, outside its dispatcher, so the reply carries no
+        // server_seq and can arrive at any moment, even before the barrier.
+        // It is not a control message: it never reaches the cursor.
+        Err(_) if is_unsequenced_pong(&bytes) => return Ok(true),
+        Err(error) => return Err(ControlError::Message(error)),
+    };
+    handle_server_message(ws, context, state, pending_relay, server, &bytes).await?;
+    Ok(true)
+}
+
+pub struct ControlSessionContext<'a, 'config, H> {
+    pub client: &'a ControlClient<'config, H>,
+    pub credential: &'a ControlCredential,
+    pub claims: &'a DeviceTokenClaims,
+    pub serving: bool,
+}
+
+impl<H: ControlHooks> ControlSessionContext<'_, '_, H> {
+    fn local_key(&self) -> PublicKey {
+        self.client.identity.public_key()
+    }
+}
+
+pub async fn handle_server_message<W, H: ControlHooks>(
+    ws: &mut W,
+    context: ControlSessionContext<'_, '_, H>,
+    state: &mut SessionState,
+    pending_relay: &mut PendingRelayGrants,
+    server: ServerMessage,
+    bytes: &[u8],
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    match server {
+        ServerMessage::Signed(raw) => {
+            let Some(authenticated) = authenticate_signed_payload(
+                &context.credential.account_signing_key,
+                state,
+                raw,
+                bytes,
+                parse_control_signed_payload,
+            )?
+            else {
+                return Ok(());
+            };
+            let AuthenticatedSignedPayload {
+                payload,
+                dropped_registry_rows,
+                is_snapshot,
+            } = authenticated;
+            log_dropped_registry_rows(&dropped_registry_rows, context.local_key());
+            state.dropped_snapshot_peers = dropped_registry_rows
+                .iter()
+                .filter_map(|row| PublicKey::from_hex(&row.x25519_pubkey_hex).ok())
+                .collect();
+            // The credential and claims are fixed for the whole session, so the
+            // binding is hashed once, on the first authenticated frame.
+            if state.qr_binding.is_none() {
+                state.qr_binding = Some(registry::qr_binding_for_account(
+                    context.credential,
+                    &context.claims.account_id,
+                ));
+            }
+            let local_pubkey = context.local_key();
+            let self_row_capabilities = match &payload {
+                SignedPayload::RegistrySnapshot(snapshot) => {
+                    registry_self_row_capabilities(&snapshot.devices, local_pubkey)
+                }
+                _ => None,
+            };
+            handle_signed_payload(
+                ws,
+                context.client.host,
+                local_pubkey,
+                context.serving,
+                state,
+                payload,
+            )
+            .await?;
+            if let Some(capabilities) = self_row_capabilities.filter(|_| context.serving) {
+                // The signed row shows the service's current capabilities,
+                // which may differ from what the host requested.
+                tracing::info!(target: "rdv-control",
+                    "rendezvous lists this device's capabilities: {capabilities:?}"
+                );
+                if !state.capability_update_checked {
+                    state.capability_update_checked = true;
+                    context.client.host.self_capabilities(
+                        &capabilities,
+                        context.client.config,
+                        &context.credential.device_token,
+                        context.client.shutdown,
+                    );
+                }
+            }
+            if is_snapshot {
+                drain_ack_outbox(ws, context.client.host, state).await?;
+            }
+        }
+        ServerMessage::Refusal(refusal) => {
+            match state.observe_server_frame(
+                Some(decimal_u64(
+                    "refusal server_seq",
+                    refusal.server_seq.as_str(),
+                )?),
+                false,
+                bytes,
+            ) {
+                CursorAction::Process => {}
+                CursorAction::Drop => return Ok(()),
+                CursorAction::Close => return Err(ControlError::SequenceViolation),
+            }
+            if pending_relay.refusal(&refusal) {
+                // Relay-open refusals retain their existing one-shot completion path.
+            } else if refusal.of_type == "connect_request" {
+                let of_seq = match decimal_u64("refusal of_seq", refusal.of_seq.as_str()) {
+                    Ok(of_seq) => of_seq,
+                    Err(error) => {
+                        tracing::warn!(target: "rdv-control",
+                            "rendezvous returned an invalid connect_request refusal sequence: {error}"
+                        );
+                        return Ok(());
+                    }
+                };
+                let Some(peer) = state.clear_requested_seq(of_seq) else {
+                    tracing::debug!(target: "rdv-control", "ignoring stale connect_request refusal for cleared seq {of_seq}");
+                    return Ok(());
+                };
+                if refusal.code == "rate_limited" {
+                    let retry_after = refusal
+                        .retry_after_ms
+                        .as_ref()
+                        .and_then(|value| value.parse_u64().ok())
+                        .map(Duration::from_millis)
+                        .unwrap_or(CONNECT_RETRY_PACE)
+                        .max(CONNECT_RETRY_PACE);
+                    let now = Instant::now();
+                    let due = now
+                        .checked_add(retry_after)
+                        .or_else(|| now.checked_add(CONNECT_RETRY_PACE))
+                        .unwrap_or(now);
+                    state.enqueue_connect_retry(peer, due, false);
+                } else {
+                    tracing::warn!(target: "rdv-control",
+                        "rendezvous refused connect_request seq {} with {}: {}",
+                        refusal.of_seq.as_str(),
+                        refusal.code,
+                        refusal.message
+                    );
+                }
+            } else if refusal.of_type == "candidate_update" {
+                if !candidate_update_refusal_is_transient(&refusal.code) {
+                    // The rendezvous refuses a candidate_update only with
+                    // `bad_request` (rdv-wire.md section 8.1): the same
+                    // advertisement would be refused again, so the session
+                    // restarts, and repeated refusals mark the rendezvous
+                    // health state `refused`.
+                    return Err(ControlError::CandidateUpdateRefused(format!(
+                        "{}: {}",
+                        refusal.code, refusal.message
+                    )));
+                }
+                let retry_after = refusal
+                    .retry_after_ms
+                    .as_ref()
+                    .and_then(|value| value.parse_u64().ok())
+                    .map(Duration::from_millis)
+                    .unwrap_or(CANDIDATE_UPDATE_RETRY_DEFAULT)
+                    .max(CANDIDATE_UPDATE_RETRY_FLOOR);
+                tracing::warn!(target: "rdv-control",
+                    "rendezvous refused candidate_update seq {} with {}: {}; resending in {:?}",
+                    refusal.of_seq.as_str(),
+                    refusal.code,
+                    refusal.message,
+                    retry_after
+                );
+                let now = Instant::now();
+                state.candidate_republish_at = Some(now.checked_add(retry_after).unwrap_or(now));
+            } else {
+                tracing::warn!(target: "rdv-control",
+                    "rendezvous refused {} seq {} with {}: {}",
+                    refusal.of_type,
+                    refusal.of_seq.as_str(),
+                    refusal.code,
+                    refusal.message
+                );
+            }
+        }
+        ServerMessage::RelayGrant(grant) => {
+            match state.observe_server_frame(
+                Some(decimal_u64(
+                    "relay_grant server_seq",
+                    grant.server_seq.as_str(),
+                )?),
+                false,
+                bytes,
+            ) {
+                CursorAction::Process => {}
+                CursorAction::Drop => return Ok(()),
+                CursorAction::Close => return Err(ControlError::SequenceViolation),
+            }
+            let of_seq = grant.of_seq.clone();
+            let ticket = RelayGrantTicket::received_now(
+                context.claims.account_id.clone(),
+                context.client.config.relay_base_url.clone(),
+                context.client.config.allow_insecure_relay,
+                grant,
+            );
+            let host = context.client.host;
+            let unsolicited =
+                route_relay_grant_with(pending_relay, ticket, of_seq.as_deref(), |ticket| {
+                    host.capture_relay_attempt(ticket)
+                })
+                .await?;
+            if let Some(ticket) = unsolicited {
+                host.unsolicited_grant(ticket).await;
+            }
+        }
+        ServerMessage::RelayChallenge(_) | ServerMessage::RelayReady(_) => {
+            return Err(ControlError::Protocol(
+                "relay messages are only valid on the relay data websocket".to_string(),
+            ));
+        }
+        ServerMessage::HelloChallenge(_) => {
+            return Err(ControlError::Protocol(
+                "unexpected hello_challenge after hello".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+pub fn registry_self_row_capabilities(
+    rows: &[RegistryRow],
+    local_pubkey: PublicKey,
+) -> Option<Vec<String>> {
+    rows.iter().find_map(|row| {
+        (PublicKey::from_hex(&row.x25519_pubkey_hex).ok() == Some(local_pubkey))
+            .then(|| row.capabilities.clone())
+    })
+}
+
+pub async fn handle_signed_payload<W, H: ControlHooks>(
+    ws: &mut W,
+    host: &H,
+    local_key: PublicKey,
+    serving: bool,
+    state: &mut SessionState,
+    payload: SignedPayload,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    match payload {
+        notice @ (SignedPayload::DeviceApprovalPending(_)
+        | SignedPayload::DeviceApprovalResolved(_)
+        | SignedPayload::DeviceRemovalPending(_)
+        | SignedPayload::DeviceRemovalResolved(_)
+        | SignedPayload::DeviceMergePending(_)
+        | SignedPayload::DeviceMergeResolved(_)) => {
+            let binding = state.qr_binding.clone();
+            write_notice_ack(ws, state, notice, |notice| async move {
+                host.notice(binding.as_deref(), notice).await
+            })
+            .await?;
+        }
+        SignedPayload::RegistrySnapshot(snapshot) => {
+            let server_seq =
+                decimal_u64("registry_snapshot server_seq", snapshot.server_seq.as_str())?;
+            let retained = std::mem::take(&mut state.dropped_snapshot_peers);
+            host.apply_registry(
+                state.qr_binding.as_deref(),
+                local_key,
+                RegistryUpdate::verified(RegistryUpdateView::Snapshot {
+                    server_seq,
+                    rows: snapshot.devices.clone(),
+                    retained,
+                }),
+            )
+            .await?;
+            let authoritative_peers = snapshot
+                .devices
+                .iter()
+                .filter_map(|row| PublicKey::from_hex(&row.x25519_pubkey_hex).ok())
+                .filter(|peer| *peer != local_key)
+                .collect::<HashSet<_>>();
+            state.replace_authoritative_peers(authoritative_peers);
+            state.saw_self_row = false;
+            let row_count = snapshot.devices.len();
+            for row in snapshot.devices {
+                apply_registry_row(
+                    ws,
+                    host,
+                    local_key,
+                    serving,
+                    state,
+                    row,
+                    RegistryRowPersistence::SnapshotCommitted,
+                )
+                .await?;
+            }
+            if !state.saw_self_row {
+                // The barrier snapshot is authoritative and carries every live
+                // device, so this device's absence from it means the service is
+                // not holding a row for us at all. Nothing downstream fails:
+                // `local_candidates` simply stays empty and every ConnectAccept
+                // offers the peer no address, which presents to the far end as a
+                // peer that cannot be dialled rather than as an error here.
+                tracing::warn!(target: "rdv-control",
+                    "registry snapshot carried {row_count} row(s) and none was this device; \
+                     the rendezvous service is holding no row for us, so peers will be \
+                     offered no address to dial"
+                );
+            }
+        }
+        SignedPayload::RegistryDelta(delta) => {
+            let server_seq = decimal_u64("registry_delta server_seq", delta.server_seq.as_str())?;
+            let removed = matches!(delta.change, fed_core::rdv::RegistryChange::Removed);
+            let peer = PublicKey::from_hex(&delta.device.x25519_pubkey_hex).map_err(|error| {
+                ControlError::Protocol(format!("registry row has invalid public key: {error}"))
+            })?;
+            if peer != local_key {
+                state.set_authoritative_peer(
+                    peer,
+                    !matches!(delta.change, fed_core::rdv::RegistryChange::Removed),
+                );
+                if matches!(
+                    delta.change,
+                    fed_core::rdv::RegistryChange::Added
+                        | fed_core::rdv::RegistryChange::Updated
+                        | fed_core::rdv::RegistryChange::Online
+                ) {
+                    // The peer is back or changed, so a request it ignored
+                    // earlier may now be answered: ask again without waiting.
+                    state.forget_unanswered_requests(peer);
+                }
+            }
+            host.apply_registry(
+                state.qr_binding.as_deref(),
+                local_key,
+                RegistryUpdate::verified(RegistryUpdateView::Delta {
+                    server_seq,
+                    change: delta.change,
+                    row: delta.device.clone(),
+                }),
+            )
+            .await?;
+            apply_registry_row(
+                ws,
+                host,
+                local_key,
+                serving,
+                state,
+                delta.device,
+                if removed {
+                    RegistryRowPersistence::Withdrawn
+                } else {
+                    RegistryRowPersistence::PerRow
+                },
+            )
+            .await?;
+        }
+        SignedPayload::ConnectOffer(offer) => {
+            let pubkey = PublicKey::from_hex(&offer.from).map_err(|e| {
+                ControlError::Protocol(format!("connect_offer.from is not a public key: {e}"))
+            })?;
+            if !serving || !host.candidate_exchange_allowed(pubkey, true).await {
+                return Ok(());
+            }
+            queue_pending_candidates(state, pubkey, offer.candidates, Some(offer.offer_nonce))?;
+            flush_pending_candidates(ws, host, state, pubkey).await?;
+        }
+        SignedPayload::ConnectAccepted(accepted) => {
+            let pubkey = PublicKey::from_hex(&accepted.from).map_err(|e| {
+                ControlError::Protocol(format!("connect_accepted.from is not a public key: {e}"))
+            })?;
+            let answers_outstanding_request = state
+                .requested
+                .get(&pubkey)
+                .is_some_and(|requested| requested.offer_nonce == accepted.offer_nonce);
+            if !answers_outstanding_request {
+                // An accept answers one connect_request by its offer nonce. One
+                // for a request this session no longer holds (superseded,
+                // expired, or from an earlier session) carries an older
+                // candidate set than the peer's current one, so it is dropped.
+                tracing::debug!(target: "rdv-control",
+                    "dropping connect_accepted from {} that answers no outstanding connect_request",
+                    pubkey.fingerprint()
+                );
+                return Ok(());
+            }
+            let allowed = serving && host.candidate_exchange_allowed(pubkey, false).await;
+            if !allowed {
+                // Pairing approval can expire while a connect_request is in
+                // flight. Drop the accepted candidates and clear this peer's
+                // outstanding request and queued connect_request retries.
+                state.drop_connect_peer(pubkey);
+                return Ok(());
+            }
+            state.forget_unanswered_requests(pubkey);
+            queue_pending_candidates(state, pubkey, accepted.candidates, None)?;
+            flush_pending_candidates(ws, host, state, pubkey).await?;
+        }
+        notice @ (SignedPayload::DeviceJoined(_)
+        | SignedPayload::DeviceJoinedReceipt(_)
+        | SignedPayload::EpochPush(_)) => {
+            host.notice(state.qr_binding.as_deref(), notice).await?;
+        }
+        SignedPayload::Tombstone(tombstone) => {
+            let record = LocalTombstoneRecord {
+                x25519_pubkey_hex: tombstone.x25519_pubkey_hex.clone(),
+                enrollment_id: tombstone.enrollment_id,
+                generation: tombstone.generation.clone(),
+                supersession_generation: tombstone.supersession_generation.clone(),
+                issued_at_ms: tombstone.issued_at_ms,
+            };
+            // A tombstone the store refused permanently (a different record
+            // already stored for this key and generation, or a malformed one)
+            // is still acknowledged: its refusal stays in force, and an
+            // unacknowledged record would be redelivered and refused again on
+            // every reconnect, wedging the control session. Only a storage
+            // failure that a retry may fix withholds the acknowledgement.
+            host.apply_registry(
+                state.qr_binding.as_deref(),
+                local_key,
+                RegistryUpdate::verified(RegistryUpdateView::Tombstone(record)),
+            )
+            .await?;
+            if let Ok(peer) = PublicKey::from_hex(&tombstone.x25519_pubkey_hex) {
+                state.set_authoritative_peer(peer, false);
+            }
+            let ack = ClientMessage::TombstoneAck(TombstoneAck {
+                seq: state.next_seq()?,
+                x25519_pubkey_hex: tombstone.x25519_pubkey_hex,
+                generation: tombstone.generation,
+            });
+            send_client_message(ws, &ack).await?;
+        }
+        SignedPayload::ResyncRequired(_) => {
+            // `resync_required` carries server_seq, and the cursor refuses any
+            // such frame before the session's barrier snapshot, so that snapshot
+            // has already been applied here. It is the resync the service asks
+            // for (rdv-wire.md section 4): peers absent from it were withdrawn
+            // when it was applied. Reconnecting would only fetch the same
+            // snapshot again.
+            tracing::info!(target: "rdv-control",
+                "rendezvous sent resync_required; the barrier snapshot already applied in this session is the resync"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The service expires a candidate 24h after it was observed, so a registry row
+/// whose device has not been seen for longer than that is guaranteed to carry no
+/// candidates whatever the device is doing. Past this age an empty candidate list
+/// reports absence rather than reachability, which is the only local signal that
+/// separates a departed device from a quiet one.
+const REGISTRY_ROW_STALE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether a registry row belongs to a peer that only ever dials outward.
+///
+/// The relay candidate is minted by the rendezvous service itself, so a row
+/// carrying nothing else means the device contributed no addresses — there is
+/// no publication that could have expired, and the row is COMPLETE rather than
+/// degraded. The phone client is exactly this by design: a mobile address changes
+/// with every network, is unreachable outside its NAT, and is absent on
+/// cellular, so publishing one would store a value stale within hours and
+/// actionable by nobody.
+///
+/// A property of the row rather than a list of devices, so it needs no
+/// configuration and cannot drift out of date.
+pub fn is_dial_only_row(candidates: &[Candidate]) -> bool {
+    matches!(candidates, [only] if only.kind == CandidateKind::Relay)
+}
+
+#[derive(Clone, Copy)]
+enum RegistryRowPersistence {
+    PerRow,
+    SnapshotCommitted,
+    Withdrawn,
+}
+
+async fn apply_registry_row<W, H: ControlHooks>(
+    ws: &mut W,
+    host: &H,
+    local_key: PublicKey,
+    serving: bool,
+    state: &mut SessionState,
+    row: RegistryRow,
+    persistence: RegistryRowPersistence,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    let pubkey = PublicKey::from_hex(&row.x25519_pubkey_hex)
+        .map_err(|e| ControlError::Protocol(format!("registry row has invalid public key: {e}")))?;
+    if pubkey == local_key {
+        // The server-stamped self row supplies the addresses carried in accepts.
+        let kinds = row
+            .candidates
+            .iter()
+            .map(|candidate| match candidate.kind {
+                CandidateKind::Lan => "lan",
+                CandidateKind::Public => "public",
+                CandidateKind::Relay => "relay",
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::info!(target: "rdv-control",
+            "rendezvous mirror of this device: {} candidate(s) [{}]",
+            row.candidates.len(),
+            if kinds.is_empty() { "none" } else { &kinds }
+        );
+        state.local_candidates = row.candidates;
+        state.saw_self_row = true;
+        // The sequenced echo of the in-flight update. Any content clears the
+        // marker: the new mirror holds fresh stamps, so queued accepts can go
+        // out from it. Snapshots never clear it; at startup the snapshot still
+        // carries the pre-update row, and only the later delta is the echo.
+        if matches!(persistence, RegistryRowPersistence::PerRow)
+            && state.self_row_in_flight_since.take().is_some()
+        {
+            retry_pending_candidates(ws, host, state).await?;
+        }
+        return Ok(());
+    }
+    let peer_name = host.peer_name(pubkey);
+    // An old, empty row cannot tell a dialer how to reach this device. The
+    // single service-minted relay marker is expected for a dial-only device.
+    let last_seen = row.last_seen_ms.as_str().parse::<u64>().ok();
+    let now_ms = unix_now_ms();
+    let dial_only = is_dial_only_row(&row.candidates);
+    let stale_hours = last_seen
+        .filter(|_| !dial_only)
+        .filter(|seen| now_ms.saturating_sub(*seen) > REGISTRY_ROW_STALE_AFTER_MS)
+        .map(|seen| now_ms.saturating_sub(seen) / (60 * 60 * 1000));
+    match stale_hours {
+        Some(hours) if row.candidates.is_empty() => tracing::warn!(target: "rdv-control",
+            "rendezvous peer {peer_name} ({}…, fp {}…) has no candidates and has not been \
+             seen for {hours}h; past the {}h candidate lifetime this row cannot become \
+             dialable on its own, so the device may have enrolled into another account \
+             — which this account cannot observe",
+            &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
+            &pubkey.fingerprint()[..8],
+            REGISTRY_ROW_STALE_AFTER_MS / (60 * 60 * 1000),
+        ),
+        _ => tracing::info!(target: "rdv-control",
+            "rendezvous discovered peer {peer_name} ({}…, fp {}…) with {} candidate(s)",
+            &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
+            &pubkey.fingerprint()[..8],
+            row.candidates.len()
+        ),
+    }
+    if !matches!(persistence, RegistryRowPersistence::PerRow) {
+        host.snapshot_row_committed(&row).await;
+    }
+    if serving
+        && lower_pubkey_initiates(local_key, pubkey)
+        && state.authoritative_peers.contains(&pubkey)
+        && !state.requested.contains_key(&pubkey)
+        && !state.connect_retry_set.contains(&pubkey)
+    {
+        send_connect_request(ws, state, pubkey).await?;
+    }
+    Ok(())
+}
+
+async fn drain_ack_outbox<W, H: ControlHooks>(
+    ws: &mut W,
+    host: &H,
+    state: &mut SessionState,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    write_join_acks(ws, state, host.ack_outbox().await?).await
+}
+
+pub async fn write_notice_ack<W, F>(
+    ws: &mut W,
+    state: &mut SessionState,
+    notice: SignedPayload,
+    persist: impl FnOnce(SignedPayload) -> F,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+    F: std::future::Future<Output = Result<bool, ControlError>>,
+{
+    // A receipt suppresses service replay, so send it only after persistence.
+    if persist(notice.clone()).await? {
+        let ack = notice
+            .notice_context()
+            .expect("typed device notice")
+            .ack(state.next_seq()?);
+        send_client_message(ws, &ack).await?;
+    }
+    Ok(())
+}
+
+pub async fn write_join_acks<W>(
+    ws: &mut W,
+    state: &mut SessionState,
+    join_events: Vec<String>,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Unpin,
+    W::Error: fmt::Display,
+{
+    for join_event_id in join_events {
+        let ack = ClientMessage::DeviceJoinedAck(DeviceJoinedAck {
+            seq: state.next_seq()?,
+            join_event_id,
+        });
+        send_client_message(ws, &ack).await?;
+    }
+    Ok(())
+}

@@ -101,8 +101,8 @@ impl Phone {
         let (mut stream, mut server) = tokio::io::duplex(1 << 20);
         let pinned = [phone.public()];
         let (noise, server_noise) = tokio::join!(
-            initiate(&mut stream, phone, context.shared.keypair.public()),
-            respond(&mut server, &context.shared.keypair, &pinned),
+            initiate(&mut stream, std::sync::Arc::new(phone.clone()), context.shared.keypair.public()),
+            respond(&mut server, context.shared.keypair.clone(), &pinned),
         );
         let mut noise = noise.unwrap();
         let ours = params("fed-computer:impostor", INC_B, features, 1000);
@@ -1684,7 +1684,7 @@ fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit
             confirm_operations: Default::default(), operation_delivery: Default::default(),
             concurrency: None, tools: Vec::new(),
             management: Some(fed_core::catalog::ManagementSurface {
-                operations: vec![fed_core::catalog::ManagementOp { deferrable: false, name: "messages.send".into(), kind: fed_core::catalog::WireOpKind::Mutate }],
+                operations: vec![fed_core::catalog::ManagementOp { payload_max_bytes: None, deferrable: false, name: "messages.send".into(), kind: fed_core::catalog::WireOpKind::Mutate }],
                 config_schema: serde_json::json!({}),
             }),
         }],

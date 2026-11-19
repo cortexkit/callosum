@@ -8,11 +8,13 @@ use std::{
 use crate::runtime::DispatchAuthoritySnapshot;
 use crate::{
     forwarder::{
-        AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, RingAdmission,
-        TypedAdmissionResult,
+        AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, TypedAdmissionResult,
     },
     store::{AuditEvent, FedStore, LedgerAdmitDecision, LedgerRetentionResult},
 };
+
+#[cfg(test)]
+use crate::forwarder::RingAdmission;
 
 /// Per-peer accumulator for time when a serving ledger is reachable.
 ///
@@ -71,28 +73,35 @@ impl LedgerReachability {
         }
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ReachabilityState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock_state(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ReachabilityState>, cortexkit_store::StoreError> {
+        self.state.lock().map_err(|_| {
+            cortexkit_store::StoreError::Backend(
+                "serving ledger reachability clock is poisoned".into(),
+            )
+        })
     }
 
-    fn claim_pending(&self) -> u64 {
-        self.lock_state().claim(Instant::now())
+    fn claim_pending(&self) -> Result<u64, cortexkit_store::StoreError> {
+        Ok(self.lock_state()?.claim(Instant::now()))
     }
 
     /// Return time a write claimed but did not persist, so a later write can.
     fn give_back(&self, unspent_ms: u64) {
         if unspent_ms > 0 {
-            let mut state = self.lock_state();
-            state.pending_ms = state.pending_ms.saturating_add(unspent_ms);
+            if let Ok(mut state) = self.lock_state() {
+                state.pending_ms = state.pending_ms.saturating_add(unspent_ms);
+            }
         }
     }
 
-    pub fn accrue_within_committed<T, E>(
+    pub fn accrue_within_committed<T, E: From<cortexkit_store::StoreError>>(
         &self,
         f: impl FnOnce(u64) -> Result<T, E>,
         committed: impl FnOnce(&T) -> bool,
     ) -> Result<T, E> {
-        let claimed_ms = self.claim_pending();
+        let claimed_ms = self.claim_pending()?;
         let result = f(claimed_ms);
         if !result.as_ref().is_ok_and(committed) {
             self.give_back(claimed_ms);
@@ -101,7 +110,10 @@ impl LedgerReachability {
     }
 
     fn prune_due(&self, retention_grace_ms: u64) {
-        let claimed_ms = self.claim_pending();
+        // Retain evidence rather than prune using an untrustworthy clock.
+        let Ok(claimed_ms) = self.claim_pending() else {
+            return;
+        };
         match self
             .store
             .ledger_prune_due(&self.peer_fp, claimed_ms, retention_grace_ms)
@@ -126,7 +138,9 @@ impl LedgerReachability {
         // disconnected time must never accrue, and that includes the time the
         // flush below spends in its fsync.
         let claimed_ms = {
-            let mut state = self.lock_state();
+            let Ok(mut state) = self.lock_state() else {
+                return;
+            };
             let claimed_ms = state.claim(Instant::now());
             state.active = false;
             claimed_ms
@@ -374,7 +388,7 @@ impl LedgerAdmission {
         pure_dedup: Arc<PureDedupTracker>,
     ) -> Self {
         let reachability = Arc::new(LedgerReachability::new(Arc::clone(&store), String::new()));
-        reachability.lock_state().active = false;
+        reachability.lock_state().unwrap().active = false;
         Self {
             store,
             pure_dedup,
@@ -514,18 +528,26 @@ impl EffectAdmission for LedgerAdmission {
             call.on_behalf_of.as_ref(),
             ledgered,
         );
-        if result.is_ok() && self.pure_dedup.claim_mismatch(call) {
-            return AdmissionDecision::Refuse {
-                code: "fed_claim_mismatch",
-                message: "effect claim differs from the original call".into(),
-            };
-        }
         match result {
             Ok(LedgerAdmitDecision::Admit) => {
-                let ring = RingAdmission::with_tracker(Arc::clone(&self.pure_dedup));
-                ring.admit(peer_fp, call)
+                let decision = self.pure_dedup.classify(call);
+                if matches!(decision, AdmissionDecision::Admit)
+                    && self.reachability.state.is_poisoned()
+                {
+                    return AdmissionDecision::Refuse {
+                        code: "fed_dispatch_ambiguous",
+                        message: "serving ledger reachability is unavailable".into(),
+                    };
+                }
+                decision
             }
-            Ok(decision) => admission_decision(decision),
+            Ok(decision) => match self.pure_dedup.classify(call) {
+                refusal @ AdmissionDecision::Refuse {
+                    code: "fed_claim_mismatch" | "fed_dispatch_ambiguous",
+                    ..
+                } => refusal,
+                _ => admission_decision(decision),
+            },
             Err(error) => {
                 tracing::error!(target:"ledger",%error,"ledger effect classification failed");
                 AdmissionDecision::Refuse {
@@ -630,7 +652,7 @@ impl EffectAdmission for LedgerAdmission {
             })
         } else {
             self.pure_dedup
-                .settle_without_reservation(&call.effect, call.on_behalf_of.clone());
+                .settle_without_reservation(&call.effect, call.on_behalf_of.clone())?;
             Ok(false)
         }
     }
@@ -646,7 +668,7 @@ fn admission_decision(decision: LedgerAdmitDecision) -> AdmissionDecision {
         LedgerAdmitDecision::ReplayRecorded { kind, body, binary } => match recorded_kind(&kind) {
             Some(kind) => AdmissionDecision::ReplayRecorded { kind, body, binary },
             None => AdmissionDecision::Refuse {
-                code: "fed_internal",
+                code: "fed_dispatch_ambiguous",
                 message: "unknown recorded outcome".into(),
             },
         },
@@ -679,6 +701,22 @@ fn recorded_kind(kind: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::store::LedgerAnswer;
+
+    #[test]
+    fn unreadable_recorded_outcome_is_uncertain() {
+        let decision = admission_decision(LedgerAdmitDecision::ReplayRecorded {
+            kind: "unrecognized".into(),
+            body: Vec::new(),
+            binary: false,
+        });
+        assert!(matches!(
+            decision,
+            AdmissionDecision::Refuse {
+                code: "fed_dispatch_ambiguous",
+                ..
+            }
+        ));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn retention_store_wait_keeps_async_peer_tasks_running() {
@@ -1153,6 +1191,43 @@ mod tests {
     }
 
     #[test]
+    fn reachability_poison_refuses_ledger_write_and_prune() {
+        let (store, dir) = temp_store("reachability-poison");
+        let peer = "peer-poison";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer, &effect);
+        store
+            .ledger_note_confirmed_watermark(peer, &effect)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer, 100);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = reachability.state.lock().unwrap();
+            panic!("poison reachability clock");
+        }))
+        .is_err());
+        let mut wrote = false;
+        let result = reachability.accrue_within_committed(
+            |_| {
+                wrote = true;
+                Ok::<_, cortexkit_store::StoreError>(())
+            },
+            |_| true,
+        );
+        assert!(
+            !wrote,
+            "uncertain reachability must not be used in a ledger write"
+        );
+        assert!(result.is_err());
+        reachability.prune_due(1);
+        reachability.close();
+        assert!(matches!(
+            store.ledger_lookup(peer, &effect).unwrap(),
+            LedgerAnswer::Recorded { .. }
+        ));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn reachability_clock_advances_only_for_committed_typed_results() {
         let (store, dir) = temp_store("reachability-committed-bit");
         let reachability = LedgerReachability::new(store, "peer-fp".to_string());
@@ -1162,8 +1237,8 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner())
             .pending_ms;
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let refused: Result<crate::store::LedgerAdmitResult, ()> = reachability
-            .accrue_within_committed(
+        let refused: Result<crate::store::LedgerAdmitResult, cortexkit_store::StoreError> =
+            reachability.accrue_within_committed(
                 |_| {
                     Ok(crate::store::LedgerAdmitResult {
                         decision: LedgerAdmitDecision::LedgerFull {
@@ -1183,8 +1258,8 @@ mod tests {
         assert!(after_refusal > before);
 
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let admitted: Result<crate::store::LedgerAdmitResult, ()> = reachability
-            .accrue_within_committed(
+        let admitted: Result<crate::store::LedgerAdmitResult, cortexkit_store::StoreError> =
+            reachability.accrue_within_committed(
                 |_| {
                     Ok(crate::store::LedgerAdmitResult {
                         decision: LedgerAdmitDecision::Admit,

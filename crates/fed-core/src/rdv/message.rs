@@ -3,7 +3,6 @@
 use std::{error::Error, fmt, net::SocketAddr, str::FromStr};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use serde::{
@@ -13,7 +12,12 @@ use serde::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::identity::{DeviceKeypair, PublicKey, ED25519_KEY_LEN, KEY_LEN};
+use zeroize::Zeroize;
+
+use crate::identity::{
+    reject_zero_secret, CloudSigner, IdentityProvider, ProviderError, PublicKey, ED25519_KEY_LEN,
+    KEY_LEN,
+};
 
 use super::approval_notices::*;
 use super::json;
@@ -1322,8 +1326,10 @@ pub struct RelayPopContext {
 }
 
 impl EnrollPopContext {
+    /// Bind both provider public keys to the server's enrollment challenge.
     pub fn new(
-        device: &DeviceKeypair,
+        identity: &dyn IdentityProvider,
+        signer: &dyn CloudSigner,
         account_id: impl Into<String>,
         challenge: &ChallengeBody,
         device_name: impl Into<String>,
@@ -1336,11 +1342,8 @@ impl EnrollPopContext {
             challenge_id: challenge.challenge_id.clone(),
             nonce: challenge.nonce.clone(),
             server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
-            x25519_pubkey_hex: device.public().to_hex(),
-            ed25519_pubkey_hex: device
-                .require_cloud_signing_key()
-                .map_err(MessageError::Identity)?
-                .public_key_hex(),
+            x25519_pubkey_hex: identity.public_key().to_hex(),
+            ed25519_pubkey_hex: hex::encode(signer.public_key().map_err(MessageError::Provider)?),
             device_name: device_name.into(),
             platform: platform.into(),
             push_seal_pubkey_hex,
@@ -1357,8 +1360,9 @@ impl EnrollPopContext {
 }
 
 impl HelloPopContext {
+    /// Bind the device public key and credential version to a control challenge.
     pub fn new(
-        device: &DeviceKeypair,
+        identity: &dyn IdentityProvider,
         account_id: impl Into<String>,
         token_id: impl Into<String>,
         token_version: impl Into<String>,
@@ -1372,14 +1376,15 @@ impl HelloPopContext {
             challenge_id: challenge.challenge_id.clone(),
             nonce: challenge.nonce.clone(),
             server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
-            x25519_pubkey_hex: device.public().to_hex(),
+            x25519_pubkey_hex: identity.public_key().to_hex(),
         }
     }
 }
 
 impl RelayPopContext {
+    /// Bind the device public key and pipe grant to a relay challenge.
     pub fn new(
-        device: &DeviceKeypair,
+        identity: &dyn IdentityProvider,
         account_id: impl Into<String>,
         pipe_id: impl Into<String>,
         side: PipeSide,
@@ -1395,48 +1400,62 @@ impl RelayPopContext {
             challenge_id: challenge.challenge_id.clone(),
             nonce: challenge.nonce.clone(),
             server_eph_x25519_pubkey: challenge.server_eph_x25519_pubkey.clone(),
-            x25519_pubkey_hex: device.public().to_hex(),
+            x25519_pubkey_hex: identity.public_key().to_hex(),
         }
     }
 }
 
+/// Prove possession of the keys named in the enrollment context.
 pub fn prove_enroll_context(
-    device: &DeviceKeypair,
+    identity: &dyn IdentityProvider,
+    signer: &dyn CloudSigner,
     context: &EnrollPopContext,
 ) -> Result<PopProof, MessageError> {
-    prove_context(device, context, &context.server_eph_x25519_pubkey)
+    prove_context(identity, signer, context, &context.server_eph_x25519_pubkey)
 }
 
+/// Prove possession of the device keys for a control hello.
 pub fn prove_hello_context(
-    device: &DeviceKeypair,
+    identity: &dyn IdentityProvider,
+    signer: &dyn CloudSigner,
     context: &HelloPopContext,
 ) -> Result<PopProof, MessageError> {
-    prove_context(device, context, &context.server_eph_x25519_pubkey)
+    prove_context(identity, signer, context, &context.server_eph_x25519_pubkey)
 }
 
+/// Prove possession of the device keys for a relay pipe hello.
 pub fn prove_relay_context(
-    device: &DeviceKeypair,
+    identity: &dyn IdentityProvider,
+    signer: &dyn CloudSigner,
     context: &RelayPopContext,
 ) -> Result<PopProof, MessageError> {
-    prove_context(device, context, &context.server_eph_x25519_pubkey)
+    prove_context(identity, signer, context, &context.server_eph_x25519_pubkey)
 }
 
 fn prove_context<T: Serialize>(
-    device: &DeviceKeypair,
+    identity: &dyn IdentityProvider,
+    signer: &dyn CloudSigner,
     context: &T,
     server_eph_x25519_pubkey_hex: &str,
 ) -> Result<PopProof, MessageError> {
     let canonical_context = canonical_json(context)?;
     let context_hash = Sha256::digest(canonical_context.as_bytes());
     let context_hash_hex = hex::encode(context_hash);
-    let signing = device
-        .require_cloud_signing_key()
-        .map_err(MessageError::Identity)?;
-    let signature = signing.sign(&context_hash);
-    let shared = x25519_shared_secret(device.private_bytes(), server_eph_x25519_pubkey_hex)?;
-    let pop_key = Sha256::digest([POP_HMAC_DOMAIN, shared.as_slice()].concat());
-    let mut mac = HmacSha256::new_from_slice(&pop_key)
-        .map_err(|e| MessageError::Crypto(format!("invalid pop HMAC key: {e}")))?;
+    let signature = signer.sign(&context_hash).map_err(MessageError::Provider)?;
+    let peer = decode_hex::<KEY_LEN>(server_eph_x25519_pubkey_hex, "server_eph_x25519_pubkey")?;
+    // Refuse small-order input before invoking a provider, even one that would
+    // return a nonzero secret for it.
+    let peer = PublicKey::try_from_bytes(peer).map_err(MessageError::Identity)?;
+    let shared = identity.dh(peer).map_err(MessageError::Provider)?;
+    reject_zero_secret(shared.as_bytes()).map_err(MessageError::Provider)?;
+    let mut key_hash = Sha256::new();
+    key_hash.update(POP_HMAC_DOMAIN);
+    key_hash.update(shared.as_bytes());
+    drop(shared);
+    let mut pop_key = key_hash.finalize();
+    let mac = HmacSha256::new_from_slice(&pop_key);
+    pop_key[..].zeroize();
+    let mut mac = mac.map_err(|e| MessageError::Crypto(format!("invalid pop HMAC key: {e}")))?;
     mac.update(&context_hash);
     let proof = mac.finalize().into_bytes();
     Ok(PopProof {
@@ -1445,21 +1464,6 @@ fn prove_context<T: Serialize>(
         ed25519_sig_hex: hex::encode(signature),
         x25519_proof_hex: hex::encode(proof),
     })
-}
-
-fn x25519_shared_secret(
-    private_key: &[u8; KEY_LEN],
-    server_eph_x25519_pubkey_hex: &str,
-) -> Result<[u8; KEY_LEN], MessageError> {
-    let server_pub =
-        decode_hex::<KEY_LEN>(server_eph_x25519_pubkey_hex, "server_eph_x25519_pubkey")?;
-    // A small-order server key gives an all-zero shared secret, so the proof
-    // would be keyed by a constant anyone can compute. Refuse rather than
-    // prove under it.
-    let server_pub = PublicKey::try_from_bytes(server_pub).map_err(MessageError::Identity)?;
-    Ok(MontgomeryPoint(*server_pub.as_bytes())
-        .mul_clamped(*private_key)
-        .to_bytes())
 }
 
 #[cfg(test)]
@@ -1605,6 +1609,8 @@ pub enum MessageError {
     Serde(String),
     Validation(String),
     Identity(crate::identity::IdentityError),
+    /// A local provider did not supply a key or complete a proof operation.
+    Provider(ProviderError),
     Crypto(String),
 }
 
@@ -1615,12 +1621,20 @@ impl fmt::Display for MessageError {
             Self::Serde(error) => write!(f, "rdv shape: {error}"),
             Self::Validation(error) => write!(f, "rdv validation: {error}"),
             Self::Identity(error) => write!(f, "rdv identity: {error}"),
+            Self::Provider(error) => write!(f, "rdv key provider: {error}"),
             Self::Crypto(error) => write!(f, "rdv crypto: {error}"),
         }
     }
 }
 
-impl Error for MessageError {}
+impl Error for MessageError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Provider(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<json::JsonError> for MessageError {
     fn from(value: json::JsonError) -> Self {

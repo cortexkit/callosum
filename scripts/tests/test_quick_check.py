@@ -34,6 +34,41 @@ class SelectionTests(unittest.TestCase):
         self.assertFalse(e2e)
         self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "fed-core", "--lib", "catalog::"]])
 
+    def test_fed_client_directory_uses_package_name(self):
+        self.assertEqual(quick.plan(["crates/fed-client/README.md"], ROOT),
+                         (False, [["cargo", "test", "--locked", "-p", "cortexkit-fed-client"]]))
+
+    def test_fed_client_source_requires_daemons(self):
+        for path in ("crates/fed-client/src/lib.rs", "crates/fed-client/src/dial/relay.rs"):
+            with self.subTest(path=path):
+                e2e, commands = quick.plan([path], ROOT)
+                self.assertTrue(e2e)
+                self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-client"], commands)
+                for guard in ("runtime_makes_no_raw_network_write", "fed_client_does_not_recover_poisoned_locks"):
+                    self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--lib", "runtime::tests::" + guard],
+                                  commands)
+
+    def test_fed_core_session_and_handshake_paths_require_daemons(self):
+        for path in ("session.rs", "session_close_tests.rs", "transport.rs", "transport/provider.rs", "pairing.rs",
+                     "pairing/handshake.rs", "rdv.rs", "rdv/message.rs", "rdv/message/small_order_tests.rs"):
+            with self.subTest(path=path):
+                self.assertTrue(quick.plan(["crates/fed-core/src/" + path], ROOT)[0])
+
+    def test_fed_core_provider_paths_run_both_full_library_suites(self):
+        for path in ("identity.rs", "transport.rs", "transport/provider.rs",
+                     "pairing/handshake.rs", "rdv/message.rs"):
+            with self.subTest(path=path):
+                _, commands = quick.plan(["crates/fed-core/src/" + path,
+                                          "crates/fed-core/src/catalog.rs"], ROOT)
+                self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "fed-core", "--lib"],
+                                            ["cargo", "test", "--locked", "-p", "fed-module", "--lib"]])
+
+    def test_provider_full_library_suites_keep_selected_integration_tests(self):
+        _, commands = quick.plan(["crates/fed-core/src/transport/provider.rs",
+                                  "crates/fed-module/tests/it/rig_ports.rs"], ROOT)
+        self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--lib"], commands)
+        self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", "rig_ports::"], commands)
+
     def test_qr_pairing_paths_require_daemons(self):
         for path in ("crates/fed-core/src/pairing/handshake.rs",
                      "crates/fed-module/src/qr_pairing.rs", "crates/fed-module/src/store_pairing.rs",
@@ -48,7 +83,8 @@ class SelectionTests(unittest.TestCase):
 
     def test_manifest_supersedes_module_filter(self):
         _, commands = quick.plan(["Cargo.toml", "crates/fed-core/src/catalog.rs"], ROOT)
-        self.assertEqual(commands, [["cargo", "test", "--locked", "-p", crate] for crate in quick.CRATES])
+        self.assertEqual(commands, [["cargo", "test", "--locked", "-p", crate]
+                                    for crate in ("fed-core", "fed-module", "cortexkit-fed-client")])
 
     def test_test_target_and_multiple_crates(self):
         _, commands = quick.plan(["crates/fed-module/tests/it/rig_ports.rs", "crates/fed-core/src/catalog.rs"], ROOT)
@@ -202,7 +238,8 @@ if name == "cargo" and "--ignored" in args:
         result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
-        self.assertEqual(len(calls), 20)
+        self.assertEqual(len(calls), 21)
+        self.assertIn("reference_leaf::", [call[-1] for call in calls])
         self.assertIn("tool_provider_conformance::", [call[-1] for call in calls])
         self.assertIn("deferred::", [call[-1] for call in calls])
         self.assertIn("federated_scopes::", [call[-1] for call in calls])

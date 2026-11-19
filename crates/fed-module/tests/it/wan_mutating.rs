@@ -471,9 +471,13 @@ async fn wan_raw_retry() {
 
     let mut stream = TcpStream::connect(&box_addr).await.unwrap();
     let _ = stream.set_nodelay(true);
-    let mut noise = initiate(&mut stream, &origin_key, serving_pub)
-        .await
-        .unwrap();
+    let mut noise = initiate(
+        &mut stream,
+        std::sync::Arc::new(origin_key.clone()),
+        serving_pub,
+    )
+    .await
+    .unwrap();
     let ours = HelloParams {
         max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
         max_body_bytes: DEFAULT_MAX_BODY_BYTES,

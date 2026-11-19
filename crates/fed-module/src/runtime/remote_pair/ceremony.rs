@@ -51,7 +51,7 @@ impl RemotePairHub {
         self: &Arc<Self>,
         stream: &mut S,
         message1: &[u8; 96],
-        local: &DeviceKeypair,
+        local: &Arc<DeviceKeypair>,
         mode: wire::Mode,
         accepted: Instant,
         expected: Option<PublicKey>,
@@ -90,7 +90,9 @@ impl RemotePairHub {
                     continue;
                 }
             }
-            let Some(handshake) = remote_pairing_trial(message1, local, purpose, mode).ok()? else {
+            let Some(handshake) =
+                remote_pairing_trial(message1, local.clone(), purpose, mode).ok()?
+            else {
                 continue;
             };
             let device = handshake.initiator_static;
@@ -187,7 +189,7 @@ impl RemotePairHub {
 
     pub(crate) async fn redeem(&self, ticket: &RelayGrantTicket, device: PublicKey) -> bool {
         self.config.get().is_some_and(|config| {
-            RelayNoiseRole::for_side(ticket.grant.side) == RelayNoiseRole::Responder
+            RelayNoiseRole::for_side(ticket.grant().side) == RelayNoiseRole::Responder
                 && wire::mode(
                     wire::Leg::Relay,
                     device.as_bytes(),
@@ -264,7 +266,7 @@ impl RemotePairHub {
                 return None;
             }
             let ticket = relay.request_grant(device).await.ok()?;
-            if RelayNoiseRole::for_side(ticket.grant.side) != RelayNoiseRole::Initiator {
+            if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Initiator {
                 return None;
             }
             let mut stream = connect_relay_carrier_for_pairing(
@@ -278,7 +280,7 @@ impl RemotePairHub {
             let mode = wire::Mode::TargetRelay;
             let noise = initiate_remote_pairing(
                 &mut stream,
-                &config.keypair,
+                config.keypair.clone(),
                 device,
                 wire::Purpose::Pair,
                 mode,
@@ -944,7 +946,7 @@ mod tests {
                 .try_remote_accept(
                     &mut server,
                     &msg1,
-                    local,
+                    &Arc::new(local.clone()),
                     wire::Mode::Direct,
                     Instant::now(),
                     None,
@@ -955,7 +957,7 @@ mod tests {
         let initiate = async {
             let session = initiate_remote_pairing(
                 &mut client,
-                device,
+                Arc::new(device.clone()),
                 local.public(),
                 wire::Purpose::Status,
                 wire::Mode::Direct,

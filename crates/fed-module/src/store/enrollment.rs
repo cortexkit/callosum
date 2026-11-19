@@ -199,10 +199,4 @@ pub(super) fn account_binding(conn: &rusqlite::Connection) -> rusqlite::Result<O
     Ok(Some(account_binding_for_pin(&account, &pin)))
 }
 
-pub(crate) fn account_binding_for_pin(
-    account: &str,
-    pin: &fed_core::rdv::AccountSigningKeyPin,
-) -> String {
-    let identity = serde_json::to_vec(&(account, pin)).expect("string tuple serializes");
-    blake3::hash(&identity).to_hex().to_string()
-}
+use cortexkit_fed_client::control::account_binding_for_pin;

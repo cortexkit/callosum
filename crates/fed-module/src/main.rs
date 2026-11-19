@@ -864,7 +864,7 @@ async fn run_module(
         profile.rendezvous.is_some() && !waiting_for_approval && secrets.token().is_err(),
     );
     let renewal = profile.rendezvous.as_ref().map(|config| {
-        Arc::new(fed_module::rdv_renew::Renewal::production(
+        Arc::new(fed_module::rdv_renew::production(
             Arc::clone(&secrets),
             &config.control_url,
         ))
@@ -884,6 +884,7 @@ async fn run_module(
                 Arc::clone(&secrets),
                 device_key_path.clone(),
                 &config.control_url,
+                config.allow_insecure_enrollment,
                 PathBuf::from(path),
                 Arc::clone(renewal),
             )?;

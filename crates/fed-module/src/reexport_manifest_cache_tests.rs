@@ -29,11 +29,13 @@ fn module(id: &str, tools: usize) -> RemoteModule {
         management: Some(ManagementSurface {
             operations: vec![
                 ManagementOp {
+                    payload_max_bytes: None,
                     deferrable: false,
                     name: "state.get".to_string(),
                     kind: WireOpKind::Query,
                 },
                 ManagementOp {
+                    payload_max_bytes: None,
                     deferrable: false,
                     name: "state.reset".to_string(),
                     kind: WireOpKind::Mutate,
@@ -149,6 +151,7 @@ fn any_change_to_a_module_measures_it_again() {
                 .unwrap()
                 .operations
                 .push(ManagementOp {
+                    payload_max_bytes: None,
                     deferrable: false,
                     name: "state.list".to_string(),
                     kind: WireOpKind::Query,

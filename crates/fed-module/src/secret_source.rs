@@ -18,9 +18,15 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use fed_core::{identity::DeviceKeypair, rdv::AccountSigningKeyPin};
+use cortexkit_fed_client::{credential_pin_digest, enrollment::enrollment_account};
+use fed_core::{
+    identity::{
+        CloudSigner, DeviceKeypair, Ed25519Public, IdentityProvider, ProviderError, PublicKey,
+        SharedSecret, Signature,
+    },
+    rdv::AccountSigningKeyPin,
+};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::{rdv_control::RendezvousCredential, store::FedStore};
 
@@ -46,24 +52,6 @@ struct TokenState {
 const CREDENTIAL_BINDING_ERROR: &str =
     "device credential does not match the stored account signing pin; repair with ck callosum login";
 
-/// Bind a stored bearer to the account and signing-key pin that accompanied it.
-/// The digest is lower-case SHA-256 hex over the `ck-callosum-token-pin/v1`
-/// domain tag, account ID, key ID and pinned public-key hex, in that order.
-/// Each field is its UTF-8 bytes prefixed with a big-endian 64-bit byte length.
-fn credential_pin_digest(account: &str, pin: &AccountSigningKeyPin) -> String {
-    let mut digest = Sha256::new();
-    for field in [
-        "ck-callosum-token-pin/v1",
-        account,
-        &pin.key_id,
-        &pin.ed25519_pubkey_hex,
-    ] {
-        digest.update((field.len() as u64).to_be_bytes());
-        digest.update(field.as_bytes());
-    }
-    hex::encode(digest.finalize())
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VaultToken {
@@ -84,16 +72,17 @@ impl VaultToken {
         })
     }
 
-    fn write(backend: &vault::Backend, token: &str, digest: Option<&str>) -> Result<(), String> {
+    fn encode(token: &str, digest: Option<&str>) -> Result<Vec<u8>, String> {
         match digest {
-            Some(digest) => {
-                let bytes = serde_json::to_vec(&json!({"device_token":token,"pin_digest":digest}))
-                    .map_err(|_| "could not encode bound device credential")?;
-                backend.write(vault::DEVICE_TOKEN, &bytes, false)
-            }
+            Some(digest) => serde_json::to_vec(&json!({"device_token":token,"pin_digest":digest}))
+                .map_err(|_| "could not encode bound device credential".into()),
             // Without an account pin there is no credential to bind yet.
-            None => backend.write(vault::DEVICE_TOKEN, token.as_bytes(), false),
+            None => Ok(token.as_bytes().to_vec()),
         }
+    }
+
+    fn write(backend: &vault::Backend, token: &str, digest: Option<&str>) -> Result<(), String> {
+        backend.write(vault::DEVICE_TOKEN, &Self::encode(token, digest)?, false)
     }
 }
 
@@ -102,6 +91,26 @@ pub struct SecretSource {
     store: Arc<FedStore>,
     token: Mutex<TokenState>,
     backend: Option<Arc<vault::Backend>>,
+}
+
+impl IdentityProvider for SecretSource {
+    fn public_key(&self) -> PublicKey {
+        self.keypair.public()
+    }
+
+    fn dh(&self, peer_public: PublicKey) -> Result<SharedSecret, ProviderError> {
+        self.keypair.dh(peer_public)
+    }
+}
+
+impl CloudSigner for SecretSource {
+    fn public_key(&self) -> Result<Ed25519Public, ProviderError> {
+        CloudSigner::public_key(&self.keypair)
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Signature, ProviderError> {
+        self.keypair.sign(message)
+    }
 }
 
 impl SecretSource {
@@ -150,6 +159,7 @@ impl SecretSource {
     fn initialize_credential_file(&self, path: &Path, strip: bool) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
+        state.pin_digest = None;
         match fs::metadata(path) {
             Ok(_) => files::check_secret_file_permissions(path)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -185,6 +195,15 @@ impl SecretSource {
             serde_json::from_str(&raw).map_err(|error| malformed(&error.to_string()))?;
         if !document.is_object() {
             return Err(malformed("expected a JSON object"));
+        }
+        if document.get("pin_digest").is_some() {
+            state.token = serde_json::from_value::<VaultToken>(document)
+                .map(|record| {
+                    state.pin_digest = record.pin_digest;
+                    Some(record.device_token)
+                })
+                .map_err(|_| CREDENTIAL_BINDING_ERROR.to_owned());
+            return Ok(());
         }
         let token = document.get("device_token").and_then(Value::as_str);
         let mut fields = Vec::new();
@@ -241,7 +260,7 @@ impl SecretSource {
         // Join notices and acknowledgements already have authoritative store
         // tables. The unused legacy lists are deliberately discarded here.
         if strip && document.as_object().is_some_and(|object| object.len() != 1) {
-            files::write_token_file(path, token)?;
+            files::write_token_record(path, token, None)?;
         }
         Ok(())
     }
@@ -336,7 +355,7 @@ impl SecretSource {
         if self.checked_token(&state)? != Some(expected) {
             return Ok(false);
         }
-        if state.backend.is_some() && state.pin_digest.is_none() {
+        if state.pin_digest.is_none() {
             if let Some(pin) = self.read_pin()? {
                 let account = self.stored_account()?;
                 state.pin_digest = Some(credential_pin_digest(
@@ -358,11 +377,7 @@ impl SecretSource {
                 .as_deref()
                 .ok_or("rendezvous is not configured")?;
             let token = self.checked_token(state)?.ok_or("no device token")?;
-            if let Some(backend) = &state.backend {
-                VaultToken::write(backend, token, state.pin_digest.as_deref())?;
-            } else {
-                files::write_token_file(path, token)?;
-            }
+            Self::write_token_record(state, path, token, state.pin_digest.as_deref())?;
             state.dirty = false;
         }
         Ok(())
@@ -375,38 +390,31 @@ impl SecretSource {
 
     pub fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        if state.path.is_none() {
-            return Err("rendezvous is not configured".into());
-        }
-        let account = crate::rdv_control::decode_device_token_account_id(&token).ok();
-        let digest = state
-            .backend
-            .as_ref()
-            .map(|_| credential_pin_digest(account.as_deref().unwrap_or_default(), &pin));
-        self.store
-            .set_enrollment_fields(&[
-                ("account_signing_key", json!(pin)),
-                ("account_id", json!(account)),
-            ])
-            .map_err(|e| e.to_string())?;
-        let written = if let Some(backend) = &state.backend {
-            VaultToken::write(backend, &token, digest.as_deref())
-        } else {
-            files::write_token_file(
-                state.path.as_deref().expect("checked credential path"),
-                &token,
-            )
-        };
-        // A failed login must not publish an unacknowledged bearer or retry
-        // the old login's queued renewal under the now different pin.
+        let path = state
+            .path
+            .as_deref()
+            .ok_or("rendezvous is not configured")?;
+        let account = enrollment_account(&token).ok();
+        let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), &pin);
+        // Write the bound bearer first. If the pin commit is interrupted, even
+        // a sign-in over a legacy unbound record reopens with a digest mismatch.
+        let written =
+            Self::write_token_record(&state, path, &token, Some(&digest)).and_then(|()| {
+                self.store
+                    .set_enrollment_fields(&[
+                        ("account_signing_key", json!(pin)),
+                        ("account_id", json!(account)),
+                    ])
+                    .map_err(|e| e.to_string())
+            });
+        // Do not serve an unacknowledged bearer or retry a superseded renewal.
         state.dirty = false;
+        state.pin_digest = Some(digest);
         if let Err(error) = written {
             state.token = Err(CREDENTIAL_BINDING_ERROR.into());
-            state.pin_digest = digest;
             return Err(error);
         }
         state.token = Ok(Some(token));
-        state.pin_digest = digest;
         if !state.legacy_unimportable.is_empty() {
             let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
             let raw = backend
@@ -432,6 +440,19 @@ impl SecretSource {
             tracing::info!(target: "secret-source", "login confirmed the vault device token and removed the superseded invalid legacy token file");
         }
         Ok(())
+    }
+
+    fn write_token_record(
+        state: &TokenState,
+        path: &Path,
+        token: &str,
+        digest: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(backend) = &state.backend {
+            VaultToken::write(backend, token, digest)
+        } else {
+            files::write_token_record(path, token, digest)
+        }
     }
 
     pub fn account_id(&self) -> Result<Option<String>, String> {
@@ -468,5 +489,193 @@ impl crate::runtime::Shared {
             .get()
             .cloned()
             .ok_or_else(|| "daemon secrets are not ready".into())
+    }
+}
+
+pub(crate) fn client_store_error(message: String) -> cortexkit_fed_client::StoreError {
+    cortexkit_fed_client::StoreError::Backend(message.into())
+}
+
+impl cortexkit_fed_client::CredentialStore for SecretSource {
+    fn renewal_blocked(&self) -> Result<bool, cortexkit_fed_client::StoreError> {
+        crate::rdv_pending::waiting_for_approval(self, &self.keypair).map_err(client_store_error)
+    }
+
+    fn renewal_token(&self) -> Result<String, cortexkit_fed_client::StoreError> {
+        self.authentication_credential()
+            .map(|credential| credential.device_token)
+            .map_err(client_store_error)
+    }
+
+    fn account_pin(
+        &self,
+    ) -> Result<Option<(String, AccountSigningKeyPin)>, cortexkit_fed_client::StoreError> {
+        let state = self
+            .token
+            .lock()
+            .map_err(|_| client_store_error("credential lock poisoned".into()))?;
+        if state.pin_digest.is_some() {
+            // Recovery needs the authoritative pin even when the old bearer
+            // was refused after a crash between the two sign-in writes.
+            return Ok(self
+                .stored_account()
+                .map_err(client_store_error)?
+                .zip(self.read_pin().map_err(client_store_error)?));
+        }
+        let Ok(Some(token)) = &state.token else {
+            return Ok(None);
+        };
+        let Ok(account) = enrollment_account(token) else {
+            return Ok(None);
+        };
+        let pin = self
+            .store
+            .enrollment_field("account_signing_key")
+            .map_err(|error| client_store_error(error.to_string()))?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| client_store_error(error.to_string()))?;
+        Ok(pin.map(|pin| (account, pin)))
+    }
+
+    fn publish_sign_in(
+        &self,
+        token: String,
+        pin: AccountSigningKeyPin,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        SecretSource::publish_sign_in(self, token, pin).map_err(client_store_error)
+    }
+
+    fn renew(
+        &self,
+        expected: &str,
+        replacement: String,
+    ) -> Result<bool, cortexkit_fed_client::StoreError> {
+        self.renew_token(expected, replacement)
+            .map_err(client_store_error)
+    }
+
+    fn persist_renewal(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.persist().map_err(client_store_error)
+    }
+}
+
+impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
+    fn read_pending(&self) -> Result<Option<Vec<u8>>, cortexkit_fed_client::StoreError> {
+        self.read_secret(
+            vault::PENDING,
+            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+        )
+        .map_err(client_store_error)
+    }
+
+    fn write_pending(&self, bytes: &[u8]) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.write_secret(
+            vault::PENDING,
+            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+            bytes,
+        )
+        .map_err(client_store_error)
+    }
+
+    fn delete_pending(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.delete_secret(
+            vault::PENDING,
+            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+        )
+        .map_err(client_store_error)
+    }
+
+    fn read_transition(&self) -> Result<Option<Vec<u8>>, cortexkit_fed_client::StoreError> {
+        self.read_secret(vault::TRANSITION, &self.transition_path()?)
+            .map_err(client_store_error)
+    }
+
+    fn write_transition(&self, bytes: &[u8]) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.write_secret(vault::TRANSITION, &self.transition_path()?, bytes)
+            .map_err(client_store_error)
+    }
+
+    fn delete_transition(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.delete_secret(vault::TRANSITION, &self.transition_path()?)
+            .map_err(client_store_error)
+    }
+}
+
+impl SecretSource {
+    fn transition_path(&self) -> Result<PathBuf, cortexkit_fed_client::StoreError> {
+        self.credential_path()
+            .map(|path| enrollment_transition_path(&path))
+            .ok_or_else(|| client_store_error("rendezvous is not configured".into()))
+    }
+}
+
+pub(crate) fn enrollment_transition_path(credential_path: &Path) -> PathBuf {
+    credential_path.with_extension("enroll-transition.json")
+}
+
+pub(crate) struct PushSealVault {
+    pub(crate) secrets: Arc<SecretSource>,
+    pub(crate) device_key_path: PathBuf,
+}
+
+impl cortexkit_fed_client::enrollment::PushSealProvider for PushSealVault {
+    fn stage(&self) -> Result<PublicKey, cortexkit_fed_client::StoreError> {
+        let key = fed_core::identity::PushSealKeypair::generate();
+        self.secrets
+            .save_push_key(&self.device_key_path, &key, false)
+            .map_err(client_store_error)?;
+        Ok(key.public())
+    }
+
+    fn find_staged(
+        &self,
+        public_hex: &str,
+    ) -> Result<Option<PublicKey>, cortexkit_fed_client::StoreError> {
+        self.secrets
+            .push_key(&self.device_key_path, Some(public_hex))
+            .map(|key| key.map(|key| key.public()))
+            .map_err(client_store_error)
+    }
+
+    fn active(&self) -> Result<Option<PublicKey>, cortexkit_fed_client::StoreError> {
+        self.secrets
+            .push_key(&self.device_key_path, None)
+            .map(|key| key.map(|key| key.public()))
+            .map_err(client_store_error)
+    }
+
+    fn demote_active(&self) -> Result<(), cortexkit_fed_client::StoreError> {
+        if let Some(key) = self
+            .secrets
+            .push_key(&self.device_key_path, None)
+            .map_err(client_store_error)?
+        {
+            self.secrets
+                .save_push_key(&self.device_key_path, &key, false)
+                .map_err(client_store_error)?;
+        }
+        Ok(())
+    }
+
+    fn activate(&self, public_hex: &str) -> Result<(), cortexkit_fed_client::StoreError> {
+        let staged = self
+            .secrets
+            .push_key(&self.device_key_path, Some(public_hex))
+            .map_err(client_store_error)?
+            .ok_or_else(|| client_store_error("staged enrollment key missing".into()))?;
+        self.secrets
+            .save_push_key(&self.device_key_path, &staged, true)
+            .map_err(|error| client_store_error(format!("publish enrollment key: {error}")))
+    }
+
+    fn prune(
+        &self,
+        public_hex: &str,
+        previous_hex: Option<&str>,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.secrets
+            .prune_push_keys(&self.device_key_path, public_hex, previous_hex)
+            .map_err(client_store_error)
     }
 }

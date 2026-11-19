@@ -1662,6 +1662,8 @@ impl ActivationPeer {
 enum PhoneHello {
     /// A hello built from these parameters, negotiated as usual.
     Params(HelloParams),
+    /// A dial-only hello that asks to subscribe but serves no watches.
+    Leaf(HelloParams),
     /// These exact plaintext frame bytes, as a recorded transcript holds
     /// them. Callosum's hello is read but not checked.
     Raw(Vec<u8>),
@@ -1674,6 +1676,12 @@ impl PhoneHello {
         match self {
             Self::Params(params) => {
                 exchange_hello(stream, noise, &params).await.unwrap();
+                params.max_body_bytes
+            }
+            Self::Leaf(params) => {
+                fed_core::session::exchange_leaf_hello(stream, noise, &params)
+                    .await
+                    .unwrap();
                 params.max_body_bytes
             }
             Self::Raw(frame) => {
@@ -2434,8 +2442,12 @@ impl Harness {
         let bob_pub = bob.public();
         let pinned = [alice.public()];
         let (origin_noise, peer_noise) = tokio::join!(
-            initiate(&mut origin_stream, &alice, bob_pub),
-            respond(&mut peer_stream, &bob, &pinned),
+            initiate(
+                &mut origin_stream,
+                std::sync::Arc::new(alice.clone()),
+                bob_pub
+            ),
+            respond(&mut peer_stream, std::sync::Arc::new(bob.clone()), &pinned),
         );
         let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
 
@@ -2762,7 +2774,7 @@ impl Harness {
         let mut events = self.events.take().expect("origin pump already spawned");
         let outbound = Arc::clone(&self.outbound);
         let generation = self.admission.pure_facts().unwrap().session_generation;
-        let registration = origin_subscriptions::SessionRegistration::new(
+        let registration = peer_session::WatchRegistration::new(
             &self.link_handle,
             generation,
             self.handle.clone(),

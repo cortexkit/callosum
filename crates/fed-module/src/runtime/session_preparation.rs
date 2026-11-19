@@ -234,9 +234,6 @@ impl SessionPreparation {
         if !self.admission.new_session_allowed() {
             return None;
         }
-        if ConnectionManager::is_tombstoned_async(&self.shared.store, peer, &self.admission).await {
-            return None;
-        }
         let ours = HelloParams {
             max_subscriptions: peer.max_subscriptions,
             max_body_bytes: peer.max_body_bytes,
@@ -327,28 +324,34 @@ impl SessionPreparation {
         let own_record_generation = self.shared.health.own_record_sessions().generation();
         let announce = self.local_announcement().await.ok()?;
 
-        #[cfg(test)]
-        self.wait_before_hello().await;
-        let negotiated = match exchange_hello_announcing(
+        use cortexkit_fed_client::dial::{exchange_admitted_hello, AdmittedHelloError};
+        let negotiated = match exchange_admitted_hello(
             &mut raw.stream,
             &mut raw.noise,
             &ours,
-            &announce,
+            Some(&announce),
+            |_stage| async move {
+                let admitted = ConnectionManager::dial_admitted_async(
+                    &self.shared.store,
+                    peer.public_key,
+                    &self.admission,
+                )
+                .await;
+                #[cfg(test)]
+                if admitted
+                    && _stage == cortexkit_fed_client::dial::HelloAdmissionStage::BeforeHello
+                {
+                    self.wait_before_hello().await;
+                }
+                admitted
+            },
         )
         .await
         {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::warn!(target: "runtime", "hello with {} failed: {e}", peer.name);
-                // A refusal the peer can act on (limits or version) is told to
-                // it before the close, so it reads as a build mismatch rather
-                // than an unreachable peer. The session closes either way.
-                log_undelivered_bye(
-                    &peer.name,
-                    send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &e)
-                        .await
-                        .map(|_| ()),
-                );
+            Ok(negotiated) => negotiated,
+            Err(AdmittedHelloError::NotAdmitted) => return None,
+            Err(AdmittedHelloError::Hello(error)) => {
+                tracing::warn!(target: "runtime", "hello with {} failed: {error}", peer.name);
                 return None;
             }
         };
@@ -365,10 +368,6 @@ impl SessionPreparation {
         }
 
         log_settled_hello(peer, &negotiated, &ours, &raw.remote_endpoint);
-
-        if !self.admission.new_session_allowed() {
-            return None;
-        }
         if matches!(
             self.admission.roster_entry().map(|entry| entry.provenance),
             Some(Provenance::OrgGrant(OrgMembership::Member))
@@ -398,14 +397,14 @@ impl SessionPreparation {
             }
         }
         let peer_fp = peer.public_key.fingerprint();
-        let store = Arc::clone(&self.shared.store);
-        let unsettled = run_blocking("send-log feature-stability read", move || {
-            store.send_log_has_unsettled_for_peer(&peer_fp)
-        })
+        match cortexkit_fed_client::check_feature_stability(
+            Arc::clone(&self.shared.store),
+            peer_fp,
+            negotiated.peer_supports_effects(),
+        )
         .await
-        .ok()?;
-        match unsettled {
-            Ok(true) if !negotiated.peer_supports_effects() => {
+        {
+            Err(cortexkit_fed_client::CoordinatorError::FeatureDowngrade) => {
                 tracing::warn!(target: "runtime",
                     "peer {} omitted effects-v1 while unsettled mutating effects exist",
                     peer.name
@@ -422,7 +421,7 @@ impl SessionPreparation {
                 );
                 return None;
             }
-            Ok(_) => {}
+            Ok(()) => {}
             Err(e) => {
                 tracing::error!(target: "runtime", "send-log feature-stability check failed: {e}");
                 return None;

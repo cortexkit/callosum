@@ -245,7 +245,17 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     source: std::net::SocketAddr,
     limits: &TrialLimits,
 ) -> Result<Accepted, AcceptError> {
-    accept_with_computer_pairing(stream, local, pins, store, source, limits, None, None).await
+    accept_with_computer_pairing(
+        stream,
+        &Arc::new(local.clone()),
+        pins,
+        store,
+        source,
+        limits,
+        None,
+        None,
+    )
+    .await
 }
 
 /// [`accept`], with the computer pairing trial (fed-wire §3.8) after both
@@ -256,7 +266,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    local: &DeviceKeypair,
+    local: &Arc<DeviceKeypair>,
     pins: &[PublicKey],
     store: Arc<FedStore>,
     source: std::net::SocketAddr,
@@ -269,7 +279,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
         .map_err(|e| e.to_string())?;
     #[cfg(test)]
     limits.record_work(TrialWork::PlainIkTrial);
-    match plain_ik_trial(&message1, local, pins).map_err(|e| e.to_string())? {
+    match plain_ik_trial(&message1, local.clone(), pins).map_err(|e| e.to_string())? {
         PlainIkTrial::Pinned(handshake) => {
             let noise = handshake
                 .finish()
@@ -302,7 +312,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
     limits.record_work(TrialWork::PairingTrial {
         dummy_psk: psk.is_none(),
     });
-    match pairing_trial(&message1, local, psk).map_err(|e| e.to_string())? {
+    match pairing_trial(&message1, local.clone(), psk).map_err(|e| e.to_string())? {
         Some(handshake) => {
             #[cfg(test)]
             if let Some(barrier) = &limits.before_claim {

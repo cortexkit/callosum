@@ -972,7 +972,16 @@ fn enroll_context_binds_sent_capabilities_after_account_id() {
     let device = fixed_pop_device();
     let challenge = sample_challenge();
     let base = || {
-        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos", None).unwrap()
+        EnrollPopContext::new(
+            &device,
+            &device,
+            "acct-demo",
+            &challenge,
+            "laptop",
+            "macos",
+            None,
+        )
+        .unwrap()
     };
     let with = canonical_json(&base().with_capabilities(vec!["fed-serve".into()])).unwrap();
     assert!(
@@ -986,12 +995,16 @@ fn enroll_context_binds_sent_capabilities_after_account_id() {
     let absent = canonical_json(&base()).unwrap();
     assert!(!absent.contains("capabilities"), "{absent}");
     assert_ne!(
-        prove_enroll_context(&device, &base())
+        prove_enroll_context(&device, &device, &base())
             .unwrap()
             .context_hash_hex,
-        prove_enroll_context(&device, &base().with_capabilities(vec!["fed-serve".into()]))
-            .unwrap()
-            .context_hash_hex
+        prove_enroll_context(
+            &device,
+            &device,
+            &base().with_capabilities(vec!["fed-serve".into()])
+        )
+        .unwrap()
+        .context_hash_hex
     );
 }
 
@@ -1000,9 +1013,17 @@ fn dual_pop_known_answer_vectors_match_expected_bytes() {
     let device = fixed_pop_device();
     let challenge = sample_challenge();
 
-    let enroll =
-        EnrollPopContext::new(&device, "acct-demo", &challenge, "laptop", "macos", None).unwrap();
-    let enroll_proof = prove_enroll_context(&device, &enroll).unwrap();
+    let enroll = EnrollPopContext::new(
+        &device,
+        &device,
+        "acct-demo",
+        &challenge,
+        "laptop",
+        "macos",
+        None,
+    )
+    .unwrap();
+    let enroll_proof = prove_enroll_context(&device, &device, &enroll).unwrap();
     assert_eq!(
         canonical_json(&enroll).unwrap(),
         r#"{"account_id":"acct-demo","challenge_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q","device_name":"laptop","domain":"rdv-v1/enroll","ed25519_pubkey_hex":"4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4","nonce":"5555555555555555555555555555555555555555555555555555555555555555","platform":"macos","server_eph_x25519_pubkey":"3333333333333333333333333333333333333333333333333333333333333333","x25519_pubkey_hex":"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"}"#
@@ -1018,7 +1039,7 @@ fn dual_pop_known_answer_vectors_match_expected_bytes() {
     );
 
     let hello = HelloPopContext::new(&device, "acct-demo", "token-demo", "7", &challenge);
-    let hello_proof = prove_hello_context(&device, &hello).unwrap();
+    let hello_proof = prove_hello_context(&device, &device, &hello).unwrap();
     assert_eq!(
         canonical_json(&hello).unwrap(),
         r#"{"account_id":"acct-demo","challenge_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q","domain":"rdv-v1/hello","nonce":"5555555555555555555555555555555555555555555555555555555555555555","server_eph_x25519_pubkey":"3333333333333333333333333333333333333333333333333333333333333333","token_id":"token-demo","token_version":"7","x25519_pubkey_hex":"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"}"#
@@ -1041,7 +1062,7 @@ fn dual_pop_known_answer_vectors_match_expected_bytes() {
         b"pipe-token",
         &challenge,
     );
-    let relay_proof = prove_relay_context(&device, &relay).unwrap();
+    let relay_proof = prove_relay_context(&device, &device, &relay).unwrap();
     assert_eq!(
         canonical_json(&relay).unwrap(),
         r#"{"account_id":"acct-demo","challenge_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q","domain":"rdv-v1/relay","nonce":"5555555555555555555555555555555555555555555555555555555555555555","pipe_id":"01J4KAR6D2V8Z1M4N7P0Q3R6ST","pipe_token_hash":"3de8b13a8d52467dc6061e84d7423b9a21070a64e12bae4e4a05fea96c369650","server_eph_x25519_pubkey":"3333333333333333333333333333333333333333333333333333333333333333","side":"b","x25519_pubkey_hex":"07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"}"#

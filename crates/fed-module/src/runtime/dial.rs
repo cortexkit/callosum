@@ -315,20 +315,22 @@ fn relay_attempt_failure(error: &RelayDialError) -> RelayAttemptOutcome {
             relay_refusal_site: None,
             relay_close_stage: Some("ready".to_string()),
         },
-        RelayDialError::Pop(_) => RelayAttemptOutcome::Failure {
+        RelayDialError::Pop(_) | RelayDialError::PopProvider(_) => RelayAttemptOutcome::Failure {
             class: "pop".to_string(),
             relay_close_code: None,
             relay_refusal_site: None,
             relay_close_stage: None,
         },
-        RelayDialError::Noise(_) => RelayAttemptOutcome::Failure {
-            class: "noise".to_string(),
-            relay_close_code: None,
-            // `TransportError::WsClosed` retains only the close code after the
-            // relay is ready, so there is no site to fabricate for this stage.
-            relay_refusal_site: None,
-            relay_close_stage: Some("noise".to_string()),
-        },
+        RelayDialError::Noise(_) | RelayDialError::NoiseProvider(_) => {
+            RelayAttemptOutcome::Failure {
+                class: "noise".to_string(),
+                relay_close_code: None,
+                // `TransportError::WsClosed` retains only the close code after the
+                // relay is ready, so there is no site to fabricate for this stage.
+                relay_refusal_site: None,
+                relay_close_stage: Some("noise".to_string()),
+            }
+        }
     }
 }
 
@@ -429,7 +431,7 @@ impl ConnectionManager {
     }
 
     pub(super) async fn start_relay_dial(&mut self, ticket: RelayGrantTicket) {
-        let pipe = ticket.grant.pipe_id.clone();
+        let pipe = ticket.grant().pipe_id.clone();
         let refusal = if self.relay_pipes.values().any(|pending| pending == &pipe) {
             Some("pipe already has an in-flight redemption")
         } else if self.relay_pipes.len() >= MAX_PENDING_RELAY_DIALS {
@@ -507,7 +509,7 @@ impl ConnectionManager {
         ticket: &RelayGrantTicket,
         reason: &str,
     ) {
-        if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+        if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
             let store = Arc::clone(store);
             let class = reason.to_string();
             let result = run_blocking("relay refusal stamp", move || {
@@ -523,7 +525,7 @@ impl ConnectionManager {
             })
             .await;
             if !matches!(result, Ok(Ok(()))) {
-                tracing::warn!(target: "runtime", pipe_id = %ticket.grant.pipe_id,
+                tracing::warn!(target: "runtime", pipe_id = %ticket.grant().pipe_id,
                     "could not record cancelled or refused relay attempt: {result:?}");
             }
         }
@@ -1244,8 +1246,7 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
-        let wait = crate::backoff::PEER_DIAL.delay(self.backoff);
-        self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
+        let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
         let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
         tokio::select! {
             joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
@@ -1607,125 +1608,74 @@ impl ConnectionManager {
         relay_control: Option<RelayControlHandle>,
         admission: Arc<PeerAdmission>,
     ) -> Option<RawConnection> {
+        use cortexkit_fed_client::dial::{
+            connect_direct_candidate, request_admitted_relay_grant, DialError,
+        };
+
+        let admitted = || Self::dial_admitted_async(&store, peer_key, &admission);
         for candidate in candidates {
-            // Re-read immediately before either relay-grant request or socket
-            // creation; a wake from a parked select must not outrun a drain.
-            // Only synchronous work separates this check from the grant
-            // request or the connect below. A second read there could catch a
-            // revocation landing in those microseconds, but the race stays
-            // open just after it either way, so it is not worth another
-            // blocking-pool hop and SQLite read. The grant request does await,
-            // so a relay dial reads again once the grant arrives.
-            if !Self::dial_admitted_async(&store, peer_key, &admission).await {
-                return None;
-            }
             let attempt_id = mint_connection_attempt_id();
             if matches!(
                 candidate.kind,
                 DirectCandidateKind::Rendezvous(CandidateKind::Relay)
             ) {
                 let Some(control) = relay_control.as_ref() else {
-                    tracing::warn!(target: "runtime",
-                        "relay candidate for {peer_name} cannot dial without rendezvous control"
-                    );
+                    tracing::warn!(target: "runtime", "relay candidate for {peer_name} cannot dial without rendezvous control");
                     continue;
                 };
-                let grant =
-                    tokio::time::timeout(RELAY_GRANT_BUDGET, control.request_grant(peer_key)).await;
-                let ticket = match grant {
-                    Ok(Ok(ticket)) => ticket,
-                    Ok(Err(e)) => {
-                        tracing::warn!(target: "runtime", "relay grant for {peer_name} failed: {e}");
-                        return None;
-                    }
-                    Err(_) => {
-                        tracing::warn!(target: "runtime", "relay grant for {peer_name} timed out");
+                let ticket = match request_admitted_relay_grant(control, peer_key, admitted).await {
+                    Ok(ticket) => ticket,
+                    Err(DialError::NotAdmitted) => return None,
+                    Err(error) => {
+                        tracing::warn!(target: "runtime", "relay grant for {peer_name} failed: {error}");
                         return None;
                     }
                 };
-                if !Self::dial_admitted_async(&store, peer_key, &admission).await {
-                    return None;
-                }
-                let pipe_id = ticket.grant.pipe_id.clone();
-                match Self::relay_ticket_to_raw(
+                let pipe_id = ticket.grant().pipe_id.clone();
+                let raw = Self::relay_ticket_to_raw_checked(
                     &keypair,
                     &store,
                     peer_key,
                     ticket,
-                    Some(attempt_id),
-                    candidate.source,
+                    (Some(attempt_id), candidate.source),
                     None,
+                    &admission,
                 )
-                .await
-                {
-                    Some(raw) => {
-                        tracing::info!(target: "runtime", "connected to {peer_name} via relay websocket (pipe {pipe_id})");
-                        return Some(raw);
-                    }
-                    None => return None,
-                }
+                .await?;
+                tracing::info!(target: "runtime", "connected to {peer_name} via relay websocket (pipe {pipe_id})");
+                return Some(raw);
             }
             let Some(addr) = candidate.addr.as_deref() else {
                 continue;
             };
-            let connect =
-                tokio::time::timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(addr)).await;
-            let Ok(Ok(mut stream)) = connect else {
-                // Log the skip so the direct->relay fallover ordering is visible:
-                // without this, a blocked or unreachable direct candidate is
-                // dropped silently and the log jumps straight to the relay dial.
-                tracing::debug!(target: "runtime",
-                    "direct dial to {} via {:?} candidate {} failed (connect timeout/refused); trying next candidate",
-                    peer_name,
-                    candidate.kind,
-                    addr
-                );
-                continue;
-            };
-            let _ = stream.set_nodelay(true);
-            let handshake = tokio::time::timeout(
-                DIRECT_CANDIDATE_BUDGET,
-                initiate(&mut stream, &keypair, peer_key),
+            let (stream, noise) = match connect_direct_candidate(
+                keypair.clone(),
+                peer_key,
+                addr,
+                admitted(),
             )
-            .await;
-            match handshake {
-                Ok(Ok(noise)) => {
-                    tracing::info!(target: "runtime",
-                        "connected to {} via {:?} candidate {}",
-                        peer_name,
-                        candidate.kind,
-                        addr
-                    );
-                    let remote_endpoint = stream
-                        .peer_addr()
-                        .map(RemoteEndpoint::Outbound)
-                        .unwrap_or(RemoteEndpoint::Unknown);
-                    return Some(RawConnection {
-                        stream: Box::new(stream),
-                        noise,
-                        local_attempt_id: Some(attempt_id),
-                        source: candidate.source,
-                        carrier: CarrierKind::Tcp,
-                        remote_endpoint,
-                    });
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(target: "runtime",
-                        "Noise handshake to {} via {} failed: {e}; trying next candidate",
-                        peer_name,
-                        addr
-                    );
+            .await
+            {
+                Ok(connected) => connected,
+                Err(DialError::NotAdmitted) => return None,
+                Err(error) => {
+                    tracing::debug!(target: "runtime", "direct dial to {peer_name} via {:?} candidate {addr} failed: {error}; trying next candidate", candidate.kind);
                     continue;
                 }
-                Err(_) => {
-                    tracing::debug!(target: "runtime",
-                        "Noise handshake to {} via {} timed out; trying next candidate",
-                        peer_name,
-                        addr
-                    );
-                    continue;
-                }
-            }
+            };
+            tracing::info!(target: "runtime", "connected to {peer_name} via {:?} candidate {addr}", candidate.kind);
+            let remote_endpoint = stream
+                .peer_addr()
+                .map(RemoteEndpoint::Outbound)
+                .unwrap_or(RemoteEndpoint::Unknown);
+            return Some(RawConnection {
+                stream: Box::new(stream),
+                noise,
+                local_attempt_id: Some(attempt_id),
+                source: candidate.source,
+                carrier: CarrierKind::Tcp,
+                remote_endpoint,
+            });
         }
         None
     }
@@ -1742,6 +1692,7 @@ impl ConnectionManager {
         let peer_key = self.peer().public_key;
         let store = Arc::clone(&self.runtime.shared.store);
         let remote_pairing = self.runtime.shared.remote_pairing.get().cloned();
+        let admission = Arc::clone(&self.runtime.admission);
         #[cfg(test)]
         let test_attempt = self.take_test_relay_grant_attempt();
         async move {
@@ -1750,21 +1701,22 @@ impl ConnectionManager {
                 let _ = attempt.entered.send(());
                 return attempt.result.await.unwrap_or(None);
             }
-            Self::relay_ticket_to_raw(
+            Self::relay_ticket_to_raw_checked(
                 &keypair,
                 &store,
                 peer_key,
                 ticket,
-                local_attempt_id,
-                source,
+                (local_attempt_id, source),
                 remote_pairing.as_ref(),
+                &admission,
             )
             .await
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn relay_ticket_to_raw(
-        keypair: &DeviceKeypair,
+        keypair: &Arc<DeviceKeypair>,
         store: &Arc<FedStore>,
         peer_key: PublicKey,
         ticket: RelayGrantTicket,
@@ -1772,11 +1724,53 @@ impl ConnectionManager {
         source: CandidateSource,
         remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
     ) -> Option<RawConnection> {
+        Self::relay_ticket_to_raw_inner(
+            keypair,
+            store,
+            peer_key,
+            ticket,
+            (local_attempt_id, source),
+            remote_pairing,
+            None,
+        )
+        .await
+    }
+
+    async fn relay_ticket_to_raw_checked(
+        keypair: &Arc<DeviceKeypair>,
+        store: &Arc<FedStore>,
+        peer_key: PublicKey,
+        ticket: RelayGrantTicket,
+        metadata: (Option<String>, CandidateSource),
+        remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
+        admission: &Arc<PeerAdmission>,
+    ) -> Option<RawConnection> {
+        Self::relay_ticket_to_raw_inner(
+            keypair,
+            store,
+            peer_key,
+            ticket,
+            metadata,
+            remote_pairing,
+            Some(admission),
+        )
+        .await
+    }
+
+    async fn relay_ticket_to_raw_inner(
+        keypair: &Arc<DeviceKeypair>,
+        store: &Arc<FedStore>,
+        peer_key: PublicKey,
+        ticket: RelayGrantTicket,
+        (local_attempt_id, source): (Option<String>, CandidateSource),
+        remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
+        admission: Option<&Arc<PeerAdmission>>,
+    ) -> Option<RawConnection> {
         let dial_started_monotonic = Instant::now();
-        if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+        if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
             let durable_store = Arc::clone(store);
             let receipt_ms = ticket
-                .receipt
+                .receipt()
                 .receipt_to_dial_monotonic_ms(dial_started_monotonic.into());
             // A panicked stamp task was already logged by `run_blocking`; either
             // way the stamp is dropped and the dial goes on.
@@ -1788,12 +1782,19 @@ impl ConnectionManager {
                 // The dial remains authoritative; this row is diagnostic only.
                 tracing::warn!(target: "runtime",
                     "dropping relay-attempt dial-start stamp for pipe {}: {error}",
-                    ticket.grant.pipe_id
+                    ticket.grant().pipe_id
                 );
             }
         }
 
-        let role = RelayNoiseRole::for_side(ticket.grant.side);
+        // The diagnostic stamp can wait on the store; do not redeem on a check made before it.
+        if let Some(admission) = admission {
+            if !Self::dial_admitted_async(store, peer_key, admission).await {
+                Self::record_relay_cancelled(store, &ticket, "not_admitted").await;
+                return None;
+            }
+        }
+        let role = RelayNoiseRole::for_side(ticket.grant().side);
         match crate::rdv_relay::connect_relay_granted(
             keypair,
             peer_key,
@@ -1805,7 +1806,7 @@ impl ConnectionManager {
         .await
         {
             Ok(Some((stream, noise))) => {
-                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
                     if let Ok(Err(error)) = run_blocking("relay success stamp", move || {
                         durable_store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
@@ -1814,7 +1815,7 @@ impl ConnectionManager {
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt success stamp for pipe {}: {error}",
-                            ticket.grant.pipe_id
+                            ticket.grant().pipe_id
                         );
                     }
                 }
@@ -1829,7 +1830,7 @@ impl ConnectionManager {
             }
             Ok(None) => None,
             Err(error) => {
-                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
                     let outcome = relay_attempt_failure(&error);
                     if let Ok(Err(record_error)) = run_blocking("relay failure stamp", move || {
@@ -1839,14 +1840,14 @@ impl ConnectionManager {
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt failure stamp for pipe {}: {record_error}",
-                            ticket.grant.pipe_id
+                            ticket.grant().pipe_id
                         );
                     }
                 }
                 tracing::warn!(target: "runtime",
                     "relay websocket dial to {} for pipe {} failed: {error}",
-                    ticket.grant.peer,
-                    ticket.grant.pipe_id
+                    ticket.grant().peer,
+                    ticket.grant().pipe_id
                 );
                 None
             }
@@ -2317,10 +2318,10 @@ impl ConnectionManager {
         let store = Arc::clone(&self.runtime.shared.store);
         let watermark_peer = peer_fp.clone();
         let watermark_epoch = negotiated.peer_ledger_epoch.clone();
-        // A keepalive can let the destination prune its ledger. Wait for
-        // recovery to check whether the destination lost a locally recorded effect.
+        // A keepalive can let the destination prune its ledger. Do not seed
+        // the writer before recovery has checked for a same-epoch contradiction.
         match run_blocking("session watermark read", move || {
-            store.read_epoch_watermark(&watermark_peer, &watermark_epoch)
+            cortexkit_fed_client::read_epoch_watermark(&*store, &watermark_peer, &watermark_epoch)
         })
         .await
         {
@@ -2432,7 +2433,11 @@ impl ConnectionManager {
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
     ) -> ReconcileResult {
-        let permit = RecoveryPermit::acquire(Arc::clone(&self.link.recovery_lock)).await;
+        let permit = RecoveryPermit::acquire_with_poison(
+            Arc::clone(&self.link.recovery_lock),
+            Arc::clone(&self.link.recovery_poison),
+        )
+        .await;
         let result = if negotiated.peer_supports_effects() {
             match handle {
                 Some(handle) => {
@@ -2886,8 +2891,7 @@ impl ConnectionManager {
     }
 
     pub(super) async fn sleep_after_failed_dial(&mut self) -> Option<RawConnection> {
-        let wait = crate::backoff::PEER_DIAL.delay(self.backoff);
-        self.backoff = (self.backoff * 2).min(DIAL_BACKOFF_CAP);
+        let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {

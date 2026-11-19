@@ -286,7 +286,12 @@ async fn unrostered_inbound_connection_warns_with_fingerprint_and_sends_zero_byt
         inner: stream,
         read_bytes: 0,
     };
-    let result = initiate(&mut stream, &knocking_key, local_public).await;
+    let result = initiate(
+        &mut stream,
+        std::sync::Arc::new(knocking_key.clone()),
+        local_public,
+    )
+    .await;
     assert!(result.is_err(), "an unrostered initiator must be refused");
     let fingerprint = knocking_key.public().fingerprint();
     wait_for_record(Level::WARN, &fingerprint).await;
@@ -432,9 +437,13 @@ async fn pinned_noise_handshake_succeeds_through_prefixed_stream() {
     .await;
 
     let mut stream = TcpStream::connect(running.addr).await.unwrap();
-    let session = initiate(&mut stream, &peer_key, local_public)
-        .await
-        .expect("pinned Noise msg1 must survive preface inspection byte-for-byte");
+    let session = initiate(
+        &mut stream,
+        std::sync::Arc::new(peer_key.clone()),
+        local_public,
+    )
+    .await
+    .expect("pinned Noise msg1 must survive preface inspection byte-for-byte");
     assert_eq!(session.peer_static(), local_public);
 
     // The pinned key passes the handshake but has no roster row, so the accept

@@ -64,6 +64,7 @@ async fn management_queries_complete_after_restart(resend: bool) {
     catalog.modules[0].management.as_mut().unwrap().operations = QUERY_METHODS
         .iter()
         .map(|method| ManagementOp {
+            payload_max_bytes: None,
             deferrable: false,
             name: (*method).to_string(),
             kind: WireOpKind::Query,

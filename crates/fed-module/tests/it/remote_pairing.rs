@@ -32,7 +32,11 @@ fn identity() -> BindIdentity {
 fn request(method: &str, params: Value) -> Vec<u8> {
     serde_json::to_vec(&json!({"method": method, "params": params})).unwrap()
 }
-async fn call(consumer: &SubcConsumer, method: &str, params: Value) -> Result<Value, CallError> {
+pub(super) async fn call(
+    consumer: &SubcConsumer,
+    method: &str,
+    params: Value,
+) -> Result<Value, CallError> {
     let result = consumer
         .call(
             route(),
@@ -47,7 +51,7 @@ async fn call(consumer: &SubcConsumer, method: &str, params: Value) -> Result<Va
     Ok(serde_json::from_slice(&result).unwrap())
 }
 
-fn seed_registry(path: &Path, devices: &[(PublicKey, &str, &str, &str)]) {
+pub(super) fn seed_registry(path: &Path, devices: &[(PublicKey, &str, &str, &str)]) {
     let binding = enrollment_cli_account_binding(path)
         .unwrap()
         .expect("daemon imported account binding");
@@ -74,6 +78,17 @@ async fn daemon(
     peer_address: Option<&str>,
     script: &str,
 ) -> (DaemonRig, PathBuf, String) {
+    start_computer(binary, key, peer, peer_address, script, |_| {}).await
+}
+
+pub(super) async fn start_computer(
+    binary: &Path,
+    key: &DeviceKeypair,
+    peer: PublicKey,
+    peer_address: Option<&str>,
+    script: &str,
+    configure_profile: impl FnOnce(&mut Value),
+) -> (DaemonRig, PathBuf, String) {
     let rig = unique_temp_dir("remote-pairing-computer");
     let store = seed_computer_roster(&rig, peer);
     let key_path = rig.join("key");
@@ -88,9 +103,17 @@ async fn daemon(
         peer_settings["address"] = json!(address);
     }
     let phone_vault = fed_core::profile::PHONE_VAULT_OPERATIONS[0];
-    std::fs::write(&profile, serde_json::to_vec(&rig_profile(json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[peer_settings],
+    // rig_profile() below also sets this; it is spelled out here because the
+    // profile is built in a variable, which the rig-profile guard cannot trace.
+    let mut settings = json!({"device_key_path":key_path,"mdns_advertise":false,"listen_addr":"127.0.0.1:0","peers":[peer_settings],
         "expose_profiles":{"mobile":{"expose":[{"module":"claustrum","operation":phone_vault}]}},"remote_pairing":{"profiles":{"phone":"mobile"}},
-        "rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}))).unwrap()).unwrap();
+        "rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}});
+    configure_profile(&mut settings);
+    std::fs::write(
+        &profile,
+        serde_json::to_vec(&rig_profile(settings)).unwrap(),
+    )
+    .unwrap();
     let script_path = rig.join("operator-script");
     std::fs::write(&script_path, script).unwrap();
     let daemon = start_daemon_in_with_env(binary, rig, None,
@@ -177,7 +200,7 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
             }
 
             let mut stream = TcpStream::connect(&address).await.unwrap();
-            let mut noise = initiate_remote_pairing(&mut stream, &d, t.public(), Purpose::Pair, Mode::Direct).await.unwrap();
+            let mut noise = initiate_remote_pairing(&mut stream, std::sync::Arc::new(d.clone()), t.public(), Purpose::Pair, Mode::Direct).await.unwrap();
             let Frame::Window(binding) = receive(&mut noise, &mut stream).await else { panic!("first frame was not the binding"); };
             assert_eq!(binding.confirmer_key, *c.public().as_bytes());
             let dh = noise.handshake_hash();

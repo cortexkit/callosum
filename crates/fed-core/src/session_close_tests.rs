@@ -443,8 +443,8 @@ async fn hello_then_driver(
     let (mut a, mut b) = tokio::io::duplex(1 << 20);
     let pinned = [alice.public()];
     let (na, nb) = tokio::join!(
-        initiate(&mut a, &alice, bob.public()),
-        respond(&mut b, &bob, &pinned),
+        initiate(&mut a, std::sync::Arc::new(alice.clone()), bob.public()),
+        respond(&mut b, std::sync::Arc::new(bob.clone()), &pinned),
     );
     let (mut na, mut nb) = (na.unwrap(), nb.unwrap());
     send_plaintext(&mut b, &mut nb, &record).await.unwrap();

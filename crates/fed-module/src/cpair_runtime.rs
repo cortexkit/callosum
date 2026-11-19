@@ -656,7 +656,7 @@ impl CpairHub {
         let Some(config) = self.config.get() else {
             return;
         };
-        if RelayNoiseRole::for_side(ticket.grant.side) != RelayNoiseRole::Responder {
+        if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Responder {
             // An acceptor never dials, so it never initiates a pipe's Noise.
             tracing::warn!(target: "runtime",
                 "computer pairing: refusing a relay grant that would make the acceptor initiate");
@@ -747,12 +747,12 @@ pub(crate) struct CpairAccepted {
 pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     message1: &[u8; MESSAGE_1_LEN],
-    local: &DeviceKeypair,
+    local: &Arc<DeviceKeypair>,
     hub: &CpairHub,
     accepted_at: Instant,
     admitted: bool,
 ) -> Option<(NoiseSession, CpairAccepted)> {
-    let handshake = fed_core::pairing::computer_pairing_trial(message1, local).ok()??;
+    let handshake = fed_core::pairing::computer_pairing_trial(message1, local.clone()).ok()??;
     if !admitted {
         return None;
     }
@@ -1832,7 +1832,7 @@ async fn attempt(
 }
 
 async fn dial_direct(
-    keypair: &DeviceKeypair,
+    keypair: &Arc<DeviceKeypair>,
     target: PublicKey,
     addr: &str,
 ) -> Option<(Box<dyn CpairStream>, NoiseSession)> {
@@ -1843,7 +1843,7 @@ async fn dial_direct(
     let _ = stream.set_nodelay(true);
     let noise = tokio::time::timeout(
         DIRECT_DIAL_BUDGET,
-        fed_core::transport::initiate_computer_pairing(&mut stream, keypair, target),
+        fed_core::transport::initiate_computer_pairing(&mut stream, keypair.clone(), target),
     )
     .await
     .ok()?
@@ -1866,7 +1866,7 @@ async fn dial_relay(
             }
             Err(_) => return None,
         };
-    if RelayNoiseRole::for_side(ticket.grant.side) != RelayNoiseRole::Initiator {
+    if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Initiator {
         return None;
     }
     let mut carrier = crate::rdv_relay::connect_relay_carrier_for_pairing(
@@ -1877,10 +1877,13 @@ async fn dial_relay(
     )
     .await
     .ok()?;
-    let noise =
-        fed_core::transport::initiate_computer_pairing(&mut carrier, &config.keypair, target)
-            .await
-            .ok()?;
+    let noise = fed_core::transport::initiate_computer_pairing(
+        &mut carrier,
+        config.keypair.clone(),
+        target,
+    )
+    .await
+    .ok()?;
     Some((Box::new(carrier), noise))
 }
 

@@ -5,20 +5,124 @@ use std::{
     fmt, fs,
     io::{self, ErrorKind},
     path::Path,
+    sync::Arc,
 };
 
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signer, SigningKey};
-use rand::random;
+use rand::{random, rngs::OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use std::io::Write;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 /// Bytes in an X25519 public or private key.
 pub const KEY_LEN: usize = 32;
 
 /// Bytes in an Ed25519 private seed or public key.
 pub const ED25519_KEY_LEN: usize = 32;
+
+/// An Ed25519 verifying key in its 32-byte encoding.
+pub type Ed25519Public = [u8; ED25519_KEY_LEN];
+
+/// An Ed25519 signature in its 64-byte encoding.
+pub type Signature = [u8; 64];
+
+/// An X25519 result. The owned bytes are wiped on drop and never formatted.
+pub struct SharedSecret(Zeroizing<[u8; KEY_LEN]>);
+
+impl SharedSecret {
+    /// Wrap the bytes returned by an X25519 operation.
+    pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Borrow the secret bytes without making another owned copy.
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+}
+
+/// A local key provider failed to supply usable key material or perform an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderError {
+    /// This identity has no Ed25519 companion.
+    MissingSigner,
+    /// The required key is currently unavailable.
+    Unavailable,
+    /// The provider could not perform Diffie–Hellman.
+    DhFailed,
+    /// The provider could not sign the message.
+    SigningFailed,
+    /// The provider returned an all-zero Diffie–Hellman result.
+    AllZeroSharedSecret,
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingSigner => "identity has no Ed25519 signing key",
+            Self::Unavailable => "provider key is unavailable",
+            Self::DhFailed => "provider could not perform X25519",
+            Self::SigningFailed => "provider could not sign with Ed25519",
+            Self::AllZeroSharedSecret => "provider returned an all-zero X25519 secret",
+        })
+    }
+}
+
+impl Error for ProviderError {}
+
+/// Supplies a stable X25519 identity without exporting its private key.
+///
+/// These methods run synchronously inside handshakes and proof construction.
+/// Implementations must not block; use key material that is already available.
+pub trait IdentityProvider: Send + Sync {
+    /// The static public key corresponding to the provider's DH operation.
+    fn public_key(&self) -> PublicKey;
+
+    /// Perform X25519 with a checked peer public key.
+    fn dh(&self, peer_public: PublicKey) -> Result<SharedSecret, ProviderError>;
+}
+
+/// Supplies the Ed25519 key and signatures for cloud authentication.
+///
+/// Both methods run synchronously during proof construction and must not
+/// block. Use key material that is already available.
+pub trait CloudSigner: Send + Sync {
+    /// Return the public key corresponding to the provider's signatures.
+    fn public_key(&self) -> Result<Ed25519Public, ProviderError>;
+
+    /// Sign the message with the provider's Ed25519 key.
+    fn sign(&self, message: &[u8]) -> Result<Signature, ProviderError>;
+}
+
+impl<T: IdentityProvider + ?Sized> IdentityProvider for Arc<T> {
+    fn public_key(&self) -> PublicKey {
+        T::public_key(self)
+    }
+
+    fn dh(&self, peer_public: PublicKey) -> Result<SharedSecret, ProviderError> {
+        T::dh(self, peer_public)
+    }
+}
+
+impl<T: CloudSigner + ?Sized> CloudSigner for Arc<T> {
+    fn public_key(&self) -> Result<Ed25519Public, ProviderError> {
+        T::public_key(self)
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Signature, ProviderError> {
+        T::sign(self, message)
+    }
+}
+
+pub(crate) fn reject_zero_secret(bytes: &[u8; KEY_LEN]) -> Result<(), ProviderError> {
+    if bool::from(bytes.ct_eq(&[0; KEY_LEN])) {
+        return Err(ProviderError::AllZeroSharedSecret);
+    }
+    Ok(())
+}
 
 /// Hex chars in a fingerprint: first 16 bytes (128 bits) of SHA-256(pubkey).
 pub const FINGERPRINT_HEX_LEN: usize = 32;
@@ -374,38 +478,40 @@ impl fmt::Debug for PushSealKeypair {
 
 /// This device's static keypair. The private key stays in this struct and the
 /// vault; it is never logged, serialized into errors, or sent to a peer
-/// (fed-wire I4) — Noise consumes it by reference at handshake build time.
+/// (fed-wire I4). Noise uses the public key and DH operation instead.
 pub struct DeviceKeypair {
-    private: [u8; KEY_LEN],
+    private: Zeroizing<[u8; KEY_LEN]>,
     public: PublicKey,
     cloud_signing: Option<CloudSigningKeypair>,
 }
 
+impl Clone for DeviceKeypair {
+    fn clone(&self) -> Self {
+        self.clone_keypair()
+    }
+}
+
 impl DeviceKeypair {
+    fn clone_keypair(&self) -> Self {
+        Self {
+            private: self.private.clone(),
+            public: self.public,
+            cloud_signing: self.cloud_signing.as_ref().map(|key| CloudSigningKeypair {
+                signing: key.signing.clone(),
+            }),
+        }
+    }
+
     /// Generate a fresh identity for first-start vault provisioning.
     pub fn generate() -> Result<Self, IdentityError> {
-        let keypair = snow::Builder::new(
-            crate::transport::NOISE_PATTERN
-                .parse()
-                .expect("static Noise pattern string parses"),
-        )
-        .generate_keypair()
-        .map_err(|_| IdentityError::Keygen)?;
-        let private: [u8; KEY_LEN] = keypair
-            .private
-            .as_slice()
-            .try_into()
+        let mut private = Zeroizing::new([0; KEY_LEN]);
+        OsRng
+            .try_fill_bytes(private.as_mut())
             .map_err(|_| IdentityError::Keygen)?;
-        let public: [u8; KEY_LEN] = keypair
-            .public
-            .as_slice()
-            .try_into()
-            .map_err(|_| IdentityError::Keygen)?;
-        Ok(Self {
+        Ok(Self::from_private(
             private,
-            public: PublicKey(public),
-            cloud_signing: Some(CloudSigningKeypair::generate()),
-        })
+            Some(CloudSigningKeypair::generate()),
+        ))
     }
 
     pub fn public(&self) -> PublicKey {
@@ -422,7 +528,7 @@ impl DeviceKeypair {
         let signing = self.require_cloud_signing_key()?;
         let mut bytes = Vec::with_capacity(65);
         bytes.push(1);
-        bytes.extend_from_slice(&self.private);
+        bytes.extend_from_slice(self.private.as_ref());
         bytes.extend_from_slice(&signing.signing.to_bytes());
         Ok(bytes)
     }
@@ -434,20 +540,19 @@ impl DeviceKeypair {
             ));
         }
         let private: [u8; 32] = bytes[1..33].try_into().expect("checked length");
-        Ok(Self {
-            private,
-            public: PublicKey(MontgomeryPoint::mul_base_clamped(private).to_bytes()),
-            cloud_signing: Some(CloudSigningKeypair::from_seed(
+        Ok(Self::from_private(
+            Zeroizing::new(private),
+            Some(CloudSigningKeypair::from_seed(
                 bytes[33..].try_into().expect("checked length"),
             )),
-        })
+        ))
     }
 
     /// Complete a legacy import in memory. On restart, reuse the already stored
     /// companion rather than generating a different one for the same old file.
     pub fn complete_for_vault(&mut self, existing: Option<&Self>) -> Result<(), IdentityError> {
         if let Some(existing) = existing {
-            if self.private != existing.private {
+            if *self.private != *existing.private {
                 return Err(IdentityError::KeyFileParse(
                     "identity differs from vault".into(),
                 ));
@@ -480,8 +585,35 @@ impl DeviceKeypair {
             .ok_or(IdentityError::CloudSigningKeyMissing)
     }
 
-    /// Private key bytes for the Noise builder. Crate-internal: only the
-    /// transport layer may read the secret.
+    fn from_private(
+        private: Zeroizing<[u8; KEY_LEN]>,
+        cloud_signing: Option<CloudSigningKeypair>,
+    ) -> Self {
+        let public = PublicKey(MontgomeryPoint::mul_base_clamped(*private).to_bytes());
+        Self {
+            private,
+            public,
+            cloud_signing,
+        }
+    }
+
+    fn derive_shared_secret(&self, peer: PublicKey) -> Result<SharedSecret, ProviderError> {
+        let shared = SharedSecret::from_bytes(
+            MontgomeryPoint(*peer.as_bytes())
+                .mul_clamped(*self.private)
+                .to_bytes(),
+        );
+        reject_zero_secret(shared.as_bytes())?;
+        Ok(shared)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_for_test(private: [u8; KEY_LEN]) -> Self {
+        Self::from_private(Zeroizing::new(private), None)
+    }
+
+    /// Raw key access for interoperability tests against the default resolver.
+    #[cfg(test)]
     pub(crate) fn private_bytes(&self) -> &[u8; KEY_LEN] {
         &self.private
     }
@@ -581,7 +713,7 @@ impl DeviceKeypair {
             None => None,
         };
         Ok(Self {
-            private,
+            private: Zeroizing::new(private),
             public,
             cloud_signing,
         })
@@ -589,13 +721,37 @@ impl DeviceKeypair {
 
     fn key_file(&self) -> KeyFile {
         KeyFile {
-            private_key_hex: hex::encode(self.private),
+            private_key_hex: hex::encode(self.private.as_ref()),
             public_key_hex: self.public.to_hex(),
             ed25519_private_hex: self
                 .cloud_signing
                 .as_ref()
                 .map(CloudSigningKeypair::private_key_hex),
         }
+    }
+}
+
+impl IdentityProvider for DeviceKeypair {
+    fn public_key(&self) -> PublicKey {
+        self.public()
+    }
+
+    fn dh(&self, peer_public: PublicKey) -> Result<SharedSecret, ProviderError> {
+        self.derive_shared_secret(peer_public)
+    }
+}
+
+impl CloudSigner for DeviceKeypair {
+    fn public_key(&self) -> Result<Ed25519Public, ProviderError> {
+        self.require_cloud_signing_key()
+            .map(CloudSigningKeypair::public_key_bytes)
+            .map_err(|_| ProviderError::MissingSigner)
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Signature, ProviderError> {
+        self.require_cloud_signing_key()
+            .map(|key| key.sign(message))
+            .map_err(|_| ProviderError::MissingSigner)
     }
 }
 

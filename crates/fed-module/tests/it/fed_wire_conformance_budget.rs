@@ -935,7 +935,11 @@ async fn serving_14_12_removed_key_redial() {
     };
     let key = DeviceKeypair::load(&rig.peer_key).expect("removed peer key");
     let server = PublicKey::from_hex(&rig.serving_public_key).expect("server key");
-    let outcome = tokio::time::timeout(READ_TIMEOUT, initiate(&mut stream, &key, server)).await;
+    let outcome = tokio::time::timeout(
+        READ_TIMEOUT,
+        initiate(&mut stream, std::sync::Arc::new(key.clone()), server),
+    )
+    .await;
     let observed = match &outcome {
         Ok(Ok(_)) => panic!("(c) the removed key completed the Noise handshake"),
         Ok(Err(error)) => format!("initiator failed: {error}"),
