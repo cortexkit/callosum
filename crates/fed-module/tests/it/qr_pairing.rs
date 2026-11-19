@@ -159,6 +159,7 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
 #[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
 async fn pairing_qr_management_scripted_operator_and_subscription() {
     use crate::common::{binary_cache::ckdev_binary, start_daemon_in_with_env};
+    use crate::common::{conformance::serving::hello_params, conformance_peer::ConformancePeer};
     use fed_module::{PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_WATCH_OPERATION};
     use subc_client_rs::{
         CallError, CallOptions, ConsumerOptions, SubcConsumer, SubscribeOptions, SubscriptionEnd,
@@ -195,9 +196,11 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
         ]).await;
     let address = wait_for_callosum_listener(&daemon, Duration::from_secs(90)).await;
     let store = daemon_store(&daemon.rig.join("data")).unwrap();
-    let phone =
-        PublicKey::from_hex("8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f")
-            .unwrap();
+    let phone_keypair = DeviceKeypair::generate().unwrap();
+    let phone = phone_keypair.public();
+    let phone_key = keys.join("phone.key");
+    phone_keypair.save(&phone_key).unwrap();
+    let phone_secret = phone_keypair.secret_bytes().unwrap();
     let binding = enrollment_cli_account_binding(&store)
         .unwrap()
         .expect("daemon imported the public account binding");
@@ -245,7 +248,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
         assert_eq!(open, json!({"state":"open"}));
         all_notices.push(open);
         let (mut socket, mut transport, words) =
-            management_phone(&address, local.public(), &psk).await;
+            management_phone(&address, local.public(), &psk, &phone_secret[1..33]).await;
         transcripts.push(words.clone());
         let claimed = management_notice(&mut watch).await;
         assert_eq!(claimed["state"], "claimed");
@@ -345,6 +348,34 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
             )
             .await
             .unwrap();
+        let len = tokio::time::timeout(Duration::from_secs(30), socket.read_u32_le())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ciphertext = vec![0; len as usize];
+        socket.read_exact(&mut ciphertext).await.unwrap();
+        let mut plain = vec![0; len as usize];
+        let n = transport.read_message(&ciphertext, &mut plain).unwrap();
+        assert_eq!(
+            &plain[..n],
+            if grant {
+                granted_frame()
+            } else {
+                fed_core::pairing::declined_frame()
+            }
+        );
+        if grant {
+            let params = hello_params(
+                "a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1",
+                &["mgmt-v1"],
+                "e1e1e1e1-e1e1-41e1-81e1-e1e1e1e1e1e1",
+            );
+            let mut peer =
+                ConformancePeer::try_dial(&address, &phone_key, &local.public().to_hex(), params)
+                    .await
+                    .expect("first ordinary dial immediately after the QR grant");
+            assert!(peer.hello().await.peer_supports_mgmt());
+        }
         prompts += 1;
         expect_operator_result(&events, prompts, "approved").await;
         assert_eq!(
@@ -390,22 +421,6 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
             assert!(notice.get("words").is_none() && notice.get("words_hash").is_none());
             assert!(!notice.to_string().contains(&words));
         }
-        let len = tokio::time::timeout(Duration::from_secs(30), socket.read_u32_le())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut ciphertext = vec![0; len as usize];
-        socket.read_exact(&mut ciphertext).await.unwrap();
-        let mut plain = vec![0; len as usize];
-        let n = transport.read_message(&ciphertext, &mut plain).unwrap();
-        assert_eq!(
-            &plain[..n],
-            if grant {
-                granted_frame()
-            } else {
-                fed_core::pairing::declined_frame()
-            }
-        );
         let retry = consumer
             .call(
                 target.clone(),
@@ -456,12 +471,12 @@ async fn management_phone(
     address: &str,
     computer: PublicKey,
     psk: &[u8; 32],
+    private: &[u8],
 ) -> (TcpStream, snow::TransportState, String) {
-    let private: [u8; 32] = std::array::from_fn(|i| i as u8);
     let mut hs = snow::Builder::new(PAIRING_PATTERN.parse().unwrap())
         .prologue(b"subc-fed/1")
         .unwrap()
-        .local_private_key(&private)
+        .local_private_key(private)
         .unwrap()
         .remote_public_key(computer.as_bytes())
         .unwrap()

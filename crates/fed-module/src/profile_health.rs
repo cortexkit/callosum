@@ -432,6 +432,12 @@ impl ProfileHealthGauge {
         self.state.lock_published().report.clone()
     }
 
+    pub(crate) fn request_reconcile(&self) {
+        let (control, wake) = &*self.stop;
+        control.lock().unwrap_or_else(|p| p.into_inner()).requested += 1;
+        wake.notify_all();
+    }
+
     // Startup and deterministic tests use the same owned worker as periodic
     // reconciliation, with an acknowledgement rather than a wall-clock wait.
     pub(crate) fn reconcile_now(&self) {

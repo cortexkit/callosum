@@ -439,6 +439,7 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     mut noise: NoiseSession,
     pending: Pending,
     store: Arc<FedStore>,
+    grant_publisher: Arc<crate::runtime::GrantPublisher>,
 ) {
     use fed_core::session::{send_pairing_result_bounded, PairingResult};
     let mut tick = tokio::time::interval(Duration::from_millis(200));
@@ -450,7 +451,7 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     let mut verification_error = None;
     let mut verified = false;
     let mut eof = false;
-    let result = loop {
+    let (mut result, attest_only) = loop {
         tokio::select! {
             biased;
             _ = tokio::time::sleep_until(pending.deadline) => {
@@ -467,12 +468,12 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(Ok(Some(row))) => {
                         verified |= row.attest_public_key.is_some() && row.class == "phone";
                         match row.state.as_str() {
-                            "granted" => PairingResult::Granted,
-                            "declined" => PairingResult::Declined,
-                            _ => PairingResult::Expired,
+                            "granted" => (PairingResult::Granted, row.attest_target.is_some()),
+                            "declined" => (PairingResult::Declined, false),
+                            _ => (PairingResult::Expired, false),
                         }
                     },
-                    _ => PairingResult::Expired,
+                    _ => (PairingResult::Expired, false),
                 };
             }
             _ = tick.tick() => {
@@ -483,13 +484,13 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(Ok(Some(row))) => {
                         verified |= row.attest_public_key.is_some() && row.class == "phone";
                         match row.state.as_str() {
-                            "granted" => break PairingResult::Granted,
-                            "declined" => break PairingResult::Declined,
-                            "expired" => break PairingResult::Expired,
+                            "granted" => break (PairingResult::Granted, row.attest_target.is_some()),
+                            "declined" => break (PairingResult::Declined, false),
+                            "expired" => break (PairingResult::Expired, false),
                             _ => {},
                         }
                     },
-                    Ok(Ok(None)) => break PairingResult::Expired,
+                    Ok(Ok(None)) => break (PairingResult::Expired, false),
                     Ok(Err(_)) | Err(_) => {},
                 }
             }
@@ -523,6 +524,15 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     };
+    if matches!(result, PairingResult::Granted)
+        && !attest_only
+        && grant_publisher
+            .publish_granted_peer(&store, noise.peer_static())
+            .await
+            == crate::runtime::GrantPublication::Withdrawn
+    {
+        result = PairingResult::Declined;
+    }
     if verified {
         tracing::info!(target: "runtime", "QR pairing window {}: release build verified", pending.id);
     } else {

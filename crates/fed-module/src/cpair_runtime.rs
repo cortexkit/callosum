@@ -221,6 +221,7 @@ impl AnswerSlot {
 /// This computer's computer pairing state.
 pub struct CpairHub {
     store: Arc<FedStore>,
+    grant_publisher: Arc<crate::runtime::GrantPublisher>,
     live: StdMutex<HashMap<i64, Arc<LiveWindow>>>,
     config: OnceLock<CpairConfig>,
     /// Held across every open and cancel, from the store write to the live
@@ -345,8 +346,16 @@ use rand::TryRngCore as _;
 
 impl CpairHub {
     pub fn new(store: Arc<FedStore>) -> Arc<Self> {
+        Self::with_grant_publisher(store, Arc::default())
+    }
+
+    pub(crate) fn with_grant_publisher(
+        store: Arc<FedStore>,
+        grant_publisher: Arc<crate::runtime::GrantPublisher>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            grant_publisher,
             live: StdMutex::new(HashMap::new()),
             config: OnceLock::new(),
             windows: StdMutex::new(()),
@@ -1537,6 +1546,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                     .end(Some(ByeCode::Failed), CpairState::Failed, "interrupted")
                     .await;
             }
+        }
+        if self
+            .hub
+            .grant_publisher
+            .publish_granted_peer(&self.hub.store, self.window.target)
+            .await
+            == crate::runtime::GrantPublication::Withdrawn
+        {
+            return self
+                .end(Some(ByeCode::Failed), CpairState::Failed, "grant_withdrawn")
+                .await;
         }
         tracing::info!(target: "runtime",
             "computer pairing window {}: {} paired as a computer", self.id, display_name(&self.window));

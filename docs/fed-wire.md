@@ -80,6 +80,8 @@ Binds the outer protocol identity + version into the handshake hash: a peer spea
 - **The one exception is an open QR pairing window (§3.6).** An unpinned initiator gets message 2 only if its message 1 proves the window's secret and every §3.6 check passes; otherwise this section's rule holds unchanged, and the initiator gets zero bytes.
 - **The other exception is an open computer pairing window (§3.8).** The key it names gets message 2 only for a message 1 under the computer pairing prologue that passes every §3.8 check. That key is still not pinned for ordinary sessions, and every other key gets zero bytes.
 - **Remote pairing is a separate exception (§3.10).** A named key may be admitted under the remote-pairing ceremony or status prologue only by that purpose's rules. Neither admission pins a key for ordinary sessions.
+
+For QR, computer and remote pairing, Callosum makes the device admissible for ordinary sessions before reporting the grant when publication finishes within 10 seconds; otherwise it reports the durable grant and the device may need to retry.
 - **Share sessions (§3.7) are pinned exactly like ordinary ones.** Nothing in the handshake tells them apart: a share session is an ordinary §3.1 handshake whose initiator's hello carries `session_kind: "share"` and no `connection_attempt_id` (§6).
 - **Leaf bridges (§3.9) are pinned exactly like ordinary sessions too**, over a direct connection or a relay pipe: an ordinary §3.1 handshake whose initiator's hello carries `session_kind: "leaf_bridge"`.
 
