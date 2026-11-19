@@ -20,6 +20,7 @@ use std::{
 
 use fed_core::{identity::DeviceKeypair, rdv::AccountSigningKeyPin};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::{rdv_control::RendezvousCredential, store::FedStore};
 
@@ -36,9 +37,64 @@ pub fn configured_token_import(profile_raw: &str) -> Result<Option<PathBuf>, Str
 struct TokenState {
     path: Option<PathBuf>,
     token: Result<Option<String>, String>,
+    pin_digest: Option<String>,
     dirty: bool,
     backend: Option<Arc<vault::Backend>>,
     legacy_unimportable: Vec<PathBuf>,
+}
+
+const CREDENTIAL_BINDING_ERROR: &str =
+    "device credential does not match the stored account signing pin; repair with ck callosum login";
+
+/// Bind a stored bearer to the account and signing-key pin that accompanied it.
+/// The digest is lower-case SHA-256 hex over the `ck-callosum-token-pin/v1`
+/// domain tag, account ID, key ID and pinned public-key hex, in that order.
+/// Each field is its UTF-8 bytes prefixed with a big-endian 64-bit byte length.
+fn credential_pin_digest(account: &str, pin: &AccountSigningKeyPin) -> String {
+    let mut digest = Sha256::new();
+    for field in [
+        "ck-callosum-token-pin/v1",
+        account,
+        &pin.key_id,
+        &pin.ed25519_pubkey_hex,
+    ] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultToken {
+    device_token: String,
+    pin_digest: Option<String>,
+}
+
+impl VaultToken {
+    fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.first() == Some(&b'{') {
+            return serde_json::from_slice(bytes).map_err(|_| CREDENTIAL_BINDING_ERROR.into());
+        }
+        let device_token = String::from_utf8(bytes.to_vec())
+            .map_err(|_| "invalid device token vault payload".to_owned())?;
+        Ok(Self {
+            device_token,
+            pin_digest: None,
+        })
+    }
+
+    fn write(backend: &vault::Backend, token: &str, digest: Option<&str>) -> Result<(), String> {
+        match digest {
+            Some(digest) => {
+                let bytes = serde_json::to_vec(&json!({"device_token":token,"pin_digest":digest}))
+                    .map_err(|_| "could not encode bound device credential")?;
+                backend.write(vault::DEVICE_TOKEN, &bytes, false)
+            }
+            // Without an account pin there is no credential to bind yet.
+            None => backend.write(vault::DEVICE_TOKEN, token.as_bytes(), false),
+        }
+    }
 }
 
 pub struct SecretSource {
@@ -64,6 +120,7 @@ impl SecretSource {
             token: Mutex::new(TokenState {
                 path: None,
                 token: Ok(None),
+                pin_digest: None,
                 dirty: false,
                 backend: None,
                 legacy_unimportable: Vec::new(),
@@ -190,12 +247,55 @@ impl SecretSource {
     }
 
     pub fn token(&self) -> Result<String, String> {
-        self.token
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .token
-            .clone()?
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        self.checked_token(&state)?
+            .map(str::to_owned)
             .ok_or_else(|| "this computer is not enrolled; run ck callosum enroll".into())
+    }
+
+    fn read_pin(&self) -> Result<Option<AccountSigningKeyPin>, String> {
+        self.store
+            .enrollment_field("account_signing_key")
+            .map_err(|error| error.to_string())?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| error.to_string())
+    }
+
+    fn stored_account(&self) -> Result<Option<String>, String> {
+        self.store
+            .enrollment_field("account_id")
+            .map_err(|error| error.to_string())?
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::flatten)
+            .map_err(|error| error.to_string())
+    }
+
+    fn check_binding(
+        &self,
+        state: &TokenState,
+        pin: Option<&AccountSigningKeyPin>,
+    ) -> Result<(), String> {
+        if let Some(digest) = &state.pin_digest {
+            let pin = pin.ok_or(CREDENTIAL_BINDING_ERROR)?;
+            let account = self
+                .stored_account()
+                .map_err(|_| CREDENTIAL_BINDING_ERROR)?;
+            if *digest != credential_pin_digest(account.as_deref().unwrap_or_default(), pin) {
+                return Err(CREDENTIAL_BINDING_ERROR.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn checked_token<'a>(&self, state: &'a TokenState) -> Result<Option<&'a str>, String> {
+        let token = state.token.as_ref().map_err(Clone::clone)?.as_deref();
+        if state.pin_digest.is_some() {
+            let pin = self.read_pin().map_err(|_| CREDENTIAL_BINDING_ERROR)?;
+            self.check_binding(state, pin.as_ref())?;
+        }
+        Ok(token)
     }
 
     /// Authentication needs the current token and public pin, not a scan of
@@ -210,15 +310,19 @@ impl SecretSource {
             .token
             .clone()?
             .ok_or("this computer is not enrolled")?;
-        let account_signing_key = self
-            .store
-            .enrollment_field("account_signing_key")
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "account signing pin is missing; run ck callosum login".to_string())?;
+        let pin = self.read_pin().map_err(|error| {
+            if state.pin_digest.is_some() {
+                CREDENTIAL_BINDING_ERROR.to_owned()
+            } else {
+                error
+            }
+        })?;
+        self.check_binding(&state, pin.as_ref())?;
+        let account_signing_key =
+            pin.ok_or("account signing pin is missing; run ck callosum login")?;
         Ok(RendezvousCredential {
             device_token,
-            account_signing_key: serde_json::from_value(account_signing_key)
-                .map_err(|e| e.to_string())?,
+            account_signing_key,
             tombstones: Vec::new(),
             device_joined: Vec::new(),
             acked_device_fingerprints: Vec::new(),
@@ -229,29 +333,33 @@ impl SecretSource {
     /// The expected token also protects an in-flight renewal from a local login.
     pub fn renew_token(&self, expected: &str, renewed: String) -> Result<bool, String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        if state.token.as_ref().ok().and_then(|token| token.as_deref()) != Some(expected) {
+        if self.checked_token(&state)? != Some(expected) {
             return Ok(false);
         }
-        state.token = Ok(Some(renewed.clone()));
+        if state.backend.is_some() && state.pin_digest.is_none() {
+            if let Some(pin) = self.read_pin()? {
+                let account = self.stored_account()?;
+                state.pin_digest = Some(credential_pin_digest(
+                    account.as_deref().unwrap_or_default(),
+                    &pin,
+                ));
+            }
+        }
+        state.token = Ok(Some(renewed));
         state.dirty = true;
-        Self::persist_locked(&mut state)?;
+        self.persist_locked(&mut state)?;
         Ok(true)
     }
 
-    fn persist_locked(state: &mut TokenState) -> Result<(), String> {
+    fn persist_locked(&self, state: &mut TokenState) -> Result<(), String> {
         if state.dirty {
             let path = state
                 .path
                 .as_deref()
                 .ok_or("rendezvous is not configured")?;
-            let token = state
-                .token
-                .as_ref()
-                .map_err(Clone::clone)?
-                .as_deref()
-                .ok_or("no device token")?;
+            let token = self.checked_token(state)?.ok_or("no device token")?;
             if let Some(backend) = &state.backend {
-                backend.write(vault::DEVICE_TOKEN, token.as_bytes(), false)?;
+                VaultToken::write(backend, token, state.pin_digest.as_deref())?;
             } else {
                 files::write_token_file(path, token)?;
             }
@@ -262,7 +370,7 @@ impl SecretSource {
 
     /// Retry a failed backend write without asking the cloud to issue another token.
     pub fn persist(&self) -> Result<(), String> {
-        Self::persist_locked(&mut self.token.lock().unwrap_or_else(|p| p.into_inner()))
+        self.persist_locked(&mut self.token.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     pub fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), String> {
@@ -271,27 +379,42 @@ impl SecretSource {
             return Err("rendezvous is not configured".into());
         }
         let account = crate::rdv_control::decode_device_token_account_id(&token).ok();
+        let digest = state
+            .backend
+            .as_ref()
+            .map(|_| credential_pin_digest(account.as_deref().unwrap_or_default(), &pin));
         self.store
             .set_enrollment_fields(&[
                 ("account_signing_key", json!(pin)),
                 ("account_id", json!(account)),
             ])
             .map_err(|e| e.to_string())?;
-        state.token = Ok(Some(token.clone()));
-        state.dirty = true;
-        Self::persist_locked(&mut state)?;
+        let written = if let Some(backend) = &state.backend {
+            VaultToken::write(backend, &token, digest.as_deref())
+        } else {
+            files::write_token_file(
+                state.path.as_deref().expect("checked credential path"),
+                &token,
+            )
+        };
+        // A failed login must not publish an unacknowledged bearer or retry
+        // the old login's queued renewal under the now different pin.
+        state.dirty = false;
+        if let Err(error) = written {
+            state.token = Err(CREDENTIAL_BINDING_ERROR.into());
+            state.pin_digest = digest;
+            return Err(error);
+        }
+        state.token = Ok(Some(token));
+        state.pin_digest = digest;
         if !state.legacy_unimportable.is_empty() {
             let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
-            let confirmed = backend
+            let raw = backend
                 .read(vault::DEVICE_TOKEN)?
                 .ok_or("device token disappeared after login")?;
-            if Some(confirmed.as_slice())
-                != state
-                    .token
-                    .as_ref()
-                    .ok()
-                    .and_then(|t| t.as_ref())
-                    .map(|t| t.as_bytes())
+            let confirmed = VaultToken::decode(&raw)?;
+            if Some(confirmed.device_token.as_str()) != self.checked_token(&state)?
+                || confirmed.pin_digest != state.pin_digest
             {
                 return Err(
                     "device token read-back differs after login; keeping legacy file".into(),
@@ -313,17 +436,15 @@ impl SecretSource {
 
     pub fn account_id(&self) -> Result<Option<String>, String> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        match &state.token {
-            Ok(None) => Ok(None),
-            Ok(Some(token)) if token.trim().is_empty() => Ok(None),
-            Ok(Some(token)) => crate::rdv_control::decode_device_token_account_id(token).map(Some),
-            Err(error) => Err(error.clone()),
-        }
+        self.checked_token(&state)?
+            .filter(|token| !token.trim().is_empty())
+            .map(crate::rdv_control::decode_device_token_account_id)
+            .transpose()
     }
 
     pub fn account_pin(&self) -> Result<Option<Value>, String> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(token) = state.token.as_ref().map_err(Clone::clone)? else {
+        let Some(token) = self.checked_token(&state)? else {
             return Ok(None);
         };
         if token.trim().is_empty() {
