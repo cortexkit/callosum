@@ -329,7 +329,7 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
     let read = crate::remote_providers::handle_value(
         Some(&runtime),
         Some(&subc_protocol::Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         }),
         &serde_json::json!({"method":crate::REMOTE_PROVIDERS_READ_OPERATION,"params":{}}),
     )

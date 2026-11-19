@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn push_device_read_requires_prefrontal_core_before_worker_access() {
+async fn push_device_read_requires_prefrontal_before_worker_access() {
     let target = "ab".repeat(32);
     let value: Value = serde_json::from_slice(&push_device_read_request(&target)).unwrap();
     let direct = subc_protocol::Principal::Direct;
@@ -13,7 +13,7 @@ async fn push_device_read_requires_prefrontal_core_before_worker_access() {
         let outcome = handle_local_push_device_read_value(None, caller, &value).await;
         assert!(
             matches!(outcome, HandlerOutcome::Error { ref code, .. } if code == "fed_not_authorized"),
-            "non-core caller reached the push worker: {outcome:?}"
+            "non-prefrontal caller reached the push worker: {outcome:?}"
         );
     }
 }
@@ -92,9 +92,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.remote_pairing_candidates_read", "direct caller"),
         ("callosum.remote_pairing_permission_set", "direct caller"),
         ("callosum.vault_hold_clear", "direct caller"),
-        ("callosum.push_device_read", "reserved:prefrontal-core"),
-        ("callosum.push_targets_read", "reserved:prefrontal-core"),
-        ("callosum.push_submit", "reserved:prefrontal-core"),
+        ("callosum.push_device_read", "reserved:prefrontal"),
+        ("callosum.push_targets_read", "reserved:prefrontal"),
+        ("callosum.push_submit", "reserved:prefrontal"),
         (
             "callosum.paired_devices_read",
             "reserved:claustrum or reserved:ckbus",
@@ -103,14 +103,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "callosum.paired_devices_watch",
             "reserved:claustrum or reserved:ckbus",
         ),
-        (
-            "callosum.remote_providers_read",
-            "reserved:prefrontal or reserved:prefrontal-core",
-        ),
-        (
-            "callosum.remote_providers_watch",
-            "reserved:prefrontal or reserved:prefrontal-core",
-        ),
+        ("callosum.remote_providers_read", "reserved:prefrontal"),
+        ("callosum.remote_providers_watch", "reserved:prefrontal"),
     ];
     let source = include_str!("../main.rs");
     let structure = super::super::source_scan::code(source);
@@ -423,7 +417,7 @@ async fn deferred_access_tool_dispatch_uses_bound_surface_and_scope() {
     .await;
     let mut scope = subc_protocol::scope::ScopeStamp::new(
         subc_protocol::Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         },
         "head",
         1,

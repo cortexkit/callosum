@@ -64,6 +64,85 @@ fn help_lists_the_commands_and_exits_zero() {
     }
 }
 
+#[test]
+fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
+    let top = cli_command().arg("--help").output().unwrap();
+    assert!(top.status.success(), "{top:?}");
+    let stdout = String::from_utf8(top.stdout).unwrap();
+    assert!(stdout.contains("remote-pair|vault-hold"), "{stdout}");
+
+    for (args, expected) in [
+        (
+            &["remote-pair", "--help"][..],
+            &[
+                "remote-pair allow <computer> (--classes phone,app | --off)",
+                "remote-pair add <target-computer> <device> [--class phone|app]",
+                "remote-pair devices",
+            ][..],
+        ),
+        (
+            &["vault-hold", "clear", "--help"][..],
+            &["vault-hold clear <phone>"][..],
+        ),
+    ] {
+        let output = cli_command().args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        for text in expected {
+            assert!(stdout.contains(text), "{args:?}: {stdout}");
+        }
+    }
+
+    for args in [
+        &["remote-pair", "allow", "Build box"][..],
+        &[
+            "remote-pair",
+            "allow",
+            "Build box",
+            "--off",
+            "--classes",
+            "phone",
+        ],
+        &[
+            "remote-pair",
+            "allow",
+            "Build box",
+            "--classes",
+            "phone,,app",
+        ],
+        &[
+            "remote-pair",
+            "allow",
+            "Build box",
+            "--classes",
+            "phone,phone",
+        ],
+        &[
+            "remote-pair",
+            "add",
+            "Build box",
+            "Pocket",
+            "--class",
+            "computer",
+        ],
+        &["remote-pair", "add", "Build box"],
+        &["remote-pair", "devices", "--off"],
+        &["vault-hold", "clear"],
+    ] {
+        let output = cli_command().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("usage: ck callosum {}", args[0])),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("could not reach the subc daemon"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
 /// Placement on another computer runs `ck-callosum --version` to confirm which
 /// build landed, so it prints exactly one line naming the crate version and the
 /// 12-hex commit the binary was built from, and exits 0. The test expects

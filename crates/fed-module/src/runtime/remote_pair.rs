@@ -13,7 +13,7 @@ use fed_core::{
 use rand::TryRngCore as _;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::time::Instant;
@@ -238,8 +238,8 @@ impl TargetWindow {
 
 pub struct RemotePairHub {
     pub(crate) store: Arc<FedStore>,
+    grant_publisher: Arc<crate::runtime::GrantPublisher>,
     config: OnceLock<CpairConfig>,
-    runtime: OnceLock<Weak<crate::runtime::RendezvousRuntime>>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
     controls: Mutex<HashMap<PublicKey, Control>>,
     targets: Mutex<HashMap<PublicKey, Arc<TargetWindow>>>,
@@ -296,10 +296,17 @@ impl RemotePairHub {
         leg
     }
     pub fn new(store: Arc<FedStore>) -> Arc<Self> {
+        Self::with_grant_publisher(store, Arc::default())
+    }
+
+    pub(crate) fn with_grant_publisher(
+        store: Arc<FedStore>,
+        grant_publisher: Arc<crate::runtime::GrantPublisher>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            grant_publisher,
             config: OnceLock::new(),
-            runtime: OnceLock::new(),
             notices: OnceLock::new(),
             controls: Mutex::default(),
             targets: Mutex::default(),
@@ -321,37 +328,13 @@ impl RemotePairHub {
         let _ = self.config.set(config);
     }
 
-    pub(crate) fn attach_runtime(&self, runtime: &Arc<crate::runtime::RendezvousRuntime>) {
-        // The router owns the hub; a strong link back would keep it alive.
-        let _ = self.runtime.set(Arc::downgrade(runtime));
-    }
-
-    async fn wait_for_grant_publication(&self, device: PublicKey, result_deadline: Instant) {
-        let Some(runtime) = self.runtime.get().and_then(Weak::upgrade) else {
-            return;
-        };
-        // Reconciliation is not part of the durable grant transaction. Keep
-        // time for the bounded result write, even if publication is delayed.
-        let now = Instant::now();
-        let publication_deadline = (now + Duration::from_secs(10)).min(
-            result_deadline
-                .checked_sub(Duration::from_millis(500))
-                .unwrap_or(now),
-        );
-        if publication_deadline <= now
-            || !runtime
-                .wait_for_remote_pairing_peer(device, publication_deadline)
-                .await
-        {
-            tracing::warn!(target: "runtime", device = %device.fingerprint(),
-                "remote pairing grant is durable but the listener peer is not yet published");
-        }
-    }
-
     pub fn configure_notices(&self, client: Arc<dyn crate::subc::LocalManagementCall>) {
-        let _ = self.notices.set(Arc::new(
-            crate::config_consent::ManagementService::prefrontal(client),
-        ));
+        let _ = self
+            .notices
+            .set(Arc::new(crate::config_consent::ManagementService::new(
+                client,
+                "prefrontal",
+            )));
     }
 
     pub(crate) fn ready(&self) -> bool {
@@ -646,7 +629,18 @@ impl RemotePairHub {
             Ok(wire::DoneOutcome::NotGranted)
         }).await;
         self.remove_target(window);
-        if let Ok(Ok(outcome)) = outcome {
+        if let Ok(Ok(mut outcome)) = outcome {
+            // Cancellation can race a commit. A durable grant reported by
+            // cleanup must meet the same barrier as the ceremony result.
+            if outcome == wire::DoneOutcome::Granted
+                && self
+                    .grant_publisher
+                    .publish_granted_peer(&self.store, window.row.device.key)
+                    .await
+                    == crate::runtime::GrantPublication::Withdrawn
+            {
+                outcome = wire::DoneOutcome::NotGranted;
+            }
             let refusal = if outcome == wire::DoneOutcome::NotGranted {
                 failure.code
             } else {

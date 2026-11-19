@@ -162,6 +162,8 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
         ],
     );
     seed_registry(&confirmer_store, &[(d.public(), "Phone", "ios", "[]")]);
+    let phone_key = target.rig.join("phone.key");
+    d.save(&phone_key).unwrap();
     let t_client = SubcConsumer::connect(&target.connection_file, ConsumerOptions::default())
         .await
         .unwrap();
@@ -222,6 +224,16 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
             }
             let expected = if case == "grant" { Outcome::Granted { target_key: *t.public().as_bytes() } } else { Outcome::NotGranted };
             assert_eq!(receive(&mut noise, &mut stream).await, Frame::Result(expected));
+            if case == "grant" {
+                let params = crate::common::conformance::serving::hello_params(
+                    "a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1",
+                    &["mgmt-v1"],
+                    "e1e1e1e1-e1e1-41e1-81e1-e1e1e1e1e1e1",
+                );
+                let mut peer = ConformancePeer::try_dial(&address, &phone_key, &t.public().to_hex(), params)
+                    .await.expect("first ordinary dial immediately after the remote grant");
+                assert!(peer.hello().await.peer_supports_mgmt());
+            }
             let terminal: Value = serde_json::from_slice(&watch.events().recv().await.unwrap()).unwrap();
             assert_eq!(terminal["state"], if case == "grant" { "granted" } else { "declined" });
         }).await.expect("direct remote ceremony did not finish");
@@ -255,27 +267,4 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
         .find(|row| row["fingerprint"] == d.public().fingerprint())
         .unwrap();
     assert!(phone["vault_held"].is_null());
-
-    // A device with a receipt must also be able to start an ordinary session.
-    let phone_key = target.rig.join("phone.key");
-    d.save(&phone_key).unwrap();
-    let mut peer = tokio::time::timeout(WAIT, async {
-        // The profile watcher publishes the new peer after the grant.
-        loop {
-            let params = crate::common::conformance::serving::hello_params(
-                "a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1",
-                &["mgmt-v1"],
-                "e1e1e1e1-e1e1-41e1-81e1-e1e1e1e1e1e1",
-            );
-            if let Ok(peer) =
-                ConformancePeer::try_dial(&address, &phone_key, &t.public().to_hex(), params).await
-            {
-                break peer;
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    })
-    .await
-    .expect("granted phone did not get an ordinary session");
-    assert!(peer.hello().await.peer_supports_mgmt());
 }

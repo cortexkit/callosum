@@ -267,6 +267,7 @@ pub(super) async fn run_listener_with_pairing_limits(
                             session.noise,
                             pending,
                             store,
+                            Arc::clone(&router.inner.grant_publisher),
                         ));
                     } else {
                         router.route(stream.into_inner(), session.noise);

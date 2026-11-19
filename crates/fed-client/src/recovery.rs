@@ -590,7 +590,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                 .watermarks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        advance_watermark(&store, &peer_fp, &handle, permit).await;
+        advance_watermark(&store, &peer_fp, &peer_ledger_epoch, &handle, permit).await;
     }
     if let Some(result) = failure {
         return result;
@@ -962,17 +962,18 @@ pub fn settle_state<S: ClientStore, A: RecoveryAccounting>(
     }
 }
 
-/// Publish the durable settled prefix to the session writer.
+/// Publish the durable settled prefix unless recovery marked the peer's ledger epoch unsafe to confirm.
 pub async fn advance_watermark<S: ClientStore>(
     store: &Arc<S>,
     peer_fp: &str,
+    peer_ledger_epoch: &str,
     handle: &SessionHandle,
     permit: &RecoveryPermit,
 ) {
     let watermark = {
-        let peer_fp = peer_fp.to_owned();
+        let (peer_fp, peer_ledger_epoch) = (peer_fp.to_owned(), peer_ledger_epoch.to_owned());
         store_unit(store, permit, move |store| {
-            store.settled_watermark(&peer_fp)
+            crate::read_epoch_watermark(store.as_ref(), &peer_fp, &peer_ledger_epoch)
         })
         .await
     };

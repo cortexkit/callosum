@@ -27,6 +27,7 @@ pub(crate) mod device_approval;
 mod device_approval_ops;
 pub(crate) mod enrollment;
 pub(crate) mod remote_pair;
+mod remote_pair_ops;
 mod secret_ops;
 #[cfg(test)]
 use enrollment::{enrollment_key_path, enrollment_transition_path, push_seal_key_path};
@@ -71,7 +72,7 @@ pub fn run_from_env() -> ExitCode {
 /// prints exactly one non-empty line.
 const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
 
-const TOP_LEVEL_USAGE: &str = "usage: ck callosum <fingerprint|add-peer|peer|expose|verify-code|enroll|withdraw|login|devices|pair|share|hub|roster|trust|audit> ...";
+const TOP_LEVEL_USAGE: &str = "usage: ck callosum <fingerprint|add-peer|peer|expose|verify-code|enroll|withdraw|login|devices|pair|remote-pair|vault-hold|share|hub|roster|trust|audit> ...";
 
 /// The one line `ck-callosum --version` prints: the crate version and the
 /// first 12 hex digits of the commit `build.rs` stamped into the binary. A copy
@@ -116,12 +117,14 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "login" => cmd_login(&args[1..]),
         "devices" => cmd_devices(&args[1..]),
         "pair" => cmd_pair(&args[1..]),
+        "remote-pair" => remote_pair_ops::run(&args[1..]),
+        "vault-hold" => remote_pair_ops::run_vault_hold(&args[1..]),
         "share" => computer_pair::run_share(&args[1..]),
         "hub" => computer_pair::run_hub(&args[1..]),
         "roster" => cmd_roster(&args[1..]),
         "trust" => cmd_trust(&args[1..]),
         other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected fingerprint, add-peer, peer, expose, verify-code, enroll, login, devices, pair, share, hub, roster, or trust)"
+            "unknown command '{other}' (expected fingerprint, add-peer, peer, expose, verify-code, enroll, login, devices, pair, remote-pair, vault-hold, share, hub, roster, or trust)"
         ))),
     }
 }

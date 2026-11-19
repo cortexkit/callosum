@@ -1235,10 +1235,15 @@ impl PeerLink {
     }
 
     pub(super) async fn teardown_providers(&self) {
+        self.teardown_providers_with_mode(ProviderStopMode::Abort)
+            .await;
+    }
+
+    async fn teardown_providers_with_mode(&self, mode: ProviderStopMode) {
         let _peer_reconcile = self.catalog_processing.lock().await;
         self.clear_pending_provider_reconcile();
         let mut providers = ProviderSetLease::take(&self.providers);
-        providers.providers_mut().teardown_all().await;
+        providers.providers_mut().teardown_all(mode).await;
         providers.release();
     }
 
@@ -1294,10 +1299,15 @@ impl PeerLink {
     }
 
     pub(super) async fn teardown_reachable_close(&self) {
-        self.teardown_reachable_close_inner(false).await;
+        self.teardown_reachable_close_inner(false, ProviderStopMode::Abort)
+            .await;
     }
 
-    pub(super) async fn teardown_reachable_close_inner(&self, retain_providers: bool) {
+    pub(super) async fn teardown_reachable_close_inner(
+        &self,
+        retain_providers: bool,
+        mode: ProviderStopMode,
+    ) {
         self.admission.clear_rotating();
         self.admission.down("peer session closed");
         self.session.clear();
@@ -1322,7 +1332,7 @@ impl PeerLink {
         drop(pending);
         self.pending_status.lock().await.clear();
         if !retain_providers {
-            self.teardown_providers().await;
+            self.teardown_providers_with_mode(mode).await;
         }
     }
 }

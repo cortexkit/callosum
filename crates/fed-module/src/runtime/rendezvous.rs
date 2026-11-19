@@ -244,10 +244,18 @@ impl AcceptRouter {
         roster: Arc<RosterAuthority>,
         local_membership: Option<Arc<LocalMembershipAuthority>>,
     ) -> Self {
+        let grant_publisher = Arc::new(GrantPublisher::default());
         Self {
             inner: Arc::new(AcceptRouterInner {
-                cpair: crate::cpair_runtime::CpairHub::new(Arc::clone(&store)),
-                remote_pairing: crate::remote_pair_runtime::RemotePairHub::new(Arc::clone(&store)),
+                cpair: crate::cpair_runtime::CpairHub::with_grant_publisher(
+                    Arc::clone(&store),
+                    Arc::clone(&grant_publisher),
+                ),
+                remote_pairing: crate::remote_pair_runtime::RemotePairHub::with_grant_publisher(
+                    Arc::clone(&store),
+                    Arc::clone(&grant_publisher),
+                ),
+                grant_publisher,
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::new(HashMap::new()),
                 transient_tombstones: StdMutex::new(HashMap::new()),
@@ -931,26 +939,6 @@ impl ExposureApplier for RendezvousRuntime {
 impl RendezvousRuntime {
     pub fn remote_pairing(&self) -> Arc<crate::remote_pair_runtime::RemotePairHub> {
         self.router.remote_pairing()
-    }
-
-    pub(crate) async fn wait_for_remote_pairing_peer(
-        &self,
-        peer: PublicKey,
-        deadline: tokio::time::Instant,
-    ) -> bool {
-        let health = Arc::clone(&self.shared.health);
-        tokio::time::timeout_at(deadline, async {
-            run_blocking("remote pairing profile publication", move || {
-                health.reconcile_profile_now();
-            })
-            .await?;
-            while !self.router.pinned_keys().contains(&peer) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Ok::<_, crate::blocking::BlockingTaskFailed>(())
-        })
-        .await
-        .is_ok_and(|result| result.is_ok())
     }
 
     pub fn management_signals(&self) -> &crate::management_watch::Signals {
@@ -4494,7 +4482,7 @@ pub fn build_runtimes_with_control(
     );
     let _ = shared.remote_pairing.set(router.remote_pairing());
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
-    router.remote_pairing().attach_runtime(&control);
+    router.inner.grant_publisher.attach(&control);
     let mut runtimes = Vec::new();
     for peer in &shared.profile.peers {
         runtimes

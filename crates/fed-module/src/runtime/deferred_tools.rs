@@ -622,7 +622,7 @@ mod tests {
         attributes.delegates = true;
         let mut scope = ScopeStamp::new(
             Principal::Reserved {
-                module_id: "prefrontal-core".into(),
+                module_id: "prefrontal".into(),
             },
             "head",
             1,
@@ -632,7 +632,7 @@ mod tests {
         scope.owner_authorized = true;
         Caller {
             principal: Some(Principal::Reserved {
-                module_id: "prefrontal-core".into(),
+                module_id: "prefrontal".into(),
             }),
             scope: Some(scope),
         }
@@ -1029,7 +1029,7 @@ mod tests {
         assert_eq!(stored["claim"]["agent_id"], "sage");
         assert_eq!(
             stored["origin"],
-            json!({"principal":"reserved:prefrontal-core",
+            json!({"principal":"reserved:prefrontal",
             "project":{"project_id":"project-1","root_key":{"kind":"label","key":"root"}}})
         );
         stored.as_object_mut().unwrap().remove("origin");

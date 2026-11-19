@@ -77,6 +77,7 @@ async fn remote_providers_refuses_non_prefrontal_before_params_or_runtime() {
     for principal in [
         None,
         Some(Principal::Direct),
+        Some(caller("prefrontal-core")),
         Some(caller("claustrum")),
         Some(caller("ckbus")),
     ] {
@@ -98,33 +99,35 @@ async fn remote_providers_refuses_non_prefrontal_before_params_or_runtime() {
                 )
                 .await
             };
-            assert_eq!(refusal(outcome)["code"], "fed_not_authorized");
+            assert_eq!(
+                refusal(outcome),
+                json!({"code":"fed_not_authorized", "message":"remote providers require reserved:prefrontal"})
+            );
         }
     }
-    for module in crate::PREFRONTAL_MODULE_IDS {
-        assert_eq!(
-            refusal(
-                handle_value(
-                    None,
-                    Some(&caller(module)),
-                    &request(REMOTE_PROVIDERS_READ_OPERATION)
-                )
-                .await
-            )["code"],
-            "fed_not_ready"
-        );
-        assert_eq!(
-            refusal(
-                handle_value(
-                    None,
-                    Some(&caller(module)),
-                    &json!({"method":REMOTE_PROVIDERS_READ_OPERATION,"params":{"extra":1}})
-                )
-                .await
-            )["code"],
-            "fed_bad_request"
-        );
-    }
+    let prefrontal = caller("prefrontal");
+    assert_eq!(
+        refusal(
+            handle_value(
+                None,
+                Some(&prefrontal),
+                &request(REMOTE_PROVIDERS_READ_OPERATION)
+            )
+            .await
+        )["code"],
+        "fed_not_ready"
+    );
+    assert_eq!(
+        refusal(
+            handle_value(
+                None,
+                Some(&prefrontal),
+                &json!({"method":REMOTE_PROVIDERS_READ_OPERATION,"params":{"extra":1}})
+            )
+            .await
+        )["code"],
+        "fed_bad_request"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -197,22 +200,26 @@ async fn remote_providers_watch_tracks_reexports_and_rename_not_reachability() {
 #[tokio::test]
 async fn remote_providers_vectors() {
     let request = request(REMOTE_PROVIDERS_READ_OPERATION);
+    let prefrontal = caller("prefrontal");
+    assert!(check_request(Some(&prefrontal), &request, REMOTE_PROVIDERS_READ_OPERATION).is_ok());
+    let retired = caller("prefrontal-core");
     let generated = json!({"cases":[
         {"name":"empty", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![])},
         {"name":"one-computer", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![computer(&"11".repeat(16), Some(&"aa".repeat(16)), "Fixture desktop", &["occipital","aft"])])},
-        {"name":"two-computers-one-unbound", "caller":"reserved:prefrontal-core", "request":request, "reply":Revision::default().snapshot(vec![computer(&"22".repeat(16), None, "Fixture laptop", &["aft"]),computer(&"11".repeat(16), Some(&"aa".repeat(16)), "Fixture desktop", &["occipital","aft"])])},
-        {"name":"refused-caller", "caller":"direct", "request":request, "refusal":refusal(handle_value(None, Some(&Principal::Direct), &request).await)}
+        {"name":"two-computers-one-unbound", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![computer(&"22".repeat(16), None, "Fixture laptop", &["aft"]),computer(&"11".repeat(16), Some(&"aa".repeat(16)), "Fixture desktop", &["occipital","aft"])])},
+        {"name":"refused-caller", "caller":"direct", "request":request, "refusal":refusal(handle_value(None, Some(&Principal::Direct), &request).await)},
+        {"name":"retired-caller", "caller":"reserved:prefrontal-core", "request":request, "refusal":refusal(handle_value(None, Some(&retired), &request).await)}
     ]});
     let generated = format!("{}\n", serde_json::to_string_pretty(&generated).unwrap());
     if let Some(root) = std::env::var_os("CK_REGENERATE_REMOTE_PROVIDERS_VECTORS") {
         let root = std::path::PathBuf::from(root);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("cases.json"), generated).unwrap();
+        std::fs::write(root.join("cases-v1.1.json"), generated).unwrap();
     } else {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/remote-providers-v1");
         assert_eq!(
-            std::fs::read_to_string(root.join("cases.json")).unwrap(),
+            std::fs::read_to_string(root.join("cases-v1.1.json")).unwrap(),
             generated
         );
     }

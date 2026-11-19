@@ -19,7 +19,7 @@ const POST_DEADLINE: Duration = Duration::from_secs(2);
 pub(super) fn post_body(row: &DeferredDelivery) -> Result<Option<Vec<u8>>, serde_json::Error> {
     let source: Source = serde_json::from_str(&row.admission_context)?;
     if !matches!(source.expected.kind, ScopeKind::Head | ScopeKind::Worker)
-        || !matches!(&source.scope.owner, subc_protocol::Principal::Reserved { module_id } if crate::PREFRONTAL_MODULE_IDS.contains(&module_id.as_str()))
+        || !matches!(&source.scope.owner, subc_protocol::Principal::Reserved { module_id } if module_id == "prefrontal")
         || source.expected.flow_id.is_some()
         || source.expected.run_id.is_some()
     {
@@ -187,7 +187,7 @@ async fn deliver_one(
                     biased;
                     () = shutdown.cancelled() => return false,
                     result = tokio::time::timeout(POST_DEADLINE,
-                        client.call_management_with_error(client.prefrontal_module_id(), body, POST_DEADLINE)) => result,
+                        client.call_management_with_error("prefrontal", body, POST_DEADLINE)) => result,
                 };
                 let answer =
                     result.map_or(PostAnswer::Retry(Some("timed out".into())), post_answer);
@@ -320,10 +320,10 @@ mod tests {
     #[tokio::test]
     async fn deferred_delivery_notice_owner_is_part_of_destination() {
         for (owner, accepted) in [
-            ("prefrontal-core", true),
             ("prefrontal", true),
-            ("prefrontal-corex", false),
+            ("prefrontal-core", false),
             ("prefrontalx", false),
+            ("prefrontal-corex", false),
             ("another-owner", false),
         ] {
             let f = Fixture::new();
@@ -408,7 +408,7 @@ mod tests {
                 },
                 scope: RouteAuthorizeScope::new(
                     Principal::Reserved {
-                        module_id: "prefrontal-core".into(),
+                        module_id: "prefrontal".into(),
                     },
                     scope_ref,
                     7,
@@ -501,7 +501,7 @@ mod tests {
             body: Vec<u8>,
             deadline: Duration,
         ) -> Result<Vec<u8>, LocalManagementCallError> {
-            assert_eq!(module, "prefrontal-core");
+            assert_eq!(module, "prefrontal");
             assert_eq!(deadline, POST_DEADLINE);
             self.posts.lock().unwrap().push(body);
             self.entered.notify_one();

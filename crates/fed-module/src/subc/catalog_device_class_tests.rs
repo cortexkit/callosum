@@ -145,7 +145,7 @@ const PHONE_COUNTS: &[(&str, usize)] = &[
     ("cingulate", 6),
     ("entorhinal", 7),
     ("insula", 3),
-    ("prefrontal-core", 55),
+    ("prefrontal", 55),
     ("thalamus-harness", 6),
 ];
 
@@ -208,7 +208,7 @@ fn live_computer_catalog_preserves_module_authored_config_schema() {
             .filter(|(id, _)| with_astrocyte || *id != "astrocyte")
             .collect();
         let body = serde_json::to_vec(&snapshot).unwrap();
-        assert_eq!(body.len(), if with_astrocyte { 14_291 } else { 6_029 });
+        assert_eq!(body.len(), if with_astrocyte { 14_286 } else { 6_024 });
         let value = check_catalog_shape(&body, &counts);
         let phone = live_snapshot(with_astrocyte, false);
         for (entry, phone_entry) in value["modules"]

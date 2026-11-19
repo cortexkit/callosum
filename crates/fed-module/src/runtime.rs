@@ -74,7 +74,7 @@ use fed_core::{
 };
 use futures_util::{future::join_all, StreamExt};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use subc_client_rs::{serve_with_handle, ModuleHandle};
+use subc_client_rs::{ModuleHandle, ModuleStopHandle, ServeOptions};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
@@ -154,6 +154,7 @@ const DIAL_BACKOFF_CAP: Duration = crate::backoff::PEER_DIAL.cap;
 /// activation still waits for observable quiescence rather than treating the
 /// cancellation request as an acknowledgement.
 const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+const PROVIDER_SESSION_LOSS_STOP_BUDGET: Duration = Duration::from_secs(2);
 const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
 /// Three retries at 250 ms, 500 ms, and 1 s cover ordinary loopback daemon
 /// readiness races while limiting a failed catalog to 1.75 s of extra work.
@@ -209,7 +210,6 @@ pub struct IncompatibleTerminal {
 }
 
 pub type CatalogWatchValue = Option<Result<Arc<LocalCatalog>, IncompatibleTerminal>>;
-pub(crate) use catalog::prefrontal_module_id;
 
 /// Where the authority boot projection stands.
 ///
@@ -831,6 +831,7 @@ struct AcceptRouterInner {
     /// are admitted through it, and the management operations drive it.
     cpair: Arc<crate::cpair_runtime::CpairHub>,
     remote_pairing: Arc<crate::remote_pair_runtime::RemotePairHub>,
+    grant_publisher: Arc<GrantPublisher>,
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
@@ -2035,10 +2036,17 @@ struct ProviderEntry {
     module_version: String,
     handle: Box<dyn ProviderModuleHandle>,
     task: tokio::task::JoinHandle<()>,
+    stop: Option<ModuleStopHandle>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
     tool_modes: HashMap<String, WireExecutionMode>,
     ops_modes: HashMap<String, WireOpKind>,
     authority_generation: u64,
+}
+
+#[derive(Clone, Copy)]
+enum ProviderStopMode {
+    Abort,
+    FlushReplies,
 }
 
 struct PendingProviderDrain {
@@ -2379,6 +2387,9 @@ pub use rendezvous::build_runtimes_with_control;
 pub(crate) use rendezvous::capture_relay_attempt_receipt;
 use rendezvous::*;
 
+mod grant_publication;
+pub(crate) use grant_publication::{GrantPublication, GrantPublisher};
+
 mod session_preparation;
 #[cfg(test)]
 use fed_core::{session::exchange_hello_announcing, transport::initiate};
@@ -2425,6 +2436,7 @@ source_files!(
         "runtime/cpair_dial.rs",
         "runtime/dial.rs",
         "runtime/health.rs",
+        "runtime/grant_publication.rs",
         "runtime/hub.rs",
         "runtime/leaf_bridge.rs",
         "runtime/listener.rs",

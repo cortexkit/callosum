@@ -133,6 +133,61 @@ async fn stop_peers(runtime: &RendezvousRuntime) {
     }
 }
 
+#[tokio::test]
+async fn grant_publication_waits_for_configured_replacement_of_discovered_peer() {
+    let (root, shared) = catalog_test_shared("grant-publication-promotion", Vec::new());
+    let (_, router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let path = root.join("profile.json");
+    std::fs::write(&path, BOOT).unwrap();
+    shared
+        .health
+        .set_profile(path.clone(), BOOT.as_bytes(), shared.keypair.public());
+    shared.health.install_exposure_applier(Arc::clone(&runtime));
+
+    let key = DeviceKeypair::generate().unwrap().public();
+    discover(&runtime, key).await;
+    assert_eq!(runtime.effective_verified(key), Some(false));
+    let discovered = Arc::clone(&runtime.peers.lock().unwrap()[&key].admission);
+    shared
+        .store
+        .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let lifecycle = runtime.peer_lifecycle.lock().await;
+    std::fs::write(&path, paired_profile(key)).unwrap();
+    let publish = router
+        .inner
+        .grant_publisher
+        .publish_granted_peer(&shared.store, key);
+    tokio::pin!(publish);
+    // Refreshing this peer verifies the old runtime while profile promotion
+    // is blocked. A verified admission plus the old sender is not sufficient.
+    tokio::select! {
+        result = &mut publish => panic!("reported grant before profile promotion: {result:?}"),
+        _ = timeout(Duration::from_secs(30), async {
+            while !discovered.effective_verified() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }) => assert!(discovered.effective_verified(), "point refresh did not reach the discovered runtime"),
+    }
+    assert!(router.pinned_keys().contains(&key));
+    assert_eq!(
+        runtime.peers.lock().unwrap()[&key].origin,
+        PeerOrigin::RendezvousDiscovered
+    );
+    assert!(
+        timeout(Duration::from_millis(100), &mut publish)
+            .await
+            .is_err(),
+        "the discovered runtime is not the configured handoff"
+    );
+    drop(lifecycle);
+    assert_eq!(publish.await, GrantPublication::Published);
+    let configured = assert_configured(&runtime, key);
+    assert!(!Arc::ptr_eq(&discovered, &configured));
+    stop_peers(&runtime).await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identity() {
     let (root, shared) = catalog_test_shared("discovered-profile-reload", Vec::new());

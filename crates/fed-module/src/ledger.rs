@@ -1969,7 +1969,7 @@ mod canonical_claim_metadata_tests {
         let (store, root) = temp_store("canonical-claim-metadata");
         let incarnation = "00112233-4455-6677-8899-aabbccddeeff";
         for (index,mut claim) in [json!({"kind":"agent","agent_id":"sage","agent_name":"Sage"}),
-            json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64),"on_behalf_of":"sage","agent_name":"Sage"}),
+            json!({"kind":"worker","owner_module_id":"prefrontal","worker_ref":"a".repeat(64),"on_behalf_of":"sage","agent_name":"Sage"}),
             json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64),"flow_name":"Digest"})].into_iter().enumerate() {
             let effect=effect(incarnation,index as u64+1);
             assert!(store.ledger_admit_claim("peer",&effect,1024,100,100_000,0,None,&mut ||true,Some(&claim)).unwrap().committed);

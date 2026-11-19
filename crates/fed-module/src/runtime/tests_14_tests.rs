@@ -1751,7 +1751,7 @@
         let handler = harness.provider_handler(30_000);
         let stamp = ScopeStamp::new(
             Principal::Reserved {
-                module_id: "prefrontal-core".into(),
+                module_id: "prefrontal".into(),
             },
             "head",
             1,
@@ -1889,7 +1889,7 @@
         let pump = harness.spawn_origin_pump();
         let claims = [
             serde_json::json!({"kind":"agent","agent_id":"sage"}),
-            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64)}),
+            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal","worker_ref":"a".repeat(64)}),
             serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
             serde_json::json!({"kind":"run","agent_id":"sage"}),
         ];
@@ -1925,7 +1925,7 @@
                     .with_scope(
                         ScopeStamp::new(
                             Principal::Reserved {
-                                module_id: "prefrontal-core".into(),
+                                module_id: "prefrontal".into(),
                             },
                             "head",
                             1,

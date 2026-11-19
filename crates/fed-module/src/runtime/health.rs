@@ -682,14 +682,19 @@ impl HealthState {
         Some(gauge.expose_profiles())
     }
 
-    #[cfg(test)]
-    pub(super) fn reconcile_profile_now_for_test(&self) {
-        self.reconcile_profile_now();
+    pub(super) fn request_profile_reconcile(&self) {
+        if let Some(gauge) = self
+            .profile
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            gauge.request_reconcile();
+        }
     }
 
-    /// Ask the profile worker to reconcile and wait for its acknowledgement.
-    /// Call this from a blocking thread, not an async worker.
-    pub(super) fn reconcile_profile_now(&self) {
+    #[cfg(test)]
+    pub(super) fn reconcile_profile_now_for_test(&self) {
         let gauge = self
             .profile
             .lock()

@@ -162,6 +162,7 @@ mod tests {
         root: std::path::PathBuf,
         store: Arc<FedStore>,
         peer_fp: String,
+        peer_ledger_epoch: String,
         handle: SessionHandle,
         pending: PendingStatusQueries,
         recovery_lock: Arc<Mutex<()>>,
@@ -219,10 +220,12 @@ mod tests {
                 exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
                 exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
             );
+            let origin_negotiated = origin_negotiated.unwrap();
+            let peer_ledger_epoch = origin_negotiated.peer_ledger_epoch.clone();
             let (driver, handle, events) = SessionDriver::new(
                 origin_stream,
                 origin_noise,
-                origin_negotiated.unwrap(),
+                origin_negotiated,
                 origin_params,
             );
             let driver_task = tokio::spawn(driver.run());
@@ -234,6 +237,7 @@ mod tests {
                 root,
                 store,
                 peer_fp,
+                peer_ledger_epoch,
                 handle,
                 pending,
                 recovery_lock: Arc::new(Mutex::new(())),

@@ -231,7 +231,14 @@ async fn unpublished_watermark_is_logged() {
     let logs = LogBuffer::new();
     {
         let _default = tracing::subscriber::set_default(logs.subscriber());
-        advance_watermark(&harness.store, &harness.peer_fp, &harness.handle, &permit).await;
+        advance_watermark(
+            &harness.store,
+            &harness.peer_fp,
+            &harness.peer_ledger_epoch,
+            &harness.handle,
+            &permit,
+        )
+        .await;
     }
     let text = logs.text();
     assert!(
@@ -239,5 +246,56 @@ async fn unpublished_watermark_is_logged() {
         "a watermark the closed session refused must be logged: {text}"
     );
     drop(permit);
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn recovery_watermark_publication_rechecks_durable_epoch_poison() {
+    let mut harness =
+        Harness::new_with_peer_features_and_keepalive(vec![FEATURE_EFFECTS_V1.to_string()], 1_000)
+            .await;
+    let effect = harness.insert_unsettled(1);
+    assert!(settle_state(
+        &harness.store,
+        &harness.admission,
+        &effect,
+        "not_sent"
+    ));
+    assert_eq!(
+        harness
+            .store
+            .send_log_settled_watermark(&harness.peer_fp)
+            .unwrap(),
+        Some(effect)
+    );
+    harness
+        .store
+        .poison_peer_epoch(
+            &harness.peer_fp,
+            &harness.peer_ledger_epoch,
+            "lost sentinel",
+        )
+        .unwrap();
+    let permit = RecoveryPermit::acquire(Arc::clone(&harness.recovery_lock)).await;
+    advance_watermark(
+        &harness.store,
+        &harness.peer_fp,
+        &harness.peer_ledger_epoch,
+        &harness.handle,
+        &permit,
+    )
+    .await;
+
+    match harness
+        .next_peer_frame(Duration::from_secs(30))
+        .await
+        .header
+    {
+        FedHeader::Keepalive {
+            confirmed_watermark,
+            ..
+        } => assert_eq!(confirmed_watermark, None),
+        other => panic!("expected keepalive, got {other:?}"),
+    }
     harness.cleanup();
 }

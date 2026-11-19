@@ -1365,7 +1365,9 @@ impl ConnectionManager {
                     "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
                     self.peer().name
                 );
-                self.link.teardown_reachable_close().await;
+                self.link
+                    .teardown_reachable_close_inner(false, ProviderStopMode::FlushReplies)
+                    .await;
                 let active = self
                     .activate_prepared_with_recovery(
                         prepared,
@@ -1418,7 +1420,9 @@ impl ConnectionManager {
         if computer {
             self.link.mark_catalog_away(self.peer().public_key).await;
         }
-        self.link.teardown_reachable_close_inner(computer).await;
+        self.link
+            .teardown_reachable_close_inner(computer, ProviderStopMode::Abort)
+            .await;
         self.runtime.shared.health.set_for_peer(
             self.peer().public_key,
             &self.peer().name,
@@ -2503,6 +2507,16 @@ impl ConnectionManager {
         reason: &CloseReason,
         carrier: CarrierKind,
     ) -> SessionCloseClass {
+        self.after_session_close_with_mode(reason, carrier, ProviderStopMode::FlushReplies)
+            .await
+    }
+
+    async fn after_session_close_with_mode(
+        &self,
+        reason: &CloseReason,
+        carrier: CarrierKind,
+        mode: ProviderStopMode,
+    ) -> SessionCloseClass {
         let protocol_fault = matches!(reason, CloseReason::Violation { .. })
             || matches!(reason, CloseReason::LocalBye { code } | CloseReason::LocalClose { code }
                 | CloseReason::PeerBye { code } if code == "fed_protocol_violation");
@@ -2542,7 +2556,7 @@ impl ConnectionManager {
                     self.link.mark_catalog_away(self.peer().public_key).await;
                 }
                 self.link
-                    .teardown_reachable_close_inner(retain_catalog)
+                    .teardown_reachable_close_inner(retain_catalog, mode)
                     .await;
             }
             SessionCloseClass::Dormant => {}
@@ -2707,7 +2721,8 @@ impl ConnectionManager {
                 .unwrap_or_else(|e| CloseReason::Transport {
                     what: format!("session task failed: {e}"),
                 });
-            self.after_session_close(&reason, carrier).await;
+            self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
+                .await;
         }
     }
 
@@ -2768,7 +2783,8 @@ impl ConnectionManager {
                     what: format!("session task failed: {e}"),
                 });
             self.link.admission.fence_session(FED_SUSPENDED_BYE);
-            self.after_session_close(&reason, carrier).await;
+            self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
+                .await;
         } else {
             self.link.admission.fence_session(FED_SUSPENDED_BYE);
         }
@@ -2805,7 +2821,8 @@ impl ConnectionManager {
             // send_bye has finished writing, so token cancellation cannot abort
             // a queued terminal once this await completes.
             self.link.admission.publish_tombstone();
-            self.after_session_close(&reason, carrier).await;
+            self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
+                .await;
         } else {
             self.link.admission.publish_tombstone();
         }
@@ -2835,7 +2852,8 @@ impl ConnectionManager {
             self.link
                 .admission
                 .fence_session(SENDER_MEMBERSHIP_FENCED_BYE);
-            self.after_session_close(&reason, carrier).await;
+            self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
+                .await;
         } else {
             self.link
                 .admission
@@ -2863,7 +2881,8 @@ impl ConnectionManager {
                 .unwrap_or_else(|e| CloseReason::Transport {
                     what: format!("session task failed: {e}"),
                 });
-            self.after_session_close(&reason, carrier).await;
+            self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
+                .await;
         }
     }
 

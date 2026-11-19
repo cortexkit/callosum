@@ -78,12 +78,8 @@ ALLOWED_MODULE_IDS = {
     "aft",
     # Remote-provider inventory samples name this live computer module.
     "occipital",
-    # Served by a peer rather than hosted locally, so neither appears in this
-    # machine's module list. Peers register under these ids and this daemon's
-    # audit rows record them, so a rename would have to reach the vectors that
-    # name them -- which is exactly what filing them as synthetic would prevent.
+    "prefrontal",
     "alfonso-core",  # Legacy corpora only; excluded from share-v2 below.
-    "prefrontal-core",
     # Synthetic placeholder used by the producer's bounds and malformed vectors.
     # It deliberately tracks nothing real and must not be renamed with the fleet.
     "fixture-module",
@@ -215,12 +211,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-class-harness/SHA256SUMS",
     },
     "test-vectors/remote-providers-v1/README.md": {
-        "sha256": "07f32625eea67824d90222b02ac386da3e31d7a5444113a58e7ab3e1674e2962",
+        "sha256": "bc98ae36ac95fb11c65086616f234c33df8b9c19d302a7b7510d409e09ee1cde",
         "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
         "source_path": "test-vectors/remote-providers-v1/README.md",
     },
     "test-vectors/remote-providers-v1/SHA256SUMS": {
-        "sha256": "5f60e205c0b698cf394ac7b650f8a02e22bddb01a7190ed7ca56065e20968cc2",
+        "sha256": "19122fff5b8fe900a9c96837c7889465bb52fface39279e1e2eadb0613f5df5f",
         "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
         "source_path": "test-vectors/remote-providers-v1/SHA256SUMS",
     },
@@ -229,19 +225,29 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
         "source_path": "crates/fed-module/src/remote_providers_tests.rs",
     },
+    "test-vectors/remote-providers-v1/cases-v1.1.json": {
+        "sha256": "c95ed903ca4217be07f8dac0732818c997496979d9dfd7109c95c7a35dd25cd5",
+        "source_repo": "callosum (production-generated remote-providers v1.1 vectors)",
+        "source_path": "crates/fed-module/src/remote_providers_tests.rs",
+    },
     "test-vectors/push-targets/README.md": {
-        "sha256": "34dae1e578a1911eacc2c45d8815181bd8cc654849c8536164e32f1e0a94a111",
+        "sha256": "ae340d842450db4b2de2f15c0d06f187a369ba74e23da105a3c9624ecd1ebfdf",
         "source_repo": "callosum (production-generated push-targets vectors)",
         "source_path": "test-vectors/push-targets/README.md",
     },
     "test-vectors/push-targets/SHA256SUMS": {
-        "sha256": "9df3c20e8aefe863491a0084b341a962571bf2a764d0861f7b8b35225734ce58",
+        "sha256": "8cf777bba3861a9bb0c4e0074e990e7572e5f099c4b3cc1203347ea246038ecc",
         "source_repo": "callosum (production-generated push-targets vectors)",
         "source_path": "test-vectors/push-targets/SHA256SUMS",
     },
     "test-vectors/push-targets/cases.json": {
         "sha256": "c0aba50ae6d8b1ebf65a7ec6a76964f842a17778880d9566f93b02f5d7825e24",
         "source_repo": "callosum (production-generated push-targets vectors)",
+        "source_path": "crates/fed-module/src/push_targets.rs",
+    },
+    "test-vectors/push-targets/cases-v1.2.json": {
+        "sha256": "8aa5e7e637bef2b3371c299c9ff483579d0cd170737dee83165fafa9da91c17b",
+        "source_repo": "callosum (production-generated push-targets v1.2 vectors)",
         "source_path": "crates/fed-module/src/push_targets.rs",
     },
     "test-vectors/leaf-bridge-v1/README.md": {
@@ -313,6 +319,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "sha256": "2bfa6d626040105c71639b9b0caf2e1c07c2da9622e829b0a53d876954706ee8",
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",
         "source_path": "test-vectors/config-consent-v3/statements.json",
+    },
+    "test-vectors/config-consent-v5/README.md": {
+        "sha256": "d6221fb482c581ae43a020f3f754d1ddd3ae04bbbcda01941a90f2db1881883e",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v5/README.md",
+    },
+    "test-vectors/config-consent-v5/SHA256SUMS": {
+        "sha256": "980d089bb838fac3fc85efd78f654198353f213bf420fb8927bd9017798617c8",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v5/SHA256SUMS",
+    },
+    "test-vectors/config-consent-v5/filings.json": {
+        "sha256": "92aaf6f5d5c2261238a0f6832c10e752d9a3abb4ea6580afe3865e1092f6a33d",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "crates/fed-module/src/config_consent.rs",
+    },
+    "test-vectors/config-consent-v5/display.json": {
+        "sha256": "c7c1618efbcee4a5562b84f73e4348dc359d7612f0655e1ed0a3756aa3b4a33d",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-v5/key-operations.json": {
+        "sha256": "50679f981257192a47fd67ab85c47038f38669f0ded380d7669e7af5dd09c5d0",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v4/key-operations.json",
+    },
+    "test-vectors/config-consent-v5/statements.json": {
+        "sha256": "2bfa6d626040105c71639b9b0caf2e1c07c2da9622e829b0a53d876954706ee8",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v4/statements.json",
     },
     "test-vectors/config-plan-v3/README.md": {
         "sha256": "9ba206adfbd7717e810f24b9347677843429ca6981d652c04b7e2a0d32d3ea00",
@@ -1195,17 +1231,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
     },
     "test-vectors/peer-keys-v3/README.md": {
-        "sha256": "3eeffe87745ca8bda4164cf45be8bb9de22253d535fb8d46dc27c3aa79e8e629",
+        "sha256": "eaecef1ceec27a38bc542de7f17c71db7f368725dbc6b528f8107d985dfbd2ea",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "test-vectors/peer-keys-v3/README.md",
     },
     "test-vectors/peer-keys-v3/SHA256SUMS": {
-        "sha256": "867f077792c4a8406f28cb2950f371daa852bf11bf2b1dc25f966fb419f1323c",
+        "sha256": "d9a3774670b45e1a81f69b738564fa0a5496d6de0b145477a6aa799ebfc71d16",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "test-vectors/peer-keys-v3/SHA256SUMS",
     },
     "test-vectors/peer-keys-v3/cases.json": {
-        "sha256": "ad6b6bc5ecc43edf79d8f9480b14d2c7123ff2c5dfdb01887cf63ac72d6b5cb0",
+        "sha256": "b5243386c46b0551c21f24f45dd696fb8edaa2dcb260b71e0d4f7da7e880979c",
         "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
         "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
     },
@@ -1245,11 +1281,12 @@ SHARE_V2_PREFIX = "test-vectors/share-v2/"
 # this script refuses elsewhere.
 MODULE_KEYS = ("module", "module_id")
 
-# These literal grammar probes are not fleet names. Their exemption belongs to
-# this digest-pinned corpus only; the same strings elsewhere still signal drift.
+# Grammar probes and retired ids are exempt only in the digest-pinned files
+# that contain them; the same strings elsewhere still signal drift.
 SCOPED_SCENARIO_IDS = {
     "test-vectors/fed-subscriptions-v1/frames.json": {
         "", "a/b!", "bad name", "bad.name", "bad:name", "café",
+        "prefrontal-core",  # Historical subscription target in published frames.
         "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
     },
     # Our own share-v1 frame vectors, generated by fed-core from the production

@@ -134,25 +134,16 @@ pub trait ModuleService: Send + Sync {
 
 /// A [`ModuleService`] over callosum's own management client: the route the
 /// daemon stamps `reserved:callosum`, which is the only principal Cingulate
-/// lets file `config_plan` cards and Core lets post consent-key notices.
+/// lets file configuration approval requests and prefrontal lets post
+/// consent-key notices.
 pub struct ManagementService {
     client: Arc<dyn LocalManagementCall>,
-    module: Option<&'static str>,
+    module: &'static str,
 }
 
 impl ManagementService {
     pub fn new(client: Arc<dyn LocalManagementCall>, module: &'static str) -> Self {
-        Self {
-            client,
-            module: Some(module),
-        }
-    }
-
-    pub(crate) fn prefrontal(client: Arc<dyn LocalManagementCall>) -> Self {
-        Self {
-            client,
-            module: None,
-        }
+        Self { client, module }
     }
 
     /// The Cingulate card service.
@@ -178,12 +169,7 @@ impl ModuleService for ManagementService {
             })?;
         let reply = self
             .client
-            .call_management_with_error(
-                self.module
-                    .unwrap_or_else(|| self.client.prefrontal_module_id()),
-                body,
-                timeout,
-            )
+            .call_management_with_error(self.module, body, timeout)
             .await
             .map_err(|error| ServiceError {
                 code: error.code,

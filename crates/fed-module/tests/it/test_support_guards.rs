@@ -287,7 +287,7 @@ fn a_cfg_test_module_covers_the_files_it_includes() {
         Source::new(
             "src/including.rs",
             "\
-fn shipped() {}
+fn shipped() { let _ = \"Cancelling…\"; }
 #[cfg(test)]
 mod tests {
     mod included {

@@ -666,11 +666,11 @@ pub(super) mod tests {
         attributes.delegates = true;
         deferred_tools::Source {
             principal: Principal::Reserved {
-                module_id: "prefrontal-core".into(),
+                module_id: "prefrontal".into(),
             },
             scope: RouteAuthorizeScope::new(
                 Principal::Reserved {
-                    module_id: "prefrontal-core".into(),
+                    module_id: "prefrontal".into(),
                 },
                 "head",
                 7,

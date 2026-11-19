@@ -10,6 +10,7 @@
 use super::*;
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Marks the profile entry a computer pairing grant owns while its store
@@ -290,8 +291,9 @@ pub(crate) async fn pair_computer(
 }
 
 /// The daemon's management surface, reached as its direct caller.
+#[derive(Clone)]
 pub(super) struct DaemonOps {
-    pub(super) consumer: subc_client_rs::SubcConsumer,
+    pub(super) consumer: Arc<subc_client_rs::SubcConsumer>,
 }
 
 impl DaemonOps {
@@ -307,17 +309,12 @@ impl DaemonOps {
             format!("pair-computer-{}", std::process::id()),
         )
     }
-}
 
-fn call_error(error: subc_client_rs::CallError) -> (String, String) {
-    match error {
-        subc_client_rs::CallError::Module(body) => (body.code, body.message),
-        other => ("fed_target_unavailable".into(), other.to_string()),
-    }
-}
-
-impl PairOps for DaemonOps {
-    async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+    pub(super) async fn call_management(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, subc_protocol::ErrorBody> {
         let body = serde_json::to_vec(&serde_json::json!({"method": method, "params": params}))
             .expect("request body");
         let options = subc_client_rs::CallOptions {
@@ -331,24 +328,21 @@ impl PairOps for DaemonOps {
             .await
             .map_err(call_error)?;
         serde_json::from_slice(&reply).map_err(|error| {
-            (
-                "fed_target_unavailable".into(),
+            subc_protocol::ErrorBody::new(
+                "fed_target_unavailable",
                 format!("unreadable reply: {error}"),
             )
         })
     }
 
-    async fn watch(
+    pub(super) async fn subscribe_management(
         &self,
-        window_id: i64,
-    ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "method": "callosum.pairing_computer_watch",
-            "params": {"window_id": window_id},
-        }))
-        .expect("request body");
-        let mut subscription = self
-            .consumer
+        method: &str,
+        params: Value,
+    ) -> Result<subc_client_rs::Subscription, subc_protocol::ErrorBody> {
+        let body = serde_json::to_vec(&serde_json::json!({"method": method, "params": params}))
+            .expect("request body");
+        self.consumer
             .subscribe(
                 Self::target(),
                 Self::identity(),
@@ -356,7 +350,35 @@ impl PairOps for DaemonOps {
                 subc_client_rs::SubscribeOptions::default(),
             )
             .await
-            .map_err(call_error)?;
+            .map_err(call_error)
+    }
+}
+
+pub(super) fn call_error(error: subc_client_rs::CallError) -> subc_protocol::ErrorBody {
+    match error {
+        subc_client_rs::CallError::Module(body) => body,
+        other => subc_protocol::ErrorBody::new("fed_target_unavailable", other.to_string()),
+    }
+}
+
+impl PairOps for DaemonOps {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+        self.call_management(method, params)
+            .await
+            .map_err(|body| (body.code, body.message))
+    }
+
+    async fn watch(
+        &self,
+        window_id: i64,
+    ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+        let mut subscription = self
+            .subscribe_management(
+                "callosum.pairing_computer_watch",
+                serde_json::json!({"window_id": window_id}),
+            )
+            .await
+            .map_err(|body| (body.code, body.message))?;
         let (sender, receiver) = tokio::sync::mpsc::channel(16);
         tokio::spawn(async move {
             while let Some(event) = subscription.events().recv().await {
@@ -396,7 +418,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
                 format!("could not reach the subc daemon: {error}"),
             )
         })?;
-        let ops = DaemonOps { consumer };
+        let ops = DaemonOps {
+            consumer: consumer.into(),
+        };
         let (sender, mut answers) = tokio::sync::mpsc::channel(4);
         std::thread::spawn(move || loop {
             let mut line = String::new();
@@ -439,6 +463,14 @@ pub(crate) async fn set_share(
 }
 
 fn resolve_paired_device<'a>(devices: &'a [Value], wanted: &str) -> Result<&'a Value, CliError> {
+    resolve_device(devices, wanted, "paired device")
+}
+
+pub(super) fn resolve_device<'a>(
+    devices: &'a [Value],
+    wanted: &str,
+    kind: &str,
+) -> Result<&'a Value, CliError> {
     // A name can itself look like another peer's fingerprint. Resolve the
     // stable identifier first so a mutable name cannot shadow it.
     let fingerprint_match = devices
@@ -454,9 +486,9 @@ fn resolve_paired_device<'a>(devices: &'a [Value], wanted: &str) -> Result<&'a V
         match matches.as_slice() {
             [device] => *device,
             [] => {
-                return Err(CliError::usage(
-                    "no paired device matches; pass its fingerprint",
-                ))
+                return Err(CliError::usage(format!(
+                    "no {kind} matches; pass its fingerprint"
+                )))
             }
             _ => {
                 let choices = matches
@@ -473,7 +505,7 @@ fn resolve_paired_device<'a>(devices: &'a [Value], wanted: &str) -> Result<&'a V
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(CliError::usage(format!(
-                    "name matches more than one paired device: {choices}; pass the fingerprint"
+                    "name matches more than one {kind}: {choices}; pass the fingerprint"
                 )));
             }
         }
@@ -550,7 +582,14 @@ pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
                 format!("could not reach the subc daemon: {error}"),
             )
         })?;
-        let reply = hub_command(&DaemonOps { consumer }, &action, wanted.as_deref()).await?;
+        let reply = hub_command(
+            &DaemonOps {
+                consumer: consumer.into(),
+            },
+            &action,
+            wanted.as_deref(),
+        )
+        .await?;
         println!(
             "{}",
             serde_json::to_string_pretty(&reply).expect("hub reply")
@@ -586,7 +625,15 @@ pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {
                 format!("could not reach the subc daemon: {error}"),
             )
         })?;
-        set_share(&DaemonOps { consumer }, &wanted, &share, enabled).await
+        set_share(
+            &DaemonOps {
+                consumer: consumer.into(),
+            },
+            &wanted,
+            &share,
+            enabled,
+        )
+        .await
     })
 }
 

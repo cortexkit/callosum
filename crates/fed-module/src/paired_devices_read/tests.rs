@@ -472,7 +472,7 @@ async fn watch_initial_snapshot_equals_read_and_checks_the_same_refusals_in_orde
             module_id: "occipital".into(),
         }),
         Some(Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         }),
     ] {
         let mut forged = watch_request();
@@ -586,7 +586,7 @@ async fn only_daemon_stamped_inventory_readers_are_allowed() {
             module_id: "occipital".into(),
         }),
         Some(Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         }),
         Some(Principal::Reserved {
             module_id: "other-module".into(),

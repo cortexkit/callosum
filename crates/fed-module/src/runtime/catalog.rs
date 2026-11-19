@@ -41,17 +41,6 @@ pub fn new_catalog_watch() -> watch::Sender<CatalogWatchValue> {
     watch::channel(None).0
 }
 
-pub(crate) fn prefrontal_module_id(catalog: &CatalogWatchValue) -> &'static str {
-    crate::PREFRONTAL_MODULE_IDS
-        .into_iter()
-        .find(|id| {
-            matches!(catalog, Some(Ok(catalog)) if catalog.modules.iter().any(|module| module.module_id == *id))
-        })
-        // Preserve each caller's unavailable-target handling before a catalog
-        // arrives or while neither module is registered.
-        .unwrap_or(crate::PREFRONTAL_MODULE_IDS[1])
-}
-
 impl Shared {
     fn catalog_poll_interval(&self) -> Duration {
         let keepalive_ms = self
@@ -170,7 +159,7 @@ fn record_successful_catalog_poll(shared: &Shared) {
 /// frames dropped around a route ending are frames that were still in flight
 /// when callosum or the daemon closed a route, logged at DEBUG; route frames
 /// with no ending to explain them, and dropped pushes, stay WARN. Logged here
-/// because nothing on the wire says a push was dropped. `prefrontal-core`
+/// because nothing on the wire says a push was dropped. `prefrontal`
 /// declares `emits_push: true` on a role and is exposed to the phone peers,
 /// so a push WARN is the evidence that an exposed operation pushes.
 fn report_dropped_frames(shared: &Shared, watch: &mut crate::subc::DroppedFrameWatch) {

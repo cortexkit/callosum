@@ -15,6 +15,9 @@ fn cases() -> Vec<Value> {
     let ckbus = subc_protocol::Principal::Reserved {
         module_id: "ckbus".into(),
     };
+    let engram = subc_protocol::Principal::Reserved {
+        module_id: "engram".into(),
+    };
     let peer = PeerKeys {
         public_key: PublicKey::from_hex(
             "0101010101010101010101010101010101010101010101010101010101010101",
@@ -129,37 +132,18 @@ fn cases() -> Vec<Value> {
         ),
         (
             "other_caller_filters_bus_and_vault_keys",
-            vec![bus_peer],
+            vec![bus_peer.clone()],
             &non_vault,
             "reserved:occipital",
         ),
         (
             "other_caller_omits_bus_only_record",
-            vec![only_bus],
+            vec![only_bus.clone()],
             &non_vault,
             "reserved:occipital",
         ),
     ] {
-        let inputs: Vec<Value> = peers
-            .iter()
-            .map(|peer| {
-                json!({
-                    "public_key_hex": peer.public_key.to_hex(),
-                    "class": peer.device_class.map_or("unknown", |class| class.as_str()),
-                    "pairing_id": peer.pairing_id,
-                    "machine_id": peer.machine_id,
-                    "key_record": peer.key_record.as_ref().map(KeyRecord::to_wire),
-                    "registry_platform": peer.registry_platform,
-                })
-            })
-            .collect();
-        cases.push(json!({
-            "name": name,
-            "caller": caller_name,
-            "request": request,
-            "peers": inputs,
-            "reply": peer_keys_response(&peers, Some(caller)),
-        }));
+        cases.push(response_case(&request, name, peers, caller, caller_name));
     }
     let refusal = match handle_local_peer_keys_read(None, Some(&vault)) {
         HandlerOutcome::Error { code, message } => json!({"code": code, "message": message}),
@@ -169,7 +153,49 @@ fn cases() -> Vec<Value> {
         "name": "fed_not_ready", "caller": "reserved:claustrum",
         "request": request, "reply": refusal,
     }));
+    // v3.1 appends after the v3.0 cases, so the v3.0 prefix stays byte-identical.
+    for (name, peers) in [
+        ("engram_sees_bus_and_verification_keys", vec![bus_peer]),
+        ("engram_sees_bus_only_record", vec![only_bus]),
+    ] {
+        cases.push(response_case(
+            &request,
+            name,
+            peers,
+            &engram,
+            "reserved:engram",
+        ));
+    }
     cases
+}
+
+fn response_case(
+    request: &Value,
+    name: &str,
+    peers: Vec<PeerKeys>,
+    caller: &subc_protocol::Principal,
+    caller_name: &str,
+) -> Value {
+    let inputs: Vec<Value> = peers
+        .iter()
+        .map(|peer| {
+            json!({
+                "public_key_hex": peer.public_key.to_hex(),
+                "class": peer.device_class.map_or("unknown", |class| class.as_str()),
+                "pairing_id": peer.pairing_id,
+                "machine_id": peer.machine_id,
+                "key_record": peer.key_record.as_ref().map(KeyRecord::to_wire),
+                "registry_platform": peer.registry_platform,
+            })
+        })
+        .collect();
+    json!({
+        "name": name,
+        "caller": caller_name,
+        "request": request,
+        "peers": inputs,
+        "reply": peer_keys_response(&peers, Some(caller)),
+    })
 }
 
 #[test]

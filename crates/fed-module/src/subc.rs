@@ -1366,8 +1366,6 @@ pub struct ConsumerDispatchShared {
     /// Serves the phone consent-key operations in-process. Unset only before
     /// startup installs it; a call meanwhile is refused as not sent.
     consent_keys: std::sync::OnceLock<Arc<crate::consent_key::ConsentKeys>>,
-    local_catalog:
-        std::sync::OnceLock<tokio::sync::watch::Receiver<crate::runtime::CatalogWatchValue>>,
     /// Always `Some` once [`Self::connect`] has returned; only the test
     /// build's [`Self::disconnected`] holds `None`. Keeping the one type in
     /// both builds means every caller handles a missing consumer the same
@@ -2049,7 +2047,6 @@ impl ConsumerDispatchShared {
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
-            local_catalog: Default::default(),
         }))
     }
 
@@ -2057,15 +2054,6 @@ impl ConsumerDispatchShared {
     /// Installing twice keeps the first.
     pub fn install_consent_keys(&self, keys: Arc<crate::consent_key::ConsentKeys>) {
         let _ = self.consent_keys.set(keys);
-    }
-
-    /// Share the retained daemon catalog, so local calls follow module renames
-    /// without issuing another catalog request or retaining an obsolete target.
-    pub fn install_local_catalog(
-        &self,
-        catalog: tokio::sync::watch::Receiver<crate::runtime::CatalogWatchValue>,
-    ) {
-        let _ = self.local_catalog.set(catalog);
     }
 
     /// The live consumer, or `None` for the test build's disconnected
@@ -2154,7 +2142,6 @@ impl ConsumerDispatchShared {
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
-            local_catalog: Default::default(),
         })
     }
 
@@ -2248,8 +2235,9 @@ impl PeerDispatch {
         if framed {
             return DispatchOutcome::NotExposed;
         }
-        let notices = crate::config_consent::ManagementService::prefrontal(
-            Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>
+        let notices = crate::config_consent::ManagementService::new(
+            Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>,
+            "prefrontal",
         );
         keys.serve(peer, &self.peer_name, body, &notices).await
     }
@@ -2289,12 +2277,6 @@ impl PeerDispatch {
 /// is an anonymous direct caller, and a grant-scoped operation then refuses it.
 #[async_trait::async_trait]
 pub trait LocalManagementCall: Send + Sync {
-    /// Select prefrontal at call time. Clients without a catalog retain the
-    /// legacy unavailable-target behavior.
-    fn prefrontal_module_id(&self) -> &'static str {
-        crate::PREFRONTAL_MODULE_IDS[1]
-    }
-
     /// Send `body` to `module_id`'s management surface and return the
     /// response body, or why there is none.
     async fn call_management(
@@ -2577,13 +2559,6 @@ pub(crate) async fn confirm_vault_watch(
 
 #[async_trait::async_trait]
 impl LocalManagementCall for ConsumerDispatchShared {
-    fn prefrontal_module_id(&self) -> &'static str {
-        self.local_catalog
-            .get()
-            .map(|catalog| crate::runtime::prefrontal_module_id(&catalog.borrow()))
-            .unwrap_or(crate::PREFRONTAL_MODULE_IDS[1])
-    }
-
     async fn call_management(
         &self,
         module_id: &str,
@@ -3960,98 +3935,6 @@ pub(crate) mod scripted_daemon {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    fn prefrontal_catalog(ids: &[&str]) -> crate::runtime::CatalogWatchValue {
-        Some(Ok(Arc::new(LocalCatalog {
-            generation: 1,
-            modules: ids
-                .iter()
-                .map(|id| {
-                    local_module_from_catalog_entry(CatalogEntry::new(
-                        *id,
-                        vec![management_role(Concurrency::Serial)],
-                        vec![],
-                    ))
-                    .unwrap()
-                })
-                .collect(),
-            sharing: Default::default(),
-            phone_declarations: Default::default(),
-        })))
-    }
-
-    #[test]
-    fn prefrontal_target_follows_retained_catalog_and_prefers_new_id() {
-        let catalog = crate::runtime::new_catalog_watch();
-        let dispatch = ConsumerDispatchShared::disconnected();
-        dispatch.install_local_catalog(catalog.subscribe());
-        for (ids, expected) in [
-            (vec!["prefrontal-core"], "prefrontal-core"),
-            (vec!["prefrontal"], "prefrontal"),
-            (vec!["prefrontal-core", "prefrontal"], "prefrontal"),
-            (vec![], "prefrontal-core"),
-            (vec!["prefrontal-core"], "prefrontal-core"),
-            (vec!["prefrontal"], "prefrontal"),
-        ] {
-            catalog.send_replace(prefrontal_catalog(&ids));
-            assert_eq!(dispatch.prefrontal_module_id(), expected);
-        }
-        catalog.send_replace(None);
-        assert_eq!(dispatch.prefrontal_module_id(), "prefrontal-core");
-    }
-
-    struct PrefrontalNoticeClient {
-        dispatch: Arc<ConsumerDispatchShared>,
-        targets: std::sync::Mutex<Vec<String>>,
-    }
-
-    #[async_trait::async_trait]
-    impl LocalManagementCall for PrefrontalNoticeClient {
-        fn prefrontal_module_id(&self) -> &'static str {
-            self.dispatch.prefrontal_module_id()
-        }
-
-        async fn call_management(
-            &self,
-            module_id: &str,
-            _body: Vec<u8>,
-            _deadline: Duration,
-        ) -> Result<Vec<u8>, String> {
-            self.targets.lock().unwrap().push(module_id.into());
-            Ok(br#"{"result":{"ok":true}}"#.to_vec())
-        }
-    }
-
-    #[tokio::test]
-    async fn consent_key_notice_service_follows_prefrontal_rename_without_rebuild() {
-        use crate::config_consent::ModuleService;
-        let catalog = crate::runtime::new_catalog_watch();
-        let dispatch = ConsumerDispatchShared::disconnected();
-        dispatch.install_local_catalog(catalog.subscribe());
-        let client = Arc::new(PrefrontalNoticeClient {
-            dispatch,
-            targets: Default::default(),
-        });
-        let service = crate::config_consent::ManagementService::prefrontal(client.clone());
-        catalog.send_replace(prefrontal_catalog(&["prefrontal-core"]));
-        service
-            .call("notice.post", serde_json::json!({}), Duration::from_secs(1))
-            .await
-            .unwrap();
-        catalog.send_replace(prefrontal_catalog(&["prefrontal"]));
-        service
-            .call(
-                "notice.resolve",
-                serde_json::json!({}),
-                Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            *client.targets.lock().unwrap(),
-            ["prefrontal-core", "prefrontal"]
-        );
-    }
-
     #[tokio::test]
     async fn scripted_daemon_describes_before_manual_route_open() {
         let (dispatch, mut daemon) =
@@ -4470,12 +4353,12 @@ pub(crate) mod tests {
         dispatch.spawn_control_push_logger();
         let mut watch =
             DroppedFrameWatch::new(dispatch.dropped_frame_counts(), dispatch.route_endings());
-        // Verbatim shape of a live prefrontal-core restart notice.
+        // Shape of a live prefrontal restart notice.
         let closed = json!({
             "abandoned": 0,
             "channels": [5],
             "drained": true,
-            "module_id": "prefrontal-core",
+            "module_id": "prefrontal",
             "op": "route.closed",
             "reason": "restart",
             "terminal": false
@@ -5959,7 +5842,7 @@ mod missing_claim_scope_regression_tests {
             .is_ok());
         for claim in [
             serde_json::json!({"kind":"agent","agent_id":"sage"}),
-            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64)}),
+            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal","worker_ref":"a".repeat(64)}),
             serde_json::json!({"kind":"run","agent_id":"sage"}),
             serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
         ] {
