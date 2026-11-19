@@ -12,7 +12,7 @@ use std::{
 };
 
 use fed_core::{
-    frame::{CallFrameKind, EffectRef},
+    frame::{CallFrameKind, ConfirmedRange, EffectRef},
     session::{NegotiatedSession, OutboundFrame, SessionDriver, SessionHandle, SessionSendError},
 };
 use tokio::{
@@ -30,7 +30,7 @@ use crate::{
     },
     work::Work,
     ClientStore, LedgeredTerminalDisposition, PeerEpoch, SettlementTransition, StoreError,
-    Terminal, UnrecordedSettlement,
+    Terminal, UnrecordedSettlement, WatchSession,
 };
 
 pub(crate) const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -170,6 +170,7 @@ pub struct OriginSession {
     lane: Arc<PeerLane>,
     work: Arc<Work>,
     pub(crate) origin: Arc<OriginWire>,
+    pub(crate) watches: Arc<WatchSession>,
 }
 
 impl OriginSession {
@@ -333,6 +334,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 .or_default(),
         );
         let origin = OriginWire::new(negotiated.clone(), highwater, Arc::clone(&lane.replies));
+        let watches = WatchSession::with_work(handle.clone(), negotiated, Arc::clone(&self.work));
         Ok(OriginSession {
             handle,
             peer,
@@ -341,6 +343,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             lane,
             work: Arc::clone(&self.work),
             origin: Arc::new(origin),
+            watches,
         })
     }
 
@@ -384,21 +387,22 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let peer = session.peer.clone();
         let held = Arc::clone(&guard);
         let store = Arc::clone(&self.store);
+        let intent_peer = peer.clone();
         let effect = self
             .work
             .blocking(move || {
                 let _held = held;
-                if store.has_unsettled(&peer.fingerprint)? {
+                if store.has_unsettled(&intent_peer.fingerprint)? {
                     return Err(CoordinatorError::RecoveryRequired);
                 }
-                if store.is_epoch_poisoned(&peer.fingerprint, &peer.ledger_epoch)? {
+                if store.is_epoch_poisoned(&intent_peer.fingerprint, &intent_peer.ledger_epoch)? {
                     return Err(CoordinatorError::PoisonedEpoch);
                 }
                 let effect = EffectRef {
                     incarnation: store.local_identity()?.incarnation,
                     seq: store.next_sequence()?,
                 };
-                store.record_intent(&peer, &effect, &module, &name)?;
+                store.record_intent(&intent_peer, &effect, &module, &name)?;
                 Ok(effect)
             })
             .await??;
@@ -407,6 +411,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             work: Arc::clone(&self.work),
             guard,
             effect,
+            peer,
             handle: session.handle.clone(),
             phase: MutationPhase::Unwritten,
         })
@@ -435,6 +440,22 @@ impl<S: ClientStore> ClientCoordinator<S> {
             crate::read_epoch_watermark(store, &peer.fingerprint, &peer.ledger_epoch)
         })
         .await
+    }
+
+    /// Read the current origin confirmations for an outbound keepalive, off
+    /// the reader task. This client publishes a contiguous prefix only, so
+    /// `confirmed_effects` is absent even if the peer supports ranges.
+    pub async fn keepalive_confirmations(
+        &self,
+        session: &OriginSession,
+    ) -> Result<(Option<EffectRef>, Option<Vec<ConfirmedRange>>), CoordinatorError> {
+        self.check_session_owner(session)?;
+        let watermark = if session.effects {
+            self.confirmed_watermark(session.peer.clone()).await?
+        } else {
+            None
+        };
+        Ok((watermark, None))
     }
 
     pub(crate) fn check_session_owner(
@@ -501,6 +522,7 @@ pub struct OriginMutation<S> {
     work: Arc<Work>,
     guard: Arc<OwnedMutexGuard<()>>,
     effect: EffectRef,
+    peer: PeerEpoch,
     handle: SessionHandle,
     phase: MutationPhase,
 }
@@ -605,14 +627,34 @@ impl<S: ClientStore> OriginMutation<S> {
             work,
             guard,
             effect,
+            peer,
+            handle,
             ..
         } = self;
-        let (transition, output) = work
+        let settlement_guard = Arc::clone(&guard);
+        let (transition, output, watermark) = work
             .blocking(move || {
-                let _guard = guard;
-                settle(&store, &effect)
+                let _guard = settlement_guard;
+                let (transition, output) = settle(&store, &effect)?;
+                let watermark = if transition == SettlementTransition::Conflict {
+                    None
+                } else {
+                    crate::read_epoch_watermark(store.as_ref(), &peer.fingerprint, &peer.ledger_epoch)
+                        .inspect_err(|error| tracing::warn!(target: "fed_client", "cannot read settled watermark: {error}"))
+                        .ok()
+                        .flatten()
+                };
+                Ok::<_, StoreError>((transition, output, watermark))
             })
             .await??;
+        if let Some(watermark) = watermark {
+            // Keep publication ordered with recovery and later settlements,
+            // without making the caller wait for the command queue.
+            let _ = work.spawn(async move {
+                let _guard = guard;
+                let _ = timeout(QUEUE_TIMEOUT, handle.set_watermark(watermark)).await;
+            });
+        }
         match transition {
             SettlementTransition::Applied | SettlementTransition::AlreadyTerminal => Ok(output),
             SettlementTransition::Conflict => Err(CoordinatorError::SettlementConflict),

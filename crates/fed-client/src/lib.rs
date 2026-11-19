@@ -3,20 +3,24 @@
 #![forbid(unsafe_code)]
 
 mod coordinator;
+mod leaf_session;
 mod origin;
 mod recovery;
 mod store;
 mod terminal;
+mod watch;
 mod work;
 
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginMutation, OriginSession,
 };
+pub use leaf_session::LeafSessionError;
 pub use origin::{classify_call, CallMutability, OriginCallError, OriginRequest};
 pub use recovery::{
-    pending_status_queries, reconcile_peer, PendingStatusQueries, ReconcileResult,
-    RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoverySettlement, RecoveryWaiters,
-    StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+    pending_status_queries, reconcile_peer, route_status_reply, PendingStatusQueries,
+    ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoverySettlement,
+    RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
+    EFFECT_STATUS_RATE_PER_SECOND,
 };
 pub use store::{
     read_epoch_watermark, ClientStore, PeerEpoch, SendLogRow, SendLogState, SettlementTransition,
@@ -25,6 +29,7 @@ pub use store::{
 pub use terminal::{
     ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition, Terminal,
 };
+pub use watch::{Watch, WatchError, WatchSession};
 
 #[cfg(feature = "test-probes")]
 #[doc(hidden)]

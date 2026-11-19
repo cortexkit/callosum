@@ -5,22 +5,28 @@ use std::{
 };
 
 use cortexkit_fed_client::{
-    pending_status_queries, ClientCoordinator, ClientStore, CoordinatorError, OriginCallError,
-    OriginRequest, OriginSession, PeerEpoch, PendingStatusQueries, ReconcileResult, SendLogRow,
-    SendLogState, SettlementTransition, StatusQueryAnswer, StoreError, StoreIdentity, Terminal,
-    UnrecordedSettlement,
+    pending_status_queries, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError,
+    OriginCallError, OriginRequest, OriginSession, PeerEpoch, PendingStatusQueries,
+    ReconcileResult, SendLogRow, SendLogState, SettlementTransition, StatusQueryAnswer, StoreError,
+    StoreIdentity, Terminal, UnrecordedSettlement, WatchError,
 };
 use fed_core::{
-    frame::{CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader},
+    frame::{
+        encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
+        FrameAssembler,
+    },
     identity::{DeviceKeypair, PublicKey},
     session::{
-        call_frame_header, call_header, catalog_header, effect_status_result_header,
+        call_frame_header, call_header, catalog_header, effect_status_result_header, encode_hello,
         exchange_hello, CloseReason, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
         SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1,
+        FEATURE_SUBSCRIBE_V1,
     },
-    transport::{initiate, respond},
+    transport::{initiate, respond, NoiseSession},
 };
+use futures_util::StreamExt;
 use tokio::{
+    io::DuplexStream,
     runtime::Handle,
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -1406,4 +1412,401 @@ async fn origin_call_binary_error_cannot_prove_zero_dispatch() {
     );
     let state = row_state(&client, effect).await;
     assert!(matches!(state, SendLogState::Ambiguous), "{state:?}");
+}
+
+async fn leaf_transport() -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {
+    let (mut local, mut remote) = tokio::io::duplex(1 << 20);
+    let leaf_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let server_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let pins = [leaf_key.public()];
+    let (leaf_noise, server_noise) = timeout(GUARD, async {
+        tokio::join!(
+            initiate(&mut local, leaf_key, server_key.public()),
+            respond(&mut remote, server_key, &pins),
+        )
+    })
+    .await
+    .unwrap();
+    (
+        (local, leaf_noise.unwrap()),
+        (remote, server_noise.unwrap()),
+    )
+}
+
+fn serving_hello() -> HelloParams {
+    let mut hello = hello("server", PEER_INCARNATION, EPOCH, true);
+    hello
+        .features
+        .extend([FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1].map(str::to_owned));
+    hello.max_subscriptions = 1;
+    hello
+}
+
+struct LeafPeer {
+    handle: SessionHandle,
+    events: mpsc::Receiver<SessionEvent>,
+    driver: JoinHandle<()>,
+    hello: NegotiatedSession,
+}
+
+impl LeafPeer {
+    async fn connect(
+        client: &Arc<Client>,
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+        let (local, remote) = leaf_transport().await;
+        Self::connect_transport(client, local, remote).await
+    }
+
+    async fn connect_transport(
+        client: &Arc<Client>,
+        (local, leaf_noise): (DuplexStream, NoiseSession),
+        (mut remote, mut server_noise): (DuplexStream, NoiseSession),
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+        let client = Arc::clone(client);
+        let opened = tokio::spawn(async move {
+            client
+                .open_leaf_session(local, leaf_noise, "leaf".into())
+                .await
+        });
+        let params = serving_hello();
+        let hello = exchange_hello(&mut remote, &mut server_noise, &params)
+            .await
+            .unwrap();
+        let (driver, handle, events) =
+            SessionDriver::new(remote, server_noise, hello.clone(), params);
+        let driver = tokio::spawn(driver.run());
+        (
+            opened,
+            Self {
+                handle,
+                events,
+                driver,
+                hello,
+            },
+        )
+    }
+
+    async fn empty_catalog(&mut self) -> u64 {
+        let event = timeout(GUARD, self.events.recv()).await.unwrap().unwrap();
+        let SessionEvent::CatalogFrame {
+            frame:
+                FedFrame {
+                    header: FedHeader::Catalog { generation },
+                    body,
+                },
+            ..
+        } = event
+        else {
+            panic!("expected the leaf's first frame to be a catalog, got {event:?}");
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"modules": []})
+        );
+        generation
+    }
+
+    async fn next_frame(&mut self) -> FedFrame {
+        match timeout(GUARD, self.events.recv()).await.unwrap().unwrap() {
+            SessionEvent::Frame(frame) => frame,
+            event => panic!("expected an ordinary frame, got {event:?}"),
+        }
+    }
+
+    async fn send(&self, header: serde_json::Value, body: &[u8]) {
+        timeout(
+            GUARD,
+            self.handle.send(OutboundFrame {
+                header_json: serde_json::to_vec(&header).unwrap(),
+                body: body.to_vec(),
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (local, remote) = leaf_transport().await;
+    let peer = PeerEpoch {
+        fingerprint: local.1.peer_static().fingerprint(),
+        incarnation: PEER_INCARNATION.into(),
+        ledger_epoch: EPOCH.into(),
+    };
+    let unsettled = client
+        .store_call(move |store| {
+            let effect = EffectRef {
+                incarnation: ORIGIN_INCARNATION.into(),
+                seq: store.next_sequence()?,
+            };
+            store.record_intent(&peer, &effect, "remote", "write")?;
+            Ok(effect)
+        })
+        .await
+        .unwrap();
+    let (mut opened, mut peer) = LeafPeer::connect_transport(&client, local, remote).await;
+    peer.empty_catalog().await;
+    assert_eq!(
+        peer.next_frame().await.header,
+        FedHeader::EffectStatus {
+            effect: unsettled.clone()
+        }
+    );
+
+    peer.send(
+        serde_json::json!({"type":"catalog","generation":1}),
+        br#"{
+        "modules":[{"module_id":"remote","module_version":"1",
+        "management":{"operations":[{"name":"write","kind":"mutate"}]}}]
+    }"#,
+    )
+    .await;
+    assert!(timeout(ABSENCE, &mut opened).await.is_err());
+    timeout(
+        GUARD,
+        peer.handle.send(OutboundFrame {
+            header_json: effect_status_result_header(
+                &unsettled.incarnation,
+                unsettled.seq,
+                EPOCH,
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                false,
+                true,
+            ),
+            body: b"{}".to_vec(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        client.keepalive_confirmations(&session).await.unwrap(),
+        (Some(unsettled), None)
+    );
+    let call = tokio::spawn({
+        let client = Arc::clone(&client);
+        let session = session.clone();
+        async move {
+            client
+                .call_mutating(
+                    &session,
+                    "remote",
+                    OriginRequest::Unary {
+                        surface: CallSurface::Management,
+                        body: br#"{"method":"write","params":{}}"#.to_vec(),
+                    },
+                    ORIGIN_DEADLINE_MS,
+                )
+                .await
+        }
+    });
+    let FedHeader::Call {
+        effect,
+        mutating: Some(true),
+        ..
+    } = peer.next_frame().await.header
+    else {
+        panic!("expected a mutation classified by the catalog received during recovery");
+    };
+    let terminal = Terminal {
+        kind: CallFrameKind::Response,
+        binary: true,
+        body: vec![0xff, 0x00],
+    };
+    timeout(
+        GUARD,
+        peer.handle.send(OutboundFrame {
+            header_json: call_frame_header(
+                &effect.incarnation,
+                effect.seq,
+                "response",
+                true,
+                true,
+                false,
+            ),
+            body: terminal.body.clone(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        timeout(GUARD, call).await.unwrap().unwrap().unwrap(),
+        terminal
+    );
+    assert_eq!(
+        client.keepalive_confirmations(&session).await.unwrap(),
+        (Some(effect.clone()), None)
+    );
+
+    timeout(GUARD, async {
+        loop {
+            match peer.events.recv().await.unwrap() {
+                SessionEvent::Keepalive {
+                    confirmed_watermark: Some(watermark),
+                    confirmed_effects,
+                } => {
+                    assert!(confirmed_effects.is_none());
+                    if watermark == effect {
+                        break;
+                    }
+                }
+                event => panic!("expected origin confirmations on a keepalive, got {event:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    timeout(GUARD, client.shutdown()).await.unwrap();
+}
+
+impl Drop for LeafPeer {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+#[tokio::test]
+async fn leaf_session_hello_and_empty_catalog_persist_across_reopen() {
+    let store = MemoryStore::new();
+    let mut previous = 0;
+    for _ in 0..2 {
+        let client = Arc::new(Client::new(Arc::clone(&store)));
+        let (opened, mut peer) = LeafPeer::connect(&client).await;
+        assert!(peer.hello.peer_supports_subscriptions());
+        assert_eq!(peer.hello.peer_max_subscriptions, None);
+        assert_eq!(peer.hello.peer_incarnation, ORIGIN_INCARNATION);
+        assert_eq!(peer.hello.peer_ledger_epoch, "local-ledger-epoch");
+        let generation = peer.empty_catalog().await;
+        assert!(generation > previous);
+        previous = generation;
+        timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+        timeout(GUARD, client.shutdown()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn leaf_session_hello_refuses_missing_serving_cap_on_the_wire() {
+    let client = Client::new(MemoryStore::new());
+    let ((local, leaf_noise), (mut remote, mut server_noise)) = leaf_transport().await;
+    let script = async {
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&encode_hello(&serving_hello(), &Default::default())).unwrap();
+        header.as_object_mut().unwrap().remove("max_subscriptions");
+        let hello = encode_frame(&serde_json::to_vec(&header).unwrap(), &[]).unwrap();
+        server_noise.send_all(&mut remote, &hello).await.unwrap();
+        let mut assembler = FrameAssembler::new(1024 * 1024);
+        let mut headers = Vec::new();
+        while headers.len() < 2 {
+            let mut plaintext = Vec::new();
+            assert_ne!(
+                server_noise
+                    .recv_chunk(&mut remote, &mut plaintext)
+                    .await
+                    .unwrap(),
+                0
+            );
+            headers.extend(
+                assembler
+                    .feed(&plaintext)
+                    .unwrap()
+                    .into_iter()
+                    .map(|frame| frame.header),
+            );
+        }
+        assert!(
+            matches!(&headers[..], [FedHeader::Hello(_), FedHeader::Bye { code, .. }] if code == "fed_limits_unsupported")
+        );
+    };
+    let (opened, ()) = timeout(GUARD, async {
+        tokio::join!(
+            client.open_leaf_session(local, leaf_noise, "leaf".into()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(opened, Err(LeafSessionError::Hello(error)) if error.bye_code() == Some("fed_limits_unsupported"))
+    );
+}
+
+#[tokio::test]
+async fn leaf_session_watch_drop_keeps_cap_one_slot_until_end() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (opened, mut peer) = LeafPeer::connect(&client).await;
+    peer.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    let mut watch = session
+        .open_watch("remote", "get.watch", b"{}".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.next_frame().await.header,
+        FedHeader::Subscribe { id: 1, .. }
+    ));
+    peer.send(serde_json::json!({"type":"open", "id":1}), &[])
+        .await;
+    peer.send(serde_json::json!({"type":"notice", "id":1}), br#"{"n":42}"#)
+        .await;
+    assert_eq!(
+        timeout(GUARD, watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        br#"{"n":42}"#
+    );
+    drop(watch);
+    assert!(matches!(
+        peer.next_frame().await.header,
+        FedHeader::Unsubscribe { id: 1 }
+    ));
+    assert!(matches!(
+        session
+            .open_watch("remote", "get.watch", b"{}".to_vec())
+            .await,
+        Err(WatchError::Limit)
+    ));
+    assert!(
+        timeout(ABSENCE, peer.events.recv()).await.is_err(),
+        "a denied watch must send nothing"
+    );
+
+    peer.send(
+        serde_json::json!({"type":"end", "id":1, "reason":"unsubscribed"}),
+        &[],
+    )
+    .await;
+    let mut next = timeout(GUARD, async {
+        loop {
+            match session
+                .open_watch("remote", "get.watch", b"{}".to_vec())
+                .await
+            {
+                Ok(watch) => break watch,
+                Err(WatchError::Limit) => tokio::task::yield_now().await,
+                Err(error) => panic!("watch slot did not reopen: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        peer.next_frame().await.header,
+        FedHeader::Subscribe { id: 2, .. }
+    ));
+    drop(peer);
+    assert!(matches!(
+        timeout(GUARD, next.next()).await.unwrap(),
+        Some(Err(WatchError::SessionClosed))
+    ));
+    assert!(next.next().await.is_none());
+    timeout(GUARD, client.shutdown()).await.unwrap();
 }

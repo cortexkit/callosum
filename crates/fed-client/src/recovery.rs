@@ -18,8 +18,8 @@ use std::{
 use futures_util::{stream::FuturesUnordered, StreamExt};
 
 use fed_core::{
-    frame::{CallFrameKind, EffectRef, EffectStatusKind},
-    session::{effect_status_header, OutboundFrame, SessionHandle},
+    frame::{CallFrameKind, EffectRef, EffectStatusKind, FedFrame, FedHeader},
+    session::{effect_status_header, NegotiatedSession, OutboundFrame, SessionHandle},
 };
 use tokio::{
     sync::{oneshot, Mutex, OwnedMutexGuard},
@@ -45,6 +45,53 @@ pub type PendingStatusQueries = Arc<Mutex<HashMap<EffectRef, oneshot::Sender<Sta
 /// Create an empty status-result routing table.
 pub fn pending_status_queries() -> PendingStatusQueries {
     Arc::new(Mutex::new(HashMap::new()))
+}
+
+/// Route an authenticated recovery reply, even before session installation.
+/// Returns the untouched frame for other headers (`Ok(Some(_))`) or a reply
+/// that violates the negotiated feature set (`Err(_)`). Unsolicited valid
+/// replies are ignored; the origin currently sends only single-effect queries.
+pub async fn route_status_reply(
+    frame: FedFrame,
+    negotiated: &NegotiatedSession,
+    pending: &PendingStatusQueries,
+) -> Result<Option<FedFrame>, Box<FedFrame>> {
+    if matches!(
+        frame.header,
+        FedHeader::EffectStatusResult {
+            status: EffectStatusKind::Confirmed,
+            ..
+        } | FedHeader::EffectStatusListResult { .. }
+    ) && !negotiated.peer_supports_effects_v2()
+    {
+        return Err(Box::new(frame));
+    }
+    match frame.header {
+        FedHeader::EffectStatusResult {
+            effect,
+            status,
+            k,
+            body_omitted,
+            ledger_complete,
+            ledger_epoch,
+        } => {
+            if let Some(answer) = StatusQueryAnswer::from_wire(
+                status,
+                k,
+                body_omitted,
+                ledger_complete,
+                ledger_epoch,
+                frame.body,
+            ) {
+                if let Some(reply) = pending.lock().await.remove(&effect) {
+                    let _ = reply.send(answer);
+                }
+            }
+            Ok(None)
+        }
+        FedHeader::EffectStatusListResult { .. } => Ok(None),
+        _ => Ok(Some(frame)),
+    }
 }
 
 #[derive(Debug)]

@@ -263,7 +263,7 @@ pub fn encode_share_hello(params: &HelloParams, announce: &HelloAnnouncement) ->
         "a share hello must not carry connection_attempt_id"
     );
     let mut hello: serde_json::Value =
-        serde_json::from_slice(&params.encode_with(announce)).expect("our hello is JSON");
+        serde_json::from_slice(&encode_hello(params, announce)).expect("our hello is JSON");
     hello["session_kind"] = serde_json::Value::String(SESSION_KIND_SHARE.to_string());
     serde_json::to_vec(&hello).expect("hello serialization cannot fail")
 }
@@ -279,7 +279,7 @@ pub fn encode_leaf_bridge_hello(params: &HelloParams, bridge_id: Option<&str>) -
         "a leaf bridge hello must not carry connection_attempt_id"
     );
     let mut hello: serde_json::Value =
-        serde_json::from_slice(&params.encode_with(&HelloAnnouncement::default()))
+        serde_json::from_slice(&encode_hello(params, &HelloAnnouncement::default()))
             .expect("our hello is JSON");
     hello["session_kind"] =
         serde_json::Value::String(crate::bridge::SESSION_KIND_LEAF_BRIDGE.to_string());
@@ -312,11 +312,11 @@ pub struct HelloParams {
 /// empty, because absence is what a peer that predates the field sends and
 /// an empty value would be a protocol violation.
 pub fn encode_hello(params: &HelloParams, announce: &HelloAnnouncement) -> Vec<u8> {
-    params.encode_with(announce)
+    params.encode_with(announce, true)
 }
 
 impl HelloParams {
-    fn encode_with(&self, announce: &HelloAnnouncement) -> Vec<u8> {
+    fn encode_with(&self, announce: &HelloAnnouncement, serves_subscriptions: bool) -> Vec<u8> {
         assert!(
             !self.ledger_epoch.is_empty(),
             "ledger_epoch must not be empty"
@@ -337,10 +337,11 @@ impl HelloParams {
         if let Some(attempt_id) = &self.connection_attempt_id {
             hello["connection_attempt_id"] = serde_json::Value::String(attempt_id.clone());
         }
-        if self
-            .features
-            .iter()
-            .any(|feature| feature == FEATURE_SUBSCRIBE_V1)
+        if serves_subscriptions
+            && self
+                .features
+                .iter()
+                .any(|feature| feature == FEATURE_SUBSCRIBE_V1)
         {
             assert!(
                 (crate::profile::MIN_MAX_SUBSCRIPTIONS..=crate::profile::MAX_MAX_SUBSCRIPTIONS)
@@ -922,7 +923,20 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     announce: &HelloAnnouncement,
 ) -> Result<NegotiatedSession, HelloError> {
-    exchange_encoded_hello(stream, noise, ours, encode_hello(ours, announce)).await
+    exchange_encoded_hello(stream, noise, ours, encode_hello(ours, announce), false).await
+}
+
+/// Exchange an ordinary hello as a dial-only peer. Advertising `subscribe-v1`
+/// requests the ability to open watches and never advertises a local serving cap.
+/// If subscriptions are negotiated, a peer without a valid serving cap is refused.
+/// The caller should use [`send_hello_refusal_bye`] on failure before closing.
+pub async fn exchange_leaf_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+) -> Result<NegotiatedSession, HelloError> {
+    let hello = ours.encode_with(&HelloAnnouncement::default(), false);
+    exchange_encoded_hello(stream, noise, ours, hello, true).await
 }
 
 /// The hello exchange of the computer that dials a leaf bridge (fed-wire
@@ -939,6 +953,7 @@ pub async fn exchange_leaf_bridge_hello<S: AsyncRead + AsyncWrite + Unpin>(
         noise,
         ours,
         encode_leaf_bridge_hello(ours, bridge_id),
+        false,
     )
     .await
 }
@@ -950,6 +965,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     noise: &mut NoiseSession,
     ours: &HelloParams,
     our_hello: Vec<u8>,
+    require_peer_subscription_cap: bool,
 ) -> Result<NegotiatedSession, HelloError> {
     // One deadline bounds the whole exchange: sending our hello as well as
     // reading theirs, so a peer that never reads cannot stall the send. A
@@ -991,6 +1007,12 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let peer_session_kind = theirs.session_kind().map_err(|e| limits(e.to_string()))?;
         let peer_bridge_id = theirs.bridge_id().map_err(|e| limits(e.to_string()))?;
+        let subscriptions = subscriptions_negotiated(&ours.features, &theirs.features);
+        if require_peer_subscription_cap {
+            theirs
+                .validate_subscription_limit(subscriptions)
+                .map_err(|e| limits(e.to_string()))?;
+        }
         if peer_session_kind.initiator_only() && noise.is_initiator() {
             // Only the side that dials opens a share session (the phone) or a
             // leaf bridge (fed-wire §3.7, §3.9).
@@ -1028,8 +1050,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                 .features
                 .iter()
                 .filter(|feature| {
-                    (*feature != FEATURE_SUBSCRIBE_V1
-                        || subscriptions_negotiated(&ours.features, &theirs.features))
+                    (*feature != FEATURE_SUBSCRIBE_V1 || subscriptions)
                         && (*feature != FEATURE_FRAMED_CALLS_V1
                             || framed_calls_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_ON_BEHALF_V1

@@ -23,7 +23,7 @@ use tokio::{
 
 use crate::{
     coordinator::QUEUE_TIMEOUT, ClientCoordinator, ClientStore, CoordinatorError, OriginSession,
-    RecoverySettlement, RecoveryWaiters, Terminal,
+    RecoverySettlement, RecoveryWaiters, Terminal, Watch, WatchError,
 };
 
 /// The origin's dispatch classification, not an authorization decision.
@@ -233,6 +233,22 @@ impl OriginWire {
 }
 
 impl OriginSession {
+    /// Open a watch on this session, without automatic resubscription on loss.
+    pub async fn open_watch(
+        &self,
+        module: &str,
+        op: &str,
+        body: Vec<u8>,
+    ) -> Result<Watch, WatchError> {
+        self.watches.open(module, op, body).await
+    }
+
+    /// Route a subscription reply from this session's reader. `false` indicates
+    /// an unexpected header, subscription ID, or frame order.
+    pub fn route_watch_reply(&self, frame: FedFrame) -> bool {
+        self.watches.deliver(frame)
+    }
+
     /// Apply a catalog frame received on this session. Returns `false` for a
     /// stale generation, including the first frame on a successor session.
     /// A rejected snapshot never makes the session ready for calls.
@@ -311,6 +327,7 @@ impl OriginSession {
     /// Report transport loss after routing any final frames. Pure waiters fail;
     /// queued mutating calls can still receive settlements on a successor session.
     pub fn close(&self) {
+        self.watches.close();
         self.handle.fence();
         if let Ok(mut state) = self.origin.state.lock() {
             state.closed = true;
