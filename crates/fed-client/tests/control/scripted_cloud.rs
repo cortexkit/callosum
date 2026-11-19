@@ -348,3 +348,80 @@ async fn control_tombstone_lookup_error_prevents_a_relay_open_write() {
         ControlError::Store(StoreError::Unsupported)
     ));
 }
+
+#[tokio::test]
+async fn leaf_dial_revoked_between_relay_request_and_grant_does_not_redeem() {
+    use cortexkit_fed_client::{ClientCoordinator, LeafDialConfig, LeafSessionError};
+    use fed_core::rdv::{lower_pubkey_initiates, PipeSide, RelayGrant};
+
+    let mut cloud = CloudScript::new().await;
+    if !lower_pubkey_initiates(cloud.identity.public(), cloud.peer.public()) {
+        std::mem::swap(&mut cloud.identity, &mut cloud.peer);
+    }
+    let pipe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cloud.config.relay_base_url = format!("ws://{}", pipe.local_addr().unwrap());
+    cloud.config.allow_insecure_relay = true;
+    let store = MemoryStore::new();
+    store.state.lock().unwrap().pins.insert(cloud.peer.public());
+    let mirror = RegistryMirror::new(Arc::clone(&store));
+    let stop = CancellationToken::new();
+    let (relay, mut requests) = relay_control_channel();
+    let client = cloud.client(&mirror, &stop);
+    let coordinator = ClientCoordinator::new(Arc::clone(&store));
+    let config = LeafDialConfig {
+        identity: Arc::new(cloud.identity.clone()),
+        peer: cloud.peer.public(),
+        device_name: "leaf".into(),
+        direct: vec![],
+        relay: Some((relay, Arc::new(cloud.identity.clone()))),
+    };
+    let (ready, start_dial) = tokio::sync::oneshot::channel();
+    let server = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        ready.send(()).unwrap();
+        let open = ws.next().await.unwrap().unwrap();
+        let ClientMessage::RelayOpen(open) = serde_json::from_str(open.to_text().unwrap()).unwrap()
+        else {
+            panic!("expected relay_open");
+        };
+        store
+            .state
+            .lock()
+            .unwrap()
+            .tombstones
+            .insert(cloud.peer.public());
+        const PIPE_ID: &str = "01JTESTREAYZPJPE0000000000";
+        send_server(
+            &mut ws,
+            ServerMessage::RelayGrant(RelayGrant {
+                server_seq: DecimalString::from(2_u64),
+                of_seq: Some(open.seq.to_string()),
+                pipe_id: PIPE_ID.into(),
+                relay_url: format!("{}/v1/pipe/{PIPE_ID}", cloud.config.relay_base_url),
+                pipe_token: "dGVzdC10b2tlbg".into(),
+                side: PipeSide::A,
+                peer: cloud.peer.public().to_hex(),
+                issued_at_ms: DecimalString::from(1_u64),
+                expires_at_ms: DecimalString::from(60_001_u64),
+            }),
+        )
+        .await;
+        assert!(
+            timeout(ABSENCE, pipe.accept()).await.is_err(),
+            "revoked grant reached its relay pipe"
+        );
+    };
+    let dial = async {
+        start_dial.await.unwrap();
+        let result = coordinator.dial_leaf(&config).await;
+        stop.cancel();
+        assert!(matches!(result, Err(LeafSessionError::NotAdmitted)));
+    };
+    let (control, (), ()) = timeout(GUARD, async {
+        tokio::join!(client.run_once(&mut requests, None), server, dial)
+    })
+    .await
+    .unwrap();
+    assert!(control.is_ok(), "{control:?}");
+}

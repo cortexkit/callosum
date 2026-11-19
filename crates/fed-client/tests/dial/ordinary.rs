@@ -1,0 +1,350 @@
+use super::*;
+use cortexkit_fed_client::{
+    control::{relay_control_channel, RelayGrantTicket},
+    LeafDialConfig, RelayCarrier, TargetRelayPairing,
+};
+use fed_core::{
+    rdv::{
+        canonical_json, lower_pubkey_initiates, ClientMessage, DecimalString, PipeSide,
+        RelayChallenge, RelayGrant, RelayReady, ServerMessage,
+    },
+    remote_pair::{Mode, Purpose},
+    transport::{initiate_remote_pairing, WsCarrier},
+};
+use futures_util::SinkExt;
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::Notify};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
+    let a = DeviceKeypair::generate().unwrap();
+    loop {
+        let b = DeviceKeypair::generate().unwrap();
+        if lower_pubkey_initiates(a.public(), b.public()) {
+            return (a, b);
+        }
+        if lower_pubkey_initiates(b.public(), a.public()) {
+            return (b, a);
+        }
+    }
+}
+
+fn config(leaf: &DeviceKeypair, peer: &DeviceKeypair, direct: Vec<String>) -> LeafDialConfig {
+    LeafDialConfig {
+        identity: Arc::new(leaf.clone()),
+        device_name: "leaf".into(),
+        peer: peer.public(),
+        direct,
+        relay: None,
+    }
+}
+
+#[tokio::test]
+async fn leaf_dial_refuses_unpinned_tombstoned_and_unreadable_before_connect() {
+    let store = MemoryStore::new();
+    let client = Client::new(Arc::clone(&store));
+    let (leaf, peer) = ordered_keys();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config(
+        &leaf,
+        &peer,
+        vec![listener.local_addr().unwrap().to_string()],
+    );
+    assert!(matches!(
+        client.dial_leaf(&config).await,
+        Err(LeafSessionError::NotAdmitted)
+    ));
+
+    store.pin_peer(peer.public()).unwrap();
+    store.state.lock().unwrap().tombstones.insert(peer.public());
+    assert!(matches!(
+        client.dial_leaf(&config).await,
+        Err(LeafSessionError::NotAdmitted)
+    ));
+
+    {
+        let mut state = store.state.lock().unwrap();
+        state.tombstones.clear();
+        state.tombstone_lookup_failed = true;
+    }
+    assert!(matches!(
+        client.dial_leaf(&config).await,
+        Err(LeafSessionError::NotAdmitted)
+    ));
+    assert!(
+        timeout(ABSENCE, listener.accept()).await.is_err(),
+        "refused dial opened a socket"
+    );
+}
+
+#[tokio::test]
+async fn leaf_dial_checks_admission_before_hello_even_on_an_authenticated_transport() {
+    let client = Client::new(MemoryStore::new());
+    let ((local, leaf_noise), (mut remote, _)) = leaf_transport().await;
+    let opened = timeout(
+        GUARD,
+        client.open_leaf_session(local, leaf_noise, "leaf".into()),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(opened, Err(LeafSessionError::NotAdmitted)));
+    assert_eq!(
+        timeout(GUARD, remote.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0,
+        "refused transport wrote hello bytes"
+    );
+}
+
+#[tokio::test]
+async fn leaf_dial_checks_admission_after_hello_before_catalog_or_install() {
+    let store = MemoryStore::new();
+    let client = Client::new(Arc::clone(&store));
+    let ((local, leaf_noise), (mut remote, mut server_noise)) = leaf_transport().await;
+    let peer = leaf_noise.peer_static();
+    store.pin_peer(peer).unwrap();
+    let script = async {
+        let mut plaintext = Vec::new();
+        assert!(
+            server_noise
+                .recv_chunk(&mut remote, &mut plaintext)
+                .await
+                .unwrap()
+                > 0
+        );
+        let mut assembler = FrameAssembler::new(1024 * 1024);
+        assert!(matches!(
+            assembler.feed(&plaintext).unwrap()[0].header,
+            FedHeader::Hello(_)
+        ));
+        store.state.lock().unwrap().pins.remove(&peer);
+        let hello =
+            encode_frame(&encode_hello(&serving_hello(), &Default::default()), &[]).unwrap();
+        server_noise.send_all(&mut remote, &hello).await.unwrap();
+    };
+    let (opened, ()) = timeout(GUARD, async {
+        tokio::join!(
+            client.open_leaf_session(local, leaf_noise, "leaf".into()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(opened, Err(LeafSessionError::NotAdmitted)));
+    assert_eq!(store.state.lock().unwrap().catalog, 0);
+    assert_eq!(
+        timeout(GUARD, remote.read(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn leaf_dial_higher_key_cannot_open_ordinary_relay() {
+    let store = MemoryStore::new();
+    let client = Client::new(Arc::clone(&store));
+    let (peer, leaf) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    let (control, _requests) = relay_control_channel();
+    let mut config = config(&leaf, &peer, vec![]);
+    config.relay = Some((control, Arc::new(leaf)));
+    // An attempted control request would wait for the deliberately undriven
+    // receiver. NoCandidates means the key order stopped it before the request.
+    assert!(matches!(
+        timeout(ABSENCE, client.dial_leaf(&config)).await,
+        Ok(Err(LeafSessionError::NoCandidates))
+    ));
+}
+
+const PIPE_ID: &str = "01JTESTREAYZPJPE0000000000";
+
+fn ticket(listener: &TcpListener, peer: PublicKey) -> RelayGrantTicket {
+    let address = listener.local_addr().unwrap();
+    RelayGrantTicket::received_now(
+        "test-account".into(),
+        format!("ws://{address}"),
+        true,
+        RelayGrant {
+            of_seq: None,
+            server_seq: DecimalString::from(1_u64),
+            pipe_id: PIPE_ID.into(),
+            relay_url: format!("ws://{address}/v1/pipe/{PIPE_ID}"),
+            pipe_token: "dGVzdC10b2tlbg".into(),
+            side: PipeSide::B,
+            peer: peer.to_hex(),
+            issued_at_ms: DecimalString::from(1_u64),
+            expires_at_ms: DecimalString::from(60_001_u64),
+        },
+    )
+}
+
+struct Ceremony {
+    target: PublicKey,
+    accepted: Notify,
+}
+
+#[async_trait::async_trait]
+impl TargetRelayPairing for Ceremony {
+    fn current_attempt(&self, peer: PublicKey) -> Option<u64> {
+        (self.target == peer).then_some(12)
+    }
+
+    async fn accept(&self, attempt: u64, _: RelayCarrier, noise: NoiseSession) {
+        assert_eq!(attempt, 12);
+        assert!(!noise.is_initiator());
+        assert_eq!(noise.peer_static(), self.target);
+        self.accepted.notify_one();
+    }
+}
+
+async fn accept_pipe(
+    listener: &TcpListener,
+) -> WsCarrier<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
+    let (tcp, _) = listener.accept().await.unwrap();
+    let mut ws = accept_async(tcp).await.unwrap();
+    let challenge = ServerMessage::RelayChallenge(RelayChallenge {
+        challenge_id: "01J4K9M3T2D0RZ1P1A9P7D6V5Q".into(),
+        nonce: "0a".repeat(32),
+        server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+        expires_at_ms: DecimalString::from(1_u64),
+    });
+    ws.send(Message::Text(canonical_json(&challenge).unwrap().into()))
+        .await
+        .unwrap();
+    let proof = ws.next().await.unwrap().unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ClientMessage>(proof.to_text().unwrap()).unwrap(),
+        ClientMessage::RelayHello(_)
+    ));
+    let ready = ServerMessage::RelayReady(RelayReady { server_seq: None });
+    ws.send(Message::Text(canonical_json(&ready).unwrap().into()))
+        .await
+        .unwrap();
+    WsCarrier::new(ws)
+}
+
+#[tokio::test]
+async fn leaf_dial_higher_key_side_b_without_matching_pending_attempt_writes_nothing() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let (peer, leaf) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ticket = ticket(&listener, peer.public());
+    let leaf = Arc::new(leaf);
+    let wrong_peer = Arc::new(Ceremony {
+        target: leaf.public(),
+        accepted: Notify::new(),
+    });
+    for pairing in [None, Some(wrong_peer as Arc<dyn TargetRelayPairing>)] {
+        let routed = client
+            .route_leaf_relay(leaf.clone(), leaf.clone(), ticket.clone(), pairing)
+            .unwrap();
+        assert!(!timeout(GUARD, routed).await.unwrap().unwrap().unwrap());
+    }
+    assert!(
+        timeout(ABSENCE, listener.accept()).await.is_err(),
+        "a refused grant must not open its relay websocket or answer Noise"
+    );
+}
+
+#[tokio::test]
+async fn leaf_dial_higher_key_side_b_uses_only_mode_02_for_matching_unpinned_target() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (peer, leaf) = ordered_keys();
+    let (peer, leaf) = (Arc::new(peer), Arc::new(leaf));
+    let pairing = Arc::new(Ceremony {
+        target: peer.public(),
+        accepted: Notify::new(),
+    });
+    for mode in [None, Some(Mode::TargetRelay)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routed = client
+            .route_leaf_relay(
+                leaf.clone(),
+                leaf.clone(),
+                ticket(&listener, peer.public()),
+                Some(pairing.clone()),
+            )
+            .unwrap();
+        let (noise, admitted) = timeout(GUARD, async {
+            tokio::join!(
+                async {
+                    let mut carrier = accept_pipe(&listener).await;
+                    match mode {
+                        None => initiate(&mut carrier, peer.clone(), leaf.public()).await,
+                        Some(mode) => {
+                            initiate_remote_pairing(
+                                &mut carrier,
+                                peer.clone(),
+                                leaf.public(),
+                                Purpose::Pair,
+                                mode,
+                            )
+                            .await
+                        }
+                    }
+                },
+                routed
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(admitted.unwrap().unwrap(), mode.is_some());
+        if mode.is_some() {
+            assert_eq!(noise.unwrap().peer_static(), leaf.public());
+            timeout(GUARD, pairing.accepted.notified()).await.unwrap();
+        } else {
+            assert!(noise.is_err(), "the leaf answered an ordinary Noise trial");
+        }
+    }
+}
+
+#[tokio::test]
+async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let (peer, leaf) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    let link = client.reconnect_leaf(config(&leaf, &peer, vec![])).unwrap();
+    let mut pending = Box::pin(link.session());
+    assert!(timeout(ABSENCE, pending.as_mut()).await.is_err());
+
+    let mut last_generation = 0;
+    for index in 0..2u64 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        link.update_direct_candidates(vec![listener.local_addr().unwrap().to_string()]);
+        let (mut tcp, _) = timeout(GUARD, listener.accept()).await.unwrap().unwrap();
+        let mut noise = respond(&mut tcp, Arc::new(peer.clone()), &[leaf.public()])
+            .await
+            .unwrap();
+        let mut params = serving_hello();
+        params.ledger_epoch = format!("epoch-{index}");
+        let hello = exchange_hello(&mut tcp, &mut noise, &params).await.unwrap();
+        let (driver, handle, events) = SessionDriver::new(tcp, noise, hello.clone(), params);
+        let mut server = LeafPeer {
+            handle,
+            events,
+            driver: tokio::spawn(driver.run()),
+            hello,
+        };
+        let session = if index == 0 {
+            timeout(GUARD, pending.as_mut()).await.unwrap().unwrap()
+        } else {
+            timeout(GUARD, link.session()).await.unwrap().unwrap()
+        };
+        assert_eq!(session.peer_epoch().ledger_epoch, format!("epoch-{index}"));
+        let generation = server.empty_catalog().await;
+        assert!(generation > last_generation);
+        last_generation = generation;
+        server.handle.fence();
+    }
+    timeout(GUARD, link.shutdown()).await.unwrap();
+    assert!(matches!(
+        link.session().await,
+        Err(CoordinatorError::Stopped)
+    ));
+}

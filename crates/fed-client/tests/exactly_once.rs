@@ -33,6 +33,8 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "dial/ordinary.rs"]
+mod dial_ordinary;
 #[path = "control/scripted_cloud.rs"]
 mod scripted_cloud;
 
@@ -1474,6 +1476,11 @@ impl LeafPeer {
         (mut remote, mut server_noise): (DuplexStream, NoiseSession),
     ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
         let client = Arc::clone(client);
+        let peer = leaf_noise.peer_static();
+        client
+            .store_call(move |store| store.pin_peer(peer))
+            .await
+            .unwrap();
         let opened = tokio::spawn(async move {
             client
                 .open_leaf_session(local, leaf_noise, "leaf".into())
@@ -1706,6 +1713,11 @@ async fn leaf_session_hello_and_empty_catalog_persist_across_reopen() {
 async fn leaf_session_hello_refuses_missing_serving_cap_on_the_wire() {
     let client = Client::new(MemoryStore::new());
     let ((local, leaf_noise), (mut remote, mut server_noise)) = leaf_transport().await;
+    let peer = leaf_noise.peer_static();
+    client
+        .store_call(move |store| store.pin_peer(peer))
+        .await
+        .unwrap();
     let script = async {
         let mut header: serde_json::Value =
             serde_json::from_slice(&encode_hello(&serving_hello(), &Default::default())).unwrap();
