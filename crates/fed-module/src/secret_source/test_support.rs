@@ -55,7 +55,7 @@ impl SecretSource {
         }
         state.token = Ok(Some(credential.device_token));
         state.dirty = true;
-        Self::persist_locked(&mut state)
+        self.persist_locked(&mut state)
     }
 
     pub fn update_for_test(

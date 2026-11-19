@@ -645,3 +645,15 @@ async fn enrollment_refuses_missing_signer_before_staging_or_network() {
         Err(EnrollmentError::Provider(ProviderError::MissingSigner))
     ));
 }
+
+#[test]
+fn credential_pin_digest_uses_documented_length_prefixes() {
+    let pin = AccountSigningKeyPin {
+        key_id: "pin".into(),
+        ed25519_pubkey_hex: "11".repeat(32),
+    };
+    assert_eq!(
+        cortexkit_fed_client::credential_pin_digest("account", &pin),
+        "543c0852602d3d53ba36eaa0805ab1f49ca9e604aab658377783c695941a5b3d"
+    );
+}

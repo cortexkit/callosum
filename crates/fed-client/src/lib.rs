@@ -25,8 +25,9 @@ pub use recovery::{
     EFFECT_STATUS_RATE_PER_SECOND,
 };
 pub use store::{
-    read_epoch_watermark, ClientStore, CredentialStore, PeerEpoch, SendLogRow, SendLogState,
-    SettlementTransition, StoreError, StoreIdentity, UnrecordedSettlement,
+    credential_pin_digest, read_epoch_watermark, ClientStore, CredentialStore, PeerEpoch,
+    SendLogRow, SendLogState, SettlementTransition, StoreError, StoreIdentity,
+    UnrecordedSettlement,
 };
 pub use terminal::{
     ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition, Terminal,

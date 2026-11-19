@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use fed_core::{frame::EffectRef, identity::PublicKey, rdv::AccountSigningKeyPin};
+use sha2::{Digest, Sha256};
 
 /// A persistence operation could not establish its requested result.
 #[derive(Debug)]
@@ -34,6 +35,11 @@ impl Error for StoreError {
 
 /// Synchronous custody of the rendezvous bearer and its account pin. The client
 /// invokes these methods on the blocking pool, never on a session reader.
+/// If the bearer and pin live in separate stores, bind each newly written
+/// bearer to its account and pin with [`credential_pin_digest`]. Recheck the
+/// binding before using a loaded bearer so an interrupted sign-in cannot pair
+/// it with a different account or key. Accept unbound legacy records until the
+/// next bearer write upgrades them.
 pub trait CredentialStore: Send + Sync + 'static {
     /// Whether a staged enrollment suppresses renewal for this identity.
     fn renewal_blocked(&self) -> Result<bool, StoreError> {
@@ -60,6 +66,24 @@ pub trait CredentialStore: Send + Sync + 'static {
     /// Durably finish an accepted replacement whose preceding persist failed.
     /// A superseding login discards that pending replacement.
     fn persist_renewal(&self) -> Result<(), StoreError>;
+}
+
+/// Bind a stored bearer to the account and signing-key pin that accompanied it.
+/// The digest is lower-case SHA-256 hex over the `ck-callosum-token-pin/v1`
+/// domain tag, account ID, key ID and pinned public-key hex, in that order.
+/// Each field is its UTF-8 bytes prefixed with a big-endian 64-bit byte length.
+pub fn credential_pin_digest(account: &str, pin: &AccountSigningKeyPin) -> String {
+    let mut digest = Sha256::new();
+    for field in [
+        "ck-callosum-token-pin/v1",
+        account,
+        &pin.key_id,
+        &pin.ed25519_pubkey_hex,
+    ] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
 }
 
 /// The durable identity of the local store, advertised in hello.
