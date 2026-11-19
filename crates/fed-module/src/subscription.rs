@@ -646,6 +646,7 @@ impl WatchRoutes for PeerWatchRoutes {
         let device_class = match identity.harness.split_once(':').map(|(stamp, _)| stamp) {
             Some("fed-phone") => Some("phone"),
             Some("fed-sim") => Some("sim"),
+            Some("fed-app") => Some("app"),
             Some("fed-computer") => Some("computer"),
             _ => None,
         };
@@ -4922,6 +4923,10 @@ mod tests {
     impl RealRouteRelay {
         /// Open subscription 1 on the real route.
         async fn open(label: &str) -> Self {
+            Self::open_as(label, crate::roster::DeviceClass::Phone).await
+        }
+
+        async fn open_as(label: &str, class: crate::roster::DeviceClass) -> Self {
             let (dispatch, mut daemon) = crate::subc::scripted_daemon::start(label).await;
             let expose = vec![operation(MODULE, WATCH)];
             let peer = peer(&expose, 16);
@@ -4937,9 +4942,9 @@ mod tests {
             });
             let routes: Arc<dyn WatchRoutes> = Arc::new(PeerWatchRoutes::new(
                 Arc::clone(&dispatch),
-                Arc::new(|| {
+                Arc::new(move || {
                     BindIdentity::new(
-                        "fed-phone:peer".to_string(),
+                        format!("fed-{}:peer", class.as_str()),
                         format!("s{WATCH_ROUTE_SESSION_SUFFIX}"),
                     )
                 }),
@@ -4949,13 +4954,16 @@ mod tests {
                 watch::channel(quota_catalog(WireConcurrency::ModuleManaged));
             let health = Arc::new(HealthState::default());
             health.set_for_peer(peer.public_key, &peer.name, "established");
+            let authority = ScriptedAuthority::verified(expose);
+            authority.current.lock().unwrap().device_class = Some(class);
+            authority.set_device_class(Some(class.as_str()));
             let relay = SubscriptionRelay::new(RelayParts {
                 peer,
                 incarnation: INCARNATION.to_string(),
                 peer_max_body_bytes: PEER_MAX_BODY_BYTES,
                 wire,
                 store: Arc::clone(&store),
-                authority: ScriptedAuthority::verified(expose),
+                authority,
                 drain: Arc::clone(&drain),
                 catalog: catalog_rx,
                 limits: Arc::clone(&limits),
@@ -5049,6 +5057,30 @@ mod tests {
             drop(self.store);
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[tokio::test]
+    async fn app_watch_stays_open_after_unchanged_authority_recheck() {
+        let mut fixture =
+            RealRouteRelay::open_as("app-watch", crate::roster::DeviceClass::App).await;
+        fixture.relay.reevaluate().await;
+        fixture.daemon.send(crate::subc::scripted_daemon::reply(
+            subc_protocol::FrameType::StreamData,
+            fixture.request.header.channel,
+            fixture.request.header.epoch,
+            fixture.request.header.corr,
+            br#"{"event":"first"}"#.to_vec(),
+        ));
+        let notice = tokio::time::timeout(Duration::from_secs(30), fixture.sent.recv())
+            .await
+            .expect("app watch must receive its first notice")
+            .unwrap();
+        assert_eq!(notice.header, FedHeader::Notice { id: 1 });
+        assert_eq!(notice.body, br#"{"event":"first"}"#);
+        fixture.relay.on_unsubscribe(1).await;
+        fixture.expect_end(END_UNSUBSCRIBED).await;
+        fixture.expect_route_released().await;
+        fixture.cleanup();
     }
 
     /// The daemon's drain ends the subscription `draining`, callosum closes
