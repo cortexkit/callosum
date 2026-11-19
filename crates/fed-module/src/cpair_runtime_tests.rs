@@ -9,7 +9,11 @@
 //! fed-core handshake and frame codec the runtime uses.
 
 use super::*;
-use crate::{reachability::ProbeWatch, runtime::AcceptRouter, store::CpairState};
+use crate::{
+    reachability::ProbeWatch,
+    runtime::{build_runtimes_with_control, RendezvousRuntime, Shared},
+    store::CpairState,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::cpair::{commitment, CpairFrame, MESSAGE_2_LEN};
@@ -34,6 +38,7 @@ pub(crate) struct Computer {
     /// The profile writer lock the grant takes.
     pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
     shutdown: CancellationToken,
+    _runtime: Arc<RendezvousRuntime>,
 }
 
 impl Drop for Computer {
@@ -136,10 +141,18 @@ impl Computer {
             .unwrap();
         let mid = MachineId::from_bytes([mid; 16]);
         store.record_machine_id(&mid).unwrap();
-        let router = Arc::new(AcceptRouter::new(Arc::clone(&store)));
+        let shutdown = CancellationToken::new();
+        let boot = std::fs::read_to_string(&profile).unwrap();
+        let parsed = fed_core::profile::Profile::parse(&boot, own).unwrap();
+        let shared = Arc::new(Shared {
+            shutdown: shutdown.clone(),
+            ..Shared::for_test(Arc::clone(&keypair), parsed, Arc::clone(&store), &dir)
+        });
+        shared.health.set_profile(profile.clone(), boot.as_bytes(), own);
+        let (_, router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        shared.health.install_exposure_applier(Arc::clone(&runtime));
         let hub = router.cpair();
         hub.test_hooks.no_dial.store(true, Ordering::SeqCst);
-        let shutdown = CancellationToken::new();
         let profile_lock = Arc::new(tokio::sync::Mutex::new(()));
         hub.configure(CpairConfig {
             keypair: Arc::clone(&keypair),
@@ -157,7 +170,7 @@ impl Computer {
             listener,
             Arc::clone(&keypair),
             vec![],
-            router,
+            Arc::new(router),
             ProbeWatch::default(),
             shutdown.clone(),
         ));
@@ -172,6 +185,7 @@ impl Computer {
             mid,
             profile_lock,
             shutdown,
+            _runtime: runtime,
         }
     }
 
@@ -963,6 +977,92 @@ async fn confirm(computer: &Computer, id: i64, matched: bool) -> subc_client_rs:
         std::future::pending(),
     )
     .await
+}
+
+async fn first_ordinary_dial(computer: &Computer, remote: &DeviceKeypair) {
+    use fed_core::session::{exchange_hello, HelloParams};
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut stream = TcpStream::connect(computer.addr).await.unwrap();
+        let mut noise = fed_core::transport::initiate(&mut stream, remote, computer.key())
+            .await
+            .expect("first ordinary Noise dial immediately after the computer grant");
+        exchange_hello(
+            &mut stream,
+            &mut noise,
+            &HelloParams {
+                max_subscriptions: 8,
+                max_body_bytes: 64 * 1024,
+                max_in_flight: 8,
+                keepalive_interval_ms: 60_000,
+                incarnation: "a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1".into(),
+                ledger_epoch: "e1e1e1e1-e1e1-41e1-81e1-e1e1e1e1e1e1".into(),
+                device_name: "Ordinary peer".into(),
+                features: Vec::new(),
+                connection_attempt_id: None,
+            },
+        )
+        .await
+        .expect("first ordinary hello immediately after the computer grant");
+    })
+    .await
+    .expect("first ordinary dial did not finish");
+}
+
+async fn confirm_scripted(computer: &Computer, id: i64, peer: &mut ScriptedDialer) {
+    computer
+        .wait_status(id, |state| matches!(state, WatchState::Code { .. }))
+        .await;
+    peer.send(CpairFrame::Confirm { matched: true }).await;
+    assert!(matches!(
+        confirm(computer, id, true).await,
+        subc_client_rs::HandlerOutcome::Response(_)
+    ));
+    assert_eq!(peer.recv().await, Some(CpairFrame::Confirm { matched: true }));
+}
+
+#[tokio::test]
+async fn acceptor_admits_first_ordinary_dial_after_cpair_grant() {
+    let (a, b) = pair().await;
+    let window = b.open(a.key());
+    let mut peer = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let (nonce, machine_id) = ([0x05; 32], [0xaa; 16]);
+    peer.send(CpairFrame::Commit {
+        commit: commitment(&peer.noise.handshake_hash(), &nonce, &machine_id),
+    })
+    .await;
+    assert!(matches!(peer.recv().await, Some(CpairFrame::Nonce { .. })));
+    peer.send(CpairFrame::Reveal { nonce, machine_id }).await;
+    confirm_scripted(&b, window.id, &mut peer).await;
+    assert_eq!(peer.recv().await, Some(CpairFrame::Granted));
+    first_ordinary_dial(&b, &a.keypair).await;
+    peer.send(CpairFrame::Granted).await;
+}
+
+#[tokio::test]
+async fn dialer_admits_first_ordinary_dial_after_cpair_grant() {
+    let (a_keys, b_keys) = ordered_keys();
+    let b_key = b_keys.public();
+    let a = Computer::new(a_keys, &[(b_key, "Computer B")], 0xaa).await;
+    let acceptor = ScriptedAcceptor::new(b_keys).await;
+    let window = a.open(b_key);
+    let dial = a.spawn_dial(&window, acceptor.addr());
+    let mut peer = tokio::time::timeout(Duration::from_secs(30), acceptor.accept())
+        .await
+        .unwrap();
+    assert!(matches!(peer.recv().await, Some(CpairFrame::Commit { .. })));
+    peer.send(CpairFrame::Nonce {
+        nonce: [0x33; 32],
+        machine_id: [0xbb; 16],
+    })
+    .await;
+    assert!(matches!(peer.recv().await, Some(CpairFrame::Reveal { .. })));
+    confirm_scripted(&a, window.id, &mut peer).await;
+    assert_eq!(peer.recv().await, Some(CpairFrame::Granted));
+    first_ordinary_dial(&a, &acceptor.keypair).await;
+    peer.send(CpairFrame::Granted).await;
+    dial.await.unwrap();
 }
 
 /// Both computers, through their real listeners and the dial loop, reach
