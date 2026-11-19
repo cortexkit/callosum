@@ -797,8 +797,10 @@ impl ProviderSet {
             self.admission.force_cancel_provider(generation);
             match (mode, entry.stop) {
                 (ProviderStopMode::FlushReplies, Some(stop)) => {
-                    // Returning a watch outcome does not mean it is on the wire.
-                    // Let the SDK send it before closing its registration.
+                    // When the handler returns a re-exported watch's terminal
+                    // (for example `fed_subscription_ended` after the session
+                    // closed), the SDK has only queued it. Let the SDK write it
+                    // to the local caller before the registration closes.
                     stop.stop();
                     stopping.push(tokio_util::task::AbortOnDropHandle::new(entry.task));
                 }

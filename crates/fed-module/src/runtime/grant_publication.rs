@@ -46,8 +46,8 @@ impl GrantPublisher {
                     if exists && !refreshing {
                         refreshing = true;
                         let runtime = Arc::clone(&runtime);
-                        // Roster publication (including exposure reconciliation) can
-                        // finish independently if the result stops waiting for it.
+                        // The roster refresh can finish on its own if the result
+                        // stops waiting for it.
                         tokio::spawn(
                             async move { runtime.refresh_roster_entry_from_store(peer).await },
                         );

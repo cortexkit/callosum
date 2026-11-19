@@ -631,7 +631,8 @@ impl RemotePairHub {
         self.remove_target(window);
         if let Ok(Ok(mut outcome)) = outcome {
             // Cancellation can race a commit. A durable grant reported by
-            // cleanup must meet the same barrier as the ceremony result.
+            // cleanup must also wait for the device to be admissible
+            // (`publish_granted_peer`), as the ceremony's own result does.
             if outcome == wire::DoneOutcome::Granted
                 && self
                     .grant_publisher

@@ -357,8 +357,9 @@ impl RemotePairHub {
                 {
                     wire::Outcome::NotGranted
                 } else {
-                    // An unpair followed by a new grant can verify the key
-                    // again without making this receipt current.
+                    // An unpair followed by a new grant can make the key
+                    // verified again, but that doesn't make this attempt's
+                    // saved result current, so look the result up again.
                     lookup().await.ok()?.ok()?
                 };
             }
