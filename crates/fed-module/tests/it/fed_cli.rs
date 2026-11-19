@@ -3073,13 +3073,19 @@ fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
         .effective_verified());
 }
 
-fn signed_enrollment_response(key_id: &str) -> EnrollmentResponse {
+fn signed_enrollment_response(key_id: &str, device: PublicKey) -> EnrollmentResponse {
     let key = AccountSigningKeyPair::from_seed(key_id, [7; 32]);
     let payload = serde_json::json!({"type":"registry_snapshot","devices":[]});
     EnrollmentResponse {
         device_token: format!(
             "{}.seal",
-            URL_SAFE_NO_PAD.encode(br#"{"account_id":"acct-example"}"#)
+            URL_SAFE_NO_PAD.encode(
+                serde_json::json!({
+                    "account_id": "acct-example",
+                    "x25519_pubkey_hex": device.to_hex(),
+                })
+                .to_string()
+            )
         ),
         token_expires_at_ms: DecimalString::from(1710003600000u64),
         account_signing_key: key.pin(),
@@ -3103,7 +3109,7 @@ fn daemon_enroll_generates_independent_push_seal_x25519_key() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let enrollment = signed_enrollment_response("acct-key-01");
+    let enrollment = signed_enrollment_response("acct-key-01", device.public());
     let (control_url, server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
     let credential_path = temp.path.join("rendezvous.json");
     let (source, result) = daemon_enroll(
@@ -3223,7 +3229,10 @@ fn daemon_reenrollment_mints_fresh_push_seal_key() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let enrollment = signed_enrollment_response("acct-key-01");
+    let enrollment = signed_enrollment_response(
+        "acct-key-01",
+        DeviceKeypair::load(&key_path).unwrap().public(),
+    );
 
     let first_credential = temp.path.join("first-rendezvous.json");
     let (first_url, first_server) = spawn_enroll_server(challenge.clone(), enrollment.clone());
@@ -3261,7 +3270,10 @@ fn daemon_enrollment_replaces_existing_push_seal_key_on_disk() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::new("1710000000000").unwrap(),
     };
-    let enrollment = signed_enrollment_response("acct-key-01");
+    let enrollment = signed_enrollment_response(
+        "acct-key-01",
+        DeviceKeypair::load(&key_path).unwrap().public(),
+    );
     let credential_path = temp.path.join("rendezvous.json");
     let (control_url, server) = spawn_enroll_server(challenge, enrollment);
     run_fake_enroll(&credential_path, &key_path, &control_url);
@@ -3296,7 +3308,8 @@ fn failed_reenrollment_preserves_active_push_seal_key() {
         server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
         expires_at_ms: DecimalString::from(1710000000000u64),
     };
-    let enrollment = signed_enrollment_response("acct-key");
+    let enrollment =
+        signed_enrollment_response("acct-key", DeviceKeypair::load(&key).unwrap().public());
     let (url, server) = spawn_enroll_server(challenge, enrollment);
     run_fake_enroll(&credential, &key, &url);
     server.join().unwrap();
@@ -3774,6 +3787,7 @@ fn daemon_enroll(
             source.clone(),
             key.to_path_buf(),
             control_url,
+            true,
             data.join("store.db"),
             renewal,
         )

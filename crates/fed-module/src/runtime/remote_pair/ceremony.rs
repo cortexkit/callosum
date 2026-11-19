@@ -189,7 +189,7 @@ impl RemotePairHub {
 
     pub(crate) async fn redeem(&self, ticket: &RelayGrantTicket, device: PublicKey) -> bool {
         self.config.get().is_some_and(|config| {
-            RelayNoiseRole::for_side(ticket.grant.side) == RelayNoiseRole::Responder
+            RelayNoiseRole::for_side(ticket.grant().side) == RelayNoiseRole::Responder
                 && wire::mode(
                     wire::Leg::Relay,
                     device.as_bytes(),
@@ -266,7 +266,7 @@ impl RemotePairHub {
                 return None;
             }
             let ticket = relay.request_grant(device).await.ok()?;
-            if RelayNoiseRole::for_side(ticket.grant.side) != RelayNoiseRole::Initiator {
+            if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Initiator {
                 return None;
             }
             let mut stream = connect_relay_carrier_for_pairing(

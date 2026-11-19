@@ -15,7 +15,8 @@ use tokio::{
 
 use crate::{
     dial::{connect_direct_socket, DIAL_BACKOFF_INITIAL, DIRECT_CANDIDATE_BUDGET},
-    open_relay_pipe, RelayCarrier, RelayDialError,
+    relay_pipe::open_relay_pipe,
+    RelayCarrier, RelayDialError,
 };
 
 use super::{wire::Wire, *};
@@ -149,7 +150,7 @@ impl<S: RemotePairingStore> Context<S> {
         .await
         .map_err(|_| PairingFailure::Transport)?;
         let ticket = match ticket {
-            Ok(ticket) if ticket.grant.side == PipeSide::A => ticket,
+            Ok(ticket) if ticket.grant().side == PipeSide::A => ticket,
             Err(crate::control::RelayControlError::AdmissionRefused) => {
                 return Err(PairingFailure::NotAdmitted)
             }

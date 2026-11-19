@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::{
     enrollment::{
-        EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore, PushSealProvider,
-        StartEnrollment,
+        enrollment_account, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
+        PushSealProvider, StartEnrollment,
     },
     renewal::{
         CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
@@ -72,7 +72,7 @@ impl CredentialStore for Memory {
         Ok(state
             .active
             .as_ref()
-            .map(|(_, pin)| (ACCOUNT.to_owned(), pin.clone())))
+            .map(|(token, pin)| (enrollment_account(token).unwrap(), pin.clone())))
     }
     fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), StoreError> {
         let mut state = self.0.lock().unwrap();
@@ -177,8 +177,12 @@ impl PushSealProvider for Memory {
 }
 
 fn token(device: &DeviceKeypair, expires_at_ms: u64, seal: &str) -> String {
+    token_for(ACCOUNT, device, expires_at_ms, seal)
+}
+
+fn token_for(account: &str, device: &DeviceKeypair, expires_at_ms: u64, seal: &str) -> String {
     format!("{}.{seal}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
-        "account_id":ACCOUNT, "x25519_pubkey_hex":device.public().to_hex(), "token_id":ENROLLMENT,
+        "account_id":account, "x25519_pubkey_hex":device.public().to_hex(), "token_id":ENROLLMENT,
         "expires_at_ms":expires_at_ms.to_string(), "token_version":"1"
     })).unwrap()))
 }
@@ -273,7 +277,28 @@ fn collect_challenge(ready: &EnrollmentView) -> PossessionChallenge {
     }
 }
 
-async fn app_rendezvous(listener: TcpListener, device: Arc<DeviceKeypair>) {
+fn active_reply(device_token: String) -> EnrollmentSuccess {
+    let signer = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+    let payload = json!({"type":"registry_snapshot", "devices":[]});
+    EnrollmentSuccess::Active(ActiveEnrollment {
+        enrollment_id: ENROLLMENT.into(),
+        device_token,
+        token_expires_at_ms: DecimalString::from(EXPIRY),
+        account_signing_key: signer.pin(),
+        registry_snapshot: RawSignedEnvelope {
+            key_id: signer.key_id().into(),
+            sig_hex: signer.sign_value(&payload).unwrap(),
+            payload,
+        },
+    })
+}
+
+async fn app_rendezvous(
+    listener: TcpListener,
+    device: Arc<DeviceKeypair>,
+    immediate: bool,
+    device_token: String,
+) {
     let challenge = ChallengeBody {
         challenge_id: CHALLENGE.into(),
         nonce: NONCE.into(),
@@ -301,10 +326,14 @@ async fn app_rendezvous(listener: TcpListener, device: Arc<DeviceKeypair>) {
         &listener,
         "POST /v1/device/enroll HTTP/1.1",
         "human",
-        EnrollmentSuccess::Pending {
-            enrollment: Box::new(view(&device, false)),
-            enrollment_token: "staged".into(),
-            retry_after_s: 60,
+        if immediate {
+            active_reply(device_token.clone())
+        } else {
+            EnrollmentSuccess::Pending {
+                enrollment: Box::new(view(&device, false)),
+                enrollment_token: "staged".into(),
+                retry_after_s: 60,
+            }
         },
     )
     .await;
@@ -313,6 +342,9 @@ async fn app_rendezvous(listener: TcpListener, device: Arc<DeviceKeypair>) {
     assert_eq!(proof["ed25519_sig_hex"].as_str().unwrap().len(), 128);
     assert_eq!(proof["x25519_proof_hex"].as_str().unwrap().len(), 64);
     assert!(proof.get("rotation_sig_hex").is_none());
+    if immediate {
+        return;
+    }
 
     let ready = view(&device, true);
     let path = format!("/v1/device/enrollments/{ENROLLMENT}");
@@ -334,28 +366,28 @@ async fn app_rendezvous(listener: TcpListener, device: Arc<DeviceKeypair>) {
     )
     .await;
     assert_eq!(request, json!({"purpose":"collect"}));
-    let signer = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
-    let payload = json!({"type":"registry_snapshot", "devices":[]});
-    let signed = RawSignedEnvelope {
-        key_id: signer.key_id().into(),
-        sig_hex: signer.sign_value(&payload).unwrap(),
-        payload,
-    };
     let (_, proof) = exchange(
         &listener,
         &format!("POST {path}/collect HTTP/1.1"),
         "staged",
-        EnrollmentSuccess::Active(ActiveEnrollment {
-            enrollment_id: ENROLLMENT.into(),
-            device_token: token(&device, EXPIRY, "installed"),
-            token_expires_at_ms: DecimalString::from(EXPIRY),
-            account_signing_key: signer.pin(),
-            registry_snapshot: signed,
-        }),
+        active_reply(device_token),
     )
     .await;
     assert_eq!(proof["challenge_id"], CHALLENGE);
     assert_eq!(proof["ed25519_sig_hex"].as_str().unwrap().len(), 128);
+}
+
+fn start_params(control_url: String, account_id: &str) -> StartEnrollment {
+    StartEnrollment {
+        control_url,
+        account_id: account_id.into(),
+        account_token: "human".into(),
+        device_name: "Desk app".into(),
+        platform: "example-os".into(),
+        capabilities: vec!["fed-dial".into()],
+        signin_context: Some("current-signin-context".into()),
+        dev_operator_secret: Some("operator".into()),
+    }
 }
 
 #[tokio::test]
@@ -364,22 +396,15 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let device = Arc::new(DeviceKeypair::generate().unwrap());
-        let peer = tokio::spawn(app_rendezvous(listener, device.clone()));
+        let peer = tokio::spawn(app_rendezvous(
+            listener,
+            device.clone(),
+            false,
+            token(&device, EXPIRY, "installed"),
+        ));
         let store = Arc::new(Memory::default());
-        let first = client(store.clone(), device.clone(), false);
-        let outcome = first
-            .start(StartEnrollment {
-                control_url: url,
-                account_id: ACCOUNT.into(),
-                account_token: "human".into(),
-                device_name: "Desk app".into(),
-                platform: "example-os".into(),
-                capabilities: vec!["fed-dial".into()],
-                signin_context: Some("current-signin-context".into()),
-                dev_operator_secret: Some("operator".into()),
-            })
-            .await
-            .unwrap();
+        let first = client(store.clone(), device.clone(), false).with_insecure_http(true);
+        let outcome = first.start(start_params(url, ACCOUNT)).await.unwrap();
         assert!(matches!(outcome, EnrollmentOutcome::Pending { .. }));
         {
             let state = store.0.lock().unwrap();
@@ -390,7 +415,7 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
         }
         first.shutdown().await;
         drop(first);
-        let second = client(store.clone(), device.clone(), false);
+        let second = client(store.clone(), device.clone(), false).with_insecure_http(true);
         assert!(matches!(
             second.poll(None, 0).await.unwrap(),
             Some(EnrollmentOutcome::Active { .. })
@@ -416,6 +441,99 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn active_reply_must_match_the_enrollment_account_and_device_before_writing() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let unrelated_device = DeviceKeypair::generate().unwrap();
+        for immediate in [true, false] {
+            for reply in [
+                token_for(CHALLENGE, &device, EXPIRY, "different-account"),
+                token(&unrelated_device, EXPIRY, "different-device"),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let peer = tokio::spawn(app_rendezvous(listener, device.clone(), immediate, reply));
+                let store = Arc::new(Memory::default());
+                let client = client(store.clone(), device.clone(), false).with_insecure_http(true);
+                let start = client.start(start_params(url, ACCOUNT)).await;
+                let before = store.0.lock().unwrap().pending.clone();
+                let result = if immediate {
+                    start.map(Some)
+                } else {
+                    assert!(matches!(start.unwrap(), EnrollmentOutcome::Pending { .. }));
+                    client.poll(None, 0).await
+                };
+                peer.await.unwrap();
+                assert!(matches!(
+                    result,
+                    Err(EnrollmentError::ActiveCredentialMismatch)
+                ));
+                let state = store.0.lock().unwrap();
+                assert!(state.active.is_none());
+                assert!(state.transition.is_none());
+                assert!(state.events.is_empty());
+                assert_eq!(state.pending, before);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn immediate_active_reply_can_complete_an_explicit_account_switch() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let switched = token_for(CHALLENGE, &device, EXPIRY, "switched-account");
+        let peer = tokio::spawn(app_rendezvous(
+            listener,
+            device.clone(),
+            true,
+            switched.clone(),
+        ));
+        let store = Arc::new(Memory::default());
+        store.0.lock().unwrap().active = Some((
+            token(&device, EXPIRY, "old-account"),
+            AccountSigningKeyPair::from_seed("old-pin", [2; 32]).pin(),
+        ));
+        let client = client(store.clone(), device, false).with_insecure_http(true);
+        assert!(matches!(
+            client.start(start_params(url, CHALLENGE)).await.unwrap(),
+            EnrollmentOutcome::Active { .. }
+        ));
+        peer.await.unwrap();
+        assert_eq!(store.0.lock().unwrap().active, Some((switched, pin())));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn enrollment_start_and_poll_recover_a_saved_install_first() {
+    for starting in [true, false] {
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let installed = token(&device, EXPIRY, "recovered-token");
+        let store = Arc::new(Memory::default());
+        let journal = json!({"credential":{"device_token":installed,"account_signing_key":pin()}});
+        store.0.lock().unwrap().transition = Some(serde_json::to_vec(&journal).unwrap());
+        let client = client(store.clone(), device, false);
+        if starting {
+            assert!(client
+                .start(start_params("not a URL".into(), ACCOUNT))
+                .await
+                .is_err());
+        } else {
+            assert!(client.poll(None, 0).await.unwrap().is_none());
+        }
+        let state = store.0.lock().unwrap();
+        assert_eq!(state.active, Some((installed, pin())));
+        assert!(state.transition.is_none());
+    }
 }
 
 #[tokio::test]
@@ -627,7 +745,8 @@ async fn enrollment_refuses_missing_signer_before_staging_or_network() {
         device,
         Arc::new(MissingSigner),
         Some(store),
-    );
+    )
+    .with_insecure_http(true);
     let result = client
         .start(StartEnrollment {
             control_url: "http://127.0.0.1:1".into(),

@@ -884,6 +884,7 @@ async fn run_module(
                 Arc::clone(&secrets),
                 device_key_path.clone(),
                 &config.control_url,
+                config.allow_insecure_enrollment,
                 PathBuf::from(path),
                 Arc::clone(renewal),
             )?;

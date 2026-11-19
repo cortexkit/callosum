@@ -18,8 +18,8 @@ use crate::{
         connect_direct_candidate, next_dial_delay, request_admitted_relay_grant, DialError,
         DIAL_BACKOFF_CAP, DIAL_BACKOFF_INITIAL,
     },
-    map_relay_noise_error, open_relay_pipe,
-    relay_pipe::initiate_relay_noise,
+    map_relay_noise_error,
+    relay_pipe::{initiate_relay_noise, open_relay_pipe},
     ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, OriginSession,
     RelayCarrier, RelayDialError,
 };
@@ -163,7 +163,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 DialError::NotAdmitted => LeafSessionError::NotAdmitted,
                 other => LeafSessionError::Dial(other),
             })?;
-        if ticket.grant.side != PipeSide::A {
+        if ticket.grant().side != PipeSide::A {
             return Err(LeafSessionError::Relay(RelayDialError::BadGrant(
                 "ordinary outbound relay must be side A".into(),
             )));
@@ -310,10 +310,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let Some(pairing) = pairing else {
             return Ok(false);
         };
-        if ticket.grant.side != PipeSide::B || ticket.grant.of_seq.is_some() {
+        if ticket.grant().side != PipeSide::B || ticket.grant().of_seq.is_some() {
             return Ok(false);
         }
-        let Ok(peer) = PublicKey::from_hex(&ticket.grant.peer) else {
+        let Ok(peer) = PublicKey::from_hex(&ticket.grant().peer) else {
             return Ok(false);
         };
         if !lower_pubkey_initiates(peer, identity.public_key()) {

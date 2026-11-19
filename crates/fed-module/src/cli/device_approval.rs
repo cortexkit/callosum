@@ -485,7 +485,8 @@ pub(super) fn withdraw(args: &[OsString]) -> Result<(), CliError> {
 pub(crate) async fn daemon_withdraw(
     context: &crate::secret_ops::Context,
 ) -> Result<Value, CliError> {
-    let client = super::enrollment::client(context.secrets.clone(), &context.device_key_path);
+    let client = super::enrollment::client(context.secrets.clone(), &context.device_key_path)
+        .with_insecure_http(context.allow_insecure_enrollment);
     client
         .withdraw()
         .await

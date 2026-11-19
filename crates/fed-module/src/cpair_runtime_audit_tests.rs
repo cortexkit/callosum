@@ -529,7 +529,7 @@ fn relay_ticket(
     peer: PublicKey,
 ) -> crate::rdv_relay::RelayGrantTicket {
     use fed_core::rdv::{DecimalString, RelayGrant};
-    crate::rdv_relay::RelayGrantTicket::received_now(
+    crate::rdv_relay::relay_ticket_for_test(
         "account-a".into(),
         format!("ws://{relay}"),
         true,

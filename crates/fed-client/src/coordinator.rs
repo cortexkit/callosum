@@ -11,9 +11,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
 use fed_core::{
-    frame::{CallFrameKind, ConfirmedRange, EffectRef},
-    session::{NegotiatedSession, OutboundFrame, SessionDriver, SessionHandle, SessionSendError},
+    frame::{CallFrameKind, EffectRef},
+    session::{NegotiatedSession, SessionDriver, SessionHandle, SessionSendError},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -201,7 +203,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
     /// Run a synchronous store operation without stalling the async reader.
     /// An operation that started remains tracked even if this future is dropped.
-    pub async fn store_call<T, F>(&self, operation: F) -> Result<T, CoordinatorError>
+    pub(crate) async fn store_call<T, F>(&self, operation: F) -> Result<T, CoordinatorError>
     where
         F: FnOnce(&S) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
@@ -233,7 +235,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// Reconcile a newly negotiated session before publishing it for calls.
     /// Its reader must route status results during recovery. Pure traffic on an
     /// incumbent session does not acquire the peer's mutation lane.
-    pub async fn install_session(
+    pub(crate) async fn install_session(
         &self,
         peer: String,
         negotiated: &NegotiatedSession,
@@ -255,7 +257,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
     /// Install a session and deliver recovery settlements to retained waiters.
     /// The runtime hooks are notifications, not an alternative admission path.
-    pub async fn install_session_with_hooks<
+    pub(crate) async fn install_session_with_hooks<
         A: crate::RecoveryAccounting,
         O: crate::RecoveryWaiters,
     >(
@@ -351,7 +353,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
     /// Acquire the peer's mutation lane and record one intent before any write.
     /// An unresolved older intent requires recovery, never replay.
-    pub async fn begin_mutation(
+    #[cfg(test)]
+    pub(crate) async fn begin_mutation(
         &self,
         session: &OriginSession,
         module: String,
@@ -422,7 +425,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// Queue an origin frame that carries no mutation, independently of the
     /// mutation lane. An incumbent can carry pure calls while its successor is
     /// asking about old writes, until the incumbent's transport is closed.
-    pub async fn send_pure(
+    #[cfg(test)]
+    pub(crate) async fn send_pure(
         &self,
         session: &OriginSession,
         frame: OutboundFrame,
@@ -434,7 +438,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     /// Read the persisted watermark only if the destination's live epoch permits it.
-    pub async fn confirmed_watermark(
+    #[cfg(test)]
+    pub(crate) async fn confirmed_watermark(
         &self,
         peer: PeerEpoch,
     ) -> Result<Option<EffectRef>, CoordinatorError> {
@@ -447,7 +452,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// Read the current origin confirmations for an outbound keepalive, off
     /// the reader task. This client publishes a contiguous prefix only, so
     /// `confirmed_effects` is absent even if the peer supports ranges.
-    pub async fn keepalive_confirmations(
+    #[cfg(test)]
+    pub(crate) async fn keepalive_confirmations(
         &self,
         session: &OriginSession,
     ) -> Result<(Option<EffectRef>, Option<Vec<ConfirmedRange>>), CoordinatorError> {
@@ -511,7 +517,9 @@ impl<S> Drop for ClientCoordinator<S> {
 #[derive(PartialEq)]
 enum MutationPhase {
     Unwritten,
+    #[cfg(test)]
     NeverWritten,
+    #[cfg(test)]
     MayHaveWritten,
     Queued,
 }
@@ -519,7 +527,7 @@ enum MutationPhase {
 /// One durably logged mutation and its exclusive slot in the peer's lane.
 /// Dropping an unsettled mutation leaves the row for recovery; a new mutation
 /// cannot overtake it even on a different session.
-pub struct OriginMutation<S> {
+pub(crate) struct OriginMutation<S> {
     store: Arc<S>,
     work: Arc<Work>,
     guard: Arc<OwnedMutexGuard<()>>,
@@ -535,13 +543,14 @@ impl<S: ClientStore> OriginMutation<S> {
     }
 
     /// The durable effect identifier to put in the call frame.
-    pub fn effect(&self) -> &EffectRef {
+    pub(crate) fn effect(&self) -> &EffectRef {
         &self.effect
     }
 
     /// Queue the call once on the session used to log the intent. The supplied
     /// frame must encode this mutation's [`Self::effect`].
-    pub async fn send(&mut self, frame: OutboundFrame) -> Result<(), CoordinatorError> {
+    #[cfg(test)]
+    pub(crate) async fn send(&mut self, frame: OutboundFrame) -> Result<(), CoordinatorError> {
         if self.phase != MutationPhase::Unwritten {
             return Err(CoordinatorError::InvalidMutationState);
         }
@@ -564,12 +573,12 @@ impl<S: ClientStore> OriginMutation<S> {
     }
 
     /// Settle by local never-written proof; this does not consult the peer epoch.
-    pub async fn settle_never_written(self) -> Result<(), CoordinatorError> {
-        if !matches!(
-            self.phase,
-            MutationPhase::Unwritten | MutationPhase::NeverWritten
-        ) {
-            return Err(CoordinatorError::InvalidMutationState);
+    pub(crate) async fn settle_never_written(self) -> Result<(), CoordinatorError> {
+        match self.phase {
+            MutationPhase::Unwritten => {}
+            #[cfg(test)]
+            MutationPhase::NeverWritten => {}
+            _ => return Err(CoordinatorError::InvalidMutationState),
         }
         self.settle(move |store, effect| {
             store
@@ -581,7 +590,7 @@ impl<S: ClientStore> OriginMutation<S> {
 
     /// Durably settle a terminal from the authenticated session for this effect
     /// and return the same kind, binary flag, and bytes after acknowledgment.
-    pub async fn settle_live(
+    pub(crate) async fn settle_live(
         self,
         terminal: Terminal,
         body_omitted: bool,
@@ -664,6 +673,7 @@ impl<S: ClientStore> OriginMutation<S> {
     }
 }
 
+#[cfg(test)]
 async fn send(handle: SessionHandle, frame: OutboundFrame) -> Result<(), CoordinatorError> {
     timeout(QUEUE_TIMEOUT, handle.send(frame))
         .await

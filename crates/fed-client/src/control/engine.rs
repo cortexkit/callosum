@@ -1,4 +1,5 @@
 use super::*;
+use fed_core::rdv::lower_pubkey_initiates;
 use fed_core::rdv::message::CandidateKind;
 use fed_core::time::now_ms as unix_now_ms;
 
@@ -132,9 +133,7 @@ pub trait ControlHooks: Send + Sync {
 
     /// Recheck authority just before sending a queued relay open. A read error
     /// must refuse. This step never grants permission to redeem the response.
-    async fn before_relay_open(&self, _peer: PublicKey) -> Result<(), RelayControlError> {
-        Ok(())
-    }
+    async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError>;
 
     /// Attach local receipt metadata before the grant waiter can observe it.
     async fn capture_relay_attempt(
@@ -679,8 +678,8 @@ where
                     let Some(queued) = queued else { return Err(ControlError::Protocol("relay request producer closed".into())); };
                     let request = queued.request;
                     if !request.response.is_closed() {
-                        if let Err(error) = client.host.before_relay_open(request.peer).await {
-                            let _ = request.response.send(Err(error));
+                        if !lower_pubkey_initiates(local_pubkey, request.peer) {
+                            let _ = request.response.send(Err(RelayControlError::AdmissionRefused));
                             continue;
                         }
                         if let Some(admission) = queued.admission {
@@ -688,6 +687,10 @@ where
                                 let _ = request.response.send(Err(RelayControlError::AdmissionRefused));
                                 continue;
                             }
+                        }
+                        if let Err(error) = client.host.before_relay_open(request.peer).await {
+                            let _ = request.response.send(Err(error));
+                            continue;
                         }
                         send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
                     }
@@ -1032,11 +1035,11 @@ where
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
-                RegistryUpdate::Snapshot {
+                RegistryUpdate::verified(RegistryUpdateView::Snapshot {
                     server_seq,
                     rows: snapshot.devices.clone(),
                     retained,
-                },
+                }),
             )
             .await?;
             let authoritative_peers = snapshot
@@ -1099,11 +1102,11 @@ where
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
-                RegistryUpdate::Delta {
+                RegistryUpdate::verified(RegistryUpdateView::Delta {
                     server_seq,
                     change: delta.change,
                     row: delta.device.clone(),
-                },
+                }),
             )
             .await?;
             apply_registry_row(
@@ -1184,7 +1187,7 @@ where
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
-                RegistryUpdate::Tombstone(record),
+                RegistryUpdate::verified(RegistryUpdateView::Tombstone(record)),
             )
             .await?;
             if let Ok(peer) = PublicKey::from_hex(&tombstone.x25519_pubkey_hex) {
@@ -1351,12 +1354,12 @@ where
     W::Error: fmt::Display,
     F: std::future::Future<Output = Result<bool, ControlError>>,
 {
-    let ack = notice
-        .notice_context()
-        .expect("typed device notice")
-        .ack(state.next_seq()?);
     // A receipt suppresses service replay, so send it only after persistence.
-    if persist(notice).await? {
+    if persist(notice.clone()).await? {
+        let ack = notice
+            .notice_context()
+            .expect("typed device notice")
+            .ack(state.next_seq()?);
         send_client_message(ws, &ack).await?;
     }
     Ok(())

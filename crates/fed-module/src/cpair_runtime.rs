@@ -656,7 +656,7 @@ impl CpairHub {
         let Some(config) = self.config.get() else {
             return;
         };
-        if RelayNoiseRole::for_side(ticket.grant.side) != RelayNoiseRole::Responder {
+        if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Responder {
             // An acceptor never dials, so it never initiates a pipe's Noise.
             tracing::warn!(target: "runtime",
                 "computer pairing: refusing a relay grant that would make the acceptor initiate");
@@ -1866,7 +1866,7 @@ async fn dial_relay(
             }
             Err(_) => return None,
         };
-    if RelayNoiseRole::for_side(ticket.grant.side) != RelayNoiseRole::Initiator {
+    if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Initiator {
         return None;
     }
     let mut carrier = crate::rdv_relay::connect_relay_carrier_for_pairing(

@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::control::{
     account_binding_for_pin, relay_control_channel, ControlClient, ControlCredential,
     ControlCredentials, ControlError, RegistryMirror, RegistryStore, RegistryUpdate,
-    RelayControlError,
+    RegistryUpdateView, RelayControlError,
 };
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
@@ -45,8 +45,8 @@ impl RegistryStore for MemoryStore {
         self.runtime.block_on(async {
             let mut state = self.state.lock().unwrap();
             state.registry_commits += 1;
-            match update {
-                RegistryUpdate::Snapshot { rows, retained, .. } => {
+            match update.into_view() {
+                RegistryUpdateView::Snapshot { rows, retained, .. } => {
                     state
                         .registry
                         .retain(|(account, peer), _| account != binding || retained.contains(peer));
@@ -57,7 +57,7 @@ impl RegistryStore for MemoryStore {
                         }
                     }
                 }
-                RegistryUpdate::Delta { change, row, .. } => {
+                RegistryUpdateView::Delta { change, row, .. } => {
                     let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
                     if matches!(change, RegistryChange::Removed) {
                         state.registry.remove(&(binding.to_owned(), peer));
@@ -65,7 +65,7 @@ impl RegistryStore for MemoryStore {
                         state.registry.insert((binding.to_owned(), peer), row);
                     }
                 }
-                RegistryUpdate::Tombstone(record) => {
+                RegistryUpdateView::Tombstone(record) => {
                     let peer = PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap();
                     state.tombstones.insert(peer);
                     state.registry.remove(&(binding.to_owned(), peer));
@@ -123,6 +123,7 @@ impl CloudScript {
                 control_url: format!("ws://{address}/v1/ws"),
                 relay_base_url: format!("ws://{address}"),
                 allow_insecure_relay: false,
+                allow_insecure_enrollment: false,
                 device_token_path: Default::default(),
             },
         }
@@ -308,7 +309,10 @@ async fn control_sequence_gap_cannot_commit_or_ack_a_tombstone() {
 
 #[tokio::test]
 async fn control_tombstone_lookup_error_prevents_a_relay_open_write() {
-    let cloud = CloudScript::new().await;
+    let mut cloud = CloudScript::new().await;
+    if !fed_core::rdv::lower_pubkey_initiates(cloud.identity.public(), cloud.peer.public()) {
+        std::mem::swap(&mut cloud.identity, &mut cloud.peer);
+    }
     let store = MemoryStore::new();
     store.state.lock().unwrap().tombstone_lookup_failed = true;
     let mirror = RegistryMirror::new(Arc::clone(&store));

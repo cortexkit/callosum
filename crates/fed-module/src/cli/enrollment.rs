@@ -26,8 +26,8 @@ pub(crate) async fn start_or_poll(
     context: &crate::secret_ops::Context,
     params: crate::secret_ops::EnrollParams,
 ) -> Result<Value, CliError> {
-    let client = client(context.secrets.clone(), &context.device_key_path);
-    client.recover().await.map_err(cli_error)?;
+    let client = client(context.secrets.clone(), &context.device_key_path)
+        .with_insecure_http(context.allow_insecure_enrollment);
     let result = match client
         .poll(params.control_url.as_deref(), params.poll_errors)
         .await

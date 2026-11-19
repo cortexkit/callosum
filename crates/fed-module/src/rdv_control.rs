@@ -10,7 +10,7 @@ use std::{
 
 use cortexkit_fed_client::control::{
     CandidateAdvertisement, ControlClient, ControlCredential, ControlCredentials, ControlError,
-    ControlHooks, ControlStatus, RegistryUpdate,
+    ControlHooks, ControlStatus, RegistryUpdate, RegistryUpdateView, RelayControlError,
 };
 use fed_core::time::now_ms as unix_now_ms;
 use fed_core::{
@@ -316,8 +316,8 @@ impl ControlHooks for CallosumControl<'_> {
         _local: PublicKey,
         update: RegistryUpdate,
     ) -> Result<(), ControlError> {
-        match update {
-            RegistryUpdate::Snapshot {
+        match update.into_view() {
+            RegistryUpdateView::Snapshot {
                 server_seq,
                 rows,
                 retained,
@@ -341,7 +341,7 @@ impl ControlHooks for CallosumControl<'_> {
                     return Err(ControlError::RegistrySnapshotNotDurable);
                 }
             }
-            RegistryUpdate::Delta {
+            RegistryUpdateView::Delta {
                 server_seq,
                 change,
                 row,
@@ -369,7 +369,7 @@ impl ControlHooks for CallosumControl<'_> {
                         })?;
                 }
             }
-            RegistryUpdate::Tombstone(record) => {
+            RegistryUpdateView::Tombstone(record) => {
                 if !self.runtime.apply_tombstone(&record).await {
                     return Err(ControlError::TombstoneNotDurable);
                 }
@@ -469,6 +469,14 @@ impl ControlHooks for CallosumControl<'_> {
             .apply_live_candidates(peer, candidates)
             .now_or_never()
             .is_some()
+    }
+
+    async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError> {
+        let store = Arc::clone(&self.shared.store);
+        match blocking_control_unit(move || store.rdv_is_tombstoned(peer)).await {
+            Ok(Ok(false)) => Ok(()),
+            _ => Err(RelayControlError::AdmissionRefused),
+        }
     }
 
     async fn capture_relay_attempt(

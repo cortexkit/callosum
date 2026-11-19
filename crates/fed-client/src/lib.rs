@@ -1,4 +1,7 @@
 //! Client-side federation for devices that dial peers without serving requests.
+//!
+//! `daemon-host` is for trusted hosts only; it exposes raw relay setup and
+//! registry transactions that bypass the leaf client's admission checks.
 
 #![forbid(unsafe_code)]
 
@@ -20,7 +23,7 @@ mod watch;
 mod work;
 
 pub use coordinator::{
-    check_feature_stability, ClientCoordinator, CoordinatorError, OriginMutation, OriginSession,
+    check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
@@ -31,10 +34,9 @@ pub use recovery::{
     RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
     EFFECT_STATUS_RATE_PER_SECOND,
 };
-pub use relay_pipe::{
-    initiate_relay_noise, map_relay_noise_error, open_relay_pipe, RelayCarrier, RelayDialError,
-    RelayPipeStage,
-};
+#[cfg(feature = "daemon-host")]
+pub use relay_pipe::{initiate_relay_noise, open_relay_pipe};
+pub use relay_pipe::{map_relay_noise_error, RelayCarrier, RelayDialError, RelayPipeStage};
 pub use store::{
     credential_pin_digest, read_epoch_watermark, ClientStore, CredentialStore, PeerEpoch,
     SendLogRow, SendLogState, SettlementTransition, StoreError, StoreIdentity,
@@ -44,6 +46,13 @@ pub use terminal::{
     ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition, Terminal,
 };
 pub use watch::{Watch, WatchError, WatchSession};
+
+#[cfg(test)]
+extern crate self as cortexkit_fed_client;
+
+#[cfg(test)]
+#[path = "exactly_once_tests/mod.rs"]
+mod exactly_once;
 
 #[cfg(feature = "test-probes")]
 #[doc(hidden)]

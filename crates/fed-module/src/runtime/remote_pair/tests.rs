@@ -1344,7 +1344,7 @@ async fn remote_pair_shutdown_interrupts_inbound_relay_establishment() {
         .unwrap();
     let origin = format!("ws://{}", listener.local_addr().unwrap());
     let pipe = "01JTESTREAYZPJPE0000000000";
-    let ticket = crate::rdv_relay::RelayGrantTicket::received_now(
+    let ticket = crate::rdv_relay::relay_ticket_for_test(
         "test-account".into(),
         origin.clone(),
         true,

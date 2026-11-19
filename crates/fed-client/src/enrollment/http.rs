@@ -2,12 +2,15 @@ use fed_core::rdv::{
     approval_wire::{parse_enrollment_success, EnrollmentSuccess},
     EnrollRequest, MessageError,
 };
-use reqwest::{Client, Url};
+use reqwest::{Client, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
 use super::{invalid, EnrollmentError};
+
+const MAX_REPLY_BODY: usize = 64 * 1024;
+const MAX_ERROR_DETAIL: usize = 256;
 
 pub(super) fn control_base(control_url: &str) -> Result<Url, EnrollmentError> {
     let mut url = Url::parse(control_url)
@@ -30,9 +33,18 @@ pub(super) struct Http {
 }
 
 impl Http {
-    pub(super) fn new(control_url: &str) -> Result<Self, EnrollmentError> {
+    pub(super) fn new(
+        control_url: &str,
+        allow_insecure_http: bool,
+    ) -> Result<Self, EnrollmentError> {
+        let base = control_base(control_url)?;
+        if !(base.scheme() == "https" || (allow_insecure_http && base.scheme() == "http")) {
+            return Err(invalid(
+                "enrollment requires HTTPS unless development HTTP is enabled",
+            ));
+        }
         Ok(Self {
-            base: control_base(control_url)?,
+            base,
             client: Client::builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
@@ -81,10 +93,10 @@ impl Http {
         })?;
         let status = response.status();
         let retry = retry_after(&response);
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| invalid(format!("could not read enroll {stage} response")))?;
+        let bytes = read_body(response, || {
+            invalid(format!("could not read enroll {stage} response"))
+        })
+        .await?;
         if !status.is_success() {
             #[derive(Deserialize)]
             struct Refusal {
@@ -101,11 +113,15 @@ impl Http {
             return Err(EnrollmentError::StartRefusal {
                 stage,
                 status: status.as_u16(),
-                detail,
+                detail: short_detail(&detail).to_owned(),
             });
         }
-        let value = parse(&bytes)
-            .map_err(|error| invalid(format!("enroll {stage} response was invalid: {error}")))?;
+        let value = parse(&bytes).map_err(|error| {
+            invalid(format!(
+                "enroll {stage} response was invalid: {}",
+                short_detail(&error.to_string())
+            ))
+        })?;
         Ok((value, retry))
     }
 
@@ -120,25 +136,15 @@ impl Http {
             Some(body) => self.client.post(url).json(body),
             None => self.client.get(url),
         };
-        let mut response = request
+        let response = request
             .bearer_auth(bearer)
             .send()
             .await
             .map_err(|_| EnrollmentError::Transport)?;
         let retry = retry_after(&response);
         let status = response.status();
-        let mut raw = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| EnrollmentError::Transport)?
-        {
-            if chunk.len() > 1024 * 1024 - raw.len() {
-                return Err(invalid("response exceeds 1 MiB"));
-            }
-            raw.extend_from_slice(&chunk);
-        }
-        let value = fed_core::strict_json::parse(&raw).map_err(invalid)?;
+        let raw = read_body(response, || EnrollmentError::Transport).await?;
+        let value = fed_core::strict_json::parse(&raw).map_err(short_invalid)?;
         if !status.is_success() {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -146,18 +152,51 @@ impl Http {
                 error: String,
                 retry_after_s: Option<u64>,
             }
-            let refusal: Refusal = serde_json::from_value(value).map_err(invalid)?;
+            let refusal: Refusal = serde_json::from_value(value).map_err(short_invalid)?;
             return Err(EnrollmentError::Refusal {
-                code: refusal.error,
+                code: short_detail(&refusal.error).to_owned(),
                 status: status.as_u16(),
                 retry: retry.max(refusal.retry_after_s.unwrap_or(0)),
             });
         }
         Ok(Reply {
-            value: serde_json::from_value(value).map_err(invalid)?,
+            value: serde_json::from_value(value).map_err(short_invalid)?,
             retry,
         })
     }
+}
+
+async fn read_body(
+    mut response: Response,
+    read_error: impl Fn() -> EnrollmentError,
+) -> Result<Vec<u8>, EnrollmentError> {
+    let too_large = || invalid("enrollment response exceeds 64 KiB");
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_REPLY_BODY as u64)
+    {
+        return Err(too_large());
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| read_error())? {
+        if chunk.len() > MAX_REPLY_BODY - raw.len() {
+            return Err(too_large());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
+fn short_detail(detail: &str) -> &str {
+    let mut end = detail.len().min(MAX_ERROR_DETAIL);
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    &detail[..end]
+}
+
+fn short_invalid(error: impl ToString) -> EnrollmentError {
+    invalid(short_detail(&error.to_string()))
 }
 
 fn retry_after(response: &reqwest::Response) -> u64 {
@@ -167,4 +206,111 @@ fn retry_after(response: &reqwest::Response) -> u64 {
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn enrollment_http_requires_an_explicit_development_opt_in() {
+        assert!(Http::new("http://127.0.0.1", false).is_err());
+        assert!(Http::new("http://127.0.0.1", true).is_ok());
+        assert!(Http::new("ftp://127.0.0.1", true).is_err());
+        assert!(Http::new("https://enrollment.example", false).is_ok());
+    }
+
+    async fn with_reply(status: &str, body: String) -> Http {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = Http::new(&format!("http://{}", listener.local_addr().unwrap()), true).unwrap();
+        let header =
+            format!("HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(raw) = line.strip_prefix("content-length:") {
+                    length = raw.trim().parse::<usize>().unwrap();
+                }
+            }
+            socket.read_exact(&mut vec![0; length]).await.unwrap();
+            socket.write_all(header.as_bytes()).await.unwrap();
+            for chunk in body.as_bytes().chunks(4096) {
+                let mut encoded = format!("{:x}\r\n", chunk.len()).into_bytes();
+                encoded.extend_from_slice(chunk);
+                encoded.extend_from_slice(b"\r\n");
+                if socket.write_all(&encoded).await.is_err() {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        http
+    }
+
+    #[tokio::test]
+    async fn enrollment_http_caps_both_streaming_response_paths_at_64_kib() {
+        let body = format!("\"{}\"", "a".repeat(64 * 1024));
+        let http = with_reply("200 OK", body.clone()).await;
+        let result = http
+            .enroll(
+                "test-bearer",
+                None,
+                &EnrollRequest {
+                    challenge_id: "test".into(),
+                    ed25519_sig_hex: String::new(),
+                    x25519_proof_hex: String::new(),
+                    rotation_sig_hex: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(result, Err(EnrollmentError::Invalid(ref message)) if message.contains("64 KiB")),
+            "{result:?}"
+        );
+        let http = with_reply("200 OK", body).await;
+        let result = http
+            .request::<Value>("test-status", "test-bearer", None)
+            .await;
+        assert!(
+            matches!(result, Err(EnrollmentError::Invalid(ref message)) if message.contains("64 KiB"))
+        );
+    }
+
+    #[tokio::test]
+    async fn enrollment_http_truncates_service_details_on_a_utf8_boundary() {
+        for body in [
+            serde_json::json!({"error":"refused","message":"☃".repeat(1024)}).to_string(),
+            "☃".repeat(1024),
+        ] {
+            let http = with_reply("403 Forbidden", body).await;
+            let result = http
+                .enroll(
+                    "test-bearer",
+                    None,
+                    &EnrollRequest {
+                        challenge_id: "test".into(),
+                        ed25519_sig_hex: String::new(),
+                        x25519_proof_hex: String::new(),
+                        rotation_sig_hex: None,
+                    },
+                )
+                .await;
+            let Err(EnrollmentError::StartRefusal { detail, .. }) = result else {
+                panic!("expected start refusal, got {result:?}");
+            };
+            assert!(detail.len() <= 256);
+            assert!(detail.contains('☃'));
+        }
+    }
 }

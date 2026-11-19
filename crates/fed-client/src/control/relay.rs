@@ -53,17 +53,24 @@ impl RelayGrantReceipt {
 
 #[derive(Clone)]
 /// A verified control-session relay grant and the coordinates needed to redeem it.
+///
+/// ```compile_fail
+/// use cortexkit_fed_client::control::RelayGrantTicket;
+/// let _ = RelayGrantTicket::received_now;
+/// ```
+///
+/// ```compile_fail
+/// use cortexkit_fed_client::control::RelayGrantTicket;
+/// fn change_origin(ticket: &mut RelayGrantTicket) {
+///     ticket.relay_base_url = "wss://relay.example".into();
+/// }
+/// ```
 pub struct RelayGrantTicket {
-    /// Account named by the authenticated control credential.
-    pub account_id: String,
-    /// Configured base URL for the relay pipe.
-    pub relay_base_url: String,
-    /// Whether the caller explicitly allows an insecure relay endpoint.
-    pub allow_insecure_relay: bool,
-    /// The grant as received from the service.
-    pub grant: RelayGrant,
-    /// Local receipt evidence, independent of the cloud clock.
-    pub receipt: RelayGrantReceipt,
+    account_id: String,
+    relay_base_url: String,
+    allow_insecure_relay: bool,
+    grant: RelayGrant,
+    receipt: RelayGrantReceipt,
 }
 
 impl fmt::Debug for RelayGrantTicket {
@@ -81,7 +88,7 @@ impl fmt::Debug for RelayGrantTicket {
 
 impl RelayGrantTicket {
     /// Capture a grant and timestamp its arrival.
-    pub fn received_now(
+    pub(crate) fn received_now(
         account_id: String,
         relay_base_url: String,
         allow_insecure_relay: bool,
@@ -95,6 +102,61 @@ impl RelayGrantTicket {
             receipt: RelayGrantReceipt::now(),
         }
     }
+
+    /// Account named by the authenticated control credential.
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    /// Configured base URL for the relay pipe.
+    pub fn relay_base_url(&self) -> &str {
+        &self.relay_base_url
+    }
+
+    /// Whether the caller explicitly allows an insecure relay endpoint.
+    pub fn allow_insecure_relay(&self) -> bool {
+        self.allow_insecure_relay
+    }
+
+    /// The grant as received from the service.
+    pub fn grant(&self) -> &RelayGrant {
+        &self.grant
+    }
+
+    /// Local receipt evidence, independent of the cloud clock.
+    pub fn receipt(&self) -> &RelayGrantReceipt {
+        &self.receipt
+    }
+
+    /// Attach the trusted host's local diagnostic record ID.
+    #[cfg(feature = "daemon-host")]
+    pub fn set_relay_attempt_row_id(&mut self, row_id: i64) {
+        self.receipt.set_relay_attempt_row_id(row_id);
+    }
+}
+
+/// Construct a synthetic grant without a control connection, for test fixtures.
+#[cfg(feature = "test-probes")]
+pub fn relay_ticket_for_test(
+    account_id: String,
+    relay_base_url: String,
+    allow_insecure_relay: bool,
+    grant: RelayGrant,
+) -> RelayGrantTicket {
+    RelayGrantTicket::received_now(account_id, relay_base_url, allow_insecure_relay, grant)
+}
+
+/// Change a synthetic grant without restamping its local arrival time.
+#[cfg(feature = "test-probes")]
+pub fn edit_relay_ticket_for_test(
+    ticket: &mut RelayGrantTicket,
+    edit: impl FnOnce(&mut String, &mut bool, &mut RelayGrant),
+) {
+    edit(
+        &mut ticket.relay_base_url,
+        &mut ticket.allow_insecure_relay,
+        &mut ticket.grant,
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +179,7 @@ pub enum RelayControlError {
     Protocol(String),
     /// The pending open did not get a grant in time.
     GrantWaitExpired,
-    /// Durable peer authority could not be established.
+    /// Key order or the host's peer admission check refused this relay open.
     AdmissionRefused,
 }
 

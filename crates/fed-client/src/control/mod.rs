@@ -55,7 +55,9 @@ pub use engine::{
     ControlClient, ControlCredential, ControlCredentials, ControlHooks, ControlStatus,
 };
 pub use error::ControlError;
-pub use registry::{account_binding_for_pin, RegistryMirror, RegistryStore, RegistryUpdate};
+pub use registry::{
+    account_binding_for_pin, RegistryMirror, RegistryStore, RegistryUpdate, RegistryUpdateView,
+};
 pub use relay::{
     relay_control_channel, RelayControlError, RelayControlHandle, RelayControlReceiver,
     RelayGrantReceipt, RelayGrantTicket,
@@ -130,7 +132,8 @@ pub mod probes {
     pub use super::error::ConsecutiveDeterministicRefusal;
     pub use super::registry::QR_BINDING_COMPUTATIONS;
     pub use super::relay::{
-        route_relay_grant_with, send_relay_open, GrantRoute, PendingRelayGrants, RelayOpenRequest,
+        edit_relay_ticket_for_test, relay_ticket_for_test, route_relay_grant_with, send_relay_open,
+        GrantRoute, PendingRelayGrants, RelayOpenRequest,
     };
     pub use super::signaling::{
         flush_pending_candidates, lower_pubkey_initiates, mint_offer_nonce,

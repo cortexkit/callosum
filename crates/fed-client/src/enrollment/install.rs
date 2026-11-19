@@ -31,6 +31,12 @@ struct AccountClaims {
     account_id: String,
 }
 
+#[derive(Deserialize)]
+struct ActiveClaims {
+    account_id: String,
+    x25519_pubkey_hex: String,
+}
+
 /// Read only the account claim for enrollment pinning. Legacy credentials
 /// need not contain the claims required for a control session or renewal.
 /// Decoding does not authenticate the bearer.
@@ -57,6 +63,10 @@ impl EnrollmentClient {
     /// enrollment. A computer's journal must name an available staged key.
     pub async fn recover(&self) -> Result<(), EnrollmentError> {
         let _writer = self.writer.lock().await;
+        self.recover_unlocked().await
+    }
+
+    pub(super) async fn recover_unlocked(&self) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
         let push = self.push.clone();
@@ -80,8 +90,17 @@ impl EnrollmentClient {
     pub(super) async fn install_active(
         &self,
         active: ActiveEnrollment,
+        requested_account: &str,
         public: Option<String>,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
+        let claims = decode_token_claims::<ActiveClaims>(&active.device_token)
+            .map_err(|error| invalid(format!("active enrollment token: {error}")))?;
+        // Bind the reply to the request before looking up the account's pinned signing key.
+        if claims.account_id != requested_account
+            || claims.x25519_pubkey_hex != self.identity.public_key().to_hex()
+        {
+            return Err(EnrollmentError::ActiveCredentialMismatch);
+        }
         let response = active.into_credential_response();
         let key_id = response.account_signing_key.key_id.clone();
         self.install_unlocked(response, public).await?;

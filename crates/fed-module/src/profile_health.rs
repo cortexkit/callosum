@@ -215,6 +215,7 @@ struct RendezvousSettings<'a> {
     control_url: &'a str,
     relay_base_url: &'a str,
     allow_insecure_relay: bool,
+    allow_insecure_enrollment: bool,
     device_token_path: &'a Path,
 }
 
@@ -278,6 +279,7 @@ impl<'a> RendezvousSettings<'a> {
             control_url,
             relay_base_url,
             allow_insecure_relay,
+            allow_insecure_enrollment,
             device_token_path,
         } = config;
         Self {
@@ -285,6 +287,7 @@ impl<'a> RendezvousSettings<'a> {
             control_url,
             relay_base_url,
             allow_insecure_relay: *allow_insecure_relay,
+            allow_insecure_enrollment: *allow_insecure_enrollment,
             device_token_path,
         }
     }

@@ -2,7 +2,6 @@
 
 pub(super) use super::spawn_control_client as spawn_control_client_with_renewal;
 use super::*;
-pub(super) use crate::rdv_relay::RelayControlError;
 use cortexkit_fed_client::control::probes;
 pub(super) use cortexkit_fed_client::control::probes::{
     authenticate_signed_payload, backoff_after_session, control_connect_error, is_dial_only_row,

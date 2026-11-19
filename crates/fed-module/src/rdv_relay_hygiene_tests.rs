@@ -13,7 +13,7 @@ const SECRET: &str = "Bearer leaked-relay-secret";
 
 fn ticket(address: std::net::SocketAddr) -> RelayGrantTicket {
     let peer = DeviceKeypair::generate().unwrap();
-    RelayGrantTicket::received_now(
+    crate::rdv_relay::relay_ticket_for_test(
         "test-account".to_string(),
         format!("ws://{address}"),
         true,

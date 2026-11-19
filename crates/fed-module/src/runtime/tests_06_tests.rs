@@ -1611,7 +1611,7 @@
     }
     #[cfg(test)]
     fn dormant_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
-        RelayGrantTicket::received_now(
+        crate::rdv_relay::relay_ticket_for_test(
             "test-account".to_string(),
             "ws://127.0.0.1:1".to_string(),
             true,
@@ -1657,7 +1657,7 @@
             "relay receipt blocked the async heartbeat until the store was released"
         );
         assert!(
-            matches!(peer_runtime.control_rx.recv().await, Some(PeerControl::RelayGrant(ticket)) if ticket.receipt.relay_attempt_row_id().is_none())
+            matches!(peer_runtime.control_rx.recv().await, Some(PeerControl::RelayGrant(ticket)) if ticket.receipt().relay_attempt_row_id().is_none())
         );
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
@@ -1671,7 +1671,7 @@
         let peer = DeviceKeypair::generate().unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
-        let mut ticket = RelayGrantTicket::received_now(
+        let mut ticket = crate::rdv_relay::relay_ticket_for_test(
             "test-account".to_string(),
             format!("ws://{address}"),
             true,
@@ -1691,7 +1691,7 @@
             },
         );
         capture_relay_attempt_receipt(&store, &mut ticket);
-        assert!(ticket.receipt.relay_attempt_row_id().is_some());
+        assert!(ticket.receipt().relay_attempt_row_id().is_some());
         store.fault_hooks().arm(FaultPoint::RdvRelayAttemptWrite);
         let relay_connect = tokio::spawn(async move {
             let (_stream, _) = listener.accept().await.unwrap();

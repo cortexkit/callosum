@@ -431,7 +431,7 @@ impl ConnectionManager {
     }
 
     pub(super) async fn start_relay_dial(&mut self, ticket: RelayGrantTicket) {
-        let pipe = ticket.grant.pipe_id.clone();
+        let pipe = ticket.grant().pipe_id.clone();
         let refusal = if self.relay_pipes.values().any(|pending| pending == &pipe) {
             Some("pipe already has an in-flight redemption")
         } else if self.relay_pipes.len() >= MAX_PENDING_RELAY_DIALS {
@@ -509,7 +509,7 @@ impl ConnectionManager {
         ticket: &RelayGrantTicket,
         reason: &str,
     ) {
-        if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+        if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
             let store = Arc::clone(store);
             let class = reason.to_string();
             let result = run_blocking("relay refusal stamp", move || {
@@ -525,7 +525,7 @@ impl ConnectionManager {
             })
             .await;
             if !matches!(result, Ok(Ok(()))) {
-                tracing::warn!(target: "runtime", pipe_id = %ticket.grant.pipe_id,
+                tracing::warn!(target: "runtime", pipe_id = %ticket.grant().pipe_id,
                     "could not record cancelled or refused relay attempt: {result:?}");
             }
         }
@@ -1631,7 +1631,7 @@ impl ConnectionManager {
                         return None;
                     }
                 };
-                let pipe_id = ticket.grant.pipe_id.clone();
+                let pipe_id = ticket.grant().pipe_id.clone();
                 let raw = Self::relay_ticket_to_raw_checked(
                     &keypair,
                     &store,
@@ -1767,10 +1767,10 @@ impl ConnectionManager {
         admission: Option<&Arc<PeerAdmission>>,
     ) -> Option<RawConnection> {
         let dial_started_monotonic = Instant::now();
-        if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+        if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
             let durable_store = Arc::clone(store);
             let receipt_ms = ticket
-                .receipt
+                .receipt()
                 .receipt_to_dial_monotonic_ms(dial_started_monotonic.into());
             // A panicked stamp task was already logged by `run_blocking`; either
             // way the stamp is dropped and the dial goes on.
@@ -1782,7 +1782,7 @@ impl ConnectionManager {
                 // The dial remains authoritative; this row is diagnostic only.
                 tracing::warn!(target: "runtime",
                     "dropping relay-attempt dial-start stamp for pipe {}: {error}",
-                    ticket.grant.pipe_id
+                    ticket.grant().pipe_id
                 );
             }
         }
@@ -1794,7 +1794,7 @@ impl ConnectionManager {
                 return None;
             }
         }
-        let role = RelayNoiseRole::for_side(ticket.grant.side);
+        let role = RelayNoiseRole::for_side(ticket.grant().side);
         match crate::rdv_relay::connect_relay_granted(
             keypair,
             peer_key,
@@ -1806,7 +1806,7 @@ impl ConnectionManager {
         .await
         {
             Ok(Some((stream, noise))) => {
-                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
                     if let Ok(Err(error)) = run_blocking("relay success stamp", move || {
                         durable_store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
@@ -1815,7 +1815,7 @@ impl ConnectionManager {
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt success stamp for pipe {}: {error}",
-                            ticket.grant.pipe_id
+                            ticket.grant().pipe_id
                         );
                     }
                 }
@@ -1830,7 +1830,7 @@ impl ConnectionManager {
             }
             Ok(None) => None,
             Err(error) => {
-                if let Some(row_id) = ticket.receipt.relay_attempt_row_id() {
+                if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
                     let durable_store = Arc::clone(store);
                     let outcome = relay_attempt_failure(&error);
                     if let Ok(Err(record_error)) = run_blocking("relay failure stamp", move || {
@@ -1840,14 +1840,14 @@ impl ConnectionManager {
                     {
                         tracing::warn!(target: "runtime",
                             "dropping relay-attempt failure stamp for pipe {}: {record_error}",
-                            ticket.grant.pipe_id
+                            ticket.grant().pipe_id
                         );
                     }
                 }
                 tracing::warn!(target: "runtime",
                     "relay websocket dial to {} for pipe {} failed: {error}",
-                    ticket.grant.peer,
-                    ticket.grant.pipe_id
+                    ticket.grant().peer,
+                    ticket.grant().pipe_id
                 );
                 None
             }

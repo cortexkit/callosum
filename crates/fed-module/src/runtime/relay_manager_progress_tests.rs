@@ -203,14 +203,16 @@ mod relay_manager_progress {
 
         fn ticket(&self, peer: PublicKey, pipe: &str) -> RelayGrantTicket {
             let mut ticket = dormant_relay_ticket(peer);
-            ticket.relay_base_url = format!("ws://{}", self.address);
-            ticket.grant.pipe_id = pipe.to_string();
-            ticket.grant.relay_url = format!("ws://{}/v1/pipe/{pipe}", self.address);
-            ticket.grant.pipe_token = base64::Engine::encode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                b"test-token",
-            );
-            ticket.grant.expires_at_ms = DecimalString::from(4_102_444_800_000_u64);
+            crate::rdv_relay::edit_relay_ticket_for_test(&mut ticket, |base, _, grant| {
+                *base = format!("ws://{}", self.address);
+                grant.pipe_id = pipe.to_string();
+                grant.relay_url = format!("ws://{}/v1/pipe/{pipe}", self.address);
+                grant.pipe_token = base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    b"test-token",
+                );
+                grant.expires_at_ms = DecimalString::from(4_102_444_800_000_u64);
+            });
             ticket
         }
 
@@ -447,13 +449,15 @@ mod relay_manager_progress {
         });
         if relay {
             let mut ticket = dormant_relay_ticket(fixture.peer_key.public());
-            ticket.relay_base_url = format!("ws://{address}");
-            ticket.grant.relay_url = format!("ws://{address}/v1/pipe/{}", ticket.grant.pipe_id);
-            ticket.grant.pipe_token = base64::Engine::encode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                b"test-token",
-            );
-            ticket.grant.expires_at_ms = DecimalString::from(4_102_444_800_000_u64);
+            crate::rdv_relay::edit_relay_ticket_for_test(&mut ticket, |base, _, grant| {
+                *base = format!("ws://{address}");
+                grant.relay_url = format!("ws://{address}/v1/pipe/{}", grant.pipe_id);
+                grant.pipe_token = base64::Engine::encode(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                    b"test-token",
+                );
+                grant.expires_at_ms = DecimalString::from(4_102_444_800_000_u64);
+            });
             capture_relay_attempt_receipt(&fixture.shared.store, &mut ticket);
             fixture
                 .control_tx

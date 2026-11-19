@@ -8,14 +8,14 @@ use cortexkit_fed_client::control::{ControlError, RegistryMirror};
 /// that this store captured no evidence for that attempt.
 pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut RelayGrantTicket) {
     match store.rdv_begin_relay_attempt(
-        &ticket.grant.pipe_id,
-        ticket.grant.issued_at_ms.as_str(),
-        ticket.receipt.local_received_at_ms,
+        &ticket.grant().pipe_id,
+        ticket.grant().issued_at_ms.as_str(),
+        ticket.receipt().local_received_at_ms,
     ) {
-        Ok(row_id) => ticket.receipt.set_relay_attempt_row_id(row_id),
+        Ok(row_id) => ticket.set_relay_attempt_row_id(row_id),
         Err(error) => tracing::warn!(target: "runtime",
             "dropping relay-attempt receipt stamp for pipe {}: {error}",
-            ticket.grant.pipe_id
+            ticket.grant().pipe_id
         ),
     }
 }
@@ -2648,7 +2648,7 @@ impl RendezvousRuntime {
     }
 
     pub async fn apply_relay_grant(&self, mut ticket: RelayGrantTicket) {
-        let pubkey = match PublicKey::from_hex(&ticket.grant.peer) {
+        let pubkey = match PublicKey::from_hex(&ticket.grant().peer) {
             Ok(pubkey) => pubkey,
             Err(e) => {
                 tracing::warn!(target: "runtime", "relay_grant peer is not a public key: {e}");

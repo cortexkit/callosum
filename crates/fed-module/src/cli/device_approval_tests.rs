@@ -37,7 +37,8 @@ fn wait_with(
     let secrets =
         crate::secret_source::SecretSource::for_test(credential, Arc::new(device.clone())).unwrap();
     let client =
-        super::super::enrollment::client(secrets, &credential.with_file_name("device.key"));
+        super::super::enrollment::client(secrets, &credential.with_file_name("device.key"))
+            .with_insecure_http(true);
     let runtime = test_runtime();
     let mut next = delay(0, retry, rand::random_range(48..=72));
     let mut errors = 0;
@@ -1317,6 +1318,7 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
         source.clone(),
         key,
         &server.url,
+        true,
         dir.0.join("store.db"),
         Arc::new(crate::rdv_renew::production(source, &server.url)),
     )
@@ -2117,14 +2119,26 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
     let (device, key, public) = install_keys(&dir);
     let ready = view(&device, "active");
     let challenge = p_challenge(&ready, "collect");
-    let server =
-        Server::new(vec![
-            Step::get(&path(""), status(&ready)),
-            Step::post(&path("/proof/challenge"), &challenge),
-            Step::post(&path("/collect"), EnrollmentSuccess::Active(active())).check(
-                signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
-            ),
-        ]);
+    let mut credential = active();
+    credential.device_token = format!(
+        "{}.seal",
+        URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "account_id": ACCOUNT,
+                "x25519_pubkey_hex": device.public().to_hex(),
+                "token_id": "installed",
+            }))
+            .unwrap()
+        ),
+    );
+    let installed_token = credential.device_token.clone();
+    let server = Server::new(vec![
+        Step::get(&path(""), status(&ready)),
+        Step::post(&path("/proof/challenge"), &challenge),
+        Step::post(&path("/collect"), EnrollmentSuccess::Active(credential)).check(
+            signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
+        ),
+    ]);
     let pending_path = rdv_pending::pending_path(&dir.credential());
     // Write the historical format, not bytes emitted by the new serializer.
     let raw = serde_json::to_vec(&json!({
@@ -2139,6 +2153,7 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
             source.clone(),
             key.clone(),
             &server.url,
+            true,
             dir.0.join("store.db"),
             Arc::new(crate::rdv_renew::production(source.clone(), &server.url)),
         )
@@ -2158,10 +2173,7 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
         serde_json::from_slice::<Value>(&bytes).unwrap(),
         json!({"state":"active"})
     );
-    assert_eq!(
-        source.credential().unwrap().device_token,
-        enrollment_token(ACCOUNT, "installed")
-    );
+    assert_eq!(source.credential().unwrap().device_token, installed_token);
     assert_eq!(
         source
             .push_key(&key, None)
