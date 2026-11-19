@@ -1372,6 +1372,145 @@ async fn origin_call_framed_pure_replies_keep_binary_and_json_bytes_unchanged() 
 }
 
 #[tokio::test]
+async fn lost_written_pure_call_carries_effect_tag() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "query").await);
+    let call = spawn_leaf_pure_call(&client, &session);
+    let effect = wire.chunk(false).await;
+    wire.peer.fence();
+    let sent = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
+    let unsent = unary_chunk(&client, &session).await.unwrap_err();
+    assert!(matches!(unsent, OriginCallError::SessionClosed));
+    assert!(
+        sent.to_string()
+            .ends_with(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "{sent}"
+    );
+    client.shutdown().await;
+}
+
+fn spawn_leaf_pure_call(
+    client: &Arc<Client>,
+    session: &OriginSession,
+) -> JoinHandle<Result<Terminal, OriginCallError>> {
+    let (client, session) = (Arc::clone(client), session.clone());
+    tokio::spawn(async move {
+        client
+            .call_framed(
+                &session,
+                "remote",
+                CHUNK_HEAD.to_vec(),
+                PAYLOAD.to_vec(),
+                ORIGIN_DEADLINE_MS,
+            )
+            .await
+    })
+}
+
+async fn expect_call_cancel(wire: &mut Wire, effect: &EffectRef) {
+    assert!(
+        matches!(wire.next_event().await, SessionEvent::Frame(FedFrame {
+        header: FedHeader::CallCancel { effect: cancelled }, ..
+    }) if cancelled == *effect)
+    );
+}
+
+#[tokio::test]
+async fn dropped_leaf_call_pure_sends_cancel() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "query").await);
+    let call = spawn_leaf_pure_call(&client, &session);
+    let effect = wire.chunk(false).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    expect_call_cancel(&mut wire, &effect).await;
+    wire.no_write().await;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropped_leaf_call_mutation_settles_late_terminal() {
+    assert_dropped_mutation_lifecycle(true).await;
+}
+
+#[tokio::test]
+async fn dropped_leaf_call_mutation_fences_at_backstop() {
+    assert_dropped_mutation_lifecycle(false).await;
+}
+
+async fn assert_dropped_mutation_lifecycle(late_terminal: bool) {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let call = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            let deadline = if late_terminal {
+                ORIGIN_DEADLINE_MS
+            } else {
+                1000
+            };
+            client
+                .call_mutating(&session, "remote", framed_chunk(), deadline)
+                .await
+        }
+    });
+    let effect = wire.chunk(true).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    expect_call_cancel(&mut wire, &effect).await;
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+    if late_terminal {
+        wire.write_terminal(
+            &effect,
+            &Terminal {
+                kind: CallFrameKind::Response,
+                binary: true,
+                body: vec![0xff],
+            },
+        )
+        .await;
+        timeout(GUARD, async {
+            loop {
+                if let SendLogState::Recorded { body, binary, .. } =
+                    row_state(&client, effect.clone()).await
+                {
+                    assert_eq!(body.as_deref(), Some([0xff].as_slice()));
+                    assert!(binary);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("late terminal did not settle");
+        wire.no_write().await;
+    } else {
+        assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+        let mut successor = Wire::connect_origin(&client, true, true).await;
+        let pass = successor.spawn_install(Arc::clone(&client));
+        successor.expect_status(&effect).await;
+        successor
+            .status(&effect, EffectStatusKind::Recorded, false)
+            .await;
+        assert!(timeout(GUARD, pass).await.unwrap().unwrap().is_ok());
+        assert!(matches!(
+            row_state(&client, effect).await,
+            SendLogState::Recorded { .. }
+        ));
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn nonsettling_mutation_retires_transport_for_recovery() {
     assert_uncertain_mutation_retires_transport(true).await;
 }

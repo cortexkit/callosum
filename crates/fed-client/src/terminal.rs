@@ -103,15 +103,10 @@ pub fn ledgered_terminal_disposition(
         | "fed_ledger_full"
         | "fed_not_ready"
         | "fed_target_unavailable" => NotSent,
-        "fed_internal"
-        | "fed_seq_fenced"
-        | "fed_outcome_expired"
-        | "fed_claim_mismatch"
-        | fed_core::rdv::FED_SUSPENDED_TERMINAL => Ambiguous,
         code if !code.starts_with("fed_") => Recorded,
         code => {
             tracing::warn!(target: "recovery",
-                "peer returned unrecognized federation error terminal {code} for ledgered effect {}:{}; settling ambiguous",
+                "peer terminal {code} cannot prove the outcome of ledgered effect {}:{}; settling ambiguous",
                 effect.incarnation, effect.seq
             );
             Ambiguous
