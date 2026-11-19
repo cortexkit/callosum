@@ -55,6 +55,7 @@ struct State {
     catalog: u64,
     rows: BTreeMap<u64, (String, SendLogRow)>,
     poisoned: HashSet<(String, String)>,
+    poison_failures: usize,
     pins: HashSet<PublicKey>,
     registry: BTreeMap<(String, PublicKey), fed_core::rdv::RegistryRow>,
     registry_commits: usize,
@@ -248,11 +249,12 @@ impl ClientStore for MemoryStore {
     }
 
     fn poison_epoch(&self, peer: &str, epoch: &str, _: &str) -> Result<(), StoreError> {
-        self.state
-            .lock()
-            .unwrap()
-            .poisoned
-            .insert((peer.into(), epoch.into()));
+        let mut state = self.state.lock().unwrap();
+        if state.poison_failures != 0 {
+            state.poison_failures -= 1;
+            return Err(StoreError::Backend("injected poison write failure".into()));
+        }
+        state.poisoned.insert((peer.into(), epoch.into()));
         Ok(())
     }
 
@@ -955,6 +957,88 @@ async fn durable_poison_survives_handover_and_fences_same_epoch_miss_and_waterma
     reopened.shutdown().await;
 }
 
+#[tokio::test]
+async fn failed_poison_write_is_retried_before_trusting_the_same_epoch() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut original = Wire::connect(&client, true).await;
+    let session = original.install(&client).await;
+    let (sentinel, mutation) = start_mutation(&client, &session, &mut original).await;
+    mutation
+        .settle_live(
+            Terminal {
+                kind: CallFrameKind::Response,
+                binary: false,
+                body: b"{}".to_vec(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    drop(original);
+    store.state.lock().unwrap().poison_failures = 2;
+
+    let mut contradiction = Wire::connect(&client, true).await;
+    let pass = contradiction.spawn_install(Arc::clone(&client));
+    contradiction.expect_status(&sentinel).await;
+    contradiction
+        .status(&sentinel, EffectStatusKind::NotFound, true)
+        .await;
+    assert!(matches!(
+        timeout(GUARD, pass).await.unwrap().unwrap(),
+        Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+    ));
+    drop(contradiction);
+
+    let mut retry = Wire::connect(&client, true).await;
+    let mut pass = retry.spawn_install(Arc::clone(&client));
+    let result = timeout(GUARD, async {
+        tokio::select! {
+            biased;
+            result = &mut pass => result,
+            event = retry.at_peer.recv() => {
+                if let Some(SessionEvent::Frame(FedFrame {
+                    header: FedHeader::EffectStatus { effect }, ..
+                })) = event {
+                    assert_eq!(effect, sentinel);
+                    retry.status(&sentinel, EffectStatusKind::Recorded, true).await;
+                }
+                pass.await
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+        ),
+        "a plausible reply must not clear a pending poison alarm"
+    );
+    assert_eq!(store.state.lock().unwrap().poison_failures, 0);
+    drop(retry);
+
+    let mut retry = Wire::connect(&client, true).await;
+    let pass = retry.spawn_install(Arc::clone(&client));
+    retry.expect_status(&sentinel).await;
+    assert!(store
+        .state
+        .lock()
+        .unwrap()
+        .poisoned
+        .contains(&(PEER.into(), EPOCH.into())));
+    retry
+        .status(&sentinel, EffectStatusKind::Recorded, true)
+        .await;
+    assert!(matches!(
+        timeout(GUARD, pass).await.unwrap().unwrap(),
+        Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+    ));
+    client.shutdown().await;
+}
+
 const ORIGIN_DEADLINE_MS: u64 = 30_000;
 const CHUNK_HEAD: &[u8] = br#"{ "method": "upload.chunk", "params": {} }"#;
 const PAYLOAD: &[u8] = &[0x00, 0xff, 0x7f];
@@ -1288,6 +1372,207 @@ async fn origin_call_framed_pure_replies_keep_binary_and_json_bytes_unchanged() 
 }
 
 #[tokio::test]
+async fn lost_written_pure_call_carries_effect_tag() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "query").await);
+    let call = spawn_leaf_pure_call(&client, &session);
+    let effect = wire.chunk(false).await;
+    wire.peer.fence();
+    let sent = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
+    let unsent = unary_chunk(&client, &session).await.unwrap_err();
+    assert!(matches!(unsent, OriginCallError::SessionClosed));
+    assert!(
+        sent.to_string()
+            .ends_with(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "{sent}"
+    );
+    client.shutdown().await;
+}
+
+fn spawn_leaf_pure_call(
+    client: &Arc<Client>,
+    session: &OriginSession,
+) -> JoinHandle<Result<Terminal, OriginCallError>> {
+    let (client, session) = (Arc::clone(client), session.clone());
+    tokio::spawn(async move {
+        client
+            .call_framed(
+                &session,
+                "remote",
+                CHUNK_HEAD.to_vec(),
+                PAYLOAD.to_vec(),
+                ORIGIN_DEADLINE_MS,
+            )
+            .await
+    })
+}
+
+async fn expect_call_cancel(wire: &mut Wire, effect: &EffectRef) {
+    assert!(
+        matches!(wire.next_event().await, SessionEvent::Frame(FedFrame {
+        header: FedHeader::CallCancel { effect: cancelled }, ..
+    }) if cancelled == *effect)
+    );
+}
+
+#[tokio::test]
+async fn dropped_leaf_call_pure_sends_cancel() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "query").await);
+    let call = spawn_leaf_pure_call(&client, &session);
+    let effect = wire.chunk(false).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    expect_call_cancel(&mut wire, &effect).await;
+    wire.no_write().await;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropped_leaf_call_mutation_settles_late_terminal() {
+    assert_dropped_mutation_lifecycle(true).await;
+}
+
+#[tokio::test]
+async fn dropped_leaf_call_mutation_fences_at_backstop() {
+    assert_dropped_mutation_lifecycle(false).await;
+}
+
+async fn assert_dropped_mutation_lifecycle(late_terminal: bool) {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let call = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            let deadline = if late_terminal {
+                ORIGIN_DEADLINE_MS
+            } else {
+                1000
+            };
+            client
+                .call_mutating(&session, "remote", framed_chunk(), deadline)
+                .await
+        }
+    });
+    let effect = wire.chunk(true).await;
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    expect_call_cancel(&mut wire, &effect).await;
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+    if late_terminal {
+        wire.write_terminal(
+            &effect,
+            &Terminal {
+                kind: CallFrameKind::Response,
+                binary: true,
+                body: vec![0xff],
+            },
+        )
+        .await;
+        timeout(GUARD, async {
+            loop {
+                if let SendLogState::Recorded { body, binary, .. } =
+                    row_state(&client, effect.clone()).await
+                {
+                    assert_eq!(body.as_deref(), Some([0xff].as_slice()));
+                    assert!(binary);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("late terminal did not settle");
+        wire.no_write().await;
+    } else {
+        assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+        let mut successor = Wire::connect_origin(&client, true, true).await;
+        let pass = successor.spawn_install(Arc::clone(&client));
+        successor.expect_status(&effect).await;
+        successor
+            .status(&effect, EffectStatusKind::Recorded, false)
+            .await;
+        assert!(timeout(GUARD, pass).await.unwrap().unwrap().is_ok());
+        assert!(matches!(
+            row_state(&client, effect).await,
+            SendLogState::Recorded { .. }
+        ));
+    }
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn nonsettling_mutation_retires_transport_for_recovery() {
+    assert_uncertain_mutation_retires_transport(true).await;
+}
+
+#[tokio::test]
+async fn timed_out_written_mutation_retires_transport_for_recovery() {
+    assert_uncertain_mutation_retires_transport(false).await;
+}
+
+async fn assert_uncertain_mutation_retires_transport(reply: bool) {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let call = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), 500)
+                .await
+        }
+    });
+    let effect = wire.chunk(true).await;
+    if reply {
+        wire.write_terminal(
+            &effect,
+            &Terminal {
+                kind: CallFrameKind::Error,
+                binary: false,
+                body: br#"{"code":"fed_dispatch_ambiguous","message":"outcome unknown"}"#.to_vec(),
+            },
+        )
+        .await;
+    }
+    let error = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
+        "{error}"
+    );
+    assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let install = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    assert!(timeout(GUARD, install).await.unwrap().unwrap().is_ok());
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::Recorded { .. }
+    ));
+    client.shutdown().await;
+}
+
+#[tokio::test]
 async fn origin_call_recovers_an_opaque_response_without_resending() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
@@ -1435,9 +1720,18 @@ async fn origin_call_binary_error_cannot_prove_zero_dispatch() {
 }
 
 async fn leaf_transport() -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {
+    leaf_transport_with_keys(
+        Arc::new(DeviceKeypair::generate().unwrap()),
+        Arc::new(DeviceKeypair::generate().unwrap()),
+    )
+    .await
+}
+
+async fn leaf_transport_with_keys(
+    leaf_key: Arc<DeviceKeypair>,
+    server_key: Arc<DeviceKeypair>,
+) -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {
     let (mut local, mut remote) = tokio::io::duplex(1 << 20);
-    let leaf_key = Arc::new(DeviceKeypair::generate().unwrap());
-    let server_key = Arc::new(DeviceKeypair::generate().unwrap());
     let pins = [leaf_key.public()];
     let (leaf_noise, server_noise) = timeout(GUARD, async {
         tokio::join!(
@@ -1732,6 +2026,47 @@ impl Drop for LeafPeer {
     fn drop(&mut self) {
         self.driver.abort();
     }
+}
+
+#[tokio::test]
+async fn clean_leaf_reconnect_seeds_durable_watermark_without_new_calls() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let leaf_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let server_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let (local, remote) =
+        leaf_transport_with_keys(Arc::clone(&leaf_key), Arc::clone(&server_key)).await;
+    let (opened, mut first) =
+        LeafPeer::connect_transport(&client, local, remote, serving_hello()).await;
+    first.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    let mutation = client
+        .begin_mutation(&session, "remote".into(), "write".into())
+        .await
+        .unwrap();
+    let effect = mutation.effect().clone();
+    mutation.settle_never_written().await.unwrap();
+    session.close();
+    drop(first);
+
+    let (local, remote) = leaf_transport_with_keys(leaf_key, server_key).await;
+    let (opened, mut successor) =
+        LeafPeer::connect_transport(&client, local, remote, serving_hello()).await;
+    successor.empty_catalog().await;
+    timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    let event = timeout(GUARD, successor.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let SessionEvent::Keepalive {
+        confirmed_watermark,
+        confirmed_effects,
+    } = event
+    else {
+        panic!("expected an idle reconnect keepalive, got {event:?}");
+    };
+    assert_eq!(confirmed_watermark, Some(effect));
+    assert!(confirmed_effects.is_none());
+    client.shutdown().await;
 }
 
 #[tokio::test]

@@ -13,17 +13,23 @@ use fed_core::{
         WireOpKind,
     },
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
-    session::{call_header, NegotiatedSession, OutboundFrame},
+    session::{
+        call_cancel_header, call_header, NegotiatedSession, OutboundFrame, SessionHandle,
+        SessionSendError,
+    },
     strict_json,
 };
 use tokio::{
+    runtime::Handle,
     sync::oneshot,
     time::{timeout_at, Instant},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    coordinator::QUEUE_TIMEOUT, ClientCoordinator, ClientStore, CoordinatorError, OriginSession,
-    RecoverySettlement, RecoveryWaiters, Terminal, Watch, WatchError,
+    coordinator::QUEUE_TIMEOUT, work::Work, ClientCoordinator, ClientStore, CoordinatorError,
+    OriginMutation, OriginSession, RecoverySettlement, RecoveryWaiters, Terminal, Watch,
+    WatchError,
 };
 
 /// The origin's dispatch classification, not an authorization decision.
@@ -109,10 +115,17 @@ pub enum OriginCallError {
     BodyTooLarge,
     /// The deadline is outside the configured wire range.
     InvalidDeadline,
-    /// The call deadline elapsed; for a sent mutation this does not prove non-dispatch.
+    /// The call deadline elapsed before it was enqueued.
     Deadline,
-    /// The session closed before a pure reply was received.
+    /// The session closed before a call could be enqueued.
     SessionClosed,
+    /// A call was enqueued, but its outcome could not be established.
+    OutcomeUnknown {
+        /// The original effect ID; allocating a fresh ID may repeat an effect.
+        effect: EffectRef,
+        /// The reason the origin could not determine the outcome.
+        reason: String,
+    },
     /// A terminal replay omitted its body.
     BodyOmitted,
     /// Recovery durably established that the operation did not dispatch.
@@ -140,6 +153,13 @@ impl fmt::Display for OriginCallError {
             Self::InvalidDeadline => "deadline is outside the allowed range",
             Self::Deadline => "call deadline elapsed",
             Self::SessionClosed => "call session closed",
+            Self::OutcomeUnknown { effect, reason } => {
+                return write!(
+                    f,
+                    "call outcome unknown: {reason} [effect:{}:{}]",
+                    effect.incarnation, effect.seq
+                )
+            }
             Self::BodyOmitted => "peer omitted the terminal body",
             Self::NotSent => "recovery established that the call did not dispatch",
             Self::Ambiguous => "recovery could not establish whether the call dispatched",
@@ -212,7 +232,7 @@ pub(crate) struct OriginWire {
     // The high-water mark belongs to the peer incarnation, not this transport.
     highwater: Arc<Mutex<Option<u64>>>,
     state: Mutex<SessionState>,
-    live: ReplyMap<LiveReply>,
+    live: Arc<ReplyMap<LiveReply>>,
     recovered: Arc<RecoveryReplies>,
 }
 
@@ -226,7 +246,7 @@ impl OriginWire {
             negotiated,
             highwater,
             state: Mutex::default(),
-            live: Mutex::default(),
+            live: Arc::default(),
             recovered,
         }
     }
@@ -338,16 +358,18 @@ impl OriginSession {
     }
 }
 
-struct ReplyRegistration<'a, T> {
-    map: &'a ReplyMap<T>,
+type RegisteredReply<T> = (ReplyRegistration<T>, oneshot::Receiver<T>);
+
+struct ReplyRegistration<T> {
+    map: Arc<ReplyMap<T>>,
     effect: EffectRef,
 }
 
-impl<'a, T> ReplyRegistration<'a, T> {
+impl<T> ReplyRegistration<T> {
     fn register(
-        map: &'a ReplyMap<T>,
+        map: &Arc<ReplyMap<T>>,
         effect: &EffectRef,
-    ) -> Result<(Self, oneshot::Receiver<T>), OriginCallError> {
+    ) -> Result<RegisteredReply<T>, OriginCallError> {
         use std::collections::hash_map::Entry;
 
         let mut entries = map.lock().map_err(|_| OriginCallError::StateUnavailable)?;
@@ -358,7 +380,7 @@ impl<'a, T> ReplyRegistration<'a, T> {
         slot.insert(tx);
         Ok((
             Self {
-                map,
+                map: Arc::clone(map),
                 effect: effect.clone(),
             },
             rx,
@@ -366,7 +388,7 @@ impl<'a, T> ReplyRegistration<'a, T> {
     }
 }
 
-impl<T> Drop for ReplyRegistration<'_, T> {
+impl<T> Drop for ReplyRegistration<T> {
     fn drop(&mut self) {
         if let Ok(mut registry) = self.map.lock() {
             registry.remove(&self.effect);
@@ -644,9 +666,24 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let (_registration, reply) = self
             .enqueue_call(session, module, &effect, request, header, deadline, false)
             .await?;
-        let reply = self.wait_reply(deadline, reply).await?;
+        let mut cancel = CancelPureOnDrop {
+            runtime: Handle::current(),
+            work: Arc::clone(&self.work),
+            handle: session.handle.clone(),
+            deadline,
+            effect: Some(effect.clone()),
+        };
+        let reply = wait_reply(&self.work, deadline, reply).await;
+        cancel.effect = None;
+        let reply = reply.map_err(|error| OriginCallError::OutcomeUnknown {
+            effect: effect.clone(),
+            reason: error.to_string(),
+        })?;
         if reply.body_omitted {
-            return Err(OriginCallError::BodyOmitted);
+            return Err(OriginCallError::OutcomeUnknown {
+                effect,
+                reason: OriginCallError::BodyOmitted.to_string(),
+            });
         }
         Ok(reply.terminal)
     }
@@ -664,7 +701,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, true)?;
         let guard = timeout_at(deadline, self.mutation_slot(session))
             .await
-            .map_err(|_| OriginCallError::Deadline)??;
+            .map_err(|_| OriginCallError::Deadline)?
+            .map_err(|error| match error {
+                CoordinatorError::Recovery(crate::ReconcileResult::SessionClosed) => {
+                    OriginCallError::SessionClosed
+                }
+                error => error.into(),
+            })?;
         // The snapshot may have changed while another mutation held the lane.
         self.validate_call(session, &request, module, true)?;
         let mut mutation = self
@@ -676,47 +719,45 @@ impl<S: ClientStore> ClientCoordinator<S> {
             )
             .await?;
         let effect = mutation.effect().clone();
-        let (recovery_registration, recovered) =
-            match ReplyRegistration::register(&session.origin.recovered, &effect) {
-                Ok(registration) => registration,
-                Err(error) => {
-                    mutation.settle_never_written().await?;
-                    return Err(error);
-                }
-            };
+        let recovered = match ReplyRegistration::register(&session.origin.recovered, &effect) {
+            Ok(registration) => registration,
+            Err(error) => {
+                mutation.settle_never_written().await?;
+                return Err(error);
+            }
+        };
         let header = request.header(&session.origin, module, &effect, true, deadline_ms);
-        let (_live_registration, live) = match self
+        let live = match self
             .enqueue_call(session, module, &effect, request, header, deadline, true)
             .await
         {
             Ok(result) => result,
             Err(error) => {
-                drop(recovery_registration);
+                drop(recovered);
                 mutation.settle_never_written().await?;
                 return Err(error);
             }
         };
         mutation.mark_queued();
-        match self.wait_reply(deadline, live).await {
-            Ok(reply) => match mutation
-                .settle_live(reply.terminal, reply.body_omitted)
-                .await
-            {
-                Ok(terminal) => return Ok(terminal),
-                Err(CoordinatorError::NonSettling { .. }) => {}
-                Err(error) => return Err(error.into()),
-            },
-            Err(OriginCallError::SessionClosed) => drop(mutation),
-            Err(error) => return Err(error),
-        }
-        // The lane must be released before waiting: the successor takes that
-        // same lane and delivers only after reconciliation has committed.
-        match self.wait_reply(deadline, recovered).await? {
-            RecoverySettlement::Recorded { kind, binary, body } => {
-                Ok(Terminal { kind, binary, body })
+        let caller_cancelled = CancellationToken::new();
+        let _notify_on_drop = caller_cancelled.clone().drop_guard();
+        let task = QueuedMutation {
+            session: session.clone(),
+            work: Arc::clone(&self.work),
+            mutation,
+            deadline,
+            caller_cancelled,
+            live,
+            recovered,
+        };
+        // Once enqueued, cancellation is a wire hint. Keep the reply and the
+        // mutation lane owned until a terminal arrives or the call deadline expires.
+        match self.work.run_origin_task(task.finish()).await {
+            Ok(result) => result,
+            Err(error) => {
+                session.close();
+                Err(unknown_mutation(effect, error.to_string()))
             }
-            RecoverySettlement::NotSent => Err(OriginCallError::NotSent),
-            RecoverySettlement::Ambiguous => Err(OriginCallError::Ambiguous),
         }
     }
 
@@ -740,7 +781,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 .state
                 .lock()
                 .map_err(|_| OriginCallError::StateUnavailable)?;
-            if state.closed {
+            if state.closed || session.handle.is_closed() {
                 return Err(OriginCallError::SessionClosed);
             }
             if state.snapshot.is_none() {
@@ -768,22 +809,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn enqueue_call<'a>(
+    async fn enqueue_call(
         &self,
-        session: &'a OriginSession,
+        session: &OriginSession,
         module: &str,
         effect: &EffectRef,
         request: Request,
         header_json: Vec<u8>,
         deadline: Instant,
         mutating: bool,
-    ) -> Result<
-        (
-            ReplyRegistration<'a, LiveReply>,
-            oneshot::Receiver<LiveReply>,
-        ),
-        OriginCallError,
-    > {
+    ) -> Result<RegisteredReply<LiveReply>, OriginCallError> {
         self.work
             .run_ordered(async {
                 let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
@@ -817,23 +852,161 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     header_json,
                     body: request.body,
                 })
-                .map_err(CoordinatorError::Send)?;
+                .map_err(|error| match error {
+                    SessionSendError::Closed => OriginCallError::SessionClosed,
+                    error => CoordinatorError::Send(error).into(),
+                })?;
                 Ok(waiter)
             })
             .await?
     }
+}
 
-    async fn wait_reply<T>(
-        &self,
-        deadline: Instant,
-        reply: oneshot::Receiver<T>,
-    ) -> Result<T, OriginCallError> {
+struct CancelPureOnDrop {
+    runtime: Handle,
+    work: Arc<Work>,
+    handle: SessionHandle,
+    deadline: Instant,
+    effect: Option<EffectRef>,
+}
+
+impl Drop for CancelPureOnDrop {
+    fn drop(&mut self) {
+        if let Some(effect) = self.effect.take() {
+            let _runtime = self.runtime.enter();
+            let work = Arc::clone(&self.work);
+            let handle = self.handle.clone();
+            let deadline = self.deadline;
+            let _ = self.work.spawn(async move {
+                send_call_cancel(&work, &handle, &effect, deadline).await;
+            });
+        }
+    }
+}
+
+struct QueuedMutation<S> {
+    session: OriginSession,
+    work: Arc<Work>,
+    mutation: OriginMutation<S>,
+    deadline: Instant,
+    caller_cancelled: CancellationToken,
+    live: RegisteredReply<LiveReply>,
+    recovered: RegisteredReply<RecoverySettlement>,
+}
+
+impl<S: ClientStore> QueuedMutation<S> {
+    async fn finish(self) -> Result<Terminal, OriginCallError> {
+        let Self {
+            session,
+            work,
+            mutation,
+            deadline,
+            caller_cancelled,
+            live,
+            recovered,
+        } = self;
+        let effect = mutation.effect().clone();
+        let (_live_registration, live) = live;
+        let (_recovery_registration, recovered) = recovered;
+        let reply = wait_reply(&work, deadline, live);
+        tokio::pin!(reply);
+        let received = tokio::select! {
+            biased;
+            result = &mut reply => result,
+            () = caller_cancelled.cancelled() => {
+                // Queue at most one cancellation, but never delay a terminal
+                // or keep the lane past the call deadline waiting for queue space.
+                tokio::select! {
+                    biased;
+                    result = &mut reply => result,
+                    () = send_call_cancel(&work, &session.handle, &effect, deadline) => reply.await,
+                }
+            }
+        };
+        match received {
+            Ok(reply) => {
+                let advisory = if reply.body_omitted || !reply.terminal.binary {
+                    crate::nonsettling_terminal(
+                        reply.terminal.kind,
+                        &reply.terminal.body,
+                        reply.body_omitted,
+                    )
+                } else {
+                    None
+                };
+                if let Some((code, message)) = advisory {
+                    // Revoke this exact transport before releasing the lane.
+                    // Its successor can recover the durable unsettled row.
+                    session.close();
+                    return Err(unknown_mutation(effect, format!("{code}: {message}")));
+                }
+                if reply.terminal.binary && reply.terminal.kind == CallFrameKind::Error {
+                    tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq,
+                        "binary error terminal cannot prove the mutation outcome");
+                }
+                return mutation
+                    .settle_live(reply.terminal, reply.body_omitted)
+                    .await
+                    .map_err(Into::into);
+            }
+            Err(OriginCallError::SessionClosed) => drop(mutation),
+            Err(error) => {
+                session.close();
+                return Err(unknown_mutation(effect, error.to_string()));
+            }
+        }
+        // The successor takes the same lane and delivers only after reconciliation
+        // has committed. A transport close by itself proves nothing.
+        match wait_reply(&work, deadline, recovered).await {
+            Ok(RecoverySettlement::Recorded { kind, binary, body }) => {
+                Ok(Terminal { kind, binary, body })
+            }
+            Ok(RecoverySettlement::NotSent) => Err(OriginCallError::NotSent),
+            Ok(RecoverySettlement::Ambiguous) => Err(unknown_mutation(
+                effect,
+                OriginCallError::Ambiguous.to_string(),
+            )),
+            Err(error) => Err(unknown_mutation(effect, error.to_string())),
+        }
+    }
+}
+
+fn unknown_mutation(effect: EffectRef, reason: String) -> OriginCallError {
+    tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq, %reason,
+        "mutation outcome unknown");
+    OriginCallError::OutcomeUnknown { effect, reason }
+}
+
+async fn send_call_cancel(
+    work: &Work,
+    handle: &SessionHandle,
+    effect: &EffectRef,
+    deadline: Instant,
+) {
+    if Instant::now() < deadline {
+        let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
+        let frame = OutboundFrame {
+            header_json: call_cancel_header(&effect.incarnation, effect.seq),
+            body: Vec::new(),
+        };
         tokio::select! {
             biased;
-            () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-            result = timeout_at(deadline, reply) => result
-                .map_err(|_| OriginCallError::Deadline)?
-                .map_err(|_| OriginCallError::SessionClosed),
+            () = work.stopping() => {},
+            _ = timeout_at(queue_deadline, handle.send(frame)) => {},
         }
+    }
+}
+
+async fn wait_reply<T>(
+    work: &Work,
+    deadline: Instant,
+    reply: oneshot::Receiver<T>,
+) -> Result<T, OriginCallError> {
+    tokio::select! {
+        biased;
+        () = work.stopping() => Err(CoordinatorError::Stopped.into()),
+        result = timeout_at(deadline, reply) => result
+            .map_err(|_| OriginCallError::Deadline)?
+            .map_err(|_| OriginCallError::SessionClosed),
     }
 }

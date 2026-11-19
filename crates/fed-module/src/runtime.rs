@@ -1653,6 +1653,7 @@ struct PeerLink {
     #[cfg(test)]
     fail_next_activation: AtomicBool,
     recovery_lock: Arc<Mutex<()>>,
+    recovery_poison: Arc<cortexkit_fed_client::RecoveryPoisonLatch>,
 }
 
 type RelayDialResult = Result<(tokio::task::Id, Option<RawConnection>), tokio::task::JoinError>;

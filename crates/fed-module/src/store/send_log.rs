@@ -715,6 +715,18 @@ impl FedStore {
         peer_ledger_epoch: &str,
         reason: &str,
     ) -> Result<(), StoreError> {
+        // Fence readers before the database write. An INSERT failure must not
+        // undo the alarm; recovery retains it and retries the durable write.
+        let cached = self
+            .poisoned_epochs
+            .lock()
+            .map(|mut epochs| {
+                epochs
+                    .entry(peer_fp.to_string())
+                    .or_default()
+                    .insert(peer_ledger_epoch.to_string());
+            })
+            .is_ok();
         self.store.with_conn(|conn| {
             conn.execute(
                 "INSERT OR IGNORE INTO peer_epoch_poison
@@ -729,18 +741,14 @@ impl FedStore {
             )?;
             Ok(())
         })?;
-        // Tier 2 (see lock_poison): a cache that may be missing an alarm must
-        // not be trusted, so a poisoned one keeps its refusal. The alarm is
-        // already durable, and recovery retries the call.
-        self.poisoned_epochs
-            .lock()
-            .map_err(|_| {
-                StoreError::Backend("epoch cache poisoned; durable poison retained".into())
-            })?
-            .entry(peer_fp.to_string())
-            .or_default()
-            .insert(peer_ledger_epoch.to_string());
-        Ok(())
+        // A poisoned cache refuses all reads even though the alarm is durable.
+        if cached {
+            Ok(())
+        } else {
+            Err(StoreError::Backend(
+                "epoch cache poisoned; durable poison retained".into(),
+            ))
+        }
     }
 
     pub fn is_peer_epoch_poisoned(&self, peer_fp: &str, peer_ledger_epoch: &str) -> bool {

@@ -499,6 +499,7 @@ impl PeerLink {
             #[cfg(test)]
             fail_next_activation: AtomicBool::new(false),
             recovery_lock: Arc::new(Mutex::new(())),
+            recovery_poison: Arc::default(),
         }
     }
 

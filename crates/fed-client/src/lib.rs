@@ -30,8 +30,8 @@ pub use leaf_session::LeafSessionError;
 pub use origin::{classify_call, CallMutability, OriginCallError, OriginRequest};
 pub use recovery::{
     pending_status_queries, reconcile_peer, route_status_reply, PendingStatusQueries,
-    ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoverySettlement,
-    RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
+    ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoveryPoisonLatch,
+    RecoverySettlement, RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
     EFFECT_STATUS_RATE_PER_SECOND,
 };
 #[cfg(feature = "daemon-host")]
