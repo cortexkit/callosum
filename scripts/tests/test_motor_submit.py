@@ -151,6 +151,9 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=gate), self.git("rev-parse", "HEAD"))
         run = self.calls()[0]
         self.assertEqual(pathlib.Path(run[run.index("--cwd") + 1]).resolve(), gate.resolve())
+        # The job runs the daemon e2e suites, which need the subconscious checkout.
+        self.assertEqual(pathlib.Path(run[run.index("--sibling") + 1]).resolve(),
+                         pathlib.Path(self.env["SUBCONSCIOUS_ROOT"]).resolve())
 
     def test_remote_gate_refuses_a_checkout_inside_the_repository(self):
         # The build server refuses a workspace nested in another one, and that

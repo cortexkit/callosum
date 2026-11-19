@@ -59,6 +59,12 @@ trap on_exit EXIT
 
 source scripts/lib/motor_submit.sh
 
+# The job runs the daemon e2e suites, which build ck-subc from the subconscious
+# checkout beside this repository. The build server copies only the job's
+# working directory, so that checkout must be sent along as a sibling.
+sibling="${SUBCONSCIOUS_ROOT:-$(dirname "$main_root")/subconscious}"
+sibling=$(cd "$sibling" && pwd -P) || die "could not find the subconscious checkout at $sibling; set SUBCONSCIOUS_ROOT"
+
 # One submission attempt. Only the job's stderr is captured, because that is
 # where ck prints the job id; the job's own output could contain the same text.
 # Running tee inside the pipeline means the capture is complete when the
@@ -68,6 +74,7 @@ gate_run_once() {
     rm -f "$tmp/secret"
     {
         ck motor run --vcpus 16 --timeout 5400 --secret-file "$tmp/secret" --cwd "$gate" \
+            --sibling "$sibling" \
             -- 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 scripts/local-gates.sh --e2e' \
             2>&1 1>&3 3>&- | tee "$tmp/stderr" >&2 3>&-
         status=${PIPESTATUS[0]}
