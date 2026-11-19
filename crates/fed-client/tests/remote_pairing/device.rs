@@ -1,0 +1,1200 @@
+use std::{num::NonZeroU64, time::SystemTime};
+
+use async_trait::async_trait;
+use cortexkit_fed_client::{
+    control::{relay_control_channel, RegistryMirror, RelayControlHandle},
+    remote_pairing::{
+        PairingDetails, PairingFailure, PairingHandle, PairingHooks, PairingReceipt, PairingRecord,
+        PairingStart, PairingStartError, PairingState, PairingStatus, PairingTarget, RemotePairing,
+        RemotePairingStore,
+    },
+    LeafDialConfig,
+};
+use fed_core::{
+    pairing::remote_pairing_trial,
+    rdv::{ClientMessage, DecimalString, PipeSide, ServerMessage},
+    remote_pair::{
+        self, Attestation, Binding, ByeCode, Class, ConfirmerName, Decision, Exchange, Frame, Hash,
+        Mode, Outcome, Purpose, Window,
+    },
+    session::send_standalone_frame_bounded,
+    transport::{initiate_remote_pairing, read_handshake_record},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    dial_ordinary::{accept_pipe, ordered_keys, ticket},
+    scripted_cloud::{send_server, CloudScript},
+    *,
+};
+
+impl RemotePairingStore for MemoryStore {
+    fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError> {
+        self.runtime.block_on(std::future::ready(()));
+        self.state.lock().unwrap().pairing = Some(PairingRecord::Pending(start));
+        Ok(())
+    }
+
+    fn pairing_record(&self) -> Result<Option<PairingRecord>, StoreError> {
+        self.runtime.block_on(std::future::ready(()));
+        Ok(self.state.lock().unwrap().pairing.clone())
+    }
+
+    fn replace_pairing(
+        &self,
+        expected: &PairingRecord,
+        next: Option<PairingRecord>,
+    ) -> Result<bool, StoreError> {
+        if matches!(next, Some(PairingRecord::Consumed(_))) {
+            if let Some(pause) = self.next_pair_consume_pause.lock().unwrap().take() {
+                pause.entered.send(()).unwrap();
+                self.runtime.block_on(pause.resume).unwrap();
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        let target = match expected {
+            PairingRecord::Pending(start) => start.target,
+            PairingRecord::Claimed(claim) | PairingRecord::Consumed(claim) => claim.start.target,
+            PairingRecord::Matched(receipt) => receipt.start.target,
+        };
+        if state.pairing.as_ref() != Some(expected)
+            || (next.is_some() && state.tombstones.contains(&target))
+        {
+            return Ok(false);
+        }
+        state.pairing = next;
+        Ok(true)
+    }
+
+    fn commit_pairing_grant(&self, receipt: &PairingReceipt) -> Result<bool, StoreError> {
+        if let Some(pause) = self.next_pair_commit_pause.lock().unwrap().take() {
+            pause.entered.send(()).unwrap();
+            self.runtime.block_on(pause.resume).unwrap();
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.pairing != Some(PairingRecord::Matched(*receipt))
+            || !receipt.is_unexpired()
+            || state.tombstones.contains(&receipt.start.target)
+        {
+            return Ok(false);
+        }
+        state.pins.insert(receipt.start.target);
+        state.pairing = None;
+        Ok(true)
+    }
+}
+
+type Prompt = (PairingDetails, oneshot::Sender<Decision>);
+
+struct Hooks {
+    prompt: mpsc::UnboundedSender<Prompt>,
+    attest: mpsc::UnboundedSender<Hash>,
+}
+
+#[async_trait]
+impl PairingHooks for Hooks {
+    async fn confirm(&self, details: PairingDetails) -> Decision {
+        let (decision, received) = oneshot::channel();
+        let _ = self.prompt.send((details, decision));
+        received.await.unwrap_or(Decision::Decline)
+    }
+
+    async fn attest(&self, hash: Hash) -> Option<Attestation> {
+        self.attest.send(hash).unwrap();
+        Some(Attestation::new([7; 32], vec![1, 2, 3]).unwrap())
+    }
+}
+
+struct Fixture {
+    leaf: DeviceKeypair,
+    peer: DeviceKeypair,
+    engine: Arc<Client>,
+    store: Arc<MemoryStore>,
+    hooks: Arc<Hooks>,
+    prompts: mpsc::UnboundedReceiver<Prompt>,
+    attestations: mpsc::UnboundedReceiver<Hash>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let (peer, leaf) = ordered_keys();
+        let store = MemoryStore::new();
+        let engine = Arc::new(Client::new(Arc::clone(&store)));
+        let (prompt, prompts) = mpsc::unbounded_channel();
+        let (attest, attestations) = mpsc::unbounded_channel();
+        Self {
+            leaf,
+            peer,
+            engine,
+            store,
+            hooks: Arc::new(Hooks { prompt, attest }),
+            prompts,
+            attestations,
+        }
+    }
+
+    fn client(&self, relay: Option<RelayControlHandle>) -> RemotePairing<MemoryStore> {
+        RemotePairing::new(
+            Arc::clone(&self.engine),
+            Arc::new(self.leaf.clone()),
+            relay.map(|relay| {
+                (
+                    relay,
+                    Arc::new(self.leaf.clone()) as Arc<dyn fed_core::identity::CloudSigner>,
+                )
+            }),
+            self.hooks.clone(),
+        )
+    }
+
+    fn target(&self, listener: Option<&TcpListener>) -> PairingTarget {
+        PairingTarget {
+            key: self.peer.public(),
+            name: "selected target".into(),
+            direct: listener
+                .map(|l| vec![l.local_addr().unwrap().to_string()])
+                .unwrap_or_default(),
+            relay: listener.is_none(),
+        }
+    }
+
+    fn pinned(&self) -> bool {
+        self.store.is_pinned(self.peer.public()).unwrap()
+    }
+
+    fn record(&self) -> Option<PairingRecord> {
+        self.store.state.lock().unwrap().pairing.clone()
+    }
+
+    async fn answer(&mut self, expected: remote_pair::Code, answer: Decision) {
+        let (details, decision) = guarded(self.prompts.recv()).await.unwrap();
+        assert_eq!(details.code, expected);
+        assert_eq!(details.target_fingerprint, self.peer.public().fingerprint());
+        assert_eq!(details.target_name, "selected target");
+        assert_eq!(details.confirmer_name, "Example \"C\" \\ café");
+        decision.send(answer).unwrap();
+    }
+}
+
+async fn guarded<T>(future: impl std::future::Future<Output = T>) -> T {
+    timeout(GUARD, future)
+        .await
+        .expect("scripted pairing stalled")
+}
+
+async fn listen() -> TcpListener {
+    TcpListener::bind("127.0.0.1:0").await.unwrap()
+}
+
+async fn terminal(handle: &PairingHandle) -> PairingState {
+    let mut states = handle.states();
+    let observed = guarded(states.wait_for(|state| {
+        matches!(
+            state,
+            PairingState::Granted | PairingState::NotGranted { .. } | PairingState::Cancelled
+        )
+    }))
+    .await
+    .unwrap()
+    .clone();
+    observed
+}
+
+fn denied(reason: PairingFailure) -> PairingState {
+    PairingState::NotGranted {
+        reason,
+        retry_after: None,
+    }
+}
+
+fn binding(class: Class) -> Binding {
+    Binding {
+        window: Window {
+            id: [12; 16],
+            generation: NonZeroU64::new(9_007_199_254_740_993).unwrap(),
+        },
+        class,
+        confirmer_key: *DeviceKeypair::generate().unwrap().public().as_bytes(),
+        confirmer_name: ConfirmerName::new("Example \"C\" \\ café".into()).unwrap(),
+    }
+}
+
+struct Target<S> {
+    stream: S,
+    noise: NoiseSession,
+}
+
+impl Target<TcpStream> {
+    async fn direct(listener: &TcpListener, fixture: &Fixture, purpose: Purpose) -> Self {
+        let (stream, _) = guarded(listener.accept()).await.unwrap();
+        Self::respond(
+            stream,
+            &fixture.peer,
+            fixture.leaf.public(),
+            purpose,
+            Mode::Direct,
+        )
+        .await
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Target<S> {
+    async fn respond(
+        mut stream: S,
+        key: &DeviceKeypair,
+        device: PublicKey,
+        purpose: Purpose,
+        mode: Mode,
+    ) -> Self {
+        let m1 = guarded(read_handshake_record::<96>(&mut stream))
+            .await
+            .unwrap();
+        let trial = remote_pairing_trial(&m1, Arc::new(key.clone()), purpose, mode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(trial.initiator_static, device);
+        let noise = guarded(trial.finish().unwrap().send_message2(&mut stream))
+            .await
+            .unwrap();
+        Self { stream, noise }
+    }
+
+    async fn send(&mut self, frame: Frame) {
+        self.send_bytes(&frame.encode()).await;
+    }
+
+    async fn send_bytes(&mut self, bytes: &[u8]) {
+        send_standalone_frame_bounded(
+            &mut self.stream,
+            &mut self.noise,
+            bytes,
+            Instant::now() + GUARD,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn read(&mut self) -> Frame {
+        let mut bytes = Vec::new();
+        guarded(self.noise.recv_chunk(&mut self.stream, &mut bytes))
+            .await
+            .unwrap();
+        Frame::decode(&bytes).unwrap()
+    }
+
+    async fn read_phone_attestation(&mut self) -> Frame {
+        let mut bytes = Vec::new();
+        guarded(self.noise.recv_chunk(&mut self.stream, &mut bytes))
+            .await
+            .unwrap();
+        let mut decoder = remote_pair::Decoder::new();
+        decoder.open_attestation_slot(Class::Phone).unwrap();
+        let (used, Some(remote_pair::ReceivedFrame::Frame(frame))) = decoder.feed(&bytes).unwrap()
+        else {
+            panic!("expected a complete attestation frame")
+        };
+        assert_eq!(used, bytes.len());
+        frame
+    }
+
+    async fn expect_no_frame_yet(&mut self) {
+        let mut bytes = Vec::new();
+        assert!(
+            timeout(ABSENCE, self.noise.recv_chunk(&mut self.stream, &mut bytes))
+                .await
+                .is_err()
+        );
+        assert!(bytes.is_empty());
+    }
+
+    async fn expect_closed(&mut self) {
+        let mut bytes = Vec::new();
+        assert!(guarded(self.noise.recv_chunk(&mut self.stream, &mut bytes))
+            .await
+            .is_err());
+        assert!(bytes.is_empty());
+    }
+
+    async fn start_exchange(&mut self, class: Class) -> (Binding, Hash, Hash) {
+        let binding = binding(class);
+        self.expect_no_frame_yet().await;
+        self.send(Frame::Window(binding.clone())).await;
+        let Frame::Commit(commit) = self.read().await else {
+            panic!("expected D commitment")
+        };
+        let nonce_r = [24; 32];
+        self.send(Frame::Nonce(nonce_r)).await;
+        (binding, commit, nonce_r)
+    }
+
+    async fn finish_exchange(
+        &mut self,
+        fixture: &Fixture,
+        mode: Mode,
+        inputs: (Binding, Hash, Hash),
+    ) -> remote_pair::Attempt {
+        let Frame::Reveal(nonce_i) = self.read().await else {
+            panic!("expected D reveal")
+        };
+        let (binding, commit, nonce_r) = inputs;
+        let device = fixture.leaf.public();
+        let peer = fixture.peer.public();
+        let handshake_hash = self.noise.handshake_hash();
+        let exchange = Exchange {
+            binding: &binding,
+            device_key: device.as_bytes(),
+            target_key: peer.as_bytes(),
+            mode,
+            handshake_hash: &handshake_hash,
+        };
+        assert!(exchange.verify_reveal(&commit, &nonce_r, &nonce_i));
+        remote_pair::Attempt {
+            window: binding.window,
+            transcript_hash: exchange.transcript_hash(&commit, &nonce_r, &nonce_i),
+        }
+    }
+}
+
+#[tokio::test]
+async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
+    let mut fixture = Fixture::new();
+    let listener = listen().await;
+    let target = fixture.target(Some(&listener));
+    let ordinary = LeafDialConfig {
+        identity: Arc::new(fixture.leaf.clone()),
+        device_name: "leaf".into(),
+        peer: target.key,
+        direct: target.direct.clone(),
+        relay: None,
+    };
+    assert!(matches!(
+        fixture.engine.dial_leaf(&ordinary).await,
+        Err(LeafSessionError::NotAdmitted)
+    ));
+    assert!(timeout(ABSENCE, listener.accept()).await.is_err());
+
+    let client = fixture.client(None);
+    let handle = client.start(target, Class::App).await.unwrap();
+    let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
+    let (consuming, consume) = MemoryStore::pause_commit(&fixture.store.next_pair_consume_pause);
+    let inputs = peer.start_exchange(Class::App).await;
+    guarded(consuming).await.unwrap();
+    assert!(matches!(fixture.record(), Some(PairingRecord::Claimed(_))));
+    peer.expect_no_frame_yet().await;
+    consume.send(()).unwrap();
+    let attempt = peer.finish_exchange(&fixture, Mode::Direct, inputs).await;
+    assert!(matches!(fixture.record(), Some(PairingRecord::Consumed(_))));
+    fixture
+        .answer(
+            remote_pair::code(&attempt.transcript_hash),
+            Decision::Confirm,
+        )
+        .await;
+    assert_eq!(
+        peer.read().await,
+        Frame::Match(true),
+        "app may not send its configured proof"
+    );
+    assert!(fixture.attestations.try_recv().is_err());
+    assert!(
+        matches!(fixture.record(), Some(PairingRecord::Matched(receipt)) if receipt.attempt == attempt)
+    );
+    assert!(!fixture.pinned());
+    let (committing, commit) = MemoryStore::pause_commit(&fixture.store.next_pair_commit_pause);
+    peer.send(Frame::Result(Outcome::Granted {
+        target_key: *fixture.peer.public().as_bytes(),
+    }))
+    .await;
+    guarded(committing).await.unwrap();
+    assert!(!fixture.pinned());
+    assert_eq!(*handle.states().borrow(), PairingState::AwaitingGrant);
+    assert!(timeout(ABSENCE, fixture.engine.shutdown()).await.is_err());
+    commit.send(()).unwrap();
+    assert_eq!(terminal(&handle).await, PairingState::Granted);
+    fixture.engine.shutdown().await;
+    assert!(fixture.pinned());
+    assert!(fixture.record().is_none());
+}
+
+#[tokio::test]
+async fn d_role_class_mismatch_is_consumed_before_bye() {
+    let mut fixture = Fixture::new();
+    let listener = listen().await;
+    let client = fixture.client(None);
+    let handle = client
+        .start(fixture.target(Some(&listener)), Class::App)
+        .await
+        .unwrap();
+    let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
+    let (consuming, consume) = MemoryStore::pause_commit(&fixture.store.next_pair_consume_pause);
+    peer.send(Frame::Window(binding(Class::Phone))).await;
+    guarded(consuming).await.unwrap();
+    assert!(matches!(fixture.record(), Some(PairingRecord::Pending(_))));
+    peer.expect_no_frame_yet().await;
+    consume.send(()).unwrap();
+    assert_eq!(peer.read().await, Frame::Bye(ByeCode::ClassNotAllowed));
+    assert_eq!(
+        terminal(&handle).await,
+        denied(PairingFailure::ClassNotAllowed)
+    );
+    assert!(matches!(fixture.record(), Some(PairingRecord::Consumed(_))));
+    assert!(fixture.prompts.try_recv().is_err());
+    assert!(!fixture.pinned());
+}
+
+#[tokio::test]
+async fn d_role_target_relay_consumes_before_nonce_and_calls_phone_attestation_once() {
+    let mut fixture = Fixture::new();
+    let pipe = listen().await;
+    let (control, _held) = relay_control_channel();
+    let client = fixture.client(Some(control));
+    let handle = client
+        .start(fixture.target(None), Class::Phone)
+        .await
+        .unwrap();
+    let route = client
+        .route_relay(ticket(&pipe, fixture.peer.public()))
+        .unwrap();
+    let mut stream = guarded(accept_pipe(&pipe)).await;
+    let noise = guarded(initiate_remote_pairing(
+        &mut stream,
+        Arc::new(fixture.peer.clone()),
+        fixture.leaf.public(),
+        Purpose::Pair,
+        Mode::TargetRelay,
+    ))
+    .await
+    .unwrap();
+    let mut peer = Target { stream, noise };
+    let binding = binding(Class::Phone);
+    peer.send(Frame::Window(binding.clone())).await;
+    peer.expect_no_frame_yet().await;
+    assert!(matches!(fixture.record(), Some(PairingRecord::Pending(_))));
+    let nonce_i = [42; 32];
+    let d = fixture.leaf.public();
+    let t = fixture.peer.public();
+    let handshake_hash = peer.noise.handshake_hash();
+    let exchange = Exchange {
+        binding: &binding,
+        device_key: d.as_bytes(),
+        target_key: t.as_bytes(),
+        mode: Mode::TargetRelay,
+        handshake_hash: &handshake_hash,
+    };
+    let commit = exchange.commitment(&nonce_i);
+    let (consuming, consume) = MemoryStore::pause_commit(&fixture.store.next_pair_consume_pause);
+    peer.send(Frame::Commit(commit)).await;
+    guarded(consuming).await.unwrap();
+    peer.expect_no_frame_yet().await;
+    let no_pipe = listen().await;
+    let retry = client.route_relay(ticket(&no_pipe, t)).unwrap();
+    assert!(!guarded(retry).await.unwrap().unwrap());
+    assert!(timeout(ABSENCE, no_pipe.accept()).await.is_err());
+    consume.send(()).unwrap();
+    let Frame::Nonce(nonce_r) = peer.read().await else {
+        panic!("expected D nonce")
+    };
+    assert!(matches!(fixture.record(), Some(PairingRecord::Consumed(_))));
+    peer.send(Frame::Reveal(nonce_i)).await;
+    assert_eq!(
+        guarded(fixture.attestations.recv()).await.unwrap(),
+        remote_pair::attestation_client_data_hash(&handshake_hash)
+    );
+    assert_eq!(
+        peer.read_phone_attestation().await,
+        Frame::Attestation(Attestation::new([7; 32], vec![1, 2, 3]).unwrap())
+    );
+    fixture
+        .answer(
+            remote_pair::code(&exchange.transcript_hash(&commit, &nonce_r, &nonce_i)),
+            Decision::Confirm,
+        )
+        .await;
+    assert_eq!(peer.read().await, Frame::Match(true));
+    peer.send(Frame::Result(Outcome::Granted {
+        target_key: *t.as_bytes(),
+    }))
+    .await;
+    assert_eq!(terminal(&handle).await, PairingState::Granted);
+    assert!(guarded(route).await.unwrap().unwrap());
+    assert!(fixture.pinned());
+    assert!(fixture.attestations.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn d_role_side_b_hold_without_commit_excludes_second_message2_then_releases() {
+    let fixture = Fixture::new();
+    let (control, _held) = relay_control_channel();
+    let client = fixture.client(Some(control));
+    let handle = client
+        .start(fixture.target(None), Class::App)
+        .await
+        .unwrap();
+    let first_pipe = listen().await;
+    let first = client
+        .route_relay(ticket(&first_pipe, fixture.peer.public()))
+        .unwrap();
+    let mut stream = guarded(accept_pipe(&first_pipe)).await;
+    let noise = guarded(initiate_remote_pairing(
+        &mut stream,
+        Arc::new(fixture.peer.clone()),
+        fixture.leaf.public(),
+        Purpose::Pair,
+        Mode::TargetRelay,
+    ))
+    .await
+    .unwrap();
+    let mut held = Target { stream, noise };
+    held.send(Frame::Window(binding(Class::App))).await;
+    held.expect_no_frame_yet().await;
+
+    let second_pipe = listen().await;
+    let second = client
+        .route_relay(ticket(&second_pipe, fixture.peer.public()))
+        .unwrap();
+    let mut stream = guarded(accept_pipe(&second_pipe)).await;
+    assert!(guarded(initiate_remote_pairing(
+        &mut stream,
+        Arc::new(fixture.peer.clone()),
+        fixture.leaf.public(),
+        Purpose::Pair,
+        Mode::TargetRelay
+    ))
+    .await
+    .is_err());
+    assert!(!guarded(second).await.unwrap().unwrap());
+    assert_eq!(
+        fixture.record(),
+        Some(PairingRecord::Pending(handle.attempt_ref()))
+    );
+
+    // Closing before the authenticated commit does not claim the device's start.
+    drop(held);
+    assert!(guarded(first).await.unwrap().unwrap());
+    let next_pipe = listen().await;
+    let next = client
+        .route_relay(ticket(&next_pipe, fixture.peer.public()))
+        .unwrap();
+    let mut stream = guarded(accept_pipe(&next_pipe)).await;
+    let noise = guarded(initiate_remote_pairing(
+        &mut stream,
+        Arc::new(fixture.peer.clone()),
+        fixture.leaf.public(),
+        Purpose::Pair,
+        Mode::TargetRelay,
+    ))
+    .await
+    .unwrap();
+    let mut peer = Target { stream, noise };
+    peer.send(Frame::Window(binding(Class::Phone))).await;
+    assert_eq!(peer.read().await, Frame::Bye(ByeCode::ClassNotAllowed));
+    assert_eq!(
+        terminal(&handle).await,
+        denied(PairingFailure::ClassNotAllowed)
+    );
+    assert!(guarded(next).await.unwrap().unwrap());
+    assert!(!fixture.pinned());
+}
+
+#[tokio::test]
+async fn d_role_replacement_never_redeems_a_grant_for_persisted_pending_start() {
+    let fixture = Fixture::new();
+    let (control, _held) = relay_control_channel();
+    let client = fixture.client(Some(control));
+    let old = client
+        .start(fixture.target(None), Class::App)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.record(),
+        Some(PairingRecord::Pending(old.attempt_ref()))
+    );
+    fixture.engine.shutdown().await;
+    assert_eq!(terminal(&old).await, PairingState::Cancelled);
+    assert!(matches!(fixture.record(), Some(PairingRecord::Pending(_))));
+    let next = RemotePairing::new(
+        Arc::new(Client::new(Arc::clone(&fixture.store))),
+        Arc::new(fixture.leaf.clone()),
+        Some((relay_control_channel().0, Arc::new(fixture.leaf.clone()))),
+        fixture.hooks.clone(),
+    );
+    let listener = listen().await;
+    let route = next
+        .route_relay(ticket(&listener, fixture.peer.public()))
+        .unwrap();
+    assert!(!guarded(route).await.unwrap().unwrap());
+    assert!(next.receipt().await.unwrap().is_none());
+    assert_eq!(
+        next.status(&fixture.target(Some(&listener)), old.attempt_ref())
+            .await,
+        PairingStatus::Unknown
+    );
+    assert!(timeout(ABSENCE, listener.accept()).await.is_err());
+}
+
+#[tokio::test]
+async fn d_role_busy_decline_and_cancel_do_not_publish_a_pin() {
+    for cancelled in [false, true] {
+        let mut fixture = Fixture::new();
+        let listener = listen().await;
+        let client = fixture.client(None);
+        let target = fixture.target(Some(&listener));
+        let handle = client.start(target.clone(), Class::App).await.unwrap();
+        let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
+        let inputs = peer.start_exchange(Class::App).await;
+        peer.finish_exchange(&fixture, Mode::Direct, inputs).await;
+        let (_, decision) = guarded(fixture.prompts.recv()).await.unwrap();
+        assert!(matches!(
+            client.start(target, Class::Phone).await,
+            Err(PairingStartError::Busy)
+        ));
+        if cancelled {
+            handle.cancel();
+            peer.expect_closed().await;
+            assert_eq!(terminal(&handle).await, PairingState::Cancelled);
+            assert!(decision.send(Decision::Confirm).is_err());
+        } else {
+            drop(decision);
+            assert_eq!(peer.read().await, Frame::Match(false));
+            assert_eq!(terminal(&handle).await, denied(PairingFailure::Declined));
+        }
+        assert!(!fixture.pinned());
+        assert!(client.receipt().await.unwrap().is_none());
+    }
+}
+
+async fn lose_final_frame(
+    fixture: &mut Fixture,
+    client: &RemotePairing<MemoryStore>,
+    listener: &TcpListener,
+) -> PairingReceipt {
+    let handle = client
+        .start(fixture.target(Some(listener)), Class::App)
+        .await
+        .unwrap();
+    let mut peer = Target::direct(listener, fixture, Purpose::Pair).await;
+    let inputs = peer.start_exchange(Class::App).await;
+    let attempt = peer.finish_exchange(fixture, Mode::Direct, inputs).await;
+    fixture
+        .answer(
+            remote_pair::code(&attempt.transcript_hash),
+            Decision::Confirm,
+        )
+        .await;
+    assert_eq!(peer.read().await, Frame::Match(true));
+    drop(peer);
+    assert_eq!(terminal(&handle).await, denied(PairingFailure::Transport));
+    let receipt = client.receipt().await.unwrap().unwrap();
+    assert_eq!(receipt.start, handle.attempt_ref());
+    assert_eq!(receipt.attempt, attempt);
+    assert!(!fixture.pinned());
+    receipt
+}
+
+#[tokio::test]
+async fn d_role_status_after_lost_result_recovers_receipt_across_handover() {
+    let mut fixture = Fixture::new();
+    let listener = listen().await;
+    let old = fixture.client(None);
+    let receipt = lose_final_frame(&mut fixture, &old, &listener).await;
+    fixture.engine.shutdown().await;
+    fixture.engine = Arc::new(Client::new(Arc::clone(&fixture.store)));
+    let client = fixture.client(None);
+    let target = fixture.target(Some(&listener));
+    let server = async {
+        let mut peer = Target::direct(&listener, &fixture, Purpose::Status).await;
+        assert_eq!(peer.read().await, Frame::Status(receipt.attempt));
+        peer.send(Frame::Result(Outcome::Granted {
+            target_key: *fixture.peer.public().as_bytes(),
+        }))
+        .await;
+    };
+    let (answer, ()) =
+        guarded(async { tokio::join!(client.status(&target, receipt.start), server) }).await;
+    assert_eq!(answer, PairingStatus::Granted);
+    assert!(fixture.pinned());
+    assert!(client.receipt().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn d_role_status_grant_cannot_pin_after_a_new_start() {
+    let mut fixture = Fixture::new();
+    let listener = listen().await;
+    let client = fixture.client(None);
+    let receipt = lose_final_frame(&mut fixture, &client, &listener).await;
+    let target = fixture.target(Some(&listener));
+    let server = async {
+        let mut peer = Target::direct(&listener, &fixture, Purpose::Status).await;
+        assert_eq!(peer.read().await, Frame::Status(receipt.attempt));
+        let next = client
+            .start(fixture.target(None), Class::App)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.record(),
+            Some(PairingRecord::Pending(next.attempt_ref()))
+        );
+        peer.send(Frame::Result(Outcome::Granted {
+            target_key: *fixture.peer.public().as_bytes(),
+        }))
+        .await;
+        next
+    };
+    let (answer, next) =
+        guarded(async { tokio::join!(client.status(&target, receipt.start), server) }).await;
+    assert_eq!(answer, PairingStatus::Unknown);
+    assert!(!fixture.pinned());
+    assert_eq!(
+        fixture.record(),
+        Some(PairingRecord::Pending(next.attempt_ref()))
+    );
+    drop(next);
+}
+
+fn saved_receipt(fixture: &Fixture) -> PairingReceipt {
+    PairingReceipt {
+        start: PairingStart {
+            id: [13; 32],
+            target: fixture.peer.public(),
+            class: Class::App,
+        },
+        attempt: remote_pair::Attempt {
+            window: binding(Class::App).window,
+            transcript_hash: [14; 32],
+        },
+        matched_at: SystemTime::now(),
+    }
+}
+
+#[tokio::test]
+async fn d_role_status_admission_refuses_tombstone_lookup_failure_expiry_and_no_local_match() {
+    for case in [
+        "tombstone",
+        "read_error",
+        "expired",
+        "unmatched",
+        "other_key",
+    ] {
+        let fixture = Fixture::new();
+        let client = fixture.client(None);
+        let mut receipt = saved_receipt(&fixture);
+        {
+            let mut store = fixture.store.state.lock().unwrap();
+            match case {
+                "tombstone" => {
+                    store.tombstones.insert(fixture.peer.public());
+                }
+                "read_error" => store.tombstone_lookup_failed = true,
+                "expired" => {
+                    receipt.matched_at -= Duration::from_secs(remote_pair::RECEIPT_LIFETIME_S)
+                }
+                _ => {}
+            }
+            store.pairing = Some(if case == "unmatched" {
+                PairingRecord::Pending(receipt.start)
+            } else {
+                PairingRecord::Matched(receipt)
+            });
+        }
+        let listener = listen().await;
+        let mut target = fixture.target(Some(&listener));
+        if case == "other_key" {
+            target.key = DeviceKeypair::generate().unwrap().public();
+        }
+        assert_eq!(
+            client.status(&target, receipt.start).await,
+            PairingStatus::Unknown,
+            "{case}"
+        );
+        assert!(timeout(ABSENCE, listener.accept()).await.is_err(), "{case}");
+        assert!(!fixture.pinned(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn d_role_status_rejects_wrong_key_and_extra_frame_but_clears_non_grant() {
+    for case in [
+        "wrong_key",
+        "extra_frame",
+        "not_granted",
+        "no_status_responder",
+    ] {
+        let fixture = Fixture::new();
+        let client = fixture.client(None);
+        let receipt = saved_receipt(&fixture);
+        fixture.store.state.lock().unwrap().pairing = Some(PairingRecord::Matched(receipt));
+        let listener = listen().await;
+        let target = fixture.target(Some(&listener));
+        let server = async {
+            if case == "no_status_responder" {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_handshake_record::<96>(&mut stream).await.unwrap();
+                return;
+            }
+            let mut peer = Target::direct(&listener, &fixture, Purpose::Status).await;
+            assert_eq!(peer.read().await, Frame::Status(receipt.attempt));
+            let key = *fixture.peer.public().as_bytes();
+            match case {
+                "wrong_key" => {
+                    peer.send(Frame::Result(Outcome::Granted {
+                        target_key: *fixture.leaf.public().as_bytes(),
+                    }))
+                    .await
+                }
+                "extra_frame" => {
+                    peer.send(Frame::Result(Outcome::Granted { target_key: key }))
+                        .await;
+                    peer.send(Frame::Bye(ByeCode::Failed)).await;
+                }
+                "not_granted" => peer.send(Frame::Result(Outcome::NotGranted)).await,
+                _ => unreachable!(),
+            }
+        };
+        let (result, ()) =
+            guarded(async { tokio::join!(client.status(&target, receipt.start), server) }).await;
+        let expected = if case == "not_granted" {
+            PairingStatus::NotGranted
+        } else {
+            PairingStatus::Unknown
+        };
+        assert_eq!(result, expected, "{case}");
+        assert_eq!(
+            client.receipt().await.unwrap().is_none(),
+            case == "not_granted",
+            "{case}"
+        );
+        assert!(!fixture.pinned(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn d_role_does_not_commit_before_binding_or_accept_early_or_wrong_key_grants() {
+    for case in [
+        "first_frame",
+        "early_grant",
+        "wrong_key",
+        "non_grant",
+        "bye",
+        "confirmer_rotation",
+        "removed_target",
+    ] {
+        let mut fixture = Fixture::new();
+        let listener = listen().await;
+        let client = fixture.client(None);
+        let handle = client
+            .start(fixture.target(Some(&listener)), Class::App)
+            .await
+            .unwrap();
+        let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
+        let valid_grant = Frame::Result(Outcome::Granted {
+            target_key: *fixture.peer.public().as_bytes(),
+        });
+        if case == "first_frame" {
+            peer.expect_no_frame_yet().await;
+            peer.send(valid_grant).await;
+            peer.expect_closed().await;
+            assert_eq!(terminal(&handle).await, denied(PairingFailure::Protocol));
+            assert!(matches!(fixture.record(), Some(PairingRecord::Pending(_))));
+            continue;
+        }
+        let inputs = peer.start_exchange(Class::App).await;
+        let attempt = peer.finish_exchange(&fixture, Mode::Direct, inputs).await;
+        if matches!(case, "early_grant" | "confirmer_rotation") {
+            let (_, answer) = guarded(fixture.prompts.recv()).await.unwrap();
+            if case == "early_grant" {
+                peer.send(valid_grant).await;
+            } else {
+                peer.send(Frame::Result(Outcome::NotGranted)).await;
+            }
+            peer.expect_closed().await;
+            assert!(answer.send(Decision::Confirm).is_err());
+            let expected = if case == "early_grant" {
+                PairingFailure::Protocol
+            } else {
+                PairingFailure::PeerRefused
+            };
+            assert_eq!(terminal(&handle).await, denied(expected));
+            assert!(client.receipt().await.unwrap().is_none());
+        } else {
+            fixture
+                .answer(
+                    remote_pair::code(&attempt.transcript_hash),
+                    Decision::Confirm,
+                )
+                .await;
+            assert_eq!(peer.read().await, Frame::Match(true));
+            let (frame, reason) = match case {
+                "wrong_key" => (
+                    Frame::Result(Outcome::Granted {
+                        target_key: *fixture.leaf.public().as_bytes(),
+                    }),
+                    PairingFailure::WrongTarget,
+                ),
+                "non_grant" => (
+                    Frame::Result(Outcome::NotGranted),
+                    PairingFailure::PeerRefused,
+                ),
+                "bye" => (Frame::Bye(ByeCode::Declined), PairingFailure::Declined),
+                "removed_target" => {
+                    fixture
+                        .store
+                        .state
+                        .lock()
+                        .unwrap()
+                        .tombstones
+                        .insert(fixture.peer.public());
+                    (valid_grant, PairingFailure::NotAdmitted)
+                }
+                _ => unreachable!(),
+            };
+            peer.send(frame).await;
+            assert_eq!(terminal(&handle).await, denied(reason));
+            assert_eq!(
+                client.receipt().await.unwrap().is_none(),
+                matches!(case, "bye" | "non_grant")
+            );
+        }
+        assert!(!fixture.pinned(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn d_role_direct_authentication_drops_a_provisional_side_b_leg() {
+    let mut fixture = Fixture::new();
+    let listener = listen().await;
+    let pipe = listen().await;
+    let (control, _held) = relay_control_channel();
+    let client = fixture.client(Some(control));
+    let handle = client
+        .start(fixture.target(Some(&listener)), Class::App)
+        .await
+        .unwrap();
+    let route = client
+        .route_relay(ticket(&pipe, fixture.peer.public()))
+        .unwrap();
+    let mut stream = guarded(accept_pipe(&pipe)).await;
+    let noise = guarded(initiate_remote_pairing(
+        &mut stream,
+        Arc::new(fixture.peer.clone()),
+        fixture.leaf.public(),
+        Purpose::Pair,
+        Mode::TargetRelay,
+    ))
+    .await
+    .unwrap();
+    let mut relayed = Target { stream, noise };
+    relayed.send(Frame::Window(binding(Class::App))).await;
+    relayed.expect_no_frame_yet().await;
+    let mut direct = Target::direct(&listener, &fixture, Purpose::Pair).await;
+    relayed.expect_closed().await;
+    let inputs = direct.start_exchange(Class::App).await;
+    let attempt = direct.finish_exchange(&fixture, Mode::Direct, inputs).await;
+    fixture
+        .answer(
+            remote_pair::code(&attempt.transcript_hash),
+            Decision::Confirm,
+        )
+        .await;
+    assert_eq!(direct.read().await, Frame::Match(true));
+    direct.send(Frame::Result(Outcome::NotGranted)).await;
+    assert_eq!(terminal(&handle).await, denied(PairingFailure::PeerRefused));
+    assert!(guarded(route).await.unwrap().unwrap());
+    assert!(!fixture.pinned());
+}
+
+#[tokio::test]
+async fn d_role_rejects_published_invalid_frames_before_any_disclosure() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/remote-pairing-v1/cases.json"
+    ))
+    .unwrap();
+    for case in vectors["rejected"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let fixture = Fixture::new();
+        let listener = listen().await;
+        let client = fixture.client(None);
+        let handle = client
+            .start(fixture.target(Some(&listener)), Class::Phone)
+            .await
+            .unwrap();
+        let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
+        if name == "machine_id" {
+            peer.send(Frame::Window(binding(Class::Phone))).await;
+            assert!(matches!(peer.read().await, Frame::Commit(_)));
+        }
+        peer.send_bytes(&hex::decode(case["frame_hex"].as_str().unwrap()).unwrap())
+            .await;
+        if name == "truncated" {
+            peer.stream.shutdown().await.unwrap();
+        }
+        peer.expect_closed().await;
+        assert_eq!(
+            terminal(&handle).await,
+            denied(PairingFailure::Protocol),
+            "{name}"
+        );
+        assert!(!fixture.pinned(), "{name}");
+        if name == "machine_id" {
+            assert!(matches!(fixture.record(), Some(PairingRecord::Claimed(_))));
+        } else {
+            assert!(
+                matches!(fixture.record(), Some(PairingRecord::Pending(_))),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn d_role_lower_key_relay_uses_mode_01_for_ceremony_and_status() {
+    for status in [false, true] {
+        let mut fixture = Fixture::new();
+        std::mem::swap(&mut fixture.leaf, &mut fixture.peer);
+        let (control, mut requests) = relay_control_channel();
+        let pairing = fixture.client(Some(control));
+        let target = fixture.target(None);
+        let pipe = listen().await;
+        let mut cloud = CloudScript::new().await;
+        cloud.identity = fixture.leaf.clone();
+        cloud.peer = fixture.peer.clone();
+        cloud.config.relay_base_url = format!("ws://{}", pipe.local_addr().unwrap());
+        cloud.config.allow_insecure_relay = true;
+        let mirror = RegistryMirror::new(Arc::clone(&fixture.store));
+        let stop = CancellationToken::new();
+        let control_finished = tokio::sync::Notify::new();
+        let control_client = cloud.client(&mirror, &stop);
+        let receipt = saved_receipt(&fixture);
+        if status {
+            fixture.store.state.lock().unwrap().pairing = Some(PairingRecord::Matched(receipt));
+        }
+        let (ack, ready) = oneshot::channel();
+        let server = async {
+            let mut ws = cloud.accept_hello().await;
+            send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+            ack.send(()).unwrap();
+            let open = ws.next().await.unwrap().unwrap();
+            let ClientMessage::RelayOpen(open) =
+                serde_json::from_str(open.to_text().unwrap()).unwrap()
+            else {
+                panic!("expected relay_open")
+            };
+            assert_eq!(open.to, target.key.to_hex());
+            let mut grant = ticket(&pipe, target.key).grant;
+            grant.side = PipeSide::A;
+            grant.of_seq = Some(open.seq.to_string());
+            grant.server_seq = DecimalString::from(2_u64);
+            send_server(&mut ws, ServerMessage::RelayGrant(grant)).await;
+            control_finished.notified().await;
+        };
+        let mut prompts = std::mem::replace(&mut fixture.prompts, mpsc::unbounded_channel().1);
+        let peer_side = async {
+            let carrier = guarded(accept_pipe(&pipe)).await;
+            let purpose = if status {
+                Purpose::Status
+            } else {
+                Purpose::Pair
+            };
+            let mut peer = Target::respond(
+                carrier,
+                &fixture.peer,
+                fixture.leaf.public(),
+                purpose,
+                Mode::DeviceRelay,
+            )
+            .await;
+            if status {
+                assert_eq!(peer.read().await, Frame::Status(receipt.attempt));
+            } else {
+                let inputs = peer.start_exchange(Class::App).await;
+                let attempt = peer
+                    .finish_exchange(&fixture, Mode::DeviceRelay, inputs)
+                    .await;
+                let (shown, confirm) = guarded(prompts.recv()).await.unwrap();
+                assert_eq!(shown.code, remote_pair::code(&attempt.transcript_hash));
+                confirm.send(Decision::Confirm).unwrap();
+                assert_eq!(peer.read().await, Frame::Match(true));
+            }
+            peer.send(Frame::Result(Outcome::Granted {
+                target_key: *target.key.as_bytes(),
+            }))
+            .await;
+            peer.stream.shutdown().await.unwrap();
+        };
+        let device = async {
+            ready.await.unwrap();
+            if status {
+                assert_eq!(
+                    pairing.status(&target, receipt.start).await,
+                    PairingStatus::Granted
+                );
+            } else {
+                let attempt = pairing.start(target.clone(), Class::App).await.unwrap();
+                assert_eq!(terminal(&attempt).await, PairingState::Granted);
+            }
+            assert!(fixture.pinned());
+            stop.cancel();
+        };
+        let control_task = async {
+            let result = control_client.run_once(&mut requests, None).await;
+            control_finished.notify_one();
+            result
+        };
+        let (control_result, (), (), ()) =
+            guarded(async { tokio::join!(control_task, server, peer_side, device) }).await;
+        assert!(control_result.is_ok(), "{control_result:?}");
+    }
+}
+
+#[tokio::test]
+async fn d_role_cancelled_ceremony_redeems_no_delayed_outbound_grant() {
+    let mut fixture = Fixture::new();
+    std::mem::swap(&mut fixture.leaf, &mut fixture.peer);
+    let pipe = listen().await;
+    let (control, mut requests) = relay_control_channel();
+    let pairing = fixture.client(Some(control));
+    let mut cloud = CloudScript::new().await;
+    cloud.identity = fixture.leaf.clone();
+    cloud.peer = fixture.peer.clone();
+    cloud.config.relay_base_url = format!("ws://{}", pipe.local_addr().unwrap());
+    cloud.config.allow_insecure_relay = true;
+    let mirror = RegistryMirror::new(Arc::clone(&fixture.store));
+    let stop = CancellationToken::new();
+    let control_finished = tokio::sync::Notify::new();
+    let control_client = cloud.client(&mirror, &stop);
+    let server = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        let attempt = pairing
+            .start(fixture.target(None), Class::App)
+            .await
+            .unwrap();
+        let open = ws.next().await.unwrap().unwrap();
+        let ClientMessage::RelayOpen(open) = serde_json::from_str(open.to_text().unwrap()).unwrap()
+        else {
+            panic!("expected relay_open")
+        };
+        attempt.cancel();
+        assert_eq!(terminal(&attempt).await, PairingState::Cancelled);
+        let mut grant = ticket(&pipe, fixture.peer.public()).grant;
+        grant.side = PipeSide::A;
+        grant.of_seq = Some(open.seq.to_string());
+        grant.server_seq = DecimalString::from(2_u64);
+        send_server(&mut ws, ServerMessage::RelayGrant(grant)).await;
+        assert!(timeout(ABSENCE, pipe.accept()).await.is_err());
+        stop.cancel();
+        control_finished.notified().await;
+    };
+    let control_task = async {
+        let result = control_client.run_once(&mut requests, None).await;
+        control_finished.notify_one();
+        result
+    };
+    let (control_result, ()) = guarded(async { tokio::join!(control_task, server) }).await;
+    assert!(control_result.is_ok(), "{control_result:?}");
+    assert!(!fixture.pinned());
+}

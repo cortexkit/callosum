@@ -1,5 +1,6 @@
 use super::*;
 use fed_core::rdv::RelayGrant;
+use std::{future::Future, pin::Pin};
 use tokio::sync::{mpsc, oneshot};
 
 /// Local receipt evidence carried from the control socket to the dial worker.
@@ -143,15 +144,22 @@ pub struct RelayOpenRequest {
     pub response: oneshot::Sender<Result<RelayGrantTicket, RelayControlError>>,
 }
 
+type RelayAdmission = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+pub(super) struct QueuedRelayOpen {
+    pub(super) request: RelayOpenRequest,
+    pub(super) admission: Option<RelayAdmission>,
+}
+
 #[derive(Clone)]
 /// Sends relay-open requests to the running control engine.
 pub struct RelayControlHandle {
-    tx: mpsc::Sender<RelayOpenRequest>,
+    tx: mpsc::Sender<QueuedRelayOpen>,
 }
 
 /// Relay-open input consumed by a single control engine.
 pub struct RelayControlReceiver {
-    rx: mpsc::Receiver<RelayOpenRequest>,
+    rx: mpsc::Receiver<QueuedRelayOpen>,
 }
 
 /// Make a bounded channel for relay-open requests.
@@ -166,9 +174,28 @@ impl RelayControlHandle {
         &self,
         peer: PublicKey,
     ) -> Result<RelayGrantTicket, RelayControlError> {
+        self.request(peer, None).await
+    }
+
+    pub(crate) async fn request_checked_grant(
+        &self,
+        peer: PublicKey,
+        admission: impl Future<Output = bool> + Send + 'static,
+    ) -> Result<RelayGrantTicket, RelayControlError> {
+        self.request(peer, Some(Box::pin(admission))).await
+    }
+
+    async fn request(
+        &self,
+        peer: PublicKey,
+        admission: Option<RelayAdmission>,
+    ) -> Result<RelayGrantTicket, RelayControlError> {
         let (response, receive) = oneshot::channel();
         self.tx
-            .send(RelayOpenRequest { peer, response })
+            .send(QueuedRelayOpen {
+                request: RelayOpenRequest { peer, response },
+                admission,
+            })
             .await
             .map_err(|_| RelayControlError::Unavailable)?;
         receive.await.map_err(|_| RelayControlError::Disconnected)?
@@ -176,14 +203,14 @@ impl RelayControlHandle {
 }
 
 impl RelayControlReceiver {
-    pub(super) async fn recv_request(&mut self) -> Option<RelayOpenRequest> {
+    pub(super) async fn recv_request(&mut self) -> Option<QueuedRelayOpen> {
         self.rx.recv().await
     }
 
     #[cfg(feature = "test-probes")]
     #[doc(hidden)]
     pub async fn recv(&mut self) -> Option<RelayOpenRequest> {
-        self.recv_request().await
+        self.recv_request().await.map(|queued| queued.request)
     }
 }
 pub type PendingRelay = (

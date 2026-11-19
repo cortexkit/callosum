@@ -12,6 +12,7 @@ mod leaf_session;
 mod origin;
 mod recovery;
 mod relay_pipe;
+pub mod remote_pairing;
 pub mod renewal;
 mod store;
 mod terminal;

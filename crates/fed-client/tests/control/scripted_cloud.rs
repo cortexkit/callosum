@@ -101,16 +101,16 @@ impl ControlCredentials for Credentials {
     }
 }
 
-struct CloudScript {
+pub(super) struct CloudScript {
     listener: TcpListener,
     account_key: AccountSigningKeyPair,
-    identity: DeviceKeypair,
-    peer: DeviceKeypair,
-    config: RendezvousConfig,
+    pub(super) identity: DeviceKeypair,
+    pub(super) peer: DeviceKeypair,
+    pub(super) config: RendezvousConfig,
 }
 
 impl CloudScript {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         Self {
@@ -128,7 +128,7 @@ impl CloudScript {
         }
     }
 
-    fn client<'a>(
+    pub(super) fn client<'a>(
         &'a self,
         mirror: &'a RegistryMirror<MemoryStore>,
         stop: &'a CancellationToken,
@@ -155,7 +155,7 @@ impl CloudScript {
 
     // The handshake callback must use tungstenite's HTTP error type.
     #[allow(clippy::result_large_err)]
-    async fn accept_hello(&self) -> WebSocketStream<TcpStream> {
+    pub(super) async fn accept_hello(&self) -> WebSocketStream<TcpStream> {
         let (tcp, _) = self.listener.accept().await.unwrap();
         let mut ws = accept_hdr_async(tcp, |request: &Request, mut response: Response| {
             assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], "rdv-v1");
@@ -199,14 +199,14 @@ impl CloudScript {
         }
     }
 
-    fn snapshot(&self) -> SignedPayload {
+    pub(super) fn snapshot(&self) -> SignedPayload {
         SignedPayload::RegistrySnapshot(RegistrySnapshot {
             server_seq: DecimalString::from(1_u64),
             devices: vec![self.row()],
         })
     }
 
-    fn signed(&self, payload: SignedPayload) -> ServerMessage {
+    pub(super) fn signed(&self, payload: SignedPayload) -> ServerMessage {
         ServerMessage::Signed(
             SignedEnvelope::sign(payload, &self.account_key)
                 .unwrap()
@@ -216,7 +216,7 @@ impl CloudScript {
     }
 }
 
-async fn send_server(ws: &mut WebSocketStream<TcpStream>, message: ServerMessage) {
+pub(super) async fn send_server(ws: &mut WebSocketStream<TcpStream>, message: ServerMessage) {
     ws.send(Message::Text(canonical_json(&message).unwrap().into()))
         .await
         .unwrap();
