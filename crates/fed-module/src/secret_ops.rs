@@ -298,6 +298,13 @@ mod login_tests {
         assert_eq!(current.account_signing_key, pin);
         assert_eq!(current.tombstones, h.original.tombstones);
         let file: Value = serde_json::from_slice(&std::fs::read(&h.path).unwrap()).unwrap();
-        assert_eq!(file, json!({"device_token":token}));
+        let account = crate::rdv_control::decode_device_token_account_id(&token).unwrap();
+        assert_eq!(
+            file,
+            json!({
+                "device_token": token,
+                "pin_digest": cortexkit_fed_client::credential_pin_digest(&account, &pin),
+            })
+        );
     }
 }

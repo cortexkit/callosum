@@ -244,7 +244,10 @@ fn daemon_login_keeps_store_tombstones_and_replaces_the_token_and_pin() {
     assert!(current.acked_device_fingerprints.is_empty());
     assert_eq!(
         serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
-        serde_json::json!({"device_token":"new-token"})
+        serde_json::json!({
+            "device_token": "new-token",
+            "pin_digest": cortexkit_fed_client::credential_pin_digest("", &pin),
+        })
     );
     fs::remove_dir_all(root).unwrap();
 }
