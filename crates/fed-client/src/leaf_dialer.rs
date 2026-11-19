@@ -190,7 +190,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     /// Start retrying until this leaf link is dropped or the coordinator shuts
-    /// down. A reconnect repeats admission, hello and the recovery barrier.
+    /// down. A reconnect repeats admission and hello, and holds new change
+    /// requests until earlier ones whose outcome is unknown have been
+    /// reconciled with the peer.
     pub fn reconnect_leaf(
         self: &Arc<Self>,
         config: LeafDialConfig,
@@ -252,7 +254,9 @@ fn attempt_id() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }
 
-/// The current engine's device-side pairing state for mode-02 relay. A leaf
+/// The current engine's device-side pairing state for the relay a target
+/// computer opens toward this device during remote pairing (fed-wire §3.10,
+/// mode 02: the target dials because its key sorts lower). A leaf
 /// with no hook declines unsolicited grants even for pinned peers.
 #[async_trait]
 pub trait TargetRelayPairing: Send + Sync {
@@ -262,7 +266,7 @@ pub trait TargetRelayPairing: Send + Sync {
     fn current_attempt(&self, peer: PublicKey) -> Option<u64>;
 
     /// Run the rest of the pairing ceremony on the pipe opened by the target
-    /// computer (mode 02). This transport does not exchange ordinary hello.
+    /// computer. This transport does not exchange ordinary hello.
     /// Before sending pairing secrets, verify the target's first encrypted
     /// window frame and durably bind its window ID and generation to `attempt`.
     async fn accept(&self, attempt: u64, carrier: RelayCarrier, noise: NoiseSession);
