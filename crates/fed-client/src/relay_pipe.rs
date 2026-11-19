@@ -118,7 +118,7 @@ pub async fn open_relay_pipe(
     ticket: &RelayGrantTicket,
     observe: impl FnMut(RelayPipeStage),
 ) -> Result<RelayCarrier, RelayDialError> {
-    let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
+    let grant_peer = PublicKey::from_hex(&ticket.grant().peer)
         .map_err(|e| RelayDialError::BadGrant(format!("grant peer is not a public key: {e}")))?;
     if grant_peer != peer {
         return Err(RelayDialError::BadGrant(
@@ -131,11 +131,11 @@ pub async fn open_relay_pipe(
 
 pub fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialError> {
     let pinned: Uri = ticket
-        .relay_base_url
+        .relay_base_url()
         .parse()
         .map_err(|e| RelayDialError::BadGrant(format!("bad pinned relay base URL: {e}")))?;
     let granted: Uri = ticket
-        .grant
+        .grant()
         .relay_url
         .parse()
         .map_err(|e| RelayDialError::BadGrant(format!("bad relay_url: {e}")))?;
@@ -163,7 +163,7 @@ pub fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialErro
     }
     match pinned_scheme.as_str() {
         "wss" => {}
-        "ws" if ticket.allow_insecure_relay => {}
+        "ws" if ticket.allow_insecure_relay() => {}
         "ws" => {
             return Err(RelayDialError::BadGrant(
                 "insecure relay URL requires allow_insecure_relay".to_string(),
@@ -193,13 +193,13 @@ pub fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialErro
         ));
     }
 
-    if !valid_relay_pipe_id(&ticket.grant.pipe_id) {
+    if !valid_relay_pipe_id(&ticket.grant().pipe_id) {
         return Err(RelayDialError::BadGrant(
             "pipe_id must be a valid ULID".to_string(),
         ));
     }
 
-    let expected_path = format!("/v1/pipe/{}", ticket.grant.pipe_id);
+    let expected_path = format!("/v1/pipe/{}", ticket.grant().pipe_id);
     let granted_path = granted
         .path_and_query()
         .map(|path| path.as_str())
@@ -212,7 +212,7 @@ pub fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialErro
 
     Ok(format!(
         "{pinned_scheme}://{pinned_authority}/v1/pipe/{}",
-        ticket.grant.pipe_id
+        ticket.grant().pipe_id
     ))
 }
 
@@ -263,12 +263,12 @@ fn same_relay_origin(
 
 pub fn relay_setup_deadline(ticket: &RelayGrantTicket) -> Result<Instant, RelayDialError> {
     let expires_at_ms = ticket
-        .grant
+        .grant()
         .expires_at_ms
         .parse_u64()
         .map_err(|e| RelayDialError::BadGrant(format!("invalid expires_at_ms: {e}")))?;
     let issued_at_ms = ticket
-        .grant
+        .grant()
         .issued_at_ms
         .parse_u64()
         .map_err(|e| RelayDialError::BadGrant(format!("invalid issued_at_ms: {e}")))?;
@@ -279,7 +279,7 @@ pub fn relay_setup_deadline(ticket: &RelayGrantTicket) -> Result<Instant, RelayD
         ));
     };
     let lifetime = Duration::from_millis(lifetime_ms).min(RELAY_READY_TIMEOUT_CAP);
-    Ok(ticket.receipt.received_at() + lifetime)
+    Ok(ticket.receipt().received_at() + lifetime)
 }
 
 pub fn setup_stage_deadline(
@@ -310,14 +310,14 @@ pub async fn connect_relay_carrier_with_ready_deadline(
 ) -> Result<RelayCarrier, RelayDialError> {
     let relay_pipe_url = relay_pipe_url(ticket)?;
     let raw_token = URL_SAFE_NO_PAD
-        .decode(ticket.grant.pipe_token.as_bytes())
+        .decode(ticket.grant().pipe_token.as_bytes())
         .map_err(|e| RelayDialError::BadGrant(format!("pipe_token is not base64url: {e}")))?;
     let mut request = relay_pipe_url
         .into_client_request()
         .map_err(|e| RelayDialError::BadGrant(format!("bad constructed relay URL: {e}")))?;
     request.headers_mut().insert(
         AUTHORIZATION,
-        format!("Bearer {}", ticket.grant.pipe_token)
+        format!("Bearer {}", ticket.grant().pipe_token)
             .parse()
             .map_err(|e| RelayDialError::BadGrant(format!("bad pipe token header: {e}")))?,
     );
@@ -344,9 +344,9 @@ pub async fn connect_relay_carrier_with_ready_deadline(
     };
     let context = RelayPopContext::new(
         identity,
-        ticket.account_id.clone(),
-        ticket.grant.pipe_id.clone(),
-        ticket.grant.side,
+        ticket.account_id().to_owned(),
+        ticket.grant().pipe_id.clone(),
+        ticket.grant().side,
         &raw_token,
         &challenge_body,
     );

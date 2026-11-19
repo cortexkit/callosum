@@ -26,5 +26,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing = "0.1"
 
 [features]
+# Trusted host only; bypasses admission enforced by the leaf client.
+daemon-host = []
 # Lets the SQLite-backed integration tests observe recovery's pacing without changing it.
 test-probes = []

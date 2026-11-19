@@ -7,8 +7,32 @@ use crate::{ClientStore, StoreError};
 ///
 /// A snapshot replaces the previous view. The exceptions in its retained set
 /// are peers the service still listed but whose rows did not fit protocol caps.
+///
+/// ```compile_fail
+/// use cortexkit_fed_client::control::RegistryUpdate;
+/// let _ = RegistryUpdate::Snapshot {
+///     server_seq: 1,
+///     rows: Vec::new(),
+///     retained: Default::default(),
+/// };
+/// ```
 #[derive(Debug)]
-pub enum RegistryUpdate {
+pub struct RegistryUpdate(RegistryUpdateView);
+
+impl RegistryUpdate {
+    pub(super) fn verified(view: RegistryUpdateView) -> Self {
+        Self(view)
+    }
+
+    /// Inspect the contents after the engine verifies the update.
+    pub fn into_view(self) -> RegistryUpdateView {
+        self.0
+    }
+}
+
+/// The contents of a registry update, without proof of verification.
+#[derive(Debug)]
+pub enum RegistryUpdateView {
     /// Replace the durable registry in one transaction.
     Snapshot {
         /// Sequence of the authoritative snapshot.
@@ -62,13 +86,13 @@ pub struct RegistryMirror<S> {
 
 impl<S: RegistryStore> RegistryMirror<S> {
     /// Commit an already authenticated registry update on the blocking pool.
-    pub async fn apply(
+    pub(crate) async fn apply(
         &self,
         account_binding: String,
         local_key: PublicKey,
         update: RegistryUpdate,
     ) -> Result<(), ControlError> {
-        self.commit_prepared(
+        self.commit(
             move |store| store.apply_registry(&account_binding, local_key, update),
             || {},
         )
@@ -104,7 +128,17 @@ impl<S: ClientStore> RegistryMirror<S> {
     /// Execute a serving integration's prepared registry transaction and
     /// publication. Capture any required lifecycle guard in the operation so
     /// it remains held until both steps finish on the blocking pool.
+    /// Trusted host only: this bypasses admission.
+    #[cfg(feature = "daemon-host")]
     pub async fn commit_prepared<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Arc<S>) -> T + Send + 'static,
+        on_panic: impl FnOnce() + Send + 'static,
+    ) -> Result<T, ControlError> {
+        self.commit(operation, on_panic).await
+    }
+
+    async fn commit<T: Send + 'static>(
         &self,
         operation: impl FnOnce(Arc<S>) -> T + Send + 'static,
         on_panic: impl FnOnce() + Send + 'static,

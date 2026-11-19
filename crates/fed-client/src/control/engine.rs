@@ -1035,11 +1035,11 @@ where
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
-                RegistryUpdate::Snapshot {
+                RegistryUpdate::verified(RegistryUpdateView::Snapshot {
                     server_seq,
                     rows: snapshot.devices.clone(),
                     retained,
-                },
+                }),
             )
             .await?;
             let authoritative_peers = snapshot
@@ -1102,11 +1102,11 @@ where
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
-                RegistryUpdate::Delta {
+                RegistryUpdate::verified(RegistryUpdateView::Delta {
                     server_seq,
                     change: delta.change,
                     row: delta.device.clone(),
-                },
+                }),
             )
             .await?;
             apply_registry_row(
@@ -1187,7 +1187,7 @@ where
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
-                RegistryUpdate::Tombstone(record),
+                RegistryUpdate::verified(RegistryUpdateView::Tombstone(record)),
             )
             .await?;
             if let Ok(peer) = PublicKey::from_hex(&tombstone.x25519_pubkey_hex) {

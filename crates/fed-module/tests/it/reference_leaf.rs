@@ -386,11 +386,7 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
     drop(leaf);
 
     let leaf = Arc::new(Leaf::new(store.clone()));
-    let target_key = t.public();
-    assert!(leaf
-        .store_call(move |store| store.is_pinned(target_key))
-        .await
-        .unwrap());
+    assert!(store.is_pinned(t.public()).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     config.direct = vec![listener.local_addr().unwrap().to_string()];
     let link = leaf.reconnect_leaf(config).unwrap();

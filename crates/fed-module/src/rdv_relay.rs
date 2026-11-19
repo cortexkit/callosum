@@ -36,6 +36,10 @@ use {
     tokio_tungstenite::tungstenite::Message,
 };
 
+#[cfg(test)]
+pub(crate) use cortexkit_fed_client::control::probes::{
+    edit_relay_ticket_for_test, relay_ticket_for_test,
+};
 pub use cortexkit_fed_client::control::{
     relay_control_channel, RelayControlError, RelayControlHandle, RelayControlReceiver,
     RelayGrantReceipt, RelayGrantTicket,
@@ -196,7 +200,7 @@ async fn connect_relay_carrier(
     ticket: &RelayGrantTicket,
     store: Option<&Arc<FedStore>>,
 ) -> Result<RelayCarrier, RelayDialError> {
-    let peer = PublicKey::from_hex(&ticket.grant.peer).unwrap();
+    let peer = PublicKey::from_hex(&ticket.grant().peer).unwrap();
     let mut stamps = RelayStageStamps::new(store, ticket);
     let result = open_relay_pipe(keypair, keypair, peer, ticket, |stage| {
         stamps.observe(stage)
@@ -240,9 +244,9 @@ impl RelayStageStamps {
     fn new(store: Option<&Arc<FedStore>>, ticket: &RelayGrantTicket) -> Self {
         Self {
             target: store
-                .zip(ticket.receipt.relay_attempt_row_id())
+                .zip(ticket.receipt().relay_attempt_row_id())
                 .map(|(store, row_id)| (Arc::clone(store), row_id)),
-            pipe_id: ticket.grant.pipe_id.clone(),
+            pipe_id: ticket.grant().pipe_id.clone(),
             writes: Vec::new(),
         }
     }
@@ -370,10 +374,12 @@ mod tests {
             &peer,
             format!("wss://relay.example/v1/pipe/{PIPE_ID}"),
         );
-        ticket.grant.pipe_token = "recognizable-dummy-bearer-secret".into();
-        for diagnostic in [format!("{:?}", ticket.grant), format!("{ticket:?}")] {
+        edit_relay_ticket_for_test(&mut ticket, |_, _, grant| {
+            grant.pipe_token = "recognizable-dummy-bearer-secret".into();
+        });
+        for diagnostic in [format!("{:?}", ticket.grant()), format!("{ticket:?}")] {
             assert!(
-                !diagnostic.contains(&ticket.grant.pipe_token),
+                !diagnostic.contains(&ticket.grant().pipe_token),
                 "relay Debug must redact pipe_token"
             );
             assert!(
@@ -417,14 +423,14 @@ mod tests {
     fn track_ticket(store: &FedStore, ticket: &mut RelayGrantTicket) {
         let row_id = store
             .rdv_begin_relay_attempt(
-                &ticket.grant.pipe_id,
-                ticket.grant.issued_at_ms.as_str(),
-                ticket.receipt.local_received_at_ms,
+                &ticket.grant().pipe_id,
+                ticket.grant().issued_at_ms.as_str(),
+                ticket.receipt().local_received_at_ms,
             )
             .unwrap();
-        ticket.receipt.set_relay_attempt_row_id(row_id);
+        ticket.set_relay_attempt_row_id(row_id);
         store
-            .rdv_mark_relay_attempt_dial_started(row_id, ticket.receipt.local_received_at_ms, 0)
+            .rdv_mark_relay_attempt_dial_started(row_id, ticket.receipt().local_received_at_ms, 0)
             .unwrap();
     }
 
@@ -457,8 +463,10 @@ mod tests {
             &peer,
             format!("wss://example.com:443/v1/pipe/{PIPE_ID}"),
         );
-        ticket.relay_base_url = "WSS://EXAMPLE.COM".to_string();
-        ticket.allow_insecure_relay = false;
+        edit_relay_ticket_for_test(&mut ticket, |base, insecure, _| {
+            *base = "WSS://EXAMPLE.COM".to_string();
+            *insecure = false;
+        });
 
         assert_eq!(
             relay_pipe_url(&ticket).unwrap(),
@@ -471,8 +479,10 @@ mod tests {
         let client = DeviceKeypair::generate().unwrap();
         let peer = DeviceKeypair::generate().unwrap();
         let mut ticket = ticket_for(&client, &peer, format!("wss://[::1]:443/v1/pipe/{PIPE_ID}"));
-        ticket.relay_base_url = "wss://[0:0:0:0:0:0:0:1]".to_string();
-        ticket.allow_insecure_relay = false;
+        edit_relay_ticket_for_test(&mut ticket, |base, insecure, _| {
+            *base = "wss://[0:0:0:0:0:0:0:1]".to_string();
+            *insecure = false;
+        });
 
         assert_eq!(
             relay_pipe_url(&ticket).unwrap(),
@@ -487,7 +497,9 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut ticket = ticket_for(&client, &peer, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
-        ticket.relay_base_url = "ws://127.0.0.1:1".to_string();
+        edit_relay_ticket_for_test(&mut ticket, |base, _, _| {
+            *base = "ws://127.0.0.1:1".to_string();
+        });
 
         let error = match connect_relay_carrier(&client, &ticket, None).await {
             Ok(_) => panic!("mismatched relay origin unexpectedly connected"),
@@ -579,7 +591,7 @@ mod tests {
             &peer,
             format!("ws://{}/v1/pipe/{PIPE_ID}", listener.local_addr().unwrap()),
         );
-        ticket.grant.pipe_token = "%%%".into();
+        edit_relay_ticket_for_test(&mut ticket, |_, _, grant| grant.pipe_token = "%%%".into());
         let accepted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_accepted = accepted.clone();
         let server = tokio::spawn(async move {
@@ -726,7 +738,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(server_ticket.grant.pipe_id, PIPE_ID);
+        assert_eq!(server_ticket.grant().pipe_id, PIPE_ID);
     }
 
     #[tokio::test]
@@ -741,9 +753,10 @@ mod tests {
             .unwrap()
             .as_millis()
             + 1_200;
-        ticket.grant.issued_at_ms =
-            DecimalString::new((expires_at_ms - 1_200).to_string()).unwrap();
-        ticket.grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
+        edit_relay_ticket_for_test(&mut ticket, |_, _, grant| {
+            grant.issued_at_ms = DecimalString::new((expires_at_ms - 1_200).to_string()).unwrap();
+            grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
+        });
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -807,9 +820,10 @@ mod tests {
             .unwrap()
             .as_millis()
             + 7_000;
-        ticket.grant.issued_at_ms =
-            DecimalString::new((expires_at_ms - 7_000).to_string()).unwrap();
-        ticket.grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
+        edit_relay_ticket_for_test(&mut ticket, |_, _, grant| {
+            grant.issued_at_ms = DecimalString::new((expires_at_ms - 7_000).to_string()).unwrap();
+            grant.expires_at_ms = DecimalString::new(expires_at_ms.to_string()).unwrap();
+        });
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1022,7 +1036,7 @@ mod tests {
             .next()
             .expect("test relay URL has a base origin")
             .to_string();
-        RelayGrantTicket::received_now(
+        relay_ticket_for_test(
             "acct-test".to_string(),
             relay_base_url,
             true,
@@ -1093,7 +1107,7 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut ticket = ticket_for(&target, &device, format!("ws://{addr}/v1/pipe/{PIPE_ID}"));
-        ticket.grant.side = PipeSide::B;
+        edit_relay_ticket_for_test(&mut ticket, |_, _, grant| grant.side = PipeSide::B);
         assert!(
             hub.redeem(&ticket, device_key).await,
             "the stored receipt also admits a status trial"

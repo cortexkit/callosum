@@ -1010,7 +1010,7 @@ async fn d_role_direct_authentication_drops_a_provisional_side_b_leg() {
 #[tokio::test]
 async fn d_role_rejects_published_invalid_frames_before_any_disclosure() {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/remote-pairing-v1/cases.json"
+        "../../../../../test-vectors/remote-pairing-v1/cases.json"
     ))
     .unwrap();
     for case in vectors["rejected"].as_array().unwrap() {
@@ -1084,7 +1084,7 @@ async fn d_role_lower_key_relay_uses_mode_01_for_ceremony_and_status() {
                 panic!("expected relay_open")
             };
             assert_eq!(open.to, target.key.to_hex());
-            let mut grant = ticket(&pipe, target.key).grant;
+            let mut grant = ticket(&pipe, target.key).grant().clone();
             grant.side = PipeSide::A;
             grant.of_seq = Some(open.seq.to_string());
             grant.server_seq = DecimalString::from(2_u64);
@@ -1180,7 +1180,7 @@ async fn d_role_cancelled_ceremony_redeems_no_delayed_outbound_grant() {
         };
         attempt.cancel();
         assert_eq!(terminal(&attempt).await, PairingState::Cancelled);
-        let mut grant = ticket(&pipe, fixture.peer.public()).grant;
+        let mut grant = ticket(&pipe, fixture.peer.public()).grant().clone();
         grant.side = PipeSide::A;
         grant.of_seq = Some(open.seq.to_string());
         grant.server_seq = DecimalString::from(2_u64);

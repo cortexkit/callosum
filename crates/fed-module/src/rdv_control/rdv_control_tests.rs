@@ -272,8 +272,8 @@ async fn relay_grant_of_seq_is_extracted_by_single_decode() {
         }
     }
     let ticket = receive.await.unwrap().unwrap();
-    assert_eq!(ticket.grant.of_seq.as_deref(), Some("7"));
-    assert!(ticket.receipt.relay_attempt_row_id().is_some());
+    assert_eq!(ticket.grant().of_seq.as_deref(), Some("7"));
+    assert!(ticket.receipt().relay_attempt_row_id().is_some());
     shared.shutdown.cancel();
     drop(runtime);
     drop(shared);
@@ -5474,7 +5474,7 @@ async fn relay_grant_of_seq_targets_exact_pending_open_and_stale_grants_drop() {
             RelayOpenRequest { peer, response },
         )
         .is_ok());
-    let ticket = RelayGrantTicket::received_now(
+    let ticket = crate::rdv_relay::relay_ticket_for_test(
         "account".to_string(),
         "wss://relay.example".to_string(),
         false,
@@ -5497,7 +5497,9 @@ async fn relay_grant_of_seq_targets_exact_pending_open_and_stale_grants_drop() {
 
     let wrong_peer = DeviceKeypair::generate().unwrap().public();
     let mut wrong_ticket = ticket.clone();
-    wrong_ticket.grant.peer = wrong_peer.to_hex();
+    crate::rdv_relay::edit_relay_ticket_for_test(&mut wrong_ticket, |_, _, grant| {
+        grant.peer = wrong_peer.to_hex();
+    });
     assert!(pending.grant(wrong_ticket, Some("7"), |_| {}).is_none());
     assert!(pending.by_seq.contains_key("7"));
     assert_eq!(pending.by_peer.get(&peer).map(String::as_str), Some("7"));
@@ -5684,7 +5686,7 @@ fn dropped_registry_row_is_named_in_warning() {
 }
 
 fn make_relay_ticket(peer: PublicKey) -> RelayGrantTicket {
-    RelayGrantTicket::received_now(
+    crate::rdv_relay::relay_ticket_for_test(
         "account".to_string(),
         "wss://relay.example".to_string(),
         false,

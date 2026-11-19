@@ -618,7 +618,7 @@ async fn start_mutation(
     client: &Client,
     session: &OriginSession,
     wire: &mut Wire,
-) -> (EffectRef, cortexkit_fed_client::OriginMutation<MemoryStore>) {
+) -> (EffectRef, crate::coordinator::OriginMutation<MemoryStore>) {
     let mut mutation = timeout(
         GUARD,
         client.begin_mutation(session, "remote".into(), "run".into()),
