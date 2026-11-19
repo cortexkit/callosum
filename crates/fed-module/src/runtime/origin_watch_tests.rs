@@ -152,7 +152,7 @@ async fn origin_watch_session_drop_ends_locally_without_resubscribe() {
             .await
             .unwrap()
             .unwrap(),
-        origin_subscriptions::end_outcome("session_closed", &[])
+        peer_session::end_outcome("session_closed", &[])
     );
     harness.cleanup();
 }
@@ -254,7 +254,7 @@ macro_rules! origin_watch_end_test {
     ($name:ident, $reason:literal, $clean:expr) => {
         #[test]
         fn $name() {
-            let outcome = origin_subscriptions::end_outcome($reason, &[]);
+            let outcome = peer_session::end_outcome($reason, &[]);
             if $clean { assert_eq!(outcome, subc_client_rs::HandlerOutcome::Streamed); }
             else { assert!(matches!(outcome, subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } if code == "fed_subscription_ended" && detail == serde_json::json!({"reason":$reason}))); }
         }
@@ -274,7 +274,7 @@ origin_watch_end_test!(origin_watch_end_future, "future_reason", false);
 #[test]
 fn origin_watch_end_module_error_preserves_code_message_detail() {
     assert_eq!(
-        origin_subscriptions::end_outcome(
+        peer_session::end_outcome(
             "module_error",
             br#"{"code":"denied","message":"private","detail":{"scope":"a"}}"#
         ),
@@ -285,7 +285,7 @@ fn origin_watch_end_module_error_preserves_code_message_detail() {
         }
     );
     assert_eq!(
-        origin_subscriptions::end_outcome("module_error", br#"{"code":"denied"}"#),
+        peer_session::end_outcome("module_error", br#"{"code":"denied"}"#),
         subc_client_rs::HandlerOutcome::ErrorWithDetail {
             code: "denied".into(),
             message: String::new(),
@@ -328,7 +328,7 @@ async fn origin_watch_manifest_requires_nonzero_serving_cap() {
         let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
         harness.negotiated.peer_max_subscriptions = cap;
         let generation = harness.admission.pure_facts().unwrap().session_generation;
-        let registration = origin_subscriptions::SessionRegistration::new(
+        let registration = peer_session::WatchRegistration::new(
             &harness.link_handle,
             generation,
             harness.handle.clone(),

@@ -104,7 +104,7 @@ impl From<SessionSendError> for PeerLinkSendError {
 impl PeerLinkHandle {
     pub(super) fn new() -> Self {
         Self {
-            origin_subscriptions: Arc::default(),
+            watches: Arc::default(),
             state: Arc::new(StdMutex::new(PeerLinkState::Down)),
             changed: Arc::new(Notify::new()),
             #[cfg(test)]

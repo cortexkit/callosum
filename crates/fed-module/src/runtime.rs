@@ -119,10 +119,12 @@ use crate::{
     subc::{CatalogClient, CatalogClientError, ConsumerDispatchShared, LocalCatalog, PeerDispatch},
 };
 
+#[cfg(test)]
+use cortexkit_fed_client::StatusQueryAnswer;
 use cortexkit_fed_client::{
     pending_status_queries, reconcile_peer, LedgeredTerminalDisposition, PendingStatusQueries,
     ReconcileResult, RecoveryAccounting, RecoveryPermit, RecoverySettlement, RecoveryWaiters,
-    StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+    EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
 };
 
 type RecoveryContext = cortexkit_fed_client::RecoveryContext<PeerAdmission, RecoveryOwner>;
@@ -1098,7 +1100,7 @@ type TestDormantDialAttempts = mpsc::UnboundedSender<oneshot::Sender<Option<RawC
 struct PeerLinkHandle {
     state: Arc<StdMutex<PeerLinkState>>,
     changed: Arc<Notify>,
-    origin_subscriptions: Arc<StdMutex<HashMap<u64, Arc<origin_subscriptions::OriginSession>>>>,
+    watches: Arc<StdMutex<HashMap<u64, Arc<cortexkit_fed_client::WatchSession>>>>,
     #[cfg(test)]
     after_snapshot: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -2384,7 +2386,6 @@ mod session_preparation;
 use session_preparation::*;
 
 pub(crate) mod device_removed;
-mod origin_subscriptions;
 mod subscriptions;
 use subscriptions::*;
 
@@ -2440,7 +2441,6 @@ source_files!(
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
         "runtime/subscriptions.rs",
-        "runtime/origin_subscriptions.rs",
     ],
     tests: [
         "runtime/remote_pair/tests.rs",

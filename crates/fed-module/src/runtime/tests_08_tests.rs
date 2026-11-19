@@ -597,6 +597,38 @@
             FedHeader::Open { id }
         );
     }
+
+    #[tokio::test]
+    async fn origin_watch_callosum_serves_a_leaf_without_a_serving_cap() {
+        let features = &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1];
+        let mut harness = Harness::new_with_phone_hello(
+            features,
+            false,
+            PhoneHello::Leaf(params("leaf", INC_B, features, 60_000)),
+        )
+        .await;
+        assert!(harness.negotiated.peer_supports_subscriptions());
+        assert_eq!(harness.negotiated.peer_max_subscriptions, None);
+        let (session, events, _, routes) = watch_session(&mut harness);
+        let task = tokio::spawn(session.run(events));
+        let subscribe = fed_core::frame::encode_frame(
+            br#"{"type":"subscribe","id":1,"module":"quota","op":"usage.watch"}"#,
+            b"{}",
+        )
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            harness.peer_noise.send_all(&mut harness.peer_stream, &subscribe),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(next_subscription_frame(&mut harness).await.header, FedHeader::Open { id: 1 });
+        routes.wait_requests(1).await;
+        harness.handle.fence();
+        tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
+        harness.cleanup();
+    }
     #[cfg(test)]
     fn subscription_rows(harness: &Harness, id: u64) -> Vec<(String, Option<String>)> {
         let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();

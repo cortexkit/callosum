@@ -1,4 +1,185 @@
 use super::*;
+use cortexkit_fed_client::{route_status_reply, WatchError, WatchSession};
+use std::future::Future;
+use subc_client_rs::HandlerOutcome;
+
+pub(super) struct WatchRegistration {
+    link: PeerLinkHandle,
+    generation: u64,
+    session: Arc<WatchSession>,
+}
+
+impl WatchRegistration {
+    pub(super) fn new(
+        link: &PeerLinkHandle,
+        generation: u64,
+        handle: SessionHandle,
+        negotiated: &NegotiatedSession,
+    ) -> Self {
+        let session = WatchSession::new(handle, negotiated);
+        if let Ok(mut watches) = link.watches.lock() {
+            watches.insert(generation, Arc::clone(&session));
+        } else {
+            session.close();
+        }
+        Self {
+            link: link.clone(),
+            generation,
+            session,
+        }
+    }
+}
+
+impl Drop for WatchRegistration {
+    fn drop(&mut self) {
+        self.session.close();
+        if let Ok(mut watches) = self.link.watches.lock() {
+            watches.remove(&self.generation);
+        }
+    }
+}
+
+impl PeerLinkHandle {
+    pub(super) fn origin_session(&self, generation: u64) -> Option<Arc<WatchSession>> {
+        self.watches.lock().ok()?.get(&generation).cloned()
+    }
+}
+
+fn refusal(code: &str, message: &str) -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+pub(super) fn end_outcome(reason: &str, body: &[u8]) -> HandlerOutcome {
+    match reason {
+        "completed" | "unsubscribed" => HandlerOutcome::Streamed,
+        "module_error" => {
+            let error: serde_json::Value =
+                serde_json::from_slice(body).expect("fed-core validates module_error bodies");
+            HandlerOutcome::ErrorWithDetail {
+                code: error["code"].as_str().expect("validated error code").into(),
+                message: error["message"].as_str().unwrap_or_default().into(),
+                detail: error
+                    .get("detail")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            }
+        }
+        // Unknown wire reasons are kept, but their opaque bodies are not local errors.
+        _ => HandlerOutcome::ErrorWithDetail {
+            code: "fed_subscription_ended".into(),
+            message: "remote subscription ended".into(),
+            detail: serde_json::json!({"reason":reason}),
+        },
+    }
+}
+
+fn watch_error_outcome(error: WatchError) -> HandlerOutcome {
+    match error {
+        WatchError::Unsupported => refusal(
+            "fed_subscription_unsupported",
+            "peer cannot serve subscriptions on this session",
+        ),
+        WatchError::MissingServingLimit => refusal(
+            "fed_limits_unsupported",
+            "peer omitted its serving subscription cap",
+        ),
+        WatchError::Limit => refusal("fed_subscription_limit", "peer subscription cap reached"),
+        WatchError::IdExhausted => refusal(
+            "fed_subscription_limit",
+            "session subscription ids exhausted",
+        ),
+        WatchError::Refused { code } => refusal(&code, "peer refused subscription"),
+        WatchError::Ended { reason, body } => end_outcome(&reason, &body),
+        WatchError::SessionClosed
+        | WatchError::StateUnavailable
+        | WatchError::WriteTimedOut
+        | WatchError::Send(_) => end_outcome("session_closed", &[]),
+    }
+}
+
+impl ReexportHandler {
+    pub(super) async fn handle_origin_watch<E, EF>(
+        &self,
+        cancellation: CancellationToken,
+        body: Vec<u8>,
+        claim: Option<crate::claims::Claim>,
+        mut emit: E,
+    ) -> HandlerOutcome
+    where
+        E: FnMut(Vec<u8>) -> EF,
+        EF: Future<Output = bool>,
+    {
+        if claim.is_some() {
+            return refusal("fed_claim_unsupported", "watches don't carry claims yet");
+        }
+        if let Some(error) = self
+            .admission
+            .away_error(self.provider_generation, &self.peer_name)
+        {
+            return error;
+        }
+        let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
+            return refusal(
+                "fed_partition",
+                "re-export provider generation is not active",
+            );
+        };
+        let Some(session) = self.session.origin_session(permit.facts.session_generation) else {
+            return end_outcome("session_closed", &[]);
+        };
+        if let Err(error @ WatchError::MissingServingLimit) = session.serving_limit() {
+            return watch_error_outcome(error);
+        }
+        let request: serde_json::Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return refusal("fed_bad_call", "watch request must be a management request"),
+        };
+        let Some(op) = request
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .filter(|op| self.watch_ops.contains(*op))
+        else {
+            return refusal("fed_not_exposed", "operation is not an exposed watch");
+        };
+        let params =
+            serde_json::to_vec(request.get("params").unwrap_or(&serde_json::json!({}))).unwrap();
+        if params.len() as u64 > permit.facts.peer_max_body {
+            return Self::body_too_large(params.len(), permit.facts.peer_max_body);
+        }
+        let mut watch = match session.open(&self.remote_module, op, params).await {
+            Ok(watch) => watch,
+            Err(error) => return watch_error_outcome(error),
+        };
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                biased;
+                notice = watch.next() => match notice {
+                    Some(Ok(body)) if !cancelled => {
+                        if !emit(body).await {
+                            cancelled = true;
+                            watch.unsubscribe().await;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return watch_error_outcome(error),
+                    None => return HandlerOutcome::Streamed,
+                },
+                () = cancellation.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    watch.unsubscribe().await;
+                }
+                () = permit.force_cancel.cancelled(), if !cancelled => {
+                    cancelled = true;
+                    watch.unsubscribe().await;
+                }
+            }
+        }
+    }
+}
 
 impl PeerRuntime {
     #[cfg(test)]
@@ -642,7 +823,7 @@ impl PeerSession {
         if _remote_pairing.is_none() {
             self.remote_pairing = None;
         }
-        let _origin_subscriptions = origin_subscriptions::SessionRegistration::new(
+        let _watches = WatchRegistration::new(
             &self.link.session,
             self.admission_generation,
             self.handle.clone(),
@@ -1288,47 +1469,13 @@ impl PeerSession {
         pending_status: &PendingStatusQueries,
     ) -> Option<FedFrame> {
         match frame {
-            FedFrame {
-                header:
-                    FedHeader::EffectStatusResult {
-                        effect,
-                        status,
-                        k,
-                        body_omitted,
-                        ledger_complete,
-                        ledger_epoch,
-                    },
-                body,
-            } => {
-                if status == EffectStatusKind::Confirmed
-                    && !self.negotiated.peer_supports_effects_v2()
-                {
-                    return Some(FedFrame {
-                        header: FedHeader::EffectStatusResult {
-                            effect,
-                            status,
-                            k,
-                            body_omitted,
-                            ledger_complete,
-                            ledger_epoch,
-                        },
-                        body,
-                    });
-                }
-                if let Some(answer) = StatusQueryAnswer::from_wire(
-                    status,
-                    k,
-                    body_omitted,
-                    ledger_complete,
-                    ledger_epoch,
-                    body,
-                ) {
-                    if let Some(reply) = pending_status.lock().await.remove(&effect) {
-                        let _ = reply.send(answer);
-                    }
-                }
-                None
-            }
+            frame @ FedFrame {
+                header: FedHeader::EffectStatusResult { .. },
+                ..
+            } => match route_status_reply(frame, &self.negotiated, pending_status).await {
+                Ok(unrouted) => unrouted,
+                Err(violation) => Some(*violation),
+            },
             FedFrame {
                 header: FedHeader::EffectStatus { effect },
                 ..
@@ -2114,30 +2261,20 @@ impl PeerSession {
             FedHeader::EffectStatus { effect } => {
                 self.on_effect_status(effect).await;
             }
-            FedHeader::EffectStatusResult {
-                effect,
-                status,
-                k,
-                body_omitted,
-                ledger_complete,
-                ledger_epoch,
-            } => {
-                if status == EffectStatusKind::Confirmed
-                    && !self.negotiated.peer_supports_effects_v2()
+            header @ (FedHeader::EffectStatusResult { .. }
+            | FedHeader::EffectStatusListResult { .. }) => {
+                if route_status_reply(
+                    FedFrame {
+                        header,
+                        body: frame.body,
+                    },
+                    &self.negotiated,
+                    &self.link.pending_status,
+                )
+                .await
+                .is_err()
                 {
                     return self.begin_protocol_close().await;
-                }
-                if let Some(answer) = StatusQueryAnswer::from_wire(
-                    status,
-                    k,
-                    body_omitted,
-                    ledger_complete,
-                    ledger_epoch,
-                    frame.body,
-                ) {
-                    if let Some(reply) = self.link.pending_status.lock().await.remove(&effect) {
-                        let _ = reply.send(answer);
-                    }
                 }
             }
             FedHeader::Hello(_) | FedHeader::Keepalive { .. } | FedHeader::Bye { .. } => {
@@ -2153,12 +2290,6 @@ impl PeerSession {
                 }
                 drop(pending);
                 self.on_effect_status_list(query_id, effects).await;
-            }
-            FedHeader::EffectStatusListResult { .. } => {
-                if !self.negotiated.peer_supports_effects_v2() {
-                    return self.begin_protocol_close().await;
-                }
-                // No outbound list query exists yet; unsolicited results have no recipient.
             }
             // Unknown types are ignored (§5). The session driver delivers a
             // valid first-frame assertion as its own event, never as a frame,
