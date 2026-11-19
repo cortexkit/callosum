@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     fmt,
+    future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -20,6 +21,8 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{coordinator::QUEUE_TIMEOUT, work::Work};
 
@@ -82,13 +85,13 @@ pub struct WatchSession {
     cap: Option<u64>,
     negotiated: bool,
     state: Mutex<State>,
+    closed: CancellationToken,
     sending: AsyncMutex<()>,
     work: Arc<Work>,
 }
 
 #[derive(Default)]
 struct State {
-    closed: bool,
     next: u64,
     entries: HashMap<u64, Entry>,
 }
@@ -114,6 +117,7 @@ impl WatchSession {
             cap: negotiated.peer_max_subscriptions.filter(|cap| *cap > 0),
             negotiated: negotiated.peer_supports_subscriptions(),
             state: Mutex::default(),
+            closed: CancellationToken::new(),
             sending: AsyncMutex::default(),
             work,
         })
@@ -161,7 +165,7 @@ impl WatchSession {
                 .state
                 .lock()
                 .map_err(|_| WatchError::StateUnavailable)?;
-            if state.closed || self.handle.is_closed() || self.work.is_stopped() {
+            if self.closed.is_cancelled() || self.handle.is_closed() || self.work.is_stopped() {
                 return Err(WatchError::SessionClosed);
             }
             let cap = self.serving_limit()?;
@@ -188,6 +192,7 @@ impl WatchSession {
             runtime: Handle::current(),
             id,
             frames,
+            closed: Box::pin(self.closed.clone().cancelled_owned()),
             finished: false,
             cancelled: false,
             sent: false,
@@ -195,6 +200,7 @@ impl WatchSession {
         let frame = subscription_frame("subscribe", id, Some((module, op)), body);
         tokio::select! {
             biased;
+            () = self.closed.cancelled() => return Err(WatchError::SessionClosed),
             () = self.work.stopping() => return Err(WatchError::SessionClosed),
             result = timeout(QUEUE_TIMEOUT, self.handle.send(frame)) => {
                 match result {
@@ -222,6 +228,9 @@ impl WatchSession {
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
+        if self.closed.is_cancelled() {
+            return false;
+        }
         let Some(entry) = state.entries.get_mut(&id) else {
             return false;
         };
@@ -233,7 +242,7 @@ impl WatchSession {
             entry.sender.try_send(frame),
             Err(mpsc::error::TrySendError::Full(_))
         ) {
-            state.closed = true;
+            self.closed.cancel();
             state.entries.clear();
             self.handle.fence();
         } else if terminal {
@@ -245,8 +254,10 @@ impl WatchSession {
     /// Report that no further frames can arrive on this transport. Streams
     /// without a terminal yield `SessionClosed` after any already-queued notices.
     pub fn close(&self) {
+        // Watch senders can remain in a poisoned map. Wake their receivers
+        // independently of the map so none waits for those senders to drop.
+        self.closed.cancel();
         if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
             state.entries.clear();
         }
     }
@@ -260,6 +271,7 @@ pub struct Watch {
     runtime: Handle,
     id: u64,
     frames: mpsc::Receiver<FedFrame>,
+    closed: Pin<Box<WaitForCancellationFutureOwned>>,
     finished: bool,
     cancelled: bool,
     sent: bool,
@@ -314,7 +326,17 @@ impl Stream for Watch {
             return Poll::Ready(None);
         }
         let end = loop {
-            match std::task::ready!(self.frames.poll_recv(cx)) {
+            // Deliver already-queued notices and the peer's terminal before
+            // reporting transport loss. Only an empty, still-open queue needs
+            // the independent wakeup.
+            let frame = match self.frames.poll_recv(cx) {
+                Poll::Ready(frame) => frame,
+                Poll::Pending => {
+                    std::task::ready!(self.closed.as_mut().poll(cx));
+                    break Some(Err(WatchError::SessionClosed));
+                }
+            };
+            match frame {
                 Some(FedFrame {
                     header: FedHeader::Open { .. },
                     ..
@@ -376,5 +398,92 @@ fn subscription_frame(
     OutboundFrame {
         header_json: serde_json::to_vec(&header).expect("subscription header is serializable"),
         body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fed_core::{
+        identity::DeviceKeypair,
+        session::{
+            exchange_hello, HelloParams, SessionDriver, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
+        },
+        transport::{initiate, respond},
+    };
+    use futures_util::StreamExt;
+    use std::{panic::AssertUnwindSafe, time::Duration};
+
+    #[tokio::test]
+    async fn close_wakes_watch_even_after_state_lock_panics() {
+        let guard = Duration::from_secs(30);
+        let (mut local, mut remote) = tokio::io::duplex(1 << 16);
+        let ours = Arc::new(DeviceKeypair::generate().unwrap());
+        let theirs = Arc::new(DeviceKeypair::generate().unwrap());
+        let pins = [ours.public()];
+        let (local_noise, remote_noise) = timeout(guard, async {
+            tokio::join!(
+                initiate(&mut local, ours, theirs.public()),
+                respond(&mut remote, theirs, &pins),
+            )
+        })
+        .await
+        .unwrap();
+        let (mut local_noise, mut remote_noise) = (local_noise.unwrap(), remote_noise.unwrap());
+        let params = |name: &str| HelloParams {
+            features: [FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1]
+                .map(str::to_owned)
+                .to_vec(),
+            max_subscriptions: 1,
+            max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
+            max_in_flight: fed_core::profile::DEFAULT_MAX_IN_FLIGHT,
+            keepalive_interval_ms: fed_core::profile::DEFAULT_KEEPALIVE_MS,
+            incarnation: "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e".into(),
+            ledger_epoch: "watch-test-epoch".into(),
+            device_name: name.to_owned(),
+            connection_attempt_id: None,
+        };
+        let (local_params, remote_params) = (params("local"), params("remote"));
+        let (negotiated, peer_hello) = timeout(guard, async {
+            tokio::join!(
+                exchange_hello(&mut local, &mut local_noise, &local_params),
+                exchange_hello(&mut remote, &mut remote_noise, &remote_params),
+            )
+        })
+        .await
+        .unwrap();
+        let negotiated = negotiated.unwrap();
+        peer_hello.unwrap();
+        let (_driver, handle, _events) =
+            SessionDriver::new(local, local_noise, negotiated.clone(), local_params);
+        let session = WatchSession::new(handle, &negotiated);
+        let mut watch = session
+            .open("module", "watch", b"{}".to_vec())
+            .await
+            .unwrap();
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _state = session.state.lock().unwrap();
+            panic!("poison watch state");
+        }))
+        .is_err());
+        assert!(matches!(
+            session.open("module", "watch", b"{}".to_vec()).await,
+            Err(WatchError::StateUnavailable)
+        ));
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            ready.send(()).unwrap();
+            assert!(matches!(
+                watch.next().await,
+                Some(Err(WatchError::SessionClosed))
+            ));
+            assert!(watch.next().await.is_none());
+        });
+        timeout(guard, waiting).await.unwrap().unwrap();
+        session.close();
+        timeout(guard, reader)
+            .await
+            .expect("watch did not wake on close")
+            .unwrap();
     }
 }
