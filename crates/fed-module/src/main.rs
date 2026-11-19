@@ -3085,7 +3085,7 @@ mod tests {
                 handle_local_push_device_read_value(
                     Some(reader),
                     Some(&subc_protocol::Principal::Reserved {
-                        module_id: "prefrontal-core".to_string(),
+                        module_id: "prefrontal".to_string(),
                     }),
                     &value,
                 )
@@ -3509,7 +3509,7 @@ mod tests {
             subc_protocol::BindIdentity::new("test", "test"),
         )
         .with_principal(subc_protocol::Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         });
         handler.on_bind(&req).await;
         assert_eq!(
@@ -3608,7 +3608,7 @@ mod tests {
                 9,
                 3,
                 Some(subc_protocol::Principal::Reserved {
-                    module_id: "prefrontal-core".into(),
+                    module_id: "prefrontal".into(),
                 }),
             ))
             .await;
@@ -3670,7 +3670,7 @@ mod tests {
             (PUSH_SUBMIT_OPERATION, "none", "fed_not_authorized"),
             (IDENTITY_READ_OPERATION, "none", "fed_not_ready"),
             (DEVICES_READ_OPERATION, "direct", "fed_not_ready"),
-            ("fed.effect_status", "reserved:prefrontal-core", "response"),
+            ("fed.effect_status", "reserved:prefrontal", "response"),
             ("fed.effect_status", "direct", "response"),
             (
                 fed_module::consent_key::REGISTER_OPERATION,
@@ -3679,7 +3679,7 @@ mod tests {
             ),
             (
                 fed_module::consent_key::STATUS_OPERATION,
-                "reserved:prefrontal-core",
+                "reserved:prefrontal",
                 "fed_bad_request",
             ),
         ];
@@ -4085,7 +4085,7 @@ mod tests {
             })
             .expect("service client declaration");
         assert_eq!(declared, fed_core::profile::CONSUMED_SERVICES);
-        let phone_modules = (0..32).map(|_| "prefrontal-core");
+        let phone_modules = (0..32).map(|_| "prefrontal");
         for module in phone_modules {
             assert!(
                 !declared.iter().any(|consumed| consumed == module),

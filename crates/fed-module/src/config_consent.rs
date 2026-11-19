@@ -134,7 +134,8 @@ pub trait ModuleService: Send + Sync {
 
 /// A [`ModuleService`] over callosum's own management client: the route the
 /// daemon stamps `reserved:callosum`, which is the only principal Cingulate
-/// lets file `config_plan` cards and prefrontal lets post consent-key notices.
+/// lets file configuration approval requests and prefrontal lets post
+/// consent-key notices.
 pub struct ManagementService {
     client: Arc<dyn LocalManagementCall>,
     module: &'static str,

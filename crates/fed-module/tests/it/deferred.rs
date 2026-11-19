@@ -35,7 +35,7 @@ use subc_protocol::{
 use tokio::time::Instant;
 
 const WAIT: Duration = Duration::from_secs(30);
-const CORE: &str = "prefrontal-core";
+const CORE: &str = "prefrontal";
 const CALLER: &str = "deferred-caller";
 const REMOTE: &str = "deferred-target";
 

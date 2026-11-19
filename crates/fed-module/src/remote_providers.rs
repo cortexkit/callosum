@@ -79,11 +79,10 @@ fn check_request(
 pub fn authorize(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
     // Only the daemon-stamped local reserved principal counts; request JSON
     // cannot grant access. Refuse before parsing params or looking up runtime state.
-    if !matches!(caller, Some(Principal::Reserved { module_id }) if crate::PREFRONTAL_MODULE_IDS.contains(&module_id.as_str()))
-    {
+    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "prefrontal") {
         return Err(error(
             "fed_not_authorized",
-            "remote providers require reserved:prefrontal or reserved:prefrontal-core",
+            "remote providers require reserved:prefrontal",
         ));
     }
     Ok(())

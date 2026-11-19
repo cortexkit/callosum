@@ -1713,6 +1713,14 @@ For each vendored file under `test-vectors/` that carries a `source` key:
   otherwise a key mismatch masquerades as the refusal under test. Pure-data
   families must NOT pin a clock.
 
+## Local prefrontal integration
+
+The daemon catalog must register the module as `prefrontal`. Callosum sends
+agent inbox notices and flow display lookups to that module ID. The local push
+and remote-provider operations require the daemon-stamped
+`reserved:prefrontal` caller; a request body cannot supply this identity. See
+[the local caller policy](push-wire.md#local-management-caller-policy).
+
 ## Landing and deploying
 
 Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate

@@ -202,8 +202,7 @@ pub(super) fn authorize_caller(
     caller: Option<&Principal>,
     operation: &str,
 ) -> Result<(), HandlerOutcome> {
-    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "prefrontal")
-    {
+    if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "prefrontal") {
         Err(HandlerOutcome::Error {
             code: "fed_not_authorized".into(),
             message: format!("{operation} refuses caller {}", caller_name(caller)),

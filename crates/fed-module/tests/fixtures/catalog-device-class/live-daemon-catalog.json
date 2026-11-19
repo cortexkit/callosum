@@ -78,7 +78,7 @@
           {"description": "Summarize flows, optionally filtered by workspace or agent; operator only.", "kind": "query", "name": "flow.overview"},
           {"description": "Read a flow's manifest, installs and bounded run history; operator only.", "kind": "query", "name": "flow.details"},
           {"description": "Remove an operator-managed flow, retaining history; operator only.", "kind": "mutate", "name": "flow.uninstall"},
-          {"description": "Snapshot every unended template instance; prefrontal-core only.", "kind": "query", "name": "flow.instance.live"}
+          {"description": "Snapshot every unended template instance; prefrontal only.", "kind": "query", "name": "flow.instance.live"}
         ],
         "role": "management_surface"
       }
@@ -233,7 +233,7 @@
         "identity_scope": [],
         "observability": [],
         "operations": [
-          {"description": "Inspect proposed flow grants and policy without reserving or prompting; reserved:prefrontal-core and flow-scoped reserved:basal only", "kind": "query", "name": "grants.would_ask"}
+          {"description": "Inspect proposed flow grants and policy without reserving or prompting; reserved:prefrontal and flow-scoped reserved:basal only", "kind": "query", "name": "grants.would_ask"}
         ],
         "role": "management_surface"
       }
@@ -243,7 +243,7 @@
     "capabilities": {"must_never_reach": [], "provides": ["tool-provider/v1", "agent-host/v1", "agent-orchestrator/v1", "flow-digest-replace-key/v1", "flow-digest-withdraw/v1", "flow-wait-resolve/v1", "flow-owner-notice/v1", "package-approved-versions/v1", "flow-install-dry-run-text/v1", "ck-catalog-consumer-skill/v1"], "requires": [{"capability": "exec-remote/v1", "need": "optional"}, {"capability": "project-identity/v1", "need": "required"}]},
     "control_ops": ["route.bind", "route.status", "health.check"],
     "events": [{"headers": ["flow_id", "agent"], "name": "digest_delivered", "summary": "A flow digest item was delivered to its agent", "version": 1}],
-    "module_id": "prefrontal-core",
+    "module_id": "prefrontal",
     "module_version": "0.1.0",
     "nonce_verified": true,
     "operation_delivery": {"agent.fleet_residence_watch": "watch", "ask.watch_pending_for_user": "watch", "board.versions_watch": "watch", "rooms.posts_watch": "watch", "rooms.watch_for_user": "watch", "session.display_watch": "watch", "session.transcript_watch": "watch"},

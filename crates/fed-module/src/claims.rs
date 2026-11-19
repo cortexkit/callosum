@@ -413,7 +413,7 @@ mod tests {
     fn stamp(kind: ScopeKind) -> ScopeStamp {
         ScopeStamp::new(
             Principal::Reserved {
-                module_id: "prefrontal-core".into(),
+                module_id: "prefrontal".into(),
             },
             "same-worker-ref",
             1,
@@ -727,7 +727,7 @@ mod tests {
         assert_ne!(first["worker_ref"], second["worker_ref"]);
         assert_eq!(first["worker_ref"].as_str().unwrap().len(), 64);
         let mut digest = Sha256::new();
-        digest.update(b"prefrontal-core\0same-worker-ref");
+        digest.update(b"prefrontal\0same-worker-ref");
         assert_eq!(first["worker_ref"], hex::encode(digest.finalize()));
         other.scope_ref = "x".repeat(4096);
         assert_eq!(
@@ -863,7 +863,7 @@ mod tests {
             body: Vec<u8>,
             timeout: std::time::Duration,
         ) -> Result<Vec<u8>, String> {
-            assert_eq!(module, "prefrontal-core");
+            assert_eq!(module, "prefrontal");
             assert_eq!(timeout, std::time::Duration::from_secs(2));
             assert_eq!(
                 serde_json::from_slice::<Value>(&body).unwrap(),

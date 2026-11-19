@@ -320,7 +320,7 @@ async fn non_direct_callers_and_bad_params_are_refused_before_any_notice() {
             module_id: "ck".into(),
         },
         Principal::Reserved {
-            module_id: "prefrontal-core".into(),
+            module_id: "prefrontal".into(),
         },
     ] {
         let (mut received, _ended, task) = start(&fixture, caller, request());

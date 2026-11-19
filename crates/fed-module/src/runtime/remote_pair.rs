@@ -320,9 +320,12 @@ impl RemotePairHub {
     }
 
     pub fn configure_notices(&self, client: Arc<dyn crate::subc::LocalManagementCall>) {
-        let _ = self.notices.set(Arc::new(
-            crate::config_consent::ManagementService::new(client, "prefrontal"),
-        ));
+        let _ = self
+            .notices
+            .set(Arc::new(crate::config_consent::ManagementService::new(
+                client,
+                "prefrontal",
+            )));
     }
 
     pub(crate) fn ready(&self) -> bool {

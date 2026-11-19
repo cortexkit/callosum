@@ -321,7 +321,9 @@ mod tests {
     async fn deferred_delivery_notice_owner_is_part_of_destination() {
         for (owner, accepted) in [
             ("prefrontal", true),
+            ("prefrontal-core", false),
             ("prefrontalx", false),
+            ("prefrontal-corex", false),
             ("another-owner", false),
         ] {
             let f = Fixture::new();

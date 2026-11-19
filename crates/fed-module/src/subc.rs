@@ -4352,12 +4352,12 @@ pub(crate) mod tests {
         dispatch.spawn_control_push_logger();
         let mut watch =
             DroppedFrameWatch::new(dispatch.dropped_frame_counts(), dispatch.route_endings());
-        // Verbatim shape of a live prefrontal-core restart notice.
+        // Shape of a live prefrontal restart notice.
         let closed = json!({
             "abandoned": 0,
             "channels": [5],
             "drained": true,
-            "module_id": "prefrontal-core",
+            "module_id": "prefrontal",
             "op": "route.closed",
             "reason": "restart",
             "terminal": false
@@ -5841,7 +5841,7 @@ mod missing_claim_scope_regression_tests {
             .is_ok());
         for claim in [
             serde_json::json!({"kind":"agent","agent_id":"sage"}),
-            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal-core","worker_ref":"a".repeat(64)}),
+            serde_json::json!({"kind":"worker","owner_module_id":"prefrontal","worker_ref":"a".repeat(64)}),
             serde_json::json!({"kind":"run","agent_id":"sage"}),
             serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
         ] {
