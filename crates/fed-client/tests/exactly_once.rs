@@ -33,6 +33,9 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "control/scripted_cloud.rs"]
+mod scripted_cloud;
+
 const PEER: &str = "peer";
 const ORIGIN_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
 const PEER_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9f";
@@ -49,6 +52,10 @@ struct State {
     rows: BTreeMap<u64, (String, SendLogRow)>,
     poisoned: HashSet<(String, String)>,
     pins: HashSet<PublicKey>,
+    registry: BTreeMap<(String, PublicKey), fed_core::rdv::RegistryRow>,
+    registry_commits: usize,
+    tombstones: HashSet<PublicKey>,
+    tombstone_lookup_failed: bool,
 }
 
 struct CommitPause {
@@ -268,8 +275,12 @@ impl ClientStore for MemoryStore {
         Ok(self.state.lock().unwrap().pins.contains(&peer))
     }
 
-    fn is_tombstoned(&self, _: PublicKey) -> Result<bool, StoreError> {
-        Ok(false)
+    fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError> {
+        let state = self.state.lock().unwrap();
+        if state.tombstone_lookup_failed {
+            return Err(StoreError::Unsupported);
+        }
+        Ok(state.tombstones.contains(&peer))
     }
 
     fn pin_peer(&self, peer: PublicKey) -> Result<(), StoreError> {

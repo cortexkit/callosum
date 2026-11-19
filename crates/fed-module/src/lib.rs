@@ -156,6 +156,41 @@ mod logger_name_tests {
             "rdv-control",
         ),
         (
+            "rdv_control/candidates.rs",
+            include_str!("rdv_control/candidates.rs"),
+            "rdv-control",
+        ),
+        (
+            "rdv_control/device_notices.rs",
+            include_str!("rdv_control/device_notices.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/engine.rs",
+            include_str!("../../fed-client/src/control/engine.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/relay.rs",
+            include_str!("../../fed-client/src/control/relay.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/signaling.rs",
+            include_str!("../../fed-client/src/control/signaling.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/state.rs",
+            include_str!("../../fed-client/src/control/state.rs"),
+            "rdv-control",
+        ),
+        (
+            "fed-client/control/wire.rs",
+            include_str!("../../fed-client/src/control/wire.rs"),
+            "rdv-control",
+        ),
+        (
             "fed-client/renewal.rs",
             include_str!("../../fed-client/src/renewal.rs"),
             "rdv-renew",

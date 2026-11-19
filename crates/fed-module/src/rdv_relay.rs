@@ -10,17 +10,13 @@ use fed_core::{
     pairing::{plain_ik_trial, PlainIkTrial, ResponderHandshake},
     rdv::{
         canonical_json, parse_server_message, prove_relay_context, ChallengeBody, ClientMessage,
-        MessageError, PipeSide, RelayChallenge, RelayGrant, RelayHello, RelayPopContext,
-        RelayReady, ServerMessage,
+        MessageError, PipeSide, RelayChallenge, RelayHello, RelayPopContext, RelayReady,
+        ServerMessage,
     },
     transport::{initiate, respond, NoiseSession, TransportError, WsCarrier, MAX_NOISE_MESSAGE},
 };
 use futures_util::{SinkExt, StreamExt};
-use tokio::{
-    net::TcpStream,
-    sync::{mpsc, oneshot},
-    time::Instant,
-};
+use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
@@ -33,6 +29,8 @@ use tokio_tungstenite::{
 };
 
 use crate::store::{FedStore, RelayAttemptStage};
+#[cfg(test)]
+use {fed_core::rdv::RelayGrant, tokio::sync::oneshot};
 
 // High-latency routes need more than a single 3 s round trip; grant expiry
 // still bounds the dial through setup_stage_deadline.
@@ -44,148 +42,10 @@ const RELAY_MAX_WS_RECORD_SIZE: usize = MAX_NOISE_MESSAGE + 4;
 pub(crate) type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(crate) type RelayCarrier = WsCarrier<RelayWebSocket>;
 
-/// Local receipt evidence carried from the control socket to the dial worker.
-///
-/// The wall-clock stamp is durable and inspectable beside the service clock.
-/// The monotonic instant only measures local reaction from receipt to dial; it
-/// cannot measure grant delivery across the network or the peer's abandonment.
-#[derive(Debug, Clone)]
-pub struct RelayGrantReceipt {
-    pub local_received_at_ms: u64,
-    received_at: Instant,
-    relay_attempt_row_id: Option<i64>,
-}
-
-impl RelayGrantReceipt {
-    pub fn now() -> Self {
-        let local_received_at_ms = fed_core::time::now_ms();
-        Self {
-            local_received_at_ms,
-            received_at: Instant::now(),
-            relay_attempt_row_id: None,
-        }
-    }
-
-    pub(crate) fn set_relay_attempt_row_id(&mut self, row_id: i64) {
-        self.relay_attempt_row_id = Some(row_id);
-    }
-
-    pub(crate) fn relay_attempt_row_id(&self) -> Option<i64> {
-        self.relay_attempt_row_id
-    }
-
-    pub(crate) fn receipt_to_dial_monotonic_ms(&self, dial_started_at: Instant) -> u64 {
-        dial_started_at
-            .saturating_duration_since(self.received_at)
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64
-    }
-}
-
-#[derive(Clone)]
-pub struct RelayGrantTicket {
-    pub account_id: String,
-    pub relay_base_url: String,
-    pub allow_insecure_relay: bool,
-    pub grant: RelayGrant,
-    pub receipt: RelayGrantReceipt,
-}
-
-impl fmt::Debug for RelayGrantTicket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Use the grant's redacting formatter rather than exposing its bearer token.
-        f.debug_struct("RelayGrantTicket")
-            .field("account_id", &self.account_id)
-            .field("relay_base_url", &self.relay_base_url)
-            .field("allow_insecure_relay", &self.allow_insecure_relay)
-            .field("grant", &self.grant)
-            .field("receipt", &self.receipt)
-            .finish()
-    }
-}
-
-impl RelayGrantTicket {
-    pub fn received_now(
-        account_id: String,
-        relay_base_url: String,
-        allow_insecure_relay: bool,
-        grant: RelayGrant,
-    ) -> Self {
-        Self {
-            account_id,
-            relay_base_url,
-            allow_insecure_relay,
-            grant,
-            receipt: RelayGrantReceipt::now(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RelayControlError {
-    Unavailable,
-    Disconnected,
-    DuplicatePending,
-    Refused { code: String, message: String },
-    Protocol(String),
-    GrantWaitExpired,
-}
-
-impl fmt::Display for RelayControlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Unavailable => write!(f, "rendezvous control websocket is unavailable"),
-            Self::Disconnected => write!(f, "rendezvous control websocket disconnected"),
-            Self::DuplicatePending => write!(f, "relay_open already pending for this peer"),
-            Self::Refused { code, message } => {
-                write!(f, "relay_open refused with {code}: {message}")
-            }
-            Self::Protocol(message) => {
-                write!(f, "rendezvous relay control protocol error: {message}")
-            }
-            Self::GrantWaitExpired => write!(f, "rendezvous relay grant wait expired"),
-        }
-    }
-}
-
-pub(crate) struct RelayOpenRequest {
-    pub(crate) peer: PublicKey,
-    pub(crate) response: oneshot::Sender<Result<RelayGrantTicket, RelayControlError>>,
-}
-
-#[derive(Clone)]
-pub struct RelayControlHandle {
-    tx: mpsc::Sender<RelayOpenRequest>,
-}
-
-pub struct RelayControlReceiver {
-    rx: mpsc::Receiver<RelayOpenRequest>,
-}
-
-pub fn relay_control_channel() -> (RelayControlHandle, RelayControlReceiver) {
-    let (tx, rx) = mpsc::channel(16);
-    (RelayControlHandle { tx }, RelayControlReceiver { rx })
-}
-
-impl RelayControlHandle {
-    pub async fn request_grant(
-        &self,
-        peer: PublicKey,
-    ) -> Result<RelayGrantTicket, RelayControlError> {
-        let (response, receive) = oneshot::channel();
-        self.tx
-            .send(RelayOpenRequest { peer, response })
-            .await
-            .map_err(|_| RelayControlError::Unavailable)?;
-        receive.await.map_err(|_| RelayControlError::Disconnected)?
-    }
-}
-
-impl RelayControlReceiver {
-    pub(crate) async fn recv(&mut self) -> Option<RelayOpenRequest> {
-        self.rx.recv().await
-    }
-}
+pub use cortexkit_fed_client::control::{
+    relay_control_channel, RelayControlError, RelayControlHandle, RelayControlReceiver,
+    RelayGrantReceipt, RelayGrantTicket,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayNoiseRole {
@@ -562,7 +422,7 @@ fn relay_setup_deadline(ticket: &RelayGrantTicket) -> Result<Instant, RelayDialE
         ));
     };
     let lifetime = Duration::from_millis(lifetime_ms).min(RELAY_READY_TIMEOUT_CAP);
-    Ok(ticket.receipt.received_at + lifetime)
+    Ok(ticket.receipt.received_at() + lifetime)
 }
 
 fn setup_stage_deadline(

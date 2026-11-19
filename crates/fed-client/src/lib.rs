@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod control;
 mod coordinator;
 pub mod enrollment;
 mod leaf_session;
