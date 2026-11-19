@@ -1309,6 +1309,7 @@ impl RendezvousRuntime {
             &self.router,
             runtime.peer.public_key,
         );
+        self.shared.store.management_signals.pairing_changed();
         runtime
     }
 
@@ -2317,6 +2318,8 @@ impl RendezvousRuntime {
             health.remove_peer_identity_alerts(&peer_key.fingerprint());
         }
         entry.retired.cancel();
+        drop(peers);
+        self.shared.store.management_signals.pairing_changed();
     }
 
     pub(super) fn retire_failed_peer(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
@@ -2896,6 +2899,7 @@ impl RendezvousRuntime {
             if let Some(generation) = freshness_generation {
                 self.shared.roster.mark_fresh(pubkey, generation);
             }
+            self.shared.store.management_signals.pairing_changed();
         }
         committed.then_some(new_entry)
     }
@@ -3015,7 +3019,13 @@ impl RendezvousRuntime {
                                         entry.clone(),
                                     );
                                     if let Some(generation) = pending.freshness_generation {
-                                        publisher.shared.roster.mark_fresh(pubkey, generation);
+                                        if publisher.shared.roster.mark_fresh(pubkey, generation) {
+                                            publisher
+                                                .shared
+                                                .store
+                                                .management_signals
+                                                .pairing_changed();
+                                        }
                                     }
                                     Some(entry)
                                 }
@@ -3837,9 +3847,6 @@ impl RendezvousRuntime {
     }
 
     fn publish_durable_roster_entry_blocking(&self, pubkey: PublicKey, entry: RosterEntry) -> bool {
-        // Pairing ceremonies can commit through a separate SQLite connection;
-        // publication must wake the local view as well as the peer runtime.
-        self.shared.store.management_signals.pairing_changed();
         self.shared.roster.publish(pubkey, entry.clone());
         if pubkey == self.shared.keypair.public() {
             let was_denied = !self.shared.local_membership.allows_new();
@@ -3849,6 +3856,7 @@ impl RendezvousRuntime {
                     self.shared.local_membership.gate().hard_fenced,
                 );
             }
+            self.shared.store.management_signals.pairing_changed();
             return false;
         }
         let target = self
@@ -3881,6 +3889,9 @@ impl RendezvousRuntime {
                 control.try_send(PeerControl::RosterChanged(entry.clone()));
             }
         }
+        // A ceremony can commit through another SQLite connection. Wake local
+        // readers after publishing admission so a newly admitted peer is visible.
+        self.shared.store.management_signals.pairing_changed();
         true
     }
 
@@ -3917,6 +3928,7 @@ impl RendezvousRuntime {
             return;
         }
         if !current.effective_verified() {
+            self.shared.store.management_signals.pairing_changed();
             return;
         }
 
@@ -3955,6 +3967,7 @@ impl RendezvousRuntime {
                 control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
             }
         }
+        self.shared.store.management_signals.pairing_changed();
         self.reconcile_exposure_for_roster(pubkey, &withdrawal)
             .await;
     }

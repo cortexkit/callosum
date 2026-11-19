@@ -53,6 +53,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         "IDENTITY_READ_OPERATION",
         "ACCOUNT_READ_OPERATION",
         "PEER_KEYS_READ_OPERATION",
+        "PEER_KEYS_WATCH_OPERATION",
     ];
     const OPERATION_POLICY: &[(&str, &str)] = &[
         ("fed.effect_status", "any local caller"),
@@ -64,6 +65,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.hub_set", "direct caller"),
         ("callosum.leaf_bridge_open", "reserved:ckbus"),
         ("callosum.peer_keys_read", "any local caller"),
+        ("callosum.peer_keys_watch", "any local caller"),
         ("callosum.device_approvals_read", "direct caller"),
         ("callosum.device_approvals_watch", "direct caller"),
         ("callosum.device_approval_answer", "direct caller"),
@@ -199,6 +201,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "HUB_SET_OPERATION" => "callosum.hub_set",
                 "LEAF_BRIDGE_OPEN_OPERATION" => "callosum.leaf_bridge_open",
                 "PEER_KEYS_READ_OPERATION" => "callosum.peer_keys_read",
+                "PEER_KEYS_WATCH_OPERATION" => "callosum.peer_keys_watch",
                 "device_approvals::READ" => "callosum.device_approvals_read",
                 "device_approvals::WATCH" => "callosum.device_approvals_watch",
                 "device_approvals::ANSWER" => "callosum.device_approval_answer",

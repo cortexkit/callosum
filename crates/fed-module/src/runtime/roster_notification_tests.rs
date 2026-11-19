@@ -2,6 +2,66 @@ use super::*;
 use std::io::Write;
 
 #[tokio::test]
+async fn pairing_revision_waits_for_admission_publication() {
+    use crate::store::{
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
+        RdvPairingConfirmationOutcome,
+    };
+
+    let (root, shared) = catalog_test_shared("peer-keys-pairing-wake", Vec::new());
+    let runtime = Arc::new(RendezvousRuntime::new(
+        Arc::clone(&shared),
+        AcceptRouter::new(Arc::clone(&shared.store)),
+    ));
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let _peer = runtime.add_peer_runtime(
+        synthetic_peer_from_registry(&shared, peer, &snapshot_registry_row(peer)),
+        PeerOrigin::RendezvousDiscovered,
+    );
+    let path = root.join("store.db");
+    let id = subc_protocol::MachineId::parse("853ecdb6e1681c3dc8c1c578d14c23a2").unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, i64::MAX as u64, Some(&id)).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, Some(&id), "computer").unwrap(),
+        RdvPairingConfirmationOutcome::Granted,
+    );
+
+    let mut changes = runtime.management_signals().subscribe_pairing();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    shared.sharing.set_work_hook("register", move || {
+        entered_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    });
+    let worker = Arc::clone(&runtime);
+    let refresh = tokio::spawn(async move { worker.refresh_roster_entry_from_store(peer).await });
+    tokio::time::timeout(Duration::from_secs(30), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let woke_before_admission = changes.has_changed().unwrap();
+    release_tx.send(()).unwrap();
+    assert!(
+        !woke_before_admission,
+        "pairing revision woke before admission was installed"
+    );
+    tokio::time::timeout(Duration::from_secs(30), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let reading = Arc::clone(&runtime);
+    let keys = run_blocking("peer keys after roster publication", move || {
+        reading.peer_keys_read()
+    })
+    .await
+    .unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].public_key, peer);
+    refresh.await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
 async fn security_downgrades_survive_a_full_control_queue() {
     let mut suspended = test_org_member_entry(1, unix_now_ms());
     suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
