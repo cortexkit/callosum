@@ -1,4 +1,5 @@
 use super::*;
+use fed_core::rdv::lower_pubkey_initiates;
 use fed_core::rdv::message::CandidateKind;
 use fed_core::time::now_ms as unix_now_ms;
 
@@ -132,9 +133,7 @@ pub trait ControlHooks: Send + Sync {
 
     /// Recheck authority just before sending a queued relay open. A read error
     /// must refuse. This step never grants permission to redeem the response.
-    async fn before_relay_open(&self, _peer: PublicKey) -> Result<(), RelayControlError> {
-        Ok(())
-    }
+    async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError>;
 
     /// Attach local receipt metadata before the grant waiter can observe it.
     async fn capture_relay_attempt(
@@ -679,8 +678,8 @@ where
                     let Some(queued) = queued else { return Err(ControlError::Protocol("relay request producer closed".into())); };
                     let request = queued.request;
                     if !request.response.is_closed() {
-                        if let Err(error) = client.host.before_relay_open(request.peer).await {
-                            let _ = request.response.send(Err(error));
+                        if !lower_pubkey_initiates(local_pubkey, request.peer) {
+                            let _ = request.response.send(Err(RelayControlError::AdmissionRefused));
                             continue;
                         }
                         if let Some(admission) = queued.admission {
@@ -688,6 +687,10 @@ where
                                 let _ = request.response.send(Err(RelayControlError::AdmissionRefused));
                                 continue;
                             }
+                        }
+                        if let Err(error) = client.host.before_relay_open(request.peer).await {
+                            let _ = request.response.send(Err(error));
+                            continue;
                         }
                         send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
                     }

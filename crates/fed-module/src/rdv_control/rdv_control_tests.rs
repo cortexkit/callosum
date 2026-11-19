@@ -1423,6 +1423,20 @@ fn test_runtime_with_peer_and_control(
     peer: Option<(PublicKey, bool)>,
     control_address: Option<std::net::SocketAddr>,
 ) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
+    test_runtime_with_identity(
+        tag,
+        peer,
+        control_address,
+        Arc::new(DeviceKeypair::generate().unwrap()),
+    )
+}
+
+fn test_runtime_with_identity(
+    tag: &str,
+    peer: Option<(PublicKey, bool)>,
+    control_address: Option<std::net::SocketAddr>,
+    keypair: Arc<DeviceKeypair>,
+) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
     let root = std::env::temp_dir().join(format!(
         "fed-rdv-control-{tag}-{}-{}",
         std::process::id(),
@@ -1432,7 +1446,6 @@ fn test_runtime_with_peer_and_control(
             .as_nanos()
     ));
     std::fs::create_dir_all(&root).unwrap();
-    let keypair = Arc::new(DeviceKeypair::generate().unwrap());
     let peers = peer
         .as_ref()
         .map(|(public_key, _verified)| {
@@ -3835,13 +3848,97 @@ async fn first_challenge_read_times_out() {
     std::fs::remove_dir_all(root).ok();
 }
 
+async fn assert_queued_relay_open_refused(
+    shared: &Arc<Shared>,
+    runtime: &Arc<RendezvousRuntime>,
+    peer: PublicKey,
+) {
+    let account_key = AccountSigningKeyPair::from_seed("account-key-test", [19; 32]);
+    let (credential, claims, config, challenge) =
+        authenticated_session_inputs(shared, &account_key);
+    let (relay, mut requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, mut candidates) = watch::channel(CandidateSet::empty());
+    // Only hello and candidate_update may reach the sink.
+    let (mut socket, third_write) = ScriptedControlSocket::blocked_after(2, Vec::new());
+    let generation = runtime.begin_control_reconnect();
+    let refusal = timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            _ = third_write => panic!("refused relay open reached the control sink"),
+            outcome = relay.request_grant(peer) => outcome.unwrap_err(),
+            result = test_authenticated_control_session(
+                &mut socket, shared, runtime, &config, &credential, &claims,
+                challenge, generation, &mut requests, &mut candidates,
+            ) => panic!("control session ended without settling its waiter: {result:?}"),
+        }
+    })
+    .await
+    .expect("relay open waiter must settle");
+    assert_eq!(refusal, RelayControlError::AdmissionRefused);
+    assert_eq!(socket.sent.len(), 2);
+}
+
+#[tokio::test]
+async fn queued_relay_open_refuses_a_tombstoned_peer() {
+    let (root, shared, runtime) = test_runtime("queued-relay-tombstone");
+    let peer = initiator_peers(shared.keypair.public(), 1)[0];
+    shared
+        .store
+        .rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: peer.to_hex(),
+            enrollment_id: "retired-enrollment".into(),
+            generation: DecimalString::from(1),
+            supersession_generation: None,
+            issued_at_ms: DecimalString::from(1),
+        })
+        .unwrap();
+    assert_queued_relay_open_refused(&shared, &runtime, peer).await;
+    shared.shutdown.cancel();
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn queued_relay_open_refuses_when_the_tombstone_lookup_fails() {
+    let (root, shared, runtime) = test_runtime("queued-relay-lookup-error");
+    let peer = initiator_peers(shared.keypair.public(), 1)[0];
+    rusqlite::Connection::open(root.join("store.db"))
+        .unwrap()
+        .execute("DROP TABLE rdv_tombstone_summary", [])
+        .unwrap();
+    assert_queued_relay_open_refused(&shared, &runtime, peer).await;
+    shared.shutdown.cancel();
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn queued_relay_open_refuses_when_the_local_key_sorts_higher() {
+    let (root, shared, runtime) = test_runtime("queued-relay-key-order");
+    let peer = std::iter::repeat_with(|| DeviceKeypair::generate().unwrap().public())
+        .find(|peer| lower_pubkey_initiates(*peer, shared.keypair.public()))
+        .unwrap();
+    assert_queued_relay_open_refused(&shared, &runtime, peer).await;
+    shared.shutdown.cancel();
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn stalled_control_write_reconnects_through_snapshot_and_applies_queued_tombstone() {
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [20; 32]);
-    let peer = DeviceKeypair::generate().unwrap().public();
+    let identity = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer = initiator_peers(identity.public(), 1)[0];
     let authority_peer = DeviceKeypair::generate().unwrap().public();
-    let (root, shared, runtime) =
-        test_runtime_with_peer("control-write-reconnect", Some((peer, true)));
+    let (root, shared, runtime) = test_runtime_with_identity(
+        "control-write-reconnect",
+        Some((peer, true)),
+        None,
+        identity,
+    );
     let authority_entry = shared
         .store
         .roster_commit(authority_peer, org_member(1, false))
@@ -3984,8 +4081,8 @@ async fn stalled_control_write_reconnects_through_snapshot_and_applies_queued_to
 #[tokio::test(start_paused = true)]
 async fn timed_out_control_write_clears_connected_health() {
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [21; 32]);
-    let peer = DeviceKeypair::generate().unwrap().public();
     let (root, shared, runtime) = test_runtime("control-write-health");
+    let peer = initiator_peers(shared.keypair.public(), 1)[0];
     let (mut stalled, write_blocked) = ScriptedControlSocket::blocked_after(2, Vec::new());
     let (relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());

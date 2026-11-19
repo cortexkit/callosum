@@ -10,7 +10,7 @@ use std::{
 
 use cortexkit_fed_client::control::{
     CandidateAdvertisement, ControlClient, ControlCredential, ControlCredentials, ControlError,
-    ControlHooks, ControlStatus, RegistryUpdate,
+    ControlHooks, ControlStatus, RegistryUpdate, RelayControlError,
 };
 use fed_core::time::now_ms as unix_now_ms;
 use fed_core::{
@@ -469,6 +469,14 @@ impl ControlHooks for CallosumControl<'_> {
             .apply_live_candidates(peer, candidates)
             .now_or_never()
             .is_some()
+    }
+
+    async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError> {
+        let store = Arc::clone(&self.shared.store);
+        match blocking_control_unit(move || store.rdv_is_tombstoned(peer)).await {
+            Ok(Ok(false)) => Ok(()),
+            _ => Err(RelayControlError::AdmissionRefused),
+        }
     }
 
     async fn capture_relay_attempt(

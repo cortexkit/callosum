@@ -117,7 +117,7 @@ pub enum RelayControlError {
     Protocol(String),
     /// The pending open did not get a grant in time.
     GrantWaitExpired,
-    /// Durable peer authority could not be established.
+    /// Key order or the host's peer admission check refused this relay open.
     AdmissionRefused,
 }
 

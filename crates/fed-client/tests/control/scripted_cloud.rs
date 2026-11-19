@@ -308,7 +308,10 @@ async fn control_sequence_gap_cannot_commit_or_ack_a_tombstone() {
 
 #[tokio::test]
 async fn control_tombstone_lookup_error_prevents_a_relay_open_write() {
-    let cloud = CloudScript::new().await;
+    let mut cloud = CloudScript::new().await;
+    if !fed_core::rdv::lower_pubkey_initiates(cloud.identity.public(), cloud.peer.public()) {
+        std::mem::swap(&mut cloud.identity, &mut cloud.peer);
+    }
     let store = MemoryStore::new();
     store.state.lock().unwrap().tombstone_lookup_failed = true;
     let mirror = RegistryMirror::new(Arc::clone(&store));
