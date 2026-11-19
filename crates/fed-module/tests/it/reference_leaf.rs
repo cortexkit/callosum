@@ -502,9 +502,12 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
         };
         assert_eq!(kind.as_deref(), Some("response"));
         assert_eq!(body.as_deref(), Some(MUTATION_BODY));
-        assert!(!binary);
+        // A status reply does not declare whether the original response was
+        // binary. The recovered flag marks the bytes as opaque, not as a
+        // wire declaration about the original response.
+        assert!(binary);
     };
     let (recovered, ()) = tokio::join!(focal, drive_loss);
-    assert_response(&recovered.unwrap(), false, MUTATION_BODY);
+    assert_response(&recovered.unwrap(), true, MUTATION_BODY);
     link.shutdown().await;
 }
