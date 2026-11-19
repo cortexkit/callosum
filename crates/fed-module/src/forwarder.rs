@@ -804,7 +804,7 @@ impl PureDedupTracker {
     }
 
     // A poisoned tracker cannot establish either a free ID or a duplicate.
-    // Neither dispatch nor a zero-dispatch proof is safe in that case.
+    // Neither dispatching the call nor answering that it never ran is safe then.
     fn unavailable() -> AdmissionDecision {
         AdmissionDecision::Refuse {
             code: "fed_dispatch_ambiguous",

@@ -706,9 +706,9 @@ impl FedStore {
     /// Append an epoch poison alarm. Poison history is intentionally never
     /// deleted.
     ///
-    /// The epoch cache decides whether a mutation may be admitted, so it is
-    /// tier 2 in `lock_poison`: a poisoned cache keeps refusing to change, and
-    /// its reads keep it fail-closed, exactly as before that policy existed.
+    /// The epoch cache decides whether a mutation may be admitted, so after a
+    /// panic under its lock it stays refused: it is never changed again, and
+    /// every read reports all epochs poisoned.
     pub fn poison_peer_epoch(
         &self,
         peer_fp: &str,

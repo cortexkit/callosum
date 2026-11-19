@@ -27,9 +27,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    coordinator::QUEUE_TIMEOUT, work::Work, ClientCoordinator, ClientStore, CoordinatorError,
-    OriginMutation, OriginSession, RecoverySettlement, RecoveryWaiters, Terminal, Watch,
-    WatchError,
+    coordinator::{OriginMutation, QUEUE_TIMEOUT},
+    work::Work,
+    ClientCoordinator, ClientStore, CoordinatorError, OriginSession, RecoverySettlement,
+    RecoveryWaiters, Terminal, Watch, WatchError,
 };
 
 /// The origin's dispatch classification, not an authorization decision.
@@ -955,8 +956,9 @@ impl<S: ClientStore> QueuedMutation<S> {
                 return Err(unknown_mutation(effect, error.to_string()));
             }
         }
-        // The successor takes the same lane and delivers only after reconciliation
-        // has committed. A transport close by itself proves nothing.
+        // The next connection takes over this call and answers only once it has
+        // asked the peer for the call's recorded outcome and saved it. A closed
+        // transport by itself proves nothing about whether the call ran.
         match wait_reply(&work, deadline, recovered).await {
             Ok(RecoverySettlement::Recorded { kind, binary, body }) => {
                 Ok(Terminal { kind, binary, body })

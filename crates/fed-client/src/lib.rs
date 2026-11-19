@@ -1,7 +1,8 @@
 //! Client-side federation for devices that dial peers without serving requests.
 //!
 //! `daemon-host` is for trusted hosts only; it exposes raw relay setup and
-//! registry transactions that bypass the leaf client's admission checks.
+//! registry transactions that skip the leaf client's checks on which peers are
+//! paired, revoked or allowed to open a relay.
 
 #![forbid(unsafe_code)]
 

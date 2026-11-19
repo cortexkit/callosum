@@ -26,7 +26,8 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing = "0.1"
 
 [features]
-# Trusted host only; bypasses admission enforced by the leaf client.
+# Trusted host only. Exposes raw relay setup and registry writes that skip the
+# leaf client's checks on which peers are paired, revoked or allowed to relay.
 daemon-host = []
 # Lets the SQLite-backed integration tests observe recovery's pacing without changing it.
 test-probes = []

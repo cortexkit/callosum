@@ -179,7 +179,8 @@ pub enum RelayControlError {
     Protocol(String),
     /// The pending open did not get a grant in time.
     GrantWaitExpired,
-    /// Key order or the host's peer admission check refused this relay open.
+    /// Refused before sending: only the side whose public key sorts lower may
+    /// open a relay, and the host's check (paired, not revoked) must pass.
     AdmissionRefused,
 }
 

@@ -87,9 +87,10 @@ pub fn ledgered_terminal_disposition(
     };
     match error.code.as_str() {
         "fed_body_too_large" => Recorded,
-        // fed-wire §8.8 lists the non-dispatch proofs. A ledgered
-        // fed_target_unavailable requires a durable non-dispatch proof (§8.5);
-        // a generic fed_internal from an older peer does not establish one.
+        // These codes prove the call never ran (docs/fed-wire.md §8.8 lists
+        // them). fed_target_unavailable counts only because the serving side
+        // records "never dispatched" in its ledger before sending it (§8.5).
+        // A generic fed_internal proves nothing, so it is not listed.
         "fed_not_exposed"
         | "fed_unknown_module"
         | "fed_bad_call"

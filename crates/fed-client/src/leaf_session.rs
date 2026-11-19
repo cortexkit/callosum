@@ -220,7 +220,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if negotiated.peer_supports_effects() {
             let peer = session.peer_epoch().clone();
             // A watermark lets the destination prune its ledger. Wait until
-            // recovery has checked for storage loss, even if no rows settled.
+            // the reconnect's recovery pass (which asks the peer about every
+            // unsettled call and checks the peer's ledger still holds a known
+            // recorded call) has finished, even if no rows settled.
             match self
                 .store_call(move |store| {
                     read_epoch_watermark(store, &peer.fingerprint, &peer.ledger_epoch)
