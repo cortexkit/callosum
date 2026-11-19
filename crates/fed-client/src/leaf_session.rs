@@ -23,8 +23,8 @@ use tokio::{
 use crate::{
     coordinator::QUEUE_TIMEOUT,
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
-    pending_status_queries, route_status_reply, ClientCoordinator, ClientStore, CoordinatorError,
-    OriginCallError, OriginSession, PendingStatusQueries,
+    pending_status_queries, read_epoch_watermark, route_status_reply, ClientCoordinator,
+    ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
 };
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
@@ -217,6 +217,25 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .await;
         }
         let session = result?;
+        if negotiated.peer_supports_effects() {
+            let peer = session.peer_epoch().clone();
+            // A watermark lets the destination prune its ledger. Wait until
+            // recovery has checked for storage loss, even if no rows settled.
+            match self
+                .store_call(move |store| {
+                    read_epoch_watermark(store, &peer.fingerprint, &peer.ledger_epoch)
+                })
+                .await
+            {
+                Ok(Some(watermark)) => {
+                    let _ = timeout(QUEUE_TIMEOUT, session.handle.set_watermark(watermark)).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(target: "fed_client", "leaf session watermark load failed: {error}")
+                }
+            }
+        }
         router.installed = Some(session.clone());
         if let Some((generation, body)) = router.early_catalog.take() {
             session

@@ -1720,9 +1720,18 @@ async fn origin_call_binary_error_cannot_prove_zero_dispatch() {
 }
 
 async fn leaf_transport() -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {
+    leaf_transport_with_keys(
+        Arc::new(DeviceKeypair::generate().unwrap()),
+        Arc::new(DeviceKeypair::generate().unwrap()),
+    )
+    .await
+}
+
+async fn leaf_transport_with_keys(
+    leaf_key: Arc<DeviceKeypair>,
+    server_key: Arc<DeviceKeypair>,
+) -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {
     let (mut local, mut remote) = tokio::io::duplex(1 << 20);
-    let leaf_key = Arc::new(DeviceKeypair::generate().unwrap());
-    let server_key = Arc::new(DeviceKeypair::generate().unwrap());
     let pins = [leaf_key.public()];
     let (leaf_noise, server_noise) = timeout(GUARD, async {
         tokio::join!(
@@ -2017,6 +2026,47 @@ impl Drop for LeafPeer {
     fn drop(&mut self) {
         self.driver.abort();
     }
+}
+
+#[tokio::test]
+async fn clean_leaf_reconnect_seeds_durable_watermark_without_new_calls() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let leaf_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let server_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let (local, remote) =
+        leaf_transport_with_keys(Arc::clone(&leaf_key), Arc::clone(&server_key)).await;
+    let (opened, mut first) =
+        LeafPeer::connect_transport(&client, local, remote, serving_hello()).await;
+    first.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    let mutation = client
+        .begin_mutation(&session, "remote".into(), "write".into())
+        .await
+        .unwrap();
+    let effect = mutation.effect().clone();
+    mutation.settle_never_written().await.unwrap();
+    session.close();
+    drop(first);
+
+    let (local, remote) = leaf_transport_with_keys(leaf_key, server_key).await;
+    let (opened, mut successor) =
+        LeafPeer::connect_transport(&client, local, remote, serving_hello()).await;
+    successor.empty_catalog().await;
+    timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    let event = timeout(GUARD, successor.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let SessionEvent::Keepalive {
+        confirmed_watermark,
+        confirmed_effects,
+    } = event
+    else {
+        panic!("expected an idle reconnect keepalive, got {event:?}");
+    };
+    assert_eq!(confirmed_watermark, Some(effect));
+    assert!(confirmed_effects.is_none());
+    client.shutdown().await;
 }
 
 #[tokio::test]
