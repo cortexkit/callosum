@@ -2707,7 +2707,7 @@ mod tests {
     /// A supersession watermark only means something for a named enrollment
     /// lineage, so `supersession_generation` and `enrollment_id` travel
     /// together on a registry row, and a tombstone carrying a watermark names
-    /// its lineage (.cortexkit/internal-docs/designs/t1-tombstone-supersession.md).
+    /// its lineage.
     #[test]
     fn lineage_fields_are_refused_when_only_half_present() {
         let row = |enrollment_id: &str, supersession_generation: Option<u64>| RegistryRow {

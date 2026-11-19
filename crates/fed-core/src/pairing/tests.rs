@@ -634,3 +634,13 @@ async fn computer_result_frame_vectors_match_plaintext_and_records() {
         assert_eq!(wire, bytes(&record["transport_record_hex"]), "{id}");
     }
 }
+
+/// The crate ships its own copy of the word list so it builds from crates.io;
+/// it must stay identical to the published test vectors.
+#[test]
+fn packaged_word_list_matches_the_published_vectors() {
+    assert_eq!(
+        WORDLIST_BYTES,
+        include_str!("../../../../test-vectors/fed-pairing-v1/bip39-english.txt")
+    );
+}

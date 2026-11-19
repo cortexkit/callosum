@@ -436,3 +436,13 @@ fn malformed_authenticator_fields_and_cbor_are_typed() {
     ]);
     assert_eq!(field(&duplicate, "fmt"), Err(AttestError::Cbor));
 }
+
+/// The crate ships its own copy of Apple's root so it builds from crates.io;
+/// it must stay identical to the published test vectors.
+#[test]
+fn packaged_apple_root_matches_the_published_vectors() {
+    assert_eq!(
+        APPLE_ROOT_CA_DER,
+        include_bytes!("../../../../test-vectors/app-attest-v1/apple-app-attestation-root-ca.der")
+    );
+}

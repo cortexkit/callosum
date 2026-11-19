@@ -76,7 +76,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 
 [workspace.package]
 edition = "2021"
-license = "UNLICENSED"
 publish = false
 # The newest API the code relies on, `AtomicU64::try_update`, is stable since
 # Rust 1.95.0, so an older minimum may work. 1.99 is declared because it is the

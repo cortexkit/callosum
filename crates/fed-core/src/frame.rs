@@ -3102,7 +3102,7 @@ mod tests {
             "keepalive_interval_ms": 15000,
             "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
             "ledger_epoch": "epoch-a",
-            "device_name": "alex-laptop"
+            "device_name": "example-laptop"
         }"#;
         let FedHeader::Hello(hello) = parse_header(bytes).expect("hello parses") else {
             panic!("expected hello");
@@ -3137,7 +3137,7 @@ mod tests {
             "keepalive_interval_ms":15000,
             "incarnation":"1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
             "ledger_epoch":"epoch-a",
-            "device_name":"alex-laptop",
+            "device_name":"example-laptop",
             "zz_field_from_a_later_build":{"nested":[1,"two",null]}
         }"#;
         let FedHeader::Hello(hello) =
@@ -3146,7 +3146,7 @@ mod tests {
             panic!("expected hello");
         };
         assert_eq!(hello.ledger_epoch, "epoch-a");
-        assert_eq!(hello.device_name.as_deref(), Some("alex-laptop"));
+        assert_eq!(hello.device_name.as_deref(), Some("example-laptop"));
     }
 
     #[test]
@@ -3336,7 +3336,7 @@ mod tests {
             "keepalive_interval_ms": 15_000,
             "incarnation": TEST_INCARNATION,
             "ledger_epoch": "epoch-a",
-            "device_name": "alex-laptop",
+            "device_name": "example-laptop",
         }))
     }
 

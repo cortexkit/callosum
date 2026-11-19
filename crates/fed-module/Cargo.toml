@@ -39,7 +39,7 @@ fault-hooks = ["dep:tracing-subscriber"]
 
 [dependencies]
 cortexkit-fed-client = { path = "../fed-client", features = ["daemon-host"] }
-fed-core = { path = "../fed-core" }
+fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }

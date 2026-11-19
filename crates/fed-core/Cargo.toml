@@ -1,13 +1,19 @@
 [package]
-name = "fed-core"
+name = "cortexkit-fed-core"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
-description = "InterSUBC federation core: profile/identity, Noise IK session layer, fed-frame codec, catalog filter/translate, effect-id minting. Pure protocol logic per docs/fed-wire.md; no subc wiring."
+license = "MIT"
+publish = true
+description = "CortexKit federation protocol core: Noise sessions, frame codec, pairing codes and rendezvous message types. Pure protocol logic; no network or storage."
+# Tests read fixtures from the repository's test-vectors folder, which is not
+# part of the published package, so they ship only in the repository.
+exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
+
+[lib]
+name = "fed_core"
 
 [dependencies]
-cortexkit-lease = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["unbounded_depth"] }
 snow = { workspace = true }
@@ -36,6 +42,11 @@ bytes = { workspace = true }
 unicode-normalization = "0.1"
 subtle = "2.6.1"
 zeroize = "1.9.0"
+
+# Only Windows needs it: key files there are protected with an owner-only ACL
+# instead of Unix file permissions.
+[target.'cfg(windows)'.dependencies]
+cortexkit-lease = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

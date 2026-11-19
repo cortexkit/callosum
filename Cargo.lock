@@ -426,7 +426,7 @@ dependencies = [
  "async-trait",
  "base64",
  "blake3",
- "fed-core",
+ "cortexkit-fed-core",
  "futures-util",
  "hex",
  "rand 0.9.4",
@@ -438,6 +438,37 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "cortexkit-fed-core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "blake3",
+ "bytes",
+ "ciborium",
+ "cortexkit-lease",
+ "curve25519-dalek",
+ "der",
+ "ed25519-dalek",
+ "futures-util",
+ "hex",
+ "hmac",
+ "log",
+ "p256",
+ "p384",
+ "rand 0.9.4",
+ "serde",
+ "serde_json",
+ "sha2",
+ "snow",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite",
+ "unicode-normalization",
+ "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -816,37 +847,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
-name = "fed-core"
-version = "0.1.0"
-dependencies = [
- "base64",
- "blake3",
- "bytes",
- "ciborium",
- "cortexkit-lease",
- "curve25519-dalek",
- "der",
- "ed25519-dalek",
- "futures-util",
- "hex",
- "hmac",
- "log",
- "p256",
- "p384",
- "rand 0.9.4",
- "serde",
- "serde_json",
- "sha2",
- "snow",
- "subtle",
- "tokio",
- "tokio-tungstenite",
- "unicode-normalization",
- "x509-cert",
- "zeroize",
-]
-
-[[package]]
 name = "fed-module"
 version = "0.1.0"
 dependencies = [
@@ -857,6 +857,7 @@ dependencies = [
  "cortexkit-bus-client",
  "cortexkit-claustrum-client",
  "cortexkit-fed-client",
+ "cortexkit-fed-core",
  "cortexkit-lease",
  "cortexkit-log",
  "cortexkit-role-agent-inbox",
@@ -868,7 +869,6 @@ dependencies = [
  "cortexkit-test-support",
  "default-net",
  "ed25519-dalek",
- "fed-core",
  "fed-module",
  "futures-util",
  "hex",

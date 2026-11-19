@@ -29,7 +29,7 @@ const WORDS_LABEL: &[u8] = b"ck-fed-pair-words-v1";
 const AUDIT_LABEL: &[u8] = b"ck-fed-pair-words-audit-v1";
 const DUMMY_PSK: [u8; 32] = [0xd0; 32];
 const WORDLIST_BYTES: &str =
-    include_str!("../../../../test-vectors/fed-pairing-v1/bip39-english.txt");
+    include_str!("../../data/bip39-english.txt");
 static WORDLIST: LazyLock<Vec<&'static str>> = LazyLock::new(|| WORDLIST_BYTES.lines().collect());
 
 fn blake2s() -> Box<dyn Hash> {

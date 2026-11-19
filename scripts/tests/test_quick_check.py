@@ -32,7 +32,7 @@ class SelectionTests(unittest.TestCase):
     def test_one_library_module_is_filtered(self):
         e2e, commands = quick.plan(["crates/fed-core/src/catalog.rs"], ROOT)
         self.assertFalse(e2e)
-        self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "fed-core", "--lib", "catalog::"]])
+        self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib", "catalog::"]])
 
     def test_fed_client_directory_uses_package_name(self):
         self.assertEqual(quick.plan(["crates/fed-client/README.md"], ROOT),
@@ -60,7 +60,7 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(path=path):
                 _, commands = quick.plan(["crates/fed-core/src/" + path,
                                           "crates/fed-core/src/catalog.rs"], ROOT)
-                self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "fed-core", "--lib"],
+                self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib"],
                                             ["cargo", "test", "--locked", "-p", "fed-module", "--lib"]])
 
     def test_provider_full_library_suites_keep_selected_integration_tests(self):
@@ -79,17 +79,17 @@ class SelectionTests(unittest.TestCase):
 
     def test_shared_roots_and_deleted_files_fall_back_to_package(self):
         for path in ("crates/fed-core/src/lib.rs", "crates/fed-core/src/deleted.rs"):
-            self.assertEqual(quick.plan([path], ROOT)[1], [["cargo", "test", "--locked", "-p", "fed-core"]])
+            self.assertEqual(quick.plan([path], ROOT)[1], [["cargo", "test", "--locked", "-p", "cortexkit-fed-core"]])
 
     def test_manifest_supersedes_module_filter(self):
         _, commands = quick.plan(["Cargo.toml", "crates/fed-core/src/catalog.rs"], ROOT)
         self.assertEqual(commands, [["cargo", "test", "--locked", "-p", crate]
-                                    for crate in ("fed-core", "fed-module", "cortexkit-fed-client")])
+                                    for crate in ("cortexkit-fed-core", "fed-module", "cortexkit-fed-client")])
 
     def test_test_target_and_multiple_crates(self):
         _, commands = quick.plan(["crates/fed-module/tests/it/rig_ports.rs", "crates/fed-core/src/catalog.rs"], ROOT)
         self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", "rig_ports::"], commands)
-        self.assertIn(["cargo", "test", "--locked", "-p", "fed-core", "--lib", "catalog::"], commands)
+        self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib", "catalog::"], commands)
         self.assertEqual(len(commands), 2 + len(quick.FED_MODULE_SOURCE_GUARDS))
 
     def test_any_fed_module_change_runs_every_source_guard(self):
@@ -124,13 +124,13 @@ class SelectionTests(unittest.TestCase):
                      "test-vectors/room2-fed-exposure-carriage.json"):
             with self.subTest(path=path):
                 self.assertEqual(quick.plan([path], ROOT),
-                                 (False, [["cargo", "test", "--locked", "-p", "fed-core"],
+                                 (False, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core"],
                                           ["cargo", "test", "--locked", "-p", "fed-module"]]))
 
     def test_vector_change_supersedes_module_filter(self):
         _, commands = quick.plan(["test-vectors/push-submit/x.json", "crates/fed-core/src/catalog.rs"], ROOT)
-        self.assertIn(["cargo", "test", "--locked", "-p", "fed-core"], commands)
-        self.assertNotIn(["cargo", "test", "--locked", "-p", "fed-core", "--lib", "catalog::"], commands)
+        self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-core"], commands)
+        self.assertNotIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib", "catalog::"], commands)
 
 
 class GateTests(unittest.TestCase):

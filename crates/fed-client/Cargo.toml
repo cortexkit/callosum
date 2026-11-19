@@ -3,16 +3,18 @@ name = "cortexkit-fed-client"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
-# Publishing to crates.io requires separate approval from the repository owner (the maintainer).
-publish = false
-description = "Client-side federation for devices that dial peers without serving requests."
+license = "MIT"
+publish = true
+description = "Client side of the CortexKit federation protocol, for phones and desktop apps that dial a user's computers without serving requests."
+# Tests read fixtures from the repository's test-vectors folder, which is not
+# part of the published package, so they ship only in the repository.
+exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
 
 [dependencies]
 async-trait = "0.1"
 base64 = { workspace = true }
 blake3 = { workspace = true }
-fed-core = { path = "../fed-core" }
+fed-core = { package = "cortexkit-fed-core", path = "../fed-core", version = "0.1.0" }
 futures-util = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }

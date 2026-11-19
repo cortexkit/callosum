@@ -32,7 +32,7 @@ E2E_PATHS = (
     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
     "scripts/lib/motor_submit.sh",
 )
-CRATES = {"fed-core": "fed-core", "fed-module": "fed-module", "fed-client": "cortexkit-fed-client"}
+CRATES = {"fed-core": "cortexkit-fed-core", "fed-module": "fed-module", "fed-client": "cortexkit-fed-client"}
 FED_CLIENT_SOURCE_GUARDS = (
     "runtime::tests::runtime_makes_no_raw_network_write",
     "runtime::tests::fed_client_does_not_recover_poisoned_locks",
