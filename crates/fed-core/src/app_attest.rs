@@ -17,8 +17,7 @@ use x509_cert::{
 };
 
 /// Apple's App Attestation trust anchor, pinned independently of the OS roots.
-pub const APPLE_ROOT_CA_DER: &[u8] =
-    include_bytes!("../data/apple-app-attestation-root-ca.der");
+pub const APPLE_ROOT_CA_DER: &[u8] = include_bytes!("../data/apple-app-attestation-root-ca.der");
 
 #[derive(Debug, Clone)]
 pub struct RootCa(Certificate);

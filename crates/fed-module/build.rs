@@ -78,7 +78,9 @@ fn workspace_root(lock_path: &Path) -> PathBuf {
 /// Editing one changes the binary as much as editing `src` does.
 const PRODUCTION_INCLUDES: &[&str] = &[
     // The pairing word list, read by fed-core's `pairing` module.
-    "test-vectors/fed-pairing-v1/bip39-english.txt",
+    "crates/fed-core/data/bip39-english.txt",
+    // Apple's App Attestation root, read by fed-core's `app_attest` module.
+    "crates/fed-core/data/apple-app-attestation-root-ca.der",
 ];
 
 /// Production inputs for the workspace's crates. Integration tests live outside
@@ -595,21 +597,32 @@ mod tests {
         }
     }
 
-    /// The word list really is read by production code from the path listed
-    /// as a production include, so moving either one turns this red.
+    /// Each listed file really is read by production code from that path, so
+    /// moving either the file or its include turns this red.
     #[test]
-    fn the_pairing_word_list_include_matches_the_listed_path() {
+    fn production_includes_match_the_listed_paths() {
         let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let root = crate_dir.parent().unwrap().parent().unwrap();
-        let word_list = "test-vectors/fed-pairing-v1/bip39-english.txt";
-        assert!(PRODUCTION_INCLUDES.contains(&word_list));
-        assert!(root.join(word_list).is_file());
-        let pairing = std::fs::read_to_string(root.join("crates/fed-core/src/pairing/mod.rs"))
-            .expect("fed-core's pairing module is readable");
-        assert!(
-            pairing.contains(&format!("include_str!(\"../../../../{word_list}\")")),
-            "fed-core's pairing module no longer includes {word_list}"
-        );
+        for (include, reader, form) in [
+            (
+                "crates/fed-core/data/bip39-english.txt",
+                "crates/fed-core/src/pairing/mod.rs",
+                "include_str!(\"../../data/bip39-english.txt\")",
+            ),
+            (
+                "crates/fed-core/data/apple-app-attestation-root-ca.der",
+                "crates/fed-core/src/app_attest.rs",
+                "include_bytes!(\"../data/apple-app-attestation-root-ca.der\")",
+            ),
+        ] {
+            assert!(PRODUCTION_INCLUDES.contains(&include));
+            assert!(root.join(include).is_file());
+            let source = std::fs::read_to_string(root.join(reader)).expect("reader is readable");
+            assert!(
+                source.contains(form),
+                "{reader} no longer includes {include}"
+            );
+        }
     }
 
     #[test]
