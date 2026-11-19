@@ -20,19 +20,22 @@ fn a_ledger_write_does_not_hold_the_reachability_lock_across_its_transaction() {
                 // one is still inside its transaction.
                 let other = Arc::clone(&reachability);
                 thread::spawn(move || {
-                    let result = other.accrue_within_committed(Ok::<u64, ()>, |_| true);
+                    let result = other
+                        .accrue_within_committed(Ok::<u64, cortexkit_store::StoreError>, |_| true);
                     let _ = second_tx.send(result);
                 });
                 let second = second_rx.recv_timeout(Duration::from_secs(30));
-                Ok::<_, ()>((claimed, second))
+                Ok::<_, cortexkit_store::StoreError>((claimed, second))
             },
             |_| true,
         )
         .unwrap();
     assert_eq!(claimed, 100, "the first write claims all pending time");
     assert_eq!(
-        second.expect("the second write waited for the first one's transaction"),
-        Ok(0),
+        second
+            .expect("the second write waited for the first one's transaction")
+            .unwrap(),
+        0,
         "the second write must not spend time the first write already claimed"
     );
     std::fs::remove_dir_all(dir).ok();
@@ -45,17 +48,28 @@ fn a_write_that_does_not_commit_returns_its_claimed_time() {
     let failed = reachability.accrue_within_committed(
         |claimed| {
             assert_eq!(claimed, 100);
-            Err::<u64, &str>("rolled back")
+            Err::<u64, _>(cortexkit_store::StoreError::Backend("rolled back".into()))
         },
         |_| true,
     );
     assert!(failed.is_err());
-    let uncommitted = reachability.accrue_within_committed(Ok::<u64, ()>, |_| false);
-    assert_eq!(uncommitted, Ok(100), "a failed write gave its claim back");
-    let spent = reachability.accrue_within_committed(Ok::<u64, ()>, |_| true);
-    assert_eq!(spent, Ok(100), "an uncommitted write gave its claim back");
-    let after = reachability.accrue_within_committed(Ok::<u64, ()>, |_| true);
-    assert_eq!(after, Ok(0), "a committed write spent its claim");
+    let uncommitted =
+        reachability.accrue_within_committed(Ok::<u64, cortexkit_store::StoreError>, |_| false);
+    assert_eq!(
+        uncommitted.unwrap(),
+        100,
+        "a failed write gave its claim back"
+    );
+    let spent =
+        reachability.accrue_within_committed(Ok::<u64, cortexkit_store::StoreError>, |_| true);
+    assert_eq!(
+        spent.unwrap(),
+        100,
+        "an uncommitted write gave its claim back"
+    );
+    let after =
+        reachability.accrue_within_committed(Ok::<u64, cortexkit_store::StoreError>, |_| true);
+    assert_eq!(after.unwrap(), 0, "a committed write spent its claim");
     std::fs::remove_dir_all(dir).ok();
 }
 
