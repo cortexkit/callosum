@@ -687,5 +687,6 @@ fn announce_capabilities(
 }
 
 #[cfg(test)]
-#[path = "rdv_control/tests.rs"]
-mod tests;
+mod tests {
+    include!("rdv_control/rdv_control_tests.rs");
+}

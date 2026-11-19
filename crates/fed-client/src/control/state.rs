@@ -284,7 +284,7 @@ impl SessionState {
         is_snapshot: bool,
         bytes: &[u8],
     ) -> CursorAction {
-        // The worker sets server_seq on every signed payload it dispatches
+        // The rendezvous service sets `server_seq` on every signed payload it sends
         // (rdv-wire.md section 4). A payload without one is processed without
         // touching the cursor, so it cannot switch sequence checking off for
         // the frames after it.

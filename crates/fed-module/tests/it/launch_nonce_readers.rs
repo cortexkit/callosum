@@ -8,15 +8,15 @@
 //! mode; the SDK caches it and reuses it for HELLO and every route it opens.
 //!
 //! This scans the shipped source of every crate in the workspace. Comments and
-//! `#[cfg(test)]` items are skipped wherever in the file they sit (see
-//! `source_scan`), since tests may name the variables to check the strip;
-//! everything else is scanned. A line that names either variable, or the `subc_os` constants for
-//! them, is allowed only if it removes the variable from a child's environment
-//! (`env_remove`).
+//! `#[cfg(test)]` items and their included files are skipped, since tests may
+//! name the variables to check the strip. A line that names either variable,
+//! or the `subc_os` constants for them, is allowed only if it removes the
+//! variable from a child's environment (`env_remove`).
 
 use std::path::{Path, PathBuf};
 
-use crate::source_scan::{comment_free_text, literal_free_text, production_text};
+use crate::source_scan::{comment_free_text, literal_free_text, production_text, test_only_mask};
+use crate::test_includes::test_files;
 
 const NONCE_NAMES: [&str; 4] = [
     "SUBC_LAUNCH_NONCE",
@@ -69,15 +69,26 @@ fn production_sources() -> Vec<Source> {
         }
     }
     files.sort();
-    files
+    let files: Vec<_> = files
         .into_iter()
         .map(|path| {
             let raw = std::fs::read_to_string(&path).expect("readable source file");
-            Source {
-                lines: production_lines(&raw),
-                path,
-                raw,
-            }
+            (path, raw)
+        })
+        .collect();
+    let test_files = test_files(
+        files
+            .iter()
+            .map(|(path, raw)| (path.as_path(), raw.as_str())),
+        test_only_mask,
+    );
+    files
+        .into_iter()
+        .filter(|(path, _)| !test_files.contains(path))
+        .map(|(path, raw)| Source {
+            lines: production_lines(&raw),
+            path,
+            raw,
         })
         .collect()
 }

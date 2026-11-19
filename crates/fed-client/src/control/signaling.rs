@@ -187,8 +187,8 @@ where
     }
     Ok(())
 }
-/// Sends a candidate set produced by the single local publication gate and
-/// returns how many candidates it carried for connection logging.
+/// Sends the host's candidate advertisement and returns how many candidates
+/// were sent for connection logging.
 pub async fn send_candidate_update<W, C: CandidateAdvertisement>(
     ws: &mut W,
     state: &mut SessionState,
