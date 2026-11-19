@@ -1354,12 +1354,12 @@ where
     W::Error: fmt::Display,
     F: std::future::Future<Output = Result<bool, ControlError>>,
 {
-    let ack = notice
-        .notice_context()
-        .expect("typed device notice")
-        .ack(state.next_seq()?);
     // A receipt suppresses service replay, so send it only after persistence.
-    if persist(notice).await? {
+    if persist(notice.clone()).await? {
+        let ack = notice
+            .notice_context()
+            .expect("typed device notice")
+            .ack(state.next_seq()?);
         send_client_message(ws, &ack).await?;
     }
     Ok(())

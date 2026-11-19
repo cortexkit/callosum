@@ -224,6 +224,7 @@ async fn relay_grant_of_seq_is_extracted_by_single_decode() {
         control_url: "wss://control.example/v1/ws".into(),
         relay_base_url: "wss://relay.example".into(),
         allow_insecure_relay: false,
+        allow_insecure_enrollment: false,
         device_token_path: PathBuf::from("/tmp/unused-typed-grant"),
     };
     let (response, mut receive) = tokio::sync::oneshot::channel();
@@ -1599,6 +1600,7 @@ fn authenticated_session_inputs(
             control_url: "wss://control.example/v1/ws".to_string(),
             relay_base_url: "wss://relay.example".to_string(),
             allow_insecure_relay: false,
+            allow_insecure_enrollment: false,
             device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
         },
         ChallengeBody {
@@ -1710,6 +1712,7 @@ async fn deliver_server_message(
         control_url: "wss://control.example/v1/ws".to_string(),
         relay_base_url: "wss://relay.example".to_string(),
         allow_insecure_relay: false,
+        allow_insecure_enrollment: false,
         device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
     };
     let context = ControlSessionContext {
@@ -3304,6 +3307,7 @@ async fn deliver_tombstone(
         control_url: "wss://control.example/v1/ws".to_string(),
         relay_base_url: "wss://relay.example".to_string(),
         allow_insecure_relay: false,
+        allow_insecure_enrollment: false,
         device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
     };
     let context = ControlSessionContext {
@@ -3376,6 +3380,7 @@ fn control_test_config(
         control_url: format!("ws://{address}/v1/ws"),
         relay_base_url: "ws://relay.example".to_string(),
         allow_insecure_relay: true,
+        allow_insecure_enrollment: false,
         device_token_path,
     }
 }

@@ -63,6 +63,10 @@ impl EnrollmentClient {
     /// enrollment. A computer's journal must name an available staged key.
     pub async fn recover(&self) -> Result<(), EnrollmentError> {
         let _writer = self.writer.lock().await;
+        self.recover_unlocked().await
+    }
+
+    pub(super) async fn recover_unlocked(&self) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
         let push = self.push.clone();

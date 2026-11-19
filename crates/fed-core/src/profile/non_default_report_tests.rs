@@ -1,6 +1,4 @@
-//! The boot report of off-default knobs includes the two profile flags that
-//! relax transport safety: `wan_port_mapping` and the rendezvous block's
-//! `allow_insecure_relay`.
+//! The boot report lists non-default profile settings that relax transport safety.
 
 use super::*;
 use crate::identity::DeviceKeypair;
@@ -61,4 +59,35 @@ fn transport_flags_at_their_defaults_are_not_reported() {
         let profile = parse(&profile_json(wan, false));
         assert_eq!(profile.non_default_settings(), Vec::new());
     }
+}
+
+#[test]
+fn insecure_enrollment_is_independent_and_reported_only_when_enabled() {
+    let mut raw: serde_json::Value = serde_json::from_str(&profile_json(None, true)).unwrap();
+    let profile = parse(&raw.to_string());
+    assert!(!profile.rendezvous.unwrap().allow_insecure_enrollment);
+
+    raw["rendezvous"]["allow_insecure_enrollment"] = true.into();
+    let profile = parse(&raw.to_string());
+    assert!(
+        profile
+            .rendezvous
+            .as_ref()
+            .unwrap()
+            .allow_insecure_enrollment
+    );
+    assert!(profile
+        .non_default_settings()
+        .contains(&NonDefaultSetting::profile(
+            "allow_insecure_enrollment",
+            1,
+            0,
+        )));
+
+    raw["rendezvous"]["allow_insecure_enrollment"] = "true".into();
+    assert!(Profile::parse(
+        &raw.to_string(),
+        DeviceKeypair::generate().unwrap().public()
+    )
+    .is_err());
 }

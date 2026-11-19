@@ -250,6 +250,7 @@ pub struct EnrollmentClient {
     push: Option<Arc<dyn PushSealProvider>>,
     identity: Arc<dyn IdentityProvider>,
     signer: Arc<dyn CloudSigner>,
+    allow_insecure_http: bool,
     writer: tokio::sync::Mutex<()>,
     work: Arc<Work>,
 }
@@ -270,9 +271,17 @@ impl EnrollmentClient {
             push,
             identity,
             signer,
+            allow_insecure_http: false,
             writer: Default::default(),
             work: Arc::new(Work::default()),
         }
+    }
+
+    /// Allow plain HTTP for a development rendezvous service. By default,
+    /// enrollment credentials are sent only over HTTPS.
+    pub fn with_insecure_http(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
     }
 
     /// Start a new enrollment or install an immediate active response. Recover
@@ -283,10 +292,11 @@ impl EnrollmentClient {
         params: StartEnrollment,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
         let _writer = self.writer.lock().await;
+        self.recover_unlocked().await?;
         if self.pending().await?.is_some() {
             return Err(invalid("a pending enrollment already exists"));
         }
-        let http = Http::new(&params.control_url)?;
+        let http = Http::new(&params.control_url, self.allow_insecure_http)?;
         let ed25519 = self
             .signer
             .public_key()
@@ -389,6 +399,7 @@ impl EnrollmentClient {
         poll_errors: u32,
     ) -> Result<Option<EnrollmentOutcome>, EnrollmentError> {
         let _writer = self.writer.lock().await;
+        self.recover_unlocked().await?;
         let Some(mut pending) = self.pending().await? else {
             return Ok(None);
         };
@@ -421,7 +432,7 @@ impl EnrollmentClient {
             .await?
             .ok_or_else(|| invalid("no pending enrollment to withdraw"))?;
         self.owner_matches(&pending)?;
-        let http = Http::new(&pending.control_url)?;
+        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
         self.read_status(
             &http,
             &mut pending,
@@ -516,7 +527,7 @@ pub mod test_probes {
         bearer: &str,
         body: &EnrollRequest,
     ) -> Result<(EnrollmentSuccess, u64), EnrollmentError> {
-        Http::new(base)?.enroll(bearer, None, body).await
+        Http::new(base, true)?.enroll(bearer, None, body).await
     }
 }
 
@@ -644,7 +655,7 @@ impl EnrollmentClient {
         mut errors: u32,
     ) -> Result<Poll, EnrollmentError> {
         self.owner_matches(pending)?;
-        let http = Http::new(&pending.control_url)?;
+        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
         match self.poll_status(&http, pending).await {
             Ok(step) => Ok(step),
             Err(error) => match retry_delay(&error, &mut errors) {

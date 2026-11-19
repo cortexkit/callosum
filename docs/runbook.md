@@ -119,6 +119,11 @@ distinguishes that compatibility mode from an unreachable vault.
 `ck callosum` mutates plain JSON profiles on disk, then validates the result by
 parsing it back through the real profile loader before replacing the file.
 
+Enrollment start, resume and withdrawal require HTTPS. For an isolated
+development rendezvous service only, set `rendezvous.allow_insecure_enrollment`
+to `true` to permit plain HTTP. It defaults to `false` and logs a startup
+warning when enabled. `rendezvous.allow_insecure_relay` does not affect enrollment.
+
 **First setup is an empty profile, then daemon startup, then `fingerprint` and
 `add-peer`.** The daemon provisions its identity in the vault and records the
 X25519 and public Ed25519 identity halves in its store. Existing identities are

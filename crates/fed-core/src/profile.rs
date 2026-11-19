@@ -254,6 +254,8 @@ pub struct RendezvousConfig {
     pub control_url: String,
     pub relay_base_url: String,
     pub allow_insecure_relay: bool,
+    /// Development-only permission to send enrollment credentials over HTTP.
+    pub allow_insecure_enrollment: bool,
     /// Legacy token/journal import source; current credentials live in the vault.
     /// Only the old-vault compatibility mode continues using this file backend.
     pub device_token_path: PathBuf,
@@ -909,6 +911,8 @@ struct RawRendezvousConfig {
     relay_base_url: String,
     #[serde(default)]
     allow_insecure_relay: bool,
+    #[serde(default)]
+    allow_insecure_enrollment: bool,
     device_token_path: String,
 }
 
@@ -1383,6 +1387,7 @@ impl Profile {
                     control_url,
                     relay_base_url: config.relay_base_url,
                     allow_insecure_relay: config.allow_insecure_relay,
+                    allow_insecure_enrollment: config.allow_insecure_enrollment,
                     device_token_path: PathBuf::from(config.device_token_path),
                 })
             }
@@ -1480,6 +1485,7 @@ impl Profile {
             control_url: _,
             relay_base_url: _,
             allow_insecure_relay,
+            allow_insecure_enrollment,
             device_token_path: _,
         }) = rendezvous
         {
@@ -1488,6 +1494,13 @@ impl Profile {
             // relaxation this report exists to surface.
             if *allow_insecure_relay {
                 out.push(NonDefaultSetting::profile("allow_insecure_relay", 1, 0));
+            }
+            if *allow_insecure_enrollment {
+                out.push(NonDefaultSetting::profile(
+                    "allow_insecure_enrollment",
+                    1,
+                    0,
+                ));
             }
         }
         if *audit_retention_ms != DEFAULT_AUDIT_RETENTION_MS {

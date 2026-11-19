@@ -1,5 +1,6 @@
 //! Possession-proved renewal of the enrolled rendezvous device credential.
 //! Local expiry is a scheduling hint; only the service authorizes renewal.
+//! If an HTTP renewal reply is lost, a later eligible check may start another exchange.
 
 use std::{
     collections::HashSet,

@@ -59,6 +59,7 @@ pub struct Context {
     pub(crate) secrets: Arc<SecretSource>,
     pub(crate) device_key_path: PathBuf,
     pub(crate) control_url: String,
+    pub(crate) allow_insecure_enrollment: bool,
     pub(crate) store_path: PathBuf,
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
@@ -71,6 +72,7 @@ impl Context {
         secrets: Arc<SecretSource>,
         device_key_path: PathBuf,
         control_url: &str,
+        allow_insecure_enrollment: bool,
         store_path: PathBuf,
         renewal: Arc<Renewal>,
     ) -> Result<Self, String> {
@@ -92,6 +94,7 @@ impl Context {
             secrets,
             device_key_path,
             control_url: base.to_string(),
+            allow_insecure_enrollment,
             store_path,
             renewal,
             writer: Default::default(),
@@ -274,6 +277,7 @@ mod login_tests {
                 source.clone(),
                 h.path.with_extension("identity"),
                 "https://rdv.example/",
+                false,
                 h.path.with_extension("store"),
                 h.renewal.clone(),
             )

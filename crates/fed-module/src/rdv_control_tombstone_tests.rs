@@ -52,6 +52,7 @@ async fn deliver(
         control_url: "wss://control.example/v1/ws".to_string(),
         relay_base_url: "wss://relay.example".to_string(),
         allow_insecure_relay: false,
+        allow_insecure_enrollment: false,
         device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
     };
     let context = ControlSessionContext {

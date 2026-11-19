@@ -403,7 +403,7 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
             token(&device, EXPIRY, "installed"),
         ));
         let store = Arc::new(Memory::default());
-        let first = client(store.clone(), device.clone(), false);
+        let first = client(store.clone(), device.clone(), false).with_insecure_http(true);
         let outcome = first.start(start_params(url, ACCOUNT)).await.unwrap();
         assert!(matches!(outcome, EnrollmentOutcome::Pending { .. }));
         {
@@ -415,7 +415,7 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
         }
         first.shutdown().await;
         drop(first);
-        let second = client(store.clone(), device.clone(), false);
+        let second = client(store.clone(), device.clone(), false).with_insecure_http(true);
         assert!(matches!(
             second.poll(None, 0).await.unwrap(),
             Some(EnrollmentOutcome::Active { .. })
@@ -457,7 +457,7 @@ async fn active_reply_must_match_the_enrollment_account_and_device_before_writin
                 let url = format!("http://{}", listener.local_addr().unwrap());
                 let peer = tokio::spawn(app_rendezvous(listener, device.clone(), immediate, reply));
                 let store = Arc::new(Memory::default());
-                let client = client(store.clone(), device.clone(), false);
+                let client = client(store.clone(), device.clone(), false).with_insecure_http(true);
                 let start = client.start(start_params(url, ACCOUNT)).await;
                 let before = store.0.lock().unwrap().pending.clone();
                 let result = if immediate {
@@ -501,7 +501,7 @@ async fn immediate_active_reply_can_complete_an_explicit_account_switch() {
             token(&device, EXPIRY, "old-account"),
             AccountSigningKeyPair::from_seed("old-pin", [2; 32]).pin(),
         ));
-        let client = client(store.clone(), device, false);
+        let client = client(store.clone(), device, false).with_insecure_http(true);
         assert!(matches!(
             client.start(start_params(url, CHALLENGE)).await.unwrap(),
             EnrollmentOutcome::Active { .. }
@@ -511,6 +511,29 @@ async fn immediate_active_reply_can_complete_an_explicit_account_switch() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn enrollment_start_and_poll_recover_a_saved_install_first() {
+    for starting in [true, false] {
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let installed = token(&device, EXPIRY, "recovered-token");
+        let store = Arc::new(Memory::default());
+        let journal = json!({"credential":{"device_token":installed,"account_signing_key":pin()}});
+        store.0.lock().unwrap().transition = Some(serde_json::to_vec(&journal).unwrap());
+        let client = client(store.clone(), device, false);
+        if starting {
+            assert!(client
+                .start(start_params("not a URL".into(), ACCOUNT))
+                .await
+                .is_err());
+        } else {
+            assert!(client.poll(None, 0).await.unwrap().is_none());
+        }
+        let state = store.0.lock().unwrap();
+        assert_eq!(state.active, Some((installed, pin())));
+        assert!(state.transition.is_none());
+    }
 }
 
 #[tokio::test]
@@ -722,7 +745,8 @@ async fn enrollment_refuses_missing_signer_before_staging_or_network() {
         device,
         Arc::new(MissingSigner),
         Some(store),
-    );
+    )
+    .with_insecure_http(true);
     let result = client
         .start(StartEnrollment {
             control_url: "http://127.0.0.1:1".into(),
