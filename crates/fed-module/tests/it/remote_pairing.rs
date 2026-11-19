@@ -103,7 +103,9 @@ pub(super) async fn start_computer(
         peer_settings["address"] = json!(address);
     }
     let phone_vault = fed_core::profile::PHONE_VAULT_OPERATIONS[0];
-    let mut settings = json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[peer_settings],
+    // rig_profile() below also sets this; it is spelled out here because the
+    // profile is built in a variable, which the rig-profile guard cannot trace.
+    let mut settings = json!({"device_key_path":key_path,"mdns_advertise":false,"listen_addr":"127.0.0.1:0","peers":[peer_settings],
         "expose_profiles":{"mobile":{"expose":[{"module":"claustrum","operation":phone_vault}]}},"remote_pairing":{"profiles":{"phone":"mobile"}},
         "rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}});
     configure_profile(&mut settings);
