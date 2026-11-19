@@ -1296,9 +1296,146 @@ async fn non_phone_operations_and_malformed_layer_facts_are_not_filed() {
     .await;
 }
 
+fn es6_number(value: f64) -> String {
+    assert!(value.is_finite());
+    // serde_jcs uses ECMAScript's shortest-roundtrip number serialization.
+    serde_jcs::to_string(&value).unwrap()
+}
+
+#[test]
+fn es6_number_display_literals() {
+    for (value, expected) in [
+        (1e3, "1000"),
+        (1.10, "1.1"),
+        (0.000001, "0.000001"),
+        (1e-7, "1e-7"),
+        (1e21, "1e+21"),
+        (-0.5, "-0.5"),
+        (123456789012.5, "123456789012.5"),
+        (f64::from_bits(1), "5e-324"),
+        (f64::MAX, "1.7976931348623157e+308"),
+    ] {
+        assert_eq!(es6_number(value), expected);
+    }
+}
+
+fn collect_display_numbers(value: &Value, pointer: &str, numbers: &mut Map<String, Value>) {
+    match value {
+        Value::Number(number) => {
+            numbers.insert(pointer.into(), json!(es6_number(number.as_f64().unwrap())));
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                collect_display_numbers(value, &format!("{pointer}/{index}"), numbers);
+            }
+        }
+        Value::Object(values) => {
+            for (key, value) in values {
+                let key = key.replace('~', "~0").replace('/', "~1");
+                collect_display_numbers(value, &format!("{pointer}/{key}"), numbers);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_row_display_numbers(value: &Value, pointer: &str, numbers: &mut Map<String, Value>) {
+    match value {
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                collect_row_display_numbers(value, &format!("{pointer}/{index}"), numbers);
+            }
+        }
+        Value::Object(values) => {
+            for (key, value) in values {
+                let escaped = key.replace('~', "~0").replace('/', "~1");
+                let path = format!("{pointer}/{escaped}");
+                if key == "old" || key == "new" {
+                    collect_display_numbers(value, &path, numbers);
+                } else {
+                    collect_row_display_numbers(value, &path, numbers);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn value_shape_request(name: &str) -> ConsentRequest {
+    let mut plan = serde_json::to_value(v3_sample_request("plain-change").plan).unwrap();
+    let fields = plan["changeset"]["fields"].as_array_mut().unwrap();
+    fields.clear();
+    let values: Vec<(&str, Value, Value)> = match name {
+        "json-object" => vec![(
+            "settings.json",
+            json!({"previous": true}),
+            json!({"z": [true, {"b": 1.1, "a": 1000}], "a": {"nested": false}}),
+        )],
+        "json-boolean" => vec![("settings.json", json!(false), json!(true))],
+        "string-or-number" => vec![("settings.choice", json!("automatic"), json!(1.1))],
+        "number-layout" => [
+            "1e3",
+            "1.10",
+            "0.000001",
+            "1e-7",
+            "123456789012.5",
+            "9007199254740991",
+            "-0.5",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let path = match i {
+                0 => "settings.thousand",
+                1 => "settings.fraction",
+                2 => "settings.small_fixed",
+                3 => "settings.small_exponent",
+                4 => "settings.large_fraction",
+                5 => "settings.max_safe_integer",
+                _ => "settings.negative",
+            };
+            (path, json!("previous"), serde_json::from_str(raw).unwrap())
+        })
+        .collect(),
+        _ => panic!("unknown value-shape sample {name}"),
+    };
+    for (path, old, new) in values {
+        fields.push(json!({
+            "module_id":"example-module", "project_id":"example-project", "path":path,
+            "old":{"kind":"value", "value":old}, "new":{"kind":"value", "value":new},
+            "old_source":"default", "new_source":"project", "apply":"live", "reasons":[]
+        }));
+    }
+    ConsentRequest::new(serde_json::from_value(plan).unwrap())
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"))
+}
+
+#[test]
+fn unsafe_integer_cannot_be_filed() {
+    let mut plan = serde_json::to_value(request().plan).unwrap();
+    plan["changeset"]["fields"][0]["new"]["value"] = serde_json::from_str("1e21").unwrap();
+    let error = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap_err();
+    assert_eq!(format!("{error:?}"), "NumberNotLossless");
+}
+
+#[tokio::test]
+async fn json_kind_over_cap_is_unavailable() {
+    let request = changed_request(|plan| {
+        // The encoded object is 4097 bytes, just above the 4096-byte bound.
+        plan["changeset"]["fields"][0]["new"]["value"] = json!({"data":"x".repeat(4086)});
+    });
+    assert_eq!(
+        serde_json::to_vec(&json!({"data":"x".repeat(4086)}))
+            .unwrap()
+            .len(),
+        4097
+    );
+    assert_unfileable(request).await;
+}
+
 #[test]
 fn filing_vectors_match_production() {
-    let cases: Vec<_> = [
+    let mut cases: Vec<_> = [
         "plain-change",
         "change-all-sections",
         "program-only",
@@ -1317,21 +1454,55 @@ fn filing_vectors_match_production() {
         json!({"name":name, "daemon_plan":request.plan, "params":params})
     })
     .collect();
+    let frozen = vector("config-consent-v4/filings.json");
+    assert_eq!(json!(cases), frozen["cases"], "published v4 cases changed");
+    for name in [
+        "json-object",
+        "json-boolean",
+        "string-or-number",
+        "number-layout",
+    ] {
+        let request = value_shape_request(name);
+        let params = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        cases.push(json!({"name":name, "daemon_plan":request.plan, "params":params}));
+    }
+    let mut display = Map::new();
+    for case in &cases {
+        let mut numbers = Map::new();
+        collect_row_display_numbers(
+            &case["params"]["config_plan"],
+            "/params/config_plan",
+            &mut numbers,
+        );
+        display.insert(
+            case["name"].as_str().unwrap().into(),
+            Value::Object(numbers),
+        );
+    }
+    let display = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(display)).unwrap()
+    );
     let generated = format!(
         "{}\n",
-        serde_json::to_string_pretty(&json!({"version":4,"cases":cases})).unwrap()
+        serde_json::to_string_pretty(&json!({"version":5,"cases":cases})).unwrap()
     );
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v4");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v5");
     if std::env::var_os("UPDATE_CONFIG_CONSENT_VECTORS").is_some() {
         let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or(dir);
         std::fs::create_dir_all(&output).unwrap();
         std::fs::write(output.join("filings.json"), generated).unwrap();
+        std::fs::write(output.join("display.json"), display).unwrap();
     } else {
         assert_eq!(
             std::fs::read_to_string(dir.join("filings.json")).unwrap(),
             generated
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("display.json")).unwrap(),
+            display
         );
     }
 }
@@ -1355,6 +1526,7 @@ fn published_consent_vector_checksums_still_match() {
         "config-consent-v2",
         "config-consent-v3",
         "config-consent-v4",
+        "config-consent-v5",
         "config-plan-v2",
         "config-plan-v3",
     ] {

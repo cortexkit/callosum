@@ -1,0 +1,31 @@
+{
+  "active-flag": {},
+  "change-all-sections": {},
+  "flag-only": {},
+  "json-boolean": {},
+  "json-object": {
+    "/params/config_plan/changes/0/new/z/1/a": "1000",
+    "/params/config_plan/changes/0/new/z/1/b": "1.1"
+  },
+  "layer-file-only": {
+    "/params/config_plan/policy_changes/0/old/bytes": "42"
+  },
+  "number-layout": {
+    "/params/config_plan/changes/0/new": "1000",
+    "/params/config_plan/changes/1/new": "1.1",
+    "/params/config_plan/changes/2/new": "0.000001",
+    "/params/config_plan/changes/3/new": "1e-7",
+    "/params/config_plan/changes/4/new": "123456789012.5",
+    "/params/config_plan/changes/5/new": "9007199254740991",
+    "/params/config_plan/changes/6/new": "-0.5"
+  },
+  "plain-change": {},
+  "program-only": {},
+  "rollback": {},
+  "route-rebind": {},
+  "string-or-number": {
+    "/params/config_plan/changes/0/new": "1.1"
+  },
+  "target-flag": {},
+  "unknown-transition": {}
+}

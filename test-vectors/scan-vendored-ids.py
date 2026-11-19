@@ -320,6 +320,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",
         "source_path": "test-vectors/config-consent-v3/statements.json",
     },
+    "test-vectors/config-consent-v5/README.md": {
+        "sha256": "d6221fb482c581ae43a020f3f754d1ddd3ae04bbbcda01941a90f2db1881883e",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v5/README.md",
+    },
+    "test-vectors/config-consent-v5/SHA256SUMS": {
+        "sha256": "980d089bb838fac3fc85efd78f654198353f213bf420fb8927bd9017798617c8",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v5/SHA256SUMS",
+    },
+    "test-vectors/config-consent-v5/filings.json": {
+        "sha256": "92aaf6f5d5c2261238a0f6832c10e752d9a3abb4ea6580afe3865e1092f6a33d",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "crates/fed-module/src/config_consent.rs",
+    },
+    "test-vectors/config-consent-v5/display.json": {
+        "sha256": "c7c1618efbcee4a5562b84f73e4348dc359d7612f0655e1ed0a3756aa3b4a33d",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-v5/key-operations.json": {
+        "sha256": "50679f981257192a47fd67ab85c47038f38669f0ded380d7669e7af5dd09c5d0",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v4/key-operations.json",
+    },
+    "test-vectors/config-consent-v5/statements.json": {
+        "sha256": "2bfa6d626040105c71639b9b0caf2e1c07c2da9622e829b0a53d876954706ee8",
+        "source_repo": "callosum (production-generated config-consent-v5 vectors)",
+        "source_path": "test-vectors/config-consent-v4/statements.json",
+    },
     "test-vectors/config-plan-v3/README.md": {
         "sha256": "9ba206adfbd7717e810f24b9347677843429ca6981d652c04b7e2a0d32d3ea00",
         "source_repo": "cingulate@2685ae5648023f520b577cee9136275a816e543d (config-plan-vectors-v3)",
