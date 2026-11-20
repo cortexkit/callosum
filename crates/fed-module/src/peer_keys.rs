@@ -105,8 +105,8 @@ pub fn handle_local_peer_keys_read(
 
 /// `{"peers":[{fingerprint, machine_id?, key_record?, registry_platform?, class?, pairing_id?}]}`, where `key_record`
 /// is `{"keys": {kind: {"pub": hex, "version": "<decimal>"}}}`, each kind with
-/// its own version. A field is omitted when the
-/// accessor serves none for that peer, never sent empty.
+/// its own version. A field is omitted when this computer holds no value for
+/// that peer; it is never sent empty.
 pub fn peer_keys_response(peers: &[PeerKeys], caller: Option<&Principal>) -> Value {
     const RESTRICTED_KINDS: &[(&str, &[&str])] = &[
         (runtime::VAULT_TRANSFER_KIND, &["claustrum"]),
