@@ -170,6 +170,9 @@ pub(crate) struct Activation {
     pure_slots: StdMutex<HashMap<String, Arc<Semaphore>>>,
     attempts: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     pub(crate) wake: Notify,
+    /// Counts reads of the due queue, so tests can bound them per turn.
+    #[cfg(test)]
+    pub(super) queue_scans: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -219,8 +222,9 @@ impl Activation {
             })
             .collect();
         for ((peer, module), endpoint) in endpoints {
-            // Dead registrations remain as weak entries until replaced. They no
-            // longer provide a route, even if the desired catalog still lists them.
+            // Dead registrations remain as weak entries until replaced or
+            // pruned by the next activation turn. They no longer provide a
+            // route, even if the desired catalog still lists them.
             if endpoint
                 .handler
                 .admission
@@ -354,28 +358,24 @@ impl Activation {
         &self,
         store: Arc<FedStore>,
         peer: String,
+        rows: Vec<DeferredQueued>,
         authorizer: Arc<dyn Authorizer>,
         schedule: Arc<StdMutex<PeerSchedule>>,
     ) {
         let started = tokio::time::Instant::now();
-        let scan = Arc::clone(&store);
-        let Ok(Ok(rows)) = run_blocking("deferred activation scan", move || {
-            scan.deferred_queued(unix_now_ms())
-        })
-        .await
-        else {
-            return;
-        };
-        for row in rows
-            .into_iter()
-            .filter(|row| row.target_fingerprint == peer)
-        {
+        let mut swept = false;
+        for row in rows {
             if unix_now_ms() >= row.deadline_ms.saturating_sub(60_000) {
-                let end = Arc::clone(&store);
-                let _ = run_blocking("deferred cutoff", move || {
-                    end.deferred_expiry_sweep(unix_now_ms())
-                })
-                .await;
+                // One sweep ends every row past its cutoff, so a pass needs
+                // at most one.
+                if !swept {
+                    swept = true;
+                    let end = Arc::clone(&store);
+                    let _ = run_blocking("deferred cutoff", move || {
+                        end.deferred_expiry_sweep(unix_now_ms())
+                    })
+                    .await;
+                }
                 continue;
             }
             if started.elapsed() >= Duration::from_secs(60) {
@@ -521,10 +521,7 @@ impl Activation {
         authorizer: Arc<dyn Authorizer>,
         shutdown: CancellationToken,
     ) {
-        let mut schedules = HashMap::<String, Arc<StdMutex<PeerSchedule>>>::new();
-        let mut running = HashSet::new();
-        let mut dirty = HashSet::new();
-        let mut passes = tokio::task::JoinSet::new();
+        let mut passes = Passes::default();
         let mut sweep = tokio::time::interval(Duration::from_secs(60));
         let mut recovering = true;
         loop {
@@ -538,7 +535,7 @@ impl Activation {
                 Ok(Ok(Some(next))) => next,
                 _ => now.saturating_add(60_000),
             };
-            for schedule in schedules.values() {
+            for schedule in passes.schedules.values() {
                 let state = schedule.lock().unwrap_or_else(|p| p.into_inner());
                 for until in [state.authorization_until, state.mutation_until] {
                     if until > now {
@@ -557,9 +554,9 @@ impl Activation {
                 }
                 () = self.wake.notified() => true,
                 _ = due => true,
-                Some(result) = passes.join_next(), if !passes.is_empty() => {
+                Some(result) = passes.tasks.join_next(), if !passes.tasks.is_empty() => {
                     if let Ok(peer) = result {
-                        running.remove(&peer);
+                        passes.running.remove(&peer);
                     }
                     false
                 }
@@ -579,48 +576,11 @@ impl Activation {
                 })
                 .await;
             }
-            let peers = crate::lock_poison::lock_or_refuse(&self.endpoints)
-                .map(|entries| {
-                    entries
-                        .keys()
-                        .map(|(peer, _)| peer.clone())
-                        .collect::<HashSet<_>>()
-                })
-                .unwrap_or_default();
-            for peer in peers {
-                if running.contains(&peer) {
-                    if triggered {
-                        dirty.insert(peer);
-                    }
-                    continue;
-                }
-                let repeat = dirty.remove(&peer);
-                if !triggered && !repeat {
-                    continue;
-                }
-                let schedule = Arc::clone(schedules.entry(peer.clone()).or_default());
-                if schedule
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .authorization_until
-                    > unix_now_ms()
-                {
-                    continue;
-                }
-                running.insert(peer.clone());
-                let activation = Arc::clone(&self);
-                let store = Arc::clone(&store);
-                let authorizer = Arc::clone(&authorizer);
-                passes.spawn(async move {
-                    activation
-                        .pass(store, peer.clone(), authorizer, schedule)
-                        .await;
-                    peer
-                });
-            }
+            self.start_passes(&store, &authorizer, triggered, &mut passes)
+                .await;
         }
-        passes.abort_all();
-        while passes.join_next().await.is_some() {}
+        passes.tasks.abort_all();
+        while passes.tasks.join_next().await.is_some() {}
         let attempts = crate::lock_poison::lock_or_refuse(&self.attempts)
             .map(|mut attempts| std::mem::take(&mut *attempts))
             .unwrap_or_default();
@@ -628,6 +588,120 @@ impl Activation {
             task.abort();
         }
         let _ = join_all(attempts).await;
+    }
+
+    /// Starts one activation pass for each peer that needs one on this turn.
+    /// The due queue, request bodies included, is read once per turn and
+    /// shared out by target, rather than once by every peer's pass.
+    pub(super) async fn start_passes(
+        self: &Arc<Self>,
+        store: &Arc<FedStore>,
+        authorizer: &Arc<dyn Authorizer>,
+        triggered: bool,
+        passes: &mut Passes,
+    ) {
+        let mut starting = Vec::new();
+        for peer in self.live_peers() {
+            if passes.running.contains(&peer) {
+                if triggered {
+                    passes.dirty.insert(peer);
+                }
+                continue;
+            }
+            let repeat = passes.dirty.remove(&peer);
+            if !triggered && !repeat {
+                continue;
+            }
+            let schedule = Arc::clone(passes.schedules.entry(peer.clone()).or_default());
+            if schedule
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .authorization_until
+                > unix_now_ms()
+            {
+                continue;
+            }
+            starting.push((peer, schedule));
+        }
+        if starting.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        self.queue_scans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let scan = Arc::clone(store);
+        let Ok(Ok(rows)) = run_blocking("deferred activation scan", move || {
+            scan.deferred_queued(unix_now_ms())
+        })
+        .await
+        else {
+            return;
+        };
+        let mut due = HashMap::<String, Vec<DeferredQueued>>::new();
+        for row in rows {
+            if let Some(peer) = starting
+                .iter()
+                .find(|(peer, _)| *peer == row.target_fingerprint)
+            {
+                due.entry(peer.0.clone()).or_default().push(row);
+            }
+        }
+        for (peer, schedule) in starting {
+            let Some(rows) = due.remove(&peer) else {
+                continue;
+            };
+            passes.running.insert(peer.clone());
+            let activation = Arc::clone(self);
+            let store = Arc::clone(store);
+            let authorizer = Arc::clone(authorizer);
+            passes.tasks.spawn(async move {
+                activation
+                    .pass(store, peer.clone(), rows, authorizer, schedule)
+                    .await;
+                peer
+            });
+        }
+    }
+
+    /// Peers with at least one live provider registration. Registrations whose
+    /// provider has gone are dropped here, so a removed peer stops costing a
+    /// pass on every wake.
+    fn live_peers(&self) -> HashSet<String> {
+        let Ok(mut entries) = crate::lock_poison::lock_or_refuse(&self.endpoints) else {
+            return HashSet::new();
+        };
+        entries.retain(|_, endpoint| endpoint.strong_count() > 0);
+        entries.keys().map(|(peer, _)| peer.clone()).collect()
+    }
+}
+
+/// Activation passes in flight and the per-peer state the run loop keeps
+/// between turns.
+#[derive(Default)]
+pub(super) struct Passes {
+    schedules: HashMap<String, Arc<StdMutex<PeerSchedule>>>,
+    running: HashSet<String>,
+    dirty: HashSet<String>,
+    tasks: tokio::task::JoinSet<String>,
+}
+
+#[cfg(test)]
+impl Passes {
+    pub(super) async fn join_all(&mut self) {
+        while let Some(peer) = self.tasks.join_next().await {
+            self.running
+                .remove(&peer.expect("activation pass panicked"));
+        }
+    }
+}
+
+#[cfg(test)]
+impl Activation {
+    pub(super) fn registered_keys(&self) -> HashSet<(String, String)> {
+        crate::lock_poison::lock(&self.endpoints)
+            .keys()
+            .cloned()
+            .collect()
     }
 }
 
