@@ -1147,3 +1147,40 @@ async fn away_restore_keeps_the_stored_catalog_when_local_registration_fails() {
     restarted.teardown_providers().await;
     harness.cleanup();
 }
+
+/// Every re-exported call asks whether its peer is away, and the answer is
+/// almost always no. That answer must not wait on the health lock that every
+/// health writer shares.
+#[tokio::test]
+async fn away_check_for_a_present_peer_does_not_take_the_health_lock() {
+    let harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+        Arc::clone(&harness.store),
+        harness.peer_public,
+        Arc::clone(&harness.health),
+        "peer".into(),
+        DEFAULT_MAX_BODY_BYTES,
+    );
+    admission.publish_roster_entry(entry);
+    // Any generation will do: the peer is not away whether or not it has a
+    // live provider.
+    let generation = 1;
+    let (answered, answer) = std::sync::mpsc::channel();
+    let health_writer = harness.health.peers.lock().unwrap();
+    let asking = Arc::clone(&admission);
+    let asker = std::thread::spawn(move || {
+        answered
+            .send(asking.away_error(generation, "peer").is_none())
+            .unwrap();
+    });
+    let present = answer.recv_timeout(Duration::from_secs(30));
+    drop(health_writer);
+    asker.join().unwrap();
+    assert_eq!(
+        present,
+        Ok(true),
+        "a present peer's away check must answer while a health writer holds its lock"
+    );
+    harness.cleanup();
+}

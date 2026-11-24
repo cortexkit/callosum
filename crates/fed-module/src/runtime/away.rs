@@ -93,38 +93,40 @@ impl PeerAdmission {
         generation: u64,
         machine: &str,
     ) -> Option<subc_client_rs::HandlerOutcome> {
+        let since = {
+            let _barrier = self.local_membership.admission_barrier();
+            let state = self.lock_state();
+            if !self.local_membership.gate().allows_new
+                || state.tombstoned
+                || state.membership_latched
+                || !state.roster_entry.as_ref().is_some_and(|entry| {
+                    entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+                })
+                || !state.providers.get(&generation).is_some_and(|provider| {
+                    matches!(
+                        provider.lifecycle,
+                        ProviderLifecycle::Active | ProviderLifecycle::Away
+                    )
+                })
+            {
+                return None;
+            }
+            state.away_since_ms?
+        };
+        // Every re-exported call asks, and the peer is almost never away. Read
+        // its current display name, which takes the shared health lock, only
+        // when there is an error to name it in.
         let current_name = self.health.as_ref().and_then(|(health, peer, _)| {
             health.peer_snapshot(*peer)["name"]
                 .as_str()
                 .map(str::to_owned)
         });
         let machine = current_name.as_deref().unwrap_or(machine);
-        let _barrier = self.local_membership.admission_barrier();
-        let state = self.lock_state();
-        if !self.local_membership.gate().allows_new
-            || state.tombstoned
-            || state.membership_latched
-            || !state.roster_entry.as_ref().is_some_and(|entry| {
-                entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
-            })
-            || !state.providers.get(&generation).is_some_and(|provider| {
-                matches!(
-                    provider.lifecycle,
-                    ProviderLifecycle::Active | ProviderLifecycle::Away
-                )
-            })
-        {
-            return None;
-        }
-        state
-            .away_since_ms
-            .map(|since| subc_client_rs::HandlerOutcome::ErrorWithDetail {
-                code: "fed_peer_away".into(),
-                message: format!(
-                    "“{machine}” is away. Calls to its modules fail until it reconnects."
-                ),
-                detail: serde_json::json!({"machine": machine, "away_since_ms": since}),
-            })
+        Some(subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code: "fed_peer_away".into(),
+            message: format!("“{machine}” is away. Calls to its modules fail until it reconnects."),
+            detail: serde_json::json!({"machine": machine, "away_since_ms": since}),
+        })
     }
 }
 
