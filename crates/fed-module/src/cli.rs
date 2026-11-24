@@ -205,6 +205,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 
     let store = daemon_store_path(store);
     let profile_path = Path::new(profile_path);
+    let _edit = ProfileEditLock::acquire(profile_path)?;
     if profile_path.exists() {
         let mut loaded = load_profile_at_store(profile_path, store.clone())?;
         validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
@@ -354,6 +355,7 @@ fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), C
     let profile_name = require_flag(profile_name, "--profile")?;
     let module = require_flag(module, "--module")?;
     let axis = parse_axis(tool, operation)?;
+    let _edit = ProfileEditLock::acquire(path)?;
     let mut loaded = load_profile_at_store(path, store_path.clone())?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     if !loaded.profile.expose_profiles.contains_key(&profile_name) {
@@ -417,6 +419,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     }
     let peer_name = require_flag(peer_name, "--peer")?;
     let profile_name = require_flag(profile_name, "--profile")?;
+    let _edit = ProfileEditLock::acquire(path)?;
     let mut loaded = load_profile_at_store(path, store_path.clone())?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
@@ -1610,6 +1613,8 @@ where
             format!("could not read profile '{}': {e}", path.display()),
         )
     })?;
+    #[cfg(test)]
+    tests::profile_loaded(path);
     // Keep the editable document and typed profile on one snapshot so operator
     // confirmation cannot verify a peer key swapped in through the same path.
     let document = Value::Object(parse_json_object(&raw, path, "profile")?);
@@ -1682,6 +1687,74 @@ fn write_profile_with_validation(
         )
     })?;
     atomic_replace(path, rendered.as_bytes())
+}
+
+/// How long a profile edit waits for another process's edit of the same
+/// profile to finish. Edits hold the lock only while they read, change and
+/// replace the file, never across an operator prompt.
+const PROFILE_EDIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const PROFILE_EDIT_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Serializes read-modify-write edits of one profile file across processes.
+/// The CLI's profile commands and the daemon's pairing grants and unpair each
+/// read the file, change the document and replace the file; without this lock
+/// an edit made between another's read and its replacement is silently lost.
+/// The daemon also serializes its own writers with an in-process mutex, and
+/// takes this lock inside it.
+///
+/// The lock is an advisory OS file lock (flock on Unix, LockFileEx on
+/// Windows) on an owner-only lease file in the profile's directory; it is
+/// released when the guard drops or the process exits. A symbolic link to the
+/// profile locks the file it points to. Hold it on a blocking thread: it waits
+/// by sleeping.
+pub(crate) struct ProfileEditLock {
+    _lease: Box<dyn cortexkit_lease::LeaseHandle>,
+}
+
+impl ProfileEditLock {
+    pub(crate) fn acquire(profile: &Path) -> Result<Self, CliError> {
+        use cortexkit_lease::{FileLeaseStore, LeaseError, LeaseKey, LeaseStore};
+        let resolved = resolve_symlink_target(profile)?;
+        let directory = match resolved.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let name = resolved
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let leases = FileLeaseStore::new(directory);
+        let key = LeaseKey::new("callosum", "profile-edit", name);
+        let deadline = std::time::Instant::now() + PROFILE_EDIT_LOCK_WAIT;
+        loop {
+            match leases.acquire(&key) {
+                Ok(lease) => return Ok(Self { _lease: lease }),
+                Err(LeaseError::Held { .. }) => {
+                    #[cfg(test)]
+                    tests::profile_lock_contended(profile);
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CliError::new(
+                            EXIT_FAILURE,
+                            format!(
+                                "profile '{}' is being changed by another process; try again",
+                                profile.display()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(PROFILE_EDIT_LOCK_POLL);
+                }
+                Err(LeaseError::Io(error)) => {
+                    return Err(CliError::new(
+                        EXIT_FAILURE,
+                        format!(
+                            "could not lock profile '{}' for editing: {error}",
+                            profile.display()
+                        ),
+                    ))
+                }
+            }
+        }
+    }
 }
 
 /// Replace `path`'s contents by writing a temp file beside it and renaming it
@@ -2146,6 +2219,130 @@ impl ExposureAxis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type ProfileHook = (PathBuf, Box<dyn FnOnce() + Send>);
+
+    /// One-shot test hooks keyed by profile path, so tests that install none
+    /// are unaffected: one runs right after a profile is read, one when an
+    /// edit finds the profile lock held.
+    static AFTER_PROFILE_LOAD: std::sync::Mutex<Vec<ProfileHook>> =
+        std::sync::Mutex::new(Vec::new());
+    static ON_PROFILE_LOCK_CONTENDED: std::sync::Mutex<Vec<ProfileHook>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn run_hook(hooks: &std::sync::Mutex<Vec<ProfileHook>>, path: &Path) {
+        let hook = {
+            let mut hooks = hooks.lock().unwrap();
+            hooks
+                .iter()
+                .position(|(hooked, _)| hooked == path)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn profile_loaded(path: &Path) {
+        run_hook(&AFTER_PROFILE_LOAD, path);
+    }
+
+    pub(super) fn profile_lock_contended(path: &Path) {
+        run_hook(&ON_PROFILE_LOCK_CONTENDED, path);
+    }
+
+    /// A computer pairing grant (in the daemon) and `ck callosum add-peer`
+    /// (in the CLI) each read the profile, change it and replace it. The
+    /// grant is held between its read and its write while the CLI edit runs;
+    /// the test goes on once the CLI edit either finished or found the profile
+    /// locked. Both entries must survive.
+    #[test]
+    fn a_cli_profile_edit_during_a_pairing_grant_edit_is_not_lost() {
+        let root = std::env::temp_dir().join(format!("fed-cli-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let local_key = root.join("local.key");
+        keygen(&local_key).unwrap();
+        let identity = DeviceKeypair::load(&local_key).unwrap();
+        let store = root.join("store.db");
+        record_test_public_identity(&store, &identity);
+        let profile = root.join("profile.json");
+        let add_peer = |name: &str, key: PublicKey| {
+            run(vec![
+                "add-peer".into(),
+                profile.clone().into(),
+                "--device-key".into(),
+                local_key.clone().into(),
+                "--name".into(),
+                name.into(),
+                "--pubkey".into(),
+                key.to_hex().into(),
+                "--store".into(),
+                store.clone().into(),
+            ])
+        };
+        add_peer("first", DeviceKeypair::generate().unwrap().public()).unwrap();
+
+        let (granted_key, cli_key) = (
+            DeviceKeypair::generate().unwrap().public(),
+            DeviceKeypair::generate().unwrap().public(),
+        );
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        AFTER_PROFILE_LOAD.lock().unwrap().push((
+            profile.clone(),
+            Box::new(move || {
+                let _ = read_tx.send(());
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
+            }),
+        ));
+        let grant = {
+            let (profile, store) = (profile.clone(), store.clone());
+            std::thread::spawn(move || {
+                computer_pair::add_pending_peer(&profile, &store, granted_key, "Granted")
+            })
+        };
+        read_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the grant read the profile");
+
+        let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+        let contended = progress_tx.clone();
+        ON_PROFILE_LOCK_CONTENDED.lock().unwrap().push((
+            profile.clone(),
+            Box::new(move || {
+                let _ = contended.send("waiting for the lock");
+            }),
+        ));
+        let cli = std::thread::scope(|scope| {
+            let cli = scope.spawn(|| {
+                let result = add_peer("typed", cli_key);
+                let _ = progress_tx.send("finished");
+                result
+            });
+            progress_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the CLI edit finished or waited for the lock");
+            release_tx.send(()).unwrap();
+            cli.join().unwrap()
+        });
+        grant.join().unwrap().unwrap();
+        cli.unwrap();
+        ON_PROFILE_LOCK_CONTENDED
+            .lock()
+            .unwrap()
+            .retain(|(hooked, _)| hooked != &profile);
+
+        let peers = load_profile_at_store(&profile, Some(store.clone()))
+            .unwrap()
+            .profile
+            .peers
+            .iter()
+            .map(|peer| peer.public_key)
+            .collect::<Vec<_>>();
+        assert!(peers.contains(&granted_key), "the grant's entry was lost");
+        assert!(peers.contains(&cli_key), "the CLI's entry was lost");
+        fs::remove_dir_all(root).unwrap();
+    }
     fn record_test_public_identity(path: &Path, identity: &DeviceKeypair) {
         let store = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
             module_id: "cli-public-tests".into(),

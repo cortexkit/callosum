@@ -27,7 +27,9 @@ pub(crate) enum UnpairError {
 /// that peer configured with no roster row.
 ///
 /// The caller must serialize this with every other profile writer in the
-/// process, because the profile edit is a read-modify-write of one file.
+/// process, because the profile edit is a read-modify-write of one file; this
+/// takes the cross-process profile lock for the whole unpair, so the profile
+/// check before the retirement also sees no edit in progress.
 pub(crate) fn unpair(
     profile_path: &Path,
     store_path: &Path,
@@ -36,6 +38,8 @@ pub(crate) fn unpair(
     let storage = |step: &str, error: &dyn std::fmt::Display| {
         UnpairError::Storage(format!("{step}: {error}"))
     };
+    let _edit = ProfileEditLock::acquire(profile_path)
+        .map_err(|error| storage("could not lock the profile", &error))?;
     let mut loaded = load_profile_at_store(profile_path, Some(store_path.to_path_buf()))
         .map_err(|error| storage("could not read the profile", &error))?;
     let roster = rdv_cli_roster_list(store_path)
