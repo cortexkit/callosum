@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-client"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "blake3",
