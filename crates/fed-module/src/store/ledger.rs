@@ -949,6 +949,10 @@ impl FedStore {
 
     /// Query one serving-side ledger effect answer without reading a recorded
     /// outcome body that exceeds the current peer cap.
+    ///
+    /// Runs on the read pool for the same reason as [`Self::ledger_lookup`]:
+    /// a reconnecting origin's effect-status list calls this once per effect,
+    /// and on the writer connection each call waited out any commit in flight.
     pub fn ledger_lookup_capped(
         &self,
         peer_fp: &str,
@@ -956,7 +960,7 @@ impl FedStore {
         peer_max_body: u64,
     ) -> Result<CappedLedgerAnswer, StoreError> {
         let sql_max_body = i64::try_from(peer_max_body).unwrap_or(i64::MAX);
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             let row: Option<CappedLedgerSqlRow> = conn
                 .query_row(
                     LEDGER_LOOKUP_CAPPED_SQL,
