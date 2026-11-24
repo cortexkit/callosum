@@ -155,6 +155,25 @@ impl PendingEnrollment {
     }
 }
 
+/// Why an enrollment attempt ended. For every reason, the client has removed
+/// the saved pending request; there is nothing to resume. Match a fallback arm
+/// for reasons added in future versions.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalReason {
+    /// The request was denied on an approving device or withdrawn.
+    Cancelled,
+    /// Withdrawal found the request had already been cancelled and did not
+    /// need to cancel it again.
+    AlreadyCancelled,
+    /// The service could not make the enrolling device active.
+    Refused,
+    /// The service refused the request because the account is not active.
+    AccountNotActive,
+    /// The service could not find a request matching the saved ID and token.
+    NotFound,
+}
+
 /// Enrollment could not advance or publish a credential.
 #[derive(Debug)]
 pub enum EnrollmentError {
@@ -184,8 +203,13 @@ pub enum EnrollmentError {
         /// Service refusal details.
         detail: String,
     },
-    /// This attempt cannot be continued.
-    Terminal(String),
+    /// This attempt cannot be continued, and its pending request was removed.
+    Terminal {
+        /// The reason the attempt ended, for use by apps.
+        reason: TerminalReason,
+        /// Human-readable details for display and logs, not for parsing.
+        message: String,
+    },
     /// An input or service reply did not have the expected structure.
     Invalid(String),
     /// The active credential does not name the requested account and device.
@@ -214,7 +238,7 @@ impl std::fmt::Display for EnrollmentError {
                 status,
                 detail,
             } => write!(f, "enroll {stage} failed (HTTP {status}): {detail}"),
-            Self::Terminal(reason) => f.write_str(reason),
+            Self::Terminal { message, .. } => f.write_str(message),
             Self::Invalid(reason) => f.write_str(reason),
             Self::ActiveCredentialMismatch => f.write_str(
                 "active enrollment credential does not match the requested account and device",
@@ -448,9 +472,10 @@ impl EnrollmentClient {
         .await?;
         if pending.enrollment.state == "cancelled" {
             self.delete_pending().await?;
-            return Err(EnrollmentError::Terminal(
-                "enrollment is already cancelled; this computer was not enrolled".into(),
-            ));
+            return Err(EnrollmentError::Terminal {
+                reason: TerminalReason::AlreadyCancelled,
+                message: "enrollment is already cancelled; this computer was not enrolled".into(),
+            });
         }
         self.save_pending(&pending).await?;
         let result: EnrollmentResult = self
@@ -668,13 +693,12 @@ impl EnrollmentClient {
             Err(error) => match retry_delay(&error, &mut errors) {
                 Some(next) => pending_card(pending, next.as_secs(), errors).map(Poll::Waiting),
                 None => {
-                    if terminal_poll_refusal(&error) {
+                    if let Some(reason) = terminal_poll_refusal_reason(&error) {
                         self.delete_pending().await?;
-                        if matches!(error, EnrollmentError::Refusal { status: 404, .. }) {
-                            // The service retains enrollment rows. This 404 means the ID or
-                            // token will not match on any later poll.
-                            return Err(EnrollmentError::Terminal(error.to_string()));
-                        }
+                        return Err(EnrollmentError::Terminal {
+                            reason,
+                            message: error.to_string(),
+                        });
                     }
                     Err(error)
                 }
@@ -692,15 +716,17 @@ impl EnrollmentClient {
             .await?;
         if pending.enrollment.state == "cancelled" {
             self.delete_pending().await?;
-            return Err(EnrollmentError::Terminal(
-                "enrollment cancelled; this computer was not enrolled".into(),
-            ));
+            return Err(EnrollmentError::Terminal {
+                reason: TerminalReason::Cancelled,
+                message: "enrollment cancelled; this computer was not enrolled".into(),
+            });
         }
-        if let Some(reason) = &pending.enrollment.projection_failure {
+        if let Some(detail) = &pending.enrollment.projection_failure {
             self.delete_pending().await?;
-            return Err(EnrollmentError::Terminal(format!(
-                "enrollment refused: {reason}"
-            )));
+            return Err(EnrollmentError::Terminal {
+                reason: TerminalReason::Refused,
+                message: format!("enrollment refused: {detail}"),
+            });
         }
         if pending.enrollment.state == "active" && pending.enrollment.access_ready {
             let active = self.possession(http, pending, "collect", "collect").await?;
@@ -777,10 +803,16 @@ fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
     }
 }
 
-fn terminal_poll_refusal(error: &EnrollmentError) -> bool {
-    matches!(error, EnrollmentError::Refusal { status, code, .. }
-        if matches!((*status, code.as_str()),
-            (403, "account_not_active") | (404, "enrollment_not_found") | (409, "enrollment_cancelled")))
+fn terminal_poll_refusal_reason(error: &EnrollmentError) -> Option<TerminalReason> {
+    let EnrollmentError::Refusal { status, code, .. } = error else {
+        return None;
+    };
+    match (*status, code.as_str()) {
+        (403, "account_not_active") => Some(TerminalReason::AccountNotActive),
+        (404, "enrollment_not_found") => Some(TerminalReason::NotFound),
+        (409, "enrollment_cancelled") => Some(TerminalReason::Cancelled),
+        _ => None,
+    }
 }
 
 fn validate_key(required: bool, public: Option<&str>, record: &str) -> Result<(), EnrollmentError> {
