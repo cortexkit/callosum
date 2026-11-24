@@ -422,13 +422,7 @@ impl PushSealKeypair {
     /// Load a push-notification sealing key from a 0600 private-key file.
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
         let raw = read_key_file(path)?;
-        let parsed: PushSealKeyFile =
-            serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
-        let private = hex::decode(parsed.private_key_hex)
-            .map_err(|_| IdentityError::BadKeyHex)?
-            .try_into()
-            .map_err(|_| IdentityError::BadKeyLen)?;
-        Ok(Self::from_private(private))
+        Self::from_secret_bytes(raw.as_bytes())
     }
 
     /// Persist this keypair's private half without overwriting an existing key.
@@ -623,9 +617,7 @@ impl DeviceKeypair {
     /// (fed-wire §13).
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
         let raw = read_key_file(path)?;
-        let parsed: KeyFile =
-            serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
-        Self::from_key_file(parsed)
+        Self::from_key_file(KeyFile::parse(&raw)?)
     }
 
     /// Write the key file with 0600 permissions, refusing to overwrite.
@@ -663,8 +655,7 @@ impl DeviceKeypair {
     /// goes unseen.
     pub fn upgrade_with_signing_key(path: &Path) -> Result<Self, IdentityError> {
         let raw = read_key_file(path)?;
-        let mut parsed: KeyFile =
-            serde_json::from_str(&raw).map_err(|e| IdentityError::KeyFileParse(e.to_string()))?;
+        let mut parsed = KeyFile::parse(&raw)?;
         Self::from_key_file(parsed.clone())?;
         if parsed.ed25519_private_hex.is_some() {
             return Self::from_key_file(parsed);
@@ -768,6 +759,14 @@ struct KeyFile {
     public_key_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ed25519_private_hex: Option<String>,
+}
+
+impl KeyFile {
+    fn parse(raw: &str) -> Result<Self, IdentityError> {
+        // Serde's type errors can echo strings from the private-key file.
+        serde_json::from_str(raw)
+            .map_err(|_| IdentityError::KeyFileParse("invalid device key".into()))
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1368,6 +1367,38 @@ mod tests {
             "push-seal load must fail on protection denial before parsing invalid bytes"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_key_file_errors_do_not_echo_private_text() {
+        let dir = unique_test_dir("redacted-key-file");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("invalid.key");
+        let private_text = "a7".repeat(KEY_LEN);
+        write_new_key_file(&path, &private_text).unwrap();
+        let errors = [
+            ("device load", DeviceKeypair::load(&path).unwrap_err()),
+            ("push seal load", PushSealKeypair::load(&path).unwrap_err()),
+            (
+                "device upgrade",
+                DeviceKeypair::upgrade_with_signing_key(&path).unwrap_err(),
+            ),
+        ];
+        fs::remove_dir_all(dir).unwrap();
+
+        let leaked_by: Vec<_> = errors
+            .into_iter()
+            .filter_map(|(operation, error)| {
+                assert!(
+                    matches!(error, IdentityError::KeyFileParse(_)),
+                    "{operation}"
+                );
+                (error.to_string().contains(&private_text)
+                    || format!("{error:?}").contains(&private_text))
+                .then_some(operation)
+            })
+            .collect();
+        assert!(leaked_by.is_empty(), "private text echoed by {leaked_by:?}");
     }
 
     #[test]
