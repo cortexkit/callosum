@@ -621,17 +621,6 @@ pub fn translate_snapshot(
 pub enum CatalogError {
     Json(StrictJsonError),
     MissingModules,
-    DuplicateModule {
-        module_id: String,
-    },
-    DuplicateTool {
-        module_id: String,
-        tool: String,
-    },
-    DuplicateOperation {
-        module_id: String,
-        operation: String,
-    },
 }
 
 impl std::fmt::Display for CatalogError {
@@ -639,19 +628,6 @@ impl std::fmt::Display for CatalogError {
         match self {
             Self::Json(e) => write!(f, "catalog json: {e}"),
             Self::MissingModules => write!(f, "catalog body missing 'modules' array"),
-            Self::DuplicateModule { module_id } => {
-                write!(f, "catalog repeats module_id '{module_id}'")
-            }
-            Self::DuplicateTool { module_id, tool } => {
-                write!(f, "catalog repeats tool '{tool}' in module '{module_id}'")
-            }
-            Self::DuplicateOperation {
-                module_id,
-                operation,
-            } => write!(
-                f,
-                "catalog repeats operation '{operation}' in module '{module_id}'"
-            ),
         }
     }
 }
