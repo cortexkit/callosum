@@ -1956,8 +1956,9 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// session's loop, never an async worker, because the transaction runs on
     /// a blocking thread. Two earlier steps can hold the loop longer: claim
     /// placement for an attributed call, bounded by
-    /// [`CLAIM_PLACEMENT_BUDGET`], and the phone-vault operations' final-start
-    /// fence. One consequence is that a peer's CANCEL for this
+    /// [`CLAIM_PLACEMENT_BUDGET`], and the final-start fence, which for the
+    /// phone's vault operations waits on the store's vault lock and a store
+    /// read. One consequence is that a peer's CANCEL for this
     /// call is read only after admission, and then reaches the in-flight
     /// call, never the pending admission. The cancel and session-close arms
     /// of the admission wait are kept for a caller that drives this method
