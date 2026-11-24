@@ -686,13 +686,22 @@ impl ConnectionManager {
     pub(super) async fn run(mut self) {
         let mut active: Option<ActivePeerSession> = None;
         let mut dormant: Option<DormantPeerState> = None;
-        if let Err(error) = self.link.restore_away_catalog().await {
-            tracing::error!(target: "runtime", "cannot restore peer catalog: {error}");
-            self.runtime.shared.shutdown.cancel();
-            return;
-        }
+        let mut away_restore = match self.link.restore_away_catalog().await {
+            Ok(away::AwayRestore::Settled) => None,
+            Ok(away::AwayRestore::RetryLater) => Some(away::AwayRestoreRetry::new()),
+            Err(error) => {
+                tracing::error!(target: "runtime", "cannot restore peer catalog: {error}");
+                self.runtime.shared.shutdown.cancel();
+                return;
+            }
+        };
         let mut drain_deadline = None;
         loop {
+            if active.is_some() || dormant.is_some() {
+                // A live session brings its own catalog, which supersedes the
+                // stored one.
+                away_restore = None;
+            }
             self.drain_control(&mut active, &mut dormant).await;
             if self.runtime.shared.shutdown.is_cancelled() {
                 self.close_active_for_shutdown(active, dormant).await;
@@ -770,6 +779,24 @@ impl ConnectionManager {
             }
 
             if active.is_none() {
+                if away_restore
+                    .as_ref()
+                    .is_some_and(away::AwayRestoreRetry::due)
+                {
+                    match self.link.restore_away_catalog().await {
+                        Ok(away::AwayRestore::Settled) => away_restore = None,
+                        Ok(away::AwayRestore::RetryLater) => {
+                            if let Some(retry) = away_restore.as_mut() {
+                                retry.back_off();
+                            }
+                        }
+                        Err(error) => {
+                            tracing::error!(target: "runtime", "cannot restore peer catalog: {error}");
+                            self.runtime.shared.shutdown.cancel();
+                            return;
+                        }
+                    }
+                }
                 // If `active` is still `None` here, the earlier code did not
                 // reuse a dormant session. When the retry/backoff logic below
                 // later grants relay access, this path will create a fresh

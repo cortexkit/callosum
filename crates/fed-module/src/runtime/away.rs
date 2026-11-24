@@ -261,10 +261,56 @@ impl PeerAdmission {
     }
 }
 
+/// What startup restoration did with the peer's stored catalog.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AwayRestore {
+    /// Restored, absent, or discarded as invalid: nothing more to do.
+    Settled,
+    /// A local failure (a store read or a provider registration) stopped
+    /// restoration. The stored catalog is kept; the caller retries later.
+    RetryLater,
+}
+
+/// When to retry restoring a stored catalog after a local failure. The delay
+/// doubles from 5 s up to 5 min, so a lasting local fault costs little while
+/// a passing one clears quickly.
+pub(super) struct AwayRestoreRetry {
+    at: tokio::time::Instant,
+    delay: Duration,
+}
+
+impl AwayRestoreRetry {
+    const FIRST: Duration = Duration::from_secs(5);
+    const MAX: Duration = Duration::from_secs(300);
+
+    pub(super) fn new() -> Self {
+        Self {
+            at: tokio::time::Instant::now() + Self::FIRST,
+            delay: Self::FIRST,
+        }
+    }
+
+    pub(super) fn due(&self) -> bool {
+        tokio::time::Instant::now() >= self.at
+    }
+
+    pub(super) fn back_off(&mut self) {
+        self.delay = (self.delay * 2).min(Self::MAX);
+        self.at = tokio::time::Instant::now() + self.delay;
+    }
+}
+
+enum RestoreError {
+    /// The stored catalog or the peer's authority no longer allows restoring it.
+    Invalid(String),
+    /// This computer failed locally; the stored catalog itself is still valid.
+    Local(String),
+}
+
 impl PeerLink {
-    pub(super) async fn restore_away_catalog(&self) -> Result<(), String> {
+    pub(super) async fn restore_away_catalog(&self) -> Result<AwayRestore, String> {
         if !self.admission.is_computer() {
-            return Ok(());
+            return Ok(AwayRestore::Settled);
         }
         let (store, peer) = self
             .admission
@@ -275,37 +321,49 @@ impl PeerLink {
         let restored = async {
             let stored = run_blocking("restore peer catalog", move || store.peer_catalog(peer))
                 .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| RestoreError::Local(error.to_string()))?
+                .map_err(|error| RestoreError::Local(error.to_string()))?;
             let Some((body, since)) = stored else {
                 return Ok(());
             };
             self.restore_away_catalog_body(&body, since).await
         }
         .await;
-        if let Err(error) = restored {
-            // A previously accepted catalog can become invalid after an upgrade.
-            // Discard only that peer's cache so the next live catalog can repair it.
-            tracing::warn!(target: "runtime", "discarding stored catalog for peer {}: {error}", self.peer_fp);
-            self.forget_catalog().await;
-            self.teardown_providers().await;
+        match restored {
+            Ok(()) => Ok(AwayRestore::Settled),
+            Err(RestoreError::Local(error)) => {
+                tracing::warn!(target: "runtime", "stored catalog for peer {} not restored yet: {error}", self.peer_fp);
+                self.teardown_providers().await;
+                Ok(AwayRestore::RetryLater)
+            }
+            Err(RestoreError::Invalid(error)) => {
+                // A previously accepted catalog can become invalid after an upgrade.
+                // Discard only that peer's cache so the next live catalog can repair it.
+                tracing::warn!(target: "runtime", "discarding stored catalog for peer {}: {error}", self.peer_fp);
+                self.forget_catalog().await;
+                self.teardown_providers().await;
+                Ok(AwayRestore::Settled)
+            }
         }
-        Ok(())
     }
 
-    async fn restore_away_catalog_body(&self, body: &[u8], since: u64) -> Result<(), String> {
+    async fn restore_away_catalog_body(&self, body: &[u8], since: u64) -> Result<(), RestoreError> {
         let modules = self
             .translate_catalog(body, CatalogSource::Stored)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| RestoreError::Invalid(error.to_string()))?;
         let _processing = self.catalog_processing.lock().await;
         let mut providers = ProviderSetLease::take(&self.providers);
         let stage = providers.providers_mut().stage_reconcile(0, &modules).await;
         let ProviderReconcileStage::Prepared(staged) = stage else {
-            return Err("stored catalog could not be reconciled".into());
+            return Err(RestoreError::Invalid(
+                "stored catalog could not be reconciled".into(),
+            ));
         };
         if staged.registration_failed {
-            return Err("stored catalog provider registration failed".into());
+            return Err(RestoreError::Local(
+                "stored catalog provider registration failed".into(),
+            ));
         }
         {
             let _barrier = self.admission.local_membership.admission_barrier();
@@ -318,7 +376,9 @@ impl PeerLink {
                     entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
                 })
             {
-                return Err("stored catalog authority changed before restoration".into());
+                return Err(RestoreError::Invalid(
+                    "stored catalog authority changed before restoration".into(),
+                ));
             }
             for generation in staged.authority_generations() {
                 state
