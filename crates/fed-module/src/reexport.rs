@@ -366,6 +366,15 @@ fn management_provider_role(
         config_schema: management.config_schema.clone(),
         observability: vec![],
         identity_scope: vec![],
+        // The wire carries only the module's tool concurrency (fed-wire §7.1);
+        // the serving machine's management concurrency is never sent. The
+        // tool value is reused here because it is the only signal available,
+        // and because Serial would disable re-exported watches: callosum
+        // refuses watch subscriptions on a serial management surface, which
+        // would break watches between computers such as the vault's manifest
+        // watch. A remote whose management surface really is serial still
+        // serializes the calls itself; they then queue on that peer's
+        // execution permits instead of on this route's credit.
         concurrency: module.concurrency.map_or_else(
             || {
                 // A management-only fed-wire module has unknown intent, not subc's
