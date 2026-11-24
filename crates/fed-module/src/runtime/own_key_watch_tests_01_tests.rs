@@ -876,7 +876,7 @@ fn tracked() -> WatchTracker {
 fn tracker_decision_table_matches_published_rows() {
     use WatchAction::*;
     let reread = |inventory, keys| Reread { inventory, keys };
-    // These are the client's tracker_* contract rows, including observations
+    // These cases cover WatchTracker's notice decisions, including observations
     // Callosum does not use for inventory because it announces only keys.
     let mut initial = WatchTracker::default();
     assert_eq!(

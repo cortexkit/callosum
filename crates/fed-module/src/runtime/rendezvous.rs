@@ -2701,8 +2701,8 @@ impl RendezvousRuntime {
             .await
             .unwrap_or(fallback);
             // Never wait for queue room: the rendezvous control session awaits
-            // this inline, so a peer whose manager is busy (a roster drain can
-            // take minutes) would stall control traffic for every peer. The
+            // this inline, so a peer whose manager is busy would stall control
+            // traffic for every peer. The
             // grant is dropped and its attempt recorded as failed; the remote
             // side asks for a new grant if it still needs the pipe.
             match control

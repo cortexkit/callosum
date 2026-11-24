@@ -1881,7 +1881,8 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// Each claim gets a fresh scope reference, so a build-class record keyed by
+/// The dispatcher records each route's build class (release build or not),
+/// keyed by its scope. Each claim gets a fresh scope reference, so a record keyed by
 /// an ended claim scope can never be looked up again. Ending the claim must
 /// drop it, or the record map grows by one entry per claim for the life of
 /// the process. The live base scope's record stays.

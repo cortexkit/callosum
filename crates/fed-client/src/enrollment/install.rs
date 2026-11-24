@@ -125,7 +125,9 @@ impl EnrollmentClient {
         let credentials = self.credentials.clone();
         let push = self.push.clone();
         // The blocking worker can outlive its caller. Keep the writer
-        // reservation until the worker has deleted the transition journal.
+        // reservation until the worker has deleted the transition journal,
+        // the saved record of this in-progress install that lets a crash
+        // resume it; deleting that record is the install's last step.
         let writer = Arc::clone(writer);
         self.storage(move || {
             let _writer = writer;

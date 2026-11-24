@@ -2972,7 +2972,8 @@ impl ConnectionManager {
 
     /// Close `active` with the bye `code` and return how its session ended.
     ///
-    /// New origin mutations and serving dispatches stop at once, but the
+    /// New change requests this computer sends to the peer, and calls the
+    /// peer sends here, stop at once, but the
     /// session handle stays writable until the session task has ended: the
     /// driver writes the bye within its own write bound and only then closes.
     /// Fencing first would stop the driver before it writes anything, and the

@@ -71,8 +71,10 @@ impl<S: ClientStore> ReconnectingSession<S> {
     /// Work awaiting a session has not been sent or recorded. Once a session is
     /// returned, send on that session only: never retry a written mutation here.
     /// Catalog readiness is checked by the origin API on the selected session.
-    /// Returns [`CoordinatorError::PoisonedEpoch`] while activation is blocked
-    /// by the peer's ledger epoch. The link checks for a new epoch at the
+    /// Returns [`CoordinatorError::PoisonedEpoch`] while activation is blocked:
+    /// recovery found the peer's change log contradicting this client's record
+    /// at the peer's current ledger epoch (the generation of that log), so no
+    /// session is installed at that epoch. The link checks for a new epoch at the
     /// maximum backoff, or sooner when the host updates its direct candidates.
     pub async fn session(&self) -> Result<OriginSession, CoordinatorError> {
         let mut current = self.current.clone();

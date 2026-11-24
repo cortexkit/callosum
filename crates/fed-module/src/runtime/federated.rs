@@ -1088,7 +1088,8 @@ impl FederatedScopes {
         Ok(())
     }
 
-    /// Drop the dispatcher's build-class records for routes whose scope is
+    /// Drop the dispatcher's records of which build class (release build or
+    /// not) each route was bound with, for routes whose scope is
     /// neither a live base epoch nor a live claim here. Called after a scope
     /// leaves this state, so the records stay bounded by the live scopes.
     fn forget_ended_route_classes(&self, state: &ScopeState) {

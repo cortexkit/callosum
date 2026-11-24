@@ -1943,9 +1943,10 @@ impl ConsumerDispatchShared {
         }
     }
 
-    /// Drop the build-class records of routes bound under a scope that is no
-    /// longer live. Every claim gets a fresh scope reference and every base
-    /// re-epoch a new epoch, so a record whose scope ended can never be
+    /// Drop the build-class records (whether a route was bound as a release
+    /// build) of routes bound under a scope that is no longer live. Each
+    /// agent's claim scope gets a fresh reference, and each re-issue of a
+    /// device's base scope gets a new epoch, so a record whose scope ended can never be
     /// looked up again; without this the map would grow by one entry per
     /// claim scope for the life of the process. `live` answers whether a
     /// scope reference at an epoch is still current. Unscoped routes are
