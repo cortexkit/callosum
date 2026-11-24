@@ -1443,6 +1443,14 @@ impl RouteCloseTask {
             .and_then(|result| result.closed.then_some(result.at))
     }
 
+    /// Whether the close has returned, whether or not it succeeded.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
     pub(crate) async fn wait(&self) -> RouteCloseResult {
         loop {
             let changed = self.changed.notified();

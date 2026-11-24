@@ -816,6 +816,7 @@ async fn scope_test_manager(
         route_changed: Arc::default(),
         catalog,
         state: Mutex::new(ScopeState::default()),
+        control: Mutex::new(()),
     });
     (scopes, harness, directory)
 }
@@ -1540,29 +1541,36 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
     let peer = seed_scope_test_peer(&scopes, &directory);
     seed_scope_test_base(&scopes, &control, peer, None).await;
     let key = seed_scope_test_claim(&scopes, &control, peer, "sage", None).await;
-    let mut state = std::mem::take(&mut *scopes.state.lock().await);
-    let reference = state.claims[&key].record.scope_ref.clone();
-    state.routes.push(ClaimRoute {
-        peer,
-        module: "stub".into(),
-        surface: CallSurfaceKind::Tool,
-        watch: false,
-        selector: Some(ScopeSelector::new(
-            scopes.owner.clone(),
-            &reference,
-            Some(1),
-        )),
-        identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
-        activity: ClaimActivity::new(tokio::time::Instant::now()),
-        closed_at: None,
-        close_task: None,
-    });
+    let reference = {
+        let mut state = scopes.state.lock().await;
+        let reference = state.claims[&key].record.scope_ref.clone();
+        state.routes.push(ClaimRoute {
+            peer,
+            module: "stub".into(),
+            surface: CallSurfaceKind::Tool,
+            watch: false,
+            selector: Some(ScopeSelector::new(
+                scopes.owner.clone(),
+                &reference,
+                Some(1),
+            )),
+            identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            activity: ClaimActivity::new(tokio::time::Instant::now()),
+            closed_at: None,
+            close_task: None,
+        });
+        reference
+    };
     {
+        let started = scopes
+            .begin_eviction(&mut *scopes.state.lock().await, &key)
+            .unwrap();
+        // Enabled after the close starts, so it fires when the close returns.
         let wake = scopes.close_notifier();
         let completed = wake.notified();
         tokio::pin!(completed);
         completed.as_mut().enable();
-        let eviction = scopes.end_claim(&mut state, &key);
+        let eviction = scopes.finish_eviction(started);
         tokio::pin!(eviction);
         assert!(
             futures_util::poll!(&mut eviction).is_pending(),
@@ -1579,9 +1587,11 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
             .unwrap()
             .unwrap();
     }
+    let state = scopes.state.lock().await;
     assert!(!state.claims.contains_key(&key));
     assert!(state.routes.is_empty());
     assert!(!control.live.lock().unwrap().contains_key(&reference));
+    drop(state);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
@@ -1661,34 +1671,40 @@ async fn federated_claim_regression_route_cap_eviction_holds_then_reuses_credit(
         });
     }
     {
-        let wake = scopes.close_notifier();
-        let completed = wake.notified();
-        tokio::pin!(completed);
-        completed.as_mut().enable();
-        let reserve = scopes.reserve_route_locked(
-            &mut state,
-            peer,
-            "new-module",
-            CallSurfaceKind::Tool,
-            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
-            None,
-            false,
-        );
-        tokio::pin!(reserve);
+        let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+        let reserve = |state: &mut ScopeState| {
+            scopes
+                .try_reserve_route(
+                    state,
+                    peer,
+                    "new-module",
+                    CallSurfaceKind::Tool,
+                    &identity,
+                    None,
+                    false,
+                )
+                .unwrap()
+        };
+        let RouteReservation::Wait(close) = reserve(&mut state) else {
+            panic!("the triggering bind must wait for its idle victim's credit");
+        };
         assert!(
-            futures_util::poll!(&mut reserve).is_pending(),
-            "the triggering bind must wait for its idle victim's credit"
+            !close.closes.is_empty(),
+            "the bind waits for its victim's close to return"
         );
-        completed.await;
-        assert!(
-            futures_util::poll!(&mut reserve).is_pending(),
-            "the freed credit still observes the provider grace"
+        for task in &close.closes {
+            assert!(task.wait().await.closed);
+        }
+        let RouteReservation::Wait(grace) = reserve(&mut state) else {
+            panic!("the freed credit still observes the provider grace");
+        };
+        assert!(grace.closes.is_empty());
+        assert_eq!(
+            grace.until,
+            Some(tokio::time::Instant::now() + Duration::from_secs(30))
         );
         tokio::time::advance(Duration::from_secs(30)).await;
-        tokio::time::timeout(Duration::from_secs(30), &mut reserve)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(matches!(reserve(&mut state), RouteReservation::Ready(_)));
     }
     assert_eq!(state.routes.len(), 256);
     assert!(state
@@ -1789,7 +1805,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancelled_close_waiter_keeps_credit_until_owned_close_and_grace_finish() {
+async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     let (mut scopes, mut harness, directory) = scope_test_manager("owned-close-cancel").await;
     let dispatch = ConsumerDispatchShared::disconnected();
     Arc::get_mut(&mut scopes).unwrap().dispatch = Arc::downgrade(&dispatch);
@@ -1815,21 +1831,17 @@ async fn cancelled_close_waiter_keeps_credit_until_owned_close_and_grace_finish(
         }
     }
     let (entered, release) = dispatch.pause_next_close();
-    let waiter = tokio::spawn({
-        let scopes = Arc::clone(&scopes);
-        async move {
-            let mut state = scopes.state.lock().await;
-            scopes
-                .close_matching_routes(&mut state, |route| route.module == "module-0")
-                .await
-        }
-    });
+    // Starting a close never waits for it, so the starter returning (or its
+    // caller's deadline passing) cannot end the close or free its credit.
+    scopes
+        .close_matching_routes(&mut *scopes.state.lock().await, |route| {
+            route.module == "module-0"
+        })
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(30), entered)
         .await
         .unwrap()
         .unwrap();
-    waiter.abort();
-    assert!(waiter.await.unwrap_err().is_cancelled());
     let task = {
         let state = scopes.state.lock().await;
         assert_eq!(state.routes.len(), 256);
@@ -1847,26 +1859,142 @@ async fn cancelled_close_waiter_keeps_credit_until_owned_close_and_grace_finish(
     );
     scopes
         .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
-        .await
         .unwrap();
     assert_eq!(scopes.state.lock().await.routes.len(), 256);
     assert!(
         release.send(()).is_ok(),
-        "cancelling the waiter must not cancel the actual close"
+        "the close outlives the call that started it"
     );
     assert!(task.wait().await.closed);
     tokio::time::advance(Duration::from_secs(29)).await;
     scopes
         .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
-        .await
         .unwrap();
     assert_eq!(scopes.state.lock().await.routes.len(), 256);
     tokio::time::advance(Duration::from_secs(1)).await;
     scopes
         .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
-        .await
         .unwrap();
     assert_eq!(scopes.state.lock().await.routes.len(), 255);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Evicting one peer's idle claim waits out its route's close grace. That wait
+/// must not hold the scope state every peer's dispatch shares.
+#[tokio::test(start_paused = true)]
+async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("evict-other-peer").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&dispatch);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    let evicting = seed_scope_test_peer(&scopes, &directory);
+    let other = seed_scope_test_peer(&scopes, &directory);
+    for peer in [evicting, other] {
+        seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    }
+    let old =
+        seed_scope_test_claim(&scopes, &control, evicting, "old", Some(provider.clone())).await;
+    seed_scope_test_claim(&scopes, &control, other, "sage", Some(provider.clone())).await;
+    {
+        let mut state = scopes.state.lock().await;
+        let reference = state.claims[&old].record.scope_ref.clone();
+        state.routes.push(ClaimRoute {
+            peer: evicting,
+            module: "stub".into(),
+            surface: CallSurfaceKind::Tool,
+            watch: false,
+            selector: Some(ScopeSelector::new(
+                scopes.owner.clone(),
+                &reference,
+                Some(1),
+            )),
+            identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            activity: ClaimActivity::new(tokio::time::Instant::now()),
+            closed_at: None,
+            close_task: None,
+        });
+    }
+    let wake = scopes.close_notifier();
+    let closed = wake.notified();
+    tokio::pin!(closed);
+    closed.as_mut().enable();
+    let eviction = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move {
+            scopes
+                .prepare_claim(
+                    evicting,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(&serde_json::json!({"kind":"agent","agent_id":"new"})),
+                    None,
+                    1,
+                    32,
+                )
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), &mut closed)
+        .await
+        .expect("the evicted claim's route close finishes");
+    let started = tokio::time::Instant::now();
+    let unrelated = tokio::time::timeout(
+        Duration::from_secs(1),
+        scopes.prepare_claim(
+            other,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            Some(&serde_json::json!({"kind":"agent","agent_id":"sage"})),
+            None,
+            1,
+            32,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(unrelated, Ok(Ok(_))),
+        "another peer's installed claim must not wait for the eviction's close grace"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(
+        !eviction.is_finished(),
+        "the eviction still observes the grace"
+    );
+    {
+        let state = scopes.state.lock().await;
+        assert_eq!(
+            state.peer_claim_count(evicting),
+            1,
+            "the ending claim keeps its slot until its end is acknowledged"
+        );
+        assert!(state.claims.contains_key(&old));
+    }
+    drop(unrelated);
+    tokio::time::timeout(Duration::from_secs(60), eviction)
+        .await
+        .expect("the eviction completes after the grace")
+        .unwrap()
+        .unwrap();
+    {
+        let state = scopes.state.lock().await;
+        assert!(!state.claims.contains_key(&old));
+        assert_eq!(state.peer_claim_count(evicting), 1);
+    }
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
