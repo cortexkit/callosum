@@ -193,7 +193,8 @@ async fn deliver_one(
                     result.map_or(PostAnswer::Retry(Some("timed out".into())), post_answer);
                 // Core's answer is the only record of where a result went, so a
                 // delivered or dropped notice is logged; retries stay at debug
-                // because an unavailable core repeats them every 30 seconds.
+                // because an unavailable core repeats them, with a delay that
+                // doubles up to ten minutes.
                 let request_id = &row.status.request_id;
                 match &answer {
                     PostAnswer::Accepted => {
