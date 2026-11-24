@@ -277,9 +277,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enrollment_http_caps_both_streaming_response_paths_at_64_kib() {
-        let body = format!("\"{}\"", "a".repeat(64 * 1024));
-        let http = with_reply("200 OK", body.clone()).await;
+    async fn enrollment_http_caps_streaming_responses_at_their_endpoint_budgets() {
+        // The quotes make each chunked response exactly one byte over budget.
+        let oversized_body = |limit| format!("\"{}\"", "a".repeat(limit - 1));
+        let size_error = |limit| format!("enrollment response exceeds {limit} bytes");
+        let http = with_reply("200 OK", oversized_body(MAX_ACTIVE_REPLY_BODY)).await;
         let result = http
             .enroll(
                 "test-bearer",
@@ -293,16 +295,27 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(EnrollmentError::Invalid(ref message)) if message.contains("64 KiB")),
+            matches!(result, Err(EnrollmentError::Invalid(ref message)) if *message == size_error(MAX_ACTIVE_REPLY_BODY)),
             "{result:?}"
         );
-        let http = with_reply("200 OK", body).await;
-        let result = http
-            .request::<Value>("test-status", "test-bearer", None)
-            .await;
-        assert!(
-            matches!(result, Err(EnrollmentError::Invalid(ref message)) if message.contains("64 KiB"))
-        );
+        for (path, body, limit) in [
+            ("test-status", None, MAX_REPLY_BODY),
+            (
+                "test-enrollment/collect",
+                Some(&Value::Null),
+                MAX_ACTIVE_REPLY_BODY,
+            ),
+        ] {
+            let http = with_reply("200 OK", oversized_body(limit)).await;
+            let result = http
+                .request::<Value>(path, "test-bearer", body)
+                .await
+                .map(|reply| reply.value);
+            assert!(
+                matches!(result, Err(EnrollmentError::Invalid(ref message)) if *message == size_error(limit)),
+                "{path}: unexpected response: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]

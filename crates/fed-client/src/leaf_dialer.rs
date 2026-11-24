@@ -122,6 +122,17 @@ impl<S: ClientStore> ReconnectingSession<S> {
     }
 }
 
+#[cfg(test)]
+impl<S> ReconnectingSession<S> {
+    pub(crate) async fn wait_for_session_publication(&self) {
+        let mut current = self.current.clone();
+        let _published = current
+            .wait_for(|state| matches!(state, LeafLinkState::Connected(_)))
+            .await
+            .expect("leaf link stopped before publishing a session");
+    }
+}
+
 impl<S: ClientStore> ClientCoordinator<S> {
     /// Dial and install one ordinary leaf session. Direct candidates are tried
     /// in order; relay is a fallback available only to the lower static key.

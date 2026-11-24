@@ -401,7 +401,14 @@ async fn leaf_reconnect_reports_poisoned_epoch_and_uses_maximum_backoff() {
     let mut params = serving_hello();
     params.ledger_epoch = "new-unpoisoned-epoch".into();
     exchange_hello(&mut tcp, &mut noise, &params).await.unwrap();
-    let ready = timeout(GUARD, link.session()).await.unwrap().unwrap();
+    // Hello does not complete activation. Until the successor is published,
+    // session() reports the previous epoch's refusal rather than waiting.
+    let ready = timeout(GUARD, async {
+        link.wait_for_session_publication().await;
+        link.session().await.unwrap()
+    })
+    .await
+    .unwrap();
     assert_eq!(ready.peer_epoch().ledger_epoch, params.ledger_epoch);
 }
 
