@@ -241,6 +241,8 @@ pub(super) async fn run_catalog_hub_loop(
         .map(|catalog| catalog.generation);
     let policy = &crate::backoff::CONTROL_RECONNECT;
     let mut backoff = policy.initial;
+    // Retry delay for a failed catalog read while the watch is live.
+    let mut list_backoff = policy.initial;
     let mut subscribe = Box::pin(shared.dispatch.catalog_watch());
     let mut retry_at = tokio::time::Instant::now();
     let mut read: Option<std::pin::Pin<Box<_>>> = None;
@@ -337,6 +339,7 @@ pub(super) async fn run_catalog_hub_loop(
                 read = None;
                 match result {
                     Ok(publication) => {
+                        list_backoff = policy.initial;
                         if let Err(error) = publication {
                             tracing::error!(target: "runtime", "catalog publication task failed; stopping: {error}");
                             shared.shutdown.cancel();
@@ -355,6 +358,16 @@ pub(super) async fn run_catalog_hub_loop(
                     }
                     Err(error) => {
                         tracing::warn!(target: "runtime", "catalog.list failed: {error}");
+                        // A live watch reports each generation once, so the
+                        // change behind this read is not signalled again and the
+                        // next scheduled read is the five-minute backstop. Retry
+                        // with a short backoff instead. Without a live watch the
+                        // keepalive cadence already retries soon.
+                        if watch_live {
+                            next_poll = next_poll
+                                .min(tokio::time::Instant::now() + policy.delay(list_backoff));
+                            list_backoff = (list_backoff * 2).min(policy.cap);
+                        }
                     }
                 }
             }
