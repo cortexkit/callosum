@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use fed_core::{identity::PublicKey, remote_pair};
+use fed_core::{cpair::MachineId, identity::PublicKey, remote_pair};
 
 use crate::{ClientStore, StoreError};
 
@@ -56,7 +56,7 @@ pub enum PairingRecord {
 /// blocking pool; reads must not return speculative or uncertain state.
 pub trait RemotePairingStore: ClientStore {
     /// Durably replace any previous record (including a receipt) with this pending
-    /// start. Serialize this transaction with [`Self::commit_pairing_grant`].
+    /// start. Serialize this transaction with the grant commit.
     fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError>;
 
     /// Read the sole durable pairing record, if any.
@@ -78,4 +78,16 @@ pub trait RemotePairingStore: ClientStore {
     /// predicate fails, return false without changing the pin or the record.
     /// `begin_pairing` and this operation must never observe half of one another.
     fn commit_pairing_grant(&self, expected: &PairingReceipt) -> Result<bool, StoreError>;
+
+    /// Commit a grant under the same predicates as [`Self::commit_pairing_grant`].
+    /// A backend that supports machine ids must publish this binding with the
+    /// pin in the same transaction, leaving the new pairing unbound on `None`.
+    /// Older backends can still pair; the default commits only the pin.
+    fn commit_pairing_grant_with_machine_id(
+        &self,
+        expected: &PairingReceipt,
+        _machine_id: Option<&MachineId>,
+    ) -> Result<bool, StoreError> {
+        self.commit_pairing_grant(expected)
+    }
 }

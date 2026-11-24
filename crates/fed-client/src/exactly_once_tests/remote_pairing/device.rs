@@ -11,13 +11,14 @@ use cortexkit_fed_client::{
     LeafDialConfig,
 };
 use fed_core::{
+    frame::HelloAnnouncement,
     pairing::remote_pairing_trial,
     rdv::{ClientMessage, DecimalString, PipeSide, ServerMessage},
     remote_pair::{
         self, Attestation, Binding, ByeCode, Class, ConfirmerName, Decision, Exchange, Frame, Hash,
         Mode, Outcome, Purpose, Window,
     },
-    session::send_standalone_frame_bounded,
+    session::{exchange_hello_announcing, send_standalone_frame_bounded},
     transport::{initiate_remote_pairing, read_handshake_record},
 };
 use tokio::{
@@ -33,19 +34,10 @@ use super::{
     *,
 };
 
-impl RemotePairingStore for MemoryStore {
-    fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError> {
-        self.runtime.block_on(std::future::ready(()));
-        self.state.lock().unwrap().pairing = Some(PairingRecord::Pending(start));
-        Ok(())
-    }
+const TARGET_MACHINE_ID: MachineId = [0xa5; 16];
 
-    fn pairing_record(&self) -> Result<Option<PairingRecord>, StoreError> {
-        self.runtime.block_on(std::future::ready(()));
-        Ok(self.state.lock().unwrap().pairing.clone())
-    }
-
-    fn replace_pairing(
+impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
+    fn replace_pairing_record(
         &self,
         expected: &PairingRecord,
         next: Option<PairingRecord>,
@@ -71,7 +63,11 @@ impl RemotePairingStore for MemoryStore {
         Ok(true)
     }
 
-    fn commit_pairing_grant(&self, receipt: &PairingReceipt) -> Result<bool, StoreError> {
+    fn commit_grant(
+        &self,
+        receipt: &PairingReceipt,
+        machine_id: Option<&MachineId>,
+    ) -> Result<bool, StoreError> {
         if let Some(pause) = self.next_pair_commit_pause.lock().unwrap().take() {
             pause.entered.send(()).unwrap();
             self.runtime.block_on(pause.resume).unwrap();
@@ -83,9 +79,58 @@ impl RemotePairingStore for MemoryStore {
         {
             return Ok(false);
         }
-        state.pins.insert(receipt.start.target);
+        let target = receipt.start.target;
+        state.pins.insert(target);
+        if let Some(&id) = machine_id {
+            state.machine_ids.insert(target, id);
+        } else {
+            state.machine_ids.remove(&target);
+        }
         state.pairing = None;
         Ok(true)
+    }
+}
+
+macro_rules! pairing_store_methods {
+    () => {
+        fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError> {
+            self.runtime.block_on(std::future::ready(()));
+            self.state.lock().unwrap().pairing = Some(PairingRecord::Pending(start));
+            Ok(())
+        }
+
+        fn pairing_record(&self) -> Result<Option<PairingRecord>, StoreError> {
+            self.runtime.block_on(std::future::ready(()));
+            Ok(self.state.lock().unwrap().pairing.clone())
+        }
+
+        fn replace_pairing(
+            &self,
+            expected: &PairingRecord,
+            next: Option<PairingRecord>,
+        ) -> Result<bool, StoreError> {
+            self.replace_pairing_record(expected, next)
+        }
+
+        fn commit_pairing_grant(&self, receipt: &PairingReceipt) -> Result<bool, StoreError> {
+            self.commit_grant(receipt, None)
+        }
+    };
+}
+
+impl RemotePairingStore for MemoryStore<false> {
+    pairing_store_methods!();
+}
+
+impl RemotePairingStore for MemoryStore {
+    pairing_store_methods!();
+
+    fn commit_pairing_grant_with_machine_id(
+        &self,
+        receipt: &PairingReceipt,
+        machine_id: Option<&MachineId>,
+    ) -> Result<bool, StoreError> {
+        self.commit_grant(receipt, machine_id)
     }
 }
 
@@ -408,11 +453,13 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
     let (committing, commit) = MemoryStore::pause_commit(&fixture.store.next_pair_commit_pause);
     peer.send(Frame::Result(Outcome::Granted {
         target_key: *fixture.peer.public().as_bytes(),
-        machine_id: None,
+        machine_id: Some(TARGET_MACHINE_ID),
     }))
     .await;
     guarded(committing).await.unwrap();
     assert!(!fixture.pinned());
+    let key = fixture.peer.public();
+    assert_eq!(fixture.engine.peer_machine_id(key).await.unwrap(), None);
     assert_eq!(*handle.states().borrow(), PairingState::AwaitingGrant);
     assert!(timeout(ABSENCE, fixture.engine.shutdown()).await.is_err());
     commit.send(()).unwrap();
@@ -420,6 +467,39 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
     fixture.engine.shutdown().await;
     assert!(fixture.pinned());
     assert!(fixture.record().is_none());
+    let engine = Client::new(Arc::clone(&fixture.store));
+    assert_eq!(
+        engine.peer_machine_id(key).await.unwrap(),
+        Some(TARGET_MACHINE_ID)
+    );
+
+    let ((local, leaf_noise), (mut remote, mut server_noise)) = leaf_transport_with_keys(
+        Arc::new(fixture.leaf.clone()),
+        Arc::new(fixture.peer.clone()),
+    )
+    .await;
+    let announcement = HelloAnnouncement {
+        machine_id: Some("0123456789abcdef0123456789abcdef".into()),
+        ..HelloAnnouncement::default()
+    };
+    let ours = serving_hello();
+    let (session, server) = guarded(async {
+        tokio::join!(
+            engine.open_leaf_session(local, leaf_noise, "leaf".into()),
+            exchange_hello_announcing(&mut remote, &mut server_noise, &ours, &announcement),
+        )
+    })
+    .await;
+    server.unwrap();
+    assert!(
+        session.is_ok(),
+        "a mismatched name must not refuse a session"
+    );
+    assert_eq!(
+        engine.peer_machine_id(key).await.unwrap(),
+        Some(TARGET_MACHINE_ID)
+    );
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -523,6 +603,7 @@ async fn d_role_target_relay_consumes_before_nonce_and_calls_phone_attestation_o
     }))
     .await;
     assert_eq!(terminal(&handle).await, PairingState::Granted);
+    assert_eq!(fixture.engine.peer_machine_id(t).await.unwrap(), None);
     assert!(guarded(route).await.unwrap().unwrap());
     assert!(fixture.pinned());
     assert!(fixture.attestations.try_recv().is_err());
@@ -708,19 +789,56 @@ async fn d_role_status_after_lost_result_recovers_receipt_across_handover() {
     fixture.engine = Arc::new(Client::new(Arc::clone(&fixture.store)));
     let client = fixture.client(None);
     let target = fixture.target(Some(&listener));
-    let server = async {
-        let mut peer = Target::direct(&listener, &fixture, Purpose::Status).await;
-        assert_eq!(peer.read().await, Frame::Status(receipt.attempt));
-        peer.send(Frame::Result(Outcome::Granted {
-            target_key: *fixture.peer.public().as_bytes(),
-            machine_id: None,
-        }))
-        .await;
-    };
+    let server = answer_status_grant(&listener, &fixture, receipt);
     let (answer, ()) =
         guarded(async { tokio::join!(client.status(&target, receipt.start), server) }).await;
     assert_eq!(answer, PairingStatus::Granted);
     assert!(fixture.pinned());
+    assert_eq!(
+        fixture.engine.peer_machine_id(target.key).await.unwrap(),
+        Some(TARGET_MACHINE_ID)
+    );
+    assert!(client.receipt().await.unwrap().is_none());
+}
+
+async fn answer_status_grant(listener: &TcpListener, fixture: &Fixture, receipt: PairingReceipt) {
+    let mut peer = Target::direct(listener, fixture, Purpose::Status).await;
+    assert_eq!(peer.read().await, Frame::Status(receipt.attempt));
+    peer.send(Frame::Result(Outcome::Granted {
+        target_key: *fixture.peer.public().as_bytes(),
+        machine_id: Some(TARGET_MACHINE_ID),
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn d_role_legacy_grant_commit_still_pins_without_a_machine_id() {
+    let mut fixture = Fixture::new();
+    let listener = listen().await;
+    let old = fixture.client(None);
+    let receipt = lose_final_frame(&mut fixture, &old, &listener).await;
+    fixture.engine.shutdown().await;
+
+    let legacy = MemoryStore::<false>::make();
+    legacy.state.lock().unwrap().pairing = Some(PairingRecord::Matched(receipt));
+    let engine = Arc::new(ClientCoordinator::new(Arc::clone(&legacy)));
+    let client = RemotePairing::new(
+        Arc::clone(&engine),
+        Arc::new(fixture.leaf.clone()),
+        None,
+        fixture.hooks.clone(),
+    );
+    let target = fixture.target(Some(&listener));
+    let (answer, ()) = guarded(async {
+        tokio::join!(
+            client.status(&target, receipt.start),
+            answer_status_grant(&listener, &fixture, receipt)
+        )
+    })
+    .await;
+    assert_eq!(answer, PairingStatus::Granted);
+    assert!(legacy.is_pinned(target.key).unwrap());
+    assert_eq!(engine.peer_machine_id(target.key).await.unwrap(), None);
     assert!(client.receipt().await.unwrap().is_none());
 }
 

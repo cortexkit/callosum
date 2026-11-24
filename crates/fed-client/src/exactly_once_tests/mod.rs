@@ -13,6 +13,7 @@ use cortexkit_fed_client::{
     UnrecordedSettlement, WatchError,
 };
 use fed_core::{
+    cpair::MachineId,
     frame::{
         encode_frame, CallFrameKind, CallSurface, EffectRef, EffectStatusKind, FedFrame, FedHeader,
         FrameAssembler,
@@ -60,6 +61,7 @@ struct State {
     poison_failures: usize,
     recorded_settlement_failures: usize,
     pins: HashSet<PublicKey>,
+    machine_ids: BTreeMap<PublicKey, MachineId>,
     registry: BTreeMap<(String, PublicKey), fed_core::rdv::RegistryRow>,
     registry_commits: usize,
     tombstones: HashSet<PublicKey>,
@@ -72,7 +74,7 @@ struct CommitPause {
     resume: oneshot::Receiver<()>,
 }
 
-struct MemoryStore {
+struct MemoryStore<const MACHINE_IDS: bool = true> {
     runtime: Handle,
     state: Mutex<State>,
     next_settlement_pause: Mutex<Option<CommitPause>>,
@@ -83,14 +85,7 @@ struct MemoryStore {
 
 impl MemoryStore {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            runtime: Handle::current(),
-            state: Mutex::default(),
-            next_settlement_pause: Mutex::default(),
-            next_intent_pause: Mutex::default(),
-            next_pair_consume_pause: Mutex::default(),
-            next_pair_commit_pause: Mutex::default(),
-        })
+        Self::make()
     }
 
     fn pause_settlement(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
@@ -104,6 +99,19 @@ impl MemoryStore {
         let (release, resume) = oneshot::channel();
         *slot.lock().unwrap() = Some(CommitPause { entered, resume });
         (observed, release)
+    }
+}
+
+impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
+    fn make() -> Arc<Self> {
+        Arc::new(Self {
+            runtime: Handle::current(),
+            state: Mutex::default(),
+            next_settlement_pause: Mutex::default(),
+            next_intent_pause: Mutex::default(),
+            next_pair_consume_pause: Mutex::default(),
+            next_pair_commit_pause: Mutex::default(),
+        })
     }
 
     fn settle(&self, effect: &EffectRef, state: SendLogState) -> SettlementTransition {
@@ -124,7 +132,7 @@ impl MemoryStore {
     }
 }
 
-impl ClientStore for MemoryStore {
+impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
     fn local_identity(&self) -> Result<StoreIdentity, StoreError> {
         // Block-on enters Tokio even when immediately ready; an inline call
         // from the current-thread async runtime would panic.
@@ -296,6 +304,15 @@ impl ClientStore for MemoryStore {
 
     fn is_pinned(&self, peer: PublicKey) -> Result<bool, StoreError> {
         Ok(self.state.lock().unwrap().pins.contains(&peer))
+    }
+
+    fn peer_machine_id(&self, peer: PublicKey) -> Result<Option<MachineId>, StoreError> {
+        let state = self.state.lock().unwrap();
+        Ok(state
+            .machine_ids
+            .get(&peer)
+            .copied()
+            .filter(|_| state.pins.contains(&peer) && !state.tombstones.contains(&peer)))
     }
 
     fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError> {
