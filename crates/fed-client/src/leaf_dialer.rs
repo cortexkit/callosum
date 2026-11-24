@@ -8,6 +8,7 @@ use fed_core::{
     pairing::remote_pairing_trial,
     rdv::{lower_pubkey_initiates, PipeSide},
     remote_pair::{Mode, Purpose},
+    session::{HelloError, SessionSendError},
     transport::{read_handshake_record, NoiseSession, TransportError, HANDSHAKE_TIMEOUT},
 };
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
@@ -21,7 +22,7 @@ use crate::{
     map_relay_noise_error,
     relay_pipe::{initiate_relay_noise, open_relay_pipe},
     ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, OriginSession,
-    RelayCarrier, RelayDialError,
+    ReconcileResult, RelayCarrier, RelayDialError,
 };
 
 /// The identity and eligible carriers for one ordinary dial-only peer.
@@ -134,14 +135,30 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .await
             {
                 Ok((stream, noise)) => {
-                    return self
+                    let opened = self
                         .open_leaf_with_attempt(
                             stream,
                             noise,
                             config.device_name.clone(),
                             Some(attempt_id()),
                         )
-                        .await
+                        .await;
+                    match opened {
+                        Err(
+                            error @ (LeafSessionError::Hello(
+                                HelloError::Timeout
+                                | HelloError::Transport(
+                                    TransportError::Io(_) | TransportError::WsClosed { .. },
+                                ),
+                            )
+                            | LeafSessionError::SessionClosed
+                            | LeafSessionError::Coordinator(
+                                CoordinatorError::Send(SessionSendError::Closed)
+                                | CoordinatorError::Recovery(ReconcileResult::SessionClosed),
+                            )),
+                        ) => last_error = error,
+                        result => return result,
+                    }
                 }
                 Err(DialError::NotAdmitted) => return Err(LeafSessionError::NotAdmitted),
                 Err(error @ DialError::Noise(TransportError::Provider(_))) => {

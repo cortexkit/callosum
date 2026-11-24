@@ -304,6 +304,52 @@ async fn leaf_dial_higher_key_side_b_uses_only_mode_02_for_matching_unpinned_tar
 }
 
 #[tokio::test]
+async fn leaf_dial_tries_next_carrier_after_hello_transport_loss() {
+    let store = MemoryStore::new();
+    let client = Client::new(Arc::clone(&store));
+    let (leaf, peer) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config(
+        &leaf,
+        &peer,
+        [first.local_addr().unwrap(), second.local_addr().unwrap()]
+            .map(|addr| addr.to_string())
+            .to_vec(),
+    );
+    let responder = tokio::spawn(async move {
+        let (mut tcp, _) = first.accept().await.unwrap();
+        respond(&mut tcp, Arc::new(peer.clone()), &[leaf.public()])
+            .await
+            .unwrap();
+        drop(tcp);
+
+        let (mut tcp, _) = second.accept().await.unwrap();
+        let mut noise = respond(&mut tcp, Arc::new(peer), &[leaf.public()])
+            .await
+            .unwrap();
+        let params = serving_hello();
+        let hello = exchange_hello(&mut tcp, &mut noise, &params).await.unwrap();
+        let (driver, handle, events) = SessionDriver::new(tcp, noise, hello.clone(), params);
+        let mut server = LeafPeer {
+            handle,
+            events,
+            driver: tokio::spawn(driver.run()),
+            hello,
+        };
+        server.empty_catalog().await;
+        server
+    });
+    let opened = timeout(GUARD, client.dial_leaf(&config))
+        .await
+        .unwrap()
+        .unwrap();
+    let _server = timeout(GUARD, responder).await.unwrap().unwrap();
+    assert_eq!(opened.peer_epoch().ledger_epoch, EPOCH);
+}
+
+#[tokio::test]
 async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
