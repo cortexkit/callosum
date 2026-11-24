@@ -34,8 +34,12 @@ impl VaultOwnKeyRecord {
     /// result carries a kind whose key differs from the one last rotated for,
     /// or one never announced before: see [`Self::takes_new_keys`]. A re-read
     /// that returns the same record does neither.
-    pub async fn refresh(&self, vault: &dyn crate::subc::LocalManagementCall) {
+    ///
+    /// Returns whether every key was read: a key the vault reports absent
+    /// counts as read, a failed read does not.
+    pub async fn refresh(&self, vault: &dyn crate::subc::LocalManagementCall) -> bool {
         let mut optional_keys = Vec::new();
+        let mut complete = true;
         for (kind, credential_id, last_failure) in [
             (
                 VAULT_TRANSFER_KIND,
@@ -58,11 +62,13 @@ impl VaultOwnKeyRecord {
                 &self.last_bus_seal_failure,
             ),
         ] {
-            if let Some(entry) = self
+            match self
                 .read_optional_key(vault, kind, credential_id, last_failure)
                 .await
             {
-                optional_keys.push(entry);
+                Ok(Some(entry)) => optional_keys.push(entry),
+                Ok(None) => {}
+                Err(()) => complete = false,
             }
         }
         let read = crate::subc::read_own_msgsig_key(vault)
@@ -78,6 +84,7 @@ impl VaultOwnKeyRecord {
                 .map_err(|error| format!("the vault's {MSGSIG_KIND} key is out of bounds: {error}"))
             });
         let mut last_failure = self.last_failure.lock().unwrap_or_else(|p| p.into_inner());
+        complete &= read.is_ok();
         let (previous, now) = match read {
             Ok(record) => {
                 let version = record.keys().get(MSGSIG_KIND).map(|key| key.version);
@@ -124,6 +131,7 @@ impl VaultOwnKeyRecord {
         if self.takes_new_keys(now.as_ref()) {
             self.sessions.record_changed();
         }
+        complete
     }
 
     /// Whether `record` carries a kind whose key a peer may not hold yet:
@@ -149,16 +157,16 @@ impl VaultOwnKeyRecord {
         new
     }
 
-    /// A vault key as a record entry, or `None` when it can't be announced.
-    /// The vault may not have minted an optional key yet, so absence is
-    /// silent; any other failure is logged at WARN once per kind and reason.
+    /// A vault key as a record entry: `Ok(None)` when the vault has not
+    /// minted it (silent), `Err` when the read failed (logged at WARN once
+    /// per kind and reason).
     async fn read_optional_key(
         &self,
         vault: &dyn crate::subc::LocalManagementCall,
         kind: &str,
         credential_id: &str,
         last_failure: &std::sync::Mutex<Option<String>>,
-    ) -> Option<(String, fed_core::frame::VersionedKey)> {
+    ) -> Result<Option<(String, fed_core::frame::VersionedKey)>, ()> {
         use crate::subc::OwnKeyReadError;
         let read = crate::subc::read_own_public_key(vault, credential_id).await;
         let failure = match read {
@@ -179,11 +187,11 @@ impl VaultOwnKeyRecord {
         match failure {
             Ok(entry) => {
                 *last = None;
-                Some(entry)
+                Ok(Some(entry))
             }
             Err(None) => {
                 *last = None;
-                None
+                Ok(None)
             }
             Err(Some(reason)) => {
                 if last.as_deref() != Some(reason.as_str()) {
@@ -192,7 +200,7 @@ impl VaultOwnKeyRecord {
                     );
                     *last = Some(reason);
                 }
-                None
+                Err(())
             }
         }
     }
@@ -348,7 +356,7 @@ async fn read_own_key_watch_notice(
     vault: &dyn crate::subc::LocalVaultWatch,
     tracker: &mut cortexkit_claustrum_client::WatchTracker,
     bytes: &[u8],
-) -> Result<(), OwnKeyWatchFallback> {
+) -> Result<Option<String>, OwnKeyWatchFallback> {
     use cortexkit_claustrum_client::{WatchAction, WatchNotice};
     let notice = WatchNotice::decode(bytes).map_err(|error| {
         OwnKeyWatchFallback::from_action(
@@ -361,12 +369,16 @@ async fn read_own_key_watch_notice(
             // The wire's `keys` is the held-key view, unaffected by token
             // refreshes. Inventory-only hints do not change our announcement.
             if keys || notice.seq == 1 {
-                source.refresh(vault).await;
-                if source.current().is_some() {
-                    tracker.keys_read(notice.keys);
+                if !source.refresh(vault).await {
+                    // A failed read may have missed a rotated key. Leave this
+                    // held-key view unacknowledged, so the next notice reads
+                    // again, and hand it back for a timed retry in case no
+                    // further notice comes.
+                    return Ok(Some(notice.keys));
                 }
+                tracker.keys_read(notice.keys);
             }
-            Ok(())
+            Ok(None)
         }
         action => Err(OwnKeyWatchFallback::from_action(
             WatchAction::Stop,
@@ -406,12 +418,14 @@ async fn own_key_watch_end(
 
 /// Keep reading while a watch is unavailable. A queued subscription is only
 /// trusted after its first notice; until then the timer still bounds stale keys.
+/// Returns the watch with the held-key view its first notice left unread, if
+/// that read failed.
 pub(super) async fn reopen_own_key_watch(
     source: &VaultOwnKeyRecord,
     vault: &dyn crate::subc::LocalVaultWatch,
     tracker: &mut cortexkit_claustrum_client::WatchTracker,
     fallback: &OwnKeyWatchFallback,
-) -> Box<dyn crate::subc::VaultWatch> {
+) -> (Box<dyn crate::subc::VaultWatch>, Option<String>) {
     use tokio::time::Instant;
     let mut next_tick = Instant::now() + OWN_KEY_RECORD_REFRESH;
     let mut retry_after = fallback.retry_after;
@@ -429,7 +443,7 @@ pub(super) async fn reopen_own_key_watch(
                 if let Some(mut watch) = pending.take() {
                     let retry = match event {
                         Some(bytes) => match read_own_key_watch_notice(source, vault, tracker, &bytes).await {
-                            Ok(()) => return watch,
+                            Ok(unread) => return (watch, unread),
                             Err(fallback) => fallback,
                         },
                         None => {
@@ -478,13 +492,19 @@ async fn watch_own_key_record(
     source: &VaultOwnKeyRecord,
     vault: &dyn crate::subc::LocalVaultWatch,
     tracker: &mut cortexkit_claustrum_client::WatchTracker,
-    watch: Option<Box<dyn crate::subc::VaultWatch>>,
+    watch: Option<(Box<dyn crate::subc::VaultWatch>, Option<String>)>,
 ) -> OwnKeyWatchFallback {
     use cortexkit_claustrum_client::WatchAction;
 
     let mut retrying = false;
+    // A held-key view whose read failed. While one is pending, a quiet watch
+    // still rereads on the polling interval until the read completes.
+    let mut unread = None;
     let mut watch = match watch {
-        Some(watch) => watch,
+        Some((watch, pending)) => {
+            unread = pending;
+            watch
+        }
         None => match vault.subscribe_own_key_watch().await {
             Ok(watch) => {
                 tracker.opened();
@@ -497,10 +517,25 @@ async fn watch_own_key_record(
         },
     };
     loop {
-        while let Some(bytes) = watch.next().await {
+        loop {
+            let event = tokio::select! {
+                event = watch.next() => event,
+                () = tokio::time::sleep(OWN_KEY_RECORD_REFRESH), if unread.is_some() => {
+                    if source.refresh(vault).await {
+                        if let Some(keys) = unread.take() {
+                            tracker.keys_read(keys);
+                        }
+                    }
+                    continue;
+                }
+            };
+            let Some(bytes) = event else {
+                break;
+            };
             retrying = false;
-            if let Err(fallback) = read_own_key_watch_notice(source, vault, tracker, &bytes).await {
-                return fallback;
+            match read_own_key_watch_notice(source, vault, tracker, &bytes).await {
+                Ok(pending) => unread = pending,
+                Err(fallback) => return fallback,
             }
         }
         let (action, reason) = own_key_watch_end(vault, tracker, watch.closed().await).await;
