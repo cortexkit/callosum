@@ -31,6 +31,9 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::append_remote_pairing_ops_cases;
 
+// Readers must accept the optional grant member before targets start sending it.
+const SEND_GRANT_MACHINE_ID: bool = false;
+
 #[derive(Clone)]
 pub(crate) struct Control {
     pub key: PublicKey,
@@ -239,6 +242,7 @@ impl TargetWindow {
 pub struct RemotePairHub {
     pub(crate) store: Arc<FedStore>,
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
+    send_grant_machine_id: bool,
     config: OnceLock<CpairConfig>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
     controls: Mutex<HashMap<PublicKey, Control>>,
@@ -306,6 +310,7 @@ impl RemotePairHub {
         Arc::new(Self {
             store,
             grant_publisher,
+            send_grant_machine_id: SEND_GRANT_MACHINE_ID,
             config: OnceLock::new(),
             notices: OnceLock::new(),
             controls: Mutex::default(),

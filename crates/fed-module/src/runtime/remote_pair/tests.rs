@@ -189,6 +189,18 @@ impl Rig {
 
     async fn opened(&self, link: &mut Link) -> DeviceLeg {
         let window = self.open_window(link).await;
+        let mut device = self.direct_leg(wire::Purpose::Pair).await;
+        let Frame::Window(binding) = device.next().await else {
+            panic!("binding first");
+        };
+        assert_eq!(binding.window, window);
+        device
+            .commit(&binding, self.device.public(), self.fixture.local.public())
+            .await;
+        device
+    }
+
+    async fn direct_leg(&self, purpose: wire::Purpose) -> DeviceLeg {
         let (mut server, mut client) = tokio::io::duplex(4096);
         let hub = Arc::clone(&self.hub);
         let own = Arc::clone(&self.fixture.local);
@@ -212,20 +224,12 @@ impl Rig {
             &mut client,
             Arc::new(self.device.clone()),
             self.fixture.local.public(),
-            wire::Purpose::Pair,
+            purpose,
             wire::Mode::Direct,
         )
         .await
         .unwrap();
-        let mut device = DeviceLeg { client, noise };
-        let Frame::Window(binding) = device.next().await else {
-            panic!("binding first");
-        };
-        assert_eq!(binding.window, window);
-        device
-            .commit(&binding, self.device.public(), self.fixture.local.public())
-            .await;
-        device
+        DeviceLeg { client, noise }
     }
 
     async fn confirm(&self, link: &mut Link, device: &mut DeviceLeg) -> wire::Attempt {
@@ -1517,6 +1521,56 @@ impl DeviceLeg {
         let commit = exchange.commitment(&[8; 32]);
         self.send(Frame::Commit(commit)).await;
         assert!(matches!(self.next().await, Frame::Nonce(_)));
+    }
+}
+
+#[tokio::test]
+async fn remote_pair_live_and_status_grants_follow_the_machine_id_switch() {
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+    const ID_BYTES: fed_core::cpair::MachineId = [
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef,
+    ];
+    for (enabled, recorded, expected) in [
+        (false, Some(ID), None),
+        (true, None, None),
+        (true, Some(ID), Some(ID_BYTES)),
+    ] {
+        let mut rig = Rig::new();
+        Arc::get_mut(&mut rig.hub).unwrap().send_grant_machine_id = enabled;
+        if let Some(recorded) = recorded {
+            assert!(rig
+                .fixture
+                .store
+                .record_machine_id(&subc_protocol::MachineId::parse(recorded).unwrap())
+                .unwrap());
+        }
+
+        timeout(WAIT, async {
+            let mut link = rig.control().await;
+            let mut device = rig.opened(&mut link).await;
+            let attempt = rig.confirm(&mut link, &mut device).await;
+            device.send(Frame::Match(true)).await;
+            let grant = Frame::Result(wire::Outcome::Granted {
+                target_key: *rig.fixture.local.public().as_bytes(),
+                machine_id: expected,
+            });
+            assert_eq!(
+                device.next().await,
+                grant,
+                "ceremony: enabled={enabled} {recorded:?}"
+            );
+
+            let mut status = rig.direct_leg(wire::Purpose::Status).await;
+            status.send(Frame::Status(attempt)).await;
+            assert_eq!(
+                status.next().await,
+                grant,
+                "status: enabled={enabled} {recorded:?}"
+            );
+        })
+        .await
+        .unwrap();
     }
 }
 
