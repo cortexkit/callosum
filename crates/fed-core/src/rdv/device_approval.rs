@@ -9,6 +9,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use crate::strict_json::MAX_SAFE_INT;
+
 const FINGERPRINT_DOMAIN: &str = "ck-device-fingerprint-v1";
 
 /// A field failed the canonical grammar, or a tuple has incompatible members.
@@ -108,7 +110,7 @@ pub struct Decimal(u64);
 impl TryFrom<u64> for Decimal {
     type Error = Error;
     fn try_from(value: u64) -> Result<Self, Error> {
-        if value > 9_007_199_254_740_991 {
+        if value > MAX_SAFE_INT {
             return Err(Error::Decimal);
         }
         Ok(Self(value))
