@@ -288,15 +288,15 @@ fn view(device: &DeviceKeypair, active: bool) -> EnrollmentView {
     }
 }
 
-fn collect_challenge(ready: &EnrollmentView) -> PossessionChallenge {
+fn possession_challenge(enrollment: &EnrollmentView, purpose: &str) -> PossessionChallenge {
     PossessionChallenge {
-        purpose: "collect".into(), challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: EXPIRY.to_string(),
+        purpose: purpose.into(), challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: EXPIRY.to_string(),
         account: ACCOUNT.into(), lifecycle_generation: "0".into(), enrollment_id: ENROLLMENT.into(),
-        enrollment_version: ready.state_version.clone(), target_approval_generation: "1".into(),
-        owner_generation: "1".into(), target_roster: ready.roster.clone(), target_device_id: ready.device_id.clone(),
-        target_approval_fingerprint: ready.fingerprint.clone(), ed25519_pubkey_hex: ready.ed25519_pubkey_hex.clone(),
-        x25519_pubkey_hex: ready.x25519_pubkey_hex.clone(),
-        transcript: format!("ck-device-collect-v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT}|2|1|1|{}|{CHALLENGE}|{NONCE}|{EXPIRY}", ready.fingerprint),
+        enrollment_version: enrollment.state_version.clone(), target_approval_generation: "1".into(),
+        owner_generation: "1".into(), target_roster: enrollment.roster.clone(), target_device_id: enrollment.device_id.clone(),
+        target_approval_fingerprint: enrollment.fingerprint.clone(), ed25519_pubkey_hex: enrollment.ed25519_pubkey_hex.clone(),
+        x25519_pubkey_hex: enrollment.x25519_pubkey_hex.clone(),
+        transcript: format!("ck-device-{purpose}-v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT}|{}|1|1|{}|{CHALLENGE}|{NONCE}|{EXPIRY}", enrollment.state_version, enrollment.fingerprint),
     }
 }
 
@@ -385,7 +385,7 @@ async fn app_rendezvous(
         &listener,
         &format!("POST {path}/proof/challenge HTTP/1.1"),
         "staged",
-        collect_challenge(&ready),
+        possession_challenge(&ready, "collect"),
     )
     .await;
     assert_eq!(request, json!({"purpose":"collect"}));
@@ -467,6 +467,118 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
 }
 
 #[tokio::test]
+async fn poll_ends_on_enrollment_not_found() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, store, _) = pending_poll_fixture(&listener);
+        let active = store.0.lock().unwrap().active.clone();
+        let peer = tokio::spawn(async move {
+            exchange_status(
+                &listener,
+                &format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1"),
+                "staged",
+                "404 Not Found",
+                json!({"error":"enrollment_not_found"}),
+            )
+            .await;
+        });
+        let result = client.poll(None, 0).await;
+        peer.await.unwrap();
+        let Err(error) = result else {
+            panic!("404 should end the enrollment attempt");
+        };
+        assert!(
+            matches!(&error, EnrollmentError::Terminal(reason) if reason.contains("enrollment_not_found")),
+            "{error:?}"
+        );
+        assert!(store.read_pending().unwrap().is_none());
+        assert_eq!(store.0.lock().unwrap().active, active);
+        assert!(client.poll(None, 0).await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn poll_refreshes_on_auth_failed() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, store, enrollment) = pending_poll_fixture(&listener);
+        let peer = tokio::spawn(async move {
+            let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+            let get = format!("GET {path} HTTP/1.1");
+            exchange_status(
+                &listener,
+                &get,
+                "staged",
+                "401 Unauthorized",
+                json!({"error":"auth_failed"}),
+            )
+            .await;
+            let (_, request) = exchange(
+                &listener,
+                &format!("POST {path}/proof/challenge HTTP/1.1"),
+                "staged",
+                possession_challenge(&enrollment, "refresh"),
+            )
+            .await;
+            assert_eq!(request, json!({"purpose":"refresh"}));
+            let (_, proof) = exchange(
+                &listener,
+                &format!("POST {path}/refresh HTTP/1.1"),
+                "staged",
+                json!({"enrollment_token":"refreshed", "expires_at_ms":EXPIRY.to_string()}),
+            )
+            .await;
+            assert_eq!(proof["challenge_id"], CHALLENGE);
+            exchange(
+                &listener,
+                &get,
+                "refreshed",
+                EnrollmentStatus {
+                    enrollment,
+                    retry_after_s: 1,
+                },
+            )
+            .await;
+        });
+        let result = client.poll(None, 0).await;
+        assert!(matches!(
+            result.unwrap(),
+            Some(EnrollmentOutcome::Pending { poll_errors: 0, .. })
+        ));
+        peer.await.unwrap();
+        let saved = store.read_pending().unwrap().unwrap();
+        assert_eq!(
+            PendingEnrollment::decode(&saved, false)
+                .unwrap()
+                .enrollment_token,
+            "refreshed"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+fn pending_poll_fixture(listener: &TcpListener) -> (EnrollmentClient, Arc<Memory>, EnrollmentView) {
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let enrollment = view(&device, false);
+    let pending = PendingEnrollment {
+        enrollment: enrollment.clone(),
+        enrollment_token: "staged".into(),
+        control_url: format!("http://{}", listener.local_addr().unwrap()),
+        push_seal_pubkey_hex: None,
+    };
+    let store = Arc::new(Memory::default());
+    store.0.lock().unwrap().active = Some((token(&device, EXPIRY, "current"), pin()));
+    store
+        .write_pending(&serde_json::to_vec(&pending).unwrap())
+        .unwrap();
+    let client = client(store.clone(), device, false).with_insecure_http(true);
+    (client, store, enrollment)
+}
+
+#[tokio::test]
 async fn poll_preserves_pending_on_json_server_error() {
     assert_pending_preserved_on_transient_refusal(false).await;
 }
@@ -518,7 +630,7 @@ async fn assert_pending_preserved_on_transient_refusal(stale_challenges: bool) {
                     &listener,
                     &format!("POST {path}/proof/challenge HTTP/1.1"),
                     "staged",
-                    collect_challenge(&ready),
+                    possession_challenge(&ready, "collect"),
                 )
                 .await;
                 exchange_status(

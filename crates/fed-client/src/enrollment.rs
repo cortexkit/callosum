@@ -670,6 +670,11 @@ impl EnrollmentClient {
                 None => {
                     if terminal_poll_refusal(&error) {
                         self.delete_pending().await?;
+                        if matches!(error, EnrollmentError::Refusal { status: 404, .. }) {
+                            // The service retains enrollment rows. This 404 means the ID or
+                            // token will not match on any later poll.
+                            return Err(EnrollmentError::Terminal(error.to_string()));
+                        }
                     }
                     Err(error)
                 }
@@ -774,7 +779,8 @@ fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
 
 fn terminal_poll_refusal(error: &EnrollmentError) -> bool {
     matches!(error, EnrollmentError::Refusal { status, code, .. }
-        if matches!((*status, code.as_str()), (403, "account_not_active") | (409, "enrollment_cancelled")))
+        if matches!((*status, code.as_str()),
+            (403, "account_not_active") | (404, "enrollment_not_found") | (409, "enrollment_cancelled")))
 }
 
 fn validate_key(required: bool, public: Option<&str>, record: &str) -> Result<(), EnrollmentError> {
