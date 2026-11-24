@@ -238,6 +238,11 @@ pub(crate) struct OriginWire {
 }
 
 impl OriginWire {
+    #[cfg(test)]
+    pub(crate) fn has_recovery_waiter(&self) -> bool {
+        !self.recovered.lock().unwrap().is_empty()
+    }
+
     pub(crate) fn new(
         negotiated: NegotiatedSession,
         highwater: Arc<Mutex<Option<u64>>>,
@@ -664,9 +669,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
             })
             .await?;
         let header = request.header(&session.origin, module, &effect, false, deadline_ms);
-        let (_registration, reply) = self
-            .enqueue_call(session, module, &effect, request, header, deadline, false)
-            .await?;
+        let (_registration, reply) = Self::enqueue_call(
+            &self.work, session, module, &effect, request, header, deadline, false,
+        )
+        .await?;
         let mut cancel = CancelPureOnDrop {
             runtime: Handle::current(),
             work: Arc::clone(&self.work),
@@ -711,55 +717,61 @@ impl<S: ClientStore> ClientCoordinator<S> {
             })?;
         // The snapshot may have changed while another mutation held the lane.
         self.validate_call(session, &request, module, true)?;
-        let mut mutation = self
-            .record_mutation(
-                session,
-                guard,
-                module.to_owned(),
-                request.name.clone().unwrap_or_default(),
-            )
-            .await?;
-        let effect = mutation.effect().clone();
-        let recovered = match ReplyRegistration::register(&session.origin.recovered, &effect) {
-            Ok(registration) => registration,
-            Err(error) => {
-                mutation.settle_never_written().await?;
-                return Err(error);
-            }
-        };
-        let header = request.header(&session.origin, module, &effect, true, deadline_ms);
-        let live = match self
-            .enqueue_call(session, module, &effect, request, header, deadline, true)
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                drop(recovered);
-                mutation.settle_never_written().await?;
-                return Err(error);
-            }
-        };
-        mutation.mark_queued();
         let caller_cancelled = CancellationToken::new();
         let _notify_on_drop = caller_cancelled.clone().drop_guard();
-        let task = QueuedMutation {
-            session: session.clone(),
-            work: Arc::clone(&self.work),
-            mutation,
-            deadline,
-            caller_cancelled,
-            live,
-            recovered,
-        };
-        // Once enqueued, cancellation is a wire hint. Keep the reply and the
-        // mutation lane owned until a terminal arrives or the call deadline expires.
-        match self.work.run_origin_task(task.finish()).await {
-            Ok(result) => result,
-            Err(error) => {
+        let (store, work) = (Arc::clone(&self.store), Arc::clone(&self.work));
+        let installed = session.clone();
+        let module = module.to_owned();
+        // Recording can commit even after the caller drops its future. Keep
+        // the lane and settle locally if cancellation beats queue handoff.
+        self.work
+            .run_origin_task(async move {
+                let session = installed;
+                let mut mutation = OriginMutation::record(
+                    &store, &work, &session, guard, module.clone(),
+                    request.name.clone().unwrap_or_default(),
+                ).await?;
+                let effect = mutation.effect().clone();
+                let recovered = match ReplyRegistration::register(&session.origin.recovered, &effect) {
+                    Ok(registration) => registration,
+                    Err(error) => {
+                        mutation.settle_never_written().await?;
+                        return Err(error);
+                    }
+                };
+                let header = request.header(&session.origin, &module, &effect, true, deadline_ms);
+                let live = tokio::select! {
+                    biased;
+                    () = caller_cancelled.cancelled() => Err(OriginCallError::NotSent),
+                    result = Self::enqueue_call(&work, &session, &module, &effect, request, header, deadline, true) => result,
+                };
+                let live = match live {
+                    Ok(result) => result,
+                    Err(error) => {
+                        drop(recovered);
+                        mutation.settle_never_written().await?;
+                        return Err(error);
+                    }
+                };
+                mutation.mark_queued();
+                let task = QueuedMutation {
+                    session: session.clone(), work: Arc::clone(&work), mutation, deadline,
+                    caller_cancelled, live, recovered,
+                };
+                // After handoff, cancellation is only a wire hint. Keep
+                // waiting for the terminal or the call deadline.
+                match work.run_origin_task(task.finish()).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        session.close();
+                        Err(unknown_mutation(effect, error.to_string()))
+                    }
+                }
+            })
+            .await
+            .inspect_err(|_| {
                 session.close();
-                Err(unknown_mutation(effect, error.to_string()))
-            }
-        }
+            })?
     }
 
     fn prepare_call(
@@ -811,7 +823,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_call(
-        &self,
+        work: &Arc<Work>,
         session: &OriginSession,
         module: &str,
         effect: &EffectRef,
@@ -820,46 +832,45 @@ impl<S: ClientStore> ClientCoordinator<S> {
         deadline: Instant,
         mutating: bool,
     ) -> Result<RegisteredReply<LiveReply>, OriginCallError> {
-        self.work
-            .run_ordered(async {
-                let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
-                let slot = tokio::select! {
-                    biased;
-                    () = self.work.stopping() => return Err(CoordinatorError::Stopped.into()),
-                    reserved = timeout_at(queue_deadline, session.handle.reserve_send()) => {
-                        reserved.map_err(|_| if queue_deadline == deadline {
-                            OriginCallError::Deadline
-                        } else {
-                            CoordinatorError::WriteTimedOut.into()
-                        })?.map_err(|_| OriginCallError::SessionClosed)?
-                    }
-                };
-                let wire = &session.origin;
-                // Publication and enqueue share the state lock. A catalog update
-                // while the queue was full cannot cause a stale classified write.
-                let state = wire
-                    .state
-                    .lock()
-                    .map_err(|_| OriginCallError::StateUnavailable)?;
-                if self.work.is_stopped() {
-                    return Err(CoordinatorError::Stopped.into());
+        work.run_ordered(async {
+            let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
+            let slot = tokio::select! {
+                biased;
+                () = work.stopping() => return Err(CoordinatorError::Stopped.into()),
+                reserved = timeout_at(queue_deadline, session.handle.reserve_send()) => {
+                    reserved.map_err(|_| if queue_deadline == deadline {
+                        OriginCallError::Deadline
+                    } else {
+                        CoordinatorError::WriteTimedOut.into()
+                    })?.map_err(|_| OriginCallError::SessionClosed)?
                 }
-                if Instant::now() >= deadline {
-                    return Err(OriginCallError::Deadline);
-                }
-                request.validate(wire, &state, module, mutating)?;
-                let waiter = ReplyRegistration::register(&wire.live, effect)?;
-                slot.send(OutboundFrame {
-                    header_json,
-                    body: request.body,
-                })
-                .map_err(|error| match error {
-                    SessionSendError::Closed => OriginCallError::SessionClosed,
-                    error => CoordinatorError::Send(error).into(),
-                })?;
-                Ok(waiter)
+            };
+            let wire = &session.origin;
+            // Publication and enqueue share the state lock so a request that
+            // waited for queue space is validated against the latest catalog.
+            let state = wire
+                .state
+                .lock()
+                .map_err(|_| OriginCallError::StateUnavailable)?;
+            if work.is_stopped() {
+                return Err(CoordinatorError::Stopped.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(OriginCallError::Deadline);
+            }
+            request.validate(wire, &state, module, mutating)?;
+            let waiter = ReplyRegistration::register(&wire.live, effect)?;
+            slot.send(OutboundFrame {
+                header_json,
+                body: request.body,
             })
-            .await?
+            .map_err(|error| match error {
+                SessionSendError::Closed => OriginCallError::SessionClosed,
+                error => CoordinatorError::Send(error).into(),
+            })?;
+            Ok(waiter)
+        })
+        .await?
     }
 }
 

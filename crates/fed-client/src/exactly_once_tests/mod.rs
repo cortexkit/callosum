@@ -24,7 +24,7 @@ use fed_core::{
     },
     transport::{initiate, respond, NoiseSession},
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::{
     io::DuplexStream,
     runtime::Handle,
@@ -1300,6 +1300,91 @@ async fn origin_call_framed_mutation_waits_for_intent_and_settlement_acknowledgm
     assert!(
         matches!(row_state(&client, effect.clone()).await, SendLogState::Recorded { kind, body, binary: true }
         if kind.as_deref() == Some("response") && body.as_deref() == Some(terminal.body.as_slice()))
+    );
+}
+
+#[tokio::test]
+async fn cancelled_before_enqueue_during_intent_write_keeps_live_mutations_usable() {
+    assert_cancelled_before_enqueue(false).await;
+}
+
+#[tokio::test]
+async fn cancelled_before_enqueue_on_full_writer_keeps_live_mutations_usable() {
+    assert_cancelled_before_enqueue(true).await;
+}
+
+async fn assert_cancelled_before_enqueue(full_writer: bool) {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let handle = wire.origin.clone();
+    let mut slots = Vec::new();
+    let pause = if full_writer {
+        while let Some(slot) = tokio::task::unconstrained(handle.reserve_send()).now_or_never() {
+            slots.push(slot.unwrap());
+        }
+        assert!(!slots.is_empty());
+        None
+    } else {
+        Some(MemoryStore::pause_commit(&store.next_intent_pause))
+    };
+    let call = || {
+        let client = Arc::clone(&client);
+        let session = session.clone();
+        tokio::spawn(async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        })
+    };
+    let first = call();
+    let commit = match pause {
+        Some((started, commit)) => {
+            timeout(GUARD, started).await.unwrap().unwrap();
+            Some(commit)
+        }
+        None => {
+            timeout(GUARD, async {
+                while !session.origin.has_recovery_waiter() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            None
+        }
+    };
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    if let Some(commit) = commit {
+        commit.send(()).unwrap();
+    }
+    drop(slots);
+
+    let mut second = call();
+    let effect = timeout(GUARD, async {
+        tokio::select! {
+            effect = wire.chunk(true) => effect,
+            result = &mut second => panic!("second mutation failed before queueing: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(effect.seq, 2, "only the second mutation may reach the peer");
+    let first_effect = EffectRef {
+        seq: 1,
+        ..effect.clone()
+    };
+    assert!(matches!(
+        row_state(&client, first_effect).await,
+        SendLogState::NotSent
+    ));
+    wire.write_terminal(&effect, &busy()).await;
+    assert_eq!(
+        timeout(GUARD, second).await.unwrap().unwrap().unwrap(),
+        busy()
     );
 }
 

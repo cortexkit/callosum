@@ -361,7 +361,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         name: String,
     ) -> Result<OriginMutation<S>, CoordinatorError> {
         let guard = self.mutation_slot(session).await?;
-        self.record_mutation(session, guard, module, name).await
+        OriginMutation::record(&self.store, &self.work, session, guard, module, name).await
     }
 
     pub(crate) async fn mutation_slot(
@@ -380,46 +380,6 @@ impl<S: ClientStore> ClientCoordinator<S> {
             return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
         }
         Ok(guard)
-    }
-
-    pub(crate) async fn record_mutation(
-        &self,
-        session: &OriginSession,
-        guard: Arc<OwnedMutexGuard<()>>,
-        module: String,
-        name: String,
-    ) -> Result<OriginMutation<S>, CoordinatorError> {
-        let peer = session.peer.clone();
-        let held = Arc::clone(&guard);
-        let store = Arc::clone(&self.store);
-        let intent_peer = peer.clone();
-        let effect = self
-            .work
-            .blocking(move || {
-                let _held = held;
-                if store.has_unsettled(&intent_peer.fingerprint)? {
-                    return Err(CoordinatorError::RecoveryRequired);
-                }
-                if store.is_epoch_poisoned(&intent_peer.fingerprint, &intent_peer.ledger_epoch)? {
-                    return Err(CoordinatorError::PoisonedEpoch);
-                }
-                let effect = EffectRef {
-                    incarnation: store.local_identity()?.incarnation,
-                    seq: store.next_sequence()?,
-                };
-                store.record_intent(&intent_peer, &effect, &module, &name)?;
-                Ok(effect)
-            })
-            .await??;
-        Ok(OriginMutation {
-            store: Arc::clone(&self.store),
-            work: Arc::clone(&self.work),
-            guard,
-            effect,
-            peer,
-            handle: session.handle.clone(),
-            phase: MutationPhase::Unwritten,
-        })
     }
 
     /// Queue an origin frame that carries no mutation, independently of the
@@ -538,6 +498,48 @@ pub(crate) struct OriginMutation<S> {
 }
 
 impl<S: ClientStore> OriginMutation<S> {
+    pub(crate) async fn record(
+        store: &Arc<S>,
+        work: &Arc<Work>,
+        session: &OriginSession,
+        guard: Arc<OwnedMutexGuard<()>>,
+        module: String,
+        name: String,
+    ) -> Result<Self, CoordinatorError> {
+        let peer = session.peer.clone();
+        let held = Arc::clone(&guard);
+        let intent_store = Arc::clone(store);
+        let intent_peer = peer.clone();
+        let effect = work
+            .blocking(move || {
+                let _held = held;
+                if intent_store.has_unsettled(&intent_peer.fingerprint)? {
+                    return Err(CoordinatorError::RecoveryRequired);
+                }
+                if intent_store
+                    .is_epoch_poisoned(&intent_peer.fingerprint, &intent_peer.ledger_epoch)?
+                {
+                    return Err(CoordinatorError::PoisonedEpoch);
+                }
+                let effect = EffectRef {
+                    incarnation: intent_store.local_identity()?.incarnation,
+                    seq: intent_store.next_sequence()?,
+                };
+                intent_store.record_intent(&intent_peer, &effect, &module, &name)?;
+                Ok(effect)
+            })
+            .await??;
+        Ok(Self {
+            store: Arc::clone(store),
+            work: Arc::clone(work),
+            guard,
+            effect,
+            peer,
+            handle: session.handle.clone(),
+            phase: MutationPhase::Unwritten,
+        })
+    }
+
     pub(crate) fn mark_queued(&mut self) {
         self.phase = MutationPhase::Queued;
     }
@@ -580,12 +582,15 @@ impl<S: ClientStore> OriginMutation<S> {
             MutationPhase::NeverWritten => {}
             _ => return Err(CoordinatorError::InvalidMutationState),
         }
+        let _guard = Arc::clone(&self.guard);
+        let handle = self.handle.clone();
         self.settle(move |store, effect| {
             store
                 .settle_without_outcome(effect, UnrecordedSettlement::NotSent)
                 .map(|transition| (transition, ()))
         })
         .await
+        .inspect_err(|_| handle.fence())
     }
 
     /// Durably settle a terminal from the authenticated session for this effect
