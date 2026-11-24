@@ -452,10 +452,10 @@ pub enum GrantRoute {
     Discarded,
 }
 
-/// Routes a relay_grant and returns it when it is the target side's
-/// unsolicited copy. Only the attempt-receipt write runs on the blocking pool:
-/// the waiter map stays with the session, so a failed write can cost at most
-/// the one grant it was writing for, never the other pending opens.
+/// Routes a relay grant or returns an unsolicited copy for the target side.
+/// If receipt capture fails, this helper disconnects that grant's waiter and
+/// returns the error. The control loop then ends the session, dropping the
+/// waiter map and disconnecting the other pending opens.
 pub async fn route_relay_grant_with<C, F>(
     pending: &mut PendingRelayGrants,
     ticket: RelayGrantTicket,
