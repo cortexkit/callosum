@@ -86,6 +86,7 @@ pub struct WatchSession {
     negotiated: bool,
     state: Mutex<State>,
     closed: CancellationToken,
+    retiring: CancellationToken,
     sending: AsyncMutex<()>,
     work: Arc<Work>,
 }
@@ -118,6 +119,7 @@ impl WatchSession {
             negotiated: negotiated.peer_supports_subscriptions(),
             state: Mutex::default(),
             closed: CancellationToken::new(),
+            retiring: CancellationToken::new(),
             sending: AsyncMutex::default(),
             work,
         })
@@ -126,6 +128,10 @@ impl WatchSession {
     /// Whether the peer can serve watches on this transport.
     pub fn supported(&self) -> bool {
         self.serving_limit().is_ok()
+    }
+
+    pub(crate) fn stop_admission(&self) {
+        self.retiring.cancel();
     }
 
     /// The negotiated cap, distinguishing lack of feature support from a
@@ -165,7 +171,11 @@ impl WatchSession {
                 .state
                 .lock()
                 .map_err(|_| WatchError::StateUnavailable)?;
-            if self.closed.is_cancelled() || self.handle.is_closed() || self.work.is_stopped() {
+            if self.closed.is_cancelled()
+                || self.retiring.is_cancelled()
+                || self.handle.is_closed()
+                || self.work.is_stopped()
+            {
                 return Err(WatchError::SessionClosed);
             }
             let cap = self.serving_limit()?;
@@ -200,6 +210,7 @@ impl WatchSession {
         let frame = subscription_frame("subscribe", id, Some((module, op)), body);
         tokio::select! {
             biased;
+            () = self.retiring.cancelled() => return Err(WatchError::SessionClosed),
             () = self.closed.cancelled() => return Err(WatchError::SessionClosed),
             () = self.work.stopping() => return Err(WatchError::SessionClosed),
             result = timeout(QUEUE_TIMEOUT, self.handle.send(frame)) => {

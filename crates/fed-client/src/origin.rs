@@ -21,7 +21,7 @@ use fed_core::{
 };
 use tokio::{
     runtime::Handle,
-    sync::oneshot,
+    sync::{oneshot, Notify},
     time::{timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -225,6 +225,7 @@ struct LiveReply {
 #[derive(Default)]
 struct SessionState {
     closed: bool,
+    rotating: bool,
     snapshot: Option<Snapshot>,
 }
 
@@ -234,6 +235,7 @@ pub(crate) struct OriginWire {
     highwater: Arc<Mutex<Option<u64>>>,
     state: Mutex<SessionState>,
     live: Arc<ReplyMap<LiveReply>>,
+    live_changed: Arc<Notify>,
     recovered: Arc<RecoveryReplies>,
 }
 
@@ -253,12 +255,52 @@ impl OriginWire {
             highwater,
             state: Mutex::default(),
             live: Arc::default(),
+            live_changed: Arc::default(),
             recovered,
         }
     }
 }
 
 impl OriginSession {
+    pub(crate) fn start_rotation(&self) -> Result<(), OriginCallError> {
+        let mut state = self
+            .origin
+            .state
+            .lock()
+            .map_err(|_| OriginCallError::StateUnavailable)?;
+        self.watches.stop_admission();
+        state.rotating = true;
+        Ok(())
+    }
+
+    pub(crate) fn accepting_calls(&self) -> bool {
+        !self.handle.is_closed()
+            && self
+                .origin
+                .state
+                .lock()
+                .is_ok_and(|state| !state.closed && !state.rotating)
+    }
+
+    fn is_rotating(&self) -> bool {
+        self.origin.state.lock().is_ok_and(|state| state.rotating)
+    }
+
+    pub(crate) async fn calls_drained(&self) -> Result<(), OriginCallError> {
+        loop {
+            if self
+                .origin
+                .live
+                .lock()
+                .map_err(|_| OriginCallError::StateUnavailable)?
+                .is_empty()
+            {
+                return Ok(());
+            }
+            self.origin.live_changed.notified().await;
+        }
+    }
+
     /// Open a watch on this session, without automatic resubscription on loss.
     pub async fn open_watch(
         &self,
@@ -369,6 +411,7 @@ type RegisteredReply<T> = (ReplyRegistration<T>, oneshot::Receiver<T>);
 struct ReplyRegistration<T> {
     map: Arc<ReplyMap<T>>,
     effect: EffectRef,
+    changed: Option<Arc<Notify>>,
 }
 
 impl<T> ReplyRegistration<T> {
@@ -388,6 +431,7 @@ impl<T> ReplyRegistration<T> {
             Self {
                 map: Arc::clone(map),
                 effect: effect.clone(),
+                changed: None,
             },
             rx,
         ))
@@ -398,6 +442,9 @@ impl<T> Drop for ReplyRegistration<T> {
     fn drop(&mut self) {
         if let Ok(mut registry) = self.map.lock() {
             registry.remove(&self.effect);
+        }
+        if let Some(changed) = &self.changed {
+            changed.notify_one();
         }
     }
 }
@@ -794,7 +841,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 .state
                 .lock()
                 .map_err(|_| OriginCallError::StateUnavailable)?;
-            if state.closed || session.handle.is_closed() {
+            if state.closed || state.rotating || session.handle.is_closed() {
                 return Err(OriginCallError::SessionClosed);
             }
             if state.snapshot.is_none() {
@@ -818,6 +865,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .state
             .lock()
             .map_err(|_| OriginCallError::StateUnavailable)?;
+        if state.rotating {
+            return Err(OriginCallError::SessionClosed);
+        }
         request.validate(&session.origin, &state, module, mutating)
     }
 
@@ -858,8 +908,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
             if Instant::now() >= deadline {
                 return Err(OriginCallError::Deadline);
             }
+            if state.rotating {
+                return Err(OriginCallError::SessionClosed);
+            }
             request.validate(wire, &state, module, mutating)?;
-            let waiter = ReplyRegistration::register(&wire.live, effect)?;
+            let mut waiter = ReplyRegistration::register(&wire.live, effect)?;
+            waiter.0.changed = Some(Arc::clone(&wire.live_changed));
             slot.send(OutboundFrame {
                 header_json,
                 body: request.body,
@@ -966,7 +1020,9 @@ impl<S: ClientStore> QueuedMutation<S> {
             }
             Err(OriginCallError::SessionClosed) => drop(mutation),
             Err(error) => {
-                session.close();
+                if !matches!(error, OriginCallError::Deadline) || !session.is_rotating() {
+                    session.close();
+                }
                 return Err(unknown_mutation(effect, error.to_string()));
             }
         }

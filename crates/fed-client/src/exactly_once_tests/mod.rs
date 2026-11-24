@@ -1934,6 +1934,16 @@ impl LeafPeer {
         remote: (DuplexStream, NoiseSession),
         params: HelloParams,
     ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+        Self::connect_transport_with_rekey(client, local, remote, params, None).await
+    }
+
+    async fn connect_transport_with_rekey(
+        client: &Arc<Client>,
+        local: (DuplexStream, NoiseSession),
+        remote: (DuplexStream, NoiseSession),
+        params: HelloParams,
+        rekey: Option<oneshot::Sender<fed_core::session::RekeyTrigger>>,
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
         let (local, leaf_noise) = local;
         let (mut remote, mut server_noise) = remote;
         let client = Arc::clone(client);
@@ -1943,9 +1953,16 @@ impl LeafPeer {
             .await
             .unwrap();
         let opened = tokio::spawn(async move {
-            client
-                .open_leaf_session(local, leaf_noise, "leaf".into())
-                .await
+            if let Some(rekey) = rekey {
+                client
+                    .open_leaf(local, leaf_noise, "leaf".into(), None, Some(rekey))
+                    .await
+                    .map(|(session, _)| session)
+            } else {
+                client
+                    .open_leaf_session(local, leaf_noise, "leaf".into())
+                    .await
+            }
         });
         let hello = exchange_hello(&mut remote, &mut server_noise, &params)
             .await
@@ -2003,6 +2020,62 @@ impl LeafPeer {
         .unwrap()
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn leaf_rekey_drains_an_admitted_pure_call_before_rotation_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (local, remote) = leaf_transport().await;
+    let (trigger, rekey) = oneshot::channel();
+    let (opened, mut peer) = LeafPeer::connect_transport_with_rekey(
+        &client,
+        local,
+        remote,
+        serving_hello(),
+        Some(trigger),
+    )
+    .await;
+    peer.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    session.apply_catalog(1, br#"{"modules":[]}"#).unwrap();
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { unary_chunk(&client, &session).await }
+    });
+    let FedHeader::Call { effect, .. } = peer.next_frame().await.header else {
+        panic!("expected the call to be admitted before rekey");
+    };
+    assert!(rekey.await.unwrap().request());
+    timeout(
+        GUARD,
+        peer.handle.send(OutboundFrame {
+            header_json: call_frame_header(
+                &effect.incarnation,
+                effect.seq,
+                "response",
+                false,
+                true,
+                false,
+            ),
+            body: b"{}".to_vec(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        timeout(GUARD, pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .body,
+        b"{}"
+    );
+    let closed = timeout(GUARD, peer.events.recv()).await.unwrap();
+    assert!(
+        matches!(closed, Some(SessionEvent::Closed(CloseReason::PeerBye { code })) if code == "fed_rekey")
+    );
 }
 
 #[tokio::test]

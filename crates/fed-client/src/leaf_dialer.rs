@@ -70,7 +70,7 @@ impl<S: ClientStore> ReconnectingSession<S> {
             biased;
             () = self.engine.work.stopping() => return Err(CoordinatorError::Stopped),
             session = current.wait_for(|session| {
-                session.as_ref().is_some_and(|session| !session.handle.is_closed())
+                session.as_ref().is_some_and(OriginSession::accepting_calls)
             }) => session.map_err(|_| CoordinatorError::Stopped)?,
         };
         session.clone().ok_or(CoordinatorError::Stopped)
@@ -105,7 +105,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
         direct: &[String],
-    ) -> Result<(OriginSession, JoinHandle<()>), LeafSessionError> {
+    ) -> Result<(OriginSession, JoinHandle<crate::leaf_session::LeafExit>), LeafSessionError> {
         self.work
             .run_ordered(async {
                 tokio::select! {
@@ -121,7 +121,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
         direct: &[String],
-    ) -> Result<(OriginSession, JoinHandle<()>), LeafSessionError> {
+    ) -> Result<(OriginSession, JoinHandle<crate::leaf_session::LeafExit>), LeafSessionError> {
         let admitted = || self.leaf_peer_admitted(config.peer);
         let mut last_error = LeafSessionError::NoCandidates;
         for address in direct {
@@ -230,9 +230,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
             match self.dial_leaf_attempt(&config, &direct).await {
                 Ok((session, routed)) => {
                     current.send_replace(Some(session));
-                    let _ = routed.await;
+                    let rotated = routed
+                        .await
+                        .is_ok_and(|exit| exit == crate::leaf_session::LeafExit::Rotation);
                     current.send_replace(None);
                     backoff = DIAL_BACKOFF_INITIAL;
+                    if rotated {
+                        continue;
+                    }
                 }
                 Err(error) => {
                     tracing::debug!(target: "fed_client", "leaf reconnect attempt failed: {error}")
