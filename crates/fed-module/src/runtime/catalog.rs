@@ -94,7 +94,10 @@ pub(super) async fn publish_catalog_if_changed(
         &*shared.catalog_tx.borrow(),
         Some(Ok(current)) if current.generation == local.generation
     );
-    let changed = catalog_changed
+    // A failed declaration install left every named share closed. Retry it on
+    // this poll rather than waiting for the daemon catalog to change.
+    let reinstall = catalog_changed || shared.sharing.needs_reinstall();
+    let changed = reinstall
         || !matches!(
             &*shared.catalog_tx.borrow(),
             Some(Ok(current)) if current.phone_declarations == local.phone_declarations
@@ -126,7 +129,7 @@ pub(super) async fn publish_catalog_if_changed(
                 }
             }
         }
-        if !catalog_changed {
+        if !reinstall {
             // A retry can finish a declaration read without a new daemon
             // generation. Its sharing projection is already installed.
             shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));

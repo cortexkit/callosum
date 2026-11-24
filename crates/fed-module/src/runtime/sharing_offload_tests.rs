@@ -105,6 +105,63 @@ async fn sharing_catalog_install_keeps_the_async_worker_free_and_precedes_public
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A declaration install that failed for a daemon catalog generation is
+/// retried by the next catalog poll even though that generation has not
+/// changed: the fail-closed projection it left must not stand until some
+/// unrelated catalog change.
+#[tokio::test]
+async fn failed_sharing_install_is_retried_without_a_new_catalog_generation() {
+    let mut local = local_catalog(1);
+    local.sharing = declarations(false);
+    let (root, shared) = catalog_test_shared("sharing-install-retry", vec![]);
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Computer);
+    shared.store.roster_upsert(peer, roster.clone()).unwrap();
+    shared
+        .store
+        .sharing_set(
+            peer,
+            "claustrum",
+            "vault",
+            Some(&BTreeSet::from([VAULT_OPERATIONS[0].into()])),
+        )
+        .unwrap();
+    let admission = PeerAdmission::new();
+    admission.publish_roster_entry(roster);
+    shared
+        .sharing
+        .register(&shared.store, peer, &admission)
+        .unwrap();
+    let shares_vault = || {
+        admission.authority_snapshot().static_expose.iter().any(|exposure| matches!(exposure, ExposeEntry::Operation { module, operation } if module == "claustrum" && operation == VAULT_OPERATIONS[0]))
+    };
+    // Generation 1's install fails on the marker read, and the catalog is
+    // published anyway, as publication does after a failed install.
+    assert!(shared
+        .sharing
+        .catalog_blocking_unit(
+            &local.sharing,
+            || Err(StoreError::Backend("marker read failed".into())),
+            || panic!("no declaration yet"),
+        )
+        .is_err());
+    shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(local.clone()))));
+    assert!(!shares_vault(), "a failed install closes the share");
+    super::super::catalog::publish_catalog_if_changed(&shared, local)
+        .await
+        .unwrap();
+    assert!(
+        shares_vault(),
+        "the next poll of the same generation reinstalls the declarations"
+    );
+    shared.shutdown.cancel();
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn sharing_registration_stays_on_the_peer_creation_blocking_worker() {
     let (root, shared) = catalog_test_shared("sharing-register-offload", vec![]);
@@ -117,7 +174,10 @@ async fn sharing_registration_stays_on_the_peer_creation_blocking_worker() {
     shared.sharing.set_work_hook("register", park);
     let worker_runtime = Arc::clone(&runtime);
     let create = tokio::spawn(async move {
-        worker_runtime.reconcile_profile_peers(&profile).await.unwrap();
+        worker_runtime
+            .reconcile_profile_peers(&profile)
+            .await
+            .unwrap();
         assert_eq!(worker_runtime.peer_count(), 1);
     });
     assert!(
