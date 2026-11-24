@@ -1066,19 +1066,21 @@ impl ReexportHandler {
             .await;
             return;
         };
-        let claim = match crate::claims::Claim::parse(&dispatch.source.claim) {
-            Ok(claim) => claim,
-            Err(_) => return,
-        };
-        let origin = match dispatch
+        let claim = crate::claims::Claim::parse(&dispatch.source.claim);
+        let origin = dispatch
             .source
             .origin
             .as_ref()
             .map(crate::claims::Origin::parse)
-            .transpose()
-        {
-            Ok(origin) => origin,
-            Err(_) => return,
+            .transpose();
+        let (Ok(claim), Ok(origin)) = (claim, origin) else {
+            deferred_activation::end_unusable_source(
+                Arc::clone(&self.store),
+                dispatch.row.request_id,
+                "its stored claim or origin no longer parses",
+            )
+            .await;
+            return;
         };
         let surface = if dispatch.row.surface == "tool" {
             CallSurfaceKind::Tool

@@ -424,7 +424,12 @@ impl Activation {
             {
                 Ok(source) => source,
                 Err(error) => {
-                    tracing::error!(target: "runtime", "invalid stored deferred source: {error}");
+                    end_unusable_source(
+                        Arc::clone(&store),
+                        row.request_id,
+                        &format!("its stored source does not parse: {error}"),
+                    )
+                    .await;
                     continue;
                 }
             };
@@ -708,6 +713,18 @@ impl Activation {
 pub(crate) async fn hold(store: Arc<FedStore>, id: String, reason: &'static str) {
     let _ = run_blocking("deferred hold", move || {
         store.deferred_hold(&id, reason, unix_now_ms())
+    })
+    .await;
+}
+
+/// Ends a queued request whose stored source can no longer be used, so it is
+/// not reauthorized and dropped again on every pass until its deadline. The
+/// request never reached the peer.
+pub(crate) async fn end_unusable_source(store: Arc<FedStore>, id: String, why: &str) {
+    tracing::warn!(target: "runtime", request_id = %id,
+        "ending a deferred request that cannot be dispatched: {why}");
+    let _ = run_blocking("deferred source unusable", move || {
+        store.deferred_end_queued(&id, "source_gone", "source_gone", unix_now_ms())
     })
     .await;
 }
