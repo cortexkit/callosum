@@ -6,10 +6,11 @@ use std::{
 
 use cortexkit_fed_client::{
     pending_status_queries, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool,
-    ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, OperationDelivery,
-    OperationKind, OriginCallError, OriginRequest, OriginSession, PeerEpoch, PendingStatusQueries,
-    ReconcileResult, SendLogRow, SendLogState, SettlementTransition, StatusQueryAnswer, StoreError,
-    StoreIdentity, Terminal, ToolExecutionMode, UnrecordedSettlement, WatchError,
+    ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, MutationVerdict,
+    OperationDelivery, OperationKind, OriginCallError, OriginRequest, OriginSession, PeerEpoch,
+    PendingStatusQueries, ReconcileResult, SendLogRow, SendLogState, SettlementTransition,
+    StatusQueryAnswer, StoreError, StoreIdentity, Terminal, ToolExecutionMode,
+    UnrecordedSettlement, WatchError,
 };
 use fed_core::{
     frame::{
@@ -705,7 +706,7 @@ async fn blocking_store_does_not_stall_session_reader_and_zero_dispatch_waits_fo
     release.send(()).unwrap();
     assert_eq!(
         timeout(GUARD, settling).await.unwrap().unwrap().unwrap(),
-        terminal
+        (terminal, MutationVerdict::DidNotRun)
     );
     assert!(matches!(
         row_state(&client, effect).await,
@@ -1315,7 +1316,7 @@ async fn origin_call_framed_mutation_waits_for_intent_and_settlement_acknowledgm
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
                 .await
         }
     });
@@ -1341,7 +1342,7 @@ async fn origin_call_framed_mutation_waits_for_intent_and_settlement_acknowledgm
     commit.send(()).unwrap();
     assert_eq!(
         timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
-        terminal
+        (terminal.clone(), MutationVerdict::Ran)
     );
     assert!(
         matches!(row_state(&client, effect.clone()).await, SendLogState::Recorded { kind, body, binary: true }
@@ -1823,6 +1824,59 @@ async fn origin_call_recovers_an_opaque_response_without_resending() {
 }
 
 #[tokio::test]
+async fn origin_call_mutating_verdict_recorded_error_recovery() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut first = Wire::connect_origin(&client, true, true).await;
+    let session = first.install_origin(&client).await;
+    assert!(first.catalog(1, "mutate").await);
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        }
+    });
+    let effect = first.chunk(true).await;
+    first.peer.fence();
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let installed = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    // The authenticated status result establishes a recorded outcome even if
+    // the same bytes in a live terminal would prove zero dispatch.
+    let terminal = busy();
+    let header_json = effect_status_result_header(
+        &effect.incarnation,
+        effect.seq,
+        EPOCH,
+        EffectStatusKind::Recorded,
+        Some(terminal.kind),
+        false,
+        true,
+    );
+    timeout(
+        GUARD,
+        successor.peer.send(OutboundFrame {
+            header_json,
+            body: terminal.body.clone(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (returned, verdict) = timeout(GUARD, pending).await.unwrap().unwrap().unwrap();
+    assert_eq!(returned, terminal);
+    assert_eq!(verdict, MutationVerdict::Ran);
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::Recorded { kind, body, binary: false }
+            if kind.as_deref() == Some("error") && body.as_deref() == Some(terminal.body.as_slice())
+    ));
+    assert!(timeout(GUARD, installed).await.unwrap().unwrap().is_ok());
+}
+
+#[tokio::test]
 async fn origin_call_framed_checks_current_features_and_both_size_limits() {
     let client = Client::new(MemoryStore::new());
     let mut first = Wire::connect_origin(&client, true, true).await;
@@ -1883,7 +1937,40 @@ async fn origin_call_framed_checks_current_features_and_both_size_limits() {
 }
 
 #[tokio::test]
+async fn origin_call_mutating_verdict_fed_busy() {
+    assert_live_mutation_verdict(busy(), MutationVerdict::DidNotRun).await;
+}
+
+#[tokio::test]
+async fn origin_call_mutating_verdict_unlisted_fed_error() {
+    let terminal = Terminal {
+        body: br#"{"code":"fed_future_error","message":"outcome unspecified"}"#.to_vec(),
+        ..busy()
+    };
+    assert_live_mutation_verdict(terminal, MutationVerdict::Unknown).await;
+}
+
+#[tokio::test]
+async fn origin_call_mutating_verdict_executor_error() {
+    let terminal = Terminal {
+        body: br#"{"code":"executor_error","message":"operation refused"}"#.to_vec(),
+        ..busy()
+    };
+    assert_live_mutation_verdict(terminal, MutationVerdict::Ran).await;
+}
+
+#[tokio::test]
 async fn origin_call_binary_error_cannot_prove_zero_dispatch() {
+    // A binary reply's bytes can resemble a federation error, but they don't
+    // prove the mutation was never dispatched, so it must settle ambiguous.
+    let terminal = Terminal {
+        binary: true,
+        ..busy()
+    };
+    assert_live_mutation_verdict(terminal, MutationVerdict::Unknown).await;
+}
+
+async fn assert_live_mutation_verdict(terminal: Terminal, expected_verdict: MutationVerdict) {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let mut wire = Wire::connect_origin(&client, true, true).await;
     let session = wire.install_origin(&client).await;
@@ -1892,24 +1979,25 @@ async fn origin_call_binary_error_cannot_prove_zero_dispatch() {
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
                 .await
         }
     });
     let effect = wire.chunk(true).await;
-    // A binary reply's bytes can resemble a federation error, but they don't
-    // prove the mutation was never dispatched, so it must settle ambiguous.
-    let terminal = Terminal {
-        binary: true,
-        ..busy()
-    };
     wire.write_terminal(&effect, &terminal).await;
-    assert_eq!(
-        timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
-        terminal
-    );
+    let (returned, verdict) = timeout(GUARD, pending).await.unwrap().unwrap().unwrap();
+    assert_eq!(returned, terminal);
+    assert_eq!(verdict, expected_verdict);
     let state = row_state(&client, effect).await;
-    assert!(matches!(state, SendLogState::Ambiguous), "{state:?}");
+    assert!(
+        matches!(
+            (verdict, &state),
+            (MutationVerdict::Ran, SendLogState::Recorded { .. })
+                | (MutationVerdict::DidNotRun, SendLogState::NotSent)
+                | (MutationVerdict::Unknown, SendLogState::Ambiguous)
+        ),
+        "{verdict:?} does not match {state:?}"
+    );
 }
 
 async fn leaf_transport() -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {

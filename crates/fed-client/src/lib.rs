@@ -48,7 +48,8 @@ pub use store::{
     UnrecordedSettlement,
 };
 pub use terminal::{
-    ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition, Terminal,
+    ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition,
+    MutationVerdict, Terminal,
 };
 pub use watch::{Watch, WatchError, WatchSession};
 

@@ -14,6 +14,17 @@ pub struct Terminal {
     pub body: Vec<u8>,
 }
 
+/// What a settled mutation terminal proves about dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationVerdict {
+    /// The mutation has a recorded outcome, such as success or a module refusal.
+    Ran,
+    /// The request was never dispatched. The same change may be retried.
+    DidNotRun,
+    /// Dispatch is ambiguous. Do not retry the same change on this evidence.
+    Unknown,
+}
+
 /// Durable disposition of a live terminal; recovery answers use different proofs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgeredTerminalDisposition {

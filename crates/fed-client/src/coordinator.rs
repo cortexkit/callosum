@@ -31,8 +31,8 @@ use crate::{
         reconcile_peer, PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit,
     },
     work::Work,
-    ClientStore, LedgeredTerminalDisposition, PeerEpoch, SettlementTransition, StoreError,
-    Terminal, UnrecordedSettlement, WatchSession,
+    ClientStore, LedgeredTerminalDisposition, MutationVerdict, PeerEpoch, SettlementTransition,
+    StoreError, Terminal, UnrecordedSettlement, WatchSession,
 };
 
 pub(crate) const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -592,12 +592,12 @@ impl<S: ClientStore> OriginMutation<S> {
     }
 
     /// Durably settle a terminal from the authenticated session for this effect
-    /// and return the same kind, binary flag, and bytes after acknowledgment.
+    /// and return it unchanged with its dispatch verdict after acknowledgment.
     pub(crate) async fn settle_live(
         self,
         terminal: Terminal,
         body_omitted: bool,
-    ) -> Result<Terminal, CoordinatorError> {
+    ) -> Result<(Terminal, MutationVerdict), CoordinatorError> {
         if self.phase != MutationPhase::Queued {
             return Err(CoordinatorError::InvalidMutationState);
         }
@@ -615,18 +615,21 @@ impl<S: ClientStore> OriginMutation<S> {
             ledgered_terminal_disposition(&self.effect, terminal.kind, &terminal.body)
         };
         self.settle(move |store, effect| {
-            let transition = match disposition {
-                LedgeredTerminalDisposition::Recorded => {
-                    store.settle_recorded(effect, terminal.kind, &terminal.body, terminal.binary)
-                }
-                LedgeredTerminalDisposition::NotSent => {
-                    store.settle_without_outcome(effect, UnrecordedSettlement::NotSent)
-                }
-                LedgeredTerminalDisposition::Ambiguous => {
-                    store.settle_without_outcome(effect, UnrecordedSettlement::Ambiguous)
-                }
-            }?;
-            Ok((transition, terminal))
+            let (transition, verdict) = match disposition {
+                LedgeredTerminalDisposition::Recorded => (
+                    store.settle_recorded(effect, terminal.kind, &terminal.body, terminal.binary),
+                    MutationVerdict::Ran,
+                ),
+                LedgeredTerminalDisposition::NotSent => (
+                    store.settle_without_outcome(effect, UnrecordedSettlement::NotSent),
+                    MutationVerdict::DidNotRun,
+                ),
+                LedgeredTerminalDisposition::Ambiguous => (
+                    store.settle_without_outcome(effect, UnrecordedSettlement::Ambiguous),
+                    MutationVerdict::Unknown,
+                ),
+            };
+            Ok((transition?, (terminal, verdict)))
         })
         .await
     }

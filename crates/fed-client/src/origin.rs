@@ -29,8 +29,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     coordinator::{OriginMutation, QUEUE_TIMEOUT},
     work::Work,
-    ClientCoordinator, ClientStore, CoordinatorError, OperationKind, OriginSession,
-    RecoverySettlement, RecoveryWaiters, Terminal, ToolExecutionMode, Watch, WatchError,
+    ClientCoordinator, ClientStore, CoordinatorError, MutationVerdict, OperationKind,
+    OriginSession, RecoverySettlement, RecoveryWaiters, Terminal, ToolExecutionMode, Watch,
+    WatchError,
 };
 
 /// An owned view of the peer catalog applied to one session.
@@ -909,6 +910,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// Log, send once, and settle a catalog-mutating request. A reply lost with
     /// its transport may be recovered on a successor, without resending the
     /// request. The terminal is returned only after its durable settlement.
+    /// Use [`Self::call_mutating_with_verdict`] to also get the dispatch verdict.
     pub async fn call_mutating(
         &self,
         session: &OriginSession,
@@ -916,6 +918,23 @@ impl<S: ClientStore> ClientCoordinator<S> {
         input: OriginRequest,
         deadline_ms: u64,
     ) -> Result<Terminal, OriginCallError> {
+        self.call_mutating_with_verdict(session, module, input, deadline_ms)
+            .await
+            .map(|(terminal, _)| terminal)
+    }
+
+    /// Like [`Self::call_mutating`], but also returns the dispatch verdict from
+    /// durable settlement. A recorded recovery result is [`MutationVerdict::Ran`].
+    /// [`MutationVerdict::DidNotRun`] permits retrying the same change;
+    /// [`MutationVerdict::Unknown`] never does. Errors are unchanged, including
+    /// [`OriginCallError::NotSent`] when non-dispatch is proved without a terminal.
+    pub async fn call_mutating_with_verdict(
+        &self,
+        session: &OriginSession,
+        module: &str,
+        input: OriginRequest,
+        deadline_ms: u64,
+    ) -> Result<(Terminal, MutationVerdict), OriginCallError> {
         let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, true)?;
         let guard = timeout_at(deadline, self.mutation_slot(session))
             .await
@@ -1125,7 +1144,7 @@ struct QueuedMutation<S> {
 }
 
 impl<S: ClientStore> QueuedMutation<S> {
-    async fn finish(self) -> Result<Terminal, OriginCallError> {
+    async fn finish(self) -> Result<(Terminal, MutationVerdict), OriginCallError> {
         let Self {
             session,
             work,
@@ -1195,7 +1214,7 @@ impl<S: ClientStore> QueuedMutation<S> {
         // transport by itself proves nothing about whether the call ran.
         match wait_reply(&work, deadline, recovered).await {
             Ok(RecoverySettlement::Recorded { kind, binary, body }) => {
-                Ok(Terminal { kind, binary, body })
+                Ok((Terminal { kind, binary, body }, MutationVerdict::Ran))
             }
             Ok(RecoverySettlement::NotSent) => Err(OriginCallError::NotSent),
             Ok(RecoverySettlement::Ambiguous) => Err(unknown_mutation(
