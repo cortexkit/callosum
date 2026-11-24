@@ -1983,6 +1983,23 @@ impl ConnectionManager {
             }
         }
         let Some(active_session) = active.as_ref() else {
+            if let Some((SessionCloseClass::Dormant, negotiated)) = retired_retained {
+                // The incumbent's close made the peer dormant. Enter dormancy
+                // before activating the successor so its grace deadline bounds
+                // the promotion, exactly as when the close is observed first;
+                // activating it as an ordinary session would let recovery run
+                // past the deadline and start a fresh grace window on failure.
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                let state = self.enter_dormant(negotiated);
+                match self.promote_dormant(state, prepared).await {
+                    DormantTransition::Promoted(session) => {
+                        self.install_active_session(active, session);
+                    }
+                    DormantTransition::Remain(state) => *dormant = Some(state),
+                    DormantTransition::Cleared | DormantTransition::Shutdown => {}
+                }
+                return;
+            }
             if let Some(session) = self.activate_prepared(prepared).await {
                 self.install_active_session(active, session);
             } else if let Some((class, negotiated)) = retired_retained {

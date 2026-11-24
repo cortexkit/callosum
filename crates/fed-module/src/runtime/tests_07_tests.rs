@@ -696,6 +696,178 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
+    /// A relay close that makes a computer dormant can be observed after a
+    /// ready successor, when `admit_prepared` retires the closed incumbent
+    /// itself. The successor must then be promoted under the same grace
+    /// deadline as when the close is seen first: recovery that runs past the
+    /// deadline leaves the peer partitioned and never installs the session.
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successor_seen_before_a_dormant_close_keeps_the_grace_deadline() {
+        let root = temp_dir("dormant-close-successor-first");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let local_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let peer_key = DeviceKeypair::generate().unwrap();
+        let local_public = local_key.public();
+        let peer_public = peer_key.public();
+        let raw_profile = format!(
+            r#"{{
+              "device_key_path": "/tmp/fed-test.key",
+              "listen_addr": "127.0.0.1:7841",
+              "expose_profiles": {{"test": {{"expose": [{{"module":"remote","tool":"mutate"}}]}}}},
+              "peers": [{{
+                "name": "peer",
+                "public_key_hex": "{}",
+                "expose_profile": "test",
+                "bind_identity": {{
+                  "project_root": ".",
+                  "session": "dormant-successor-first"
+                }}
+              }}]
+            }}"#,
+            peer_public.to_hex()
+        );
+        let profile = Profile::parse(&raw_profile, local_public).unwrap();
+        let mut peer = Profile::parse(&raw_profile, local_public)
+            .unwrap()
+            .peers
+            .into_iter()
+            .next()
+            .unwrap();
+        peer.reconnect_grace_ms = 100;
+        let peer = Arc::new(peer);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer_hello = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 1_000);
+        let local_hello = params(
+            "local",
+            "1777d7c4-4245-476a-b5b0-658f375c8df6",
+            &[FEATURE_EFFECTS_V1],
+            1_000,
+        );
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut noise = respond(&mut stream, std::sync::Arc::new(peer_key.clone()), &[local_public])
+                .await
+                .unwrap();
+            let negotiated = exchange_hello(&mut stream, &mut noise, &peer_hello)
+                .await
+                .unwrap();
+            (tokio::spawn(close_task_from_driver(
+                Box::new(stream),
+                noise,
+                negotiated,
+                peer_hello,
+            )),)
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let mut noise = initiate(&mut stream, std::sync::Arc::new(local_key.clone()), peer_public)
+                .await
+                .unwrap();
+            let negotiated = exchange_hello(&mut stream, &mut noise, &local_hello)
+                .await
+                .unwrap();
+            (stream, noise, negotiated)
+        };
+        let ((stream, noise, negotiated), (peer_task,)) = tokio::join!(dial, accept);
+
+        let health = Arc::new(HealthState::default());
+        let shutdown = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            remote_pairing: Default::default(),
+            secrets: Default::default(),
+            health: Arc::clone(&health),
+            shutdown: shutdown.clone(),
+            ..Shared::for_test(local_key, profile, Arc::clone(&store), &root)
+        });
+        let (accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let admission = PeerAdmission::new_for_peer(
+            peer_public,
+            Arc::clone(&health),
+            peer.name.clone(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));
+        let mut manager = ConnectionManager::new(PeerRuntime {
+            shared,
+            peer,
+            origin: PeerOrigin::StaticProfile,
+            admission,
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        });
+        // Only a reconnect runs recovery synchronously, which is where the
+        // test holds the successor.
+        manager.has_connected_before = true;
+
+        // The incumbent's relay carrier already closed with 4000, which makes
+        // the peer dormant, but the manager has not observed the task's end.
+        let (mut incumbent, incumbent_peer) = active_tcp_session(1_000).await;
+        incumbent.handle.bye(SHUTDOWN_BYE).await.unwrap();
+        let finished = std::mem::replace(
+            &mut incumbent.task,
+            tokio::spawn(async { CloseReason::TransportClosed { code: Some(4000) } }),
+        );
+        let _ = finished.await;
+        let _ = incumbent_peer.await;
+        assert!(incumbent.handle.is_closed());
+        incumbent.carrier = CarrierKind::RelayWs;
+        incumbent.negotiated = negotiated.clone();
+
+        let prepared = PreparedSession {
+            remote_pairing_generation: None,
+            stream: Box::new(stream),
+            noise,
+            negotiated,
+            ours: local_hello,
+            candidate: SessionCandidate {
+                connection_attempt_id_hex: None,
+                initiator_pubkey: local_public,
+            },
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+            own_record_generation: 0,
+        };
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_release_tx, release_rx) = oneshot::channel();
+        manager.set_before_recovery_wait(entered_tx, release_rx);
+        let retained_link = Arc::clone(&manager.link);
+        let admitted = tokio::spawn(async move {
+            let mut active = Some(incumbent);
+            let mut dormant = None;
+            manager
+                .admit_prepared(&mut active, &mut dormant, prepared)
+                .await;
+            (active.is_some(), dormant.is_some())
+        });
+        tokio::time::timeout(Duration::from_secs(30), entered_rx)
+            .await
+            .expect("successor recovery did not start")
+            .unwrap();
+
+        let (active, dormant) = tokio::time::timeout(Duration::from_secs(30), admitted)
+            .await
+            .expect("a successor seen before the dormant close outlived the grace deadline")
+            .unwrap();
+        assert!(!active, "no session may be installed past the grace deadline");
+        assert!(!dormant, "the elapsed grace must partition the peer");
+        assert_eq!(retained_link.session.install_count(), 0);
+        assert_eq!(
+            health.snapshot()["peers"]["peer"]["tunnel"],
+            "closed:dormant_grace_elapsed"
+        );
+
+        drop(accepted_tx);
+        drop(control_tx);
+        shutdown.cancel();
+        peer_task.abort();
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn dormant_send_registers_waiter_before_observing_the_link_state() {

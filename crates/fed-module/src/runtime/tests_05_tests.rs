@@ -1268,7 +1268,14 @@
             dormant.is_none(),
             "successful retirement must not enter dormant"
         );
-        assert_eq!(manager.enter_dormant_count.load(Ordering::SeqCst), 0);
+        // A close that makes the peer dormant arms its grace deadline first and
+        // promotes the successor under it, as when the close is observed
+        // before the successor; a rotation close activates the successor
+        // directly.
+        assert_eq!(
+            manager.enter_dormant_count.load(Ordering::SeqCst),
+            usize::from(close_code == SHUTDOWN_BYE)
+        );
         if close_code == FED_REKEY_NEEDED_BYE {
             assert!(!manager.link.admission.state.lock().unwrap().rotating);
             assert!(!manager.link.session.is_draining());
