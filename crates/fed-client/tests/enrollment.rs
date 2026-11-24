@@ -22,8 +22,10 @@ use fed_core::{
             fingerprint_code, ActiveEnrollment, EnrollmentStatus, EnrollmentSuccess,
             EnrollmentView, PossessionChallenge,
         },
-        AccountSigningKeyPair, AccountSigningKeyPin, ChallengeBody, DecimalString,
-        RawSignedEnvelope,
+        AccountSigningKeyPair, AccountSigningKeyPin, Candidate, CandidateKind, CandidateProvenance,
+        ChallengeBody, DecimalString, RawSignedEnvelope, RegistryRow, RegistrySnapshot,
+        SignedEnvelope, SignedPayload, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES,
+        MAX_REGISTRY_DEVICES, MAX_RELAY_CANDIDATES,
     },
 };
 use serde_json::{json, Value};
@@ -449,6 +451,115 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
                 "delete pending"
             ]
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn active_enrollment_installs_signed_snapshot_at_registry_occupancy_limit() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let bearer = token(&device, EXPIRY, "large-registry");
+        let EnrollmentSuccess::Active(mut reply) = active_reply(bearer.clone()) else {
+            unreachable!()
+        };
+        let candidates = [
+            (CandidateKind::Lan, MAX_LAN_CANDIDATES),
+            (CandidateKind::Public, MAX_PUBLIC_CANDIDATES),
+            (CandidateKind::Relay, MAX_RELAY_CANDIDATES),
+        ]
+        .into_iter()
+        .flat_map(|(kind, cap)| {
+            (1..=cap).map(move |i| Candidate {
+                kind,
+                provenance: if kind == CandidateKind::Public {
+                    CandidateProvenance::Observed
+                } else {
+                    CandidateProvenance::SelfReported
+                },
+                addr: match kind {
+                    CandidateKind::Lan => {
+                        Some(format!("[fd12:3456:789a:bcde:1234:5678:abcd:{i:x}]:65535"))
+                    }
+                    CandidateKind::Public => {
+                        Some(format!("[2600:3456:789a:bcde:1234:5678:abcd:{i:x}]:65535"))
+                    }
+                    CandidateKind::Relay => None,
+                },
+                generation: DecimalString::from(i as u64),
+                observed_at_ms: DecimalString::from(NOW),
+                expires_at_ms: DecimalString::from(EXPIRY),
+            })
+        })
+        .collect::<Vec<_>>();
+        let devices = (0..MAX_REGISTRY_DEVICES)
+            .map(|i| {
+                let device = DeviceKeypair::generate().unwrap();
+                RegistryRow {
+                    x25519_pubkey_hex: device.public().to_hex(),
+                    ed25519_pubkey_hex: device
+                        .require_cloud_signing_key()
+                        .unwrap()
+                        .public_key_hex(),
+                    name: format!("Computer {i}"),
+                    platform: "linux".into(),
+                    capabilities: vec!["fed-serve".into()],
+                    candidates: candidates.clone(),
+                    last_seen_ms: DecimalString::from(NOW),
+                    online: true,
+                    reenrolled_after_tombstone: false,
+                    enrollment_id: String::new(),
+                    supersession_generation: None,
+                }
+            })
+            .collect();
+        let key = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+        reply.registry_snapshot = SignedEnvelope::sign(
+            SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                devices,
+                server_seq: DecimalString::from(1),
+            }),
+            &key,
+        )
+        .unwrap()
+        .to_raw()
+        .unwrap();
+        // The HTTP snapshot carries no server sequence or cursor.
+        reply
+            .registry_snapshot
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("server_seq");
+        reply.registry_snapshot.sig_hex = key.sign_value(&reply.registry_snapshot.payload).unwrap();
+        let reply = EnrollmentSuccess::Active(reply);
+        assert!(serde_json::to_vec(&reply).unwrap().len() > 64 * 1024);
+        let peer = tokio::spawn(async move {
+            exchange(
+                &listener,
+                "POST /v1/device/enroll/challenge HTTP/1.1",
+                "human",
+                ChallengeBody {
+                    challenge_id: CHALLENGE.into(),
+                    nonce: NONCE.into(),
+                    server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                    expires_at_ms: DecimalString::from(EXPIRY),
+                },
+            )
+            .await;
+            exchange(&listener, "POST /v1/device/enroll HTTP/1.1", "human", reply).await;
+        });
+        let store = Arc::new(Memory::default());
+        let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
+        assert!(matches!(
+            client.start(start_params(url, ACCOUNT)).await.unwrap(),
+            EnrollmentOutcome::Active { .. }
+        ));
+        peer.await.unwrap();
+        assert_eq!(store.renewal_token().unwrap(), bearer);
     })
     .await
     .unwrap();

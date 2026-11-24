@@ -1,6 +1,7 @@
 use fed_core::rdv::{
     approval_wire::{parse_enrollment_success, EnrollmentSuccess},
-    EnrollRequest, MessageError,
+    EnrollRequest, MessageError, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES, MAX_REGISTRY_DEVICES,
+    MAX_RELAY_CANDIDATES,
 };
 use reqwest::{Client, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -10,6 +11,12 @@ use std::time::Duration;
 use super::{invalid, EnrollmentError};
 
 const MAX_REPLY_BODY: usize = 64 * 1024;
+// Allow for addresses, decimal timestamps and JSON keys on every candidate,
+// plus device metadata per row and the signed envelope and credential once.
+const CANDIDATE_REPLY_BYTES: usize = 256;
+const DEVICE_REPLY_BYTES: usize = 4 * 1024
+    + (MAX_LAN_CANDIDATES + MAX_PUBLIC_CANDIDATES + MAX_RELAY_CANDIDATES) * CANDIDATE_REPLY_BYTES;
+const MAX_ACTIVE_REPLY_BODY: usize = MAX_REPLY_BODY + MAX_REGISTRY_DEVICES * DEVICE_REPLY_BYTES;
 const MAX_ERROR_DETAIL: usize = 256;
 
 pub(super) fn control_base(control_url: &str) -> Result<Url, EnrollmentError> {
@@ -93,7 +100,12 @@ impl Http {
         })?;
         let status = response.status();
         let retry = retry_after(&response);
-        let bytes = read_body(response, || {
+        let limit = if status.is_success() && stage == "enrollment" {
+            MAX_ACTIVE_REPLY_BODY
+        } else {
+            MAX_REPLY_BODY
+        };
+        let bytes = read_body(response, limit, || {
             invalid(format!("could not read enroll {stage} response"))
         })
         .await?;
@@ -143,7 +155,12 @@ impl Http {
             .map_err(|_| EnrollmentError::Transport)?;
         let retry = retry_after(&response);
         let status = response.status();
-        let raw = read_body(response, || EnrollmentError::Transport).await?;
+        let limit = if status.is_success() && body.is_some() && path.ends_with("/collect") {
+            MAX_ACTIVE_REPLY_BODY
+        } else {
+            MAX_REPLY_BODY
+        };
+        let raw = read_body(response, limit, || EnrollmentError::Transport).await?;
         let value = fed_core::strict_json::parse(&raw).map_err(short_invalid)?;
         if !status.is_success() {
             #[derive(Deserialize)]
@@ -168,18 +185,19 @@ impl Http {
 
 async fn read_body(
     mut response: Response,
+    limit: usize,
     read_error: impl Fn() -> EnrollmentError,
 ) -> Result<Vec<u8>, EnrollmentError> {
-    let too_large = || invalid("enrollment response exceeds 64 KiB");
+    let too_large = || invalid(format!("enrollment response exceeds {limit} bytes"));
     if response
         .content_length()
-        .is_some_and(|length| length > MAX_REPLY_BODY as u64)
+        .is_some_and(|length| length > limit as u64)
     {
         return Err(too_large());
     }
     let mut raw = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| read_error())? {
-        if chunk.len() > MAX_REPLY_BODY - raw.len() {
+        if chunk.len() > limit - raw.len() {
             return Err(too_large());
         }
         raw.extend_from_slice(&chunk);

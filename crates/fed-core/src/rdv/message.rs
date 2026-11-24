@@ -29,7 +29,8 @@ const PIPE_TOKEN_DOMAIN: &[u8] = b"rdv-v1 pipe-token";
 const PIPE_TOKEN_LAYOUT_VERSION: u8 = 0x01;
 const PIPE_TOKEN_BODY_LEN: usize = 92;
 const PIPE_TOKEN_TOTAL_LEN: usize = PIPE_TOKEN_BODY_LEN + 32;
-const MAX_REGISTRY_DEVICES: usize = 50;
+/// Maximum number of devices in a registry snapshot.
+pub const MAX_REGISTRY_DEVICES: usize = 50;
 /// A live developer computer held 14 non-loopback addresses, including six public
 /// IPv6 addresses on one interface during prefix rotation (three old addresses
 /// were deprecated). Sixteen leaves ordinary hosts headroom while keeping each
