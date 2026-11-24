@@ -1,5 +1,23 @@
 use super::*;
 
+/// Why a peer's catalog snapshot was not applied.
+#[derive(Debug)]
+pub(super) enum CatalogAcceptError {
+    /// The snapshot itself is unusable: the peer broke the protocol.
+    Peer(String),
+    /// The snapshot was valid but this computer could not record it, for
+    /// example because the store failed. The peer did nothing wrong.
+    Local(String),
+}
+
+impl std::fmt::Display for CatalogAcceptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Peer(message) | Self::Local(message) => f.write_str(message),
+        }
+    }
+}
+
 #[cfg(test)]
 impl ActivationRecovery {
     pub(super) fn is_synchronous(self) -> bool {
@@ -824,6 +842,7 @@ impl PeerLink {
     ) -> Result<(), String> {
         self.accept_catalog(session_generation, generation, body, false)
             .await
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn process_catalog_with_credit(
@@ -833,9 +852,11 @@ impl PeerLink {
         body: &[u8],
         credit: CatalogCredit,
         peer_deferred_v1: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CatalogAcceptError> {
         if !credit.is_held() {
-            return Err("catalog body credit missing before translation".to_string());
+            return Err(CatalogAcceptError::Peer(
+                "catalog body credit missing before translation".to_string(),
+            ));
         }
         let result = self
             .accept_catalog(session_generation, generation, body, peer_deferred_v1)
@@ -850,7 +871,7 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
         peer_deferred_v1: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CatalogAcceptError> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
         let subscriptions = self
@@ -883,7 +904,7 @@ impl PeerLink {
                         link.teardown_providers().await;
                     });
                 }
-                return Err(error.to_string());
+                return Err(CatalogAcceptError::Peer(error.to_string()));
             }
         };
         if self.admission.catalog_session_current(session_generation) {
@@ -900,7 +921,9 @@ impl PeerLink {
                 peer_deferred_v1,
             };
             if self.admission.is_computer() {
-                self.persist_catalog(&accepted, version).await?;
+                self.persist_catalog(&accepted, version)
+                    .await
+                    .map_err(CatalogAcceptError::Local)?;
             }
             // Classification can arrive after the catalog. Retain one accepted
             // body so that promotion to computer can persist it without a replay.

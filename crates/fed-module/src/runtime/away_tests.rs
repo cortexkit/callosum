@@ -1073,3 +1073,63 @@ async fn away_generic_protocol_violation_preserves_last_verified_computer_catalo
     link.teardown_providers().await;
     harness.cleanup();
 }
+
+/// A computer's valid catalog that this computer fails to record is a local
+/// fault, not the peer's: the session must stay up instead of answering with
+/// a protocol-violation bye, and a later snapshot is accepted normally.
+#[tokio::test]
+async fn away_catalog_store_failure_keeps_the_session_without_blaming_the_peer() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let (session, events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let session_task = tokio::spawn(session.run(events));
+    let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    // Fail only the first snapshot's write, so the second shows whether the
+    // session is still accepting snapshots.
+    conn.execute_batch(
+        "CREATE TRIGGER fail_catalog_insert BEFORE INSERT ON peer_catalogs
+             WHEN CAST(NEW.catalog AS TEXT) LIKE '%unrecorded%'
+             BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;
+         CREATE TRIGGER fail_catalog_update BEFORE UPDATE ON peer_catalogs
+             WHEN CAST(NEW.catalog AS TEXT) LIKE '%unrecorded%'
+             BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;",
+    )
+    .unwrap();
+    drop(conn);
+    harness
+        .send_catalog(
+            1,
+            provider_catalog_body(vec![provider_catalog_module(
+                "unrecorded".into(),
+                serde_json::json!({"type":"object"}),
+            )]),
+        )
+        .await;
+    // The session handles frames in order, so once the next snapshot is
+    // stored the failed one has been handled.
+    let recorded = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    harness.send_catalog(2, recorded.clone()).await;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let stored = harness
+                .store
+                .peer_catalog(harness.peer_public)
+                .unwrap()
+                .map(|saved| saved.0);
+            if stored.as_ref() == Some(&recorded) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the session stopped accepting snapshots after a local store failure");
+    assert!(
+        !session_task.is_finished(),
+        "a local store failure must not close the session"
+    );
+    session_task.abort();
+    link.teardown_providers().await;
+    harness.cleanup();
+}
