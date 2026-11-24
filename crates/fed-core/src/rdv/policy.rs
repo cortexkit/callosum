@@ -265,12 +265,6 @@ pub struct LocalTombstoneRecord {
     pub issued_at_ms: DecimalString,
 }
 
-impl LocalTombstoneRecord {
-    pub fn forbids_pubkey(&self, pubkey: PublicKey) -> bool {
-        self.x25519_pubkey_hex == pubkey.to_hex()
-    }
-}
-
 impl From<&Tombstone> for LocalTombstoneRecord {
     fn from(value: &Tombstone) -> Self {
         Self {
