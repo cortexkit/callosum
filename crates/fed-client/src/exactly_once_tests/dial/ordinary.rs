@@ -412,6 +412,7 @@ async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
     let (peer, leaf) = ordered_keys();
     store.pin_peer(peer.public()).unwrap();
     let link = client.reconnect_leaf(config(&leaf, &peer, vec![])).unwrap();
+    assert_eq!(link.applied_catalog(), None);
     let mut pending = Box::pin(link.session());
     assert!(timeout(ABSENCE, pending.as_mut()).await.is_err());
 
@@ -439,12 +440,26 @@ async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
             timeout(GUARD, link.session()).await.unwrap().unwrap()
         };
         assert_eq!(session.peer_epoch().ledger_epoch, format!("epoch-{index}"));
+        assert_eq!(link.applied_catalog(), None);
         let generation = server.empty_catalog().await;
         assert!(generation > last_generation);
         last_generation = generation;
+        server
+            .send(
+                serde_json::json!({"type": "catalog", "generation": generation}),
+                br#"{"modules":[]}"#,
+            )
+            .await;
+        let applied = timeout(GUARD, session.wait_for_catalog_change(None))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.generation, generation);
+        assert_eq!(link.applied_catalog(), Some(applied));
         server.handle.fence();
     }
     timeout(GUARD, link.shutdown()).await.unwrap();
+    assert_eq!(link.applied_catalog(), None);
     assert!(matches!(
         link.session().await,
         Err(CoordinatorError::Stopped)

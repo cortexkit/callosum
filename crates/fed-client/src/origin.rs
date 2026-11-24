@@ -1,7 +1,7 @@
 //! Catalog-driven calls over an already authenticated session.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
     sync::{Arc, Mutex},
@@ -29,9 +29,66 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     coordinator::{OriginMutation, QUEUE_TIMEOUT},
     work::Work,
-    ClientCoordinator, ClientStore, CoordinatorError, OriginSession, RecoverySettlement,
-    RecoveryWaiters, Terminal, Watch, WatchError,
+    ClientCoordinator, ClientStore, CoordinatorError, OperationKind, OriginSession,
+    RecoverySettlement, RecoveryWaiters, Terminal, ToolExecutionMode, Watch, WatchError,
 };
+
+/// An owned view of the peer catalog applied to one session.
+/// Entries describe what the peer advertised, not a guarantee that a call will succeed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedCatalog {
+    /// The applied catalog generation. Use it to wait for a newer snapshot on this session.
+    pub generation: u64,
+    /// The modules with usable catalog entries, ordered by module ID.
+    pub modules: Vec<AppliedModule>,
+}
+
+/// The tool and management surfaces advertised for a remote module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedModule {
+    /// The module ID to pass when making a call.
+    pub module_id: String,
+    /// The usable tool entries, ordered by name.
+    pub tools: Vec<AppliedTool>,
+    /// The usable management operations, ordered by name.
+    pub operations: Vec<AppliedOperation>,
+}
+
+/// A tool advertised by a remote module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedTool {
+    /// The tool name to use in a tool request.
+    pub name: String,
+    /// The peer's declared execution mode. Both `Mutating` and `Unfenceable`
+    /// tools use the mutating call API.
+    pub execution_mode: ToolExecutionMode,
+    /// The advertised maximum raw payload size in bytes. Always `None` for
+    /// tools, since framed payloads are defined only for management calls.
+    pub payload_max_bytes: Option<u64>,
+}
+
+/// A management operation advertised by a remote module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppliedOperation {
+    /// The operation name to use as the management method or watch target.
+    pub name: String,
+    /// Whether the operation is a query or a mutation.
+    pub kind: OperationKind,
+    /// Whether the operation takes a call or opens a watch.
+    pub delivery: OperationDelivery,
+    /// The advertised maximum raw payload size in bytes, or `None` when not
+    /// declared. A framed call also requires session support for framing.
+    pub payload_max_bytes: Option<u64>,
+}
+
+/// How a remote management operation delivers its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationDelivery {
+    /// Invoke this operation as a call that returns a terminal result.
+    Unary,
+    /// Subscribe to this operation using [`OriginSession::open_watch`].
+    Watch,
+}
 
 /// The origin's dispatch classification, not an authorization decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,12 +247,16 @@ impl From<CoordinatorError> for OriginCallError {
 struct ModuleCalls {
     tool_modes: HashMap<String, WireExecutionMode>,
     operation_kinds: HashMap<String, WireOpKind>,
+    operation_delivery: BTreeMap<String, String>,
     payload_limits: HashMap<String, u64>,
 }
 
 impl From<RemoteModule> for ModuleCalls {
     fn from(module: RemoteModule) -> Self {
-        let mut operations = Self::default();
+        let mut operations = Self {
+            operation_delivery: module.operation_delivery,
+            ..Self::default()
+        };
         for tool in module.tools {
             operations.tool_modes.insert(tool.name, tool.execution_mode);
         }
@@ -213,7 +274,54 @@ impl From<RemoteModule> for ModuleCalls {
     }
 }
 
-type Snapshot = HashMap<String, ModuleCalls>;
+struct Snapshot {
+    generation: u64,
+    modules: HashMap<String, ModuleCalls>,
+}
+
+impl Snapshot {
+    fn applied(&self) -> AppliedCatalog {
+        let mut modules = Vec::with_capacity(self.modules.len());
+        for (module_id, module) in &self.modules {
+            let mut tools: Vec<_> = module
+                .tool_modes
+                .iter()
+                .map(|(name, &execution_mode)| AppliedTool {
+                    name: name.clone(),
+                    execution_mode,
+                    payload_max_bytes: None,
+                })
+                .collect();
+            tools.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            let mut operations: Vec<_> = module
+                .operation_kinds
+                .iter()
+                .map(|(name, &kind)| AppliedOperation {
+                    name: name.clone(),
+                    kind,
+                    delivery: if module.operation_delivery.contains_key(name) {
+                        OperationDelivery::Watch
+                    } else {
+                        OperationDelivery::Unary
+                    },
+                    payload_max_bytes: module.payload_limits.get(name).copied(),
+                })
+                .collect();
+            operations.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            modules.push(AppliedModule {
+                module_id: module_id.clone(),
+                tools,
+                operations,
+            });
+        }
+        modules.sort_unstable_by(|a, b| a.module_id.cmp(&b.module_id));
+        AppliedCatalog {
+            generation: self.generation,
+            modules,
+        }
+    }
+}
+
 type ReplyMap<T> = Mutex<HashMap<EffectRef, oneshot::Sender<T>>>;
 pub(crate) type RecoveryReplies = ReplyMap<RecoverySettlement>;
 
@@ -234,6 +342,7 @@ pub(crate) struct OriginWire {
     // The high-water mark belongs to the peer incarnation, not this transport.
     highwater: Arc<Mutex<Option<u64>>>,
     state: Mutex<SessionState>,
+    catalog_changed: Notify,
     live: Arc<ReplyMap<LiveReply>>,
     live_changed: Arc<Notify>,
     recovered: Arc<RecoveryReplies>,
@@ -254,6 +363,7 @@ impl OriginWire {
             negotiated,
             highwater,
             state: Mutex::default(),
+            catalog_changed: Notify::new(),
             live: Arc::default(),
             live_changed: Arc::default(),
             recovered,
@@ -262,6 +372,54 @@ impl OriginWire {
 }
 
 impl OriginSession {
+    /// Copy the last catalog applied on this session, even after it closes.
+    /// Returns `None` before the first catalog is applied or if the state is unavailable.
+    pub fn applied_catalog(&self) -> Option<AppliedCatalog> {
+        self.origin
+            .state
+            .lock()
+            .ok()?
+            .snapshot
+            .as_ref()
+            .map(Snapshot::applied)
+    }
+
+    /// Wait for an applied catalog newer than `after`, or pass `None` for the
+    /// first available catalog. If a newer snapshot is already available it is
+    /// returned immediately; intermediate generations can be skipped.
+    ///
+    /// Returns [`OriginCallError::SessionClosed`] when this session's transport
+    /// closes. Hosts driving their own transport must report closure with
+    /// [`Self::close`]. On a reconnecting link, select the replacement with
+    /// [`crate::ReconnectingSession::session`] and wait again with `None`.
+    pub async fn wait_for_catalog_change(
+        &self,
+        after: Option<u64>,
+    ) -> Result<AppliedCatalog, OriginCallError> {
+        loop {
+            // Register before checking state so an apply or close cannot be missed.
+            let changed = self.origin.catalog_changed.notified();
+            {
+                let state = self
+                    .origin
+                    .state
+                    .lock()
+                    .map_err(|_| OriginCallError::StateUnavailable)?;
+                if state.closed || self.handle.is_closed() {
+                    return Err(OriginCallError::SessionClosed);
+                }
+                if let Some(snapshot) = state
+                    .snapshot
+                    .as_ref()
+                    .filter(|snapshot| after.is_none_or(|last| snapshot.generation > last))
+                {
+                    return Ok(snapshot.applied());
+                }
+            }
+            changed.await;
+        }
+    }
+
     pub(crate) fn start_rotation(&self) -> Result<(), OriginCallError> {
         let mut state = self
             .origin
@@ -339,10 +497,13 @@ impl OriginSession {
             },
         )
         .map_err(OriginCallError::InvalidCatalog)?;
-        let snapshot = modules
-            .into_iter()
-            .map(|module| (module.module_id.clone(), module.into()))
-            .collect();
+        let snapshot = Snapshot {
+            generation,
+            modules: modules
+                .into_iter()
+                .map(|module| (module.module_id.clone(), module.into()))
+                .collect(),
+        };
         let mut state = wire
             .state
             .lock()
@@ -352,6 +513,8 @@ impl OriginSession {
         }
         state.snapshot = Some(snapshot);
         *highwater = Some(generation);
+        drop(state);
+        wire.catalog_changed.notify_waiters();
         Ok(true)
     }
 
@@ -400,6 +563,7 @@ impl OriginSession {
         if let Ok(mut state) = self.origin.state.lock() {
             state.closed = true;
         }
+        self.origin.catalog_changed.notify_waiters();
         if let Ok(mut live) = self.origin.live.lock() {
             live.clear();
         }
@@ -598,7 +762,7 @@ impl Request {
             .snapshot
             .as_ref()
             .ok_or(OriginCallError::CatalogNotReady)?;
-        let entry = snapshot.get(module);
+        let entry = snapshot.modules.get(module);
         let classification = entry.map_or(CallMutability::Unlisted, |entry| {
             classify_call(
                 &self.surface,
