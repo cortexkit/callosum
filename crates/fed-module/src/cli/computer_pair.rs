@@ -185,11 +185,20 @@ pub(crate) async fn pair_computer(
     let mut asked = false;
     let mut last = String::new();
     let mut answer = None;
+    // Closed input (Ctrl-D, or stdin read from nothing) yields no more lines;
+    // reading it again would return at once, so stop asking and wait for the
+    // ceremony's own outcome.
+    let mut input_open = true;
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
-            typed = answers.recv(), if asked && answer.is_none() => {
-                let typed = typed.unwrap_or_default();
+            typed = answers.recv(), if asked && answer.is_none() && input_open => {
+                let Some(typed) = typed else {
+                    input_open = false;
+                    writeln!(output, "\nNo answer can be read; waiting for the pairing to end.")
+                        .map_err(io)?;
+                    continue;
+                };
                 let matched = match typed.trim() {
                     "y" | "Y" | "yes" => true,
                     "n" | "N" | "no" => false,

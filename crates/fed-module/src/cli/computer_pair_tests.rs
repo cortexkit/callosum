@@ -265,3 +265,33 @@ fn share_usage_leads_with_fingerprint_and_mentions_name_convenience() {
         .starts_with("usage: ck callosum share <fingerprint> <module>/<share> on|off"));
     assert!(error.message.contains("name is accepted as a convenience"));
 }
+
+/// Closed input (Ctrl-D, or stdin redirected from nothing) is not a bad
+/// answer: reading it again returns at once, so re-prompting would spin and
+/// flood the output. The ceremony keeps waiting for its outcome instead, and
+/// no answer is sent.
+#[tokio::test]
+async fn pair_computer_with_closed_input_waits_for_the_outcome_without_reprompting() {
+    let ops = FakeOps::new(vec![
+        serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
+        serde_json::json!({"state": "expired"}),
+    ]);
+    let (sender, mut answers) = tokio::sync::mpsc::channel::<String>(1);
+    drop(sender);
+    let mut output = Vec::new();
+    let paired = pair_computer(&ops, "Build box", &mut answers, &mut output)
+        .await
+        .unwrap();
+    assert!(!paired);
+    let output = String::from_utf8(output).unwrap();
+    assert_eq!(output.matches("Type y or n").count(), 0, "{output}");
+    assert!(output.contains("the pairing expired"), "{output}");
+    assert!(
+        ops.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(method, _)| method != "callosum.pairing_computer_confirm"),
+        "no answer was typed, so none is sent"
+    );
+}
