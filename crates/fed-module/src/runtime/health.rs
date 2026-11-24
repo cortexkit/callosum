@@ -334,6 +334,12 @@ impl HealthState {
                 (tunnel != TunnelState::Established).then(|| tunnel.as_label().to_string()),
             ),
         };
+        // The manager rewrites the same state on every turn; only a real
+        // transition moves the time the state was entered.
+        let since_unix_ms = peers
+            .get(&peer_key)
+            .filter(|entry| entry.tunnel == tunnel && entry.carrier == carrier)
+            .map_or_else(unix_now_ms, |entry| entry.since_unix_ms);
         peers.insert(
             peer_key,
             PeerHealthEntry {
@@ -353,7 +359,7 @@ impl HealthState {
                 authority_gate,
                 tunnel,
                 carrier,
-                since_unix_ms: unix_now_ms(),
+                since_unix_ms,
                 last_seen_unix_ms,
                 deadline_unix_ms,
             },
@@ -1212,5 +1218,35 @@ mod credential_health_tests {
             health.set_rendezvous(recovered);
             assert!(health.snapshot()["rendezvous_credential_error"].is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_transition_time_tests {
+    use super::*;
+
+    /// `since_unix_ms` is the time of the last tunnel transition. The manager
+    /// rewrites the same state on every turn, so a peer that has been dialling
+    /// for a day must not report that it started a minute ago.
+    #[test]
+    fn rewriting_the_same_tunnel_state_keeps_its_transition_time() {
+        let health = HealthState::default();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        health.set_for_peer(peer, "peer", "dialing");
+        // Stand in for a state entered long ago.
+        health
+            .peers
+            .lock()
+            .unwrap()
+            .get_mut(&peer)
+            .unwrap()
+            .since_unix_ms = 1;
+        health.set_for_peer(peer, "peer", "dialing");
+        assert_eq!(health.peers.lock().unwrap()[&peer].since_unix_ms, 1);
+        health.set_for_peer(peer, "peer", "awaiting_dial");
+        assert!(
+            health.peers.lock().unwrap()[&peer].since_unix_ms > 1,
+            "a real transition must restamp the time"
+        );
     }
 }
