@@ -453,7 +453,7 @@ impl Activation {
                     continue;
                 }
                 SourceAnswer::Hold | SourceAnswer::Timeout => {
-                    hold(
+                    note_transient(
                         Arc::clone(&store),
                         row.request_id,
                         "authorization_unavailable",
@@ -485,7 +485,7 @@ impl Activation {
                         )
                     });
                 let Some(slot) = slot.and_then(|slot| slot.try_acquire_owned().ok()) else {
-                    hold(
+                    note_transient(
                         Arc::clone(&store),
                         dispatch.row.request_id,
                         "pure_slot_busy",
@@ -710,8 +710,13 @@ impl Activation {
     }
 }
 
-pub(crate) async fn hold(store: Arc<FedStore>, id: String, reason: &'static str) {
-    let _ = run_blocking("deferred hold", move || {
+/// Records why a queued request could not start on this pass. It does not
+/// delay the request: the row stays due, and the next activation wake (an
+/// attempt finishing, a provider registering, the sweep) tries it again. When
+/// the daemon's route authorization keeps answering `Hold` (not yet decided),
+/// each such row is therefore reauthorized once per wake.
+pub(crate) async fn note_transient(store: Arc<FedStore>, id: String, reason: &'static str) {
+    let _ = run_blocking("deferred transient reason", move || {
         store.deferred_hold(&id, reason, unix_now_ms())
     })
     .await;

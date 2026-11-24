@@ -466,7 +466,7 @@ impl ReexportHandler {
                 Ok(admission) => Some(admission),
                 Err(MutationAdmissionError::Busy) => {
                     if let Some(dispatch) = deferred.as_ref() {
-                        deferred_activation::hold(
+                        deferred_activation::note_transient(
                             Arc::clone(&self.store),
                             dispatch.row.request_id.clone(),
                             "lane_busy",
@@ -480,7 +480,7 @@ impl ReexportHandler {
                 }
                 Err(MutationAdmissionError::Closed) => {
                     if let Some(dispatch) = deferred.as_ref() {
-                        deferred_activation::hold(
+                        deferred_activation::note_transient(
                             Arc::clone(&self.store),
                             dispatch.row.request_id.clone(),
                             "lane_closed",
@@ -494,7 +494,7 @@ impl ReexportHandler {
                 }
                 Err(MutationAdmissionError::Suspended) => {
                     if let Some(dispatch) = deferred.as_ref() {
-                        deferred_activation::hold(
+                        deferred_activation::note_transient(
                             Arc::clone(&self.store),
                             dispatch.row.request_id.clone(),
                             "lane_suspended",
@@ -559,7 +559,7 @@ impl ReexportHandler {
                 if let Some(admission) = mutation.as_mut() {
                     admission.guard.commit_failed();
                 }
-                deferred_activation::hold(
+                deferred_activation::note_transient(
                     Arc::clone(&self.store),
                     dispatch.row.request_id.clone(),
                     "source_changed",
@@ -1040,7 +1040,7 @@ impl ReexportHandler {
 
     pub(super) async fn handle_deferred(&self, dispatch: deferred_activation::Dispatch) {
         if !self.admission.local_membership.allows_new() {
-            deferred_activation::hold(
+            deferred_activation::note_transient(
                 Arc::clone(&self.store),
                 dispatch.row.request_id,
                 "local_membership_suspended",
@@ -1058,7 +1058,7 @@ impl ReexportHandler {
             return;
         }
         let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
-            deferred_activation::hold(
+            deferred_activation::note_transient(
                 Arc::clone(&self.store),
                 dispatch.row.request_id,
                 "provider_unavailable",

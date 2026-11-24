@@ -857,9 +857,10 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
     }
 }
 
-/// T can commit a grant just before C's local deadline and send `done` after
-/// it. After `opened`, only T's `done` or the loss of the control session
-/// settles the attempt, so C reports T's grant instead of its own expiry.
+/// The target can commit a grant just before the confirmer's local deadline
+/// and send `done` after it. After `opened`, only the target's `done` or the
+/// loss of the control session settles the attempt, so the confirmer reports
+/// the target's grant instead of its own expiry.
 #[tokio::test]
 async fn remote_pair_confirmer_deadline_after_open_waits_for_the_targets_done() {
     let rig = Rig::new();
