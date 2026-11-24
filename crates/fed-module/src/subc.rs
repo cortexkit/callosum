@@ -2804,9 +2804,11 @@ async fn vault_public_key(
 ///
 /// The distinctions are the serving half of exactly-once, so a wrong arm is a
 /// double execution or an abandoned mutation rather than a wrong log line:
-/// `Unavailable` asserts PROVEN NON-EXECUTION and lets the origin settle
-/// not_sent and retry, while `Ambiguous` admits the module may have run and
-/// forces reconciliation.
+/// `NotDispatched` is the only outcome that asserts PROVEN NON-EXECUTION of
+/// the whole call and lets the origin settle not_sent and retry, while
+/// `Ambiguous` admits the module may have run and forces reconciliation.
+/// Nothing here returns `DispatchOutcome::Unavailable`, which carries no
+/// such proof.
 fn classify_call_error(error: CallError) -> DispatchOutcome {
     // Read the daemon's route.open refusal while it is still typed: once the
     // error is turned into a string below, its code and detail are gone.
@@ -4427,11 +4429,11 @@ pub(crate) mod tests {
 
     /// Every SDK failure lands on the RIGHT side of the exactly-once boundary.
     ///
-    /// This mapping is the serving half of exactly-once. `Unavailable` asserts
-    /// PROVEN NON-EXECUTION -- the origin settles `not_sent` and is free to
-    /// retry -- while `Ambiguous` admits the module may have run and forces
-    /// reconciliation. So a swapped arm is a double execution or an abandoned
-    /// mutation, not a wrong log line.
+    /// This mapping is the serving half of exactly-once. `NotDispatched`
+    /// asserts PROVEN NON-EXECUTION -- the origin settles `not_sent` and is
+    /// free to retry -- while `Ambiguous` admits the module may have run and
+    /// forces reconciliation. So a swapped arm is a double execution or an
+    /// abandoned mutation, not a wrong log line.
     ///
     /// Each case is asserted by its own name rather than as a group, because
     /// the failure that matters is one arm drifting to a plausible-looking

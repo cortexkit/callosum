@@ -334,10 +334,13 @@ pub enum DispatchOutcome {
     /// The module emitted an Error frame. Bodies relay verbatim unless the
     /// module squats on the reserved `fed_` error-code prefix (§8.5).
     ModuleError(Vec<u8>),
-    /// Pre-dispatch local failure, module down/unroutable class. The string
-    /// detail stays in local logs; the wire gets sanitized
-    /// `fed_target_unavailable`, carrying the closed host-refusal hint as its
-    /// `detail` when one is present (§8.5).
+    /// A target that could not be reached, with no proof covering every
+    /// attempt of the call. It is not a non-execution proof: a ledgered call
+    /// that ends here is treated as ambiguous, and only a pure call answers
+    /// `fed_target_unavailable` (carrying the closed host-refusal hint as its
+    /// `detail` when one is present, §8.5). The string detail stays in local
+    /// logs. The production dispatcher never returns it today; it reports a
+    /// proven refusal as `NotDispatched` and anything else as `Ambiguous`.
     Unavailable(String, Option<HostRefusalHint>),
     /// A local failure that is proven to have happened before execution.
     /// Sanitized to `fed_internal`.
