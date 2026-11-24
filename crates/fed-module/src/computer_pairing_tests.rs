@@ -931,7 +931,7 @@ async fn ceremony_cases() -> Vec<Case> {
         [window],
     )
     .unwrap();
-    hub.test_publish_end(window);
+    hub.test_publish_end(window).await;
     let seen = live.finish(seen).await;
     cases.push(watch_case(
         "watch_live_to_paired",

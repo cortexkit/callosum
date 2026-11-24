@@ -34,7 +34,15 @@ async fn wait_open_within(computer: &Computer, id: i64, bound: Duration) -> Cpai
 async fn claimable(from: &Computer, to: &Computer) -> bool {
     let message1 = recorded_message_1(&from.keypair, to.key()).await;
     let (mut ours, mut theirs) = tokio::io::duplex(4096);
-    let accepted = try_accept(&mut theirs, &message1, &to.keypair, &to.hub, Instant::now(), true).await;
+    let accepted = try_accept(
+        &mut theirs,
+        &message1,
+        &to.keypair,
+        &to.hub,
+        Instant::now(),
+        true,
+    )
+    .await;
     drop(ours.shutdown().await);
     accepted.is_some()
 }
@@ -54,10 +62,20 @@ async fn a_hold_written_after_its_caller_timed_out_lapses_within_the_hold_bound(
     let (_ours, mut theirs) = tokio::io::duplex(4096);
     let cancelled = tokio::time::timeout(
         Duration::from_millis(100),
-        try_accept(&mut theirs, &message1, &b.keypair, &b.hub, Instant::now(), true),
+        try_accept(
+            &mut theirs,
+            &message1,
+            &b.keypair,
+            &b.hub,
+            Instant::now(),
+            true,
+        ),
     )
     .await;
-    assert!(cancelled.is_err(), "the caller gave up during the hold write");
+    assert!(
+        cancelled.is_err(),
+        "the caller gave up during the hold write"
+    );
     // The blocking write still lands and holds the window.
     tokio::time::timeout(Duration::from_secs(30), async {
         while b.window(window.id).state != CpairState::Held {
@@ -84,7 +102,14 @@ async fn a_hold_dropped_while_message_2_is_written_lapses_within_the_hold_bound(
     let (_ours, mut theirs) = tokio::io::duplex(16);
     let cancelled = tokio::time::timeout(
         Duration::from_millis(300),
-        try_accept(&mut theirs, &message1, &b.keypair, &b.hub, Instant::now(), true),
+        try_accept(
+            &mut theirs,
+            &message1,
+            &b.keypair,
+            &b.hub,
+            Instant::now(),
+            true,
+        ),
     )
     .await;
     assert!(cancelled.is_err(), "the caller gave up during message 2");
@@ -308,8 +333,16 @@ async fn an_older_open_never_retires_a_newer_window() {
     resume.send(()).unwrap();
     let first = first.await.unwrap();
     let second = second.await.unwrap();
-    let active = b.store.cpair_active(now_ms()).unwrap().expect("an active window");
-    assert_eq!(active.id, first.id.max(second.id), "the newest window is active");
+    let active = b
+        .store
+        .cpair_active(now_ms())
+        .unwrap()
+        .expect("an active window");
+    assert_eq!(
+        active.id,
+        first.id.max(second.id),
+        "the newest window is active"
+    );
     let live: Vec<i64> = b.hub.live().keys().copied().collect();
     assert_eq!(live, vec![active.id], "exactly the active window is live");
     assert!(!b.status(active.id).is_terminal());
@@ -388,7 +421,9 @@ async fn replacing_a_held_window_ends_its_session() {
     b.open(a.key());
     assert_eq!(b.window(window.id).state, CpairState::Expired);
     assert!(
-        read_to_close(&mut m, Duration::from_secs(30)).await.is_some(),
+        read_to_close(&mut m, Duration::from_secs(30))
+            .await
+            .is_some(),
         "the held session closed"
     );
 }
@@ -406,7 +441,10 @@ async fn scripted_to_code(a: &Computer, b: &Computer) -> (i64, ScriptedDialer) {
             commit: commitment(&h, &n_i, &mid_a),
         })
         .await;
-    assert!(matches!(dialer.recv().await, Some(CpairFrame::Nonce { .. })));
+    assert!(matches!(
+        dialer.recv().await,
+        Some(CpairFrame::Nonce { .. })
+    ));
     dialer
         .send(CpairFrame::Reveal {
             nonce: n_i,
@@ -495,9 +533,13 @@ async fn an_oversized_header_is_refused_before_it_is_buffered() {
     };
     let (sender, mut receiver) = tokio::join!(
         async {
-            fed_core::transport::initiate_computer_pairing(&mut ours, std::sync::Arc::new(a.clone()), b.public())
-                .await
-                .unwrap()
+            fed_core::transport::initiate_computer_pairing(
+                &mut ours,
+                std::sync::Arc::new(a.clone()),
+                b.public(),
+            )
+            .await
+            .unwrap()
         },
         responder
     );
@@ -622,14 +664,22 @@ async fn two_computers_pair_over_the_relay_grant_path() {
     let b = Computer::new(b_keys, &[(key_a, "Computer A")], 0xbb).await;
     let (relay, _relay) = stand_in_relay().await;
     let id_b = b.open(key_a).id;
-    assert!(b.hub.admits_relay_grant(key_a), "a grant for the window's key is admitted");
-    assert!(!b.hub.admits_relay_grant(DeviceKeypair::generate().unwrap().public()));
+    assert!(
+        b.hub.admits_relay_grant(key_a),
+        "a grant for the window's key is admitted"
+    );
+    assert!(!b
+        .hub
+        .admits_relay_grant(DeviceKeypair::generate().unwrap().public()));
     // The rendezvous: answer A's relay_open, and deliver B's copy.
     let hub_b = Arc::clone(&b.hub);
     let rendezvous = tokio::spawn(async move {
         let request = requests.recv().await.unwrap();
         assert_eq!(request.peer, key_b);
-        hub_b.accept_relay_grant(relay_ticket(relay, fed_core::rdv::PipeSide::B, key_a), key_a);
+        hub_b.accept_relay_grant(
+            relay_ticket(relay, fed_core::rdv::PipeSide::B, key_a),
+            key_a,
+        );
         let _ = request
             .response
             .send(Ok(relay_ticket(relay, fed_core::rdv::PipeSide::A, key_b)));
@@ -687,7 +737,12 @@ async fn the_dialers_candidates_are_fresh_ordered_and_fail_empty() {
         .rdv_upsert_candidates(
             b.key(),
             &[
-                candidate(Kind::Public, From::SelfReported, Some("9.9.9.9:4000"), minute),
+                candidate(
+                    Kind::Public,
+                    From::SelfReported,
+                    Some("9.9.9.9:4000"),
+                    minute,
+                ),
                 candidate(Kind::Public, From::Observed, Some("8.8.8.8:4000"), minute),
                 candidate(Kind::Public, From::Observed, Some("1.1.1.1:4000"), 0),
                 candidate(Kind::Lan, From::Observed, Some("192.168.1.5:4000"), minute),
@@ -707,4 +762,114 @@ async fn the_dialers_candidates_are_fresh_ordered_and_fail_empty() {
         .execute_batch("DROP TABLE rdv_candidates")
         .unwrap();
     assert!(crate::runtime::cpair_direct_candidates(&a.store, b.key(), now_ms()).is_empty());
+}
+
+// ---- store reads that publish a window's end stay off the async worker ----
+
+/// The window timer publishes how a window ended from a store read that takes
+/// SQLite's write lock (it sweeps expired windows). On the async worker that
+/// read would stall every task sharing it while the store is busy. The park
+/// holds the read until this test's task, on the same single-threaded runtime,
+/// releases it, which it can only do if the read left the runtime thread. The
+/// park's timeout is a hang guard for the failing case.
+#[tokio::test]
+async fn publishing_a_window_end_reads_the_store_off_the_async_worker() {
+    let (a, b) = pair().await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let released_while_parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = Arc::clone(&released_while_parked);
+    *b.hub.test_hooks.window_end_read_park.lock().unwrap() = Some(Box::new(move || {
+        let _ = entered_tx.send(());
+        let released = release_rx.recv_timeout(Duration::from_secs(30)).is_ok();
+        observed.store(released, Ordering::SeqCst);
+    }));
+    // Opened as if ten minutes ago, so its five-minute lifetime is over and
+    // the window timer fires at once.
+    *b.hub.test_hooks.now_ms.lock().unwrap() = Some(now_ms() - 600_000);
+    let window = b.open(a.key());
+    tokio::time::timeout(Duration::from_secs(30), entered_rx)
+        .await
+        .expect("the window timer publishes the end")
+        .unwrap();
+    let _ = release_tx.send(());
+    b.wait_status(window.id, WatchState::is_terminal).await;
+    assert!(
+        released_while_parked.load(Ordering::SeqCst),
+        "the window end was read on the async worker"
+    );
+}
+
+// ---- a grant the profile refuses ends the window for good ----
+
+/// Replace B's profile file with a directory, so the grant's profile entry
+/// cannot be added, as an unwritable or concurrently edited profile would.
+fn break_profile(computer: &Computer) {
+    std::fs::remove_file(&computer.profile).unwrap();
+    std::fs::create_dir(&computer.profile).unwrap();
+}
+
+/// The remote device is fine when only this computer's profile refused the
+/// entry, so the window must not say the device changed: that would point the
+/// operator at re-enrolling a healthy device.
+#[tokio::test]
+async fn a_profile_entry_that_cannot_be_added_fails_the_grant_as_interrupted() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    break_profile(&b);
+    confirm(&a, id_a, true).await;
+    confirm(&b, id_b, true).await;
+    assert_eq!(
+        b.wait_status(id_b, WatchState::is_terminal).await,
+        failed("interrupted")
+    );
+    assert_eq!(b.window(id_b).state, CpairState::Failed);
+}
+
+/// When the store cannot record that refusal either, the attempt still owns
+/// its window, and an owned window never goes back to waiting: its watchers
+/// see the attempt fail.
+#[tokio::test]
+async fn an_unrecorded_profile_refusal_still_ends_the_watch() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    break_profile(&b);
+    // B answers first, so its grant starts only once A's answer arrives.
+    confirm(&b, id_b, true).await;
+    let mut watcher = b.hub.watch(id_b).unwrap().unwrap();
+    // Refuse the next write to the window table once: the refusal's end write.
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let deny = Arc::clone(&armed);
+    b.store
+        .observe_sql_for_test(move |context| {
+            if matches!(
+                context.action,
+                rusqlite::hooks::AuthAction::Update {
+                    table_name: "cpair_windows",
+                    ..
+                }
+            ) && deny.swap(false, Ordering::SeqCst)
+            {
+                rusqlite::hooks::Authorization::Deny
+            } else {
+                rusqlite::hooks::Authorization::Allow
+            }
+        })
+        .unwrap();
+    confirm(&a, id_a, true).await;
+    let ended = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state = watcher.borrow_and_update().clone();
+            if state.is_terminal() {
+                return state;
+            }
+            if watcher.changed().await.is_err() {
+                return watcher.borrow().clone();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("watcher stuck at {:?}", watcher.borrow().clone()));
+    assert_eq!(ended, failed("interrupted"));
+    assert!(!armed.load(Ordering::SeqCst), "the end write was refused");
 }
