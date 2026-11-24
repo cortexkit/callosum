@@ -264,6 +264,7 @@ impl AcceptRouter {
                 tombstone_retries: StdMutex::new(HashMap::new()),
                 roster_retries: StdMutex::new(HashMap::new()),
                 grace_retries: StdMutex::new(HashMap::new()),
+                routing_permits: Arc::new(tokio::sync::Semaphore::new(ACCEPT_ROUTING_LIMIT)),
                 #[cfg(test)]
                 grace_retry_spawns: AtomicU64::new(0),
                 #[cfg(test)]
@@ -679,12 +680,50 @@ impl AcceptRouter {
         stream: TcpStream,
         session: NoiseSession,
     ) -> crate::blocking::BlockingTask<()> {
+        // Each routing job holds the socket until its durable checks finish. If
+        // those stall, sockets that keep authenticating would each start one
+        // more job and stay open, so the jobs in flight are bounded and a
+        // socket past the bound is closed here without starting any work. The
+        // permit moves into the job and is released only when the job ends.
+        let Ok(permit) = Arc::clone(&self.inner.routing_permits).try_acquire_owned() else {
+            self.log_accept_drop(
+                session.peer_static(),
+                "accepted-connection routing is saturated",
+            );
+            drop(stream);
+            return Box::pin(std::future::ready(Ok(())));
+        };
         // Keep the fence, durable checks and queue publication together. Moving
         // only the reads would let membership closure overtake a checked accept.
         let router = self.clone();
         crate::blocking::start_blocking("accepted socket routing", move || {
+            let _permit = permit;
             router.route_checked(stream, session)
         })
+    }
+
+    /// Log a closed authenticated connection, at most once per peer per
+    /// interval; the drops in between are counted on the next line.
+    fn log_accept_drop(&self, peer_static: PublicKey, reason: &str) {
+        let decision = {
+            let mut states = self
+                .inner
+                .inbound_accept_drop_logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            accept_drop_log_decision(&mut states, peer_static, tokio::time::Instant::now())
+        };
+        if let Some(suppressed) = decision {
+            let earlier = if suppressed == 0 {
+                String::new()
+            } else {
+                format!("; {suppressed} earlier drop(s) for this peer were not logged")
+            };
+            tracing::warn!(target: "runtime",
+                "closed an authenticated connection from peer {}: {reason}{earlier}",
+                peer_static.fingerprint()
+            );
+        }
     }
 
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
@@ -777,29 +816,7 @@ impl AcceptRouter {
                         mpsc::error::TrySendError::Full(_) => "its accept queue was full",
                         mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
                     };
-                    let decision = {
-                        let mut states = self
-                            .inner
-                            .inbound_accept_drop_logs
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        accept_drop_log_decision(
-                            &mut states,
-                            peer_static,
-                            tokio::time::Instant::now(),
-                        )
-                    };
-                    if let Some(suppressed) = decision {
-                        let earlier = if suppressed == 0 {
-                            String::new()
-                        } else {
-                            format!("; {suppressed} earlier drop(s) for this peer were not logged")
-                        };
-                        tracing::warn!(target: "runtime",
-                            "closed an authenticated connection from peer {}: {reason}{earlier}",
-                            peer_static.fingerprint()
-                        );
-                    }
+                    self.log_accept_drop(peer_static, reason);
                 }
             }
         }

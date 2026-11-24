@@ -221,6 +221,105 @@
         tokio::join!(accept, dial);
         timeout(wait, rx.recv()).await.is_ok()
     }
+    /// Authenticate one REAL connection from `peer_key` and hand it to the
+    /// router. Returns the routing job and the dialing side's socket, which
+    /// reads end-of-file once the router has dropped the connection.
+    #[cfg(test)]
+    async fn start_accept_route(
+        router: &AcceptRouter,
+        peer_key: &DeviceKeypair,
+    ) -> (crate::blocking::BlockingTask<()>, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener_key = DeviceKeypair::generate().unwrap();
+        let listener_public = listener_key.public();
+        let pins = [peer_key.public()];
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let session = respond(&mut stream, std::sync::Arc::new(listener_key.clone()), &pins)
+                .await
+                .unwrap();
+            router.route_task(stream, session)
+        };
+        let dial = async {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            initiate(&mut stream, std::sync::Arc::new(peer_key.clone()), listener_public)
+                .await
+                .unwrap();
+            stream
+        };
+        tokio::join!(accept, dial)
+    }
+    /// Routing an authenticated socket runs blocking store checks. While they
+    /// stall, further sockets must not each start another job and stay open:
+    /// past the routing bound a socket is closed at once, and when routing
+    /// resumes every slot is released.
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_accept_routing_closes_sockets_past_its_bound() {
+        use tokio::io::AsyncReadExt;
+        let key = DeviceKeypair::generate().unwrap();
+        let (root, store) = store_with_reenrolled_peer("accept-routing-bound", key.public());
+        store
+            .roster_commit(key.public(), RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        let membership = LocalMembershipAuthority::new();
+        let router = AcceptRouter::new_with_roster(
+            store,
+            RosterAuthority::new(),
+            Some(Arc::clone(&membership)),
+        );
+        let (tx, mut rx) = mpsc::channel(ACCEPT_ROUTING_LIMIT + 1);
+        router.register(key.public(), tx);
+        // Every routing job takes the membership admission barrier first, so
+        // holding it stalls routing the way a slow store would.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let membership = Arc::clone(&membership);
+            move || {
+                let _barrier = membership.admission_barrier();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            }
+        });
+        held_rx.recv().unwrap();
+
+        let mut stalled = Vec::new();
+        for _ in 0..ACCEPT_ROUTING_LIMIT {
+            stalled.push(start_accept_route(&router, &key).await);
+        }
+        let (excess, mut excess_remote) = start_accept_route(&router, &key).await;
+        let mut byte = [0_u8; 1];
+        let read = timeout(Duration::from_secs(30), excess_remote.read(&mut byte))
+            .await
+            .expect("a socket past the routing bound stayed open while routing stalled");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "the excess socket must be closed, got {read:?}"
+        );
+        excess.await.unwrap();
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let mut remotes = Vec::new();
+        for (task, remote) in stalled {
+            task.await.unwrap();
+            remotes.push(remote);
+        }
+        for _ in 0..ACCEPT_ROUTING_LIMIT {
+            rx.try_recv()
+                .expect("every stalled socket within the bound is routed once routing resumes");
+        }
+        assert_eq!(
+            router.inner.routing_permits.available_permits(),
+            ACCEPT_ROUTING_LIMIT,
+            "finished routing jobs must release their slots"
+        );
+        drop(remotes);
+        drop(router);
+        std::fs::remove_dir_all(root).ok();
+    }
     /// A store in which `peer` was tombstoned and then re-enrolled past that
     /// tombstone, so its tombstone lookup reads cleanly and admits it.
     #[cfg(test)]
