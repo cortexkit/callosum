@@ -766,6 +766,37 @@ async fn catalog_hub_watch_stays_idle_until_five_minute_backstop() {
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
+async fn catalog_hub_watch_retries_a_failed_read_before_the_backstop() {
+    let (root, shared, mut daemon) = catalog_watch_test_shared(
+        "catalog-watch-read-retry",
+        vec![
+            ScriptedCatalogResult::Catalog(local_catalog(1)),
+            ScriptedCatalogResult::Transient("daemon busy".to_string()),
+            ScriptedCatalogResult::Catalog(local_catalog(2)),
+        ],
+    )
+    .await;
+    let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+    let corr = next_catalog_watch(&mut daemon).await;
+    push_catalog_generation(&daemon, corr, 2);
+    wait_for_catalog_condition(|| shared.catalog.poll_count() == 2).await;
+    // The watch reports generation 2 only once, so only a retry of the failed
+    // read can publish it before the five-minute backstop. The first retry is
+    // jittered between 0.8 and 1.2 seconds.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    wait_for_catalog_condition(
+        || matches!(&*shared.catalog_tx.borrow(), Some(Ok(catalog)) if catalog.generation == 2),
+    )
+    .await;
+    assert_eq!(shared.catalog.poll_count(), 3);
+    shared.shutdown.cancel();
+    hub.await.unwrap();
+    drop((shared, daemon));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
 async fn catalog_hub_watch_refusal_keeps_keepalive_cadence() {
     let (root, shared, mut daemon) = catalog_watch_test_shared(
         "catalog-watch-refused",

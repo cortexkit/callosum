@@ -85,6 +85,12 @@ mod relay_manager_progress {
     }
 
     async fn connect_peer(fixture: &ActiveFixture) -> WirePeer {
+        connect_peer_with_attempt(fixture, None).await
+    }
+
+    /// Connect as the peer, offering `attempt` as the connection attempt id
+    /// that duplicate-session arbitration compares.
+    async fn connect_peer_with_attempt(fixture: &ActiveFixture, attempt: Option<&str>) -> WirePeer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let remote = async {
@@ -97,7 +103,8 @@ mod relay_manager_progress {
             )
             .await
             .unwrap();
-            let ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+            let mut ours = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+            ours.connection_attempt_id = attempt.map(str::to_string);
             let negotiated = timeout(HANG_GUARD, exchange_hello(&mut stream, &mut noise, &ours))
                 .await
                 .expect("accepted TCP hello waited for the pending relay dial")
@@ -373,6 +380,66 @@ mod relay_manager_progress {
             .send(PeerControl::RelayGrant(Box::new(ticket)))
             .await
             .unwrap();
+    }
+
+    /// Read frames until a bye arrives and return its code, or `None` when the
+    /// transport ends without one.
+    async fn next_bye(wire: &mut WirePeer) -> Option<String> {
+        timeout(HANG_GUARD, async {
+            loop {
+                if let Some(frame) = wire.pending.pop_front() {
+                    if let FedHeader::Bye { code, .. } = frame.header {
+                        return Some(code);
+                    }
+                    continue;
+                }
+                let mut plain = Vec::new();
+                wire.records
+                    .recv_chunk(&mut wire.noise, &mut wire.stream, &mut plain)
+                    .await
+                    .ok()?;
+                wire.pending.extend(wire.assembler.feed(&plain).ok()?);
+            }
+        })
+        .await
+        .expect("the session neither sent a bye nor closed")
+    }
+
+    /// A session that loses duplicate arbitration is closed gracefully: its
+    /// peer must read the duplicate-session bye, not a bare transport close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn incumbent_losing_duplicate_arbitration_receives_its_bye() {
+        let (fixture, manager) = idle_fixture();
+        let task = tokio::spawn(manager.run());
+        let mut incumbent =
+            connect_peer_with_attempt(&fixture, Some("0000000000000000000000000000000b")).await;
+        assert!(
+            matches!(incumbent.frame().await.header, FedHeader::Catalog { .. }),
+            "catalog proves the incumbent was activated"
+        );
+        // The lower attempt id wins, so the incumbent is the loser.
+        let _challenger =
+            connect_peer_with_attempt(&fixture, Some("0000000000000000000000000000000a")).await;
+        assert_eq!(
+            next_bye(&mut incumbent).await.as_deref(),
+            Some(DUPLICATE_SESSION_BYE),
+            "the replaced incumbent must be told why it was closed"
+        );
+        finish(fixture, task).await;
+    }
+
+    /// Local shutdown is a graceful close: the active peer must read the
+    /// shutdown bye before the transport ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_delivers_its_bye_to_the_active_peer() {
+        let (fixture, mut wire, task) = active_fixture().await;
+        fixture.shared.shutdown.cancel();
+        assert_eq!(
+            next_bye(&mut wire).await.as_deref(),
+            Some(SHUTDOWN_BYE),
+            "shutdown must reach the peer as its bye"
+        );
+        finish(fixture, task).await;
     }
 
     async fn finish(fixture: ActiveFixture, task: tokio::task::JoinHandle<()>) {

@@ -264,6 +264,7 @@ impl AcceptRouter {
                 tombstone_retries: StdMutex::new(HashMap::new()),
                 roster_retries: StdMutex::new(HashMap::new()),
                 grace_retries: StdMutex::new(HashMap::new()),
+                routing_permits: Arc::new(tokio::sync::Semaphore::new(ACCEPT_ROUTING_LIMIT)),
                 #[cfg(test)]
                 grace_retry_spawns: AtomicU64::new(0),
                 #[cfg(test)]
@@ -679,12 +680,50 @@ impl AcceptRouter {
         stream: TcpStream,
         session: NoiseSession,
     ) -> crate::blocking::BlockingTask<()> {
+        // Each routing job holds the socket until its durable checks finish. If
+        // those stall, sockets that keep authenticating would each start one
+        // more job and stay open, so the jobs in flight are bounded and a
+        // socket past the bound is closed here without starting any work. The
+        // permit moves into the job and is released only when the job ends.
+        let Ok(permit) = Arc::clone(&self.inner.routing_permits).try_acquire_owned() else {
+            self.log_accept_drop(
+                session.peer_static(),
+                "accepted-connection routing is saturated",
+            );
+            drop(stream);
+            return Box::pin(std::future::ready(Ok(())));
+        };
         // Keep the fence, durable checks and queue publication together. Moving
         // only the reads would let membership closure overtake a checked accept.
         let router = self.clone();
         crate::blocking::start_blocking("accepted socket routing", move || {
+            let _permit = permit;
             router.route_checked(stream, session)
         })
+    }
+
+    /// Log a closed authenticated connection, at most once per peer per
+    /// interval; the drops in between are counted on the next line.
+    fn log_accept_drop(&self, peer_static: PublicKey, reason: &str) {
+        let decision = {
+            let mut states = self
+                .inner
+                .inbound_accept_drop_logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            accept_drop_log_decision(&mut states, peer_static, tokio::time::Instant::now())
+        };
+        if let Some(suppressed) = decision {
+            let earlier = if suppressed == 0 {
+                String::new()
+            } else {
+                format!("; {suppressed} earlier drop(s) for this peer were not logged")
+            };
+            tracing::warn!(target: "runtime",
+                "closed an authenticated connection from peer {}: {reason}{earlier}",
+                peer_static.fingerprint()
+            );
+        }
     }
 
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
@@ -777,29 +816,7 @@ impl AcceptRouter {
                         mpsc::error::TrySendError::Full(_) => "its accept queue was full",
                         mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
                     };
-                    let decision = {
-                        let mut states = self
-                            .inner
-                            .inbound_accept_drop_logs
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        accept_drop_log_decision(
-                            &mut states,
-                            peer_static,
-                            tokio::time::Instant::now(),
-                        )
-                    };
-                    if let Some(suppressed) = decision {
-                        let earlier = if suppressed == 0 {
-                            String::new()
-                        } else {
-                            format!("; {suppressed} earlier drop(s) for this peer were not logged")
-                        };
-                        tracing::warn!(target: "runtime",
-                            "closed an authenticated connection from peer {}: {reason}{earlier}",
-                            peer_static.fingerprint()
-                        );
-                    }
+                    self.log_accept_drop(peer_static, reason);
                 }
             }
         }
@@ -2591,18 +2608,20 @@ impl RendezvousRuntime {
         let Ok((persisted, withdrawals, lifecycle)) = publication else {
             return false;
         };
-        // Deliver withdrawals after releasing the lifecycle lock: each send waits
-        // for room in that peer's control queue, and holding the lock would stall
-        // profile reloads and registry rows for every peer behind one slow peer.
-        // Withdrawn discovered entries are already marked `withdrawing`, so a
-        // re-added row for the same key still waits for the old runtime to retire.
+        // Deliver withdrawals after releasing the lifecycle lock, and never wait
+        // for room in a peer's control queue: the rendezvous control session
+        // awaits this inline, so one busy peer would stall control traffic for
+        // every peer. A full queue gets the withdrawal from a spawned send, so
+        // the peer still sees it. Withdrawn discovered entries are already
+        // marked `withdrawing`, so a re-added row for the same key still waits
+        // for the old runtime to retire.
         drop(lifecycle);
         for (pubkey, control) in withdrawals {
             tracing::info!(target: "runtime",
                 "withdrawing rendezvous state for peer {} absent from authoritative snapshot",
                 pubkey.fingerprint()
             );
-            control.send(PeerControl::SnapshotWithdrawn).await;
+            control.send_terminal(PeerControl::SnapshotWithdrawn);
         }
         persisted
     }
@@ -2681,9 +2700,31 @@ impl RendezvousRuntime {
             })
             .await
             .unwrap_or(fallback);
-            control
-                .send(PeerControl::RelayGrant(Box::new(ticket)))
-                .await;
+            // Never wait for queue room: the rendezvous control session awaits
+            // this inline, so a peer whose manager is busy (a roster drain can
+            // take minutes) would stall control traffic for every peer. The
+            // grant is dropped and its attempt recorded as failed; the remote
+            // side asks for a new grant if it still needs the pipe.
+            match control
+                .tx
+                .try_send(PeerControl::RelayGrant(Box::new(ticket)))
+            {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(command)) => {
+                    tracing::warn!(target: "runtime",
+                        "dropped a relay grant for peer {}: its control queue is full",
+                        pubkey.fingerprint()
+                    );
+                    if let PeerControl::RelayGrant(ticket) = command {
+                        ConnectionManager::record_relay_cancelled(
+                            &self.shared.store,
+                            &ticket,
+                            "peer control queue full",
+                        )
+                        .await;
+                    }
+                }
+            }
         } else {
             let hub = self.router.remote_pairing();
             if hub.redeem(&ticket, pubkey).await {

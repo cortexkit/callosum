@@ -1,5 +1,23 @@
 use super::*;
 
+/// Why a peer's catalog snapshot was not applied.
+#[derive(Debug)]
+pub(super) enum CatalogAcceptError {
+    /// The snapshot itself is unusable: the peer broke the protocol.
+    Peer(String),
+    /// The snapshot was valid but this computer could not record it, for
+    /// example because the store failed. The peer did nothing wrong.
+    Local(String),
+}
+
+impl std::fmt::Display for CatalogAcceptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Peer(message) | Self::Local(message) => f.write_str(message),
+        }
+    }
+}
+
 #[cfg(test)]
 impl ActivationRecovery {
     pub(super) fn is_synchronous(self) -> bool {
@@ -824,6 +842,7 @@ impl PeerLink {
     ) -> Result<(), String> {
         self.accept_catalog(session_generation, generation, body, false)
             .await
+            .map_err(|error| error.to_string())
     }
 
     pub(super) async fn process_catalog_with_credit(
@@ -833,9 +852,11 @@ impl PeerLink {
         body: &[u8],
         credit: CatalogCredit,
         peer_deferred_v1: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CatalogAcceptError> {
         if !credit.is_held() {
-            return Err("catalog body credit missing before translation".to_string());
+            return Err(CatalogAcceptError::Peer(
+                "catalog body credit missing before translation".to_string(),
+            ));
         }
         let result = self
             .accept_catalog(session_generation, generation, body, peer_deferred_v1)
@@ -850,7 +871,7 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
         peer_deferred_v1: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CatalogAcceptError> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
         let subscriptions = self
@@ -883,24 +904,40 @@ impl PeerLink {
                         link.teardown_providers().await;
                     });
                 }
-                return Err(error.to_string());
+                return Err(CatalogAcceptError::Peer(error.to_string()));
             }
         };
         if self.admission.catalog_session_current(session_generation) {
+            let peer_incarnation = self
+                .admission
+                .lock_state()
+                .session
+                .as_ref()
+                .filter(|session| session.generation == session_generation)
+                .map(|session| session.facts.peer_incarnation.clone());
+            // Generations are ordered per peer incarnation, not per session: a
+            // warm reconnect from the same incarnation that sends an older
+            // generation is stale and must not replace the stored snapshot. A
+            // different incarnation starts a new baseline.
             if latest.as_ref().is_some_and(|accepted| {
-                accepted.session_generation == session_generation
-                    && accepted.generation >= generation
+                accepted.generation >= generation
+                    && (accepted.session_generation == session_generation
+                        || (peer_incarnation.is_some()
+                            && accepted.peer_incarnation == peer_incarnation))
             }) {
                 return Ok(());
             }
             let accepted = AcceptedPeerCatalog {
                 session_generation,
+                peer_incarnation,
                 generation,
                 body: body.to_vec(),
                 peer_deferred_v1,
             };
             if self.admission.is_computer() {
-                self.persist_catalog(&accepted, version).await?;
+                self.persist_catalog(&accepted, version)
+                    .await
+                    .map_err(CatalogAcceptError::Local)?;
             }
             // Classification can arrive after the catalog. Retain one accepted
             // body so that promotion to computer can persist it without a replay.
@@ -1275,6 +1312,17 @@ impl PeerLink {
     }
 
     pub(super) async fn complete_rotation(&self) {
+        self.settle_lost_pure_calls().await;
+        self.pending_status.lock().await.clear();
+    }
+
+    /// Answer every pure call already queued on the current session as sent
+    /// and lost. A pure call is not recovered from the ledger, so only the
+    /// session that carried it can deliver its terminal; once that session is
+    /// gone the caller must hear now, with the call's effect named, instead of
+    /// waiting out its deadline. Calls never queued on this session and
+    /// mutating calls, which recovery settles, stay for the successor.
+    pub(super) async fn settle_lost_pure_calls(&self) {
         let generation = self.session.draining_generation();
         let mut pending = self.outbound.lock().await;
         let retiring: Vec<_> = pending
@@ -1296,7 +1344,6 @@ impl PeerLink {
                         )));
             }
         }
-        self.pending_status.lock().await.clear();
     }
 
     pub(super) async fn teardown_reachable_close(&self) {

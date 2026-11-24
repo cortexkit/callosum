@@ -110,36 +110,26 @@ async fn registry_row_wake_does_not_wait_for_a_full_control_queue() {
     finish(root, shared);
 }
 
-/// A snapshot withdrawal still waits for queue room, because the peer must see
-/// it, but it must not hold the peer-lifecycle lock while it waits: profile
-/// reloads and registry rows for every other peer take that lock.
+/// A snapshot withdrawal must reach the peer, but must not wait for room in
+/// its control queue: the rendezvous control session awaits the snapshot
+/// inline, so one busy peer would stall control traffic for every peer. It
+/// must not hold the peer-lifecycle lock either: profile reloads and registry
+/// rows for every other peer take that lock.
 #[tokio::test]
-async fn snapshot_withdrawal_waits_for_queue_room_without_the_lifecycle_lock() {
+async fn snapshot_withdrawal_is_delivered_without_waiting_for_queue_room() {
     let (root, shared, registry) = test_registry("snapshot-withdraw-full-queue");
     let (key, mut runtime) = idle_peer(&registry, PeerOrigin::RendezvousDiscovered);
     fill_control_queue(&registry, key);
 
-    let snapshot = tokio::spawn({
-        let registry = registry.clone();
-        async move { registry.apply_registry_snapshot(&[], 1).await }
-    });
-    // The entry is marked withdrawing once the snapshot has committed; from
-    // then on the snapshot is parked on the full queue until a control is read.
-    let released = timeout(Duration::from_secs(30), async {
-        loop {
-            let withdrawing = registry.peers.lock().unwrap()[&key].withdrawing;
-            if withdrawing && registry.peer_lifecycle.try_lock().is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-    assert!(
-        released.is_ok(),
-        "snapshot held the peer-lifecycle lock while waiting to deliver a withdrawal"
-    );
-    assert!(!snapshot.is_finished());
+    let applied = timeout(
+        Duration::from_secs(30),
+        registry.apply_registry_snapshot(&[], 1),
+    )
+    .await
+    .expect("a snapshot withdrawal waited for room in a full peer control queue");
+    assert!(applied);
+    assert!(registry.peers.lock().unwrap()[&key].withdrawing);
+    assert!(registry.peer_lifecycle.try_lock().is_ok());
 
     timeout(Duration::from_secs(30), async {
         while let Some(command) = runtime.control_rx.recv().await {
@@ -151,7 +141,32 @@ async fn snapshot_withdrawal_waits_for_queue_room_without_the_lifecycle_lock() {
     })
     .await
     .expect("withdrawal was not delivered once the queue had room");
-    assert!(snapshot.await.unwrap());
+
+    drop((runtime, registry));
+    finish(root, shared);
+}
+
+/// A relay grant for a peer whose control queue is full must not wait for
+/// room either. The grant is dropped and its attempt recorded as failed, so
+/// the diagnostics show why no pipe was redeemed.
+#[tokio::test]
+async fn relay_grant_does_not_wait_for_a_full_control_queue() {
+    let (root, shared, registry) = test_registry("relay-grant-full-queue");
+    let (key, runtime) = idle_peer(&registry, PeerOrigin::StaticProfile);
+    fill_control_queue(&registry, key);
+
+    timeout(
+        Duration::from_secs(30),
+        registry.apply_relay_grant(dormant_relay_ticket(key)),
+    )
+    .await
+    .expect("a relay grant waited for room in a full peer control queue");
+    let attempts = shared.store.rdv_relay_attempts().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].failure_class.as_deref(),
+        Some("peer control queue full")
+    );
 
     drop((runtime, registry));
     finish(root, shared);

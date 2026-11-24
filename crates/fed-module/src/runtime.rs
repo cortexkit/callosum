@@ -825,6 +825,13 @@ struct InboundAcceptDropLogState {
 /// connections; the drops in between are counted and reported on the next line.
 const ACCEPT_DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Authenticated sockets whose routing (durable tombstone and roster checks,
+/// then the handoff to the peer runtime) may be in flight at once. The
+/// listener bounds only connections that have not authenticated yet; this
+/// bounds the ones past that point, so a stalled store cannot let open sockets
+/// and queued blocking jobs pile up without limit.
+const ACCEPT_ROUTING_LIMIT: usize = 64;
+
 struct AcceptRouterInner {
     /// This computer's computer pairing windows (fed-wire §3.8). The
     /// listener tries its responder order, relay grants for its window's key
@@ -842,6 +849,8 @@ struct AcceptRouterInner {
     /// foreground transitions that must run after that owner releases the key.
     roster_retries: StdMutex<HashMap<PublicKey, VecDeque<RosterRetryRequest>>>,
     grace_retries: StdMutex<HashMap<PublicKey, GraceRetryState>>,
+    /// One permit per routing job in flight; see [`ACCEPT_ROUTING_LIMIT`].
+    routing_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     grace_retry_spawns: AtomicU64,
     #[cfg(test)]
@@ -967,6 +976,17 @@ enum DialAttempt {
     Retry,
     Backoff,
     Shutdown,
+}
+
+#[cfg(test)]
+impl DialAttempt {
+    /// The connection this attempt produced, if any.
+    fn connected(self) -> Option<RawConnection> {
+        match self {
+            DialAttempt::Connected(raw) => Some(*raw),
+            _ => None,
+        }
+    }
 }
 
 /// What the connection manager's `run` loop learns before each turn.
@@ -1609,6 +1629,10 @@ thread_local! {
 
 struct AcceptedPeerCatalog {
     session_generation: u64,
+    /// The incarnation of the peer that sent this snapshot, when known. Catalog
+    /// generations are ordered per incarnation, so a later session from the
+    /// same incarnation must not replace this snapshot with an older one.
+    peer_incarnation: Option<String>,
     generation: u64,
     body: Vec<u8>,
     peer_deferred_v1: bool,
@@ -1698,6 +1722,10 @@ struct ConnectionManager {
     /// an assertion captured over a fixed hash.
     #[cfg(test)]
     test_handshake_hash: Option<[u8; 32]>,
+    /// Makes the next dormant promotion find its grace deadline elapsed just
+    /// after activation succeeds, the narrow window a test cannot hit by timing.
+    #[cfg(test)]
+    dormant_deadline_elapses_after_activation: bool,
 }
 
 // The listener bounds unauthenticated Noise handshakes, not authenticated

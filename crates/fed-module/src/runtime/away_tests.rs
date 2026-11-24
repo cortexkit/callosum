@@ -1184,3 +1184,120 @@ async fn away_check_for_a_present_peer_does_not_take_the_health_lock() {
     );
     harness.cleanup();
 }
+
+/// A computer's valid catalog that this computer fails to record is a local
+/// fault, not the peer's: the session must stay up instead of answering with
+/// a protocol-violation bye, and a later snapshot is accepted normally.
+#[tokio::test]
+async fn away_catalog_store_failure_keeps_the_session_without_blaming_the_peer() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let (session, events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let session_task = tokio::spawn(session.run(events));
+    let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    // Fail only the first snapshot's write, so the second shows whether the
+    // session is still accepting snapshots.
+    conn.execute_batch(
+        "CREATE TRIGGER fail_catalog_insert BEFORE INSERT ON peer_catalogs
+             WHEN CAST(NEW.catalog AS TEXT) LIKE '%unrecorded%'
+             BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;
+         CREATE TRIGGER fail_catalog_update BEFORE UPDATE ON peer_catalogs
+             WHEN CAST(NEW.catalog AS TEXT) LIKE '%unrecorded%'
+             BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;",
+    )
+    .unwrap();
+    drop(conn);
+    harness
+        .send_catalog(
+            1,
+            provider_catalog_body(vec![provider_catalog_module(
+                "unrecorded".into(),
+                serde_json::json!({"type":"object"}),
+            )]),
+        )
+        .await;
+    // The session handles frames in order, so once the next snapshot is
+    // stored the failed one has been handled.
+    let recorded = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    harness.send_catalog(2, recorded.clone()).await;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let stored = harness
+                .store
+                .peer_catalog(harness.peer_public)
+                .unwrap()
+                .map(|saved| saved.0);
+            if stored.as_ref() == Some(&recorded) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the session stopped accepting snapshots after a local store failure");
+    assert!(
+        !session_task.is_finished(),
+        "a local store failure must not close the session"
+    );
+    session_task.abort();
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+/// Catalog generations are ordered per peer incarnation. A warm reconnect
+/// from the same incarnation that sends an older generation must not replace
+/// the stored snapshot, or a restart would restore the older surface; a new
+/// incarnation starts a new baseline and any generation is accepted.
+#[tokio::test]
+async fn away_catalog_stale_generation_after_warm_reconnect_keeps_the_stored_catalog() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let stored = |harness: &Harness| {
+        harness
+            .store
+            .peer_catalog(harness.peer_public)
+            .unwrap()
+            .map(|saved| saved.0)
+    };
+    let newer = provider_catalog_body(vec![provider_catalog_module(
+        "newer".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let older = provider_catalog_body(vec![provider_catalog_module(
+        "older".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let first = harness.admission.session_generation().unwrap();
+    link.process_catalog(first, 100, &newer).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(stored(&harness), Some(newer.clone()));
+
+    // A new session from the same incarnation sends an older generation.
+    let (second, _, _) = harness
+        .admission
+        .bind_session(harness.handle.clone(), &harness.negotiated, false)
+        .unwrap();
+    link.process_catalog(second, 99, &older).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(
+        stored(&harness),
+        Some(newer.clone()),
+        "a stale generation from the same incarnation replaced the stored catalog"
+    );
+
+    // A recreated peer store is a new incarnation and a new baseline.
+    let mut recreated = harness.negotiated.clone();
+    recreated.peer_incarnation = "0b9f3f5e-7c1a-4f4e-9d61-2f0c3a8e5b11".into();
+    let (third, _, _) = harness
+        .admission
+        .bind_session(harness.handle.clone(), &recreated, false)
+        .unwrap();
+    link.process_catalog(third, 1, &older).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(stored(&harness), Some(older));
+    link.teardown_providers().await;
+    harness.cleanup();
+}

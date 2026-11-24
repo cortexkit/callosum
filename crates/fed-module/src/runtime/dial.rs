@@ -504,7 +504,7 @@ impl ConnectionManager {
         self.relay_pipes.insert(task.id(), pipe);
     }
 
-    async fn record_relay_cancelled(
+    pub(super) async fn record_relay_cancelled(
         store: &Arc<FedStore>,
         ticket: &RelayGrantTicket,
         reason: &str,
@@ -601,6 +601,8 @@ impl ConnectionManager {
             dormant_dial_attempts: StdMutex::new(None),
             #[cfg(test)]
             test_handshake_hash: None,
+            #[cfg(test)]
+            dormant_deadline_elapses_after_activation: false,
         }
     }
 
@@ -828,12 +830,15 @@ impl ConnectionManager {
                     }
                     DialAttempt::Connected(raw) => *raw,
                     DialAttempt::Retry | DialAttempt::Shutdown => continue,
-                    DialAttempt::Backoff => {
-                        let Some(raw) = self.sleep_after_failed_dial().await else {
+                    DialAttempt::Backoff => match self.sleep_after_failed_dial().await {
+                        DialAttempt::Connected(raw) => *raw,
+                        DialAttempt::Prepared(prepared) => {
+                            self.admit_prepared(&mut active, &mut dormant, *prepared)
+                                .await;
                             continue;
-                        };
-                        raw
-                    }
+                        }
+                        _ => continue,
+                    },
                 };
                 self.start_preparation(raw);
                 continue;
@@ -923,19 +928,16 @@ impl ConnectionManager {
                     ));
                 }
                 ActiveEvent::AcceptedClosed => {
+                    const REASON: &str = "accepted connection channel closed";
                     self.cancel_preparations().await;
-                    self.link
-                        .admission
-                        .close("accepted connection channel closed");
                     if let Some(active_session) = self.take_active_session(&mut active) {
                         let carrier = active_session.carrier;
-                        let _ = active_session.handle.bye(SHUTDOWN_BYE).await;
-                        let reason = active_session.task.await.unwrap_or_else(|error| {
-                            CloseReason::Transport {
-                                what: format!("session task failed: {error}"),
-                            }
-                        });
+                        let reason = self
+                            .close_gracefully(active_session, SHUTDOWN_BYE, REASON)
+                            .await;
                         self.after_session_close(&reason, carrier).await;
+                    } else {
+                        self.link.admission.close(REASON);
                     }
                 }
                 ActiveEvent::Control(command) => {
@@ -1372,10 +1374,19 @@ impl ConnectionManager {
                         Some(dormant.deadline),
                     )
                     .await;
-                if Instant::now() >= dormant.deadline {
+                if self.dormant_deadline_passed_after_activation(dormant.deadline) {
                     if let Some(active) = active {
-                        active.task.abort();
-                        let _ = active.task.await;
+                        // The session is already installed and serving. Close
+                        // it as a failed activation is closed, so the peer is
+                        // told why and the session's own teardown stops its
+                        // driver; aborting the task would skip both.
+                        self.finish_failed_activation(
+                            active.task,
+                            &active.handle,
+                            "fed_recovery_incomplete",
+                            "dormant reconnect grace elapsed",
+                        )
+                        .await;
                     }
                     self.partition_dormant("dormant reconnect grace elapsed")
                         .await;
@@ -1402,10 +1413,19 @@ impl ConnectionManager {
                         Some(dormant.deadline),
                     )
                     .await;
-                if Instant::now() >= dormant.deadline {
+                if self.dormant_deadline_passed_after_activation(dormant.deadline) {
                     if let Some(active) = active {
-                        active.task.abort();
-                        let _ = active.task.await;
+                        // The session is already installed and serving. Close
+                        // it as a failed activation is closed, so the peer is
+                        // told why and the session's own teardown stops its
+                        // driver; aborting the task would skip both.
+                        self.finish_failed_activation(
+                            active.task,
+                            &active.handle,
+                            "fed_recovery_incomplete",
+                            "dormant reconnect grace elapsed",
+                        )
+                        .await;
                     }
                     self.partition_dormant("dormant reconnect grace elapsed")
                         .await;
@@ -1421,6 +1441,15 @@ impl ConnectionManager {
                 unreachable!("dormant reconnects always use synchronous recovery")
             }
         }
+    }
+
+    /// Whether the grace deadline passed while the successor was activated.
+    fn dormant_deadline_passed_after_activation(&mut self, deadline: Instant) -> bool {
+        #[cfg(test)]
+        if std::mem::take(&mut self.dormant_deadline_elapses_after_activation) {
+            return true;
+        }
+        Instant::now() >= deadline
     }
 
     pub(super) async fn apply_control_to_dormant(
@@ -1496,10 +1525,24 @@ impl ConnectionManager {
             loop {
                 tokio::select! {
                     joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
-                        if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                        let joined = joined.expect("preparation task set was nonempty");
+                        let outbound = self.outbound_preparations.contains(&match &joined {
+                            Ok((id, _)) => *id,
+                            Err(error) => error.id(),
+                        });
+                        if let Some(prepared) = self.finish_preparation(joined) {
                             return DialAttempt::Prepared(Box::new(prepared));
                         }
-                        return DialAttempt::Retry;
+                        // Our own leg reached the peer but its hello failed: that
+                        // is a failed dial, and the next one waits out the
+                        // backoff, or a peer that refuses every hello would be
+                        // redialled in a tight loop. A failed inbound hello says
+                        // nothing about our dialling, so it only re-plans.
+                        return if outbound {
+                            DialAttempt::Backoff
+                        } else {
+                            DialAttempt::Retry
+                        };
                     }
                     joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                         if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
@@ -1996,6 +2039,23 @@ impl ConnectionManager {
             }
         }
         let Some(active_session) = active.as_ref() else {
+            if let Some((SessionCloseClass::Dormant, negotiated)) = retired_retained {
+                // The incumbent's close made the peer dormant. Enter dormancy
+                // before activating the successor so its grace deadline bounds
+                // the promotion, exactly as when the close is observed first;
+                // activating it as an ordinary session would let recovery run
+                // past the deadline and start a fresh grace window on failure.
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                let state = self.enter_dormant(negotiated);
+                match self.promote_dormant(state, prepared).await {
+                    DormantTransition::Promoted(session) => {
+                        self.install_active_session(active, session);
+                    }
+                    DormantTransition::Remain(state) => *dormant = Some(state),
+                    DormantTransition::Cleared | DormantTransition::Shutdown => {}
+                }
+                return;
+            }
             if let Some(session) = self.activate_prepared(prepared).await {
                 self.install_active_session(active, session);
             } else if let Some((class, negotiated)) = retired_retained {
@@ -2032,17 +2092,11 @@ impl ConnectionManager {
                 let active_session = self
                     .take_active_session(active)
                     .expect("replacement winner requires an active session");
-                self.link
-                    .admission
-                    .close("active session lost duplicate arbitration");
-                let _ = active_session.handle.bye(DUPLICATE_SESSION_BYE).await;
+                const REASON: &str = "active session lost duplicate arbitration";
                 let carrier = active_session.carrier;
-                let reason = active_session
-                    .task
-                    .await
-                    .unwrap_or_else(|e| CloseReason::Transport {
-                        what: format!("session task failed: {e}"),
-                    });
+                let reason = self
+                    .close_gracefully(active_session, DUPLICATE_SESSION_BYE, REASON)
+                    .await;
                 self.after_session_close(&reason, carrier).await;
                 if let Some(session) = self.activate_prepared(prepared).await {
                     self.install_active_session(active, session);
@@ -2590,7 +2644,7 @@ impl ConnectionManager {
                     .teardown_reachable_close_inner(retain_catalog, mode)
                     .await;
             }
-            SessionCloseClass::Dormant => {}
+            SessionCloseClass::Dormant => self.link.settle_lost_pure_calls().await,
             SessionCloseClass::Rotation => {
                 if self.link.admission.is_computer() {
                     self.runtime
@@ -2897,40 +2951,80 @@ impl ConnectionManager {
         mut active: Option<ActivePeerSession>,
         dormant: Option<DormantPeerState>,
     ) {
+        const REASON: &str = "peer runtime shutting down";
         self.link.share_slot.close(SHUTDOWN_BYE);
         self.cancel_pending_connections().await;
-        self.link.admission.close("peer runtime shutting down");
+        if active.is_none() {
+            self.link.admission.close(REASON);
+        } else {
+            self.link.admission.close_session_admission(REASON);
+        }
         if dormant.is_some() {
             self.link.teardown_reachable_close().await;
         }
         if let Some(active) = self.take_active_session(&mut active) {
             let carrier = active.carrier;
-            let _ = active.handle.bye(SHUTDOWN_BYE).await;
-            let reason = active
-                .task
-                .await
-                .unwrap_or_else(|e| CloseReason::Transport {
-                    what: format!("session task failed: {e}"),
-                });
+            let reason = self.close_gracefully(active, SHUTDOWN_BYE, REASON).await;
             self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
                 .await;
         }
     }
 
-    pub(super) async fn sleep_after_failed_dial(&mut self) -> Option<RawConnection> {
+    /// Close `active` with the bye `code` and return how its session ended.
+    ///
+    /// New origin mutations and serving dispatches stop at once, but the
+    /// session handle stays writable until the session task has ended: the
+    /// driver writes the bye within its own write bound and only then closes.
+    /// Fencing first would stop the driver before it writes anything, and the
+    /// peer would see a bare transport close instead of the reason. Once the
+    /// task has ended the admission is closed in full, which fences whatever
+    /// is left. Revocations do not come through here: they fence at once.
+    pub(super) async fn close_gracefully(
+        &self,
+        active: ActivePeerSession,
+        code: &str,
+        reason: &str,
+    ) -> CloseReason {
+        self.link.admission.close_session_admission(reason);
+        let _ = active.handle.bye(code).await;
+        let closed = active
+            .task
+            .await
+            .unwrap_or_else(|e| CloseReason::Transport {
+                what: format!("session task failed: {e}"),
+            });
+        self.link.admission.close(reason);
+        closed
+    }
+
+    /// Wait out the backoff after a failed dial. Ends early with a connection
+    /// to prepare, a hello that finished meanwhile, or a command that may
+    /// change what is dialled; otherwise returns `Retry` at the deadline.
+    pub(super) async fn sleep_after_failed_dial(&mut self) -> DialAttempt {
         let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {
-                () = tokio::time::sleep_until(deadline) => return None,
+                () = tokio::time::sleep_until(deadline) => return DialAttempt::Retry,
+                // An inbound hello started before the dial failed can finish
+                // during the backoff. The peer already treats that session as
+                // established, so activate it now: the backoff can last longer
+                // than the peer waits before it drops a silent session as
+                // stale. A hello that failed leaves nothing to act on, so the
+                // wait goes on.
+                joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                    if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                        return DialAttempt::Prepared(Box::new(prepared));
+                    }
+                }
                 joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                     if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
-                        return Some(raw);
+                        return DialAttempt::Connected(Box::new(raw));
                     }
                 }
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                     if let Some((stream, noise, remote_endpoint)) = accepted {
-                        return Some(RawConnection::accepted_tcp(stream, noise, remote_endpoint));
+                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(stream, noise, remote_endpoint)));
                     }
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
@@ -2946,10 +3040,10 @@ impl ConnectionManager {
                         let mut active = None;
                         let mut dormant = None;
                         self.apply_control(command, &mut active, &mut dormant).await;
-                        if self.withdrawn || wakes_dial_plan { return None; }
+                        if self.withdrawn || wakes_dial_plan { return DialAttempt::Retry; }
                     }
                 }
-                () = self.runtime.shared.shutdown.cancelled() => return None,
+                () = self.runtime.shared.shutdown.cancelled() => return DialAttempt::Shutdown,
             }
         }
     }

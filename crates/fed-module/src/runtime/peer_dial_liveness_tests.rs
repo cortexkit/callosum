@@ -79,7 +79,7 @@ async fn failed_dial_backoff_ends_on_candidate_controls() {
         // With jitter this waits 24 to 36 seconds.
         manager.backoff = Duration::from_secs(30);
         let mut wait = tokio::spawn(async move {
-            let raw = manager.sleep_after_failed_dial().await;
+            let raw = manager.sleep_after_failed_dial().await.connected();
             (manager, raw.is_none())
         });
         assert!(
@@ -172,5 +172,97 @@ async fn shutdown_interrupts_roster_drain_wait() {
         "shutdown must not settle or cancel the admitted dispatch"
     );
 
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// An inbound hello can still be running when an outbound dial fails fast.
+/// When it finishes during the failed-dial backoff, the session must be
+/// handed to `run` at once: the peer already treats it as established, and
+/// the backoff (up to 72 seconds) can last longer than the peer waits before
+/// it drops a silent session as stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_dial_backoff_ends_when_an_inbound_hello_finishes() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("failed-dial-backoff-hello");
+    shared
+        .store
+        .roster_commit(peer_key.public(), RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let (inbound, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+    manager.start_preparation(inbound);
+    // With jitter this waits 48 to 72 seconds, past the hang guard below.
+    manager.backoff = DIAL_BACKOFF_CAP;
+    let woke = timeout(Duration::from_secs(30), manager.sleep_after_failed_dial())
+        .await
+        .expect("a finished inbound hello waited out the failed-dial backoff");
+    assert!(
+        matches!(woke, DialAttempt::Prepared(_)),
+        "the finished hello must be handed back for activation"
+    );
+    drop(woke);
+    peer_task.abort();
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// An outbound leg that completes Noise but fails its hello is a failed dial.
+/// While it runs, the dial plan is empty, so the manager parks in
+/// `next_connection`; when the hello fails, it must back off instead of
+/// redialling at once, or a peer that refuses every hello is redialled in a
+/// tight loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_outbound_hello_backs_off_before_the_next_dial() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("failed-outbound-hello");
+    shared
+        .store
+        .roster_commit(peer_key.public(), RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer_public = peer_key.public();
+    let local_key = Arc::clone(&manager.runtime.shared.keypair);
+    let local_public = local_key.public();
+    // The peer completes Noise and then closes without answering the hello.
+    let peer_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _noise = respond(&mut stream, Arc::new(peer_key), &[local_public])
+            .await
+            .unwrap();
+    });
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    let noise = initiate(&mut stream, local_key, peer_public).await.unwrap();
+    peer_task.await.unwrap();
+    manager.start_preparation(RawConnection {
+        stream: Box::new(stream),
+        noise,
+        local_attempt_id: None,
+        source: CandidateSource::StaticProfile,
+        carrier: CarrierKind::Tcp,
+        remote_endpoint: RemoteEndpoint::Unknown,
+    });
+    let attempt = timeout(
+        Duration::from_secs(30),
+        manager.next_connection(&CandidateSet::default()),
+    )
+    .await
+    .expect("the failed outbound hello did not end the dial wait");
+    assert!(
+        matches!(attempt, DialAttempt::Backoff),
+        "a failed outbound hello must be paced by the dial backoff"
+    );
+    shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
 }
