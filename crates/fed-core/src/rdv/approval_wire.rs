@@ -671,7 +671,14 @@ pub fn parse_enrollment_success(raw: &[u8]) -> Result<EnrollmentSuccess, super::
         }));
     }
     let reply: EnrollmentSuccess =
-        serde_json::from_slice(raw).map_err(|e| super::MessageError::Serde(e.to_string()))?;
+        if value.get("status").and_then(serde_json::Value::as_str) == Some("active") {
+            // Signature verification sees decoded strings, not their wire spelling.
+            serde_json::from_value(super::json::parse(raw)?)
+        } else {
+            // Pending replies allow a JSON integer for retry_after_s.
+            serde_json::from_slice(raw)
+        }
+        .map_err(|e| super::MessageError::Serde(e.to_string()))?;
     match &reply {
         EnrollmentSuccess::Active(a) => {
             parse::<bytes::Ulid>(&a.enrollment_id).map_err(super::MessageError::Validation)?;
@@ -731,6 +738,60 @@ mod tests {
         assert!(matches!(
             parse_enrollment_success(&serde_json::to_vec(&legacy).unwrap()).unwrap(),
             EnrollmentSuccess::Active(_)
+        ));
+    }
+
+    #[test]
+    fn tagged_active_rejects_nonminimal_escape_in_signed_snapshot() {
+        use crate::rdv::{
+            verify_payload_signature, AccountSigningKeyPair, JsonError, MessageError,
+        };
+
+        let v = vectors();
+        let mut active = v["active"].clone();
+        let key = AccountSigningKeyPair::from_seed("test-key", [7; 32]);
+        let enrollment = &v["pending"]["enrollment"];
+        let payload = json!({
+            "type": "registry_snapshot",
+            "server_seq": "1",
+            "devices": [{
+                "x25519_pubkey_hex": enrollment["x25519_pubkey_hex"],
+                "ed25519_pubkey_hex": enrollment["ed25519_pubkey_hex"],
+                "name": "office/desk",
+                "platform": "macos",
+                "candidates": [],
+                "last_seen_ms": "1000",
+                "online": true,
+                "reenrolled_after_tombstone": false,
+            }],
+        });
+        active["account_signing_key"] = json!(key.pin());
+        active["registry_snapshot"] = json!({
+            "type": "signed",
+            "key_id": key.key_id(),
+            "sig_hex": key.sign_value(&payload).unwrap(),
+            "payload": payload,
+        });
+        let literal = serde_json::to_string(&active).unwrap();
+        let EnrollmentSuccess::Active(parsed) =
+            parse_enrollment_success(literal.as_bytes()).unwrap()
+        else {
+            panic!("the tagged active response must parse as active");
+        };
+        let snapshot = parsed.registry_snapshot;
+        verify_payload_signature(
+            &key.pin(),
+            &snapshot.key_id,
+            &snapshot.payload,
+            &snapshot.sig_hex,
+        )
+        .unwrap();
+
+        let escaped = literal.replace("office/desk", r"office\/desk");
+        assert_ne!(escaped, literal);
+        assert!(matches!(
+            parse_enrollment_success(escaped.as_bytes()),
+            Err(MessageError::Json(JsonError::NonMinimalEscape(_)))
         ));
     }
 
