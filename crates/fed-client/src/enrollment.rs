@@ -668,7 +668,7 @@ impl EnrollmentClient {
             Err(error) => match retry_delay(&error, &mut errors) {
                 Some(next) => pending_card(pending, next.as_secs(), errors).map(Poll::Waiting),
                 None => {
-                    if matches!(error, EnrollmentError::Refusal { .. }) {
+                    if terminal_poll_refusal(&error) {
                         self.delete_pending().await?;
                     }
                     Err(error)
@@ -747,10 +747,6 @@ fn delay(errors: u32, retry: u64, jittered: u64) -> Duration {
 
 fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
     match error {
-        EnrollmentError::Transport => {
-            *errors = errors.saturating_add(1);
-            Some(delay(*errors, 0, jitter()))
-        }
         EnrollmentError::Refusal {
             status: 429 | 503,
             retry,
@@ -759,8 +755,26 @@ fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
         EnrollmentError::Refusal { code, .. } if code == "device_pending" => {
             Some(delay(0, 0, jitter()))
         }
+        EnrollmentError::Transport
+        | EnrollmentError::Refusal {
+            status: 500..=599, ..
+        } => {
+            *errors = errors.saturating_add(1);
+            Some(delay(*errors, 0, jitter()))
+        }
+        EnrollmentError::Refusal {
+            status: 409, code, ..
+        } if matches!(code.as_str(), "challenge_expired" | "challenge_spent") => {
+            *errors = errors.saturating_add(1);
+            Some(delay(*errors, 0, jitter()))
+        }
         _ => None,
     }
+}
+
+fn terminal_poll_refusal(error: &EnrollmentError) -> bool {
+    matches!(error, EnrollmentError::Refusal { status, code, .. }
+        if matches!((*status, code.as_str()), (403, "account_not_active") | (409, "enrollment_cancelled")))
 }
 
 fn validate_key(required: bool, public: Option<&str>, record: &str) -> Result<(), EnrollmentError> {

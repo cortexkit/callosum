@@ -8,7 +8,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::{
     enrollment::{
         enrollment_account, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-        PushSealProvider, StartEnrollment,
+        PendingEnrollment, PushSealProvider, StartEnrollment,
     },
     renewal::{
         CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
@@ -215,6 +215,16 @@ async fn exchange(
     bearer: &str,
     reply: impl serde::Serialize,
 ) -> (String, Value) {
+    exchange_status(listener, line, bearer, "200 OK", reply).await
+}
+
+async fn exchange_status(
+    listener: &TcpListener,
+    line: &str,
+    bearer: &str,
+    status: &str,
+    reply: impl serde::Serialize,
+) -> (String, Value) {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = BufReader::new(socket);
     let mut request = String::new();
@@ -245,7 +255,7 @@ async fn exchange(
         serde_json::from_slice(&body).unwrap()
     };
     let reply = serde_json::to_vec(&reply).unwrap();
-    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
+    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
     socket.write_all(&reply).await.unwrap();
     (headers, body)
 }
@@ -451,6 +461,90 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
                 "delete pending"
             ]
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn poll_preserves_pending_on_json_server_error() {
+    assert_pending_preserved_on_transient_refusal(false).await;
+}
+
+#[tokio::test]
+async fn poll_preserves_pending_after_two_stale_collect_challenges() {
+    assert_pending_preserved_on_transient_refusal(true).await;
+}
+
+async fn assert_pending_preserved_on_transient_refusal(stale_challenges: bool) {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let saved = serde_json::to_vec(&PendingEnrollment {
+            enrollment: view(&device, false),
+            enrollment_token: "staged".into(),
+            control_url: url,
+            push_seal_pubkey_hex: None,
+        })
+        .unwrap();
+        let ready = view(&device, true);
+        let peer = tokio::spawn(async move {
+            let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+            let get = format!("GET {path} HTTP/1.1");
+            if !stale_challenges {
+                exchange_status(
+                    &listener,
+                    &get,
+                    "staged",
+                    "500 Internal Server Error",
+                    json!({"error":"internal"}),
+                )
+                .await;
+                return;
+            }
+            exchange(
+                &listener,
+                &get,
+                "staged",
+                EnrollmentStatus {
+                    enrollment: ready.clone(),
+                    retry_after_s: 1,
+                },
+            )
+            .await;
+            for _ in 0..2 {
+                exchange(
+                    &listener,
+                    &format!("POST {path}/proof/challenge HTTP/1.1"),
+                    "staged",
+                    collect_challenge(&ready),
+                )
+                .await;
+                exchange_status(
+                    &listener,
+                    &format!("POST {path}/collect HTTP/1.1"),
+                    "staged",
+                    "409 Conflict",
+                    json!({"error":"challenge_expired"}),
+                )
+                .await;
+            }
+        });
+        let store = Arc::new(Memory::default());
+        {
+            let mut state = store.0.lock().unwrap();
+            state.pending = Some(saved.clone());
+            state.active = Some((token(&device, EXPIRY, "current"), pin()));
+        }
+        let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
+        let result = client.poll(None, 0).await;
+        peer.await.unwrap();
+        assert_eq!(store.0.lock().unwrap().pending, Some(saved));
+        assert!(matches!(
+            result.unwrap(),
+            Some(EnrollmentOutcome::Pending { poll_errors: 1, .. })
+        ));
     })
     .await
     .unwrap();
