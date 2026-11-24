@@ -8,7 +8,11 @@ use super::*;
 fn write_session_token(shared: &Shared, token: &str) {
     let mut credential = shared.secrets().unwrap().credential().unwrap();
     credential.device_token = token.to_string();
-    shared.secrets().unwrap().replace_for_test(credential).unwrap();
+    shared
+        .secrets()
+        .unwrap()
+        .replace_for_test(credential)
+        .unwrap();
 }
 
 /// Credential loads for `path` recorded after the first `skip` entries.
@@ -73,13 +77,17 @@ async fn expired_credential_wait_uses_memory_and_observes_shutdown() {
         )));
     }
     std::fs::remove_file(&harness.path).unwrap();
-    assert_eq!(harness.secrets.token().unwrap(), harness.original.device_token);
+    assert_eq!(
+        harness.secrets.token().unwrap(),
+        harness.original.device_token
+    );
     let before = credential_load_threads(&harness.path).len();
     // Cancelled up front: a cached-token check cannot block shutdown on disk.
     let shutdown = tokio_util::sync::CancellationToken::new();
     shutdown.cancel();
 
-    let resumed = resume_after_credential_expired(&harness.renewal, &harness.secrets, &shutdown).await;
+    let resumed =
+        resume_after_credential_expired(&harness.renewal, &harness.secrets, &shutdown).await;
 
     assert!(!resumed, "shutdown ends the wait without resuming");
     let loads = credential_loads_since(&harness.path, before);
@@ -426,9 +434,6 @@ impl IgdPortMapper for SilentIgd {
         _internal_addr: SocketAddr,
         _lease: Duration,
     ) -> Result<u16, String> {
-        Err("no IGD".to_string())
-    }
-    async fn delete_tcp(&mut self, _external_port: u16) -> Result<(), String> {
         Err("no IGD".to_string())
     }
     async fn release_own_tcp(&mut self, _external_port: u16, _internal_addr: SocketAddr) {}

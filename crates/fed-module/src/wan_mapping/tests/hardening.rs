@@ -129,7 +129,7 @@ async fn port_accepted_without_knock_is_inconclusive_not_unreachable() {
     );
     assert!(!update.withdraw_immediately);
     assert!(mapping.held.is_some(), "the mapping must be kept");
-    assert!(mapping.client.deleted.is_empty());
+    assert!(mapping.client.released.is_empty());
     assert!(matches!(mapping.state(), MappingState::Gated { .. }));
     assert_eq!(mapping.reachability(), None);
     mapping.refresh(now + Duration::from_secs(60), &lan()).await;
@@ -155,7 +155,7 @@ async fn refused_probe_connection_is_still_a_miss() {
             .map(|row| row.verdict),
         Some(WanReachabilityVerdict::UnreachableFromProbeVantage)
     );
-    assert_eq!(mapping.client.deleted, vec![7841]);
+    assert_eq!(mapping.client.released_ports(), vec![7841]);
 }
 
 // ---- router answers ----
@@ -323,10 +323,6 @@ async fn stale_mapping_is_deleted_only_when_the_router_lists_it_as_ours() {
         let update = mapping.refresh(now + Duration::from_secs(60), &lan()).await;
         assert!(update.withdraw_immediately);
         assert!(mapping.held.is_none());
-        assert!(
-            mapping.client.deleted.is_empty(),
-            "a stale mapping must not be deleted without an ownership check"
-        );
         assert_eq!(mapping.client.released, vec![(7841, our_addr())]);
         assert_eq!(
             scripted_router(&mapping)
@@ -455,7 +451,7 @@ async fn cached_negative_recheck_observes_the_address_without_router_writes() {
     assert_eq!(verdict_lifetime_ms(row), 86_400_000);
 
     let adds_before = mapping.client.requested.len();
-    let deletes_before = mapping.client.deleted.len();
+    let deletes_before = mapping.client.released.len();
     let echoes_before = mapping.echo.binds.lock().unwrap().len();
     let ticks = 47u32;
     for tick in 1..=ticks {
@@ -466,7 +462,7 @@ async fn cached_negative_recheck_observes_the_address_without_router_writes() {
         ));
     }
     let adds = mapping.client.requested.len() - adds_before;
-    let deletes = mapping.client.deleted.len() - deletes_before;
+    let deletes = mapping.client.released.len() - deletes_before;
     let echoes = mapping.echo.binds.lock().unwrap().len() - echoes_before;
     println!("cached-negative day: {adds} router adds, {deletes} router deletes, {echoes} echoes");
     assert_eq!(
