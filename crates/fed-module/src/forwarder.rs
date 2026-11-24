@@ -129,6 +129,14 @@ pub const LEDGERED_IN_FLIGHT_GAUGE: &str = "ledgered_in_flight";
 
 /// Refusal message for a call that arrived after the daemon's drain notice.
 const DRAINING_MESSAGE: &str = "serving module is draining";
+/// The longest a call's claim placement may take before it is refused
+/// `fed_busy`. Placement runs on the session's frame loop, before admission,
+/// so while it waits (for the daemon to create a claim scope, or for another
+/// peer's claim work under the shared scope lock) no other frame from that
+/// peer is read. Bounding it by the call's own deadline alone would let one
+/// slow placement stall the session for minutes. Nothing has run when the
+/// budget ends, so the refusal is a never-sent answer the origin may retry.
+const CLAIM_PLACEMENT_BUDGET: Duration = Duration::from_secs(5);
 
 /// Process-wide serving drain state, shared by every session's forwarder.
 ///
@@ -1917,7 +1925,10 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// frame, so admission always finishes first: a ledgered call's durable
     /// admission (one commit, about 1.5 ms on a Linux disk) holds only this
     /// session's loop, never an async worker, because the transaction runs on
-    /// a blocking thread. One consequence is that a peer's CANCEL for this
+    /// a blocking thread. Two earlier steps can hold the loop longer: claim
+    /// placement for an attributed call, bounded by
+    /// [`CLAIM_PLACEMENT_BUDGET`], and the phone-vault operations' final-start
+    /// fence. One consequence is that a peer's CANCEL for this
     /// call is read only after admission, and then reaches the in-flight
     /// call, never the pending admission. The cancel and session-close arms
     /// of the admission wait are kept for a caller that drives this method
@@ -2107,7 +2118,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .measure(
                     PeerDispatchStage::ClaimPlacement,
                     tokio::time::timeout_at(
-                        received_at + Duration::from_millis(call.deadline_ms),
+                        (received_at + Duration::from_millis(call.deadline_ms))
+                            .min(tokio::time::Instant::now() + CLAIM_PLACEMENT_BUDGET),
                         async {
                             if call.deferred.is_some() {
                                 self.dispatch
@@ -9986,6 +9998,109 @@ mod tests {
             drop(rx);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    /// Claim placement whose daemon work never finishes.
+    struct ParkedClaimPlacement {
+        inner: Arc<FakeDispatch>,
+        preparations: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for ParkedClaimPlacement {
+        async fn prepare_claim(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _claim: Option<&serde_json::Value>,
+            _origin: Option<&serde_json::Value>,
+            _max_claims: usize,
+            _module_window: usize,
+        ) -> Result<PreparedDispatch, &'static str> {
+            self.preparations.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        async fn call(
+            &self,
+            effect: &EffectRef,
+            module: &str,
+            surface: CallSurfaceKind,
+            body: Vec<u8>,
+            framed: bool,
+        ) -> DispatchOutcome {
+            self.inner.call(effect, module, surface, body, framed).await
+        }
+
+        async fn cancel(&self, effect: &EffectRef) {
+            self.inner.cancel(effect).await;
+        }
+    }
+
+    /// The session's frame loop awaits claim placement, so a placement that
+    /// never finishes must not hold the loop for the call's whole deadline
+    /// (300 s by default, up to an hour): no cancel or other call from that
+    /// peer would be read meanwhile. Placement gets its own short budget and
+    /// then refuses `fed_busy`, before any ledger row or dispatch, so the
+    /// origin can settle the mutation as never sent.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_claim_placement_refuses_busy_within_its_budget_and_frees_the_session() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let inner = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
+        let dispatch = Arc::new(ParkedClaimPlacement {
+            inner: Arc::clone(&inner),
+            preparations: AtomicUsize::new(0),
+        });
+        let (store, dir) = temp_store("stalled-claim-placement");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            100,
+            100_000,
+            Duration::from_secs(30),
+        );
+        let mut claimed = effects_call(1, "stub", "stub_echo", true);
+        claimed.deadline_ms = 300_000;
+        claimed.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+        claimed.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+        let started = tokio::time::Instant::now();
+        let frame = fwd
+            .on_session_call_at(peer, claimed, started)
+            .await
+            .expect("a refused placement answers inline");
+        assert_eq!(error_code(&frame), "fed_busy");
+        assert!(
+            started.elapsed() <= CLAIM_PLACEMENT_BUDGET,
+            "placement held the frame loop for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(dispatch.preparations.load(Ordering::SeqCst), 1);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: true,
+            },
+            "a refused placement must leave no admitted row"
+        );
+        // The next frame from the same session is served.
+        fwd.on_call(peer, effects_call(2, "stub", "stub_echo", true))
+            .await;
+        assert_eq!(
+            recv_frame(&mut rx, "the next call's response").await.kind,
+            "response"
+        );
+        drop(fwd);
+        drop(dispatch);
+        drop(inner);
+        drop(rx);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
