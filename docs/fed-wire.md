@@ -482,11 +482,13 @@ T refunds the open only if it observed overlapping legs authenticated for the sa
 | I → R | `{"type":"pair_reveal","nonce":"<N_I>"}` |
 | D → T | `{"type":"pairing_attestation","key_id":"<base64url>","attestation":"<base64url>"}` (optional, phone only) |
 | D → T | `{"type":"remote_pair_match","match":true}` |
-| T → D | `{"type":"remote_pair_result","outcome":"granted","target_key":"<T key>"}` |
+| T → D | `{"type":"remote_pair_result","outcome":"granted","target_key":"<T key>","machine_id":"<T machine id>"}` (`machine_id` optional) |
 | T → D | `{"type":"remote_pair_result","outcome":"not_granted"}` |
 | Either | `{"type":"bye","code":"fed_pairing_failed"}` |
 
 The `pair_*` commitment exchange uses the §3.8 order but has no machine ids. R verifies the reveal against `c`; each side rejects an equal peer nonce. The `bye` code is limited to `fed_pairing_failed` (invalid exchange, lost ownership or other failure), `fed_pairing_declined` (no match or no consent), `fed_pairing_expired` (window ended), and `fed_class_not_allowed` (D rejects the announced class). A ceremony `bye` is terminal and is allowed only after the binding frame. T sends at most one result, then closes. It may send `not_granted` after the binding if it reaches a terminal refusal without granting. Neither side pins based on a close or a `bye`.
+
+**Target machine id.** T includes `machine_id` on a `granted` result, in the ceremony and on a status session, when its daemon has supplied one. It is exactly 32 lowercase hex characters (§6); any other value is a protocol error. D binds the id, if present, to the pairing in the same durable transaction as the pin. It is a name, never an authority. D never binds or changes it from a later hello. If a later hello announces a different id, D keeps the bound id and logs a warning. Rollout: readers accept this member before any T sends it.
 
 **Exact derivations.** `B` denotes unkeyed BLAKE2s-256 with no key, salt or personalization. Use raw bytes, not hex or JSON. Concatenate these fields into `x`, with no separators except the explicit name length:
 
