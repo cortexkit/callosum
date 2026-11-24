@@ -5,10 +5,11 @@ use std::{
 };
 
 use cortexkit_fed_client::{
-    pending_status_queries, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError,
-    OriginCallError, OriginRequest, OriginSession, PeerEpoch, PendingStatusQueries,
+    pending_status_queries, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool,
+    ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, OperationDelivery,
+    OperationKind, OriginCallError, OriginRequest, OriginSession, PeerEpoch, PendingStatusQueries,
     ReconcileResult, SendLogRow, SendLogState, SettlementTransition, StatusQueryAnswer, StoreError,
-    StoreIdentity, Terminal, UnrecordedSettlement, WatchError,
+    StoreIdentity, Terminal, ToolExecutionMode, UnrecordedSettlement, WatchError,
 };
 use fed_core::{
     frame::{
@@ -2055,6 +2056,101 @@ impl LeafPeer {
         .unwrap()
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_close() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (local, remote) = leaf_transport().await;
+    let mut hello = serving_hello();
+    hello.features.push(FEATURE_FRAMED_CALLS_V1.to_owned());
+    let (opened, mut peer) = LeafPeer::connect_transport(&client, local, remote, hello).await;
+    peer.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    assert_eq!(session.applied_catalog(), None);
+    let mut first = Box::pin(session.wait_for_catalog_change(None));
+    assert!(first.as_mut().now_or_never().is_none());
+
+    peer.send(
+        serde_json::json!({"type": "catalog", "generation": 1}),
+        br#"{"modules":[{
+            "module_id":"remote", "module_version":"1", "concurrency":"serial",
+            "tools":[{"name":"invoke", "execution_mode":"unfenceable"}],
+            "management":{"operations":[
+                {"name":"watch", "kind":"query", "delivery":"watch", "payload":{"max_bytes":10}},
+                {"name":"upload.chunk", "kind":"mutate", "payload":{"max_bytes":3}},
+                {"name":"unsupported", "kind":"query", "delivery":"unknown"}
+            ]}
+        }]}"#,
+    )
+    .await;
+    let initial = timeout(GUARD, first).await.unwrap().unwrap();
+    assert_eq!(
+        initial,
+        AppliedCatalog {
+            generation: 1,
+            modules: vec![AppliedModule {
+                module_id: "remote".into(),
+                tools: vec![AppliedTool {
+                    name: "invoke".into(),
+                    execution_mode: ToolExecutionMode::Unfenceable,
+                    payload_max_bytes: None,
+                }],
+                operations: vec![
+                    AppliedOperation {
+                        name: "upload.chunk".into(),
+                        kind: OperationKind::Mutate,
+                        delivery: OperationDelivery::Unary,
+                        payload_max_bytes: Some(3),
+                    },
+                    AppliedOperation {
+                        name: "watch".into(),
+                        kind: OperationKind::Query,
+                        delivery: OperationDelivery::Watch,
+                        payload_max_bytes: None,
+                    },
+                ],
+            }],
+        }
+    );
+    assert_eq!(session.applied_catalog().as_ref(), Some(&initial));
+
+    let mut next = Box::pin(session.wait_for_catalog_change(Some(initial.generation)));
+    assert!(next.as_mut().now_or_never().is_none());
+    assert!(!session.apply_catalog(1, br#"{"modules":[]}"#).unwrap());
+    assert!(matches!(
+        session.apply_catalog(2, b"{}"),
+        Err(OriginCallError::InvalidCatalog(_))
+    ));
+    assert!(next.as_mut().now_or_never().is_none());
+    assert_eq!(session.applied_catalog().as_ref(), Some(&initial));
+
+    peer.send(
+        serde_json::json!({"type": "catalog", "generation": 2}),
+        br#"{"modules":[]}"#,
+    )
+    .await;
+    let updated = timeout(GUARD, next).await.unwrap().unwrap();
+    assert_eq!(updated.generation, 2);
+    assert!(updated.modules.is_empty());
+    assert_eq!(session.applied_catalog().as_ref(), Some(&updated));
+    assert_eq!(
+        session
+            .wait_for_catalog_change(Some(initial.generation))
+            .now_or_never()
+            .expect("already applied update should be ready")
+            .unwrap(),
+        updated
+    );
+
+    let mut closing = Box::pin(session.wait_for_catalog_change(Some(updated.generation)));
+    assert!(closing.as_mut().now_or_never().is_none());
+    peer.handle.fence();
+    assert!(matches!(
+        timeout(GUARD, closing).await.unwrap(),
+        Err(OriginCallError::SessionClosed)
+    ));
+    assert_eq!(session.applied_catalog().as_ref(), Some(&updated));
 }
 
 #[tokio::test]

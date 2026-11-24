@@ -26,9 +26,13 @@ mod work;
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };
+pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
-pub use origin::{classify_call, CallMutability, OriginCallError, OriginRequest};
+pub use origin::{
+    classify_call, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool, CallMutability,
+    OperationDelivery, OriginCallError, OriginRequest,
+};
 pub use recovery::{
     pending_status_queries, reconcile_peer, route_status_reply, PendingStatusQueries,
     ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoveryPoisonLatch,

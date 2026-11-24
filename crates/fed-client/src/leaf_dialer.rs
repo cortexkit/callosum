@@ -21,8 +21,8 @@ use crate::{
     },
     map_relay_noise_error,
     relay_pipe::{initiate_relay_noise, open_relay_pipe},
-    ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, OriginSession,
-    ReconcileResult, RelayCarrier, RelayDialError,
+    AppliedCatalog, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError,
+    OriginSession, ReconcileResult, RelayCarrier, RelayDialError,
 };
 
 /// The identity and eligible carriers for one ordinary dial-only peer.
@@ -67,6 +67,21 @@ impl<S> Clone for ReconnectingSession<S> {
 }
 
 impl<S: ClientStore> ReconnectingSession<S> {
+    /// Copy the applied catalog of the current session without waiting to connect.
+    /// Returns `None` while no session is accepting calls or before it applies
+    /// its first catalog. To wait for changes, select a session with
+    /// [`Self::session`] and use [`OriginSession::wait_for_catalog_change`].
+    pub fn applied_catalog(&self) -> Option<AppliedCatalog> {
+        let session = match &*self.current.borrow() {
+            LeafLinkState::Connected(session) => session.clone(),
+            LeafLinkState::Disconnected | LeafLinkState::PoisonedEpoch => return None,
+        };
+        if !session.accepting_calls() {
+            return None;
+        }
+        session.applied_catalog()
+    }
+
     /// Wait for an installed session, including across a disconnected interval.
     /// Work awaiting a session has not been sent or recorded. Once a session is
     /// returned, send on that session only: never retry a written mutation here.
