@@ -21,7 +21,7 @@ use fed_core::{
 };
 use tokio::{
     runtime::Handle,
-    sync::oneshot,
+    sync::{oneshot, Notify},
     time::{timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -225,6 +225,7 @@ struct LiveReply {
 #[derive(Default)]
 struct SessionState {
     closed: bool,
+    rotating: bool,
     snapshot: Option<Snapshot>,
 }
 
@@ -234,10 +235,16 @@ pub(crate) struct OriginWire {
     highwater: Arc<Mutex<Option<u64>>>,
     state: Mutex<SessionState>,
     live: Arc<ReplyMap<LiveReply>>,
+    live_changed: Arc<Notify>,
     recovered: Arc<RecoveryReplies>,
 }
 
 impl OriginWire {
+    #[cfg(test)]
+    pub(crate) fn has_recovery_waiter(&self) -> bool {
+        !self.recovered.lock().unwrap().is_empty()
+    }
+
     pub(crate) fn new(
         negotiated: NegotiatedSession,
         highwater: Arc<Mutex<Option<u64>>>,
@@ -248,12 +255,52 @@ impl OriginWire {
             highwater,
             state: Mutex::default(),
             live: Arc::default(),
+            live_changed: Arc::default(),
             recovered,
         }
     }
 }
 
 impl OriginSession {
+    pub(crate) fn start_rotation(&self) -> Result<(), OriginCallError> {
+        let mut state = self
+            .origin
+            .state
+            .lock()
+            .map_err(|_| OriginCallError::StateUnavailable)?;
+        self.watches.stop_admission();
+        state.rotating = true;
+        Ok(())
+    }
+
+    pub(crate) fn accepting_calls(&self) -> bool {
+        !self.handle.is_closed()
+            && self
+                .origin
+                .state
+                .lock()
+                .is_ok_and(|state| !state.closed && !state.rotating)
+    }
+
+    fn is_rotating(&self) -> bool {
+        self.origin.state.lock().is_ok_and(|state| state.rotating)
+    }
+
+    pub(crate) async fn calls_drained(&self) -> Result<(), OriginCallError> {
+        loop {
+            if self
+                .origin
+                .live
+                .lock()
+                .map_err(|_| OriginCallError::StateUnavailable)?
+                .is_empty()
+            {
+                return Ok(());
+            }
+            self.origin.live_changed.notified().await;
+        }
+    }
+
     /// Open a watch on this session, without automatic resubscription on loss.
     pub async fn open_watch(
         &self,
@@ -364,6 +411,7 @@ type RegisteredReply<T> = (ReplyRegistration<T>, oneshot::Receiver<T>);
 struct ReplyRegistration<T> {
     map: Arc<ReplyMap<T>>,
     effect: EffectRef,
+    changed: Option<Arc<Notify>>,
 }
 
 impl<T> ReplyRegistration<T> {
@@ -383,6 +431,7 @@ impl<T> ReplyRegistration<T> {
             Self {
                 map: Arc::clone(map),
                 effect: effect.clone(),
+                changed: None,
             },
             rx,
         ))
@@ -393,6 +442,9 @@ impl<T> Drop for ReplyRegistration<T> {
     fn drop(&mut self) {
         if let Ok(mut registry) = self.map.lock() {
             registry.remove(&self.effect);
+        }
+        if let Some(changed) = &self.changed {
+            changed.notify_one();
         }
     }
 }
@@ -664,9 +716,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
             })
             .await?;
         let header = request.header(&session.origin, module, &effect, false, deadline_ms);
-        let (_registration, reply) = self
-            .enqueue_call(session, module, &effect, request, header, deadline, false)
-            .await?;
+        let (_registration, reply) = Self::enqueue_call(
+            &self.work, session, module, &effect, request, header, deadline, false,
+        )
+        .await?;
         let mut cancel = CancelPureOnDrop {
             runtime: Handle::current(),
             work: Arc::clone(&self.work),
@@ -711,55 +764,61 @@ impl<S: ClientStore> ClientCoordinator<S> {
             })?;
         // The snapshot may have changed while another mutation held the lane.
         self.validate_call(session, &request, module, true)?;
-        let mut mutation = self
-            .record_mutation(
-                session,
-                guard,
-                module.to_owned(),
-                request.name.clone().unwrap_or_default(),
-            )
-            .await?;
-        let effect = mutation.effect().clone();
-        let recovered = match ReplyRegistration::register(&session.origin.recovered, &effect) {
-            Ok(registration) => registration,
-            Err(error) => {
-                mutation.settle_never_written().await?;
-                return Err(error);
-            }
-        };
-        let header = request.header(&session.origin, module, &effect, true, deadline_ms);
-        let live = match self
-            .enqueue_call(session, module, &effect, request, header, deadline, true)
-            .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                drop(recovered);
-                mutation.settle_never_written().await?;
-                return Err(error);
-            }
-        };
-        mutation.mark_queued();
         let caller_cancelled = CancellationToken::new();
         let _notify_on_drop = caller_cancelled.clone().drop_guard();
-        let task = QueuedMutation {
-            session: session.clone(),
-            work: Arc::clone(&self.work),
-            mutation,
-            deadline,
-            caller_cancelled,
-            live,
-            recovered,
-        };
-        // Once enqueued, cancellation is a wire hint. Keep the reply and the
-        // mutation lane owned until a terminal arrives or the call deadline expires.
-        match self.work.run_origin_task(task.finish()).await {
-            Ok(result) => result,
-            Err(error) => {
+        let (store, work) = (Arc::clone(&self.store), Arc::clone(&self.work));
+        let installed = session.clone();
+        let module = module.to_owned();
+        // Recording can commit even after the caller drops its future. Keep
+        // the lane and settle locally if cancellation beats queue handoff.
+        self.work
+            .run_origin_task(async move {
+                let session = installed;
+                let mut mutation = OriginMutation::record(
+                    &store, &work, &session, guard, module.clone(),
+                    request.name.clone().unwrap_or_default(),
+                ).await?;
+                let effect = mutation.effect().clone();
+                let recovered = match ReplyRegistration::register(&session.origin.recovered, &effect) {
+                    Ok(registration) => registration,
+                    Err(error) => {
+                        mutation.settle_never_written().await?;
+                        return Err(error);
+                    }
+                };
+                let header = request.header(&session.origin, &module, &effect, true, deadline_ms);
+                let live = tokio::select! {
+                    biased;
+                    () = caller_cancelled.cancelled() => Err(OriginCallError::NotSent),
+                    result = Self::enqueue_call(&work, &session, &module, &effect, request, header, deadline, true) => result,
+                };
+                let live = match live {
+                    Ok(result) => result,
+                    Err(error) => {
+                        drop(recovered);
+                        mutation.settle_never_written().await?;
+                        return Err(error);
+                    }
+                };
+                mutation.mark_queued();
+                let task = QueuedMutation {
+                    session: session.clone(), work: Arc::clone(&work), mutation, deadline,
+                    caller_cancelled, live, recovered,
+                };
+                // After handoff, cancellation is only a wire hint. Keep
+                // waiting for the terminal or the call deadline.
+                match work.run_origin_task(task.finish()).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        session.close();
+                        Err(unknown_mutation(effect, error.to_string()))
+                    }
+                }
+            })
+            .await
+            .inspect_err(|_| {
                 session.close();
-                Err(unknown_mutation(effect, error.to_string()))
-            }
-        }
+            })?
     }
 
     fn prepare_call(
@@ -782,7 +841,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 .state
                 .lock()
                 .map_err(|_| OriginCallError::StateUnavailable)?;
-            if state.closed || session.handle.is_closed() {
+            if state.closed || state.rotating || session.handle.is_closed() {
                 return Err(OriginCallError::SessionClosed);
             }
             if state.snapshot.is_none() {
@@ -806,12 +865,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .state
             .lock()
             .map_err(|_| OriginCallError::StateUnavailable)?;
+        if state.rotating {
+            return Err(OriginCallError::SessionClosed);
+        }
         request.validate(&session.origin, &state, module, mutating)
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn enqueue_call(
-        &self,
+        work: &Arc<Work>,
         session: &OriginSession,
         module: &str,
         effect: &EffectRef,
@@ -820,46 +882,49 @@ impl<S: ClientStore> ClientCoordinator<S> {
         deadline: Instant,
         mutating: bool,
     ) -> Result<RegisteredReply<LiveReply>, OriginCallError> {
-        self.work
-            .run_ordered(async {
-                let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
-                let slot = tokio::select! {
-                    biased;
-                    () = self.work.stopping() => return Err(CoordinatorError::Stopped.into()),
-                    reserved = timeout_at(queue_deadline, session.handle.reserve_send()) => {
-                        reserved.map_err(|_| if queue_deadline == deadline {
-                            OriginCallError::Deadline
-                        } else {
-                            CoordinatorError::WriteTimedOut.into()
-                        })?.map_err(|_| OriginCallError::SessionClosed)?
-                    }
-                };
-                let wire = &session.origin;
-                // Publication and enqueue share the state lock. A catalog update
-                // while the queue was full cannot cause a stale classified write.
-                let state = wire
-                    .state
-                    .lock()
-                    .map_err(|_| OriginCallError::StateUnavailable)?;
-                if self.work.is_stopped() {
-                    return Err(CoordinatorError::Stopped.into());
+        work.run_ordered(async {
+            let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
+            let slot = tokio::select! {
+                biased;
+                () = work.stopping() => return Err(CoordinatorError::Stopped.into()),
+                reserved = timeout_at(queue_deadline, session.handle.reserve_send()) => {
+                    reserved.map_err(|_| if queue_deadline == deadline {
+                        OriginCallError::Deadline
+                    } else {
+                        CoordinatorError::WriteTimedOut.into()
+                    })?.map_err(|_| OriginCallError::SessionClosed)?
                 }
-                if Instant::now() >= deadline {
-                    return Err(OriginCallError::Deadline);
-                }
-                request.validate(wire, &state, module, mutating)?;
-                let waiter = ReplyRegistration::register(&wire.live, effect)?;
-                slot.send(OutboundFrame {
-                    header_json,
-                    body: request.body,
-                })
-                .map_err(|error| match error {
-                    SessionSendError::Closed => OriginCallError::SessionClosed,
-                    error => CoordinatorError::Send(error).into(),
-                })?;
-                Ok(waiter)
+            };
+            let wire = &session.origin;
+            // Publication and enqueue share the state lock so a request that
+            // waited for queue space is validated against the latest catalog.
+            let state = wire
+                .state
+                .lock()
+                .map_err(|_| OriginCallError::StateUnavailable)?;
+            if work.is_stopped() {
+                return Err(CoordinatorError::Stopped.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(OriginCallError::Deadline);
+            }
+            if state.rotating {
+                return Err(OriginCallError::SessionClosed);
+            }
+            request.validate(wire, &state, module, mutating)?;
+            let mut waiter = ReplyRegistration::register(&wire.live, effect)?;
+            waiter.0.changed = Some(Arc::clone(&wire.live_changed));
+            slot.send(OutboundFrame {
+                header_json,
+                body: request.body,
             })
-            .await?
+            .map_err(|error| match error {
+                SessionSendError::Closed => OriginCallError::SessionClosed,
+                error => CoordinatorError::Send(error).into(),
+            })?;
+            Ok(waiter)
+        })
+        .await?
     }
 }
 
@@ -948,11 +1013,16 @@ impl<S: ClientStore> QueuedMutation<S> {
                 return mutation
                     .settle_live(reply.terminal, reply.body_omitted)
                     .await
-                    .map_err(Into::into);
+                    .map_err(|error| {
+                        session.close();
+                        unknown_mutation(effect, error.to_string())
+                    });
             }
             Err(OriginCallError::SessionClosed) => drop(mutation),
             Err(error) => {
-                session.close();
+                if !matches!(error, OriginCallError::Deadline) || !session.is_rotating() {
+                    session.close();
+                }
                 return Err(unknown_mutation(effect, error.to_string()));
             }
         }

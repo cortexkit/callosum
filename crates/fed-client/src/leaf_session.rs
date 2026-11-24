@@ -1,14 +1,18 @@
 //! Ordinary sessions on transports already authenticated by the caller.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use fed_core::{
     frame::FedHeader,
     identity::PublicKey,
-    profile::{DEFAULT_KEEPALIVE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT},
+    profile::{
+        DEFAULT_KEEPALIVE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT,
+        MAX_LEDGER_DISPATCH_MAX_MS,
+    },
+    rdv::DRAIN_SETTLE_BUDGET_MS,
     session::{
-        catalog_header, HelloError, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
-        SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2,
+        catalog_header, CloseReason, HelloError, HelloParams, NegotiatedSession, OutboundFrame,
+        SessionDriver, SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2,
         FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
     },
     share::SessionKind,
@@ -17,7 +21,7 @@ use fed_core::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     task::JoinHandle,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 
 use crate::{
@@ -25,6 +29,7 @@ use crate::{
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     pending_status_queries, read_epoch_watermark, route_status_reply, ClientCoordinator,
     ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
+    ReconcileResult,
 };
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
@@ -108,7 +113,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         noise: NoiseSession,
         device_name: String,
         attempt_id: Option<String>,
-    ) -> Result<(OriginSession, JoinHandle<()>), LeafSessionError>
+    ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -117,19 +122,20 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = self.open_leaf(stream, noise, device_name, attempt_id) => session,
+                    session = self.open_leaf(stream, noise, device_name, attempt_id, #[cfg(test)] None) => session,
                 }
             })
             .await?
     }
 
-    async fn open_leaf<T>(
+    pub(crate) async fn open_leaf<T>(
         &self,
         mut stream: T,
         mut noise: NoiseSession,
         device_name: String,
         attempt_id: Option<String>,
-    ) -> Result<(OriginSession, JoinHandle<()>), LeafSessionError>
+        #[cfg(test)] rekey: Option<tokio::sync::oneshot::Sender<fed_core::session::RekeyTrigger>>,
+    ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -165,12 +171,24 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if negotiated.peer_session_kind != SessionKind::Ordinary {
             return Err(LeafSessionError::Protocol);
         }
+        let fingerprint = peer.fingerprint();
+        if self
+            .leaf_epoch_poisoned(fingerprint.clone(), negotiated.peer_ledger_epoch.clone())
+            .await?
+        {
+            return Err(CoordinatorError::PoisonedEpoch.into());
+        }
 
         let generation = self
             .store_call(ClientStore::next_catalog_generation)
             .await?;
+        let initiator = noise.is_initiator();
         let (driver, handle, mut events) =
             SessionDriver::new(stream, noise, negotiated.clone(), ours);
+        #[cfg(test)]
+        if let Some(rekey) = rekey {
+            let _ = rekey.send(driver.rekey_trigger());
+        }
         let mut router = LeafRouter {
             handle: handle.clone(),
             negotiated: negotiated.clone(),
@@ -191,7 +209,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .map_err(CoordinatorError::Send)?;
 
         let install = self.install_session(
-            peer.fingerprint(),
+            fingerprint.clone(),
             &negotiated,
             handle,
             router.pending.clone(),
@@ -215,6 +233,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 }
             })
             .await;
+        }
+        if matches!(
+            result,
+            Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+        ) && self
+            .leaf_epoch_poisoned(fingerprint, negotiated.peer_ledger_epoch.clone())
+            .await?
+        {
+            return Err(CoordinatorError::PoisonedEpoch.into());
         }
         let session = result?;
         if negotiated.peer_supports_effects() {
@@ -246,22 +273,73 @@ impl<S: ClientStore> ClientCoordinator<S> {
         }
 
         let work = Arc::clone(&self.work);
+        let draining = session.clone();
         let route_task = self.work.spawn(async move {
+            let mut drain_deadline = None;
             loop {
                 tokio::select! {
                     biased;
-                    () = work.stopping() => break,
+                    () = work.stopping() => return LeafExit::Closed,
+                    drained = async { timeout_at(drain_deadline.unwrap(), draining.calls_drained()).await }, if drain_deadline.is_some() => {
+                        if matches!(drained, Ok(Err(_))) {
+                            return LeafExit::Closed;
+                        }
+                        break;
+                    }
                     event = events.recv() => {
-                        if let Err(error) = router.route(event).await {
-                            tracing::debug!(target: "fed_client", "leaf session retired: {error}");
-                            break;
+                        match event {
+                            Some(SessionEvent::RekeyDue { triggered_at }) => {
+                                if draining.start_rotation().is_err() {
+                                    return LeafExit::Closed;
+                                }
+                                // The leaf does not have the peer's configured dispatch
+                                // budget. Use the largest allowed budget to cap the
+                                // drain without shortening individual call deadlines.
+                                drain_deadline = Some(triggered_at + Duration::from_millis(
+                                    MAX_LEDGER_DISPATCH_MAX_MS + DRAIN_SETTLE_BUDGET_MS,
+                                ));
+                            }
+                            Some(SessionEvent::Closed(CloseReason::PeerBye { code }))
+                                if code == "fed_rekey_needed" || code == "fed_rekey" => return LeafExit::Rotation,
+                            event => {
+                                if let Err(error) = router.route(event).await {
+                                    tracing::debug!(target: "fed_client", "leaf session retired: {error}");
+                                    return LeafExit::Closed;
+                                }
+                            }
                         }
                     }
                 }
             }
+            let code = if initiator { "fed_rekey" } else { "fed_rekey_needed" };
+            let _ = timeout(QUEUE_TIMEOUT, async {
+                if router.handle.bye(code).await.is_ok() {
+                    while let Some(event) = events.recv().await {
+                        if matches!(event, SessionEvent::Closed(_)) {
+                            break;
+                        }
+                    }
+                }
+            }).await;
+            LeafExit::Rotation
         })?;
         Ok((session, route_task))
     }
+
+    async fn leaf_epoch_poisoned(
+        &self,
+        fingerprint: String,
+        epoch: String,
+    ) -> Result<bool, CoordinatorError> {
+        self.store_call(move |store| store.is_epoch_poisoned(&fingerprint, &epoch))
+            .await
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum LeafExit {
+    Closed,
+    Rotation,
 }
 
 struct LeafRouter {

@@ -1051,6 +1051,41 @@ async fn d_role_rejects_published_invalid_frames_before_any_disclosure() {
 }
 
 #[tokio::test]
+async fn d_role_relay_honors_retry_after_and_backs_off() {
+    use crate::control::TestPendingRelayGrants;
+    use fed_core::rdv::Refusal;
+
+    let mut fixture = Fixture::new();
+    std::mem::swap(&mut fixture.leaf, &mut fixture.peer);
+    let (control, mut requests) = relay_control_channel();
+    let pairing = fixture.client(Some(control));
+    let target = fixture.target(None);
+    let _attempt = pairing.start(target, Class::App).await.unwrap();
+    let mut open = guarded(requests.recv()).await.unwrap();
+    tokio::time::pause();
+    let mut pending = TestPendingRelayGrants::new();
+    for (id, retry_after, earliest) in [(1_u64, Some(12_000_u64), 12_000), (2, None, 1_500)] {
+        let seq = DecimalString::from(id);
+        assert!(pending.insert(seq.clone(), open).is_ok());
+        let refused = tokio::time::Instant::now();
+        assert!(pending.refusal(&Refusal {
+            server_seq: seq.clone(),
+            of_seq: seq,
+            of_type: "relay_open".into(),
+            code: "rate_limited".into(),
+            message: "slow down".into(),
+            retry_after_ms: retry_after.map(DecimalString::from),
+        }));
+        open = guarded(requests.recv()).await.unwrap();
+        assert!(
+            refused.elapsed() >= Duration::from_millis(earliest),
+            "relay_open retried after {:?}",
+            refused.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
 async fn d_role_lower_key_relay_uses_mode_01_for_ceremony_and_status() {
     for status in [false, true] {
         let mut fixture = Fixture::new();

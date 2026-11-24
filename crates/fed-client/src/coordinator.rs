@@ -272,11 +272,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let guard = self.peer_guard(&lane).await?;
         let generation = lane
             .generation
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                old.checked_add(1)
-            })
-            .map_err(|_| CoordinatorError::LaneUnavailable)?
-            + 1;
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or(CoordinatorError::LaneUnavailable)?;
         let supported = negotiated.peer_supports_effects();
         let permit = RecoveryPermit::with_guard(guard, Arc::clone(&self.work));
         let stability =
@@ -339,6 +337,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         );
         let origin = OriginWire::new(negotiated.clone(), highwater, Arc::clone(&lane.replies));
         let watches = WatchSession::with_work(handle.clone(), negotiated, Arc::clone(&self.work));
+        // The recovery permit still holds the lane. A failed attempt must not
+        // publish a generation or fence the incumbent's mutation admission.
+        lane.generation.store(generation, Ordering::Release);
         Ok(OriginSession {
             handle,
             peer,
@@ -361,7 +362,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         name: String,
     ) -> Result<OriginMutation<S>, CoordinatorError> {
         let guard = self.mutation_slot(session).await?;
-        self.record_mutation(session, guard, module, name).await
+        OriginMutation::record(&self.store, &self.work, session, guard, module, name).await
     }
 
     pub(crate) async fn mutation_slot(
@@ -380,46 +381,6 @@ impl<S: ClientStore> ClientCoordinator<S> {
             return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
         }
         Ok(guard)
-    }
-
-    pub(crate) async fn record_mutation(
-        &self,
-        session: &OriginSession,
-        guard: Arc<OwnedMutexGuard<()>>,
-        module: String,
-        name: String,
-    ) -> Result<OriginMutation<S>, CoordinatorError> {
-        let peer = session.peer.clone();
-        let held = Arc::clone(&guard);
-        let store = Arc::clone(&self.store);
-        let intent_peer = peer.clone();
-        let effect = self
-            .work
-            .blocking(move || {
-                let _held = held;
-                if store.has_unsettled(&intent_peer.fingerprint)? {
-                    return Err(CoordinatorError::RecoveryRequired);
-                }
-                if store.is_epoch_poisoned(&intent_peer.fingerprint, &intent_peer.ledger_epoch)? {
-                    return Err(CoordinatorError::PoisonedEpoch);
-                }
-                let effect = EffectRef {
-                    incarnation: store.local_identity()?.incarnation,
-                    seq: store.next_sequence()?,
-                };
-                store.record_intent(&intent_peer, &effect, &module, &name)?;
-                Ok(effect)
-            })
-            .await??;
-        Ok(OriginMutation {
-            store: Arc::clone(&self.store),
-            work: Arc::clone(&self.work),
-            guard,
-            effect,
-            peer,
-            handle: session.handle.clone(),
-            phase: MutationPhase::Unwritten,
-        })
     }
 
     /// Queue an origin frame that carries no mutation, independently of the
@@ -538,6 +499,48 @@ pub(crate) struct OriginMutation<S> {
 }
 
 impl<S: ClientStore> OriginMutation<S> {
+    pub(crate) async fn record(
+        store: &Arc<S>,
+        work: &Arc<Work>,
+        session: &OriginSession,
+        guard: Arc<OwnedMutexGuard<()>>,
+        module: String,
+        name: String,
+    ) -> Result<Self, CoordinatorError> {
+        let peer = session.peer.clone();
+        let held = Arc::clone(&guard);
+        let intent_store = Arc::clone(store);
+        let intent_peer = peer.clone();
+        let effect = work
+            .blocking(move || {
+                let _held = held;
+                if intent_store.has_unsettled(&intent_peer.fingerprint)? {
+                    return Err(CoordinatorError::RecoveryRequired);
+                }
+                if intent_store
+                    .is_epoch_poisoned(&intent_peer.fingerprint, &intent_peer.ledger_epoch)?
+                {
+                    return Err(CoordinatorError::PoisonedEpoch);
+                }
+                let effect = EffectRef {
+                    incarnation: intent_store.local_identity()?.incarnation,
+                    seq: intent_store.next_sequence()?,
+                };
+                intent_store.record_intent(&intent_peer, &effect, &module, &name)?;
+                Ok(effect)
+            })
+            .await??;
+        Ok(Self {
+            store: Arc::clone(store),
+            work: Arc::clone(work),
+            guard,
+            effect,
+            peer,
+            handle: session.handle.clone(),
+            phase: MutationPhase::Unwritten,
+        })
+    }
+
     pub(crate) fn mark_queued(&mut self) {
         self.phase = MutationPhase::Queued;
     }
@@ -657,7 +660,13 @@ impl<S: ClientStore> OriginMutation<S> {
                 };
                 Ok::<_, StoreError>((transition, output, watermark))
             })
-            .await??;
+            .await
+            .and_then(|result| result.map_err(CoordinatorError::from))
+            .inspect_err(|_| handle.fence())?;
+        if transition == SettlementTransition::Conflict {
+            handle.fence();
+            return Err(CoordinatorError::SettlementConflict);
+        }
         if let Some(watermark) = watermark {
             // Keep publication ordered with recovery and later settlements,
             // without making the caller wait for the command queue.
@@ -666,10 +675,7 @@ impl<S: ClientStore> OriginMutation<S> {
                 let _ = timeout(QUEUE_TIMEOUT, handle.set_watermark(watermark)).await;
             });
         }
-        match transition {
-            SettlementTransition::Applied | SettlementTransition::AlreadyTerminal => Ok(output),
-            SettlementTransition::Conflict => Err(CoordinatorError::SettlementConflict),
-        }
+        Ok(output)
     }
 }
 

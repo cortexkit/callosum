@@ -725,16 +725,22 @@ impl Renewal {
         })
     }
 
-    /// Check the renewal schedule, or force a check after the service reports expiry.
+    /// Check the renewal schedule, or request a renewal if this bearer has not
+    /// already been renewed by this instance.
     pub async fn check(&self, force: bool) -> CheckOutcome {
         let mut state = self.state.lock().await;
-        self.check_locked(force, &mut state).await
+        self.check_locked(force, None, &mut state).await
+    }
+
+    pub(crate) async fn check_after_rejection(&self, rejected: Option<&str>) -> CheckOutcome {
+        let mut state = self.state.lock().await;
+        self.check_locked(true, rejected, &mut state).await
     }
 
     /// Force a check and translate a failure into a service-facing refusal.
     pub async fn check_for_approval(&self) -> Result<(), ApprovalRenewalRefusal> {
         let mut state = self.state.lock().await;
-        let outcome = self.check_locked(true, &mut state).await;
+        let outcome = self.check_locked(true, None, &mut state).await;
         if outcome == CheckOutcome::Usable {
             return Ok(());
         }
@@ -761,7 +767,12 @@ impl Renewal {
         })
     }
 
-    async fn check_locked(&self, force: bool, state: &mut State) -> CheckOutcome {
+    async fn check_locked(
+        &self,
+        force: bool,
+        rejected: Option<&str>,
+        state: &mut State,
+    ) -> CheckOutcome {
         let store = Arc::clone(&self.store);
         let credential = self
             .work
@@ -794,6 +805,12 @@ impl Renewal {
                 ..State::default()
             };
         }
+        // A concurrent renewal or sign-in may already have replaced the bearer
+        // that the control socket presented. A past renewal of the rejected
+        // bearer itself does not mean it is still usable.
+        if rejected.is_some_and(|rejected| rejected != token) && claims(&token).is_ok() {
+            return CheckOutcome::Usable;
+        }
         if let Some(error) = state.provider_error {
             return CheckOutcome::Provider(error);
         }
@@ -814,14 +831,10 @@ impl Renewal {
             Ok(expiry) => expiry,
             Err(_) => return self.retry_later(state, retry("current_token.expiry")),
         };
-        // Local time only schedules the timer's renewal. A forced check comes
-        // from credential-expired recovery; it skips the service only when this
-        // instance has already renewed exactly this token, for example when
-        // the timer renewed it while the refused session was still open.
-        // Whether that token is still valid is not judged on the local clock:
-        // the next dial lets the service decide.
+        // Only the scheduled check uses the local clock. Explicit service
+        // rejection takes precedence over the last successful renewal.
         if (!force && expiry.saturating_sub(self.clock.now_ms()) > RENEW_WINDOW_MS)
-            || (force && state.renewed_token.as_ref() == Some(&token))
+            || (force && rejected.is_none() && state.renewed_token.as_ref() == Some(&token))
         {
             return CheckOutcome::Usable;
         }

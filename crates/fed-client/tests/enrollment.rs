@@ -1,11 +1,14 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::{
     enrollment::{
         enrollment_account, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-        PushSealProvider, StartEnrollment,
+        PendingEnrollment, PushSealProvider, StartEnrollment,
     },
     renewal::{
         CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
@@ -19,14 +22,18 @@ use fed_core::{
             fingerprint_code, ActiveEnrollment, EnrollmentStatus, EnrollmentSuccess,
             EnrollmentView, PossessionChallenge,
         },
-        AccountSigningKeyPair, AccountSigningKeyPin, ChallengeBody, DecimalString,
-        RawSignedEnvelope,
+        AccountSigningKeyPair, AccountSigningKeyPin, Candidate, CandidateKind, CandidateProvenance,
+        ChallengeBody, DecimalString, RawSignedEnvelope, RegistryRow, RegistrySnapshot,
+        SignedEnvelope, SignedPayload, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES,
+        MAX_REGISTRY_DEVICES, MAX_RELAY_CANDIDATES,
     },
 };
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::oneshot,
+    time::timeout,
 };
 
 const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -47,6 +54,7 @@ struct State {
     fail_one_renewal_write: bool,
     renew_writes: Vec<String>,
     events: Vec<&'static str>,
+    pause_delete: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 #[derive(Default)]
@@ -133,6 +141,11 @@ impl EnrollmentStore for Memory {
         Ok(())
     }
     fn delete_transition(&self) -> Result<(), StoreError> {
+        let pause = self.0.lock().unwrap().pause_delete.take();
+        if let Some((entered, resume)) = pause {
+            entered.send(()).unwrap();
+            resume.blocking_recv().unwrap();
+        }
         let mut state = self.0.lock().unwrap();
         state.events.push("delete journal");
         state.transition = None;
@@ -202,6 +215,16 @@ async fn exchange(
     bearer: &str,
     reply: impl serde::Serialize,
 ) -> (String, Value) {
+    exchange_status(listener, line, bearer, "200 OK", reply).await
+}
+
+async fn exchange_status(
+    listener: &TcpListener,
+    line: &str,
+    bearer: &str,
+    status: &str,
+    reply: impl serde::Serialize,
+) -> (String, Value) {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = BufReader::new(socket);
     let mut request = String::new();
@@ -232,7 +255,7 @@ async fn exchange(
         serde_json::from_slice(&body).unwrap()
     };
     let reply = serde_json::to_vec(&reply).unwrap();
-    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
+    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
     socket.write_all(&reply).await.unwrap();
     (headers, body)
 }
@@ -444,6 +467,199 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
 }
 
 #[tokio::test]
+async fn poll_preserves_pending_on_json_server_error() {
+    assert_pending_preserved_on_transient_refusal(false).await;
+}
+
+#[tokio::test]
+async fn poll_preserves_pending_after_two_stale_collect_challenges() {
+    assert_pending_preserved_on_transient_refusal(true).await;
+}
+
+async fn assert_pending_preserved_on_transient_refusal(stale_challenges: bool) {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let saved = serde_json::to_vec(&PendingEnrollment {
+            enrollment: view(&device, false),
+            enrollment_token: "staged".into(),
+            control_url: url,
+            push_seal_pubkey_hex: None,
+        })
+        .unwrap();
+        let ready = view(&device, true);
+        let peer = tokio::spawn(async move {
+            let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+            let get = format!("GET {path} HTTP/1.1");
+            if !stale_challenges {
+                exchange_status(
+                    &listener,
+                    &get,
+                    "staged",
+                    "500 Internal Server Error",
+                    json!({"error":"internal"}),
+                )
+                .await;
+                return;
+            }
+            exchange(
+                &listener,
+                &get,
+                "staged",
+                EnrollmentStatus {
+                    enrollment: ready.clone(),
+                    retry_after_s: 1,
+                },
+            )
+            .await;
+            for _ in 0..2 {
+                exchange(
+                    &listener,
+                    &format!("POST {path}/proof/challenge HTTP/1.1"),
+                    "staged",
+                    collect_challenge(&ready),
+                )
+                .await;
+                exchange_status(
+                    &listener,
+                    &format!("POST {path}/collect HTTP/1.1"),
+                    "staged",
+                    "409 Conflict",
+                    json!({"error":"challenge_expired"}),
+                )
+                .await;
+            }
+        });
+        let store = Arc::new(Memory::default());
+        {
+            let mut state = store.0.lock().unwrap();
+            state.pending = Some(saved.clone());
+            state.active = Some((token(&device, EXPIRY, "current"), pin()));
+        }
+        let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
+        let result = client.poll(None, 0).await;
+        peer.await.unwrap();
+        assert_eq!(store.0.lock().unwrap().pending, Some(saved));
+        assert!(matches!(
+            result.unwrap(),
+            Some(EnrollmentOutcome::Pending { poll_errors: 1, .. })
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn active_enrollment_installs_signed_snapshot_at_registry_occupancy_limit() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let bearer = token(&device, EXPIRY, "large-registry");
+        let EnrollmentSuccess::Active(mut reply) = active_reply(bearer.clone()) else {
+            unreachable!()
+        };
+        let candidates = [
+            (CandidateKind::Lan, MAX_LAN_CANDIDATES),
+            (CandidateKind::Public, MAX_PUBLIC_CANDIDATES),
+            (CandidateKind::Relay, MAX_RELAY_CANDIDATES),
+        ]
+        .into_iter()
+        .flat_map(|(kind, cap)| {
+            (1..=cap).map(move |i| Candidate {
+                kind,
+                provenance: if kind == CandidateKind::Public {
+                    CandidateProvenance::Observed
+                } else {
+                    CandidateProvenance::SelfReported
+                },
+                addr: match kind {
+                    CandidateKind::Lan => {
+                        Some(format!("[fd12:3456:789a:bcde:1234:5678:abcd:{i:x}]:65535"))
+                    }
+                    CandidateKind::Public => {
+                        Some(format!("[2600:3456:789a:bcde:1234:5678:abcd:{i:x}]:65535"))
+                    }
+                    CandidateKind::Relay => None,
+                },
+                generation: DecimalString::from(i as u64),
+                observed_at_ms: DecimalString::from(NOW),
+                expires_at_ms: DecimalString::from(EXPIRY),
+            })
+        })
+        .collect::<Vec<_>>();
+        let devices = (0..MAX_REGISTRY_DEVICES)
+            .map(|i| {
+                let device = DeviceKeypair::generate().unwrap();
+                RegistryRow {
+                    x25519_pubkey_hex: device.public().to_hex(),
+                    ed25519_pubkey_hex: device
+                        .require_cloud_signing_key()
+                        .unwrap()
+                        .public_key_hex(),
+                    name: format!("Computer {i}"),
+                    platform: "linux".into(),
+                    capabilities: vec!["fed-serve".into()],
+                    candidates: candidates.clone(),
+                    last_seen_ms: DecimalString::from(NOW),
+                    online: true,
+                    reenrolled_after_tombstone: false,
+                    enrollment_id: String::new(),
+                    supersession_generation: None,
+                }
+            })
+            .collect();
+        let key = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+        reply.registry_snapshot = SignedEnvelope::sign(
+            SignedPayload::RegistrySnapshot(RegistrySnapshot {
+                devices,
+                server_seq: DecimalString::from(1),
+            }),
+            &key,
+        )
+        .unwrap()
+        .to_raw()
+        .unwrap();
+        // The HTTP snapshot carries no server sequence or cursor.
+        reply
+            .registry_snapshot
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove("server_seq");
+        reply.registry_snapshot.sig_hex = key.sign_value(&reply.registry_snapshot.payload).unwrap();
+        let reply = EnrollmentSuccess::Active(reply);
+        assert!(serde_json::to_vec(&reply).unwrap().len() > 64 * 1024);
+        let peer = tokio::spawn(async move {
+            exchange(
+                &listener,
+                "POST /v1/device/enroll/challenge HTTP/1.1",
+                "human",
+                ChallengeBody {
+                    challenge_id: CHALLENGE.into(),
+                    nonce: NONCE.into(),
+                    server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                    expires_at_ms: DecimalString::from(EXPIRY),
+                },
+            )
+            .await;
+            exchange(&listener, "POST /v1/device/enroll HTTP/1.1", "human", reply).await;
+        });
+        let store = Arc::new(Memory::default());
+        let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
+        assert!(matches!(
+            client.start(start_params(url, ACCOUNT)).await.unwrap(),
+            EnrollmentOutcome::Active { .. }
+        ));
+        peer.await.unwrap();
+        assert_eq!(store.renewal_token().unwrap(), bearer);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn active_reply_must_match_the_enrollment_account_and_device_before_writing() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let device = Arc::new(DeviceKeypair::generate().unwrap());
@@ -534,6 +750,50 @@ async fn enrollment_start_and_poll_recover_a_saved_install_first() {
         assert_eq!(state.active, Some((installed, pin())));
         assert!(state.transition.is_none());
     }
+}
+
+#[tokio::test]
+async fn cancelled_install_keeps_writer_reserved_until_journal_deletion() {
+    let store = Arc::new(Memory::default());
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let client = Arc::new(client(Arc::clone(&store), Arc::clone(&device), false));
+    let first = token(&device, EXPIRY, "first");
+    let second = token(&device, EXPIRY, "second");
+    let (entered, deleting) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    store.0.lock().unwrap().pause_delete = Some((entered, release));
+    let install = |bearer| {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let EnrollmentSuccess::Active(reply) = active_reply(bearer) else {
+                unreachable!()
+            };
+            client.install(reply.into_credential_response(), None).await
+        })
+    };
+    let pending = install(first.clone());
+    timeout(Duration::from_secs(30), deleting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.renewal_token().unwrap(), first);
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+
+    let mut pending = install(second.clone());
+    let premature = timeout(Duration::from_millis(100), &mut pending).await;
+    resume.send(()).unwrap();
+    assert!(
+        premature.is_err(),
+        "second journal worker ran before the first released its writer reservation: {premature:?}"
+    );
+    timeout(Duration::from_secs(30), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.renewal_token().unwrap(), second);
+    assert!(store.0.lock().unwrap().transition.is_none());
 }
 
 #[tokio::test]

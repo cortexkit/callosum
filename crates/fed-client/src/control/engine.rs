@@ -232,11 +232,13 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     }
                 }
                 let mut healthy_since = None;
+                let mut rejected_bearer = None;
                 let outcome = self
                     .run_session(
                         relay_requests,
                         candidates.as_deref_mut(),
                         &mut healthy_since,
+                        &mut rejected_bearer,
                     )
                     .await;
                 backoff = backoff_after_session(
@@ -257,10 +259,11 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     }
                     Err(ControlError::CredentialExpired) => {
                         self.host.status(ControlStatus::Refused);
-                        if !resume_after_credential_expired(
+                        if !resume_after_rejection(
                             renewal,
                             &self.credentials,
                             self.shutdown,
+                            rejected_bearer.as_deref(),
                         )
                         .await
                         {
@@ -301,7 +304,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         relay_requests: &mut RelayControlReceiver,
         candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
     ) -> Result<(), ControlError> {
-        self.run_session(relay_requests, candidate_updates, &mut None)
+        self.run_session(relay_requests, candidate_updates, &mut None, &mut None)
             .await
     }
 
@@ -310,12 +313,36 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         relay_requests: &mut RelayControlReceiver,
         candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
         healthy_since: &mut Option<Instant>,
+        rejected_bearer: &mut Option<String>,
     ) -> Result<(), ControlError> {
         let reconnect_generation = self.host.begin_reconnect();
         let credentials = Arc::clone(&self.credentials);
         let credential = blocking_control_unit(move || credentials.credential())
             .await
             .map_err(|error| ControlError::LocalCredential(error.to_string()))??;
+        let result = self
+            .run_session_with_credential(
+                &credential,
+                reconnect_generation,
+                relay_requests,
+                candidate_updates,
+                healthy_since,
+            )
+            .await;
+        if matches!(result, Err(ControlError::CredentialExpired)) {
+            *rejected_bearer = Some(credential.device_token);
+        }
+        result
+    }
+
+    async fn run_session_with_credential(
+        &self,
+        credential: &ControlCredential,
+        reconnect_generation: u64,
+        relay_requests: &mut RelayControlReceiver,
+        candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
+        healthy_since: &mut Option<Instant>,
+    ) -> Result<(), ControlError> {
         // Dial even when the token's expiry is in the local past: the service
         // judges expiry, and a 401 or 4003 device_token_expired enters renewal.
         let claims = decode_device_token_claims(&credential.device_token)?;
@@ -392,7 +419,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         run_authenticated_control_session(
             &mut ws,
             self,
-            &credential,
+            credential,
             &claims,
             challenge,
             reconnect_generation,
@@ -421,28 +448,37 @@ pub fn backoff_after_session(current: Duration, _ended_ok: bool, lasted: Duratio
     }
 }
 
+#[cfg(feature = "test-probes")]
 pub async fn resume_after_credential_expired(
     renewal: &Renewal,
     credentials: &Arc<dyn ControlCredentials>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
+    let rejected = current_token(credentials, shutdown).await;
+    resume_after_rejection(renewal, credentials, shutdown, rejected.as_deref()).await
+}
+
+async fn resume_after_rejection(
+    renewal: &Renewal,
+    credentials: &Arc<dyn ControlCredentials>,
+    shutdown: &tokio_util::sync::CancellationToken,
+    rejected: Option<&str>,
+) -> bool {
     if shutdown.is_cancelled() {
         return false;
     }
-    let rejected_token = current_token(credentials, shutdown).await;
     loop {
         if current_token(credentials, shutdown)
             .await
             .is_some_and(|token| {
-                Some(&token) != rejected_token.as_ref()
-                    && decode_device_token_claims(&token).is_ok()
+                Some(token.as_str()) != rejected && decode_device_token_claims(&token).is_ok()
             })
         {
             return true;
         }
         let outcome = tokio::select! {
             () = shutdown.cancelled() => return false,
-            outcome = renewal.check(true) => outcome,
+            outcome = renewal.check_after_rejection(rejected) => outcome,
         };
         let deadline = match outcome {
             CheckOutcome::Usable => return true,

@@ -1,11 +1,17 @@
 use super::{MemoryStore, StoreError, ABSENCE, GUARD};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::control::{
     account_binding_for_pin, relay_control_channel, ControlClient, ControlCredential,
     ControlCredentials, ControlError, RegistryMirror, RegistryStore, RegistryUpdate,
     RegistryUpdateView, RelayControlError,
+};
+use cortexkit_fed_client::{
+    renewal::{
+        CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
+    },
+    CredentialStore,
 };
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
@@ -99,6 +105,115 @@ impl ControlCredentials for Credentials {
             account_signing_key: self.1.clone(),
         })
     }
+}
+
+struct RenewingCredentials(Mutex<String>, AccountSigningKeyPin);
+
+impl ControlCredentials for RenewingCredentials {
+    fn credential(&self) -> Result<ControlCredential, ControlError> {
+        Ok(ControlCredential {
+            device_token: self.0.lock().unwrap().clone(),
+            account_signing_key: self.1.clone(),
+        })
+    }
+}
+
+impl CredentialStore for RenewingCredentials {
+    fn renewal_token(&self) -> Result<String, StoreError> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn account_pin(&self) -> Result<Option<(String, AccountSigningKeyPin)>, StoreError> {
+        Ok(Some((RENEW_ACCOUNT.into(), self.1.clone())))
+    }
+    fn publish_sign_in(&self, _: String, _: AccountSigningKeyPin) -> Result<(), StoreError> {
+        unreachable!()
+    }
+    fn renew(&self, expected: &str, replacement: String) -> Result<bool, StoreError> {
+        let mut token = self.0.lock().unwrap();
+        if *token != expected {
+            return Ok(false);
+        }
+        *token = replacement;
+        Ok(true)
+    }
+    fn persist_renewal(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+const RENEW_ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const RENEW_NOW: u64 = 1_800_000_000_000;
+const LONG_EXPIRY: u64 = RENEW_NOW + 60 * 86_400_000;
+struct FixedRenewalClock;
+impl RenewalClock for FixedRenewalClock {
+    fn now_ms(&self) -> u64 {
+        RENEW_NOW
+    }
+}
+
+struct TwoRenewalExchanges([(String, String, u64); 2]);
+
+#[async_trait::async_trait]
+impl RenewalHttp for TwoRenewalExchanges {
+    async fn post(
+        &self,
+        _: &str,
+        bearer: &str,
+        body: Option<RenewRequest>,
+    ) -> Result<HttpReply, TransportFailure> {
+        let (_, replacement, expiry) = self
+            .0
+            .iter()
+            .find(|(expected, _, _)| expected == bearer)
+            .expect("unexpected renewal bearer");
+        let body = if body.is_some() {
+            serde_json::json!({"device_token": replacement, "token_expires_at_ms": expiry.to_string()})
+        } else {
+            serde_json::json!({"challenge_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q", "nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "expires_at_ms":(RENEW_NOW + 300_000).to_string()})
+        };
+        Ok(HttpReply {
+            status: 200,
+            retry_after_s: None,
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // The handshake callback uses tungstenite's HTTP error type.
+async fn control_renews_the_same_bearer_again_if_the_service_rejects_it() {
+    timeout(GUARD, async {
+        let cloud = CloudScript::new().await;
+        let bearer = |seal: &str, expiry: u64| format!("{}.{seal}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({
+            "account_id": RENEW_ACCOUNT, "x25519_pubkey_hex": cloud.identity.public().to_hex(),
+            "token_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q", "token_version":"1", "expires_at_ms":expiry.to_string(),
+        })).unwrap()));
+        let (t0, t1, t2) = (bearer("first", RENEW_NOW), bearer("second", LONG_EXPIRY), bearer("third", LONG_EXPIRY + 1));
+        let credentials = Arc::new(RenewingCredentials(Mutex::new(t0.clone()), cloud.account_key.pin()));
+        let renewal = Renewal::new(credentials.clone(), Arc::new(cloud.identity.clone()), Arc::new(cloud.identity.clone()),
+            &cloud.config.control_url, Arc::new(TwoRenewalExchanges([(t0, t1.clone(), LONG_EXPIRY), (t1.clone(), t2.clone(), LONG_EXPIRY + 1)])), Arc::new(FixedRenewalClock));
+        assert_eq!(renewal.check(false).await, CheckOutcome::Usable);
+        assert_eq!(credentials.renewal_token().unwrap(), t1);
+
+        let stop = CancellationToken::new();
+        let mirror = RegistryMirror::new(MemoryStore::new());
+        let client = ControlClient::new(&cloud.config, &cloud.identity, &cloud.identity, credentials, &mirror, &stop);
+        let (_relay, mut requests) = relay_control_channel();
+        let server = async {
+            for expected in [t1, t2] {
+                let (socket, _) = cloud.listener.accept().await.unwrap();
+                let (sent, observed) = tokio::sync::oneshot::channel();
+                let _ = accept_hdr_async(socket, |request: &Request, _: Response| {
+                    let _ = sent.send(request.headers()["authorization"].to_str().unwrap().to_owned());
+                    Err(tokio_tungstenite::tungstenite::http::Response::builder().status(401).body(Some(r#"{"error":"device_token_expired"}"#.into())).unwrap())
+                }).await;
+                let matches = observed.await.unwrap() == format!("Bearer {expected}");
+                assert!(matches, "service-rejected bearer was dialed again");
+            }
+            stop.cancel();
+        };
+        tokio::join!(client.run(&renewal, &mut requests, None), server);
+    }).await.unwrap();
 }
 
 pub(super) struct CloudScript {

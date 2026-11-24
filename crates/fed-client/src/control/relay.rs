@@ -174,6 +174,8 @@ pub enum RelayControlError {
         code: String,
         /// Service diagnostic.
         message: String,
+        /// Minimum delay requested by the service before another relay open.
+        retry_after_ms: Option<u64>,
     },
     /// A control message could not be processed.
     Protocol(String),
@@ -190,7 +192,7 @@ impl fmt::Display for RelayControlError {
             Self::Unavailable => write!(f, "rendezvous control websocket is unavailable"),
             Self::Disconnected => write!(f, "rendezvous control websocket disconnected"),
             Self::DuplicatePending => write!(f, "relay_open already pending for this peer"),
-            Self::Refused { code, message } => {
+            Self::Refused { code, message, .. } => {
                 write!(f, "relay_open refused with {code}: {message}")
             }
             Self::Protocol(message) => {
@@ -270,7 +272,7 @@ impl RelayControlReceiver {
         self.rx.recv().await
     }
 
-    #[cfg(feature = "test-probes")]
+    #[cfg(any(test, feature = "test-probes"))]
     #[doc(hidden)]
     pub async fn recv(&mut self) -> Option<RelayOpenRequest> {
         self.recv_request().await.map(|queued| queued.request)
@@ -406,6 +408,10 @@ impl PendingRelayGrants {
         let _ = response.send(Err(RelayControlError::Refused {
             code: refusal.code.clone(),
             message: refusal.message.clone(),
+            retry_after_ms: refusal
+                .retry_after_ms
+                .as_ref()
+                .and_then(|delay| delay.parse_u64().ok()),
         }));
         true
     }
@@ -446,10 +452,10 @@ pub enum GrantRoute {
     Discarded,
 }
 
-/// Routes a relay_grant and returns it when it is the target side's
-/// unsolicited copy. Only the attempt-receipt write runs on the blocking pool:
-/// the waiter map stays with the session, so a failed write can cost at most
-/// the one grant it was writing for, never the other pending opens.
+/// Routes a relay grant or returns an unsolicited copy for the target side.
+/// If receipt capture fails, this helper disconnects that grant's waiter and
+/// returns the error. The control loop then ends the session, dropping the
+/// waiter map and disconnecting the other pending opens.
 pub async fn route_relay_grant_with<C, F>(
     pending: &mut PendingRelayGrants,
     ticket: RelayGrantTicket,

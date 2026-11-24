@@ -24,7 +24,7 @@ use fed_core::{
     },
     transport::{initiate, respond, NoiseSession},
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use tokio::{
     io::DuplexStream,
     runtime::Handle,
@@ -56,6 +56,7 @@ struct State {
     rows: BTreeMap<u64, (String, SendLogRow)>,
     poisoned: HashSet<(String, String)>,
     poison_failures: usize,
+    recorded_settlement_failures: usize,
     pins: HashSet<PublicKey>,
     registry: BTreeMap<(String, PublicKey), fed_core::rdv::RegistryRow>,
     registry_commits: usize,
@@ -224,6 +225,15 @@ impl ClientStore for MemoryStore {
         body: &[u8],
         binary: bool,
     ) -> Result<SettlementTransition, StoreError> {
+        {
+            let mut log = self.state.lock().unwrap();
+            if log.recorded_settlement_failures != 0 {
+                log.recorded_settlement_failures -= 1;
+                return Err(StoreError::Backend(
+                    "injected recorded settlement failure".into(),
+                ));
+            }
+        }
         Ok(self.settle(
             effect,
             SendLogState::Recorded {
@@ -827,6 +837,41 @@ async fn recovery_barrier_blocks_every_mutating_session_but_not_pure_calls() {
 }
 
 #[tokio::test]
+async fn failed_successor_install_preserves_incumbent_mutation_lane() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect(&client, true).await;
+    let incumbent = wire.install(&client).await;
+    let (effect, mutation) = start_mutation(&client, &incumbent, &mut wire).await;
+    mutation
+        .settle_live(
+            Terminal {
+                kind: CallFrameKind::Response,
+                binary: false,
+                body: b"{}".to_vec(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut successor = Wire::connect(&client, true).await;
+    let install = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor.peer.fence();
+    assert!(timeout(GUARD, install).await.unwrap().unwrap().is_err());
+
+    let next = timeout(
+        GUARD,
+        client.begin_mutation(&incumbent, "remote".into(), "run".into()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(next.effect().seq, effect.seq + 1);
+    next.settle_never_written().await.unwrap();
+}
+
+#[tokio::test]
 async fn feature_stability_refuses_downgrade_then_recovers_on_compatible_hello() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let mut original = Wire::connect(&client, true).await;
@@ -1304,6 +1349,91 @@ async fn origin_call_framed_mutation_waits_for_intent_and_settlement_acknowledgm
 }
 
 #[tokio::test]
+async fn cancelled_before_enqueue_during_intent_write_keeps_live_mutations_usable() {
+    assert_cancelled_before_enqueue(false).await;
+}
+
+#[tokio::test]
+async fn cancelled_before_enqueue_on_full_writer_keeps_live_mutations_usable() {
+    assert_cancelled_before_enqueue(true).await;
+}
+
+async fn assert_cancelled_before_enqueue(full_writer: bool) {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let handle = wire.origin.clone();
+    let mut slots = Vec::new();
+    let pause = if full_writer {
+        while let Some(slot) = tokio::task::unconstrained(handle.reserve_send()).now_or_never() {
+            slots.push(slot.unwrap());
+        }
+        assert!(!slots.is_empty());
+        None
+    } else {
+        Some(MemoryStore::pause_commit(&store.next_intent_pause))
+    };
+    let call = || {
+        let client = Arc::clone(&client);
+        let session = session.clone();
+        tokio::spawn(async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        })
+    };
+    let first = call();
+    let commit = match pause {
+        Some((started, commit)) => {
+            timeout(GUARD, started).await.unwrap().unwrap();
+            Some(commit)
+        }
+        None => {
+            timeout(GUARD, async {
+                while !session.origin.has_recovery_waiter() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            None
+        }
+    };
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    if let Some(commit) = commit {
+        commit.send(()).unwrap();
+    }
+    drop(slots);
+
+    let mut second = call();
+    let effect = timeout(GUARD, async {
+        tokio::select! {
+            effect = wire.chunk(true) => effect,
+            result = &mut second => panic!("second mutation failed before queueing: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(effect.seq, 2, "only the second mutation may reach the peer");
+    let first_effect = EffectRef {
+        seq: 1,
+        ..effect.clone()
+    };
+    assert!(matches!(
+        row_state(&client, first_effect).await,
+        SendLogState::NotSent
+    ));
+    wire.write_terminal(&effect, &busy()).await;
+    assert_eq!(
+        timeout(GUARD, second).await.unwrap().unwrap().unwrap(),
+        busy()
+    );
+}
+
+#[tokio::test]
 async fn origin_call_rechecks_catalog_after_intent_before_enqueueing() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
@@ -1573,6 +1703,68 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
 }
 
 #[tokio::test]
+async fn failed_live_settlement_identifies_effect_and_retires_for_recovery() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let call = |session: OriginSession| {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        })
+    };
+    let pending = call(session);
+    let effect = wire.chunk(true).await;
+    store.state.lock().unwrap().recorded_settlement_failures = 1;
+    let response = Terminal {
+        kind: CallFrameKind::Response,
+        binary: true,
+        body: vec![0xff],
+    };
+    wire.write_terminal(&effect, &response).await;
+    let result = timeout(GUARD, pending).await.unwrap().unwrap();
+    assert!(
+        matches!(&result, Err(OriginCallError::OutcomeUnknown { effect: actual, .. }) if *actual == effect),
+        "{result:?}"
+    );
+    assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let install = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    let session = timeout(GUARD, install).await.unwrap().unwrap().unwrap();
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Recorded { .. }
+    ));
+    *successor.origin_route.lock().unwrap() = Some(session.clone());
+    assert!(successor.catalog(2, "mutate").await);
+    let pending = call(session);
+    let next = successor.chunk(true).await;
+    assert_eq!(
+        next.seq,
+        effect.seq + 1,
+        "the recovered mutation must not be sent again"
+    );
+    successor.write_terminal(&next, &response).await;
+    assert_eq!(
+        timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
+        response
+    );
+}
+
+#[tokio::test]
 async fn origin_call_recovers_an_opaque_response_without_resending() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
@@ -1777,6 +1969,16 @@ impl LeafPeer {
         remote: (DuplexStream, NoiseSession),
         params: HelloParams,
     ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+        Self::connect_transport_with_rekey(client, local, remote, params, None).await
+    }
+
+    async fn connect_transport_with_rekey(
+        client: &Arc<Client>,
+        local: (DuplexStream, NoiseSession),
+        remote: (DuplexStream, NoiseSession),
+        params: HelloParams,
+        rekey: Option<oneshot::Sender<fed_core::session::RekeyTrigger>>,
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
         let (local, leaf_noise) = local;
         let (mut remote, mut server_noise) = remote;
         let client = Arc::clone(client);
@@ -1786,9 +1988,16 @@ impl LeafPeer {
             .await
             .unwrap();
         let opened = tokio::spawn(async move {
-            client
-                .open_leaf_session(local, leaf_noise, "leaf".into())
-                .await
+            if let Some(rekey) = rekey {
+                client
+                    .open_leaf(local, leaf_noise, "leaf".into(), None, Some(rekey))
+                    .await
+                    .map(|(session, _)| session)
+            } else {
+                client
+                    .open_leaf_session(local, leaf_noise, "leaf".into())
+                    .await
+            }
         });
         let hello = exchange_hello(&mut remote, &mut server_noise, &params)
             .await
@@ -1846,6 +2055,62 @@ impl LeafPeer {
         .unwrap()
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn leaf_rekey_drains_an_admitted_pure_call_before_rotation_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (local, remote) = leaf_transport().await;
+    let (trigger, rekey) = oneshot::channel();
+    let (opened, mut peer) = LeafPeer::connect_transport_with_rekey(
+        &client,
+        local,
+        remote,
+        serving_hello(),
+        Some(trigger),
+    )
+    .await;
+    peer.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    session.apply_catalog(1, br#"{"modules":[]}"#).unwrap();
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { unary_chunk(&client, &session).await }
+    });
+    let FedHeader::Call { effect, .. } = peer.next_frame().await.header else {
+        panic!("expected the call to be admitted before rekey");
+    };
+    assert!(rekey.await.unwrap().request());
+    timeout(
+        GUARD,
+        peer.handle.send(OutboundFrame {
+            header_json: call_frame_header(
+                &effect.incarnation,
+                effect.seq,
+                "response",
+                false,
+                true,
+                false,
+            ),
+            body: b"{}".to_vec(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        timeout(GUARD, pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .body,
+        b"{}"
+    );
+    let closed = timeout(GUARD, peer.events.recv()).await.unwrap();
+    assert!(
+        matches!(closed, Some(SessionEvent::Closed(CloseReason::PeerBye { code })) if code == "fed_rekey")
+    );
 }
 
 #[tokio::test]

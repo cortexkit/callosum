@@ -251,11 +251,17 @@ pub struct EnrollmentClient {
     identity: Arc<dyn IdentityProvider>,
     signer: Arc<dyn CloudSigner>,
     allow_insecure_http: bool,
-    writer: tokio::sync::Mutex<()>,
+    writer: Arc<tokio::sync::Mutex<()>>,
     work: Arc<Work>,
 }
 
+type WriterReservation = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 impl EnrollmentClient {
+    async fn reserve_writer(&self) -> WriterReservation {
+        Arc::new(self.writer.clone().lock_owned().await)
+    }
+
     /// Construct an enrollment client around caller-owned keys and storage.
     /// A client without a push provider neither stages nor installs push keys.
     pub fn new(
@@ -291,8 +297,8 @@ impl EnrollmentClient {
         &self,
         params: StartEnrollment,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
-        let _writer = self.writer.lock().await;
-        self.recover_unlocked().await?;
+        let writer = self.reserve_writer().await;
+        self.recover_unlocked(&writer).await?;
         if self.pending().await?.is_some() {
             return Err(invalid("a pending enrollment already exists"));
         }
@@ -358,7 +364,7 @@ impl EnrollmentClient {
             .await?;
         match response {
             EnrollmentSuccess::Active(active) => {
-                self.install_active(active, &params.account_id, push_key)
+                self.install_active(&writer, active, &params.account_id, push_key)
                     .await
             }
             EnrollmentSuccess::Pending {
@@ -398,8 +404,8 @@ impl EnrollmentClient {
         requested_base: Option<&str>,
         poll_errors: u32,
     ) -> Result<Option<EnrollmentOutcome>, EnrollmentError> {
-        let _writer = self.writer.lock().await;
-        self.recover_unlocked().await?;
+        let writer = self.reserve_writer().await;
+        self.recover_unlocked(&writer).await?;
         let Some(mut pending) = self.pending().await? else {
             return Ok(None);
         };
@@ -413,6 +419,7 @@ impl EnrollmentClient {
             Poll::Ready(active) => {
                 let outcome = self
                     .install_active(
+                        &writer,
                         *active,
                         &pending.enrollment.account,
                         pending.push_seal_pubkey_hex,
@@ -661,7 +668,7 @@ impl EnrollmentClient {
             Err(error) => match retry_delay(&error, &mut errors) {
                 Some(next) => pending_card(pending, next.as_secs(), errors).map(Poll::Waiting),
                 None => {
-                    if matches!(error, EnrollmentError::Refusal { .. }) {
+                    if terminal_poll_refusal(&error) {
                         self.delete_pending().await?;
                     }
                     Err(error)
@@ -740,10 +747,6 @@ fn delay(errors: u32, retry: u64, jittered: u64) -> Duration {
 
 fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
     match error {
-        EnrollmentError::Transport => {
-            *errors = errors.saturating_add(1);
-            Some(delay(*errors, 0, jitter()))
-        }
         EnrollmentError::Refusal {
             status: 429 | 503,
             retry,
@@ -752,8 +755,26 @@ fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
         EnrollmentError::Refusal { code, .. } if code == "device_pending" => {
             Some(delay(0, 0, jitter()))
         }
+        EnrollmentError::Transport
+        | EnrollmentError::Refusal {
+            status: 500..=599, ..
+        } => {
+            *errors = errors.saturating_add(1);
+            Some(delay(*errors, 0, jitter()))
+        }
+        EnrollmentError::Refusal {
+            status: 409, code, ..
+        } if matches!(code.as_str(), "challenge_expired" | "challenge_spent") => {
+            *errors = errors.saturating_add(1);
+            Some(delay(*errors, 0, jitter()))
+        }
         _ => None,
     }
+}
+
+fn terminal_poll_refusal(error: &EnrollmentError) -> bool {
+    matches!(error, EnrollmentError::Refusal { status, code, .. }
+        if matches!((*status, code.as_str()), (403, "account_not_active") | (409, "enrollment_cancelled")))
 }
 
 fn validate_key(required: bool, public: Option<&str>, record: &str) -> Result<(), EnrollmentError> {
