@@ -272,11 +272,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let guard = self.peer_guard(&lane).await?;
         let generation = lane
             .generation
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                old.checked_add(1)
-            })
-            .map_err(|_| CoordinatorError::LaneUnavailable)?
-            + 1;
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .ok_or(CoordinatorError::LaneUnavailable)?;
         let supported = negotiated.peer_supports_effects();
         let permit = RecoveryPermit::with_guard(guard, Arc::clone(&self.work));
         let stability =
@@ -339,6 +337,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         );
         let origin = OriginWire::new(negotiated.clone(), highwater, Arc::clone(&lane.replies));
         let watches = WatchSession::with_work(handle.clone(), negotiated, Arc::clone(&self.work));
+        // The recovery permit still holds the lane. A failed attempt must not
+        // publish a generation or fence the incumbent's mutation admission.
+        lane.generation.store(generation, Ordering::Release);
         Ok(OriginSession {
             handle,
             peer,

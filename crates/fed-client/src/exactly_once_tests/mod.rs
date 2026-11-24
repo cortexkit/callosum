@@ -837,6 +837,41 @@ async fn recovery_barrier_blocks_every_mutating_session_but_not_pure_calls() {
 }
 
 #[tokio::test]
+async fn failed_successor_install_preserves_incumbent_mutation_lane() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect(&client, true).await;
+    let incumbent = wire.install(&client).await;
+    let (effect, mutation) = start_mutation(&client, &incumbent, &mut wire).await;
+    mutation
+        .settle_live(
+            Terminal {
+                kind: CallFrameKind::Response,
+                binary: false,
+                body: b"{}".to_vec(),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut successor = Wire::connect(&client, true).await;
+    let install = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor.peer.fence();
+    assert!(timeout(GUARD, install).await.unwrap().unwrap().is_err());
+
+    let next = timeout(
+        GUARD,
+        client.begin_mutation(&incumbent, "remote".into(), "run".into()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(next.effect().seq, effect.seq + 1);
+    next.settle_never_written().await.unwrap();
+}
+
+#[tokio::test]
 async fn feature_stability_refuses_downgrade_then_recovers_on_compatible_hello() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let mut original = Wire::connect(&client, true).await;
