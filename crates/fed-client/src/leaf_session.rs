@@ -29,6 +29,7 @@ use crate::{
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     pending_status_queries, read_epoch_watermark, route_status_reply, ClientCoordinator,
     ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
+    ReconcileResult,
 };
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
@@ -170,6 +171,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if negotiated.peer_session_kind != SessionKind::Ordinary {
             return Err(LeafSessionError::Protocol);
         }
+        let fingerprint = peer.fingerprint();
+        if self
+            .leaf_epoch_poisoned(fingerprint.clone(), negotiated.peer_ledger_epoch.clone())
+            .await?
+        {
+            return Err(CoordinatorError::PoisonedEpoch.into());
+        }
 
         let generation = self
             .store_call(ClientStore::next_catalog_generation)
@@ -201,7 +209,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .map_err(CoordinatorError::Send)?;
 
         let install = self.install_session(
-            peer.fingerprint(),
+            fingerprint.clone(),
             &negotiated,
             handle,
             router.pending.clone(),
@@ -225,6 +233,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 }
             })
             .await;
+        }
+        if matches!(
+            result,
+            Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+        ) && self
+            .leaf_epoch_poisoned(fingerprint, negotiated.peer_ledger_epoch.clone())
+            .await?
+        {
+            return Err(CoordinatorError::PoisonedEpoch.into());
         }
         let session = result?;
         if negotiated.peer_supports_effects() {
@@ -307,6 +324,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
             LeafExit::Rotation
         })?;
         Ok((session, route_task))
+    }
+
+    async fn leaf_epoch_poisoned(
+        &self,
+        fingerprint: String,
+        epoch: String,
+    ) -> Result<bool, CoordinatorError> {
+        self.store_call(move |store| store.is_epoch_poisoned(&fingerprint, &epoch))
+            .await
     }
 }
 

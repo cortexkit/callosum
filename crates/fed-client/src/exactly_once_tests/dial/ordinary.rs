@@ -350,6 +350,62 @@ async fn leaf_dial_tries_next_carrier_after_hello_transport_loss() {
 }
 
 #[tokio::test]
+async fn leaf_reconnect_reports_poisoned_epoch_and_uses_maximum_backoff() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let (leaf, peer) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    store
+        .poison_epoch(&peer.public().fingerprint(), EPOCH, "contradictory status")
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = client
+        .reconnect_leaf(config(
+            &leaf,
+            &peer,
+            vec![listener.local_addr().unwrap().to_string()],
+        ))
+        .unwrap();
+    let (mut tcp, _) = timeout(GUARD, listener.accept()).await.unwrap().unwrap();
+    let mut noise = respond(&mut tcp, Arc::new(peer.clone()), &[leaf.public()])
+        .await
+        .unwrap();
+    exchange_hello(&mut tcp, &mut noise, &serving_hello())
+        .await
+        .unwrap();
+    timeout(GUARD, async {
+        tokio::select! {
+            result = link.session() => assert!(matches!(result, Err(CoordinatorError::PoisonedEpoch))),
+            _ = listener.accept() => panic!("peer was redialed before the host received a poisoned-epoch error"),
+        }
+    }).await.unwrap();
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(
+        listener.accept().now_or_never().is_none(),
+        "poisoned peer was redialed at the normal initial delay"
+    );
+    assert!(matches!(
+        link.session().now_or_never(),
+        Some(Err(CoordinatorError::PoisonedEpoch))
+    ));
+    tokio::time::resume();
+
+    let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    link.update_direct_candidates(vec![next.local_addr().unwrap().to_string()]);
+    let (mut tcp, _) = timeout(GUARD, next.accept()).await.unwrap().unwrap();
+    let mut noise = respond(&mut tcp, Arc::new(peer), &[leaf.public()])
+        .await
+        .unwrap();
+    let mut params = serving_hello();
+    params.ledger_epoch = "new-unpoisoned-epoch".into();
+    exchange_hello(&mut tcp, &mut noise, &params).await.unwrap();
+    let ready = timeout(GUARD, link.session()).await.unwrap().unwrap();
+    assert_eq!(ready.peer_epoch().ledger_epoch, params.ledger_epoch);
+}
+
+#[tokio::test]
 async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
