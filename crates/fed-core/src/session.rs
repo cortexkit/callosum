@@ -2020,7 +2020,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 permit = events.reserve(), if pending_event.is_some() => {
                     match permit {
                         Ok(permit) => permit.send(pending_event.take().unwrap()),
-                        Err(_) => { close!(CloseReason::LocalBye { code: "fed_shutdown".into() }); },
+                        Err(_) => {
+                            // Undeliverable events must not keep the biased permit arm
+                            // ready ahead of the write that flushes the bye.
+                            pending_event = None;
+                            staged_events.clear();
+                            close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
+                        },
                     }
                 },
                 granted = async { acquisition.as_mut().unwrap().future.as_mut().await }, if acquisition.is_some() => {
