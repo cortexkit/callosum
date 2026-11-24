@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    dial::{connect_direct_socket, DIAL_BACKOFF_INITIAL, DIRECT_CANDIDATE_BUDGET},
+    dial::{connect_direct_socket, next_dial_delay, DIAL_BACKOFF_INITIAL, DIRECT_CANDIDATE_BUDGET},
     relay_pipe::open_relay_pipe,
     RelayCarrier, RelayDialError,
 };
@@ -22,6 +22,18 @@ use crate::{
 use super::{wire::Wire, *};
 
 const GRANT_WAIT: Duration = Duration::from_secs(5);
+const PAIRING_BACKOFF_CAP: Duration = Duration::from_secs(8);
+
+enum RelayLegFailure {
+    Pairing(PairingFailure),
+    RetryAfter(Duration),
+}
+
+impl From<PairingFailure> for RelayLegFailure {
+    fn from(error: PairingFailure) -> Self {
+        Self::Pairing(error)
+    }
+}
 
 pub(super) struct Leg {
     pub(super) wire: Wire,
@@ -136,7 +148,7 @@ impl<S: RemotePairingStore> Context<S> {
         control: &crate::control::RelayControlHandle,
         signer: &dyn CloudSigner,
         admission: &Admission,
-    ) -> Result<Wire, PairingFailure> {
+    ) -> Result<Wire, RelayLegFailure> {
         self.admit(admission).await?;
         let peer = admission.target();
         let queued_context = Arc::clone(self);
@@ -152,9 +164,17 @@ impl<S: RemotePairingStore> Context<S> {
         let ticket = match ticket {
             Ok(ticket) if ticket.grant().side == PipeSide::A => ticket,
             Err(crate::control::RelayControlError::AdmissionRefused) => {
-                return Err(PairingFailure::NotAdmitted)
+                return Err(PairingFailure::NotAdmitted.into())
             }
-            _ => return Err(PairingFailure::Transport),
+            Err(crate::control::RelayControlError::Refused {
+                retry_after_ms: Some(delay),
+                ..
+            }) => {
+                return Err(RelayLegFailure::RetryAfter(
+                    Duration::from_millis(delay).min(Duration::from_secs(WINDOW_LIFETIME_S)),
+                ));
+            }
+            _ => return Err(PairingFailure::Transport.into()),
         };
         self.admit(admission).await?;
         let mut carrier = open_relay_pipe(self.identity.as_ref(), signer, peer, &ticket, |_| {})
@@ -209,9 +229,12 @@ impl<S: RemotePairingStore> Context<S> {
             if target.direct.is_empty() {
                 return pending().await;
             }
+            let mut backoff = DIAL_BACKOFF_INITIAL;
             loop {
                 match self.direct(target, &admission).await {
-                    Err(PairingFailure::Transport) => sleep(DIAL_BACKOFF_INITIAL).await,
+                    Err(PairingFailure::Transport) => {
+                        sleep(next_dial_delay(&mut backoff, PAIRING_BACKOFF_CAP)).await
+                    }
                     result => return result,
                 }
             }
@@ -220,11 +243,18 @@ impl<S: RemotePairingStore> Context<S> {
             let Some((control, signer)) = self.opener(target) else {
                 return pending().await;
             };
+            let mut backoff = DIAL_BACKOFF_INITIAL;
             loop {
                 match self.relay(control, signer.as_ref(), &admission).await {
                     Ok(wire) => break read_binding(wire).await,
-                    Err(PairingFailure::Transport) => sleep(DIAL_BACKOFF_INITIAL).await,
-                    Err(error) => break Err(error),
+                    Err(RelayLegFailure::RetryAfter(server_delay)) => {
+                        sleep(next_dial_delay(&mut backoff, PAIRING_BACKOFF_CAP).max(server_delay))
+                            .await;
+                    }
+                    Err(RelayLegFailure::Pairing(PairingFailure::Transport)) => {
+                        sleep(next_dial_delay(&mut backoff, PAIRING_BACKOFF_CAP)).await;
+                    }
+                    Err(RelayLegFailure::Pairing(error)) => break Err(error),
                 }
             }
         };
@@ -304,7 +334,12 @@ impl<S: RemotePairingStore> Context<S> {
             Ok(wire) => wire,
             Err(PairingFailure::Transport) => {
                 let (control, signer) = self.opener(target).ok_or(PairingFailure::Transport)?;
-                self.relay(control, signer.as_ref(), &admission).await?
+                self.relay(control, signer.as_ref(), &admission)
+                    .await
+                    .map_err(|error| match error {
+                        RelayLegFailure::Pairing(error) => error,
+                        RelayLegFailure::RetryAfter(_) => PairingFailure::Transport,
+                    })?
             }
             Err(error) => return Err(error),
         };

@@ -58,6 +58,8 @@ pub use error::ControlError;
 pub use registry::{
     account_binding_for_pin, RegistryMirror, RegistryStore, RegistryUpdate, RegistryUpdateView,
 };
+#[cfg(test)]
+pub(crate) use relay::PendingRelayGrants as TestPendingRelayGrants;
 pub use relay::{
     relay_control_channel, RelayControlError, RelayControlHandle, RelayControlReceiver,
     RelayGrantReceipt, RelayGrantTicket,

@@ -174,6 +174,8 @@ pub enum RelayControlError {
         code: String,
         /// Service diagnostic.
         message: String,
+        /// Minimum delay requested by the service before another relay open.
+        retry_after_ms: Option<u64>,
     },
     /// A control message could not be processed.
     Protocol(String),
@@ -190,7 +192,7 @@ impl fmt::Display for RelayControlError {
             Self::Unavailable => write!(f, "rendezvous control websocket is unavailable"),
             Self::Disconnected => write!(f, "rendezvous control websocket disconnected"),
             Self::DuplicatePending => write!(f, "relay_open already pending for this peer"),
-            Self::Refused { code, message } => {
+            Self::Refused { code, message, .. } => {
                 write!(f, "relay_open refused with {code}: {message}")
             }
             Self::Protocol(message) => {
@@ -270,7 +272,7 @@ impl RelayControlReceiver {
         self.rx.recv().await
     }
 
-    #[cfg(feature = "test-probes")]
+    #[cfg(any(test, feature = "test-probes"))]
     #[doc(hidden)]
     pub async fn recv(&mut self) -> Option<RelayOpenRequest> {
         self.recv_request().await.map(|queued| queued.request)
@@ -406,6 +408,10 @@ impl PendingRelayGrants {
         let _ = response.send(Err(RelayControlError::Refused {
             code: refusal.code.clone(),
             message: refusal.message.clone(),
+            retry_after_ms: refusal
+                .retry_after_ms
+                .as_ref()
+                .and_then(|delay| delay.parse_u64().ok()),
         }));
         true
     }
