@@ -364,7 +364,11 @@ impl ApprovalsHub {
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break,
-                    () = &mut wake => {},
+                    // A subscriber that arrives with no snapshot to show asks
+                    // for a read; keep that request for when the wait ends.
+                    () = &mut wake => {
+                        pending |= std::mem::take(&mut self.state.lock().unwrap().needs_refresh);
+                    }
                     () = tokio::time::sleep_until(idle + CACHE_GRACE) => {
                         let mut state = self.state.lock().unwrap();
                         if state.subscribers == 0 {
