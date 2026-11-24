@@ -864,7 +864,7 @@ fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSu
             }
         }
         for subnet in &interface.ipv6_subnets {
-            if matches!(subnet.network, IpAddr::V6(ip) if ip.segments()[0] & 0xfe00 == 0xfc00)
+            if matches!(subnet.network(), IpAddr::V6(ip) if ip.segments()[0] & 0xfe00 == 0xfc00)
                 && !subnets.contains(subnet)
             {
                 subnets.push(subnet.clone());

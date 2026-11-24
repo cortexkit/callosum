@@ -15,8 +15,8 @@ use super::message::{Candidate, CandidateKind, CandidateProvenance, DecimalStrin
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateSubnet {
-    pub network: IpAddr,
-    pub prefix_len: u8,
+    network: IpAddr,
+    prefix_len: u8,
 }
 
 impl PrivateSubnet {
@@ -28,6 +28,14 @@ impl PrivateSubnet {
             network: normalize_network(network, prefix_len),
             prefix_len,
         })
+    }
+
+    pub fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
