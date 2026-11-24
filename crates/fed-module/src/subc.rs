@@ -1665,6 +1665,10 @@ struct RouteBuildClassKey {
     session: String,
     target: String,
     scope: Option<String>,
+    /// The selector's scope reference and epoch, kept beside the serialized
+    /// selector so [`ConsumerDispatchShared::forget_route_build_classes`] can
+    /// tell which entries belong to a scope that has ended.
+    scope_epoch: Option<(String, Option<u64>)>,
 }
 
 /// The managed-route label of one call target, so calls and watches to the
@@ -1868,6 +1872,7 @@ impl ConsumerDispatchShared {
             target: route_target_label(target),
             scope: scope
                 .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
+            scope_epoch: scope.map(|scope| (scope.scope_ref.clone(), scope.scope_epoch)),
         };
         loop {
             let (closing, previous, start) = {
@@ -1928,6 +1933,32 @@ impl ConsumerDispatchShared {
                 return;
             }
         }
+    }
+
+    /// Drop the build-class records of routes bound under a scope that is no
+    /// longer live. Every claim gets a fresh scope reference and every base
+    /// re-epoch a new epoch, so a record whose scope ended can never be
+    /// looked up again; without this the map would grow by one entry per
+    /// claim scope for the life of the process. `live` answers whether a
+    /// scope reference at an epoch is still current. Unscoped routes are
+    /// kept: their keys are bounded by the sessions and modules in use.
+    pub(crate) fn forget_route_build_classes(&self, live: impl Fn(&str, Option<u64>) -> bool) {
+        self.route_build_classes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|key, _| {
+                key.scope_epoch
+                    .as_ref()
+                    .is_none_or(|(scope_ref, epoch)| live(scope_ref, *epoch))
+            });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn route_build_class_count(&self) -> usize {
+        self.route_build_classes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Register a receiver for daemon-originated channel-0 control pushes and
@@ -2773,9 +2804,11 @@ async fn vault_public_key(
 ///
 /// The distinctions are the serving half of exactly-once, so a wrong arm is a
 /// double execution or an abandoned mutation rather than a wrong log line:
-/// `Unavailable` asserts PROVEN NON-EXECUTION and lets the origin settle
-/// not_sent and retry, while `Ambiguous` admits the module may have run and
-/// forces reconciliation.
+/// `NotDispatched` is the only outcome that asserts PROVEN NON-EXECUTION of
+/// the whole call and lets the origin settle not_sent and retry, while
+/// `Ambiguous` admits the module may have run and forces reconciliation.
+/// Nothing here returns `DispatchOutcome::Unavailable`, which carries no
+/// such proof.
 fn classify_call_error(error: CallError) -> DispatchOutcome {
     // Read the daemon's route.open refusal while it is still typed: once the
     // error is turned into a string below, its code and detail are gone.
@@ -4396,11 +4429,11 @@ pub(crate) mod tests {
 
     /// Every SDK failure lands on the RIGHT side of the exactly-once boundary.
     ///
-    /// This mapping is the serving half of exactly-once. `Unavailable` asserts
-    /// PROVEN NON-EXECUTION -- the origin settles `not_sent` and is free to
-    /// retry -- while `Ambiguous` admits the module may have run and forces
-    /// reconciliation. So a swapped arm is a double execution or an abandoned
-    /// mutation, not a wrong log line.
+    /// This mapping is the serving half of exactly-once. `NotDispatched`
+    /// asserts PROVEN NON-EXECUTION -- the origin settles `not_sent` and is
+    /// free to retry -- while `Ambiguous` admits the module may have run and
+    /// forces reconciliation. So a swapped arm is a double execution or an
+    /// abandoned mutation, not a wrong log line.
     ///
     /// Each case is asserted by its own name rather than as a group, because
     /// the failure that matters is one arm drifting to a plausible-looking
