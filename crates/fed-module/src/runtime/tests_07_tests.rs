@@ -868,6 +868,47 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
+    /// A dormant promotion whose grace deadline passes just after the
+    /// successor was installed must close that session the ordinary way: the
+    /// peer is told why, and the session's own teardown runs and stops its
+    /// driver. Aborting the session task would skip both and leave the driver
+    /// running detached from the manager.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn dormant_promotion_past_its_deadline_closes_the_installed_session() {
+        let (root, store, mut manager, prepared, mut wire, _health) =
+            first_clean_activation_fixture().await;
+        let closed = Arc::new(Notify::new());
+        manager.activation_session_closed = Some(Arc::clone(&closed));
+        let session_closed = closed.notified();
+        tokio::pin!(session_closed);
+        session_closed.as_mut().enable();
+        manager.dormant_deadline_elapses_after_activation = true;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let dormant = DormantPeerState {
+            since: Instant::now(),
+            deadline,
+            negotiated: prepared.negotiated.clone(),
+            demand_gate: manager.link.enter_dormant(deadline, 1),
+        };
+        let guard = Duration::from_secs(30);
+        let transition = timeout(guard, manager.promote_dormant(dormant, prepared))
+            .await
+            .expect("dormant promotion did not finish");
+        assert!(matches!(transition, DormantTransition::Cleared));
+        timeout(guard, session_closed)
+            .await
+            .expect("the installed session ended without its own teardown");
+        loop {
+            if let FedHeader::Bye { code, .. } = wire.next_frame(guard).await.header {
+                assert_eq!(code, "fed_recovery_incomplete");
+                break;
+            }
+        }
+        manager.runtime.shared.shutdown.cancel();
+        drop((manager, wire, store));
+        std::fs::remove_dir_all(root).ok();
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn dormant_send_registers_waiter_before_observing_the_link_state() {

@@ -601,6 +601,8 @@ impl ConnectionManager {
             dormant_dial_attempts: StdMutex::new(None),
             #[cfg(test)]
             test_handshake_hash: None,
+            #[cfg(test)]
+            dormant_deadline_elapses_after_activation: false,
         }
     }
 
@@ -1345,10 +1347,19 @@ impl ConnectionManager {
                         Some(dormant.deadline),
                     )
                     .await;
-                if Instant::now() >= dormant.deadline {
+                if self.dormant_deadline_passed_after_activation(dormant.deadline) {
                     if let Some(active) = active {
-                        active.task.abort();
-                        let _ = active.task.await;
+                        // The session is already installed and serving. Close
+                        // it as a failed activation is closed, so the peer is
+                        // told why and the session's own teardown stops its
+                        // driver; aborting the task would skip both.
+                        self.finish_failed_activation(
+                            active.task,
+                            &active.handle,
+                            "fed_recovery_incomplete",
+                            "dormant reconnect grace elapsed",
+                        )
+                        .await;
                     }
                     self.partition_dormant("dormant reconnect grace elapsed")
                         .await;
@@ -1375,10 +1386,19 @@ impl ConnectionManager {
                         Some(dormant.deadline),
                     )
                     .await;
-                if Instant::now() >= dormant.deadline {
+                if self.dormant_deadline_passed_after_activation(dormant.deadline) {
                     if let Some(active) = active {
-                        active.task.abort();
-                        let _ = active.task.await;
+                        // The session is already installed and serving. Close
+                        // it as a failed activation is closed, so the peer is
+                        // told why and the session's own teardown stops its
+                        // driver; aborting the task would skip both.
+                        self.finish_failed_activation(
+                            active.task,
+                            &active.handle,
+                            "fed_recovery_incomplete",
+                            "dormant reconnect grace elapsed",
+                        )
+                        .await;
                     }
                     self.partition_dormant("dormant reconnect grace elapsed")
                         .await;
@@ -1394,6 +1414,15 @@ impl ConnectionManager {
                 unreachable!("dormant reconnects always use synchronous recovery")
             }
         }
+    }
+
+    /// Whether the grace deadline passed while the successor was activated.
+    fn dormant_deadline_passed_after_activation(&mut self, deadline: Instant) -> bool {
+        #[cfg(test)]
+        if std::mem::take(&mut self.dormant_deadline_elapses_after_activation) {
+            return true;
+        }
+        Instant::now() >= deadline
     }
 
     pub(super) async fn apply_control_to_dormant(

@@ -1722,6 +1722,10 @@ struct ConnectionManager {
     /// an assertion captured over a fixed hash.
     #[cfg(test)]
     test_handshake_hash: Option<[u8; 32]>,
+    /// Makes the next dormant promotion find its grace deadline elapsed just
+    /// after activation succeeds, the narrow window a test cannot hit by timing.
+    #[cfg(test)]
+    dormant_deadline_elapses_after_activation: bool,
 }
 
 // The listener bounds unauthenticated Noise handshakes, not authenticated
