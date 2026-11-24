@@ -1439,6 +1439,10 @@ pub struct Forwarder<D> {
     drain: Arc<ServingDrain>,
     #[cfg(test)]
     inline_output_wait: Arc<StdMutex<Option<TestInlineOutputWait>>>,
+    /// Parks the next call inside the final-start fence, so a test can let
+    /// the call's deadline pass while that fence is slow.
+    #[cfg(test)]
+    final_start_wait: Arc<StdMutex<Option<TestInlineOutputWait>>>,
     #[cfg(test)]
     output_attempt_order: Arc<StdMutex<Vec<u64>>>,
 }
@@ -1662,6 +1666,8 @@ impl<D: LocalDispatch> Forwarder<D> {
             #[cfg(test)]
             inline_output_wait: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
+            final_start_wait: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
             output_attempt_order: Arc::new(StdMutex::new(Vec::new())),
         }
     }
@@ -1701,6 +1707,14 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_final_start_wait(&self, wait: TestInlineOutputWait) {
+        *self
+            .final_start_wait
+            .lock()
+            .expect("final start wait lock poisoned") = Some(wait);
+    }
+
     pub(crate) fn output_sender(&self) -> mpsc::Sender<OutboundCallFrame> {
         self.out.clone()
     }
@@ -1713,6 +1727,18 @@ impl<D: LocalDispatch> Forwarder<D> {
         name: &str,
         snapshot: &DispatchAuthoritySnapshot,
     ) -> Result<Option<InboundDispatchGuard>, &'static str> {
+        #[cfg(test)]
+        {
+            let wait = self
+                .final_start_wait
+                .lock()
+                .expect("final start wait lock poisoned")
+                .take();
+            if let Some(wait) = wait {
+                let _ = wait.entered.send(());
+                let _ = wait.release.await;
+            }
+        }
         if surface == CallSurfaceKind::Management
             && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
         {
@@ -2567,6 +2593,25 @@ impl<D: LocalDispatch> Forwarder<D> {
                 );
             }
         };
+        // The fence above can wait on the vault lock and a store read, so
+        // the deadline may have passed since it was last checked. Refusing
+        // now writes no admitted row, so reconciliation can still prove the
+        // call never ran; admitting first would leave an abandoned row that
+        // reads as outcome-unknown. The wait below starts from this fresh
+        // reading too.
+        let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if elapsed_ms >= call.deadline_ms {
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    &canonical.name,
+                    "fed_deadline",
+                    "deadline exceeded",
+                )
+                .await,
+            );
+        }
         let admission = Arc::clone(&self.admission);
         let peer_fingerprint = self.peer_fingerprint.clone();
         let admission_call = call_meta.clone();
@@ -3028,6 +3073,24 @@ impl<D: LocalDispatch> Forwarder<D> {
                 );
             }
         };
+        // The fence above can wait on the vault lock and a store read, so the
+        // deadline may have passed since it was last checked. Refuse now,
+        // before the call is handed to the module, rather than start it only
+        // to cancel it at once.
+        if received_at.elapsed() >= Duration::from_millis(call.deadline_ms) {
+            reservation.release();
+            drop(permit);
+            return Some(
+                self.refuse(
+                    &effect,
+                    &call,
+                    &canonical.name,
+                    "fed_deadline",
+                    "deadline exceeded",
+                )
+                .await,
+            );
+        }
 
         prepared.timings = Some(timings);
         let task = self.dispatch_task(
@@ -10101,6 +10164,68 @@ mod tests {
         drop(rx);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A slow final-start fence (the phone-vault operations wait there for
+    /// the vault fence and a store read) can outlast the call's deadline after
+    /// the deadline was last checked. The call must then be refused before it
+    /// starts: a pure call is never handed to the module, and a ledgered call
+    /// writes no admitted row, so reconciliation can prove it never ran.
+    #[tokio::test(start_paused = true)]
+    async fn deadline_passing_in_final_start_refuses_before_dispatch_or_admission() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        for mutating in [false, true] {
+            let dispatch = Arc::new(FakeDispatch::never());
+            let (store, dir) = temp_store("final-start-deadline");
+            let (fwd, mut rx) = ledger_forwarder(
+                Arc::clone(&dispatch),
+                Arc::clone(&store),
+                4,
+                100,
+                100_000,
+                Duration::from_secs(30),
+            );
+            let (entered, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release) = tokio::sync::oneshot::channel();
+            fwd.install_final_start_wait(TestInlineOutputWait { entered, release });
+            let call = effects_call(1, "stub", "stub_echo", mutating);
+            let deadline = Duration::from_millis(call.deadline_ms);
+            {
+                let serving = fwd.on_call(peer, call);
+                tokio::pin!(serving);
+                tokio::select! {
+                    () = &mut serving => panic!("the call finished without reaching final start"),
+                    entered = entered_rx => entered.expect("final start is entered"),
+                }
+                tokio::time::advance(deadline + Duration::from_millis(1)).await;
+                release_tx.send(()).unwrap();
+                serving.await;
+            }
+            let frame = recv_frame(&mut rx, "the deadline refusal").await;
+            assert_eq!(error_code(&frame), "fed_deadline", "mutating={mutating}");
+            assert_eq!(
+                dispatch.calls.load(Ordering::SeqCst),
+                0,
+                "mutating={mutating}"
+            );
+            assert_eq!(
+                dispatch.cancels.load(Ordering::SeqCst),
+                0,
+                "an expired call must not be started and then cancelled; mutating={mutating}"
+            );
+            assert_eq!(
+                store.ledger_lookup("fp", &effect(1)).unwrap(),
+                LedgerAnswer::NotFound {
+                    ledger_complete: true,
+                },
+                "an expired call must leave no admitted row; mutating={mutating}"
+            );
+            drop(fwd);
+            drop(rx);
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[tokio::test]
