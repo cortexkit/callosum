@@ -195,6 +195,18 @@ mod share {
     }
 
     #[tokio::test]
+    async fn specialized_hello_refuses_out_of_range_transport_limits() {
+        for (field, value) in [("keepalive_interval_ms", 0), ("max_body_bytes", 0)] {
+            let mut hello = share_hello_doc();
+            hello[field] = json!(value);
+            let error = receive_hello_as(serde_json::to_vec(&hello).unwrap(), true)
+                .await
+                .expect_err("a share hello must obey the same transport limits");
+            assert_eq!(error.bye_code(), Some("fed_limits_unsupported"), "{field}");
+        }
+    }
+
+    #[tokio::test]
     async fn hello_session_kind_other_than_share_is_refused_with_limits_bye() {
         for value in [
             json!("sharing"),

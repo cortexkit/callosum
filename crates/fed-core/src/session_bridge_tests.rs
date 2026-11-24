@@ -118,6 +118,18 @@ mod leaf_bridge {
     }
 
     #[tokio::test]
+    async fn specialized_hello_refuses_out_of_range_transport_limits() {
+        for (field, value) in [("keepalive_interval_ms", 0), ("max_body_bytes", 0)] {
+            let mut hello = bridge_hello_doc(Some(BRIDGE_ID));
+            hello[field] = json!(value);
+            let error = receive_hello(serde_json::to_vec(&hello).unwrap(), true)
+                .await
+                .expect_err("a leaf-bridge hello must obey the same transport limits");
+            assert_eq!(error.bye_code(), Some("fed_limits_unsupported"), "{field}");
+        }
+    }
+
+    #[tokio::test]
     async fn bridge_hello_from_the_noise_responder_is_a_violation() {
         let error = receive_hello(serde_json::to_vec(&bridge_hello_doc(None)).unwrap(), false)
             .await

@@ -1021,14 +1021,15 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                 peer_session_kind.wire_value().unwrap_or("ordinary")
             )));
         }
+        theirs
+            .validate_common_limits()
+            .map_err(|e| limits(e.to_string()))?;
         // A share or bridge hello's identity fields are never read, so they
         // can never be stored (fed-wire §3.7, §3.9).
         let peer_announcement = if peer_session_kind != SessionKind::Ordinary {
             HelloAnnouncement::default()
         } else {
-            theirs
-                .validated_announcement()
-                .map_err(|e| limits(e.to_string()))?
+            theirs.announcement().map_err(|e| limits(e.to_string()))?
         };
         // A peer may send frames in the same Noise message as its hello, once
         // it has our hello (fed-wire §5, §6). Keep those bytes for the session
