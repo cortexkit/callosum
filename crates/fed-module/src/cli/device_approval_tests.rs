@@ -2187,3 +2187,99 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
     assert!(!enrollment_transition_path(&dir.credential()).exists());
     assert_eq!(server.finish(), 3);
 }
+
+type RemovalLookupPark = (PathBuf, Box<dyn FnOnce() + Send>);
+
+/// Test-only parks for the other-computer removal preflight, keyed by store path
+/// so concurrent tests that never install one are unaffected.
+static REMOVAL_LOOKUP_PARKS: std::sync::Mutex<Vec<RemovalLookupPark>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs the park installed for `store_path`, if any, just before the removal
+/// preflight opens the store.
+pub(super) fn park_removal_store_lookup(store_path: &Path) {
+    let park = {
+        let mut parks = REMOVAL_LOOKUP_PARKS.lock().unwrap();
+        parks
+            .iter()
+            .position(|(path, _)| path == store_path)
+            .map(|index| parks.remove(index).1)
+    };
+    if let Some(park) = park {
+        park();
+    }
+}
+
+/// The removal preflight opens SQLite connections, so it must not run on the
+/// async worker that serves the request: a slow store would stall every other
+/// task on that worker. The park below holds the store lookup until the test's
+/// own task (on the same single-threaded runtime) releases it, which only
+/// happens if the lookup runs off the runtime thread. The park's timeout is a
+/// hang guard for the failing case.
+#[test]
+fn removal_preflight_store_lookup_runs_off_the_async_worker_and_refuses_before_renewal() {
+    let dir = Dir::new();
+    let device = DeviceKeypair::generate().unwrap();
+    let key = dir.0.join("device.key");
+    device.save(&key).unwrap();
+    let server = Server::new(Vec::new());
+    let source = dir.source_with(Arc::new(device));
+    let store_path = dir.0.join("store.db");
+    let context = Arc::new(
+        crate::secret_ops::Context::new(
+            source.clone(),
+            key,
+            &server.url,
+            true,
+            store_path.clone(),
+            Arc::new(crate::rdv_renew::production(source, &server.url)),
+        )
+        .unwrap(),
+    );
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let released_while_parked = Arc::new(AtomicBool::new(false));
+    let observed = released_while_parked.clone();
+    REMOVAL_LOOKUP_PARKS.lock().unwrap().push((
+        store_path,
+        Box::new(move || {
+            let _ = entered_tx.send(());
+            let released = release_rx.recv_timeout(Duration::from_secs(30)).is_ok();
+            observed.store(released, Ordering::SeqCst);
+        }),
+    ));
+    let other = DeviceKeypair::generate().unwrap().public().to_hex();
+    let reply = test_runtime().block_on(async move {
+        let request = tokio::spawn(async move {
+            context
+                .handle(
+                    crate::secret_ops::REMOVE,
+                    Some(&subc_protocol::Principal::Direct),
+                    json!({
+                        "target": other,
+                        "account_token": "account-proof",
+                        "code": "1234-5678-9012",
+                    }),
+                )
+                .await
+        });
+        entered_rx.await.unwrap();
+        // This task only runs here while the lookup is parked when the lookup
+        // left the runtime thread.
+        let _ = release_tx.send(());
+        request.await.unwrap()
+    });
+    assert!(
+        released_while_parked.load(Ordering::SeqCst),
+        "the removal preflight blocked the async worker"
+    );
+    assert!(
+        matches!(
+            reply,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"
+        ),
+        "{reply:?}"
+    );
+    // A refused preflight never reaches credential renewal or the cloud.
+    assert_eq!(server.finish(), 0);
+}
