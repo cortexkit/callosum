@@ -731,8 +731,8 @@ impl SessionHandle {
         .await
     }
 
-    /// True once the driver has stopped and the session can carry no more
-    /// frames. The owner may not have processed the `Closed` event yet.
+    /// True once the session has stopped accepting commands. The driver may
+    /// still be flushing outbound frames or delivering events during close.
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
