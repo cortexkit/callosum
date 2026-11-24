@@ -8,7 +8,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::{
     enrollment::{
         enrollment_account, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-        PendingEnrollment, PushSealProvider, StartEnrollment,
+        PendingEnrollment, PushSealProvider, StartEnrollment, TerminalReason,
     },
     renewal::{
         CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
@@ -468,6 +468,32 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
 
 #[tokio::test]
 async fn poll_ends_on_enrollment_not_found() {
+    assert_terminal_poll_refusal(
+        "404 Not Found",
+        "enrollment_not_found",
+        TerminalReason::NotFound,
+        "device approval refused: enrollment_not_found (HTTP 404)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn poll_ends_on_inactive_account() {
+    assert_terminal_poll_refusal(
+        "403 Forbidden",
+        "account_not_active",
+        TerminalReason::AccountNotActive,
+        "device approval refused: account_not_active (HTTP 403)",
+    )
+    .await;
+}
+
+async fn assert_terminal_poll_refusal(
+    status: &'static str,
+    code: &'static str,
+    reason: TerminalReason,
+    message: &str,
+) {
     timeout(Duration::from_secs(30), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, store, _) = pending_poll_fixture(&listener);
@@ -477,26 +503,153 @@ async fn poll_ends_on_enrollment_not_found() {
                 &listener,
                 &format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1"),
                 "staged",
-                "404 Not Found",
-                json!({"error":"enrollment_not_found"}),
+                status,
+                json!({"error":code}),
             )
             .await;
         });
         let result = client.poll(None, 0).await;
         peer.await.unwrap();
-        let Err(error) = result else {
-            panic!("404 should end the enrollment attempt");
-        };
-        assert!(
-            matches!(&error, EnrollmentError::Terminal(reason) if reason.contains("enrollment_not_found")),
-            "{error:?}"
-        );
+        assert_terminal(result, reason, message);
         assert!(store.read_pending().unwrap().is_none());
         assert_eq!(store.0.lock().unwrap().active, active);
         assert!(client.poll(None, 0).await.unwrap().is_none());
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn poll_ends_on_cancelled_status() {
+    assert_terminal_poll_status(
+        |view| view.state = "cancelled".into(),
+        TerminalReason::Cancelled,
+        "enrollment cancelled; this computer was not enrolled",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn poll_ends_on_projection_failure() {
+    assert_terminal_poll_status(
+        |view| view.projection_failure = Some("enroll_limit".into()),
+        TerminalReason::Refused,
+        "enrollment refused: enroll_limit",
+    )
+    .await;
+}
+
+async fn assert_terminal_poll_status(
+    update_view: impl FnOnce(&mut EnrollmentView),
+    reason: TerminalReason,
+    message: &str,
+) {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, store, mut enrollment) = pending_poll_fixture(&listener);
+        update_view(&mut enrollment);
+        let peer =
+            tokio::spawn(async move { reply_enrollment_status(&listener, enrollment).await });
+        let result = client.poll(None, 0).await;
+        peer.await.unwrap();
+        assert_terminal(result, reason, message);
+        assert!(store.read_pending().unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn poll_ends_on_collect_cancelled_refusal() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, store, mut ready) = pending_poll_fixture(&listener);
+        ready.state = "active".into();
+        ready.state_version = "2".into();
+        ready.installation_acknowledged = true;
+        ready.access_ready = true;
+        let peer = tokio::spawn(async move {
+            let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+            let challenge = possession_challenge(&ready, "collect");
+            reply_enrollment_status(&listener, ready).await;
+            exchange(
+                &listener,
+                &format!("POST {path}/proof/challenge HTTP/1.1"),
+                "staged",
+                challenge,
+            )
+            .await;
+            exchange_status(
+                &listener,
+                &format!("POST {path}/collect HTTP/1.1"),
+                "staged",
+                "409 Conflict",
+                json!({"error":"enrollment_cancelled"}),
+            )
+            .await;
+        });
+        let result = client.poll(None, 0).await;
+        peer.await.unwrap();
+        assert_terminal(
+            result,
+            TerminalReason::Cancelled,
+            "device approval refused: enrollment_cancelled (HTTP 409)",
+        );
+        assert!(store.read_pending().unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn withdraw_ends_on_already_cancelled_status() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, store, mut enrollment) = pending_poll_fixture(&listener);
+        enrollment.state = "cancelled".into();
+        let peer =
+            tokio::spawn(async move { reply_enrollment_status(&listener, enrollment).await });
+        let result = client.withdraw().await;
+        peer.await.unwrap();
+        assert_terminal(
+            result,
+            TerminalReason::AlreadyCancelled,
+            "enrollment is already cancelled; this computer was not enrolled",
+        );
+        assert!(store.read_pending().unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+async fn reply_enrollment_status(listener: &TcpListener, enrollment: EnrollmentView) {
+    exchange(
+        listener,
+        &format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1"),
+        "staged",
+        EnrollmentStatus {
+            enrollment,
+            retry_after_s: 1,
+        },
+    )
+    .await;
+}
+
+fn assert_terminal<T>(
+    result: Result<T, EnrollmentError>,
+    expected_reason: TerminalReason,
+    expected_message: &str,
+) {
+    let Err(error) = result else {
+        panic!("expected terminal reason {expected_reason:?}, got success");
+    };
+    let display = error.to_string();
+    let EnrollmentError::Terminal { reason, message } = error else {
+        panic!("expected terminal error, got {error:?}");
+    };
+    assert_eq!(reason, expected_reason);
+    assert_eq!(message, expected_message);
+    assert_eq!(display, expected_message);
 }
 
 #[tokio::test]
