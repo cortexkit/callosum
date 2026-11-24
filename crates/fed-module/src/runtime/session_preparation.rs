@@ -351,7 +351,16 @@ impl SessionPreparation {
             Ok(negotiated) => negotiated,
             Err(AdmittedHelloError::NotAdmitted) => return None,
             Err(AdmittedHelloError::Hello(error)) => {
-                tracing::warn!(target: "runtime", "hello with {} failed: {error}", peer.name);
+                if matches!(error, fed_core::session::HelloError::Transport(_))
+                    && self.admission.has_live_session_for_logging()
+                {
+                    tracing::info!(target: "runtime",
+                        "crossing connection with {} closed during hello; another connection is in use",
+                        peer.name
+                    );
+                } else {
+                    tracing::warn!(target: "runtime", "hello with {} failed: {error}", peer.name);
+                }
                 return None;
             }
         };

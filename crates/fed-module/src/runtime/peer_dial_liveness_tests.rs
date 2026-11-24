@@ -266,3 +266,133 @@ async fn failed_outbound_hello_backs_off_before_the_next_dial() {
     shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test]
+async fn hello_failure_logging_distinguishes_crossing_connections() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("crossing-hello-log");
+    let peer_public = peer_key.public();
+    let peer_name = format!("crossing-hello-{}", peer_public.fingerprint());
+    manager.runtime.peer = Arc::new(Peer {
+        name: peer_name.clone(),
+        ..(*manager.runtime.peer).clone()
+    });
+    shared
+        .store
+        .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+
+    let pinned = [shared.keypair.public()];
+    let remote_key = Arc::new(peer_key);
+    let raw_connection = || async {
+        let (mut local, mut remote) = tokio::io::duplex(64 * 1024);
+        let (local_noise, remote_noise) = timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                initiate(&mut local, shared.keypair.clone(), peer_public),
+                respond(&mut remote, remote_key.clone(), &pinned),
+            )
+        })
+        .await
+        .expect("Noise must finish before testing hello");
+        let raw = RawConnection {
+            stream: Box::new(local),
+            noise: local_noise.unwrap(),
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
+        };
+        (raw, remote, remote_noise.unwrap())
+    };
+    let failed_hello_log = async |raw| {
+        let mark = crate::rdv_control::install_test_logger();
+        assert!(
+            timeout(Duration::from_secs(30), manager.prepare_session(raw))
+                .await
+                .expect("hello must return after a failure")
+                .is_none()
+        );
+        let records: Vec<_> = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|record| record.message.contains(&peer_name))
+            .collect();
+        let [record]: [_; 1] = records.try_into().expect("one hello failure log");
+        assert_eq!(record.target, "runtime");
+        record
+    };
+
+    let (raw, remote, _) = raw_connection().await;
+    drop(remote);
+    let lone = failed_hello_log(raw).await;
+    assert_eq!(lone.level, tracing::Level::WARN);
+    assert!(lone.message.starts_with(&format!(
+        "hello with {peer_name} failed: transport during hello:"
+    )));
+
+    let (raw, mut incumbent_remote, mut incumbent_noise) = raw_connection().await;
+    let remote_hello = params("hello-incumbent", INC_B, &[], 1_000);
+    let (prepared, remote_hello_result) = timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            manager.prepare_session(raw),
+            exchange_hello(&mut incumbent_remote, &mut incumbent_noise, &remote_hello),
+        )
+    })
+    .await
+    .expect("the incumbent hello did not finish");
+    remote_hello_result.unwrap();
+    let prepared = prepared.expect("the incumbent hello must succeed");
+    // Activation binds the driver's handle before publishing it on the peer link.
+    let (incumbent_driver, handle, _events) = SessionDriver::new(
+        prepared.stream,
+        prepared.noise,
+        prepared.negotiated.clone(),
+        prepared.ours,
+    );
+    manager
+        .runtime
+        .admission
+        .bind_session(handle, &prepared.negotiated, false)
+        .expect("bind the incumbent for the same peer");
+
+    let (raw, remote, _) = raw_connection().await;
+    drop(remote);
+    let crossing = failed_hello_log(raw).await;
+    assert_eq!(crossing.level, tracing::Level::INFO, "{}", crossing.message);
+    assert_eq!(
+        crossing.message,
+        format!("crossing connection with {peer_name} closed during hello; another connection is in use")
+    );
+
+    let (raw, mut remote, mut noise) = raw_connection().await;
+    let not_hello = encode_frame(br#"{"type":"bye","code":"test_done"}"#, &[]).unwrap();
+    timeout(
+        Duration::from_secs(30),
+        noise.send_all(&mut remote, &not_hello),
+    )
+    .await
+    .expect("the peer's non-hello frame must be sent")
+    .unwrap();
+    let protocol = failed_hello_log(raw).await;
+    assert_eq!(protocol.level, tracing::Level::WARN);
+    assert!(protocol.message.starts_with(&format!(
+        "hello with {peer_name} failed: hello protocol violation:"
+    )));
+
+    drop(incumbent_driver);
+    let (raw, remote, _) = raw_connection().await;
+    drop(remote);
+    let closed = failed_hello_log(raw).await;
+    assert_eq!(closed.level, tracing::Level::WARN);
+    assert!(closed.message.starts_with(&format!(
+        "hello with {peer_name} failed: transport during hello:"
+    )));
+
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
