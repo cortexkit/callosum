@@ -1133,3 +1133,60 @@ async fn away_catalog_store_failure_keeps_the_session_without_blaming_the_peer()
     link.teardown_providers().await;
     harness.cleanup();
 }
+
+/// Catalog generations are ordered per peer incarnation. A warm reconnect
+/// from the same incarnation that sends an older generation must not replace
+/// the stored snapshot, or a restart would restore the older surface; a new
+/// incarnation starts a new baseline and any generation is accepted.
+#[tokio::test]
+async fn away_catalog_stale_generation_after_warm_reconnect_keeps_the_stored_catalog() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let stored = |harness: &Harness| {
+        harness
+            .store
+            .peer_catalog(harness.peer_public)
+            .unwrap()
+            .map(|saved| saved.0)
+    };
+    let newer = provider_catalog_body(vec![provider_catalog_module(
+        "newer".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let older = provider_catalog_body(vec![provider_catalog_module(
+        "older".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let first = harness.admission.session_generation().unwrap();
+    link.process_catalog(first, 100, &newer).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(stored(&harness), Some(newer.clone()));
+
+    // A new session from the same incarnation sends an older generation.
+    let (second, _, _) = harness
+        .admission
+        .bind_session(harness.handle.clone(), &harness.negotiated, false)
+        .unwrap();
+    link.process_catalog(second, 99, &older).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(
+        stored(&harness),
+        Some(newer.clone()),
+        "a stale generation from the same incarnation replaced the stored catalog"
+    );
+
+    // A recreated peer store is a new incarnation and a new baseline.
+    let mut recreated = harness.negotiated.clone();
+    recreated.peer_incarnation = "0b9f3f5e-7c1a-4f4e-9d61-2f0c3a8e5b11".into();
+    let (third, _, _) = harness
+        .admission
+        .bind_session(harness.handle.clone(), &recreated, false)
+        .unwrap();
+    link.process_catalog(third, 1, &older).await.unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(stored(&harness), Some(older));
+    link.teardown_providers().await;
+    harness.cleanup();
+}

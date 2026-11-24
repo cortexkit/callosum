@@ -908,14 +908,28 @@ impl PeerLink {
             }
         };
         if self.admission.catalog_session_current(session_generation) {
+            let peer_incarnation = self
+                .admission
+                .lock_state()
+                .session
+                .as_ref()
+                .filter(|session| session.generation == session_generation)
+                .map(|session| session.facts.peer_incarnation.clone());
+            // Generations are ordered per peer incarnation, not per session: a
+            // warm reconnect from the same incarnation that sends an older
+            // generation is stale and must not replace the stored snapshot. A
+            // different incarnation starts a new baseline.
             if latest.as_ref().is_some_and(|accepted| {
-                accepted.session_generation == session_generation
-                    && accepted.generation >= generation
+                accepted.generation >= generation
+                    && (accepted.session_generation == session_generation
+                        || (peer_incarnation.is_some()
+                            && accepted.peer_incarnation == peer_incarnation))
             }) {
                 return Ok(());
             }
             let accepted = AcceptedPeerCatalog {
                 session_generation,
+                peer_incarnation,
                 generation,
                 body: body.to_vec(),
                 peer_deferred_v1,

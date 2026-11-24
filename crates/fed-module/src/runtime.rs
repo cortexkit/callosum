@@ -1629,6 +1629,10 @@ thread_local! {
 
 struct AcceptedPeerCatalog {
     session_generation: u64,
+    /// The incarnation of the peer that sent this snapshot, when known. Catalog
+    /// generations are ordered per incarnation, so a later session from the
+    /// same incarnation must not replace this snapshot with an older one.
+    peer_incarnation: Option<String>,
     generation: u64,
     body: Vec<u8>,
     peer_deferred_v1: bool,

@@ -1182,13 +1182,16 @@
             "new-session".to_string(),
             serde_json::json!({"type": "object"}),
         )]);
-        link.process_catalog(new_session_generation, 1, &new_body)
+        // Same incarnation as the old session, so the replacement's catalog
+        // must carry a later generation to be applied: generations are
+        // ordered per peer incarnation, and the sender's counter is durable.
+        link.process_catalog(new_session_generation, 6, &new_body)
             .await
             .unwrap();
         worker_release_tx.send(()).unwrap();
         link.wait_for_provider_reconcile_quiescence().await;
 
-        assert_eq!(link.last_applied_generation(), Some(1));
+        assert_eq!(link.last_applied_generation(), Some(6));
         assert_eq!(
             link.provider_snapshot()
                 .into_iter()
