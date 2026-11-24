@@ -300,7 +300,7 @@ impl<S: RemotePairingStore> Context<S> {
             outcome = self.query_status(target, receipt) => outcome,
         };
         match outcome {
-            Ok(Outcome::Granted { target_key })
+            Ok(Outcome::Granted { target_key, .. })
                 if target_key == *receipt.start.target.as_bytes() =>
             {
                 if self.commit(receipt, None).await.is_ok() {

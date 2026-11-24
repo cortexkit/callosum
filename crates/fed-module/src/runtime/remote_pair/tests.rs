@@ -1123,7 +1123,8 @@ async fn remote_pair_retries_settlement_without_returning_an_unsettled_grant() {
     assert_eq!(
         device.next().await,
         Frame::Result(wire::Outcome::Granted {
-            target_key: *rig.fixture.local.public().as_bytes()
+            target_key: *rig.fixture.local.public().as_bytes(),
+            machine_id: None,
         })
     );
     assert!(rig
@@ -1582,6 +1583,7 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
     device.send(Frame::Match(true)).await;
     let granted = Frame::Result(wire::Outcome::Granted {
         target_key: *own.public().as_bytes(),
+        machine_id: None,
     });
     assert_eq!(device.next().await, granted);
     if recover_status {

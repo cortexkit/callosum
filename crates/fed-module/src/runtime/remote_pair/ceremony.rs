@@ -462,6 +462,7 @@ impl RemotePairHub {
                 session
                     .send_settled_result(wire::Outcome::Granted {
                         target_key: *config.keypair.public().as_bytes(),
+                        machine_id: None,
                     })
                     .await;
                 window.send_terminal(wire::DoneOutcome::Granted, None).await;

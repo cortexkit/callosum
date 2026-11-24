@@ -10,7 +10,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::cpair::{render_pairing_code, PairingCode};
+use crate::cpair::{render_pairing_code, MachineId, PairingCode};
+use crate::frame::valid_machine_id;
 use crate::pairing::{blake2s_256, decode_lower_hex};
 
 pub const FEATURE: &str = "remote-pair-v1";
@@ -328,7 +329,11 @@ pub enum ControlRefusal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    Granted { target_key: Key },
+    Granted {
+        target_key: Key,
+        /// The target daemon's machine name, bound at pairing when present.
+        machine_id: Option<MachineId>,
+    },
     NotGranted,
 }
 
@@ -574,10 +579,22 @@ impl Frame {
                 r#"{{"type":"remote_pair_status",{}}}"#,
                 attempt_fields(*attempt)
             ),
-            Self::Result(Outcome::Granted { target_key }) => format!(
-                r#"{{"type":"remote_pair_result","outcome":"granted","target_key":"{}"}}"#,
-                hex::encode(target_key),
-            ),
+            Self::Result(Outcome::Granted {
+                target_key,
+                machine_id,
+            }) => {
+                let mut header = format!(
+                    r#"{{"type":"remote_pair_result","outcome":"granted","target_key":"{}""#,
+                    hex::encode(target_key),
+                );
+                if let Some(id) = machine_id {
+                    header.push_str(r#","machine_id":""#);
+                    header.push_str(&hex::encode(id));
+                    header.push('"');
+                }
+                header.push('}');
+                header
+            }
             Self::Result(Outcome::NotGranted) => {
                 r#"{"type":"remote_pair_result","outcome":"not_granted"}"#.into()
             }
@@ -831,9 +848,20 @@ pub(crate) fn parse_frame(kind: &str, members: &Map<String, Value>) -> Result<Fr
         }
         "remote_pair_result" => match text(members, "outcome")? {
             "granted" => {
-                exact(members, &["type", "outcome", "target_key"])?;
+                let machine_id = if members.contains_key("machine_id") {
+                    exact(members, &["type", "outcome", "target_key", "machine_id"])?;
+                    let id = text(members, "machine_id")?;
+                    if !valid_machine_id(id) {
+                        return Err(FrameError::BadField);
+                    }
+                    Some(decode_lower_hex(id).ok_or(FrameError::BadField)?)
+                } else {
+                    exact(members, &["type", "outcome", "target_key"])?;
+                    None
+                };
                 Ok(Frame::Result(Outcome::Granted {
                     target_key: hex_field(members, "target_key")?,
+                    machine_id,
                 }))
             }
             "not_granted" => {

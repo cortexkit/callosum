@@ -212,7 +212,7 @@ impl<S: RemotePairingStore> Context<S> {
         active.states.send_replace(PairingState::AwaitingGrant);
         let response = wire.receive().await;
         match response {
-            Ok(Some(Frame::Result(Outcome::Granted { target_key }))) => {
+            Ok(Some(Frame::Result(Outcome::Granted { target_key, .. }))) => {
                 if target_key != *peer.as_bytes() {
                     Err(PairingFailure::WrongTarget.into())
                 } else if wire.has_buffered_frame_bytes() {

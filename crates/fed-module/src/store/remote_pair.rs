@@ -702,7 +702,7 @@ impl FedStore {
                 rusqlite::params![device.to_hex(), attempt.window.id, attempt.window.generation.get(),
                     attempt.transcript_hash, fed_core::time::now_ms(), self.incarnation()], |row| row.get(0),
             )?;
-            Ok(if current { wire::Outcome::Granted {target_key: *own.as_bytes()} } else { wire::Outcome::NotGranted })
+            Ok(if current { wire::Outcome::Granted {target_key: *own.as_bytes(), machine_id: None} } else { wire::Outcome::NotGranted })
         })
     }
 

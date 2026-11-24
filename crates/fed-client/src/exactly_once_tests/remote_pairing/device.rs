@@ -408,6 +408,7 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
     let (committing, commit) = MemoryStore::pause_commit(&fixture.store.next_pair_commit_pause);
     peer.send(Frame::Result(Outcome::Granted {
         target_key: *fixture.peer.public().as_bytes(),
+        machine_id: None,
     }))
     .await;
     guarded(committing).await.unwrap();
@@ -518,6 +519,7 @@ async fn d_role_target_relay_consumes_before_nonce_and_calls_phone_attestation_o
     assert_eq!(peer.read().await, Frame::Match(true));
     peer.send(Frame::Result(Outcome::Granted {
         target_key: *t.as_bytes(),
+        machine_id: None,
     }))
     .await;
     assert_eq!(terminal(&handle).await, PairingState::Granted);
@@ -711,6 +713,7 @@ async fn d_role_status_after_lost_result_recovers_receipt_across_handover() {
         assert_eq!(peer.read().await, Frame::Status(receipt.attempt));
         peer.send(Frame::Result(Outcome::Granted {
             target_key: *fixture.peer.public().as_bytes(),
+            machine_id: None,
         }))
         .await;
     };
@@ -741,6 +744,7 @@ async fn d_role_status_grant_cannot_pin_after_a_new_start() {
         );
         peer.send(Frame::Result(Outcome::Granted {
             target_key: *fixture.peer.public().as_bytes(),
+            machine_id: None,
         }))
         .await;
         next
@@ -843,12 +847,16 @@ async fn d_role_status_rejects_wrong_key_and_extra_frame_but_clears_non_grant() 
                 "wrong_key" => {
                     peer.send(Frame::Result(Outcome::Granted {
                         target_key: *fixture.leaf.public().as_bytes(),
+                        machine_id: None,
                     }))
                     .await
                 }
                 "extra_frame" => {
-                    peer.send(Frame::Result(Outcome::Granted { target_key: key }))
-                        .await;
+                    peer.send(Frame::Result(Outcome::Granted {
+                        target_key: key,
+                        machine_id: None,
+                    }))
+                    .await;
                     peer.send(Frame::Bye(ByeCode::Failed)).await;
                 }
                 "not_granted" => peer.send(Frame::Result(Outcome::NotGranted)).await,
@@ -893,6 +901,7 @@ async fn d_role_does_not_commit_before_binding_or_accept_early_or_wrong_key_gran
         let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
         let valid_grant = Frame::Result(Outcome::Granted {
             target_key: *fixture.peer.public().as_bytes(),
+            machine_id: None,
         });
         if case == "first_frame" {
             peer.expect_no_frame_yet().await;
@@ -932,6 +941,7 @@ async fn d_role_does_not_commit_before_binding_or_accept_early_or_wrong_key_gran
                 "wrong_key" => (
                     Frame::Result(Outcome::Granted {
                         target_key: *fixture.leaf.public().as_bytes(),
+                        machine_id: None,
                     }),
                     PairingFailure::WrongTarget,
                 ),
@@ -1156,6 +1166,7 @@ async fn d_role_lower_key_relay_uses_mode_01_for_ceremony_and_status() {
             }
             peer.send(Frame::Result(Outcome::Granted {
                 target_key: *target.key.as_bytes(),
+                machine_id: None,
             }))
             .await;
             peer.stream.shutdown().await.unwrap();
