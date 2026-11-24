@@ -255,7 +255,15 @@ where
                 .send_answer(hub, &params.attempt_id, decision)
                 .await;
             if let Err(refusal) = approved {
-                return operator_refusal(refusal);
+                // The attempt was declined above, so even a backed-off prompt
+                // is a refusal: no retry can reopen this attempt.
+                return match refusal {
+                    OperatorConfirmError::Backoff { .. } => HandlerOutcome::Error {
+                        code: "fed_operator_confirmation_refused".into(),
+                        message: "operator confirmation is backed off; the remote pairing attempt was declined".into(),
+                    },
+                    refusal => operator_refusal(refusal),
+                };
             }
             match sent {
                 Ok(()) => response(json!({})),

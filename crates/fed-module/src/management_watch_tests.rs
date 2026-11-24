@@ -698,3 +698,36 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
     shutdown.cancel();
     settle().await;
 }
+
+/// A subscriber that arrives while the hub idles in its cache grace, with no
+/// snapshot to show (the last read failed), asks for a read. The idle wait
+/// must honour that request: otherwise the subscriber sees nothing until an
+/// approvals signal or the five-minute backstop.
+#[tokio::test(start_paused = true)]
+async fn approvals_resubscribe_inside_the_grace_without_a_snapshot_reads_at_once() {
+    let hub = Arc::new(ApprovalsHub::default());
+    let cloud = Arc::new(CloudFixture::default());
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    cloud.fail.store(true, Ordering::SeqCst);
+    let first = subscribe(&hub, &cloud, &signals, &shutdown);
+    settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), 1);
+    assert!(first.snapshots.borrow().is_none());
+    cloud.fail.store(false, Ordering::SeqCst);
+    drop(first);
+    settle().await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    settle().await;
+    let second = subscribe(&hub, &cloud, &signals, &shutdown);
+    settle().await;
+    assert_eq!(
+        cloud.reads.load(Ordering::SeqCst),
+        2,
+        "a subscriber with no snapshot gets a read without waiting for the backstop"
+    );
+    assert!(second.snapshots.borrow().is_some());
+    drop(second);
+    shutdown.cancel();
+    settle().await;
+}

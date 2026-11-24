@@ -218,6 +218,9 @@ impl AnswerSlot {
     }
 }
 
+/// A window read from the store to publish how it ended.
+type WindowRead = Result<Option<CpairWindow>, cortexkit_store::StoreError>;
+
 /// This computer's computer pairing state.
 pub struct CpairHub {
     store: Arc<FedStore>,
@@ -267,6 +270,9 @@ pub(crate) struct TestHooks {
         StdMutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// Dial loops running now.
     pub(crate) dial_loops: std::sync::atomic::AtomicIsize,
+    /// Runs once, in place of nothing, just before the store read that
+    /// publishes how a window ended, so a test can hold that read.
+    pub(crate) window_end_read_park: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CpairHub {
@@ -492,7 +498,7 @@ impl CpairHub {
                         .await
                         .unwrap_or(false);
                         if ended {
-                            hub.publish_end(id);
+                            hub.publish_end(id).await;
                         }
                     }
                 }
@@ -564,13 +570,20 @@ impl CpairHub {
     }
 
     /// Publish how the store says the window ended, and forget it.
-    fn publish_end(&self, id: i64) {
-        let state = match self.store.cpair_window(id, now_ms()) {
-            Ok(Some(row)) if !row.state.is_active() => WatchState::from_window(&row),
-            Ok(Some(row)) => {
+    async fn publish_end(self: &Arc<Self>, id: i64) {
+        let ended = self.read_window_end(id).await;
+        self.settle_end(id, ended);
+    }
+
+    /// [`Self::publish_end`] from a window already read by
+    /// [`Self::read_window_end`], so a session can read before it sends its
+    /// bye and publish right after it.
+    fn settle_end(&self, id: i64, ended: Option<WindowRead>) {
+        let state = match ended {
+            Some(Ok(Some(row))) if !row.state.is_active() => WatchState::from_window(&row),
+            Some(Ok(Some(_))) => {
                 // An attempt ended without ending the window (a hold that
                 // lapsed): back to waiting.
-                let _ = row;
                 self.publish(id, WatchState::WaitingForDevice);
                 return;
             }
@@ -583,17 +596,41 @@ impl CpairHub {
     }
 
     /// Publish how an owned attempt ended and forget the window: the stored
-    /// end when the store has one, or `fallback` when the store couldn't
-    /// record it. Unlike [`Self::publish_end`], never goes back to waiting.
-    fn publish_terminal(&self, id: i64, fallback: WatchState) {
-        let state = match self.store.cpair_window(id, now_ms()) {
-            Ok(Some(row)) if !row.state.is_active() => WatchState::from_window(&row),
+    /// end when `ended` (read by [`Self::read_window_end`]) has one, or
+    /// `fallback` when the store couldn't record it. Unlike
+    /// [`Self::settle_end`], never goes back to waiting.
+    fn settle_terminal(&self, id: i64, ended: Option<WindowRead>, fallback: WatchState) {
+        let state = match ended {
+            Some(Ok(Some(row))) if !row.state.is_active() => WatchState::from_window(&row),
             _ => fallback,
         };
         if let Some(live) = self.live().remove(&id) {
             live.cancel.cancel();
             live.status.send_replace(state);
         }
+    }
+
+    /// The stored window, read to publish how it ended; `None` when the read
+    /// could not run. The read takes SQLite's write lock (it sweeps expired
+    /// windows), so it runs on the blocking pool: waiting for a busy store on
+    /// an async worker would stall every task that shares it.
+    async fn read_window_end(self: &Arc<Self>, id: i64) -> Option<WindowRead> {
+        let hub = Arc::clone(self);
+        crate::blocking::run_blocking("pairing window end lookup", move || {
+            #[cfg(test)]
+            if let Some(park) = hub
+                .test_hooks
+                .window_end_read_park
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                park();
+            }
+            hub.store.cpair_window(id, now_ms())
+        })
+        .await
+        .ok()
     }
 
     /// Publish a live state, as a session would.
@@ -604,8 +641,8 @@ impl CpairHub {
 
     /// Publish how the store says the window ended, as a session would.
     #[cfg(test)]
-    pub(crate) fn test_publish_end(&self, id: i64) {
-        self.publish_end(id);
+    pub(crate) async fn test_publish_end(self: &Arc<Self>, id: i64) {
+        self.publish_end(id).await;
     }
 
     /// Open the answer slot a session opens when it shows the code.
@@ -1073,6 +1110,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         // The durable end comes first; a bye write can take its whole budget.
         self.blocking(move |store| store.cpair_end(id, Some(&attempt), state, detail, now_ms()))
             .await;
+        // Read how the window ended before the bye, so watchers learn it as
+        // soon as the peer does.
+        let ended = self.hub.read_window_end(self.id).await;
         if let Some(code) = bye {
             self.send(CpairFrame::Bye(code)).await;
         }
@@ -1081,7 +1121,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         // Watchers see this end even if the store write failed: an owned
         // window never goes back to waiting.
         self.hub
-            .publish_terminal(self.id, WatchState::terminal(state, detail));
+            .settle_terminal(self.id, ended, WatchState::terminal(state, detail));
     }
 
     /// The window ended under this attempt (cancelled, replaced or past its
@@ -1093,8 +1133,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 .end(Some(ByeCode::Failed), CpairState::Failed, "interrupted")
                 .await;
         }
+        let ended = self.hub.read_window_end(self.id).await;
         self.send(CpairFrame::Bye(ByeCode::Expired)).await;
-        self.hub.publish_end(self.id);
+        self.hub.settle_end(self.id, ended);
     }
 
     /// The consumed mark wasn't written. If the window ended under this
@@ -1116,9 +1157,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     }
 
     async fn run(&mut self, hold: Option<(String, Instant)>) {
-        let own_mid = match self.hub.store.machine_id() {
-            Ok(Some(mid)) => mid,
-            _ => {
+        let own_mid = match self.blocking(|store| store.machine_id()).await.flatten() {
+            Some(mid) => mid,
+            None => {
                 tracing::warn!(target: "runtime", "computer pairing: this computer has no machine id");
                 if let Some((token, _)) = hold {
                     let id = self.id;
@@ -1278,6 +1319,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 let id = self.id;
                 self.blocking(move |store| store.cpair_release_hold(id, &hold_token))
                     .await;
+                let ended = self.hub.read_window_end(self.id).await;
                 if let Some(code) = bye {
                     self.send(CpairFrame::Bye(code)).await;
                 } else if cancel.is_cancelled() && !self.hub.shutting_down() {
@@ -1285,7 +1327,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 }
                 tracing::debug!(target: "runtime",
                     "computer pairing window {}: a hold lapsed without pair_commit; the window stays open", self.id);
-                self.hub.publish_end(self.id);
+                self.hub.settle_end(self.id, ended);
                 return;
             }
         };
@@ -1532,12 +1574,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             Some(CpairGrantOutcome::Refused(reason)) => {
                 tracing::warn!(target: "runtime",
                     "computer pairing window {}: grant refused: {reason}", self.id);
-                let bye = match self.hub.store.cpair_window(self.id, now_ms()) {
-                    Ok(Some(row)) if row.state == CpairState::Expired => ByeCode::Expired,
+                let ended = self.hub.read_window_end(self.id).await;
+                let bye = match &ended {
+                    Some(Ok(Some(row))) if row.state == CpairState::Expired => ByeCode::Expired,
                     _ => ByeCode::Failed,
                 };
                 self.send(CpairFrame::Bye(bye)).await;
-                return self.hub.publish_end(self.id);
+                // This attempt owns the window, so even when the store could
+                // not record the refusal its watchers see the attempt end
+                // rather than go back to waiting.
+                return self.hub.settle_terminal(
+                    self.id,
+                    ended,
+                    WatchState::terminal(CpairState::Failed, "interrupted"),
+                );
             }
             None => {
                 // The grant couldn't be run or its result read: an owned
@@ -1560,7 +1610,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         }
         tracing::info!(target: "runtime",
             "computer pairing window {}: {} paired as a computer", self.id, display_name(&self.window));
-        self.hub.publish_end(self.id);
+        self.hub.publish_end(self.id).await;
         // Sent only after the grant committed. No bye follows it.
         if !self.send(CpairFrame::Granted).await {
             return;
@@ -1655,11 +1705,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             {
                 tracing::warn!(target: "runtime",
                     "computer pairing window {id}: could not add the profile entry: {error}");
+                // Only this computer's profile refused the entry; the remote
+                // device is fine, so the end must not say it changed.
                 let _ = store.cpair_end(
                     id,
                     Some(&owner),
                     CpairState::Failed,
-                    "device_changed",
+                    "interrupted",
                     now_ms(),
                 );
                 return Some(CpairGrantOutcome::Refused(
@@ -1724,7 +1776,7 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
         .await
         .unwrap_or(false);
         if !still_open {
-            hub.publish_end(id);
+            hub.publish_end(id).await;
             return;
         }
         let store = Arc::clone(&hub.store);

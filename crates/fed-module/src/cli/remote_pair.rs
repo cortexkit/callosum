@@ -61,6 +61,7 @@ pub(crate) fn stage_peer(
         profile,
         window,
     } = pending;
+    let _edit = ProfileEditLock::acquire(path)?;
     let mut loaded = load_profile_at_store(path, Some(store.to_path_buf()))?;
     if profile_binding(&loaded.profile, class)
         .is_none_or(|current| current.name != profile.name || current.digest != profile.digest)
@@ -129,6 +130,7 @@ pub(crate) fn recover_profile(
     db: &Path,
     store: &FedStore,
 ) -> Result<String, CliError> {
+    let _edit = ProfileEditLock::acquire(path)?;
     let pending = store.remote_pair_pending_profiles().map_err(store_error)?;
     let raw =
         fs::read_to_string(path).map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;

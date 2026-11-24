@@ -34,13 +34,15 @@ pub(crate) fn profile_names_peer(
 
 /// Add a pending profile entry for `key` named after `name`, with no
 /// `expose_profile`: a newly paired computer is granted nothing. Refuses a
-/// key the profile already names. The caller holds the profile writer lock.
+/// key the profile already names. The caller holds the in-process profile
+/// writer lock; this takes the cross-process one for the edit.
 pub(crate) fn add_pending_peer(
     profile: &Path,
     store: &Path,
     key: PublicKey,
     name: &str,
 ) -> Result<(), CliError> {
+    let _edit = ProfileEditLock::acquire(profile)?;
     let mut loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     if loaded
         .profile
@@ -75,6 +77,7 @@ pub(crate) fn settle_pending_peer(
     key: PublicKey,
     granted: bool,
 ) -> Result<(), CliError> {
+    let _edit = ProfileEditLock::acquire(profile)?;
     let mut loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     let peers = peers_array_mut(&mut loaded.document)?;
     let ours = |peer: &Value| {
@@ -185,11 +188,20 @@ pub(crate) async fn pair_computer(
     let mut asked = false;
     let mut last = String::new();
     let mut answer = None;
+    // Closed input (Ctrl-D, or stdin read from nothing) yields no more lines;
+    // reading it again would return at once, so stop asking and wait for the
+    // ceremony's own outcome.
+    let mut input_open = true;
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
-            typed = answers.recv(), if asked && answer.is_none() => {
-                let typed = typed.unwrap_or_default();
+            typed = answers.recv(), if asked && answer.is_none() && input_open => {
+                let Some(typed) = typed else {
+                    input_open = false;
+                    writeln!(output, "\nNo answer can be read; waiting for the pairing to end.")
+                        .map_err(io)?;
+                    continue;
+                };
                 let matched = match typed.trim() {
                     "y" | "Y" | "yes" => true,
                     "n" | "N" | "no" => false,

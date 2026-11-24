@@ -851,7 +851,9 @@ async fn remote_pair_op_confirm_uses_typed_decision_only_on_unsupported_platform
             OperatorConfirmError::Backoff {
                 retry_after_ms: Some(12),
             },
-            Some("fed_operator_confirmation_backoff"),
+            // The attempt is declined below, so a backoff is a refusal with
+            // no retry hint: retrying cannot reopen it.
+            Some("fed_operator_confirmation_refused"),
         ),
         (
             OperatorConfirmError::PresenceUnavailable,
@@ -907,7 +909,8 @@ async fn remote_pair_op_confirm_uses_typed_decision_only_on_unsupported_platform
         .await;
         match code {
             Some(expected) => assert!(
-                matches!(result, HandlerOutcome::Error { ref code, .. } | HandlerOutcome::ErrorWithDetail { ref code, .. } if code == expected)
+                matches!(result, HandlerOutcome::Error { ref code, .. } if code == expected),
+                "{result:?}"
             ),
             None => assert!(matches!(result, HandlerOutcome::Response(_))),
         }

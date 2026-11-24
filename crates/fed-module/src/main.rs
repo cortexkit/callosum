@@ -1815,7 +1815,7 @@ impl ModuleHandler for FedModuleHandler {
             }
             REMOTE_PROVIDERS_READ_OPERATION | REMOTE_PROVIDERS_WATCH_OPERATION => {
                 if let Err(refusal) = remote_providers::authorize(caller.as_ref()) {
-                    return refusal;
+                    finish!(operation.clone(), refusal);
                 }
                 let runtime = self
                     .state
@@ -1973,14 +1973,6 @@ impl ModuleHandler for FedModuleHandler {
                 .await
             }
             PAIRING_CANDIDATES_READ_OPERATION | UNPAIR_OPERATION => {
-                let route = ctx.route_handle();
-                let caller = self
-                    .state
-                    .push_callers
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&(route.channel, route.epoch))
-                    .cloned();
                 let outcome = computer_pairing::handle_value(
                     self.state.local_pairing.get(),
                     caller.as_ref(),
@@ -2324,8 +2316,13 @@ impl PushDeviceReader {
         base_url.set_path("/v1/push/device/");
         base_url.set_query(None);
         base_url.set_fragment(None);
+        // Redirects are not followed: a redirect is the rendezvous endpoint's
+        // own answer, and following a push submission would resend it or let
+        // the redirect target's outcome replace whether the first endpoint
+        // already dispatched the push.
         let client = Client::builder()
             .timeout(PUSH_DEVICE_READ_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("could not build push device HTTP client: {error}"))?;
         Ok(Self {
@@ -3593,6 +3590,12 @@ mod tests {
                 json!({"method": fed_module::consent_key::STATUS_OPERATION, "params": {}}),
                 "fed_bad_request",
             ),
+            // A refused remote-providers call is logged like every other.
+            (
+                direct,
+                json!({"method": REMOTE_PROVIDERS_READ_OPERATION, "params": {}}),
+                "fed_not_authorized",
+            ),
         ];
         let expected = vec![
             ("callosum.no_such_op", "none", "fed_bad_request"),
@@ -3611,6 +3614,11 @@ mod tests {
                 fed_module::consent_key::STATUS_OPERATION,
                 "reserved:prefrontal",
                 "fed_bad_request",
+            ),
+            (
+                REMOTE_PROVIDERS_READ_OPERATION,
+                "direct",
+                "fed_not_authorized",
             ),
         ];
         for (route, body, outcome) in calls {

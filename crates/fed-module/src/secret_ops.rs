@@ -116,12 +116,29 @@ impl Context {
                 Ok(removal) => removal,
                 Err(_) => return error("fed_bad_request", "invalid removal parameters"),
             };
-            if let Err(refusal) = crate::cli::device_approval::validate_daemon_removal(
-                self,
-                &removal,
-                operation == REMOVAL_CANCEL,
-            ) {
-                return error("fed_bad_request", &refusal.to_string());
+            // An other-computer removal checks its target against the store, so
+            // the check runs on the blocking pool: a slow store must not stall
+            // the async worker. It still runs before renewal so a refused
+            // request never reaches the cloud, and `daemon_remove` checks again
+            // after renewal because the target can change across that await.
+            let preflight = {
+                let context = Arc::clone(self);
+                let cancel = operation == REMOVAL_CANCEL;
+                crate::blocking::run_blocking("device removal preflight", move || {
+                    crate::cli::device_approval::validate_daemon_removal(&context, &removal, cancel)
+                        .map_err(|refusal| refusal.to_string())
+                })
+                .await
+            };
+            match preflight {
+                Ok(Ok(())) => {}
+                Ok(Err(refusal)) => return error("fed_bad_request", &refusal),
+                Err(_) => {
+                    return error(
+                        "fed_target_unavailable",
+                        "local operation could not complete",
+                    )
+                }
             }
             let self_revoke = operation == REMOVE
                 && params["target"].as_str() == Some(&self.secrets.keypair().public().to_hex());

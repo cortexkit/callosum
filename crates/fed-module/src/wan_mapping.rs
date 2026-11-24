@@ -569,7 +569,6 @@ pub(crate) trait IgdPortMapper: Send {
         internal_addr: SocketAddr,
         lease: Duration,
     ) -> Result<u16, String>;
-    async fn delete_tcp(&mut self, external_port: u16) -> Result<(), String>;
     /// Delete the entry at `external_port` only if the router lists it as
     /// ours for `internal_addr`. Used whenever the gateway may no longer be the
     /// one that holds our mapping: after a renewal moved ports, and after the
@@ -1156,16 +1155,6 @@ impl IgdPortMapper for NativeIgdPortMapper {
             lease,
             &mut self.mapping_entries,
         )
-        .await
-    }
-
-    async fn delete_tcp(&mut self, external_port: u16) -> Result<(), String> {
-        soap_deadline(async {
-            self.gateway()?
-                .remove_port(igd_next::PortMappingProtocol::TCP, external_port)
-                .await
-                .map_err(|error| error.to_string())
-        })
         .await
     }
 
@@ -1954,9 +1943,16 @@ where
         freshly_probed: bool,
     ) -> MappingUpdate {
         if let Some(held) = self.held.take() {
-            if let Err(error) = self.client.delete_tcp(held.external_port).await {
-                tracing::debug!(target: "wan-mapping", "could not release unreachable WAN mapping: {error}");
-            }
+            // The router may have lost and reassigned this port since it was
+            // mapped (after a reboot, say), or this computer may be on another
+            // network now: delete the entry only if the router still lists it
+            // as ours.
+            self.client
+                .release_own_tcp(
+                    held.external_port,
+                    SocketAddr::new(held.internal_ip, self.listen_port),
+                )
+                .await;
         }
         self.echoed_ip = None;
         self.last_verdict = Some(WanReachabilityReport {
@@ -2026,10 +2022,18 @@ where
     pub(crate) async fn shutdown(&mut self) {
         let held = self.held.take();
         let pending = self.pending_mapping.take();
+        let listen_port = self.listen_port;
         let client = &mut self.client;
         let release = async move {
             if let Some(held) = held {
-                let _ = client.delete_tcp(held.external_port).await;
+                // As after a negative probe: the port may hold someone else's
+                // mapping by now, so delete only an entry listed as ours.
+                client
+                    .release_own_tcp(
+                        held.external_port,
+                        SocketAddr::new(held.internal_ip, listen_port),
+                    )
+                    .await;
             } else if let Some((external_port, internal_addr)) = pending {
                 // The request was cut off before the router's answer was
                 // known; delete the entry only if the router lists it as ours.
@@ -2067,7 +2071,6 @@ mod tests {
         external_ips: VecDeque<Result<IpAddr, String>>,
         bound_interface: Result<BoundInterface, String>,
         requested: Vec<(u16, SocketAddr)>,
-        deleted: Vec<u16>,
         /// Ownership-checked releases: the port and the internal address it
         /// must belong to.
         released: Vec<(u16, SocketAddr)>,
@@ -2224,6 +2227,13 @@ mod tests {
         }
     }
 
+    impl FakeIgd {
+        /// The external ports of every ownership-checked release, in order.
+        fn released_ports(&self) -> Vec<u16> {
+            self.released.iter().map(|(port, _)| *port).collect()
+        }
+    }
+
     impl Default for FakeIgd {
         fn default() -> Self {
             Self {
@@ -2232,7 +2242,6 @@ mod tests {
                 external_ips: VecDeque::new(),
                 bound_interface: Ok(interface()),
                 requested: Vec::new(),
-                deleted: Vec::new(),
                 released: Vec::new(),
                 discover_calls: 0,
                 external_ip_calls: 0,
@@ -2275,11 +2284,6 @@ mod tests {
             self.mappings
                 .pop_front()
                 .unwrap_or(Ok(requested_external_port))
-        }
-
-        async fn delete_tcp(&mut self, external_port: u16) -> Result<(), String> {
-            self.deleted.push(external_port);
-            Ok(())
         }
 
         async fn release_own_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
@@ -2441,7 +2445,7 @@ mod tests {
             "failed probe request must not persist a negative verdict"
         );
         assert!(mapping.held.is_some());
-        assert!(mapping.client.deleted.is_empty());
+        assert!(mapping.client.released.is_empty());
         assert!(mapping.candidate().is_none());
         mapping
             .refresh(now + Duration::from_secs(60), &[ip([192, 168, 3, 4])])
@@ -2702,7 +2706,7 @@ mod tests {
             result.is_ok(),
             "whole mapping refresh must have an application budget"
         );
-        assert_eq!(mapping.client.deleted, [7841]);
+        assert_eq!(mapping.client.released_ports(), [7841]);
         assert!(mapping.candidate().is_none());
         assert!(matches!(mapping.state(), MappingState::Lost { .. }));
     }
@@ -2842,7 +2846,6 @@ mod tests {
             .await;
         // The old mapping is deleted only after the router confirms it is ours
         // for the old address.
-        assert!(mapping.client.deleted.is_empty());
         assert_eq!(
             mapping.client.released,
             vec![(7841, "192.168.3.4:7841".parse().unwrap())]
@@ -2901,6 +2904,62 @@ mod tests {
         mapping.client.router.as_ref().unwrap()
     }
 
+    /// A held mapping is released by asking the router whose entry now sits at
+    /// its port: the router may have lost and reassigned the mapping (after a
+    /// reboot), or the computer may have moved to another network, and a delete
+    /// by port alone would remove the new owner's mapping. Our own entry is
+    /// still released, on shutdown and after a negative reachability probe.
+    #[tokio::test(start_paused = true)]
+    async fn held_mapping_release_leaves_an_entry_that_is_no_longer_ours() {
+        let foreign = ExistingTcpEntry {
+            internal_client: "192.168.3.77".to_string(),
+            description: IGD_MAPPING_DESCRIPTION.to_string(),
+        };
+        for (entry, expected) in [(foreign, Vec::<u16>::new()), (own_entry(), vec![7841])] {
+            let now = Instant::now();
+            let fake = FakeIgd {
+                router: Some(FakeRouter::listing([])),
+                ..Default::default()
+            };
+            let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+            mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+            assert!(mapping.held.is_some());
+            scripted_router(&mapping)
+                .entry_at
+                .lock()
+                .unwrap()
+                .insert(7841, entry.clone());
+            mapping.shutdown().await;
+            assert_eq!(
+                *scripted_router(&mapping).removed.lock().unwrap(),
+                expected,
+                "shutdown with {entry:?} at the held port"
+            );
+
+            let fake = FakeIgd {
+                router: Some(FakeRouter::listing([])),
+                ..Default::default()
+            };
+            let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+            scripted_router(&mapping)
+                .entry_at
+                .lock()
+                .unwrap()
+                .insert(7841, entry.clone());
+            mapping.echo.set_knocks([false]);
+            mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
+            assert!(matches!(
+                mapping.state(),
+                MappingState::UnreachableFromProbeVantage { .. }
+            ));
+            assert_eq!(
+                *scripted_router(&mapping).removed.lock().unwrap(),
+                expected,
+                "negative probe with {entry:?} at the held port"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn renewal_refused_with_conflict_on_our_own_entry_keeps_the_port() {
         let (mapping, candidate_changed) =
@@ -2918,7 +2977,6 @@ mod tests {
         // Initial mapping, refused renewal, then the re-add after the delete.
         assert_eq!(*router.added.lock().unwrap(), vec![7841, 7841, 7841]);
         assert_eq!(*router.any_port_calls.lock().unwrap(), 0);
-        assert!(mapping.client.deleted.is_empty());
     }
 
     #[tokio::test]
@@ -3303,7 +3361,6 @@ mod tests {
                 expected_removed,
                 "{entry:?}"
             );
-            assert!(mapping.client.deleted.is_empty(), "{entry:?}");
         }
     }
 
@@ -3502,7 +3559,7 @@ mod tests {
             }
         );
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
-        assert_eq!(mapping.client.deleted, vec![53331]);
+        assert_eq!(mapping.client.released_ports(), vec![53331]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3519,13 +3576,13 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let deleted_before = mapping.client.deleted.len();
+            let deleted_before = mapping.client.released_ports().len();
             let update = refresh_at(&mut mapping, probe_at).await;
             assert!(update.withdraw_immediately);
             assert_eq!(mapping.echo.probes.lock().unwrap().len(), index + 1);
             let row = negative_row(&mapping);
             assert_eq!(verdict_lifetime_ms(row), ttl_ms);
-            assert_eq!(mapping.client.deleted.len(), deleted_before + 1);
+            assert_eq!(mapping.client.released_ports().len(), deleted_before + 1);
             probe_at += Duration::from_millis(ttl_ms);
             // Check the cache one minute before the verdict expires. The public
             // address lookup runs at most once a minute, so checking any
@@ -3749,7 +3806,7 @@ mod tests {
         let update = unreachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert!(update.withdraw_immediately);
         assert_eq!(unreachable.candidate(), None);
-        assert_eq!(unreachable.client.deleted, vec![7841]);
+        assert_eq!(unreachable.client.released_ports(), vec![7841]);
         let row = unreachable
             .memory
             .rows
@@ -3787,7 +3844,7 @@ mod tests {
         );
         cached.refresh(now, &[ip([192, 168, 3, 4])]).await;
         assert!(cached.echo.probes.lock().unwrap().is_empty());
-        assert_eq!(cached.client.deleted, vec![7841]);
+        assert_eq!(cached.client.released_ports(), vec![7841]);
 
         let mut expired = controller(FakeIgd::default(), [Ok(ip([8, 8, 8, 8]))], now);
         expired.memory.rows.lock().unwrap().insert(
@@ -3925,7 +3982,7 @@ mod tests {
                 cached_until: row.expires_unix_ms
             }
         );
-        assert_eq!(second.client.deleted, vec![7841]);
+        assert_eq!(second.client.released_ports(), vec![7841]);
 
         drop((first, second, store));
         std::fs::remove_dir_all(dir).ok();
@@ -4023,7 +4080,7 @@ mod tests {
             .await;
 
         assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
-        assert_eq!(mapping.client.deleted, vec![7841]);
+        assert_eq!(mapping.client.released_ports(), vec![7841]);
         assert!(matches!(
             mapping.state(),
             MappingState::UnreachableFromProbeVantage { .. }

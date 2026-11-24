@@ -92,6 +92,14 @@ fn execute(
     writer: &mut impl Write,
 ) -> Result<(), CliError> {
     require_terminal(&options, terminal)?;
+    // A scripted call edits the profile without prompting, so it holds the
+    // cross-process profile lock from its read to its last write. The
+    // interactive flow takes it only after its prompts, and reads the profile
+    // again under it.
+    let _scripted_edit = match options.device {
+        Some(_) => Some(ProfileEditLock::acquire(profile_path)?),
+        None => None,
+    };
     let mut loaded = load_profile_at_store(profile_path, Some(store_path.to_path_buf()))?;
     validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
     let devices = rdv_cli_registry_pairing_devices(store_path).map_err(|error| {
@@ -198,6 +206,12 @@ fn execute(
     writeln!(writer, "{code}").map_err(io_error)?;
     let typed = prompt(reader, writer, "Type the code shown on the other device: ")?;
     check_code(&typed, &code, writer)?;
+    let _edit = ProfileEditLock::acquire(profile_path)?;
+    let mut loaded = load_profile_at_store(profile_path, Some(store_path.to_path_buf()))?;
+    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
+    ensure_available(choice, &loaded)?;
+    validate_exposure(&loaded, &exposure)?;
+    validate_declared_exposure(&loaded.profile, Some(&exposure), &class)?;
     // Nothing is persisted until the user compares keys. The registry can
     // suggest a key, but it cannot authorize adding one to the profile.
     add_pending(profile_path, &mut loaded, choice, &class, &exposure)?;

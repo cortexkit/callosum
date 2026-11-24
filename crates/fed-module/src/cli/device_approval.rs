@@ -549,6 +549,8 @@ pub(crate) fn validate_daemon_removal(
         if params.account_token.as_deref().is_none_or(str::is_empty) {
             return Err(cli_error("other-computer removal requires --account-file"));
         }
+        #[cfg(test)]
+        tests::park_removal_store_lookup(&context.store_path);
         let binding = crate::store::enrollment_cli_account_binding(&context.store_path)
             .map_err(cli_error)?
             .ok_or_else(|| cli_error("let the daemon sync the account device list first"))?;

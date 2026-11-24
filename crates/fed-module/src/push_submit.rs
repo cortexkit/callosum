@@ -675,6 +675,32 @@ mod tests {
             std::fs::remove_dir_all(root).unwrap();
         }
     }
+    /// A redirect is the original endpoint's answer, and that endpoint may
+    /// already have dispatched the push. Following it would hide that: here the
+    /// redirect target refuses the connection, which on its own reads as "never
+    /// sent". The submission must report the original status as indeterminate.
+    #[tokio::test]
+    async fn push_submit_redirect_is_indeterminate_and_not_followed() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = format!("http://{}/v1/push/submit", closed.local_addr().unwrap());
+        drop(closed);
+        for status in [307, 308] {
+            let root = temp_dir(&format!("submit-redirect-{status}"));
+            let (url, task) = push_device_stub(
+                &format!("{status} Redirect\r\nLocation: {elsewhere}"),
+                b"{}".to_vec(),
+            )
+            .await;
+            let reader = test_push_device_reader(&url, &root);
+            assert_eq!(
+                response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
+                json!({"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":status}),
+                "HTTP {status} must not be followed"
+            );
+            task.await.unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
     async fn chunked_reply_stub(reply: &[u8]) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -394,6 +394,10 @@ fn confirm_window_with_output(
         );
         return Ok(outcome == QrAttestOutcome::Recorded);
     }
+    // Both profile edits and the trust grant between them run under the
+    // cross-process profile lock, so no other edit lands between a read and
+    // its write.
+    let _edit = ProfileEditLock::acquire(profile)?;
     let mut loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
     let device = RegistryPairingDevice {
         public_key: key,
