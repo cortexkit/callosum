@@ -182,12 +182,14 @@ fn samples(attempt: Attempt, code: Code, commit: Hash) -> Vec<(String, Frame)> {
             "granted",
             Frame::Result(Outcome::Granted {
                 target_key: bytes(0x80),
+                machine_id: None,
             }),
         ),
         (
             "granted_wrong_key",
             Frame::Result(Outcome::Granted {
                 target_key: bytes(0x20),
+                machine_id: None,
             }),
         ),
         ("not_granted", Frame::Result(Outcome::NotGranted)),
@@ -491,6 +493,73 @@ fn vectors_match_builders() {
             "{} differs from the production builders; see the vector README",
             path.display()
         );
+    }
+}
+
+#[test]
+fn grant_machine_id_vectors_match_codec() {
+    let grant = |machine_id| {
+        Frame::Result(Outcome::Granted {
+            target_key: bytes(0x80),
+            machine_id,
+        })
+    };
+    let mut frames = serde_json::Map::new();
+    for (name, frame) in [
+        ("granted", grant(None)),
+        ("granted_with_machine_id", grant(Some(bytes(0xa0)))),
+    ] {
+        let encoded = frame.encode();
+        assert_eq!(Frame::decode(&encoded), Ok(frame.clone()), "{name}");
+        frames.insert(
+            name.into(),
+            json!({"header":frame.header(),"frame_hex":hex::encode(encoded)}),
+        );
+    }
+    let mut rejected = Vec::new();
+    for (name, suffix, error) in [
+        (
+            "uppercase_machine_id",
+            r#", "machine_id":"A0a1a2a3a4a5a6a7a8a9aaabacadaeaf""#,
+            FrameError::BadField,
+        ),
+        (
+            "short_machine_id",
+            r#", "machine_id":"a0""#,
+            FrameError::BadField,
+        ),
+        (
+            "null_machine_id",
+            r#", "machine_id":null"#,
+            FrameError::BadField,
+        ),
+        (
+            "extra_grant_member",
+            r#", "machine_id":"a0a1a2a3a4a5a6a7a8a9aaabacadaeaf","extra":false"#,
+            FrameError::Members,
+        ),
+    ] {
+        let header = grant(None).header().replace('}', &format!("{suffix}}}"));
+        let frame = crate::frame::encode_frame(header.as_bytes(), &[]).unwrap();
+        assert_eq!(Frame::decode(&frame), Err(error), "{name}");
+        rejected
+            .push(json!({"name":name,"frame_hex":hex::encode(frame),"error":format!("{error:?}")}));
+    }
+    let header = r#"{"type":"remote_pair_result","outcome":"not_granted","machine_id":"a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"}"#;
+    let frame = crate::frame::encode_frame(header.as_bytes(), &[]).unwrap();
+    assert_eq!(Frame::decode(&frame), Err(FrameError::Members));
+    rejected.push(
+        json!({"name":"machine_id_on_non_grant","frame_hex":hex::encode(frame),"error":"Members"}),
+    );
+
+    let document = json!({"version":"remote-pairing-v2","frames":frames,"rejected":rejected});
+    let generated = format!("{}\n", serde_json::to_string_pretty(&document).unwrap());
+    if let Some(path) = std::env::var_os("REMOTE_PAIR_GRANT_VECTORS_OUT") {
+        fs::write(path, &generated).unwrap();
+    } else {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/remote-pairing-v2/cases.json");
+        assert_eq!(fs::read_to_string(&path).unwrap(), generated);
     }
 }
 

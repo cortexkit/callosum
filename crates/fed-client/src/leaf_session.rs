@@ -172,6 +172,19 @@ impl<S: ClientStore> ClientCoordinator<S> {
             return Err(LeafSessionError::Protocol);
         }
         let fingerprint = peer.fingerprint();
+        if let Some(announced) = negotiated.peer_announcement.machine_id.as_deref() {
+            match self.peer_machine_id(peer).await {
+                Ok(Some(bound)) if hex::encode(bound) != announced => {
+                    tracing::warn!(target: "fed_client", %fingerprint,
+                        "peer hello machine id differs from the pairing; keeping the bound id");
+                }
+                Err(error) => {
+                    tracing::warn!(target: "fed_client", %fingerprint, %error,
+                        "could not read the bound machine id to compare with the peer hello");
+                }
+                Ok(_) => {}
+            }
+        }
         if self
             .leaf_epoch_poisoned(fingerprint.clone(), negotiated.peer_ledger_epoch.clone())
             .await?

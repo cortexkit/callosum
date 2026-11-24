@@ -522,7 +522,8 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
     assert_eq!(
         lookup([7; 32]),
         wire::Outcome::Granted {
-            target_key: *fixture.local.public().as_bytes()
+            target_key: *fixture.local.public().as_bytes(),
+            machine_id: None,
         }
     );
     assert_eq!(lookup([8; 32]), wire::Outcome::NotGranted);

@@ -222,7 +222,7 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
                     assert!(matches!(response, Err(CallError::Module(error)) if error.code == "fed_operator_confirmation_refused"));
                 } else { assert_eq!(response.unwrap(), json!({})); }
             }
-            let expected = if case == "grant" { Outcome::Granted { target_key: *t.public().as_bytes() } } else { Outcome::NotGranted };
+            let expected = if case == "grant" { Outcome::Granted { target_key: *t.public().as_bytes(), machine_id: None } } else { Outcome::NotGranted };
             assert_eq!(receive(&mut noise, &mut stream).await, Frame::Result(expected));
             if case == "grant" {
                 let params = crate::common::conformance::serving::hello_params(

@@ -3,7 +3,9 @@
 use std::error::Error;
 use std::fmt;
 
-use fed_core::{frame::EffectRef, identity::PublicKey, rdv::AccountSigningKeyPin};
+use fed_core::{
+    cpair::MachineId, frame::EffectRef, identity::PublicKey, rdv::AccountSigningKeyPin,
+};
 use sha2::{Digest, Sha256};
 
 /// A persistence operation could not establish its requested result.
@@ -238,6 +240,12 @@ pub trait ClientStore: Send + Sync + 'static {
     /// Read the durable pin for an authenticated static key. Lookup failure is
     /// not a negative result and must refuse admission.
     fn is_pinned(&self, peer: PublicKey) -> Result<bool, StoreError>;
+
+    /// The machine name bound to this peer's current pin at pairing, if any.
+    /// A hello must never set or replace it. It is not an admission check.
+    fn peer_machine_id(&self, _peer: PublicKey) -> Result<Option<MachineId>, StoreError> {
+        Ok(None)
+    }
 
     /// Read whether the static key has a durable tombstone. Lookup failure
     /// must refuse admission.

@@ -1,6 +1,9 @@
 use std::future::ready;
 
-use fed_core::remote_pair::{self, ByeCode, Exchange, Frame, Outcome};
+use fed_core::{
+    cpair::MachineId,
+    remote_pair::{self, ByeCode, Exchange, Frame, Outcome},
+};
 use tokio::time::sleep_until;
 
 use super::{connect::LegResult, wire::Wire, *};
@@ -35,15 +38,17 @@ impl<S: RemotePairingStore> Context<S> {
             result = self.ceremony(active, &target, incoming, &mut matched) => result,
         };
         match result {
-            Ok(receipt) => match self.commit(receipt, Some(&active.cancel)).await {
-                Ok(()) => PairingState::Granted,
-                Err(PairingFailure::NotAdmitted)
-                    if active.cancel.is_cancelled() || self.work.is_stopped() =>
-                {
-                    PairingState::Cancelled
+            Ok((receipt, machine_id)) => {
+                match self.commit(receipt, machine_id, Some(&active.cancel)).await {
+                    Ok(()) => PairingState::Granted,
+                    Err(PairingFailure::NotAdmitted)
+                        if active.cancel.is_cancelled() || self.work.is_stopped() =>
+                    {
+                        PairingState::Cancelled
+                    }
+                    Err(reason) => refused(reason),
                 }
-                Err(reason) => refused(reason),
-            },
+            }
             Err(closed) => {
                 if closed.discard_receipt {
                     if let Some(receipt) = matched {
@@ -64,6 +69,7 @@ impl<S: RemotePairingStore> Context<S> {
     pub(super) async fn commit(
         &self,
         receipt: PairingReceipt,
+        machine_id: Option<MachineId>,
         cancel: Option<&CancellationToken>,
     ) -> Result<(), PairingFailure> {
         let cancel = cancel.cloned();
@@ -72,7 +78,7 @@ impl<S: RemotePairingStore> Context<S> {
                 if cancel.is_some_and(|token| token.is_cancelled()) || !receipt.is_unexpired() {
                     return Ok(false);
                 }
-                store.commit_pairing_grant(&receipt)
+                store.commit_pairing_grant_with_machine_id(&receipt, machine_id.as_ref())
             })
             .await
             .map_err(|error| match error {
@@ -88,7 +94,7 @@ impl<S: RemotePairingStore> Context<S> {
         target: &PairingTarget,
         incoming: mpsc::Receiver<LegResult>,
         matched: &mut Option<PairingReceipt>,
-    ) -> Result<PairingReceipt, Closed> {
+    ) -> Result<(PairingReceipt, Option<MachineId>), Closed> {
         let leg = self.choose(active, target, incoming).await?;
         let super::connect::Leg {
             mut wire,
@@ -212,13 +218,16 @@ impl<S: RemotePairingStore> Context<S> {
         active.states.send_replace(PairingState::AwaitingGrant);
         let response = wire.receive().await;
         match response {
-            Ok(Some(Frame::Result(Outcome::Granted { target_key }))) => {
+            Ok(Some(Frame::Result(Outcome::Granted {
+                target_key,
+                machine_id,
+            }))) => {
                 if target_key != *peer.as_bytes() {
                     Err(PairingFailure::WrongTarget.into())
                 } else if wire.has_buffered_frame_bytes() {
                     Err(PairingFailure::Protocol.into())
                 } else {
-                    Ok(receipt)
+                    Ok((receipt, machine_id))
                 }
             }
             other => Err(unexpected(other)),

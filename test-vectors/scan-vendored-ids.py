@@ -200,6 +200,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (remote-pairing-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-v1/state-machine.json",
     },
+    "test-vectors/remote-pairing-v2/README.md": {
+        "sha256": "ab927cc98076c40e1ca8c220c3d8eec1b8e634ec82930ff2083a85f706b57e56",
+        "source_repo": "callosum (remote-pairing-v2 vectors)",
+        "source_path": "test-vectors/remote-pairing-v2/README.md",
+    },
+    "test-vectors/remote-pairing-v2/SHA256SUMS": {
+        "sha256": "9f9f5218fb824686a89eed6e68873354de22d88a5af02266a20678ab66fcdee6",
+        "source_repo": "callosum (remote-pairing-v2 vectors)",
+        "source_path": "test-vectors/remote-pairing-v2/SHA256SUMS",
+    },
+    "test-vectors/remote-pairing-v2/cases.json": {
+        "sha256": "81207f44cc93175878a2cd1702c556fae4e3cda39c5130cf9e750e3b33bca3d5",
+        "source_repo": "callosum (production-generated remote-pairing-v2 vectors)",
+        "source_path": "crates/fed-core/src/remote_pair_tests.rs",
+    },
     "test-vectors/device-class-harness/harness-v3.jsonl": {
         "sha256": "326c701830c8879c802c4177ebf2f4a6c2767868943e55faaa1f3886d08de013",
         "source_repo": "callosum (device-class-harness-vectors-v3.0)",

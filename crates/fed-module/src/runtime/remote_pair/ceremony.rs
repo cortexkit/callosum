@@ -2,6 +2,7 @@ use super::*;
 use crate::rdv_relay::{connect_relay_carrier_for_pairing, RelayGrantTicket, RelayNoiseRole};
 use fed_core::{
     app_attest::{verify_attestation, AttestedKey, Environment, RootCa},
+    cpair::MachineId,
     identity::DeviceKeypair,
     pairing::remote_pairing_trial,
     session::send_standalone_frame_bounded,
@@ -47,6 +48,29 @@ impl Drop for StatusGuard {
 }
 
 impl RemotePairHub {
+    async fn grant_machine_id(&self) -> Option<MachineId> {
+        if !self.send_grant_machine_id {
+            return None;
+        }
+        let store = Arc::clone(&self.store);
+        let id = match run_blocking("remote pairing target machine id", move || {
+            store.machine_id()
+        })
+        .await
+        {
+            Ok(Ok(id)) => id?,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "runtime", %error,
+                    "could not read this machine's id; the remote pairing grant omits it");
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let mut bytes = MachineId::default();
+        hex::decode_to_slice(id.as_str(), &mut bytes).ok()?;
+        Some(bytes)
+    }
+
     pub(crate) async fn try_remote_accept<S: AsyncRead + AsyncWrite + Unpin>(
         self: &Arc<Self>,
         stream: &mut S,
@@ -351,6 +375,9 @@ impl RemotePairHub {
                 .ok()?
                 .ok()?;
             if matches!(result, wire::Outcome::Granted { .. }) {
+                let machine_id = tokio::time::timeout_at(deadline, self.grant_machine_id())
+                    .await
+                    .unwrap_or_default();
                 result = if self
                     .grant_publisher
                     .publish_granted_peer(&self.store, device)
@@ -364,6 +391,9 @@ impl RemotePairHub {
                     // saved result current, so look the result up again.
                     lookup().await.ok()?.ok()?
                 };
+                if let wire::Outcome::Granted { machine_id: id, .. } = &mut result {
+                    *id = machine_id;
+                }
             }
             transport
                 .send(
@@ -424,6 +454,7 @@ impl RemotePairHub {
             Ok(()) => {
                 window.cancel.cancel();
                 self.remove_target(&window);
+                let machine_id = self.grant_machine_id().await;
                 if self
                     .grant_publisher
                     .publish_granted_peer(&self.store, window.row.device.key)
@@ -462,6 +493,7 @@ impl RemotePairHub {
                 session
                     .send_settled_result(wire::Outcome::Granted {
                         target_key: *config.keypair.public().as_bytes(),
+                        machine_id,
                     })
                     .await;
                 window.send_terminal(wire::DoneOutcome::Granted, None).await;

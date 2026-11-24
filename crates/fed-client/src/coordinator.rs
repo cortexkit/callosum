@@ -11,12 +11,14 @@ use std::{
     time::Duration,
 };
 
-#[cfg(test)]
-use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
 use fed_core::{
+    cpair::MachineId,
     frame::{CallFrameKind, EffectRef},
+    identity::PublicKey,
     session::{NegotiatedSession, SessionDriver, SessionHandle, SessionSendError},
 };
+#[cfg(test)]
+use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
@@ -193,6 +195,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
             lanes: Mutex::default(),
             catalog_history: Mutex::default(),
         }
+    }
+
+    /// Read the machine name bound to the peer's pin at pairing. This does
+    /// not require a live session, and returns no id from a hello.
+    pub async fn peer_machine_id(
+        &self,
+        peer: PublicKey,
+    ) -> Result<Option<MachineId>, CoordinatorError> {
+        self.store_call(move |store| store.peer_machine_id(peer))
+            .await
     }
 
     /// Fence new work and wait for origin writes and started store work to end.
