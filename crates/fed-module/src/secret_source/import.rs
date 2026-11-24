@@ -109,7 +109,8 @@ impl SecretSource {
             if copy
                 .secret_bytes()
                 .map_err(|_| "invalid identity staging copy")?
-                != bytes
+                .as_slice()
+                != bytes.as_slice()
             {
                 return Err("identity staging copy differs from vault".into());
             }

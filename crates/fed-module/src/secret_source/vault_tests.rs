@@ -170,7 +170,7 @@ fn vault_import_absent_puts_compares_then_deletes_and_restart_is_idempotent() {
     );
     assert_eq!(
         h.vault.get(IDENTITY).unwrap().bytes,
-        key.secret_bytes().unwrap()
+        key.secret_bytes().unwrap().as_slice()
     );
     assert!(h.vault.get(IDENTITY).unwrap().protected);
     assert_eq!(
@@ -193,7 +193,8 @@ fn vault_import_absent_puts_compares_then_deletes_and_restart_is_idempotent() {
 fn vault_import_present_equal_removes_files_without_put() {
     let h = Harness::new();
     let key = h.identity_file();
-    h.vault.insert(IDENTITY, key.secret_bytes().unwrap(), true);
+    h.vault
+        .insert(IDENTITY, key.secret_bytes().unwrap().to_vec(), true);
     files::write_token_file(&h.token, "equal-token").unwrap();
     h.vault.insert(DEVICE_TOKEN, b"equal-token".to_vec(), false);
     h.start().unwrap();
@@ -208,7 +209,7 @@ fn vault_import_different_identity_refuses_and_keeps_every_copy() {
     let before = fs::read(&h.key).unwrap();
     let other = DeviceKeypair::generate().unwrap();
     h.vault
-        .insert(IDENTITY, other.secret_bytes().unwrap(), true);
+        .insert(IDENTITY, other.secret_bytes().unwrap().to_vec(), true);
     assert!(matches!(h.start(), Err(StartupError::Invalid(_))));
     assert_eq!(fs::read(&h.key).unwrap(), before);
     assert!(h.vault.state.lock().unwrap().puts.is_empty());
@@ -223,7 +224,7 @@ fn vault_import_crash_after_put_keeps_file_and_restart_compares() {
     assert_eq!(fs::read(&h.key).unwrap(), before);
     assert_eq!(
         h.vault.get(IDENTITY).unwrap().bytes,
-        key.secret_bytes().unwrap()
+        key.secret_bytes().unwrap().as_slice()
     );
     assert_eq!(h.start().unwrap().keypair().public(), key.public());
     assert!(!h.key.exists());
@@ -381,7 +382,7 @@ fn vault_legacy_identity_companion_survives_crash_without_changing_x25519() {
     let stored = h.vault.get(IDENTITY).unwrap().bytes;
     let source = h.start().unwrap();
     assert_eq!(source.keypair().public(), key.public());
-    assert_eq!(source.keypair().secret_bytes().unwrap(), stored);
+    assert_eq!(source.keypair().secret_bytes().unwrap().as_slice(), stored);
     assert!(source.keypair().has_cloud_signing_key());
     assert!(!h.key.exists());
 }
@@ -731,7 +732,7 @@ fn vault_recorded_ed25519_companion_mismatch_refuses_without_changes() {
         if import_file {
             replacement_key.save(&h.key).unwrap();
         } else {
-            h.vault.insert(IDENTITY, replacement, true);
+            h.vault.insert(IDENTITY, replacement.to_vec(), true);
         }
         let before = fs::read(&h.key).ok();
         let Err(StartupError::Invalid(message)) = h.start() else {

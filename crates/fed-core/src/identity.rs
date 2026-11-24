@@ -338,9 +338,9 @@ fn render_verification_digest(digest: &[u8]) -> String {
 
 /// Ed25519 companion keypair used only for rdv-wire signatures and proofs.
 ///
-/// Deliberately not `Clone`: every copy of the seed is one more place the
-/// secret lives in memory. Callers that need a signature call
-/// [`CloudSigningKeypair::sign`] instead of copying the key out.
+/// Callers sign through [`CloudSigningKeypair::sign`] without copying the seed.
+/// The companion is copied only as part of a device identity clone or to
+/// complete a legacy identity with the companion already in the vault.
 pub struct CloudSigningKeypair {
     signing: SigningKey,
 }
@@ -356,6 +356,12 @@ impl CloudSigningKeypair {
         }
     }
 
+    fn clone_for_device(&self) -> Self {
+        Self {
+            signing: self.signing.clone(),
+        }
+    }
+
     pub fn public_key_bytes(&self) -> [u8; ED25519_KEY_LEN] {
         self.signing.verifying_key().to_bytes()
     }
@@ -367,7 +373,7 @@ impl CloudSigningKeypair {
     /// The private seed in hex, as the key file stores it. Public so tests can
     /// check that no log or error ever contains it.
     pub fn private_key_hex(&self) -> String {
-        hex::encode(self.signing.to_bytes())
+        hex::encode(self.signing.as_bytes())
     }
 
     /// Sign `message` with Ed25519 (RFC 8032) and return the 64-byte signature.
@@ -388,30 +394,33 @@ impl fmt::Debug for CloudSigningKeypair {
 /// participant can be exposed to HPKE operations that the Noise transport key's
 /// security argument does not cover.
 pub struct PushSealKeypair {
-    private: [u8; KEY_LEN],
+    private: Zeroizing<[u8; KEY_LEN]>,
     public: PublicKey,
 }
 
 impl PushSealKeypair {
     /// Private vault payload uses the existing key-file JSON format.
-    pub fn secret_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(&self.key_file()).expect("key serialization")
+    pub fn secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(serde_json::to_vec(&self.key_file()).expect("key serialization"))
     }
 
     pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, IdentityError> {
         let parsed: PushSealKeyFile = serde_json::from_slice(bytes)
             .map_err(|_| IdentityError::KeyFileParse("invalid sealing key".into()))?;
-        let private = hex::decode(parsed.private_key_hex)
-            .map_err(|_| IdentityError::BadKeyHex)?
+        let decoded = parsed
+            .private_key_hex
+            .decode()
+            .map_err(|_| IdentityError::BadKeyHex)?;
+        let private = decoded
+            .as_slice()
             .try_into()
             .map_err(|_| IdentityError::BadKeyLen)?;
-        Ok(Self::from_private(private))
+        Ok(Self::from_private(Zeroizing::new(private)))
     }
 
     /// Generate a fresh push-notification sealing keypair.
     pub fn generate() -> Self {
-        let private = random();
-        Self::from_private(private)
+        Self::from_private(Zeroizing::new(random()))
     }
 
     /// The public key sent to rendezvous during enrollment.
@@ -452,14 +461,14 @@ impl PushSealKeypair {
         atomic_write_key_file(path, &self.key_file(), false)
     }
 
-    fn from_private(private: [u8; KEY_LEN]) -> Self {
-        let public = PublicKey(MontgomeryPoint::mul_base_clamped(private).to_bytes());
+    fn from_private(private: Zeroizing<[u8; KEY_LEN]>) -> Self {
+        let public = PublicKey(MontgomeryPoint::mul_base_clamped(*private).to_bytes());
         Self { private, public }
     }
 
     fn key_file(&self) -> PushSealKeyFile {
         PushSealKeyFile {
-            private_key_hex: hex::encode(self.private),
+            private_key_hex: hex::encode(self.private.as_ref()).into(),
         }
     }
 }
@@ -490,9 +499,10 @@ impl DeviceKeypair {
         Self {
             private: self.private.clone(),
             public: self.public,
-            cloud_signing: self.cloud_signing.as_ref().map(|key| CloudSigningKeypair {
-                signing: key.signing.clone(),
-            }),
+            cloud_signing: self
+                .cloud_signing
+                .as_ref()
+                .map(CloudSigningKeypair::clone_for_device),
         }
     }
 
@@ -518,12 +528,12 @@ impl DeviceKeypair {
 
     /// Vault format v1: byte 1, 32 X25519 private bytes, 32 Ed25519 seed bytes.
     /// No public halves are stored: they are derived from the private material.
-    pub fn secret_bytes(&self) -> Result<Vec<u8>, IdentityError> {
+    pub fn secret_bytes(&self) -> Result<Zeroizing<Vec<u8>>, IdentityError> {
         let signing = self.require_cloud_signing_key()?;
-        let mut bytes = Vec::with_capacity(65);
+        let mut bytes = Zeroizing::new(Vec::with_capacity(65));
         bytes.push(1);
         bytes.extend_from_slice(self.private.as_ref());
-        bytes.extend_from_slice(&signing.signing.to_bytes());
+        bytes.extend_from_slice(signing.signing.as_bytes());
         Ok(bytes)
     }
 
@@ -552,9 +562,7 @@ impl DeviceKeypair {
                 ));
             }
             if self.cloud_signing.is_none() {
-                self.cloud_signing = Some(CloudSigningKeypair::from_seed(
-                    existing.require_cloud_signing_key()?.signing.to_bytes(),
-                ));
+                self.cloud_signing = Some(existing.require_cloud_signing_key()?.clone_for_device());
             }
         } else if self.cloud_signing.is_none() {
             self.cloud_signing = Some(CloudSigningKeypair::generate());
@@ -617,7 +625,7 @@ impl DeviceKeypair {
     /// (fed-wire §13).
     pub fn load(path: &Path) -> Result<Self, IdentityError> {
         let raw = read_key_file(path)?;
-        Self::from_key_file(KeyFile::parse(&raw)?)
+        Self::from_key_file(&KeyFile::parse(&raw)?)
     }
 
     /// Write the key file with 0600 permissions, refusing to overwrite.
@@ -656,12 +664,13 @@ impl DeviceKeypair {
     pub fn upgrade_with_signing_key(path: &Path) -> Result<Self, IdentityError> {
         let raw = read_key_file(path)?;
         let mut parsed = KeyFile::parse(&raw)?;
-        Self::from_key_file(parsed.clone())?;
+        let original = Self::from_key_file(&parsed)?;
         if parsed.ed25519_private_hex.is_some() {
-            return Self::from_key_file(parsed);
+            return Ok(original);
         }
-        parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex());
-        let upgraded = Self::from_key_file(parsed.clone())?;
+        drop(original);
+        parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex().into());
+        let upgraded = Self::from_key_file(&parsed)?;
         atomic_write_key_file(path, &parsed, false)?;
         #[cfg(test)]
         KEY_UPGRADE_PUBLISHED_HOOK.with(|hook| {
@@ -682,21 +691,29 @@ impl DeviceKeypair {
         Ok(upgraded)
     }
 
-    fn from_key_file(parsed: KeyFile) -> Result<Self, IdentityError> {
-        let private = hex::decode(&parsed.private_key_hex)
-            .map_err(|_| IdentityError::BadKeyHex)?
+    fn from_key_file(parsed: &KeyFile) -> Result<Self, IdentityError> {
+        let decoded = parsed
+            .private_key_hex
+            .decode()
+            .map_err(|_| IdentityError::BadKeyHex)?;
+        let private = decoded
+            .as_slice()
             .try_into()
             .map_err(|_| IdentityError::BadKeyLen)?;
+        let private = Zeroizing::new(private);
         let public = PublicKey::from_hex(&parsed.public_key_hex)?;
-        if MontgomeryPoint::mul_base_clamped(private).to_bytes() != public.0 {
+        if MontgomeryPoint::mul_base_clamped(*private).to_bytes() != public.0 {
             return Err(IdentityError::KeyFileParse(
                 "public/private key mismatch".into(),
             ));
         }
-        let cloud_signing = match parsed.ed25519_private_hex {
+        let cloud_signing = match &parsed.ed25519_private_hex {
             Some(seed_hex) => {
-                let seed: [u8; ED25519_KEY_LEN] = hex::decode(seed_hex)
-                    .map_err(|_| IdentityError::BadSigningKeyHex)?
+                let decoded = seed_hex
+                    .decode()
+                    .map_err(|_| IdentityError::BadSigningKeyHex)?;
+                let seed: [u8; ED25519_KEY_LEN] = decoded
+                    .as_slice()
                     .try_into()
                     .map_err(|_| IdentityError::BadSigningKeyLen)?;
                 Some(CloudSigningKeypair::from_seed(seed))
@@ -704,7 +721,7 @@ impl DeviceKeypair {
             None => None,
         };
         Ok(Self {
-            private: Zeroizing::new(private),
+            private,
             public,
             cloud_signing,
         })
@@ -712,12 +729,12 @@ impl DeviceKeypair {
 
     fn key_file(&self) -> KeyFile {
         KeyFile {
-            private_key_hex: hex::encode(self.private.as_ref()),
+            private_key_hex: hex::encode(self.private.as_ref()).into(),
             public_key_hex: self.public.to_hex(),
             ed25519_private_hex: self
                 .cloud_signing
                 .as_ref()
-                .map(CloudSigningKeypair::private_key_hex),
+                .map(|key| key.private_key_hex().into()),
         }
     }
 }
@@ -753,12 +770,35 @@ impl fmt::Debug for DeviceKeypair {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+/// Keep the same JSON string representation while wiping owned private hex.
+#[derive(Clone, serde::Deserialize)]
+#[serde(from = "String")]
+struct PrivateKeyHex(Zeroizing<String>);
+
+impl PrivateKeyHex {
+    fn decode(&self) -> Result<Zeroizing<Vec<u8>>, hex::FromHexError> {
+        hex::decode(self.0.as_str()).map(Zeroizing::new)
+    }
+}
+
+impl From<String> for PrivateKeyHex {
+    fn from(hex: String) -> Self {
+        Self(Zeroizing::new(hex))
+    }
+}
+
+impl serde::Serialize for PrivateKeyHex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct KeyFile {
-    private_key_hex: String,
+    private_key_hex: PrivateKeyHex,
     public_key_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ed25519_private_hex: Option<String>,
+    ed25519_private_hex: Option<PrivateKeyHex>,
 }
 
 impl KeyFile {
@@ -769,9 +809,9 @@ impl KeyFile {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct PushSealKeyFile {
-    private_key_hex: String,
+    private_key_hex: PrivateKeyHex,
 }
 
 /// Read a private-key file. On Unix it is refused unless it is a regular file
@@ -789,7 +829,7 @@ struct PushSealKeyFile {
 /// between the two calls that leads to a different file is refused as well.
 /// (A link swapped in that points back at the very same inode is not caught,
 /// and reads the same bytes the check approved.)
-fn read_key_file(path: &Path) -> Result<String, IdentityError> {
+fn read_key_file(path: &Path) -> Result<Zeroizing<String>, IdentityError> {
     let io_error = |e: io::Error| IdentityError::KeyFileIo(e.to_string());
     #[cfg(unix)]
     let mut file = {
@@ -818,7 +858,7 @@ fn read_key_file(path: &Path) -> Result<String, IdentityError> {
     protect_key_file(path)?;
     #[cfg(not(unix))]
     let mut file = fs::File::open(path).map_err(io_error)?;
-    let mut raw = String::new();
+    let mut raw = Zeroizing::new(String::new());
     io::Read::read_to_string(&mut file, &mut raw).map_err(io_error)?;
     Ok(raw)
 }
@@ -952,9 +992,10 @@ fn atomic_write_key_file<T: serde::Serialize>(
             IdentityError::KeyFileIo(error.to_string())
         }
     };
-    let contents = serde_json::to_string_pretty(key_file).expect("key file struct serializes");
     let mut staged = AtomicFile::new(path, FileMode::OwnerOnly).map_err(io_error)?;
     protect_key_file(staged.temporary_path())?;
+    let contents =
+        Zeroizing::new(serde_json::to_string_pretty(key_file).expect("key file struct serializes"));
     staged.write_all(contents.as_bytes()).map_err(io_error)?;
     #[cfg(test)]
     KEY_PUBLICATION_BARRIER.with(|hook| {
@@ -1288,7 +1329,7 @@ mod tests {
         write_new_key_file(
             &legacy_path,
             &KeyFile {
-                private_key_hex: hex::encode(device.private_bytes()),
+                private_key_hex: hex::encode(device.private_bytes()).into(),
                 public_key_hex: device.public().to_hex(),
                 ed25519_private_hex: None,
             },
@@ -1451,7 +1492,7 @@ mod tests {
         keypair.save(&path).expect("save push sealing key");
 
         let loaded = PushSealKeypair::load(&path).expect("load push sealing key");
-        assert_eq!(loaded.private, keypair.private);
+        assert!(*loaded.private == *keypair.private);
         assert_eq!(loaded.public(), keypair.public());
         #[cfg(unix)]
         {
@@ -1468,7 +1509,7 @@ mod tests {
         let path = dir.join("device.key");
         let kp = DeviceKeypair::generate().expect("keygen");
         let legacy = KeyFile {
-            private_key_hex: hex::encode(kp.private_bytes()),
+            private_key_hex: hex::encode(kp.private_bytes()).into(),
             public_key_hex: kp.public().to_hex(),
             ed25519_private_hex: None,
         };
@@ -1491,7 +1532,7 @@ mod tests {
         let path = dir.join("device.key");
         let kp = DeviceKeypair::generate().expect("keygen");
         let legacy = KeyFile {
-            private_key_hex: hex::encode(kp.private_bytes()),
+            private_key_hex: hex::encode(kp.private_bytes()).into(),
             public_key_hex: kp.public().to_hex(),
             ed25519_private_hex: None,
         };

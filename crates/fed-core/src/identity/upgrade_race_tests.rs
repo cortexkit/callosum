@@ -7,7 +7,7 @@ use super::*;
 /// signing key than the run under test generated.
 fn replace_signing_key_on_disk(path: &Path) {
     let mut file: KeyFile = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-    file.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex());
+    file.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex().into());
     // `fs::write` truncates the existing file and keeps its 0600 mode.
     fs::write(path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
 }
@@ -22,7 +22,7 @@ fn legacy_key_file(tag: &str) -> (std::path::PathBuf, DeviceKeypair) {
     let path = dir.join("device.key");
     let kp = DeviceKeypair::generate().unwrap();
     let legacy = KeyFile {
-        private_key_hex: hex::encode(kp.private_bytes()),
+        private_key_hex: hex::encode(kp.private_bytes()).into(),
         public_key_hex: kp.public().to_hex(),
         ed25519_private_hex: None,
     };
