@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     invalid, validate_key, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-    PushSealProvider,
+    PushSealProvider, WriterReservation,
 };
 
 #[derive(Deserialize)]
@@ -62,16 +62,23 @@ impl EnrollmentClient {
     /// Complete an interrupted transition before starting or resuming a local
     /// enrollment. A computer's journal must name an available staged key.
     pub async fn recover(&self) -> Result<(), EnrollmentError> {
-        let _writer = self.writer.lock().await;
-        self.recover_unlocked().await
+        let writer = self.reserve_writer().await;
+        self.recover_unlocked(&writer).await
     }
 
-    pub(super) async fn recover_unlocked(&self) -> Result<(), EnrollmentError> {
+    pub(super) async fn recover_unlocked(
+        &self,
+        writer: &WriterReservation,
+    ) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
         let push = self.push.clone();
-        self.storage(move || recover(store.as_ref(), credentials.as_ref(), push.as_deref()))
-            .await
+        let writer = Arc::clone(writer);
+        self.storage(move || {
+            let _writer = writer;
+            recover(store.as_ref(), credentials.as_ref(), push.as_deref())
+        })
+        .await
     }
 
     /// Verify and install an active response already obtained from rendezvous.
@@ -83,12 +90,13 @@ impl EnrollmentClient {
         response: EnrollmentResponse,
         public: Option<String>,
     ) -> Result<(), EnrollmentError> {
-        let _writer = self.writer.lock().await;
-        self.install_unlocked(response, public).await
+        let writer = self.reserve_writer().await;
+        self.install_unlocked(&writer, response, public).await
     }
 
     pub(super) async fn install_active(
         &self,
+        writer: &WriterReservation,
         active: ActiveEnrollment,
         requested_account: &str,
         public: Option<String>,
@@ -103,20 +111,27 @@ impl EnrollmentClient {
         }
         let response = active.into_credential_response();
         let key_id = response.account_signing_key.key_id.clone();
-        self.install_unlocked(response, public).await?;
+        self.install_unlocked(writer, response, public).await?;
         Ok(EnrollmentOutcome::Active { key_id })
     }
 
     async fn install_unlocked(
         &self,
+        writer: &WriterReservation,
         response: EnrollmentResponse,
         public: Option<String>,
     ) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
         let push = self.push.clone();
-        self.storage(move || install(store, credentials, push, response, public))
-            .await
+        // The blocking worker can outlive its caller. Keep the writer
+        // reservation until the worker has deleted the transition journal.
+        let writer = Arc::clone(writer);
+        self.storage(move || {
+            let _writer = writer;
+            install(store, credentials, push, response, public)
+        })
+        .await
     }
 }
 

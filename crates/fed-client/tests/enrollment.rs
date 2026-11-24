@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -27,6 +30,8 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::oneshot,
+    time::timeout,
 };
 
 const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
@@ -47,6 +52,7 @@ struct State {
     fail_one_renewal_write: bool,
     renew_writes: Vec<String>,
     events: Vec<&'static str>,
+    pause_delete: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 #[derive(Default)]
@@ -133,6 +139,11 @@ impl EnrollmentStore for Memory {
         Ok(())
     }
     fn delete_transition(&self) -> Result<(), StoreError> {
+        let pause = self.0.lock().unwrap().pause_delete.take();
+        if let Some((entered, resume)) = pause {
+            entered.send(()).unwrap();
+            resume.blocking_recv().unwrap();
+        }
         let mut state = self.0.lock().unwrap();
         state.events.push("delete journal");
         state.transition = None;
@@ -534,6 +545,50 @@ async fn enrollment_start_and_poll_recover_a_saved_install_first() {
         assert_eq!(state.active, Some((installed, pin())));
         assert!(state.transition.is_none());
     }
+}
+
+#[tokio::test]
+async fn cancelled_install_keeps_writer_reserved_until_journal_deletion() {
+    let store = Arc::new(Memory::default());
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let client = Arc::new(client(Arc::clone(&store), Arc::clone(&device), false));
+    let first = token(&device, EXPIRY, "first");
+    let second = token(&device, EXPIRY, "second");
+    let (entered, deleting) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    store.0.lock().unwrap().pause_delete = Some((entered, release));
+    let install = |bearer| {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let EnrollmentSuccess::Active(reply) = active_reply(bearer) else {
+                unreachable!()
+            };
+            client.install(reply.into_credential_response(), None).await
+        })
+    };
+    let pending = install(first.clone());
+    timeout(Duration::from_secs(30), deleting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.renewal_token().unwrap(), first);
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+
+    let mut pending = install(second.clone());
+    let premature = timeout(Duration::from_millis(100), &mut pending).await;
+    resume.send(()).unwrap();
+    assert!(
+        premature.is_err(),
+        "second journal worker ran before the first released its writer reservation: {premature:?}"
+    );
+    timeout(Duration::from_secs(30), pending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.renewal_token().unwrap(), second);
+    assert!(store.0.lock().unwrap().transition.is_none());
 }
 
 #[tokio::test]
