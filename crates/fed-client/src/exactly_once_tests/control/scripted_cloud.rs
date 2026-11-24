@@ -180,6 +180,7 @@ impl RenewalHttp for TwoRenewalExchanges {
 }
 
 #[tokio::test]
+#[allow(clippy::result_large_err)] // The handshake callback uses tungstenite's HTTP error type.
 async fn control_renews_the_same_bearer_again_if_the_service_rejects_it() {
     timeout(GUARD, async {
         let cloud = CloudScript::new().await;
