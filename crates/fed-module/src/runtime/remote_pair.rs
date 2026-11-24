@@ -31,7 +31,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::append_remote_pairing_ops_cases;
 
-// Readers must accept the optional grant member before targets start sending it.
+// Phones and desktop apps reject unknown members in a pairing grant, so this
+// computer includes its machine id only once their readers accept the field.
 const SEND_GRANT_MACHINE_ID: bool = false;
 
 #[derive(Clone)]
