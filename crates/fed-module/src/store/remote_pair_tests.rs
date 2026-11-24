@@ -538,3 +538,45 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
         .remote_pair_has_receipt(fixture.phone)
         .unwrap());
 }
+
+// Restoring a backup after retiring a lost device replays the retirement
+// inside the import. Deleting the roster row also removes that peer's
+// remote-pair rows (foreign-key cascade and trigger), so the import's own
+// row-count check must not expect them back.
+#[test]
+fn trust_import_replaying_a_retirement_drops_the_peers_remote_pair_rows() {
+    let (fixture, c, generation) = setup();
+    enable(&fixture, c, generation);
+    assert!(fixture.store.remote_pair_permission(c).unwrap().is_some());
+    let backup = fixture.dir.join("backup-retired");
+    std::fs::create_dir(&backup).unwrap();
+    let copy = backup.join("store.db");
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    let artifact = export_trust_document(&copy).unwrap();
+    let target = fixture.dir.join("restored-retired");
+    std::fs::create_dir(&target).unwrap();
+    append_roster_retirement_journal(
+        &target,
+        &RosterJournalEntry::Retire {
+            peer_pubkey_hex: c.to_hex(),
+            roster_version_retired: 1,
+            retired_at_ms: 10,
+        },
+    )
+    .unwrap();
+    import_trust_document(&artifact.bytes, &target, None)
+        .expect("a replayed retirement must not fail the import's verification");
+    let restored = rusqlite::Connection::open(target.join("store.db")).unwrap();
+    let remaining: i64 = restored
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1)
+                  + (SELECT COUNT(*) FROM roster WHERE peer_pubkey_hex = ?1)",
+            [c.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
