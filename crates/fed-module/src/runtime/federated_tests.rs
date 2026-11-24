@@ -1871,3 +1871,66 @@ async fn cancelled_close_waiter_keeps_credit_until_owned_close_and_grace_finish(
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// Each claim gets a fresh scope reference, so a build-class record keyed by
+/// an ended claim scope can never be looked up again. Ending the claim must
+/// drop it, or the record map grows by one entry per claim for the life of
+/// the process. The live base scope's record stays.
+#[tokio::test(start_paused = true)]
+async fn ended_claim_scope_forgets_its_route_build_class_records() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-build-classes").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&dispatch);
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let target = subc_protocol::RouteTarget::ToolProvider {
+        module_id: "stub".into(),
+    };
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    let base = {
+        let state = scopes.state.lock().await;
+        let base = &state.bases[&peer].record;
+        ScopeSelector::new(
+            scopes.owner.clone(),
+            &base.scope_ref,
+            Some(base.scope_epoch),
+        )
+    };
+    dispatch
+        .rebind_route_for_build_class(&target, &identity, Some(&base))
+        .await;
+    for agent in ["first", "second", "third"] {
+        let key = seed_scope_test_claim(&scopes, &control, peer, agent, None).await;
+        let claim = {
+            let state = scopes.state.lock().await;
+            let record = &state.claims[&key].record;
+            ScopeSelector::new(
+                scopes.owner.clone(),
+                &record.scope_ref,
+                Some(record.scope_epoch),
+            )
+        };
+        dispatch
+            .rebind_route_for_build_class(&target, &identity, Some(&claim))
+            .await;
+        assert_eq!(dispatch.route_build_class_count(), 2);
+        let mut state = scopes.state.lock().await;
+        tokio::time::timeout(Duration::from_secs(30), scopes.end_claim(&mut state, &key))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!state.claims.contains_key(&key));
+        drop(state);
+        assert_eq!(
+            dispatch.route_build_class_count(),
+            1,
+            "only the live base scope's build class may remain after {agent} ended"
+        );
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}

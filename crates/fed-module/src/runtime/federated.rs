@@ -900,7 +900,27 @@ impl FederatedScopes {
             return Err("claim eviction end was not acknowledged".into());
         }
         state.claims.remove(key);
+        self.forget_ended_route_classes(state);
         Ok(())
+    }
+
+    /// Drop the dispatcher's build-class records for routes whose scope is
+    /// neither a live base epoch nor a live claim here. Called after a scope
+    /// leaves this state, so the records stay bounded by the live scopes.
+    fn forget_ended_route_classes(&self, state: &ScopeState) {
+        let Some(dispatch) = self.dispatch.upgrade() else {
+            return;
+        };
+        let live: HashSet<(&str, u64)> = state
+            .bases
+            .values()
+            .map(|base| &base.record)
+            .chain(state.claims.values().map(|claim| &claim.record))
+            .map(|record| (record.scope_ref.as_str(), record.scope_epoch))
+            .collect();
+        dispatch.forget_route_build_classes(|scope_ref, epoch| {
+            epoch.is_some_and(|epoch| live.contains(&(scope_ref, epoch)))
+        });
     }
 
     async fn close_matching_routes(
@@ -1704,6 +1724,7 @@ impl FederatedScopes {
         }
         state.bases = bases;
         state.renames.retain(|key, _| waiting.contains(key));
+        self.forget_ended_route_classes(&state);
         self.route_changed.notify_waiters();
         Ok(())
     }
@@ -1829,6 +1850,7 @@ impl FederatedScopes {
                 }
                 state.claims.retain(|(key, _), _| *key != peer);
                 state.uncertain_claims.retain(|(key, _), _| *key != peer);
+                self.forget_ended_route_classes(&state);
                 for route in &mut state.routes {
                     if route.peer == peer && route.is_open() {
                         if route.selector.is_none() {
