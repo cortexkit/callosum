@@ -896,19 +896,16 @@ impl ConnectionManager {
                     ));
                 }
                 ActiveEvent::AcceptedClosed => {
+                    const REASON: &str = "accepted connection channel closed";
                     self.cancel_preparations().await;
-                    self.link
-                        .admission
-                        .close("accepted connection channel closed");
                     if let Some(active_session) = self.take_active_session(&mut active) {
                         let carrier = active_session.carrier;
-                        let _ = active_session.handle.bye(SHUTDOWN_BYE).await;
-                        let reason = active_session.task.await.unwrap_or_else(|error| {
-                            CloseReason::Transport {
-                                what: format!("session task failed: {error}"),
-                            }
-                        });
+                        let reason = self
+                            .close_gracefully(active_session, SHUTDOWN_BYE, REASON)
+                            .await;
                         self.after_session_close(&reason, carrier).await;
+                    } else {
+                        self.link.admission.close(REASON);
                     }
                 }
                 ActiveEvent::Control(command) => {
@@ -2005,17 +2002,11 @@ impl ConnectionManager {
                 let active_session = self
                     .take_active_session(active)
                     .expect("replacement winner requires an active session");
-                self.link
-                    .admission
-                    .close("active session lost duplicate arbitration");
-                let _ = active_session.handle.bye(DUPLICATE_SESSION_BYE).await;
+                const REASON: &str = "active session lost duplicate arbitration";
                 let carrier = active_session.carrier;
-                let reason = active_session
-                    .task
-                    .await
-                    .unwrap_or_else(|e| CloseReason::Transport {
-                        what: format!("session task failed: {e}"),
-                    });
+                let reason = self
+                    .close_gracefully(active_session, DUPLICATE_SESSION_BYE, REASON)
+                    .await;
                 self.after_session_close(&reason, carrier).await;
                 if let Some(session) = self.activate_prepared(prepared).await {
                     self.install_active_session(active, session);
@@ -2870,24 +2861,50 @@ impl ConnectionManager {
         mut active: Option<ActivePeerSession>,
         dormant: Option<DormantPeerState>,
     ) {
+        const REASON: &str = "peer runtime shutting down";
         self.link.share_slot.close(SHUTDOWN_BYE);
         self.cancel_pending_connections().await;
-        self.link.admission.close("peer runtime shutting down");
+        if active.is_none() {
+            self.link.admission.close(REASON);
+        } else {
+            self.link.admission.close_session_admission(REASON);
+        }
         if dormant.is_some() {
             self.link.teardown_reachable_close().await;
         }
         if let Some(active) = self.take_active_session(&mut active) {
             let carrier = active.carrier;
-            let _ = active.handle.bye(SHUTDOWN_BYE).await;
-            let reason = active
-                .task
-                .await
-                .unwrap_or_else(|e| CloseReason::Transport {
-                    what: format!("session task failed: {e}"),
-                });
+            let reason = self.close_gracefully(active, SHUTDOWN_BYE, REASON).await;
             self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
                 .await;
         }
+    }
+
+    /// Close `active` with the bye `code` and return how its session ended.
+    ///
+    /// New origin mutations and serving dispatches stop at once, but the
+    /// session handle stays writable until the session task has ended: the
+    /// driver writes the bye within its own write bound and only then closes.
+    /// Fencing first would stop the driver before it writes anything, and the
+    /// peer would see a bare transport close instead of the reason. Once the
+    /// task has ended the admission is closed in full, which fences whatever
+    /// is left. Revocations do not come through here: they fence at once.
+    pub(super) async fn close_gracefully(
+        &self,
+        active: ActivePeerSession,
+        code: &str,
+        reason: &str,
+    ) -> CloseReason {
+        self.link.admission.close_session_admission(reason);
+        let _ = active.handle.bye(code).await;
+        let closed = active
+            .task
+            .await
+            .unwrap_or_else(|e| CloseReason::Transport {
+                what: format!("session task failed: {e}"),
+            });
+        self.link.admission.close(reason);
+        closed
     }
 
     pub(super) async fn sleep_after_failed_dial(&mut self) -> Option<RawConnection> {

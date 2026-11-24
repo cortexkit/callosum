@@ -1060,6 +1060,15 @@ impl PeerSession {
                 }
                 () = self.shared.shutdown.cancelled() => {
                     close_reason = self.shutdown_close_reason(&catalog_rx).await;
+                    // The session wrapper aborts the driver as soon as this
+                    // loop returns, so returning now could drop the bye just
+                    // queued. Keep reading events until the driver reports
+                    // that it has closed; its writes are bounded, so this ends.
+                    while let Some(event) = events.recv().await {
+                        if matches!(event, SessionEvent::Closed(_)) {
+                            break;
+                        }
+                    }
                     break;
                 }
             }
