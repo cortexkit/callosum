@@ -1469,10 +1469,24 @@ impl ConnectionManager {
             loop {
                 tokio::select! {
                     joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
-                        if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                        let joined = joined.expect("preparation task set was nonempty");
+                        let outbound = self.outbound_preparations.contains(&match &joined {
+                            Ok((id, _)) => *id,
+                            Err(error) => error.id(),
+                        });
+                        if let Some(prepared) = self.finish_preparation(joined) {
                             return DialAttempt::Prepared(Box::new(prepared));
                         }
-                        return DialAttempt::Retry;
+                        // Our own leg reached the peer but its hello failed: that
+                        // is a failed dial, and the next one waits out the
+                        // backoff, or a peer that refuses every hello would be
+                        // redialled in a tight loop. A failed inbound hello says
+                        // nothing about our dialling, so it only re-plans.
+                        return if outbound {
+                            DialAttempt::Backoff
+                        } else {
+                            DialAttempt::Retry
+                        };
                     }
                     joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                         if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
