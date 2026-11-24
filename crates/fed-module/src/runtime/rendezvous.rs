@@ -2608,18 +2608,20 @@ impl RendezvousRuntime {
         let Ok((persisted, withdrawals, lifecycle)) = publication else {
             return false;
         };
-        // Deliver withdrawals after releasing the lifecycle lock: each send waits
-        // for room in that peer's control queue, and holding the lock would stall
-        // profile reloads and registry rows for every peer behind one slow peer.
-        // Withdrawn discovered entries are already marked `withdrawing`, so a
-        // re-added row for the same key still waits for the old runtime to retire.
+        // Deliver withdrawals after releasing the lifecycle lock, and never wait
+        // for room in a peer's control queue: the rendezvous control session
+        // awaits this inline, so one busy peer would stall control traffic for
+        // every peer. A full queue gets the withdrawal from a spawned send, so
+        // the peer still sees it. Withdrawn discovered entries are already
+        // marked `withdrawing`, so a re-added row for the same key still waits
+        // for the old runtime to retire.
         drop(lifecycle);
         for (pubkey, control) in withdrawals {
             tracing::info!(target: "runtime",
                 "withdrawing rendezvous state for peer {} absent from authoritative snapshot",
                 pubkey.fingerprint()
             );
-            control.send(PeerControl::SnapshotWithdrawn).await;
+            control.send_terminal(PeerControl::SnapshotWithdrawn);
         }
         persisted
     }
@@ -2698,9 +2700,31 @@ impl RendezvousRuntime {
             })
             .await
             .unwrap_or(fallback);
-            control
-                .send(PeerControl::RelayGrant(Box::new(ticket)))
-                .await;
+            // Never wait for queue room: the rendezvous control session awaits
+            // this inline, so a peer whose manager is busy (a roster drain can
+            // take minutes) would stall control traffic for every peer. The
+            // grant is dropped and its attempt recorded as failed; the remote
+            // side asks for a new grant if it still needs the pipe.
+            match control
+                .tx
+                .try_send(PeerControl::RelayGrant(Box::new(ticket)))
+            {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+                Err(mpsc::error::TrySendError::Full(command)) => {
+                    tracing::warn!(target: "runtime",
+                        "dropped a relay grant for peer {}: its control queue is full",
+                        pubkey.fingerprint()
+                    );
+                    if let PeerControl::RelayGrant(ticket) = command {
+                        ConnectionManager::record_relay_cancelled(
+                            &self.shared.store,
+                            &ticket,
+                            "peer control queue full",
+                        )
+                        .await;
+                    }
+                }
+            }
         } else {
             let hub = self.router.remote_pairing();
             if hub.redeem(&ticket, pubkey).await {

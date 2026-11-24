@@ -504,7 +504,7 @@ impl ConnectionManager {
         self.relay_pipes.insert(task.id(), pipe);
     }
 
-    async fn record_relay_cancelled(
+    pub(super) async fn record_relay_cancelled(
         store: &Arc<FedStore>,
         ticket: &RelayGrantTicket,
         reason: &str,
