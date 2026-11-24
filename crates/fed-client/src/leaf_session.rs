@@ -122,7 +122,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = self.open_leaf(stream, noise, device_name, attempt_id, #[cfg(test)] None) => session,
+                    session = self.open_leaf(stream, noise, device_name, attempt_id, |_| {}) => session,
                 }
             })
             .await?
@@ -134,7 +134,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         mut noise: NoiseSession,
         device_name: String,
         attempt_id: Option<String>,
-        #[cfg(test)] rekey: Option<tokio::sync::oneshot::Sender<fed_core::session::RekeyTrigger>>,
+        on_driver: impl FnOnce(&SessionDriver<T>) + Send,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -185,10 +185,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let initiator = noise.is_initiator();
         let (driver, handle, mut events) =
             SessionDriver::new(stream, noise, negotiated.clone(), ours);
-        #[cfg(test)]
-        if let Some(rekey) = rekey {
-            let _ = rekey.send(driver.rekey_trigger());
-        }
+        on_driver(&driver);
         let mut router = LeafRouter {
             handle: handle.clone(),
             negotiated: negotiated.clone(),
