@@ -19,6 +19,9 @@ struct RegistryState {
     /// when it lists fewer shares or operations than before; a listed module
     /// without one has not told us its switches yet.
     declared_modules: BTreeSet<String>,
+    /// The last install failed and left the fail-closed projection. The next
+    /// catalog poll installs again even when the daemon generation is the same.
+    install_failed: bool,
     #[cfg(test)]
     work_hooks: BTreeMap<&'static str, Box<dyn FnOnce() + Send>>,
 }
@@ -130,6 +133,7 @@ impl SharingRegistry {
             declared.insert("claustrum".into());
         }
         state.declarations = next;
+        state.install_failed = update.is_err();
         state.catalog_modules = update.is_ok().then(|| declarations.modules.clone());
         state.declared_modules = if update.is_ok() {
             declared
@@ -144,6 +148,15 @@ impl SharingRegistry {
             }
         }
         update.map(|_| ())
+    }
+
+    /// Whether the last declaration install failed, so the installed
+    /// projection is the fail-closed one and needs another attempt.
+    pub(super) fn needs_reinstall(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .install_failed
     }
 
     pub(super) fn register(

@@ -1073,3 +1073,114 @@ async fn away_generic_protocol_violation_preserves_last_verified_computer_catalo
     link.teardown_providers().await;
     harness.cleanup();
 }
+
+/// A stored catalog is the last one the peer verified. A local provider
+/// registration failure at startup says nothing about it, so restoration keeps
+/// it and a later retry restores the away providers.
+#[tokio::test]
+async fn away_restore_keeps_the_stored_catalog_when_local_registration_fails() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let roster_version = entry.roster_version;
+    let catalog = serde_json::json!({"modules":[
+        {"module_id":"remote", "module_version":"1", "concurrency":"serial",
+         "tools":[{"name":"shared", "execution_mode":"pure", "schema":{}}]}
+    ]});
+    let body = serde_json::to_vec(&catalog).unwrap();
+    let stored = catalog_body_for_storage(&body, true);
+    assert!(harness
+        .store
+        .save_peer_catalog(harness.peer_public, roster_version, &stored, 1234)
+        .unwrap());
+    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+    let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+        Arc::clone(&harness.store),
+        harness.peer_public,
+        Arc::clone(&harness.health),
+        "peer".into(),
+        DEFAULT_MAX_BODY_BYTES,
+    );
+    admission.publish_roster_entry(entry);
+    let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let runtime = PeerRuntime {
+        shared: Arc::clone(&session.shared),
+        peer: Arc::clone(&session.peer),
+        origin: PeerOrigin::StaticProfile,
+        admission: Arc::clone(&admission),
+        mutating_lane: Arc::new(Mutex::new(())),
+        accepted_rx,
+        control_rx,
+    };
+    let restarted = PeerLink::new(&runtime);
+    // Without the fake spawner, registration needs the daemon connection file,
+    // which this harness leaves missing: a local failure.
+    let first = tokio::time::timeout(Duration::from_secs(30), restarted.restore_away_catalog())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        harness
+            .store
+            .peer_catalog(harness.peer_public)
+            .unwrap()
+            .map(|saved| saved.0),
+        Some(stored),
+        "a local registration failure must not delete the peer's verified catalog"
+    );
+    assert_eq!(first, away::AwayRestore::RetryLater);
+    restarted.enable_fake_provider_spawn();
+    assert_eq!(
+        restarted.restore_away_catalog().await.unwrap(),
+        away::AwayRestore::Settled
+    );
+    let generation = restarted
+        .provider_snapshot()
+        .into_iter()
+        .find(|(module, _)| module == "remote")
+        .expect("the retry restores the stored providers")
+        .1;
+    assert!(
+        admission.away_error(generation, "peer").is_some(),
+        "the restored provider answers as away"
+    );
+    restarted.teardown_providers().await;
+    harness.cleanup();
+}
+
+/// Every re-exported call asks whether its peer is away, and the answer is
+/// almost always no. That answer must not wait on the health lock that every
+/// health writer shares.
+#[tokio::test]
+async fn away_check_for_a_present_peer_does_not_take_the_health_lock() {
+    let harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+        Arc::clone(&harness.store),
+        harness.peer_public,
+        Arc::clone(&harness.health),
+        "peer".into(),
+        DEFAULT_MAX_BODY_BYTES,
+    );
+    admission.publish_roster_entry(entry);
+    // Any generation will do: the peer is not away whether or not it has a
+    // live provider.
+    let generation = 1;
+    let (answered, answer) = std::sync::mpsc::channel();
+    let health_writer = harness.health.peers.lock().unwrap();
+    let asking = Arc::clone(&admission);
+    let asker = std::thread::spawn(move || {
+        answered
+            .send(asking.away_error(generation, "peer").is_none())
+            .unwrap();
+    });
+    let present = answer.recv_timeout(Duration::from_secs(30));
+    drop(health_writer);
+    asker.join().unwrap();
+    assert_eq!(
+        present,
+        Ok(true),
+        "a present peer's away check must answer while a health writer holds its lock"
+    );
+    harness.cleanup();
+}
