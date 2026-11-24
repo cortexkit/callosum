@@ -804,7 +804,10 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
         let mut watch = rig.hub.confirmer.subscribe();
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(wire::WINDOW_LIFETIME_S)).await;
-        let notice = timeout(WAIT, watch.wait_for(|value| value["state"] == "expired"))
+        // An opened window only starts cancelling at the deadline; the
+        // target's `done` decides the terminal state.
+        let state = if opened { "cancelling" } else { "expired" };
+        let notice = timeout(WAIT, watch.wait_for(|value| value["state"] == state))
             .await
             .unwrap()
             .unwrap()
@@ -815,6 +818,26 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
             assert!(
                 matches!(link.next().await, FedHeader::RemotePairCancel(received) if received == window)
             );
+            rig.hub
+                .control_frame(
+                    &link.control,
+                    Frame::WindowRefused {
+                        window,
+                        code: RefusalCode::Expired,
+                    },
+                )
+                .await;
+            rig.hub
+                .control_frame(
+                    &link.control,
+                    Frame::Done {
+                        window,
+                        outcome: wire::DoneOutcome::NotGranted,
+                    },
+                )
+                .await;
+            assert_eq!(watch.borrow()["state"], "expired");
+            assert_eq!(watch.borrow()["attempt_id"], id);
         } else {
             rig.hub
                 .control_frame(&link.control, Frame::Opened(window))
@@ -832,6 +855,83 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
         rig.shutdown.cancel();
         assert!(rig.hub.drain(WAIT).await);
     }
+}
+
+/// T can commit a grant just before C's local deadline and send `done` after
+/// it. After `opened`, only T's `done` or the loss of the control session
+/// settles the attempt, so C reports T's grant instead of its own expiry.
+#[tokio::test]
+async fn remote_pair_confirmer_deadline_after_open_waits_for_the_targets_done() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    assert!(rig.hub.register(link.control.clone()));
+    let peer = rig.confirmer.public().fingerprint();
+    let device = rig.device.public().fingerprint();
+    let id = rig
+        .hub
+        .open_confirmer(&peer, &device, Class::Phone)
+        .await
+        .unwrap();
+    assert!(matches!(
+        link.next().await,
+        FedHeader::RemotePairOpen { .. }
+    ));
+    let window = wire::Window {
+        id: [9; 16],
+        generation: std::num::NonZeroU64::MIN,
+    };
+    let attempt = wire::Attempt {
+        window,
+        transcript_hash: [4; 32],
+    };
+    rig.hub
+        .control_frame(&link.control, Frame::Opened(window))
+        .await;
+    rig.hub
+        .control_frame(
+            &link.control,
+            Frame::Code {
+                attempt,
+                code: wire::code(&attempt.transcript_hash),
+            },
+        )
+        .await;
+    let mut watch = rig.hub.confirmer.subscribe();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(wire::WINDOW_LIFETIME_S)).await;
+    let notice = timeout(
+        WAIT,
+        watch.wait_for(|value| value["state"] == "cancelling" || value["state"] == "expired"),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    tokio::time::resume();
+    assert_eq!(
+        notice["state"], "cancelling",
+        "after `opened`, C's own deadline must not decide the outcome"
+    );
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairCancel(received) if received == window)
+    );
+    assert!(
+        rig.hub.confirmer.take_answer(&id).is_err(),
+        "the deadline still ends the local prompt"
+    );
+    rig.hub
+        .control_frame(
+            &link.control,
+            Frame::Done {
+                window,
+                outcome: wire::DoneOutcome::Granted,
+            },
+        )
+        .await;
+    assert_eq!(watch.borrow()["state"], "granted");
+    assert_eq!(watch.borrow()["attempt_id"], id);
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
 }
 
 #[tokio::test]

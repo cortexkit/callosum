@@ -79,13 +79,17 @@ impl Confirmer {
                 .as_ref()
                 .filter(|attempt| {
                     !attempt.finished
+                        && !(attempt.window.is_some() && attempt.cancelled)
                         && attempt.matches(control)
                         && Instant::now() >= attempt.deadline
                 })
-                .map(|attempt| attempt.id.clone())
+                .map(|attempt| (attempt.id.clone(), attempt.window.is_none()))
         });
-        if let Some(id) = expired {
-            return self.expire(&id).await;
+        if let Some((id, unopened)) = expired {
+            self.expire(&id).await;
+            if unopened {
+                return;
+            }
         }
         if let Frame::Opened(window) = &frame {
             let generation = window.generation.get();
@@ -103,7 +107,7 @@ impl Confirmer {
             else {
                 return;
             };
-            if Instant::now() >= attempt.deadline {
+            if attempt.window.is_none() && Instant::now() >= attempt.deadline {
                 return;
             }
             match frame {
@@ -139,6 +143,7 @@ impl Confirmer {
                     attempt: proof,
                     code,
                 } if !attempt.cancelled
+                    && Instant::now() < attempt.deadline
                     && attempt.window == Some(proof.window)
                     && attempt.code.is_none() =>
                 {
@@ -284,12 +289,26 @@ impl Confirmer {
                     .target
                     .ambiguous_open
                     .store(true, Ordering::Release);
+                self.finish(outgoing, "expired", Some(RefusalCode::Expired));
+                return;
             }
-            self.finish(outgoing, "expired", Some(RefusalCode::Expired));
+            // The target may have committed a grant just before this deadline
+            // and still be sending `done`. After `opened`, only that `done` or
+            // the loss of the control session settles the attempt, so the
+            // deadline ends the local prompt and asks the target to cancel,
+            // exactly like an operator cancel.
+            if outgoing.cancelled {
+                return;
+            }
+            outgoing.cancelled = true;
+            outgoing.prompt_ended.cancel();
+            self.publish(outgoing, "cancelling", Value::Null);
             (outgoing.target.clone(), outgoing.window)
         };
         if let Some(window) = window {
-            control.send(Frame::Cancel(window)).await;
+            if !control.send(Frame::Cancel(window)).await {
+                self.lost(&control);
+            }
         }
     }
 }
