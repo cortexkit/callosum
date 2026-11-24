@@ -178,7 +178,8 @@ async fn shutdown_interrupts_roster_drain_wait() {
 /// An inbound hello can still be running when an outbound dial fails fast.
 /// When it finishes during the failed-dial backoff, the session must be
 /// handed to `run` at once: the peer already treats it as established, and
-/// the backoff (up to 72 seconds) can outlast the peer's staleness window.
+/// the backoff (up to 72 seconds) can last longer than the peer waits before
+/// it drops a silent session as stale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_dial_backoff_ends_when_an_inbound_hello_finishes() {
     let RelayManagerFixture {

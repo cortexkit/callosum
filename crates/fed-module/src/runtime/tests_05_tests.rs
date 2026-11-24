@@ -239,7 +239,7 @@
             let session = respond(&mut stream, std::sync::Arc::new(listener_key.clone()), &pins)
                 .await
                 .unwrap();
-            router.route_task(stream, session)
+            (stream, session)
         };
         let dial = async {
             let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -248,7 +248,8 @@
                 .unwrap();
             stream
         };
-        tokio::join!(accept, dial)
+        let ((stream, session), remote) = tokio::join!(accept, dial);
+        (router.route_task(stream, session), remote)
     }
     /// Routing an authenticated socket runs blocking store checks. While they
     /// stall, further sockets must not each start another job and stay open:

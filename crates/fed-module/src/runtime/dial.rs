@@ -2981,9 +2981,10 @@ impl ConnectionManager {
                 () = tokio::time::sleep_until(deadline) => return DialAttempt::Retry,
                 // An inbound hello started before the dial failed can finish
                 // during the backoff. The peer already treats that session as
-                // established, so activate it now rather than after the backoff,
-                // which can outlast the peer's staleness window. A hello that
-                // failed leaves nothing to act on, so the wait goes on.
+                // established, so activate it now: the backoff can last longer
+                // than the peer waits before it drops a silent session as
+                // stale. A hello that failed leaves nothing to act on, so the
+                // wait goes on.
                 joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
                     if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
                         return DialAttempt::Prepared(Box::new(prepared));
