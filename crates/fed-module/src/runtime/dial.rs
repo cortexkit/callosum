@@ -2554,7 +2554,7 @@ impl ConnectionManager {
                     .teardown_reachable_close_inner(retain_catalog, mode)
                     .await;
             }
-            SessionCloseClass::Dormant => {}
+            SessionCloseClass::Dormant => self.link.settle_lost_pure_calls().await,
             SessionCloseClass::Rotation => {
                 if self.link.admission.is_computer() {
                     self.runtime

@@ -1275,6 +1275,17 @@ impl PeerLink {
     }
 
     pub(super) async fn complete_rotation(&self) {
+        self.settle_lost_pure_calls().await;
+        self.pending_status.lock().await.clear();
+    }
+
+    /// Answer every pure call already queued on the current session as sent
+    /// and lost. A pure call is not recovered from the ledger, so only the
+    /// session that carried it can deliver its terminal; once that session is
+    /// gone the caller must hear now, with the call's effect named, instead of
+    /// waiting out its deadline. Calls never queued on this session and
+    /// mutating calls, which recovery settles, stay for the successor.
+    pub(super) async fn settle_lost_pure_calls(&self) {
         let generation = self.session.draining_generation();
         let mut pending = self.outbound.lock().await;
         let retiring: Vec<_> = pending
@@ -1296,7 +1307,6 @@ impl PeerLink {
                         )));
             }
         }
-        self.pending_status.lock().await.clear();
     }
 
     pub(super) async fn teardown_reachable_close(&self) {
