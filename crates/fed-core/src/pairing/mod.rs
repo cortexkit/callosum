@@ -52,12 +52,27 @@ pub fn derive_psk(computer_key: PublicKey, secret: &[u8; 32]) -> [u8; 32] {
 }
 
 fn labeled_hash(label: &[u8], input: &[u8]) -> [u8; 32] {
+    blake2s_256(&[label, input])
+}
+
+pub(crate) fn blake2s_256(parts: &[&[u8]]) -> [u8; 32] {
     let mut hash = blake2s();
-    hash.input(label);
-    hash.input(input);
+    for part in parts {
+        hash.input(part);
+    }
     let mut digest = [0; 32];
     hash.result(&mut digest);
     digest
+}
+
+/// Decode exactly `2 × N` lowercase hex characters from a pairing frame.
+pub(crate) fn decode_lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    if text.len() != 2 * N || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let mut out = [0; N];
+    hex::decode_to_slice(text, &mut out).ok()?;
+    Some(out)
 }
 
 fn word_indices(digest: [u8; 32]) -> [usize; 4] {

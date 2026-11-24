@@ -76,7 +76,7 @@ impl SecretSource {
             if let Some(existing) = existing {
                 let old = PushSealKeypair::from_secret_bytes(&existing)
                     .map_err(|_| "invalid staged sealing key")?;
-                if old.secret_bytes() != key.secret_bytes() {
+                if old.secret_bytes().as_slice() != key.secret_bytes().as_slice() {
                     return Err("push sealing key prefix collision".into());
                 }
                 return Ok(());

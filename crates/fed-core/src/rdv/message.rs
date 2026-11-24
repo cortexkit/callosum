@@ -18,6 +18,7 @@ use crate::identity::{
     reject_zero_secret, CloudSigner, IdentityProvider, ProviderError, PublicKey, ED25519_KEY_LEN,
     KEY_LEN,
 };
+use crate::strict_json::MAX_SAFE_INT as MAX_SAFE_INTEGER;
 
 use super::approval_notices::*;
 use super::json;
@@ -692,11 +693,6 @@ pub fn parse_epoch_push_jws(jws: &str) -> Result<EpochPushClaims, MessageError> 
         reason: claims.reason,
     })
 }
-
-/// Largest integer a JavaScript producer can represent exactly
-/// (`Number.MAX_SAFE_INTEGER`, 2^53 - 1). A numeric epoch claim above this cannot
-/// have been produced faithfully, so a larger number is untrustworthy and rejected.
-const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Deserialize the epoch_push `new_epoch` claim straight to the internal u64.
 ///

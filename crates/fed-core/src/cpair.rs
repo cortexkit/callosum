@@ -16,10 +16,10 @@
 use std::fmt;
 
 use serde_json::{Map, Value};
-use snow::{
-    params::HashChoice,
-    resolvers::{CryptoResolver, DefaultResolver},
-};
+use subtle::ConstantTimeEq;
+
+pub use crate::identity::MACHINE_ID_LEN;
+use crate::pairing::{blake2s_256, decode_lower_hex};
 
 /// Same Noise pattern as an ordinary session (fed-wire §3.1).
 pub const CPAIR_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -37,7 +37,6 @@ pub const CODE_LABEL: &[u8] = b"ck-cpair-code-v1";
 
 pub const HASH_LEN: usize = 32;
 pub const NONCE_LEN: usize = 32;
-pub const MACHINE_ID_LEN: usize = 16;
 /// `COMMIT_LABEL ‖ h ‖ N_I ‖ mid_I`.
 pub const COMMIT_INPUT_LEN: usize = 18 + HASH_LEN + NONCE_LEN + MACHINE_ID_LEN;
 /// `CODE_LABEL ‖ h ‖ N_I ‖ N_R ‖ mid_I ‖ mid_R`.
@@ -57,16 +56,6 @@ pub type HandshakeHash = [u8; HASH_LEN];
 pub type Nonce = [u8; NONCE_LEN];
 pub type MachineId = [u8; MACHINE_ID_LEN];
 pub type Commitment = [u8; HASH_LEN];
-
-fn blake2s_256(input: &[u8]) -> [u8; 32] {
-    let mut hash = DefaultResolver
-        .resolve_hash(&HashChoice::Blake2s)
-        .expect("transport enables BLAKE2s");
-    hash.input(input);
-    let mut digest = [0; 32];
-    hash.result(&mut digest);
-    digest
-}
 
 /// The exact bytes the commitment hashes: raw bytes, the label without a
 /// terminator.
@@ -102,7 +91,7 @@ fn fill(out: &mut [u8], parts: &[&[u8]]) {
 
 /// `c = BLAKE2s-256("ck-cpair-commit-v1" ‖ h ‖ N_I ‖ mid_I)`, unkeyed.
 pub fn commitment(h: &HandshakeHash, n_i: &Nonce, mid_i: &MachineId) -> Commitment {
-    blake2s_256(&commit_input(h, n_i, mid_i))
+    blake2s_256(&[&commit_input(h, n_i, mid_i)])
 }
 
 /// The acceptor's check of the dialer's reveal against its earlier commitment.
@@ -114,12 +103,7 @@ pub fn commit_matches(
     n_i: &Nonce,
     mid_i: &MachineId,
 ) -> bool {
-    let expected = commitment(h, n_i, mid_i);
-    expected
-        .iter()
-        .zip(commit)
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    bool::from(commitment(h, n_i, mid_i).ct_eq(commit))
 }
 
 /// The six-digit code both operators compare.
@@ -140,8 +124,12 @@ impl PairingCode {
 
     /// Two zero-padded groups of three digits, for example `082 917`.
     pub fn render(self) -> String {
-        format!("{:03} {:03}", self.0 / 1000, self.0 % 1000)
+        render_pairing_code(self.0)
     }
+}
+
+pub(crate) fn render_pairing_code(value: u32) -> String {
+    format!("{:03} {:03}", value / 1000, value % 1000)
 }
 
 impl fmt::Display for PairingCode {
@@ -158,7 +146,7 @@ pub fn code_digest(
     mid_i: &MachineId,
     mid_r: &MachineId,
 ) -> [u8; 32] {
-    blake2s_256(&code_input(h, n_i, n_r, mid_i, mid_r))
+    blake2s_256(&[&code_input(h, n_i, n_r, mid_i, mid_r)])
 }
 
 /// The code for one exchange. `I` is always the dialer (Noise initiator) and
@@ -447,12 +435,7 @@ fn hex_field<const N: usize>(
     let Some(Value::String(text)) = members.get(name) else {
         return Err(CpairFrameError::BadField);
     };
-    if text.len() != 2 * N || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(CpairFrameError::BadField);
-    }
-    let mut out = [0; N];
-    hex::decode_to_slice(text, &mut out).map_err(|_| CpairFrameError::BadField)?;
-    Ok(out)
+    decode_lower_hex(text).ok_or(CpairFrameError::BadField)
 }
 
 #[cfg(test)]

@@ -903,6 +903,14 @@ impl HelloHeader {
     /// identity fields it had to decode anyway, so a caller that needs both
     /// decodes them once.
     pub fn validated_announcement(&self) -> Result<HelloAnnouncement, HelloRangeError> {
+        self.validate_common_limits()?;
+        self.session_kind()?;
+        self.bridge_id()?;
+        self.announcement()
+    }
+
+    /// Check the bounds shared by all hello kinds, without decoding identity fields.
+    pub(crate) fn validate_common_limits(&self) -> Result<(), HelloRangeError> {
         fn range(field: &'static str, v: u64, min: u64, max: u64) -> Result<(), HelloRangeError> {
             if (min..=max).contains(&v) {
                 Ok(())
@@ -952,9 +960,7 @@ impl HelloHeader {
         if self.ledger_epoch.is_empty() {
             return Err(HelloRangeError::EmptyLedgerEpoch);
         }
-        self.session_kind()?;
-        self.bridge_id()?;
-        self.announcement()
+        Ok(())
     }
 
     /// The session this hello asks for (fed-wire §6). Absent means an

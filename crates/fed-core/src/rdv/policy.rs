@@ -15,8 +15,8 @@ use super::message::{Candidate, CandidateKind, CandidateProvenance, DecimalStrin
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateSubnet {
-    pub network: IpAddr,
-    pub prefix_len: u8,
+    network: IpAddr,
+    prefix_len: u8,
 }
 
 impl PrivateSubnet {
@@ -28,6 +28,14 @@ impl PrivateSubnet {
             network: normalize_network(network, prefix_len),
             prefix_len,
         })
+    }
+
+    pub fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -265,12 +273,6 @@ pub struct LocalTombstoneRecord {
     pub issued_at_ms: DecimalString,
 }
 
-impl LocalTombstoneRecord {
-    pub fn forbids_pubkey(&self, pubkey: PublicKey) -> bool {
-        self.x25519_pubkey_hex == pubkey.to_hex()
-    }
-}
-
 impl From<&Tombstone> for LocalTombstoneRecord {
     fn from(value: &Tombstone) -> Self {
         Self {
@@ -371,9 +373,14 @@ pub fn is_global_unicast(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => !IANA_SPECIAL_USE_IPV4
             .iter()
             .any(|(network, prefix)| ipv4_in(ip, *network, *prefix)),
-        IpAddr::V6(ip) => !IANA_SPECIAL_USE_IPV6
-            .iter()
-            .any(|(network, prefix)| ipv6_in(ip, *network, *prefix)),
+        IpAddr::V6(ip) => {
+            // IPv6 global unicast is allocated from 2000::/3. Being absent from
+            // the special-use registry alone does not make an address public.
+            ipv6_in(ip, Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0), 3)
+                && !IANA_SPECIAL_USE_IPV6
+                    .iter()
+                    .any(|(network, prefix)| ipv6_in(ip, *network, *prefix))
+        }
     }
 }
 
@@ -489,6 +496,22 @@ mod tests {
             for value in [first, interior, last] {
                 assert_public_rejected(IpAddr::V6(Ipv6Addr::from(value)));
             }
+        }
+    }
+
+    #[test]
+    fn public_v6_candidate_requires_global_unicast_scope() {
+        let global = public_candidate("[2606:4700::1]:7841".into());
+        let site_local = public_candidate("[fec0::1]:7841".into());
+        for peer_verified in [false, true] {
+            assert!(matches!(
+                classify_candidate(&global, peer_verified, &[]),
+                CandidateDisposition::Accepted(_)
+            ));
+            assert_eq!(
+                classify_candidate(&site_local, peer_verified, &[]),
+                CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast)
+            );
         }
     }
 

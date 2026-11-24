@@ -8,10 +8,10 @@ use std::{fmt, num::NonZeroU64};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use snow::{
-    params::HashChoice,
-    resolvers::{CryptoResolver, DefaultResolver},
-};
+use subtle::ConstantTimeEq;
+
+use crate::cpair::{render_pairing_code, PairingCode};
+use crate::pairing::{blake2s_256, decode_lower_hex};
 
 pub const FEATURE: &str = "remote-pair-v1";
 pub const PAIR_PROLOGUE: &[u8] = b"ck-remote-pair/v1";
@@ -187,41 +187,23 @@ impl Exchange<'_> {
     }
 
     pub fn commitment(&self, nonce_i: &Nonce) -> Hash {
-        blake2s(&[COMMIT_LABEL, &self.context(), nonce_i])
+        blake2s_256(&[COMMIT_LABEL, &self.context(), nonce_i])
     }
 
     /// Reject a bad reveal or the reflected/equal nonce case before computing a code.
     pub fn verify_reveal(&self, commit: &Hash, nonce_r: &Nonce, nonce_i: &Nonce) -> bool {
-        nonce_i != nonce_r
-            && self
-                .commitment(nonce_i)
-                .iter()
-                .zip(commit)
-                .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-                == 0
+        nonce_i != nonce_r && bool::from(self.commitment(nonce_i).ct_eq(commit))
     }
 
     /// `commit`, responder nonce, and initiator reveal in wire order.
     /// Call this only after checking the reveal and the nonce inequality.
     pub fn transcript_hash(&self, commit: &Hash, nonce_r: &Nonce, nonce_i: &Nonce) -> Hash {
-        blake2s(&[TRANSCRIPT_LABEL, &self.context(), commit, nonce_r, nonce_i])
+        blake2s_256(&[TRANSCRIPT_LABEL, &self.context(), commit, nonce_r, nonce_i])
     }
-}
-
-fn blake2s(parts: &[&[u8]]) -> Hash {
-    let mut hash = DefaultResolver
-        .resolve_hash(&HashChoice::Blake2s)
-        .expect("transport enables BLAKE2s");
-    for part in parts {
-        hash.input(part);
-    }
-    let mut digest = [0; 32];
-    hash.result(&mut digest);
-    digest
 }
 
 pub fn code_digest(transcript_hash: &Hash) -> Hash {
-    blake2s(&[CODE_LABEL, transcript_hash])
+    blake2s_256(&[CODE_LABEL, transcript_hash])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,7 +219,7 @@ impl Code {
     }
 
     pub fn render(self) -> String {
-        format!("{:03} {:03}", self.0 / 1000, self.0 % 1000)
+        render_pairing_code(self.0)
     }
 
     fn parse(text: &str) -> Result<Self, FrameError> {
@@ -249,9 +231,7 @@ impl Code {
 }
 
 pub fn code(transcript_hash: &Hash) -> Code {
-    let digest = code_digest(transcript_hash);
-    let prefix = u64::from_be_bytes(digest[..8].try_into().expect("eight bytes"));
-    Code((prefix % crate::cpair::CODE_MODULUS) as u32)
+    Code(PairingCode::from_digest(&code_digest(transcript_hash)).value())
 }
 
 /// Same double SHA-256 construction as QR attestation, in a separate domain.
@@ -940,17 +920,7 @@ fn hex_field<const N: usize>(
     members: &Map<String, Value>,
     name: &str,
 ) -> Result<[u8; N], FrameError> {
-    let field = text(members, name)?;
-    if field.len() != 2 * N
-        || !field
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(FrameError::BadField);
-    }
-    let mut bytes = [0; N];
-    hex::decode_to_slice(field, &mut bytes).map_err(|_| FrameError::BadField)?;
-    Ok(bytes)
+    decode_lower_hex(text(members, name)?).ok_or(FrameError::BadField)
 }
 
 fn decode_attestation(members: &Map<String, Value>) -> Result<ReceivedFrame, FrameError> {

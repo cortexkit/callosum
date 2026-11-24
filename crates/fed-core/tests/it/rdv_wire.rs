@@ -1599,7 +1599,7 @@ fn supersession_wire_fields_are_decimal_strings_and_capability_gated() {
 }
 
 #[test]
-fn tombstone_predicate_is_keyed_on_the_peer_static() {
+fn local_tombstone_record_preserves_the_peer_static() {
     let tombstone = Tombstone {
         server_seq: DecimalString::from(99),
         x25519_pubkey_hex: "ab".repeat(32),
@@ -1609,8 +1609,7 @@ fn tombstone_predicate_is_keyed_on_the_peer_static() {
         issued_at_ms: DecimalString::from(1_783_419_580_900),
     };
     let local = LocalTombstoneRecord::from(&tombstone);
-    assert!(local.forbids_pubkey(PublicKey::try_from_bytes([0xab; 32]).unwrap()));
-    assert!(!local.forbids_pubkey(PublicKey::try_from_bytes([0xcd; 32]).unwrap()));
+    assert_eq!(local.x25519_pubkey_hex, tombstone.x25519_pubkey_hex);
 }
 
 #[test]

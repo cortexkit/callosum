@@ -17,6 +17,26 @@ async fn frames_written_to(peer: &mut TestStream, noise: &mut NoiseSession) -> V
     frames
 }
 
+#[tokio::test(start_paused = true)]
+async fn dropped_event_receiver_still_flushes_the_shutdown_bye() {
+    let (driver, handle, events, mut peer, mut noise, script) = scripted_driver().await;
+    drop(events);
+    let call = call_header(INC_B, 1, "alfonso-core", None, None, None, 1000);
+    script_record(&script, &mut noise, &encode_frame(&call, b"{}").unwrap());
+
+    let mut run = Box::pin(driver.run());
+    assert!(
+        futures_util::poll!(run.as_mut()).is_ready(),
+        "nothing should block shutdown when the event receiver is gone"
+    );
+    assert!(handle.is_closed());
+    let frames = frames_written_to(&mut peer, &mut noise).await;
+    assert!(matches!(
+        frames.as_slice(),
+        [FedFrame { header: FedHeader::Bye { code, .. }, .. }] if code == "fed_shutdown"
+    ));
+}
+
 /// A rotation bye accepted while the driver waits for catalog credit must not
 /// cut short the frame it is writing: that frame is finished, then the bye is
 /// sent, and only then does the session end.

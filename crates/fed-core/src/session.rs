@@ -731,8 +731,8 @@ impl SessionHandle {
         .await
     }
 
-    /// True once the driver has stopped and the session can carry no more
-    /// frames. The owner may not have processed the `Closed` event yet.
+    /// True once the session has stopped accepting commands. The driver may
+    /// still be flushing outbound frames or delivering events during close.
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
@@ -1021,14 +1021,15 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                 peer_session_kind.wire_value().unwrap_or("ordinary")
             )));
         }
+        theirs
+            .validate_common_limits()
+            .map_err(|e| limits(e.to_string()))?;
         // A share or bridge hello's identity fields are never read, so they
         // can never be stored (fed-wire §3.7, §3.9).
         let peer_announcement = if peer_session_kind != SessionKind::Ordinary {
             HelloAnnouncement::default()
         } else {
-            theirs
-                .validated_announcement()
-                .map_err(|e| limits(e.to_string()))?
+            theirs.announcement().map_err(|e| limits(e.to_string()))?
         };
         // A peer may send frames in the same Noise message as its hello, once
         // it has our hello (fed-wire §5, §6). Keep those bytes for the session
@@ -2020,7 +2021,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 permit = events.reserve(), if pending_event.is_some() => {
                     match permit {
                         Ok(permit) => permit.send(pending_event.take().unwrap()),
-                        Err(_) => { close!(CloseReason::LocalBye { code: "fed_shutdown".into() }); },
+                        Err(_) => {
+                            // Undeliverable events must not keep the biased permit arm
+                            // ready ahead of the write that flushes the bye.
+                            pending_event = None;
+                            staged_events.clear();
+                            close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
+                        },
                     }
                 },
                 granted = async { acquisition.as_mut().unwrap().future.as_mut().await }, if acquisition.is_some() => {
