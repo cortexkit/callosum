@@ -582,15 +582,12 @@ impl<S: ClientStore> OriginMutation<S> {
             MutationPhase::NeverWritten => {}
             _ => return Err(CoordinatorError::InvalidMutationState),
         }
-        let _guard = Arc::clone(&self.guard);
-        let handle = self.handle.clone();
         self.settle(move |store, effect| {
             store
                 .settle_without_outcome(effect, UnrecordedSettlement::NotSent)
                 .map(|transition| (transition, ()))
         })
         .await
-        .inspect_err(|_| handle.fence())
     }
 
     /// Durably settle a terminal from the authenticated session for this effect
@@ -662,7 +659,13 @@ impl<S: ClientStore> OriginMutation<S> {
                 };
                 Ok::<_, StoreError>((transition, output, watermark))
             })
-            .await??;
+            .await
+            .and_then(|result| result.map_err(CoordinatorError::from))
+            .inspect_err(|_| handle.fence())?;
+        if transition == SettlementTransition::Conflict {
+            handle.fence();
+            return Err(CoordinatorError::SettlementConflict);
+        }
         if let Some(watermark) = watermark {
             // Keep publication ordered with recovery and later settlements,
             // without making the caller wait for the command queue.
@@ -671,10 +674,7 @@ impl<S: ClientStore> OriginMutation<S> {
                 let _ = timeout(QUEUE_TIMEOUT, handle.set_watermark(watermark)).await;
             });
         }
-        match transition {
-            SettlementTransition::Applied | SettlementTransition::AlreadyTerminal => Ok(output),
-            SettlementTransition::Conflict => Err(CoordinatorError::SettlementConflict),
-        }
+        Ok(output)
     }
 }
 

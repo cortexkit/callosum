@@ -56,6 +56,7 @@ struct State {
     rows: BTreeMap<u64, (String, SendLogRow)>,
     poisoned: HashSet<(String, String)>,
     poison_failures: usize,
+    recorded_settlement_failures: usize,
     pins: HashSet<PublicKey>,
     registry: BTreeMap<(String, PublicKey), fed_core::rdv::RegistryRow>,
     registry_commits: usize,
@@ -224,6 +225,15 @@ impl ClientStore for MemoryStore {
         body: &[u8],
         binary: bool,
     ) -> Result<SettlementTransition, StoreError> {
+        {
+            let mut log = self.state.lock().unwrap();
+            if log.recorded_settlement_failures != 0 {
+                log.recorded_settlement_failures -= 1;
+                return Err(StoreError::Backend(
+                    "injected recorded settlement failure".into(),
+                ));
+            }
+        }
         Ok(self.settle(
             effect,
             SendLogState::Recorded {
@@ -1655,6 +1665,68 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
         SendLogState::Recorded { .. }
     ));
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_live_settlement_identifies_effect_and_retires_for_recovery() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let call = |session: OriginSession| {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        })
+    };
+    let pending = call(session);
+    let effect = wire.chunk(true).await;
+    store.state.lock().unwrap().recorded_settlement_failures = 1;
+    let response = Terminal {
+        kind: CallFrameKind::Response,
+        binary: true,
+        body: vec![0xff],
+    };
+    wire.write_terminal(&effect, &response).await;
+    let result = timeout(GUARD, pending).await.unwrap().unwrap();
+    assert!(
+        matches!(&result, Err(OriginCallError::OutcomeUnknown { effect: actual, .. }) if *actual == effect),
+        "{result:?}"
+    );
+    assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let install = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    let session = timeout(GUARD, install).await.unwrap().unwrap().unwrap();
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Recorded { .. }
+    ));
+    *successor.origin_route.lock().unwrap() = Some(session.clone());
+    assert!(successor.catalog(2, "mutate").await);
+    let pending = call(session);
+    let next = successor.chunk(true).await;
+    assert_eq!(
+        next.seq,
+        effect.seq + 1,
+        "the recovered mutation must not be sent again"
+    );
+    successor.write_terminal(&next, &response).await;
+    assert_eq!(
+        timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
+        response
+    );
 }
 
 #[tokio::test]

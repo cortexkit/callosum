@@ -959,7 +959,10 @@ impl<S: ClientStore> QueuedMutation<S> {
                 return mutation
                     .settle_live(reply.terminal, reply.body_omitted)
                     .await
-                    .map_err(Into::into);
+                    .map_err(|error| {
+                        session.close();
+                        unknown_mutation(effect, error.to_string())
+                    });
             }
             Err(OriginCallError::SessionClosed) => drop(mutation),
             Err(error) => {
