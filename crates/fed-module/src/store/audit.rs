@@ -91,6 +91,15 @@ impl FedStore {
         summaries.record(event).await;
     }
 
+    /// Read-summary rows the store has not yet committed, and any it dropped
+    /// because the store stayed unable to commit them. Health reports these.
+    pub fn read_summary_health(&self) -> ReadSummaryHealth {
+        self.read_summaries
+            .get()
+            .map(read_summary::ReadSummaries::health)
+            .unwrap_or_default()
+    }
+
     /// Barrier for all previously queued reads, including a partial UTC minute.
     /// Serving owners call this on drain and after their tasks stop on shutdown.
     pub async fn flush_read_summaries(&self) {

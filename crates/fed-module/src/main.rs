@@ -2214,6 +2214,18 @@ impl ModuleHandler for FedModuleHandler {
         let ((all_down, some_down), mut metrics) = self.state.health.report_async().await;
         metrics["listen_addr"] =
             serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
+        // Read-summary rows the store could not commit, and how many reads a
+        // long store outage dropped from the audit summaries.
+        let store = self
+            .state
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(store) = store {
+            metrics["audit"]["read_summaries"] = serde_json::to_value(store.read_summary_health())
+                .expect("read summary health serializes");
+        }
         subc_protocol::session::HealthReport {
             status: if all_down {
                 subc_protocol::session::HealthStatus::Failing
@@ -3971,6 +3983,27 @@ mod tests {
 
         let metrics = handler.health().await.metrics.unwrap();
         assert_eq!(metrics["listen_addr"], address.to_string());
+    }
+
+    /// A store that keeps failing to commit read summaries drops the oldest
+    /// read counts; health must show what is pending and what was dropped.
+    #[tokio::test]
+    async fn health_reports_unwritten_and_dropped_read_summaries() {
+        let handler = test_handler();
+        let metrics = handler.health().await.metrics.unwrap();
+        assert!(metrics["audit"].get("read_summaries").is_none());
+        let root = temp_dir("health-read-summaries");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        *handler.state.store.lock().unwrap() = Some(Arc::clone(&store));
+        let metrics = handler.health().await.metrics.unwrap();
+        assert_eq!(
+            metrics["audit"]["read_summaries"],
+            serde_json::json!({"unwritten_rows": 0, "dropped_rows": 0, "dropped_reads": 0})
+        );
+        assert_eq!(
+            metrics["audit"]["read_summaries"],
+            serde_json::to_value(store.read_summary_health()).unwrap()
+        );
     }
 
     #[tokio::test]
