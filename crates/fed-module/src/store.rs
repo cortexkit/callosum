@@ -1482,6 +1482,7 @@ struct LedgerKey {
 
 #[path = "store/read_summary.rs"]
 mod read_summary;
+pub use read_summary::ReadSummaryHealth;
 
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {

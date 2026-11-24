@@ -1251,7 +1251,14 @@ fn verify_trust_import(
             imported_marker_count(document)
         } else if matches!(
             spec.name,
-            "roster" | "rdv_supersession" | "fed_exposure" | "peer_sharing"
+            // Replaying a retirement deletes the roster row, and the
+            // remote-pair tables follow it through their cascade and trigger.
+            "roster"
+                | "rdv_supersession"
+                | "fed_exposure"
+                | "peer_sharing"
+                | "remote_pair_permissions"
+                | "remote_pair_grants"
         ) {
             document
                 .tables

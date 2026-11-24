@@ -129,6 +129,81 @@ fn ledger_lookup_does_not_wait_for_a_writer_transaction() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+// Effect-status lists from a reconnecting origin call the capped lookup once
+// per effect, so it must not queue behind ledger and audit commits either.
+#[test]
+fn capped_lookup_does_not_wait_for_a_writer_transaction() {
+    let dir = temp_dir("capped-lookup-beside-writer");
+    let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+    admit(&store, &effect(1));
+    store
+        .ledger_record(PEER, &effect(1), "response", b"ok", false, 0)
+        .unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    store
+        .fault_hooks()
+        .arm_callback(FaultPoint::BeforeLedgerCommit, move || {
+            entered_tx.send(()).unwrap();
+            // Parked until the test releases it (or drops the sender).
+            let _ = release_rx.recv();
+        });
+    let writer = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            store.ledger_admit_typed(
+                PEER,
+                &effect(2),
+                4096,
+                1_000,
+                u64::MAX,
+                0,
+                None,
+                &mut || true,
+            )
+        })
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the writer must park inside its transaction");
+
+    let (answer_tx, answer_rx) = mpsc::channel();
+    let reader = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            let recorded = store.ledger_lookup_capped(PEER, &effect(1), 4096);
+            let uncommitted = store.ledger_lookup_capped(PEER, &effect(2), 4096);
+            let _ = answer_tx.send((recorded, uncommitted));
+        })
+    };
+    // The writer stays parked until this wait ends, so a lookup queued
+    // behind it can only time out here.
+    let answers = answer_rx.recv_timeout(Duration::from_secs(30));
+    release_tx.send(()).ok();
+    writer.join().unwrap().ok();
+    reader.join().unwrap();
+
+    let (recorded, uncommitted) =
+        answers.expect("ledger_lookup_capped waited for the writer connection's transaction");
+    assert!(
+        matches!(
+            recorded.unwrap(),
+            CappedLedgerAnswer::Recorded { ref kind, .. } if kind == "response"
+        ),
+        "the recorded row is answered"
+    );
+    assert_eq!(
+        uncommitted.unwrap(),
+        CappedLedgerAnswer::NotFound {
+            ledger_complete: true,
+        },
+        "a reader sees only committed rows"
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn capped_lookup_measures_the_body_without_loading_it() {
     // SQLite marks a column read that only feeds length() with this flag and
@@ -184,7 +259,8 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
                 PEER,
                 &effect(seq),
                 "response",
-                b"ok", false,
+                b"ok",
+                false,
                 0,
                 &[audit_event(seq, "allowed"), audit_event(seq, "settled")],
             )
@@ -211,7 +287,8 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
             PEER,
             &effect(4),
             "response",
-            b"ok", false,
+            b"ok",
+            false,
             0,
             &[audit_event(4, "allowed"), audit_event(4, "settled")],
         )
@@ -225,7 +302,11 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
         "the failed record leaves the admitted row in place"
     );
     assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
-    assert_eq!(wakes.load(Ordering::SeqCst), 1, "a failed record wakes nothing");
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "a failed record wakes nothing"
+    );
 
     // Audited records count both of their rows toward the batch. 12 rows so
     // far, so the 250th two-row record is the one that reaches 512.
@@ -236,20 +317,26 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
                 PEER,
                 &effect(seq),
                 "response",
-                b"ok", false,
+                b"ok",
+                false,
                 0,
                 &[audit_event(seq, "allowed"), audit_event(seq, "settled")],
             )
             .unwrap();
     }
-    assert_eq!(wakes.load(Ordering::SeqCst), 1, "510 rows stay in the first batch");
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "510 rows stay in the first batch"
+    );
     admit(&store, &effect(349));
     store
         .ledger_record_audited(
             PEER,
             &effect(349),
             "response",
-            b"ok", false,
+            b"ok",
+            false,
             0,
             &[audit_event(349, "allowed"), audit_event(349, "settled")],
         )
@@ -274,7 +361,8 @@ fn audited_record_commits_once() {
             PEER,
             &effect(1),
             "response",
-            b"ok", false,
+            b"ok",
+            false,
             0,
             &[audit_event(1, "allowed"), audit_event(1, "settled")],
         )

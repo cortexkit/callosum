@@ -381,3 +381,65 @@ async fn failed_summary_commit_is_retried_without_losing_counts() {
         2
     );
 }
+
+// A store that cannot commit (disk full, I/O error) must not hold back
+// successful pure-call replies indefinitely: the reply waits on this
+// acknowledgement. The paused clock lets the worker's retry sleeps run
+// instantly, so a worker that retries forever is seen as a timeout here.
+#[tokio::test(start_paused = true)]
+async fn persistent_summary_commit_failure_does_not_withhold_read_replies() {
+    let (store, _, clock) = fixture();
+    store.audit_pure(read("a", "m", "read", MINUTE, 1)).await;
+    store
+        .fault_hooks()
+        .arm_times(super::super::FaultPoint::BeforeAuditBatchCommit, usize::MAX);
+    clock.store(MINUTE + MINUTE_MS, Ordering::SeqCst);
+    let recorded = tokio::time::timeout(
+        Duration::from_secs(600),
+        store.audit_pure(read("a", "m", "read", MINUTE + MINUTE_MS, 1)),
+    )
+    .await;
+    assert!(
+        recorded.is_ok(),
+        "a read reply waited on an audit store that cannot commit"
+    );
+    assert_eq!(store.read_summary_health().unwritten_rows, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failing_summary_backlog_stays_capped_and_counts_dropped_reads() {
+    let (store, _, _) = fixture();
+    store
+        .fault_hooks()
+        .arm_times(super::super::FaultPoint::BeforeAuditBatchCommit, usize::MAX);
+    // Each round records MAX_KEYS distinct operations, which closes the
+    // accumulator at once; one round more than the cap holds overflows it.
+    for _ in 0..=BACKLOG_CAP / MAX_KEYS {
+        for key in 0..MAX_KEYS {
+            store
+                .audit_pure(read("a", "m", &key.to_string(), MINUTE, 1))
+                .await;
+            assert!(store.read_summary_health().unwritten_rows as usize <= BACKLOG_CAP);
+        }
+    }
+    barrier(&store).await;
+    assert_eq!(
+        store.read_summary_health(),
+        ReadSummaryHealth {
+            unwritten_rows: BACKLOG_CAP as u64,
+            dropped_rows: MAX_KEYS as u64,
+            dropped_reads: MAX_KEYS as u64,
+        }
+    );
+    assert!(rows(&store).is_empty());
+    // Once the store commits again, the retry timer writes the backlog.
+    store.fault_hooks().clear();
+    tokio::time::advance(RETRY_INTERVAL).await;
+    barrier(&store).await;
+    assert_eq!(rows(&store).len(), BACKLOG_CAP);
+    assert_eq!(store.read_summary_health().unwritten_rows, 0);
+    assert_eq!(
+        store.verify_audit_chain().unwrap(),
+        super::super::AuditChainState::Intact
+    );
+}

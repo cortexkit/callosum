@@ -5,10 +5,20 @@
 //! rewriting that profile or restarting the daemon.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+
+/// Log, once per lock, that a panic poisoned a lock that decides admission
+/// and that the admissions it decides are now refused for this process.
+fn note_poisoned_admission_lock(logged: &AtomicBool, lock: &str) {
+    if !logged.swap(true, Ordering::Relaxed) {
+        tracing::error!(target: "roster",
+            "the {lock} lock was poisoned by a panic; refusing the new admissions it decides for the rest of this process");
+    }
+}
 
 use fed_core::{
     identity::PublicKey,
@@ -210,6 +220,7 @@ pub(crate) struct LocalMembershipGate {
 #[derive(Debug)]
 pub struct LocalMembershipAuthority {
     state: Mutex<LocalMembershipState>,
+    state_poison_logged: AtomicBool,
     admission_barrier: Mutex<()>,
     #[cfg(test)]
     full_snapshot_count: AtomicUsize,
@@ -253,6 +264,7 @@ impl LocalMembershipAuthority {
                 allows_new: true,
                 hard_fenced: false,
             }),
+            state_poison_logged: AtomicBool::new(false),
             admission_barrier: Mutex::new(()),
             #[cfg(test)]
             full_snapshot_count: AtomicUsize::new(0),
@@ -267,23 +279,35 @@ impl LocalMembershipAuthority {
     /// admission snapshot can still wait for those rare connection-setup reads.
     /// Moving the reads outside would require checking the membership generation
     /// again, so a concurrent revocation cannot overtake queue publication.
-    pub(crate) fn admission_barrier(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.admission_barrier
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub(crate) fn admission_barrier(&self) -> MutexGuard<'_, ()> {
+        // The barrier guards no data, so a panic under it cannot leave anything
+        // half-updated; recovering it is safe, and the state it orders is
+        // checked for poison on its own.
+        crate::lock_poison::lock(&self.admission_barrier)
+    }
+
+    /// Lock the membership state. A poisoned lock still hands back its data so
+    /// writers keep advancing the generation, but the `true` it returns makes
+    /// every reader refuse new admissions: the panicking thread may have left
+    /// the state half-updated.
+    fn lock_state(&self) -> (MutexGuard<'_, LocalMembershipState>, bool) {
+        match crate::lock_poison::lock_or_refuse(&self.state) {
+            Ok(state) => (state, false),
+            Err(poisoned) => {
+                note_poisoned_admission_lock(&self.state_poison_logged, "local membership");
+                (poisoned.into_inner(), true)
+            }
+        }
     }
 
     pub fn snapshot(&self) -> LocalMembershipSnapshot {
         #[cfg(test)]
         self.full_snapshot_count.fetch_add(1, Ordering::Relaxed);
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (state, poisoned) = self.lock_state();
         LocalMembershipSnapshot {
             entry: state.entry.clone(),
             generation: state.generation,
-            allows_new: state.allows_new,
+            allows_new: state.allows_new && !poisoned,
             hard_fenced: state.hard_fenced,
         }
     }
@@ -309,13 +333,10 @@ impl LocalMembershipAuthority {
     /// this are individually fenced (`final_start`, `inbound_permit_*`,
     /// `current_exact_session`, `pure_facts`); the standalone reads are not.
     pub(crate) fn gate(&self) -> LocalMembershipGate {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (state, poisoned) = self.lock_state();
         LocalMembershipGate {
             generation: state.generation,
-            allows_new: state.allows_new,
+            allows_new: state.allows_new && !poisoned,
             hard_fenced: state.hard_fenced,
         }
     }
@@ -348,10 +369,7 @@ impl LocalMembershipAuthority {
     /// refusal if a caller is reconciling a partially initialized authority.
     pub(crate) fn latch_downgrade(&self, entry: RosterEntry, hard_fenced: bool) -> Option<u64> {
         let _barrier = self.admission_barrier();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut state, _) = self.lock_state();
         if state
             .entry
             .as_ref()
@@ -380,10 +398,7 @@ impl LocalMembershipAuthority {
     /// new device key serves again.
     pub(crate) fn publish_entry(&self, entry: RosterEntry) -> Option<u64> {
         let _barrier = self.admission_barrier();
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut state, _) = self.lock_state();
         if state
             .entry
             .as_ref()
@@ -419,7 +434,9 @@ impl LocalMembershipAuthority {
 #[derive(Debug, Default)]
 pub struct RosterAuthority {
     entries: Mutex<HashMap<PublicKey, RosterEntry>>,
+    entries_poison_logged: AtomicBool,
     reconnect: RwLock<ReconnectFreshness>,
+    reconnect_poison_logged: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -433,8 +450,44 @@ impl RosterAuthority {
         Arc::new(Self::default())
     }
 
+    /// Lock the entries. A poisoned lock still hands back its data so
+    /// publication keeps working, but the `true` it returns makes every read
+    /// that feeds effective verification refuse: the panicking thread may have
+    /// left the map half-updated.
+    fn lock_entries(&self) -> (MutexGuard<'_, HashMap<PublicKey, RosterEntry>>, bool) {
+        match crate::lock_poison::lock_or_refuse(&self.entries) {
+            Ok(entries) => (entries, false),
+            Err(poisoned) => {
+                note_poisoned_admission_lock(&self.entries_poison_logged, "roster entries");
+                (poisoned.into_inner(), true)
+            }
+        }
+    }
+
+    /// Read the reconnect freshness, with the same poison rule as the entries.
+    fn read_reconnect(&self) -> (RwLockReadGuard<'_, ReconnectFreshness>, bool) {
+        match crate::lock_poison::lock_or_refuse_read(&self.reconnect) {
+            Ok(reconnect) => (reconnect, false),
+            Err(poisoned) => {
+                note_poisoned_admission_lock(&self.reconnect_poison_logged, "reconnect freshness");
+                (poisoned.into_inner(), true)
+            }
+        }
+    }
+
+    /// Write the reconnect freshness, with the same poison rule as the entries.
+    fn write_reconnect(&self) -> (RwLockWriteGuard<'_, ReconnectFreshness>, bool) {
+        match crate::lock_poison::lock_or_refuse_write(&self.reconnect) {
+            Ok(reconnect) => (reconnect, false),
+            Err(poisoned) => {
+                note_poisoned_admission_lock(&self.reconnect_poison_logged, "reconnect freshness");
+                (poisoned.into_inner(), true)
+            }
+        }
+    }
+
     pub fn publish(&self, peer: PublicKey, entry: RosterEntry) {
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut entries, _) = self.lock_entries();
         let replace = entries
             .get(&peer)
             .is_none_or(|current| entry.roster_version >= current.roster_version);
@@ -444,17 +497,17 @@ impl RosterAuthority {
     }
 
     pub fn entry(&self, peer: PublicKey) -> Option<RosterEntry> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&peer)
-            .cloned()
+        let (entries, poisoned) = self.lock_entries();
+        if poisoned {
+            return None;
+        }
+        entries.get(&peer).cloned()
     }
 
     /// Remove only the projection observed before a store refresh, so a
     /// concurrently published replacement cannot be mistaken for the vanished row.
     pub(crate) fn withdraw_if(&self, peer: PublicKey, expected: &RosterEntry) -> bool {
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut entries, _) = self.lock_entries();
         if entries.get(&peer) != Some(expected) {
             return false;
         }
@@ -470,29 +523,20 @@ impl RosterAuthority {
     /// Close new org-grant session admission at the start of a control reconnect.
     /// Existing sessions use the separate grace predicate and are not fenced here.
     pub fn begin_reconnect(&self) -> u64 {
-        let mut reconnect = self
-            .reconnect
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (mut reconnect, _) = self.write_reconnect();
         reconnect.generation = reconnect.generation.saturating_add(1);
         reconnect.fresh_peers.clear();
         reconnect.generation
     }
 
     pub fn reconnect_generation(&self) -> u64 {
-        self.reconnect
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
+        self.read_reconnect().0.generation
     }
 
     /// Mark one verified authority fresh only for the reconnect that verified it.
     pub fn mark_fresh(&self, peer: PublicKey, generation: u64) -> bool {
-        let mut reconnect = self
-            .reconnect
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if reconnect.generation != generation {
+        let (mut reconnect, poisoned) = self.write_reconnect();
+        if poisoned || reconnect.generation != generation {
             return false;
         }
         reconnect.fresh_peers.insert(peer, generation);
@@ -512,17 +556,19 @@ impl RosterAuthority {
         if matches!(entry.provenance, Provenance::Local(_)) {
             return true;
         }
-        let reconnect = self
-            .reconnect
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (reconnect, poisoned) = self.read_reconnect();
+        if poisoned {
+            return false;
+        }
         reconnect.generation == 0 || reconnect.fresh_peers.get(&peer) == Some(&reconnect.generation)
     }
 
     pub fn entries(&self) -> Vec<(PublicKey, RosterEntry)> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        let (entries, poisoned) = self.lock_entries();
+        if poisoned {
+            return Vec::new();
+        }
+        entries
             .iter()
             .map(|(peer, entry)| (*peer, entry.clone()))
             .collect()
@@ -837,6 +883,77 @@ mod tests {
             &RosterEntry::local(LocalTrust::Verified, 1),
             u64::MAX,
         ));
+    }
+
+    /// A panic while holding a lock that decides admission may leave a
+    /// half-updated projection behind, so every later read of it must refuse
+    /// new admissions rather than trust what the panicking thread left.
+    #[test]
+    fn poisoned_admission_locks_refuse_new_admissions() {
+        // Runs `hold_and_panic` on its own thread; it takes one lock and
+        // panics while the guard is alive, which poisons that lock.
+        fn poison(hold_and_panic: impl FnOnce() + Send + 'static) {
+            let joined = std::thread::spawn(hold_and_panic).join();
+            assert!(joined.is_err(), "the poisoning thread must panic");
+        }
+        let member = RosterEntry {
+            provenance: Provenance::OrgGrant(OrgMembership::Member),
+            roster_version: 1,
+            device_epoch: 1,
+            org: Some("org".into()),
+            account: Some("account".into()),
+            membership_epoch: Some(1),
+            grant_ref: Some("grant".into()),
+            session_assertion_anchor_ms: Some(1_000),
+            reenrollment_enrollment_id: None,
+            resync_required: false,
+            device_class: None,
+        };
+
+        let local = LocalMembershipAuthority::new();
+        let generation = local.publish_entry(member.clone()).unwrap();
+        assert!(local.allows_new() && local.valid_for(generation));
+        let held = Arc::clone(&local);
+        poison(move || {
+            let _state = held.state.lock().unwrap();
+            panic!("poison the admission lock");
+        });
+        assert!(!local.allows_new());
+        assert!(!local.valid_for(generation));
+        assert!(!local.snapshot().allows_new);
+        // A later healthy row cannot reopen a poisoned gate.
+        local
+            .publish_entry(RosterEntry {
+                roster_version: 2,
+                ..member.clone()
+            })
+            .unwrap();
+        assert!(!local.gate().allows_new);
+
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let roster = RosterAuthority::new();
+        roster.publish(peer, member.clone());
+        let fresh = roster.begin_reconnect();
+        assert!(roster.mark_fresh(peer, fresh));
+        assert!(roster.effective_verified(peer));
+        assert!(roster.org_session_admission_fresh(peer, &member, 1_000));
+        let held = Arc::clone(&roster);
+        poison(move || {
+            let _entries = held.entries.lock().unwrap();
+            panic!("poison the admission lock");
+        });
+        assert!(!roster.effective_verified(peer));
+        assert!(roster.entry(peer).is_none());
+        assert!(roster.entries().is_empty());
+        let held = Arc::clone(&roster);
+        poison(move || {
+            let _reconnect = held.reconnect.write().unwrap();
+            panic!("poison the admission lock");
+        });
+        assert!(!roster.org_session_admission_fresh(peer, &member, 1_000));
+        assert!(!roster.mark_fresh(peer, roster.reconnect_generation()));
     }
 
     /// The field access, assembled at run time so this file never contains it
