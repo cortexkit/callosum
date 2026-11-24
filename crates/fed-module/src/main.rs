@@ -2312,8 +2312,13 @@ impl PushDeviceReader {
         base_url.set_path("/v1/push/device/");
         base_url.set_query(None);
         base_url.set_fragment(None);
+        // Redirects are not followed: a redirect is the rendezvous endpoint's
+        // own answer, and following a push submission would resend it or let
+        // the redirect target's outcome replace whether the first endpoint
+        // already dispatched the push.
         let client = Client::builder()
             .timeout(PUSH_DEVICE_READ_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("could not build push device HTTP client: {error}"))?;
         Ok(Self {
