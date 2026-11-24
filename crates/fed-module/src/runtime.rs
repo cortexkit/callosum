@@ -978,6 +978,17 @@ enum DialAttempt {
     Shutdown,
 }
 
+#[cfg(test)]
+impl DialAttempt {
+    /// The connection this attempt produced, if any.
+    fn connected(self) -> Option<RawConnection> {
+        match self {
+            DialAttempt::Connected(raw) => Some(*raw),
+            _ => None,
+        }
+    }
+}
+
 /// What the connection manager's `run` loop learns before each turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnGate {

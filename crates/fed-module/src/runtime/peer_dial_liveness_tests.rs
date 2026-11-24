@@ -79,7 +79,7 @@ async fn failed_dial_backoff_ends_on_candidate_controls() {
         // With jitter this waits 24 to 36 seconds.
         manager.backoff = Duration::from_secs(30);
         let mut wait = tokio::spawn(async move {
-            let raw = manager.sleep_after_failed_dial().await;
+            let raw = manager.sleep_after_failed_dial().await.connected();
             (manager, raw.is_none())
         });
         assert!(
@@ -172,5 +172,40 @@ async fn shutdown_interrupts_roster_drain_wait() {
         "shutdown must not settle or cancel the admitted dispatch"
     );
 
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// An inbound hello can still be running when an outbound dial fails fast.
+/// When it finishes during the failed-dial backoff, the session must be
+/// handed to `run` at once: the peer already treats it as established, and
+/// the backoff (up to 72 seconds) can outlast the peer's staleness window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_dial_backoff_ends_when_an_inbound_hello_finishes() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("failed-dial-backoff-hello");
+    shared
+        .store
+        .roster_commit(peer_key.public(), RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let (inbound, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+    manager.start_preparation(inbound);
+    // With jitter this waits 48 to 72 seconds, past the hang guard below.
+    manager.backoff = DIAL_BACKOFF_CAP;
+    let woke = timeout(Duration::from_secs(30), manager.sleep_after_failed_dial())
+        .await
+        .expect("a finished inbound hello waited out the failed-dial backoff");
+    assert!(
+        matches!(woke, DialAttempt::Prepared(_)),
+        "the finished hello must be handed back for activation"
+    );
+    drop(woke);
+    peer_task.abort();
+    shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
 }

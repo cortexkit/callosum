@@ -801,12 +801,15 @@ impl ConnectionManager {
                     }
                     DialAttempt::Connected(raw) => *raw,
                     DialAttempt::Retry | DialAttempt::Shutdown => continue,
-                    DialAttempt::Backoff => {
-                        let Some(raw) = self.sleep_after_failed_dial().await else {
+                    DialAttempt::Backoff => match self.sleep_after_failed_dial().await {
+                        DialAttempt::Connected(raw) => *raw,
+                        DialAttempt::Prepared(prepared) => {
+                            self.admit_prepared(&mut active, &mut dormant, *prepared)
+                                .await;
                             continue;
-                        };
-                        raw
-                    }
+                        }
+                        _ => continue,
+                    },
                 };
                 self.start_preparation(raw);
                 continue;
@@ -2907,20 +2910,33 @@ impl ConnectionManager {
         closed
     }
 
-    pub(super) async fn sleep_after_failed_dial(&mut self) -> Option<RawConnection> {
+    /// Wait out the backoff after a failed dial. Ends early with a connection
+    /// to prepare, a hello that finished meanwhile, or a command that may
+    /// change what is dialled; otherwise returns `Retry` at the deadline.
+    pub(super) async fn sleep_after_failed_dial(&mut self) -> DialAttempt {
         let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {
-                () = tokio::time::sleep_until(deadline) => return None,
+                () = tokio::time::sleep_until(deadline) => return DialAttempt::Retry,
+                // An inbound hello started before the dial failed can finish
+                // during the backoff. The peer already treats that session as
+                // established, so activate it now rather than after the backoff,
+                // which can outlast the peer's staleness window. A hello that
+                // failed leaves nothing to act on, so the wait goes on.
+                joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                    if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                        return DialAttempt::Prepared(Box::new(prepared));
+                    }
+                }
                 joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
                     if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
-                        return Some(raw);
+                        return DialAttempt::Connected(Box::new(raw));
                     }
                 }
                 accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
                     if let Some((stream, noise, remote_endpoint)) = accepted {
-                        return Some(RawConnection::accepted_tcp(stream, noise, remote_endpoint));
+                        return DialAttempt::Connected(Box::new(RawConnection::accepted_tcp(stream, noise, remote_endpoint)));
                     }
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
@@ -2936,10 +2952,10 @@ impl ConnectionManager {
                         let mut active = None;
                         let mut dormant = None;
                         self.apply_control(command, &mut active, &mut dormant).await;
-                        if self.withdrawn || wakes_dial_plan { return None; }
+                        if self.withdrawn || wakes_dial_plan { return DialAttempt::Retry; }
                     }
                 }
-                () = self.runtime.shared.shutdown.cancelled() => return None,
+                () = self.runtime.shared.shutdown.cancelled() => return DialAttempt::Shutdown,
             }
         }
     }

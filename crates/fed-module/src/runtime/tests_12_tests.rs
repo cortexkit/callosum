@@ -404,7 +404,7 @@
             let command = PeerControl::RelayGrant(Box::new(dormant_relay_ticket(peer)));
             if backoff {
                 control_tx.send(command).await.unwrap();
-                assert!(manager.sleep_after_failed_dial().await.is_none());
+                assert!(manager.sleep_after_failed_dial().await.connected().is_none());
             } else {
                 manager.apply_control(command, &mut None, &mut None).await;
             }

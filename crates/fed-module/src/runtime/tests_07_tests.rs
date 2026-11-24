@@ -17,7 +17,7 @@
         let (result_tx, result_rx) = oneshot::channel();
         manager.set_relay_grant_attempt(entered_tx, result_rx);
         let backoff = tokio::spawn(async move {
-            let raw = manager.sleep_after_failed_dial().await;
+            let raw = manager.sleep_after_failed_dial().await.connected();
             (manager, raw)
         });
         assert!(control_tx

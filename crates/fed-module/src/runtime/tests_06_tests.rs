@@ -1799,7 +1799,7 @@
             manager.set_relay_grant_attempt(entered_tx, result_rx);
             let mut task = tokio::spawn(async move {
                 if backoff {
-                    assert!(manager.sleep_after_failed_dial().await.is_none());
+                    assert!(manager.sleep_after_failed_dial().await.connected().is_none());
                 } else {
                     assert!(matches!(
                         manager.next_connection(&CandidateSet::default()).await,
