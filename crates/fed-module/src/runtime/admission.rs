@@ -1385,6 +1385,17 @@ impl PeerAdmission {
         Some((generation, authority_generation, fence))
     }
 
+    pub(super) fn has_live_session_for_logging(&self) -> bool {
+        // The admission slot sees a newly bound driver before the link is
+        // published. Don't trigger poison recovery just to classify a log.
+        self.state.lock().is_ok_and(|state| {
+            state
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.fence.is_cancelled() && !session.handle.is_closed())
+        })
+    }
+
     pub(super) fn final_install(
         &self,
         generation: u64,
