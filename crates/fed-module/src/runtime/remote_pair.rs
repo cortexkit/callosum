@@ -31,12 +31,6 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::append_remote_pairing_ops_cases;
 
-// Desktop apps accept the machine id in a pairing grant, but older phones reject
-// unknown members. Enable sending the id to phones once they ship a build that
-// accepts the pairing-grant field.
-const SEND_GRANT_MACHINE_ID_TO_APPS: bool = true;
-const SEND_GRANT_MACHINE_ID_TO_PHONES: bool = false;
-
 #[derive(Clone)]
 pub(crate) struct Control {
     pub key: PublicKey,
@@ -245,8 +239,6 @@ impl TargetWindow {
 pub struct RemotePairHub {
     pub(crate) store: Arc<FedStore>,
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
-    send_grant_machine_id_to_apps: bool,
-    send_grant_machine_id_to_phones: bool,
     config: OnceLock<CpairConfig>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
     controls: Mutex<HashMap<PublicKey, Control>>,
@@ -314,8 +306,6 @@ impl RemotePairHub {
         Arc::new(Self {
             store,
             grant_publisher,
-            send_grant_machine_id_to_apps: SEND_GRANT_MACHINE_ID_TO_APPS,
-            send_grant_machine_id_to_phones: SEND_GRANT_MACHINE_ID_TO_PHONES,
             config: OnceLock::new(),
             notices: OnceLock::new(),
             controls: Mutex::default(),
