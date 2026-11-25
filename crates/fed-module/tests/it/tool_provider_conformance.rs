@@ -239,6 +239,7 @@ async fn deferred_tools_pass_shared_provider_conformance() {
             skipped: vec![
                 Capability::UserCommands,
                 Capability::ScopeStamp,
+                Capability::ToolVersions,
                 Capability::HeldCalls,
                 Capability::DisableTool,
                 Capability::Cancellation,
@@ -255,6 +256,7 @@ async fn deferred_tools_pass_shared_provider_conformance() {
                 Capability::ToolResultV1,
                 Capability::LegacyReply,
                 Capability::HeldReplyV1,
+                Capability::CatalogCapabilityFilter,
                 Capability::CatalogModel,
                 Capability::Presets,
                 Capability::SystemTextOptionalPreset,

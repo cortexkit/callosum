@@ -2526,13 +2526,13 @@ stamp, never from arguments.
 
 The manifest also declares `tool-provider/v1`. Its tool route serves
 `role.describe` and `tool.catalog` as role operations, never as model tools.
-`role.describe` advertises `tool-catalog-capability-filter/v1` and indexes the
-single tool capability `callosum:federation.deferred_call/v1`, carried by all
-three tools. Catalog params accept only `capabilities`: a sorted, unique array
-of tags selecting any matching tool; an empty array selects none. Without that
-member, empty params select all three tools. Other params, unknown tags and any
-named preset are refused as `invalid_request`, naming the offending field in
-`detail`; an unknown tag also includes `capability`. No system text is served.
+`role.describe` indexes `callosum:federation.deferred_call/v1` in
+`tool_capabilities` for discovery without advertising catalog filtering. The
+full catalog lists all three tools with that tag so callers can filter locally.
+The retired `params.capabilities` selector is accepted and ignored so stored
+plans that still send it receive the full catalog. Other params and named presets
+are refused as `invalid_request`, naming the offending field in `detail`. No
+system text or notice templates are served.
 Catalog answers include stable generation/content digests, structural schema
 digests, semantics version 1 and the manifest execution modes. `digest_only`
 returns only generation and catalog digest. Calls also accept the optional
