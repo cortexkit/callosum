@@ -408,6 +408,7 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
             carrier: CarrierKind::Tcp,
             own_record_generation: 0,
             remote_pairing_generation: None,
+            settled_hello_log: None,
         };
         let ((), ()) = tokio::join!(
             manager.admit_prepared(&mut active, &mut dormant, challenger),

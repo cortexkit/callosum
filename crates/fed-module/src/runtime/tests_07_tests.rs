@@ -647,6 +647,7 @@
             demand_gate,
         };
         let prepared = PreparedSession {
+            settled_hello_log: None,
             remote_pairing_generation: None,
             stream: Box::new(stream),
             noise,
@@ -819,6 +820,7 @@
         incumbent.negotiated = negotiated.clone();
 
         let prepared = PreparedSession {
+            settled_hello_log: None,
             remote_pairing_generation: None,
             stream: Box::new(stream),
             noise,

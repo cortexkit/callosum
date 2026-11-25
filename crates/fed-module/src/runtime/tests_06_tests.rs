@@ -904,6 +904,7 @@
         );
         assert_eq!(recovery, ActivationRecovery::Background);
         let prepared = PreparedSession {
+            settled_hello_log: None,
             remote_pairing_generation: None,
             stream: Box::new(local_stream),
             noise: local_noise,

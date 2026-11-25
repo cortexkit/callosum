@@ -1,5 +1,24 @@
 use super::*;
 
+pub(super) struct SettledHelloLog(Arc<PeerAdmission>);
+
+impl SettledHelloLog {
+    fn new(admission: &Arc<PeerAdmission>) -> Self {
+        admission
+            .settled_hellos_for_logging
+            .fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(admission))
+    }
+}
+
+impl Drop for SettledHelloLog {
+    fn drop(&mut self) {
+        self.0
+            .settled_hellos_for_logging
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl SessionPreparation {
     fn peer(&self) -> &Peer {
         &self.peer
@@ -352,7 +371,7 @@ impl SessionPreparation {
             Err(AdmittedHelloError::NotAdmitted) => return None,
             Err(AdmittedHelloError::Hello(error)) => {
                 if matches!(error, fed_core::session::HelloError::Transport(_))
-                    && self.admission.has_live_session_for_logging()
+                    && self.admission.has_other_connection_for_hello_log()
                 {
                     tracing::info!(target: "runtime",
                         "crossing connection with {} closed during hello; another connection is in use",
@@ -376,6 +395,7 @@ impl SessionPreparation {
             return None;
         }
 
+        let settled_hello_log = SettledHelloLog::new(&self.admission);
         log_settled_hello(peer, &negotiated, &ours, &raw.remote_endpoint);
         if matches!(
             self.admission.roster_entry().map(|entry| entry.provenance),
@@ -465,6 +485,7 @@ impl SessionPreparation {
             own_record_generation,
             remote_pairing_generation: captured_ceremony_counter
                 .and_then(|counter| counter.try_into().ok()),
+            settled_hello_log: Some(settled_hello_log),
         })
     }
 }

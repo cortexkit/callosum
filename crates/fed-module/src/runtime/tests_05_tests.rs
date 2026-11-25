@@ -868,6 +868,7 @@
         )
         .await;
         let prepared = PreparedSession {
+            settled_hello_log: None,
             remote_pairing_generation: None,
             stream: challenger_stream,
             noise: challenger_noise,
@@ -962,6 +963,7 @@
         )
         .await;
         let prepared = PreparedSession {
+            settled_hello_log: None,
             remote_pairing_generation: None,
             stream,
             noise,
@@ -1195,6 +1197,7 @@
             pending: VecDeque::new(),
         };
         let prepared = PreparedSession {
+            settled_hello_log: None,
             remote_pairing_generation: None,
             stream: Box::new(local_two),
             noise: local_noise,

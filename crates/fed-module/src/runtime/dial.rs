@@ -2213,6 +2213,7 @@ impl ConnectionManager {
             .link
             .admission
             .bind_session(handle.clone(), &negotiated, poisoned)?;
+        drop(prepared.settled_hello_log);
         let remote_pairing = prepared
             .remote_pairing_generation
             .filter(|_| {
