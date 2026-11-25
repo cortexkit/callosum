@@ -6,7 +6,7 @@ use cortexkit_store::StoreError;
 use fed_core::identity::{DeviceKeypair, PublicKey};
 use serde::Serialize;
 use serde_json::Value;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 use subc_client_rs::{HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
 
@@ -138,9 +138,9 @@ async fn read_reply(
             message: "device identity is not available".into(),
         });
     };
-    let module_id = module_id.to_string();
+    let caller_module = module_id.to_string();
     let read = crate::blocking::run_blocking("paired devices read", move || {
-        runtime.paired_devices_read(&module_id)
+        runtime.paired_devices_read(&caller_module)
     })
     .await;
     let read = match read {
@@ -160,17 +160,112 @@ async fn read_reply(
             Err(())
         }
     };
-    match read {
-        Ok(snapshot) => Ok(serde_json::json!({
-            "devices": snapshot.devices,
-            "tombstones": snapshot.tombstones,
-            "self": {"static_public_key_hex": keypair.public().to_hex()},
-        })),
-        Err(()) => Err(HandlerOutcome::Error {
-            code: "fed_target_unavailable".into(),
-            message: "could not read paired devices".into(),
-        }),
+    let snapshot = read.map_err(|()| HandlerOutcome::Error {
+        code: "fed_target_unavailable".into(),
+        message: "could not read paired devices".into(),
+    })?;
+    let reply = serde_json::json!({
+        "devices": snapshot.devices,
+        "tombstones": snapshot.tombstones,
+        "self": {"static_public_key_hex": keypair.public().to_hex()},
+    });
+    if let Err(reason) = validate_reply(&reply, module_id) {
+        tracing::warn!(target: "callosum", reason, "paired device snapshot violates reply contract");
+        return Err(HandlerOutcome::Error {
+            code: "fed_not_ready".into(),
+            message: "paired device snapshot is not ready".into(),
+        });
     }
+    Ok(reply)
+}
+
+fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
+    fn lowercase_hex(text: &str, len: usize) -> bool {
+        text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    let self_key = reply["self"]["static_public_key_hex"]
+        .as_str()
+        .ok_or("self_key_shape")?;
+    let devices = reply["devices"].as_array().ok_or("devices_shape")?;
+    let tombstones = reply["tombstones"].as_array().ok_or("tombstones_shape")?;
+    if !lowercase_hex(self_key, 64) {
+        return Err("self_key_hex");
+    }
+
+    let mut device_fingerprints = HashSet::with_capacity(devices.len());
+    for device in devices {
+        let device = device.as_object().ok_or("device_shape")?;
+        let fingerprint = device
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .ok_or("device_fingerprint")?;
+        if !lowercase_hex(fingerprint, 32) {
+            return Err("device_fingerprint");
+        }
+        if !device_fingerprints.insert(fingerprint) {
+            return Err("duplicate_device");
+        }
+        if !matches!(
+            device.get("class").and_then(Value::as_str),
+            Some("phone" | "sim" | "computer" | "unknown")
+        ) {
+            return Err("device_class");
+        }
+        if module_id == "ckbus" {
+            // The two validated fields are the whole ck-bus projection.
+            if device.len() != 2 {
+                return Err("ckbus_device_shape");
+            }
+            continue;
+        }
+        let pairing_id = device
+            .get("pairing_id")
+            .and_then(Value::as_str)
+            .ok_or("device_pairing_id")?;
+        if !(1..=128).contains(&pairing_id.len())
+            || !pairing_id.bytes().all(|b| matches!(b, b' '..=b'~'))
+        {
+            return Err("device_pairing_id");
+        }
+        let shares = device
+            .get("shares")
+            .and_then(Value::as_array)
+            .ok_or("shares_shape")?;
+        let mut share_names = HashSet::with_capacity(shares.len());
+        for share in shares {
+            let name = share["share"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+                .ok_or("share_name")?;
+            if !share["enabled"].is_boolean() {
+                return Err("share_enabled");
+            }
+            if !share_names.insert(name) {
+                return Err("duplicate_share");
+            }
+        }
+    }
+
+    let mut tombstone_fingerprints = HashSet::with_capacity(tombstones.len());
+    for tombstone in tombstones {
+        let fingerprint = tombstone["fingerprint"]
+            .as_str()
+            .ok_or("tombstone_fingerprint")?;
+        if !lowercase_hex(fingerprint, 32) {
+            return Err("tombstone_fingerprint");
+        }
+        if !tombstone["removal_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        {
+            return Err("tombstone_removal_id");
+        }
+        if !tombstone_fingerprints.insert(fingerprint) {
+            return Err("duplicate_tombstone");
+        }
+    }
+    Ok(())
 }
 
 /// Watch the caller-scoped inventory with the cadence, coalescing and

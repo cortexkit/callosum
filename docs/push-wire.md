@@ -2311,7 +2311,8 @@ this computer and pinned by peers at pairing. Its computer fingerprint is the
 first 16 bytes of SHA-256 over the decoded 32-byte key, encoded as 32 lowercase
 hex characters; a typed `fed-computer:<fingerprint>` can be checked against it.
 If the serving identity is unavailable, the operation refuses rather than
-omitting `self`. Class
+omitting `self`. If a snapshot would violate the reply contract, the operation
+returns `fed_not_ready` instead of sending it. Class
 is `phone`, `sim`, `computer`, or `unknown` for an unclassified roster entry. Class
 and fingerprint use the same derivation as the `fed-<class>:<fingerprint>` route
 harness. Only effectively verified peers appear: pending, revoked, suspended,
