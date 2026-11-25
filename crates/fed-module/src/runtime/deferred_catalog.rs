@@ -5,7 +5,7 @@ use cortexkit_role_tool_provider::{
     catalog::{self, CatalogAnswer, CatalogRequest, CatalogTool},
     check_capability_tag,
     describe::{Major, RoleDescribe},
-    errors, ops, CATALOG_CAPABILITY_FILTER, PROVIDES, REQUIRED_OPS,
+    errors, ops, PROVIDES, REQUIRED_OPS,
 };
 use serde_json::Value;
 use subc_protocol::ErrorBody;
@@ -40,7 +40,6 @@ fn describe() -> RoleDescribe {
         }],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(vec![CATALOG_CAPABILITY_FILTER.into()])
     .with_tool_capabilities([CAPABILITY])
 }
 
@@ -83,6 +82,7 @@ fn content_digest(value: &impl serde::Serialize) -> String {
 fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
     let request: CatalogRequest = serde_json::from_value(arguments)
         .map_err(|error| errors::invalid_request("arguments", error.to_string()))?;
+    catalog::check_notice_templates_request(&request, &[])?;
     if request.preset.is_some() {
         return Err(errors::invalid_request(
             "preset",
@@ -95,6 +95,7 @@ fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
             "no system text is served",
         ));
     }
+    // Stored plans may still send the retired selector; ignore it without validating its value.
     if let Some(key) = request
         .params
         .keys()
@@ -106,13 +107,8 @@ fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
         ));
     }
     let tools = tools();
-    // Generation names the full definitions even when a request selects no tools.
     let generation = content_digest(&tools);
-    let selected = catalog::select_by_capabilities(&request.params, &tools)?
-        .into_iter()
-        .cloned()
-        .collect();
-    let mut answer = CatalogAnswer::new(generation, "").with_tools(selected);
+    let mut answer = CatalogAnswer::new(generation, "").with_tools(tools);
     if let Some(composition) = request.composition {
         answer.composition_digest = Some(
             catalog::composition_digest(&Value::Object(composition))
@@ -222,7 +218,7 @@ mod tests {
         );
         for (tool, expected_mode) in catalog.tools.iter().zip(["mutating", "pure", "mutating"]) {
             assert_eq!(tool.semantics, 1);
-            assert_eq!(tool.capabilities, [CAPABILITY]);
+            assert_eq!(tool.capabilities, ["callosum:federation.deferred_call/v1"]);
             check_capability_tag(&tool.capabilities[0]).unwrap();
             catalog::check_flat_schema(&tool.input_schema).unwrap();
             assert_eq!(
@@ -240,22 +236,6 @@ mod tests {
         assert_eq!(
             answer(ops::TOOL_CATALOG, json!({"params":{},"digest_only":true})),
             json!({"generation":catalog.generation,"catalog_digest":catalog.catalog_digest})
-        );
-        let filtered = answer(
-            ops::TOOL_CATALOG,
-            json!({"params":{"capabilities":[CAPABILITY]}}),
-        );
-        assert_eq!(filtered, full);
-        let empty = answer(ops::TOOL_CATALOG, json!({"params":{"capabilities":[]}}));
-        assert_eq!(empty["tools"], json!([]));
-        assert_eq!(empty["generation"], full["generation"]);
-        assert_ne!(empty["catalog_digest"], full["catalog_digest"]);
-        assert_eq!(
-            answer(
-                ops::TOOL_CATALOG,
-                json!({"params":{"capabilities":[]},"digest_only":true})
-            )["catalog_digest"],
-            empty["catalog_digest"]
         );
         let mut changed = catalog.tools;
         changed[0].description = Some("Changed description".into());
@@ -280,6 +260,20 @@ mod tests {
     }
 
     #[test]
+    fn deferred_tool_provider_ignores_legacy_capability_selector() {
+        let full = answer(ops::TOOL_CATALOG, json!({"params":{}}));
+        for capabilities in [json!([]), json!("not an array")] {
+            assert_eq!(
+                answer(
+                    ops::TOOL_CATALOG,
+                    json!({"params":{"capabilities":capabilities}})
+                ),
+                full
+            );
+        }
+    }
+
+    #[test]
     fn deferred_tool_provider_describe_is_stable_and_minimal() {
         let value = answer(ops::ROLE_DESCRIBE, json!({}));
         assert_eq!(value, answer(ops::ROLE_DESCRIBE, json!({})));
@@ -288,50 +282,40 @@ mod tests {
         assert_eq!(describe.majors.len(), 1);
         assert_eq!(describe.majors[0].version, PROVIDES);
         assert_eq!(describe.majors[0].ops, REQUIRED_OPS);
-        assert_eq!(describe.capabilities, [CATALOG_CAPABILITY_FILTER]);
-        assert_eq!(describe.tool_capabilities, [CAPABILITY]);
+        assert!(describe.capabilities.is_empty());
+        assert_eq!(
+            describe.tool_capabilities,
+            ["callosum:federation.deferred_call/v1"]
+        );
         assert!(value.get("tools").is_none());
     }
 
     #[test]
-    fn deferred_tool_provider_refuses_unknown_presets_params_and_tags() {
+    fn deferred_tool_provider_refuses_unknown_presets_and_params() {
         for (arguments, field) in [
             (json!({"params":{},"preset":"unknown"}), "preset"),
             (json!({"params":{"model":{}}}), "params.model"),
-            (
-                json!({"params":{"capabilities":[CAPABILITY],"extra":true}}),
-                "params.extra",
-            ),
-            (
-                json!({"params":{"capabilities":"bad"}}),
-                "params.capabilities",
-            ),
-            (
-                json!({"params":{"capabilities":[42]}}),
-                "params.capabilities[0]",
-            ),
-            (
-                json!({"params":{"capabilities":[CAPABILITY,CAPABILITY]}}),
-                "params.capabilities",
-            ),
-            (
-                json!({"params":{"capabilities":["z:unknown/v1",CAPABILITY]}}),
-                "params.capabilities",
-            ),
         ] {
             let error = refused(ops::TOOL_CATALOG, arguments);
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(error.detail.unwrap()["field"], field);
         }
-        let error = refused(
-            ops::TOOL_CATALOG,
-            json!({"params":{"capabilities":["fixture:unknown/v1"]}}),
-        );
-        assert_eq!(error.code, errors::INVALID_REQUEST);
-        assert_eq!(
-            error.detail.unwrap(),
-            json!({"field":"params.capabilities[0]","capability":"fixture:unknown/v1"})
-        );
+    }
+
+    #[test]
+    fn deferred_tool_provider_refuses_undeclared_notice_templates() {
+        for notice_templates in [true, false] {
+            let error = refused(
+                ops::TOOL_CATALOG,
+                json!({"notice_templates":notice_templates}),
+            );
+            assert_eq!(error.code, errors::INVALID_REQUEST);
+            assert_eq!(error.detail.unwrap()["field"], "notice_templates");
+        }
+    }
+
+    #[test]
+    fn deferred_tool_provider_refuses_unknown_tool() {
         let error = refused("no_such_tool", json!({"not":"submit params"}));
         assert_eq!(error.code, errors::UNKNOWN_TOOL);
         assert_eq!(error.detail.unwrap(), json!({"tool":"no_such_tool"}));
