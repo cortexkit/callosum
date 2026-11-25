@@ -1531,13 +1531,41 @@ async fn remote_pair_live_and_status_grants_follow_the_machine_id_switch() {
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
         0xef,
     ];
-    for (enabled, recorded, expected) in [
-        (false, Some(ID), None),
-        (true, None, None),
-        (true, Some(ID), Some(ID_BYTES)),
+    for (class, apps, phones, recorded, expected) in [
+        (Class::App, true, false, Some(ID), Some(ID_BYTES)),
+        (Class::Phone, true, false, Some(ID), None),
+        (Class::App, true, true, Some(ID), Some(ID_BYTES)),
+        (Class::Phone, true, true, Some(ID), Some(ID_BYTES)),
+        (Class::App, true, false, None, None),
     ] {
         let mut rig = Rig::new();
-        Arc::get_mut(&mut rig.hub).unwrap().send_grant_machine_id = enabled;
+        let hub = Arc::get_mut(&mut rig.hub).unwrap();
+        assert!(hub.send_grant_machine_id_to_apps);
+        assert!(!hub.send_grant_machine_id_to_phones);
+        hub.send_grant_machine_id_to_apps = apps;
+        hub.send_grant_machine_id_to_phones = phones;
+        if class == Class::App {
+            rig.class = class;
+            rig.db().execute("UPDATE rdv_registry_platform SET platform='linux', registry_name='An app' WHERE peer_pubkey_hex=?1", [rig.device.public().to_hex()]).unwrap();
+            rig.fixture
+                .store
+                .remote_pair_permission_set(
+                    rig.confirmer.public(),
+                    rig.generation,
+                    crate::store::RemotePairPermission {
+                        phone: true,
+                        app: false,
+                    },
+                    crate::store::RemotePairPermission {
+                        phone: false,
+                        app: true,
+                    },
+                )
+                .unwrap();
+            let profile = serde_json::json!({"device_key_path":"test.key", "peers":[],
+                "remote_pairing":{"profiles":{"app":"desktop"}}, "expose_profiles":{"desktop":{"expose":[]}}}).to_string();
+            std::fs::write(&rig.profile, profile).unwrap();
+        }
         if let Some(recorded) = recorded {
             assert!(rig
                 .fixture
@@ -1558,7 +1586,7 @@ async fn remote_pair_live_and_status_grants_follow_the_machine_id_switch() {
             assert_eq!(
                 device.next().await,
                 grant,
-                "ceremony: enabled={enabled} {recorded:?}"
+                "ceremony: class={class:?} apps={apps} phones={phones} {recorded:?}"
             );
 
             let mut status = rig.direct_leg(wire::Purpose::Status).await;
@@ -1566,7 +1594,7 @@ async fn remote_pair_live_and_status_grants_follow_the_machine_id_switch() {
             assert_eq!(
                 status.next().await,
                 grant,
-                "status: enabled={enabled} {recorded:?}"
+                "status: class={class:?} apps={apps} phones={phones} {recorded:?}"
             );
         })
         .await

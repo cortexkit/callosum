@@ -48,8 +48,12 @@ impl Drop for StatusGuard {
 }
 
 impl RemotePairHub {
-    async fn grant_machine_id(&self) -> Option<MachineId> {
-        if !self.send_grant_machine_id {
+    async fn grant_machine_id(&self, class: Class) -> Option<MachineId> {
+        let enabled = match class {
+            Class::App => self.send_grant_machine_id_to_apps,
+            Class::Phone => self.send_grant_machine_id_to_phones,
+        };
+        if !enabled {
             return None;
         }
         let store = Arc::clone(&self.store);
@@ -375,9 +379,32 @@ impl RemotePairHub {
                 .ok()?
                 .ok()?;
             if matches!(result, wire::Outcome::Granted { .. }) {
-                let machine_id = tokio::time::timeout_at(deadline, self.grant_machine_id())
+                // Receipts do not retain the attempt's class, so status uses
+                // the current roster class, which was recorded at grant time.
+                let store = Arc::clone(&self.store);
+                let class = tokio::time::timeout_at(deadline, async move {
+                    let entry = run_blocking("remote pairing status class", move || {
+                        store.roster_entry(device)
+                    })
                     .await
-                    .unwrap_or_default();
+                    .ok()?
+                    .ok()??;
+                    match entry.device_class {
+                        Some(crate::roster::DeviceClass::App) => Some(Class::App),
+                        Some(crate::roster::DeviceClass::Phone) => Some(Class::Phone),
+                        _ => None,
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
+                let machine_id = if let Some(class) = class {
+                    tokio::time::timeout_at(deadline, self.grant_machine_id(class))
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    None
+                };
                 result = if self
                     .grant_publisher
                     .publish_granted_peer(&self.store, device)
@@ -454,7 +481,7 @@ impl RemotePairHub {
             Ok(()) => {
                 window.cancel.cancel();
                 self.remove_target(&window);
-                let machine_id = self.grant_machine_id().await;
+                let machine_id = self.grant_machine_id(window.row.class).await;
                 if self
                     .grant_publisher
                     .publish_granted_peer(&self.store, window.row.device.key)
