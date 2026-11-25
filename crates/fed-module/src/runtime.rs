@@ -1022,6 +1022,9 @@ struct PreparedSession {
     /// [`OwnRecordSessions::generation`] read before our hello was built.
     own_record_generation: u64,
     remote_pairing_generation: Option<u64>,
+    /// Keeps this hello counted until its driver is bound or the attempt is
+    /// dropped. Used only to classify hello failure logs.
+    settled_hello_log: Option<session_preparation::SettledHelloLog>,
 }
 
 /// This struct owns the manager's live session task. Dropping it does not stop
@@ -1397,6 +1400,9 @@ struct PeerAdmissionState {
 pub(crate) struct PeerAdmission {
     machine_scopes: StdMutex<away::MachineScopes>,
     state: StdMutex<PeerAdmissionState>,
+    /// For hello failure logs: counts ordinary connections that completed
+    /// their hello exchange but have not bound a session driver.
+    settled_hellos_for_logging: std::sync::atomic::AtomicUsize,
     poison_published: std::sync::atomic::AtomicBool,
     /// A blocking worker panicked during publication; its change may be durable.
     /// Keep this admission object fenced until the peer runtime is rebuilt.

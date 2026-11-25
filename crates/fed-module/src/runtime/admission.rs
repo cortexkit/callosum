@@ -247,6 +247,7 @@ impl PeerAdmission {
                 #[cfg(test)]
                 test_force_mint_busy: false,
             }),
+            settled_hellos_for_logging: Default::default(),
             poison_published: std::sync::atomic::AtomicBool::new(false),
             publication_failed: AtomicBool::new(false),
             reconcile_lock: Arc::new(Mutex::new(())),
@@ -1385,15 +1386,19 @@ impl PeerAdmission {
         Some((generation, authority_generation, fence))
     }
 
-    pub(super) fn has_live_session_for_logging(&self) -> bool {
-        // The admission slot sees a newly bound driver before the link is
-        // published. Don't trigger poison recovery just to classify a log.
-        self.state.lock().is_ok_and(|state| {
-            state
-                .session
-                .as_ref()
-                .is_some_and(|session| !session.fence.is_cancelled() && !session.handle.is_closed())
-        })
+    pub(super) fn has_other_connection_for_hello_log(&self) -> bool {
+        // This is only a diagnostic snapshot; do not clear poison or run
+        // admission's poison recovery. Read the count under the same lock so
+        // binding cannot transfer a connection between the two observations.
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.fence.is_cancelled() && !session.handle.is_closed())
+            || self.settled_hellos_for_logging.load(Ordering::Relaxed) != 0
     }
 
     pub(super) fn final_install(

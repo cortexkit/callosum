@@ -267,65 +267,82 @@ async fn failed_outbound_hello_backs_off_before_the_next_dial() {
     std::fs::remove_dir_all(root).ok();
 }
 
+fn hello_logging_fixture(label: &str) -> RelayManagerFixture {
+    let mut fixture = dormant_relay_test_manager(label);
+    let peer_public = fixture.peer_key.public();
+    let peer_name = format!("crossing-hello-{}", peer_public.fingerprint());
+    fixture.manager.runtime.peer = Arc::new(Peer {
+        name: peer_name,
+        ..(*fixture.manager.runtime.peer).clone()
+    });
+    fixture
+        .shared
+        .store
+        .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    fixture
+}
+
+async fn hello_logging_raw_connection(
+    shared: &Shared,
+    remote_key: &Arc<DeviceKeypair>,
+) -> (RawConnection, tokio::io::DuplexStream, NoiseSession) {
+    let peer_public = remote_key.public();
+    let pinned = [shared.keypair.public()];
+    let (mut local, mut remote) = tokio::io::duplex(64 * 1024);
+    let (local_noise, remote_noise) = timeout(Duration::from_secs(30), async {
+        tokio::join!(
+            initiate(&mut local, shared.keypair.clone(), peer_public),
+            respond(&mut remote, remote_key.clone(), &pinned),
+        )
+    })
+    .await
+    .expect("Noise must finish before testing hello");
+    let raw = RawConnection {
+        stream: Box::new(local),
+        noise: local_noise.unwrap(),
+        local_attempt_id: None,
+        source: CandidateSource::StaticProfile,
+        carrier: CarrierKind::Tcp,
+        remote_endpoint: RemoteEndpoint::Unknown,
+    };
+    (raw, remote, remote_noise.unwrap())
+}
+
+async fn failed_hello_log(
+    manager: &ConnectionManager,
+    raw: RawConnection,
+) -> crate::rdv_control::test_log::TestLogRecord {
+    let mark = crate::rdv_control::install_test_logger();
+    assert!(
+        timeout(Duration::from_secs(30), manager.prepare_session(raw))
+            .await
+            .expect("hello must return after a failure")
+            .is_none()
+    );
+    let records: Vec<_> = crate::rdv_control::test_records_since(mark)
+        .into_iter()
+        .filter(|record| record.message.contains(&manager.peer().name))
+        .collect();
+    let [record]: [_; 1] = records.try_into().expect("one hello failure log");
+    assert_eq!(record.target, "runtime");
+    record
+}
+
 #[tokio::test]
 async fn hello_failure_logging_distinguishes_crossing_connections() {
     let RelayManagerFixture {
         root,
         shared,
-        mut manager,
+        manager,
         peer_key,
         accepted_tx: _accepted_tx,
         control_tx: _control_tx,
-    } = dormant_relay_test_manager("crossing-hello-log");
-    let peer_public = peer_key.public();
-    let peer_name = format!("crossing-hello-{}", peer_public.fingerprint());
-    manager.runtime.peer = Arc::new(Peer {
-        name: peer_name.clone(),
-        ..(*manager.runtime.peer).clone()
-    });
-    shared
-        .store
-        .roster_commit(peer_public, RosterEntry::local(LocalTrust::Verified, 1))
-        .unwrap();
-
-    let pinned = [shared.keypair.public()];
+    } = hello_logging_fixture("crossing-hello-log");
+    let peer_name = &manager.peer().name;
     let remote_key = Arc::new(peer_key);
-    let raw_connection = || async {
-        let (mut local, mut remote) = tokio::io::duplex(64 * 1024);
-        let (local_noise, remote_noise) = timeout(Duration::from_secs(30), async {
-            tokio::join!(
-                initiate(&mut local, shared.keypair.clone(), peer_public),
-                respond(&mut remote, remote_key.clone(), &pinned),
-            )
-        })
-        .await
-        .expect("Noise must finish before testing hello");
-        let raw = RawConnection {
-            stream: Box::new(local),
-            noise: local_noise.unwrap(),
-            local_attempt_id: None,
-            source: CandidateSource::StaticProfile,
-            carrier: CarrierKind::Tcp,
-            remote_endpoint: RemoteEndpoint::Unknown,
-        };
-        (raw, remote, remote_noise.unwrap())
-    };
-    let failed_hello_log = async |raw| {
-        let mark = crate::rdv_control::install_test_logger();
-        assert!(
-            timeout(Duration::from_secs(30), manager.prepare_session(raw))
-                .await
-                .expect("hello must return after a failure")
-                .is_none()
-        );
-        let records: Vec<_> = crate::rdv_control::test_records_since(mark)
-            .into_iter()
-            .filter(|record| record.message.contains(&peer_name))
-            .collect();
-        let [record]: [_; 1] = records.try_into().expect("one hello failure log");
-        assert_eq!(record.target, "runtime");
-        record
-    };
+    let raw_connection = || hello_logging_raw_connection(&shared, &remote_key);
+    let failed_hello_log = |raw| failed_hello_log(&manager, raw);
 
     let (raw, remote, _) = raw_connection().await;
     drop(remote);
@@ -359,6 +376,7 @@ async fn hello_failure_logging_distinguishes_crossing_connections() {
         .admission
         .bind_session(handle, &prepared.negotiated, false)
         .expect("bind the incumbent for the same peer");
+    drop(prepared.settled_hello_log);
 
     let (raw, remote, _) = raw_connection().await;
     drop(remote);
@@ -393,6 +411,71 @@ async fn hello_failure_logging_distinguishes_crossing_connections() {
         "hello with {peer_name} failed: transport during hello:"
     )));
 
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn hello_failure_logging_recognizes_a_settled_uninstalled_connection() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = hello_logging_fixture("settled-uninstalled-hello-log");
+    let peer_name = &manager.peer().name;
+    let (winner, remote_task) = timeout(
+        Duration::from_secs(30),
+        relay_target_raw_connection(&manager, peer_key.clone()),
+    )
+    .await
+    .expect("Noise must finish on the winning connection");
+    let mark = crate::rdv_control::install_test_logger();
+    let winner = timeout(Duration::from_secs(30), manager.prepare_session(winner))
+        .await
+        .expect("the winner's preparation must return")
+        .expect("the winner's hello must settle");
+    assert!(crate::rdv_control::test_records_since(mark)
+        .into_iter()
+        .any(|record| {
+            record.target == "runtime"
+                && record.level == tracing::Level::INFO
+                && record
+                    .message
+                    .starts_with(&format!("hello with {peer_name} "))
+                && record.message.contains("settled features")
+        }));
+    assert!(manager
+        .runtime
+        .admission
+        .state
+        .lock()
+        .unwrap()
+        .session
+        .is_none());
+
+    let remote_key = Arc::new(peer_key);
+    let (loser, loser_remote, _) = hello_logging_raw_connection(&shared, &remote_key).await;
+    drop(loser_remote);
+    let crossing = failed_hello_log(&manager, loser).await;
+    assert_eq!(crossing.level, tracing::Level::INFO, "{}", crossing.message);
+    assert_eq!(
+        crossing.message,
+        format!("crossing connection with {peer_name} closed during hello; another connection is in use")
+    );
+
+    drop(winner);
+    let (raw, remote, _) = hello_logging_raw_connection(&shared, &remote_key).await;
+    drop(remote);
+    let lone = failed_hello_log(&manager, raw).await;
+    assert_eq!(lone.level, tracing::Level::WARN);
+    assert!(lone.message.starts_with(&format!(
+        "hello with {peer_name} failed: transport during hello:"
+    )));
+
+    remote_task.abort();
     shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
 }
