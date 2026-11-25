@@ -1525,25 +1525,19 @@ impl DeviceLeg {
 }
 
 #[tokio::test]
-async fn remote_pair_live_and_status_grants_follow_the_machine_id_switch() {
+async fn remote_pair_live_and_status_grants_include_stored_machine_id() {
     const ID: &str = "0123456789abcdef0123456789abcdef";
     const ID_BYTES: fed_core::cpair::MachineId = [
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
         0xef,
     ];
-    for (class, apps, phones, recorded, expected) in [
-        (Class::App, true, false, Some(ID), Some(ID_BYTES)),
-        (Class::Phone, true, false, Some(ID), None),
-        (Class::App, true, true, Some(ID), Some(ID_BYTES)),
-        (Class::Phone, true, true, Some(ID), Some(ID_BYTES)),
-        (Class::App, true, false, None, None),
+    for (class, recorded, expected) in [
+        (Class::Phone, Some(ID), Some(ID_BYTES)),
+        (Class::App, Some(ID), Some(ID_BYTES)),
+        (Class::Phone, None, None),
+        (Class::App, None, None),
     ] {
         let mut rig = Rig::new();
-        let hub = Arc::get_mut(&mut rig.hub).unwrap();
-        assert!(hub.send_grant_machine_id_to_apps);
-        assert!(!hub.send_grant_machine_id_to_phones);
-        hub.send_grant_machine_id_to_apps = apps;
-        hub.send_grant_machine_id_to_phones = phones;
         if class == Class::App {
             rig.class = class;
             rig.db().execute("UPDATE rdv_registry_platform SET platform='linux', registry_name='An app' WHERE peer_pubkey_hex=?1", [rig.device.public().to_hex()]).unwrap();
@@ -1586,7 +1580,7 @@ async fn remote_pair_live_and_status_grants_follow_the_machine_id_switch() {
             assert_eq!(
                 device.next().await,
                 grant,
-                "ceremony: class={class:?} apps={apps} phones={phones} {recorded:?}"
+                "ceremony: class={class:?} {recorded:?}"
             );
 
             let mut status = rig.direct_leg(wire::Purpose::Status).await;
@@ -1594,7 +1588,7 @@ async fn remote_pair_live_and_status_grants_follow_the_machine_id_switch() {
             assert_eq!(
                 status.next().await,
                 grant,
-                "status: class={class:?} apps={apps} phones={phones} {recorded:?}"
+                "status: class={class:?} {recorded:?}"
             );
         })
         .await
