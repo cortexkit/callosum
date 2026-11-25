@@ -233,6 +233,157 @@ fn watch_request() -> Value {
     json!({"method": PAIRED_DEVICES_WATCH_OPERATION, "params": {}})
 }
 
+fn contract_reply() -> Value {
+    json!({
+        "self": {"static_public_key_hex": "ab".repeat(32)},
+        "devices": [{
+            "fingerprint": "cd".repeat(16),
+            "class": "computer",
+            "pairing_id": "incarnation:1",
+            "shares": [{"share": "vault", "enabled": false}]
+        }],
+        "tombstones": [{"fingerprint": "ef".repeat(16), "removal_id": "1:permanent:2"}],
+    })
+}
+
+#[test]
+fn valid_replies_pass_for_both_callers() {
+    let mut reply = contract_reply();
+    let mut other = reply["devices"][0].clone();
+    other["fingerprint"] = json!("12".repeat(16));
+    other["pairing_id"] = json!(" ");
+    reply["devices"][0]["pairing_id"] = json!("~".repeat(128));
+    reply["devices"].as_array_mut().unwrap().push(other);
+    assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
+
+    for device in reply["devices"].as_array_mut().unwrap() {
+        let device = device.as_object_mut().unwrap();
+        device.remove("pairing_id");
+        device.remove("shares");
+    }
+    assert_eq!(validate_reply(&reply, "ckbus"), Ok(()));
+}
+
+#[test]
+fn malformed_reply_fields_are_rejected() {
+    for (path, field, reason) in [
+        ("/self", Value::Null, "self_key_shape"),
+        ("/self/static_public_key_hex", json!(1), "self_key_shape"),
+        ("/devices", Value::Null, "devices_shape"),
+        ("/devices/0", Value::Null, "device_shape"),
+        ("/devices/0/class", json!(true), "device_class"),
+        ("/devices/0/class", json!("tablet"), "device_class"),
+        ("/devices/0/fingerprint", Value::Null, "device_fingerprint"),
+        ("/devices/0/shares", json!({}), "shares_shape"),
+        ("/devices/0/shares/0/share", json!(2), "share_name"),
+        (
+            "/devices/0/shares/0/enabled",
+            json!("false"),
+            "share_enabled",
+        ),
+        ("/tombstones", json!({}), "tombstones_shape"),
+        (
+            "/tombstones/0/fingerprint",
+            Value::Null,
+            "tombstone_fingerprint",
+        ),
+        ("/tombstones/0/removal_id", json!(3), "tombstone_removal_id"),
+    ] {
+        let mut reply = contract_reply();
+        *reply.pointer_mut(path).unwrap() = field;
+        assert_eq!(validate_reply(&reply, "claustrum"), Err(reason), "{path}");
+    }
+}
+
+#[test]
+fn malformed_hex_fields_are_rejected() {
+    for (path, len, reason) in [
+        ("/self/static_public_key_hex", 64, "self_key_hex"),
+        ("/devices/0/fingerprint", 32, "device_fingerprint"),
+        ("/tombstones/0/fingerprint", 32, "tombstone_fingerprint"),
+    ] {
+        for value in ["a".repeat(len - 1), "A".repeat(len), "g".repeat(len)] {
+            let mut reply = contract_reply();
+            *reply.pointer_mut(path).unwrap() = json!(value);
+            assert_eq!(validate_reply(&reply, "claustrum"), Err(reason), "{path}");
+        }
+    }
+}
+
+#[test]
+fn pairing_ids_must_be_present_nonempty_printable_ascii_and_at_most_128_bytes() {
+    let mut reply = contract_reply();
+    reply["devices"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("pairing_id");
+    assert_eq!(
+        validate_reply(&reply, "claustrum"),
+        Err("device_pairing_id")
+    );
+    for id in ["".to_owned(), "x".repeat(129), "x\ny".into(), "é".into()] {
+        reply["devices"][0]["pairing_id"] = json!(id);
+        assert_eq!(
+            validate_reply(&reply, "claustrum"),
+            Err("device_pairing_id")
+        );
+    }
+}
+
+#[test]
+fn share_names_and_removal_ids_must_not_be_empty() {
+    for (path, reason) in [
+        ("/devices/0/shares/0/share", "share_name"),
+        ("/tombstones/0/removal_id", "tombstone_removal_id"),
+    ] {
+        let mut reply = contract_reply();
+        *reply.pointer_mut(path).unwrap() = json!("");
+        assert_eq!(validate_reply(&reply, "claustrum"), Err(reason), "{path}");
+    }
+}
+
+#[test]
+fn fingerprints_and_share_names_must_be_unique_in_their_lists() {
+    for (path, field, new_value, reason) in [
+        (
+            "/devices",
+            "pairing_id",
+            json!("different"),
+            "duplicate_device",
+        ),
+        (
+            "/devices/0/shares",
+            "enabled",
+            json!(true),
+            "duplicate_share",
+        ),
+        (
+            "/tombstones",
+            "removal_id",
+            json!("different"),
+            "duplicate_tombstone",
+        ),
+    ] {
+        let mut reply = contract_reply();
+        let list = reply.pointer_mut(path).unwrap().as_array_mut().unwrap();
+        let mut duplicate = list[0].clone();
+        duplicate[field] = new_value;
+        list.push(duplicate);
+        assert_eq!(validate_reply(&reply, "claustrum"), Err(reason), "{path}");
+    }
+}
+
+#[test]
+fn ckbus_rejects_either_vault_only_field_even_when_null() {
+    for (omitted, present) in [("pairing_id", "shares"), ("shares", "pairing_id")] {
+        let mut reply = contract_reply();
+        let device = reply["devices"][0].as_object_mut().unwrap();
+        device.remove(omitted);
+        device.insert(present.into(), Value::Null);
+        assert_eq!(validate_reply(&reply, "ckbus"), Err("ckbus_device_shape"));
+    }
+}
+
 fn vault_registry(fixture: &Fixture) -> crate::runtime::SharingRegistry {
     use crate::sharing::{tests::entry, Declarations};
     let sharing = crate::runtime::SharingRegistry::default();
@@ -1436,6 +1587,26 @@ fn assert_not_ready(outcome: HandlerOutcome) {
         HandlerOutcome::Error { code, .. } => assert_eq!(code, "fed_not_ready"),
         other => panic!("expected fed_not_ready, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn malformed_pairing_id_refuses_read_and_watch_without_a_snapshot() {
+    let fixture = Fixture::with_incarnation(Some("not\nprintable"));
+    fixture.pair(key(1), Some(DeviceClass::Computer));
+    let runtime = fixture.runtime();
+    let read = handle_value(
+        Some(&runtime),
+        Some(&fixture.keypair),
+        Some(&caller()),
+        &request(),
+    )
+    .await;
+    let watch = watch_once(&fixture, Some(&runtime), Some(&caller()), &watch_request()).await;
+    assert!(matches!(
+        read,
+        HandlerOutcome::Error { code, .. } if code == "fed_not_ready"
+    ));
+    assert_eq!(watch["code"], "fed_not_ready");
 }
 
 #[tokio::test]
