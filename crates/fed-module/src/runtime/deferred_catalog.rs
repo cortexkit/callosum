@@ -8,9 +8,30 @@ use cortexkit_role_tool_provider::{
     errors, ops, PROVIDES, REQUIRED_OPS,
 };
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use subc_protocol::ErrorBody;
 
 const CAPABILITY: &str = "callosum:federation.deferred_call/v1";
+
+#[derive(Default)]
+struct FilteredCatalogMetrics {
+    requests: AtomicU64,
+    last_unix_ms: AtomicU64,
+}
+
+static FILTERED_CATALOG_METRICS: FilteredCatalogMetrics = FilteredCatalogMetrics {
+    requests: AtomicU64::new(0),
+    last_unix_ms: AtomicU64::new(0),
+};
+
+pub(super) fn filtered_catalog_metrics() -> (u64, u64) {
+    (
+        FILTERED_CATALOG_METRICS.requests.load(Ordering::Relaxed),
+        FILTERED_CATALOG_METRICS
+            .last_unix_ms
+            .load(Ordering::Relaxed),
+    )
+}
 
 pub(super) enum Request {
     Answer(Value),
@@ -131,6 +152,25 @@ fn catalog(arguments: Value) -> Result<Value, ErrorBody> {
 }
 
 pub(super) fn request(value: Value) -> Result<Request, ErrorBody> {
+    request_with_metrics(value, &FILTERED_CATALOG_METRICS)
+}
+
+fn request_with_metrics(
+    value: Value,
+    metrics: &FilteredCatalogMetrics,
+) -> Result<Request, ErrorBody> {
+    if value.get("name").and_then(Value::as_str) == Some(ops::TOOL_CATALOG)
+        && value
+            .get("arguments")
+            .and_then(|arguments| arguments.get("params"))
+            .and_then(Value::as_object)
+            .is_some_and(|params| params.contains_key("capabilities"))
+    {
+        metrics.requests.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .last_unix_ms
+            .store(super::unix_now_ms(), Ordering::Relaxed);
+    }
     for field in ["call_key", "schema_pin"] {
         if value
             .get(field)
@@ -271,6 +311,61 @@ mod tests {
                 full
             );
         }
+    }
+
+    #[test]
+    fn filtered_catalog_requests_are_counted_without_changing_unfiltered_metrics() {
+        let metrics = FilteredCatalogMetrics::default();
+        assert_eq!(metrics.requests.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.last_unix_ms.load(Ordering::Relaxed), 0);
+
+        let before = super::super::unix_now_ms();
+        for (index, capabilities) in [json!(null), json!(false), json!([])]
+            .into_iter()
+            .enumerate()
+        {
+            request_with_metrics(
+                json!({"name":ops::TOOL_CATALOG,"arguments":{"params":{"capabilities":capabilities}}}),
+                &metrics,
+            )
+            .unwrap();
+            assert_eq!(metrics.requests.load(Ordering::Relaxed), index as u64 + 1);
+        }
+        let last = metrics.last_unix_ms.load(Ordering::Relaxed);
+        assert!(last >= before && last <= super::super::unix_now_ms());
+
+        metrics.last_unix_ms.store(1, Ordering::Relaxed);
+        request_with_metrics(
+            json!({"name":ops::TOOL_CATALOG,"arguments":{"params":{}}}),
+            &metrics,
+        )
+        .unwrap();
+        assert_eq!(metrics.requests.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.last_unix_ms.load(Ordering::Relaxed), 1);
+
+        assert!(request_with_metrics(
+            json!({"name":ops::TOOL_CATALOG,"call_key":42,"arguments":{"params":{"capabilities":{}}}}),
+            &metrics,
+        )
+        .is_err());
+        assert_eq!(metrics.requests.load(Ordering::Relaxed), 4);
+        assert!(metrics.last_unix_ms.load(Ordering::Relaxed) >= before);
+    }
+
+    #[test]
+    fn filtered_catalog_request_is_reported_in_health() {
+        let health = super::super::HealthState::default();
+        let before_count = health.snapshot()["filtered_catalog_requests"]
+            .as_u64()
+            .unwrap();
+        let before_time = super::super::unix_now_ms();
+        answer(ops::TOOL_CATALOG, json!({"params":{"capabilities":null}}));
+        let snapshot = health.snapshot();
+        assert!(snapshot["filtered_catalog_requests"].as_u64().unwrap() > before_count);
+        let last = snapshot["last_filtered_catalog_request_unix_ms"]
+            .as_u64()
+            .unwrap();
+        assert!(last >= before_time && last <= super::super::unix_now_ms());
     }
 
     #[test]

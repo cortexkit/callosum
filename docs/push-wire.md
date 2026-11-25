@@ -1579,6 +1579,15 @@ and the client may subscribe again. Startup returns `fed_not_ready`, as for
 `devices_read`. The first-notice and refusal bytes are pinned in
 `test-vectors/computer-pairing-ops-v1/`.
 
+### Retired catalog filter in `health.check`
+
+`filtered_catalog_requests` counts local `tool.catalog` requests whose `params`
+contain a `capabilities` member, regardless of its value. The member is ignored
+and the full catalog is served. `last_filtered_catalog_request_unix_ms` is the
+Unix millisecond time of the latest such request, or null if none was received.
+Both metrics reset when callosum restarts. They are visible in
+`ck health callosum --verbose`.
+
 ### Profile health in `health.check`
 
 The `ck` terminal also reads the `profile` object of callosum's `health.check`

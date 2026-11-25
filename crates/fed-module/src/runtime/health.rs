@@ -1058,6 +1058,8 @@ impl HealthState {
             .clone();
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
+        let (filtered_catalog_requests, last_filtered_catalog_request_unix_ms) =
+            super::deferred_catalog::filtered_catalog_metrics();
         // `ledgered_in_flight` is the Busy gauge the manifest declares. The
         // daemon reads each declared gauge as an unsigned integer at the top
         // level of this object and waits for it to read 0 before it ends a
@@ -1076,6 +1078,8 @@ impl HealthState {
             "wan_reachability": wan_reachability,
             "last_successful_poll_ms": last_successful_poll_ms,
             "unverified_offers_dropped": unverified_offers_dropped,
+            "filtered_catalog_requests": filtered_catalog_requests,
+            "last_filtered_catalog_request_unix_ms": (last_filtered_catalog_request_unix_ms != 0).then_some(last_filtered_catalog_request_unix_ms),
             "identity": self.identity_alerts_snapshot(),
         })
     }
