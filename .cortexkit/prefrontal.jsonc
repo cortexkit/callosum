@@ -1,0 +1,17 @@
+{
+  "board": {
+    "enabled": true
+  },
+  // Masons may run compile checks and ordinary tests on the Linux build server
+  // (`runon: "linux"`) instead of the development computer. Keep these local:
+  // - `cargo build`: a remote build leaves no binary in the local checkout, so a
+  //   mason that then launched one would run a stale target/.
+  // - The daemon-rig e2e tests (`#[ignore]`, run with `--ignored`): they need
+  //   ck-subc built from ../subconscious locally. Run them through
+  //   `scripts/local-gates.sh --e2e`.
+  // - The final full gate before landing: macOS-only code (ifconfig, if_flags,
+  //   wan mapping) is skipped by a Linux run.
+  "remote_exec": {
+    "enabled": true
+  }
+}
