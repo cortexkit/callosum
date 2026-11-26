@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
 # Nothing under .cortexkit/ may be tracked except the allowed folders and files.
 #
-# The fleet layout keeps internal material (design notes, investigations, tool state)
-# under .cortexkit/, ignored by git, and tracks only release-notes/, skills/, rules/ and
-# WORKER.md there. With the .gitignore block in place, the only way to track anything
-# else is to force-add an ignored path, so the check is that `git ls-files -ci` lists no
-# tracked file that the ignore rules would exclude.
+# The .cortexkit/ layout tracks only release-notes/, skills/, rules/, WORKER.md and
+# top-level .jsonc project settings under .cortexkit/. Check every tracked path,
+# including files that an accidental ignore exception might make visible.
 #
-# That check passes vacuously if the ignore block is missing, because then nothing is
-# ignored. So it first confirms the block works: an internal path must be ignored and
-# an allowed one must not be. If either control fails, the checker reports itself
-# BLIND and exits 2 rather than passing.
+# First confirm that an internal path is ignored and an allowed one is not.
+# If either control or the tracked-file listing fails, report BLIND and exit 2.
 #
-# Exit 0 clean, 1 a disallowed file is tracked, 2 the ignore rules don't work.
+# Exit 0 clean, 1 a disallowed file is tracked, 2 the check is blind.
 
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
@@ -26,15 +22,33 @@ if git check-ignore -q --no-index .cortexkit/release-notes/control.md; then
   exit 2
 fi
 
-# Quote the listing when printing it: unquoted, a tracked name with a space
-# would print as two paths and a name with '*' would expand to other files.
-if ! tracked="$(git ls-files -ci --exclude-standard -- .cortexkit)"; then
+# A temporary file preserves NUL delimiters and the exit status of git ls-files.
+if ! tracked="$(mktemp)"; then
+  echo "BLIND: cannot create tracked-file listing" >&2
+  exit 2
+fi
+trap 'rm -f "$tracked"' EXIT
+if ! git ls-files -z -- .cortexkit > "$tracked"; then
   echo "BLIND: git ls-files failed; tracked files under .cortexkit/ are unknown" >&2
   exit 2
 fi
-if [ -n "$tracked" ]; then
-  echo "tracked files under .cortexkit/ that the layout keeps out of git:" >&2
-  printf '%s\n' "$tracked" | sed 's/^/  /' >&2
+invalid=0
+while IFS= read -r -d '' path; do
+  case "$path" in
+    .cortexkit/release-notes/*|.cortexkit/skills/*|.cortexkit/rules/*|.cortexkit/WORKER.md)
+      continue ;;
+    .cortexkit/*/*)
+      ;;
+    .cortexkit/*.jsonc)
+      continue ;;
+  esac
+  if [ "$invalid" -eq 0 ]; then
+    echo "tracked files under .cortexkit/ that the layout keeps out of git:" >&2
+  fi
+  printf '  %q\n' "$path" >&2
+  invalid=1
+done < "$tracked"
+if [ "$invalid" -ne 0 ]; then
   echo "move them to .cortexkit/internal-docs/ (or remove them) and 'git rm --cached' them" >&2
   exit 1
 fi
