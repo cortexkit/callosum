@@ -174,10 +174,59 @@ jobs:
       - name: Two-daemon e2e (loopback)
         run: 'cargo test --locked -p fed-module --test it -- --ignored --nocapture two_daemon_e2e::'
 
-  windows-test:
-    name: Test (windows)
-    runs-on: windows-2025
+  arm64-test:
+    name: Test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable-${{ matrix.rust_target }}
+
+      - name: Require a native runner and toolchain
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          rust_host=$(rustc -vV | awk '/^host: / { print $2 }')
+          if [[ "$RUNNER_ARCH" != ARM64 || "$rust_host" != "$RUST_TARGET" ]]; then
+            echo "::error::expected a native $RUST_TARGET runner and toolchain, got $RUNNER_ARCH and $rust_host"
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked --workspace --all-targets
+
+  windows-test:
+    name: Test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-latest
+            arch: X64
+            rust_target: x86_64-pc-windows-msvc
+          - target: windows-arm64
+            runner: windows-11-arm
+            arch: ARM64
+            rust_target: aarch64-pc-windows-msvc
     defaults:
       run:
         shell: bash
@@ -207,8 +256,19 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: stable-${{ matrix.rust_target }}
           components: clippy
+
+      - name: Require a native runner and toolchain
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          rust_host=$(rustc -vV | awk '/^host: / { sub(/\r$/, "", $2); print $2 }')
+          if [[ "$RUNNER_ARCH" != "$EXPECTED_ARCH" || "$rust_host" != "$RUST_TARGET" ]]; then
+            echo "::error::expected a native $RUST_TARGET runner and toolchain, got $RUNNER_ARCH and $rust_host"
+            exit 1
+          fi
 
       - name: Record Rust compiler version
         id: rustc-version
@@ -222,10 +282,10 @@ jobs:
             ~/.cargo/registry/src
             ~/.cargo/registry/index
             subc-federation/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
-            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -238,7 +298,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: windows-test-logs
+          name: ${{ matrix.target }}-test-logs
           path: ${{ runner.temp }}/*.json
           if-no-files-found: ignore
 

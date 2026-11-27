@@ -38,6 +38,7 @@ spec.loader.exec_module(workflow_gates)
 parse = workflow_gates.parse_workflow_text
 
 DEFAULT_BRANCH = "master"
+PUBLISH_TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
 # Anything that differs between a train push and a master push, or between
 # events. `github.ref` also covers `github.ref_name` and `github.ref_type`.
 PATH_DEPENDENT = re.compile(
@@ -65,6 +66,7 @@ def check(path, doc):
     on = workflow_gates.on_section(doc) or {}
     push = on.get("push") if isinstance(on, dict) else None
     branches = (push or {}).get("branches") if isinstance(push, dict) else None
+    tag_push_only = isinstance(push, dict) and set(push) == {"tags"} and workflow_gates.as_list(push["tags"])
     if branches is not None:
         if "train/**" not in branches:
             failures.append(f"{path}: push trigger {branches} lacks 'train/**' -- a train push would produce no check")
@@ -107,6 +109,10 @@ def check(path, doc):
             if cond is None:
                 continue
             text = str(cond)
+            if tag_push_only and job_name == "publish" and where == "job" and text.strip() == PUBLISH_TAG_CONDITION:
+                # Only tag pushes may publish a release. A rehearsal must not
+                # start the write-enabled job, and neither event is a train push.
+                continue
             if PATH_DEPENDENT.search(text):
                 failures.append(f"{path}: job {job_name} {where} is path-dependent: {text.strip()!r}")
 
@@ -220,8 +226,27 @@ jobs:
 PLANTED["job nightly job is path-dependent"] = SCHEDULE_ONLY.replace(
     "  nightly:\n", "  nightly:\n    if: github.ref == 'refs/heads/master'\n"
 )
+RELEASE_PUBLISH_JOB = f"""
+  publish:
+    if: {PUBLISH_TAG_CONDITION}
+    timeout-minutes: 15
+    steps:
+      - run: echo publish
+""".lstrip("\n")
+TAG_RELEASE = """
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+jobs:
+""" + RELEASE_PUBLISH_JOB
+PLANTED["job publish job is path-dependent"] = CLEAN + RELEASE_PUBLISH_JOB
+PLANTED[f"job test job is path-dependent: {PUBLISH_TAG_CONDITION!r}"] = CLEAN.replace(
+    "  test:\n", f"  test:\n    if: {PUBLISH_TAG_CONDITION}\n"
+)
 blind = []
-for name, clean in (("planted:clean", CLEAN), ("planted:windows", CLEAN_WINDOWS), ("planted:schedule-only", SCHEDULE_ONLY)):
+for name, clean in (("planted:clean", CLEAN), ("planted:windows", CLEAN_WINDOWS),
+                    ("planted:schedule-only", SCHEDULE_ONLY), ("planted:tag-release", TAG_RELEASE)):
     clean_failures, _ = check(name, parse(clean))
     if clean_failures:
         blind.append(f"clean control refused: {clean_failures}")

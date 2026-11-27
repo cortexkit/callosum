@@ -1,0 +1,26 @@
+# Cutting a Callosum release
+
+1. Set `CALLOSUM_REQUIRES_CORE` in the Release workflow to the oldest supported
+   public core daemon version (`MAJOR.MINOR.PATCH`).
+2. Land the release commit on `master` and wait for its push CI to pass the
+   native tests on all five targets, including the Linux x64 two-daemon loopback
+   tests. Tagged builds and manual rehearsals both require these test results
+   for the exact commit before building release assets. A rehearsal uploads
+   workflow artifacts but does not create a GitHub release.
+3. Tag that commit `v<version>`, matching the `fed-module` crate version (for
+   example, `v0.1.0`), and push the tag. If a draft is left after verification
+   fails, investigate the failure before rerunning; do not publish it by hand.
+
+The workflow builds only `ck-callosum` on native runners for macOS ARM64, Linux
+x64 and ARM64, and Windows x64 and ARM64. It checks that
+test features and debug information are absent and that the archived binary
+reports the expected version and commit prefix. The macOS binaries use a
+Developer ID Application signature, hardened runtime and the `ck-callosum`
+identifier. Apple must accept each macOS ZIP for notarization; Gatekeeper can
+look up its ticket online.
+
+Each ZIP contains one executable and has a SHA-256 sidecar. The generated
+`release-manifest.json` records the full commit and minimum core version for
+the installer. All five archives must be present and verified. The workflow
+publishes the draft only after downloading and comparing every
+uploaded asset and rechecking that the tag still points at the built commit.
