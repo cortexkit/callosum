@@ -95,20 +95,27 @@ paths, opt into a native check with `CALLOSUM_LOCAL=1 scripts/quick-check.sh [ba
 or `CALLOSUM_LOCAL=1 scripts/local-gates.sh`. Selected daemon end-to-end suites
 still run through `scripts/e2e-remote.sh`.
 
-## Native Windows CI
+## Native CI on every release target
 
-`ci.yml` runs `Test (windows)` on `windows-2025` for the same triggers as
-`Test (ubuntu)`, including pushes to `train/**` and `master`. It runs
-`cargo clippy --locked --workspace --all-targets -- -D warnings` and
-`cargo test --locked --workspace` using native Windows Rust, not WSL or a
-cross-compiler. Both jobs have a 180-minute timeout and a SHA-pinned Cargo cache
-keyed by runner OS, lockfile and compiler version.
+`ci.yml` tests natively on each of the five release targets, for the same
+triggers as `Test (ubuntu)`, including pushes to `train/**` and `master`:
+`Test (windows-x64)` on `windows-latest`, `Test (windows-arm64)` on
+`windows-11-arm`, `Test (linux-arm64)` on `ubuntu-24.04-arm` and
+`Test (darwin-arm64)` on `macos-latest`. Each job first checks that the runner's
+architecture and Rust host match its target, so nothing is cross-compiled. The
+Windows jobs run `cargo clippy --locked --workspace --all-targets -- -D warnings`
+and `cargo test --locked --workspace` with native Windows Rust, not WSL. Every
+job has a 180-minute timeout, and the Windows Cargo cache is SHA-pinned and keyed
+by runner OS, architecture, lockfile and compiler version. The Release workflow
+builds assets only for a commit whose push CI passed all five (see
+`docs/release.md`).
 
 `scripts/train-push.sh` delegates the landing verdict to `scripts/watch-ci.sh`,
 which checks the whole workflow, so failures on Windows block landing too. Run
 both scripts with `WATCH_CI_WORKFLOW=ci.yml` in this repository; their default is
 `tests.yml`. The train precondition checker enforces the Windows cache rules and
-the shared trigger, condition, concurrency and timeout rules.
+the shared trigger, condition, concurrency and timeout rules. It accepts a
+`github.event_name` condition only on the Release workflow's tag-only publish job.
 
 The normal test command does not run `#[ignore]` daemon end-to-end suites. Those
 need a sibling `ck-subc` build and POSIX process-group teardown. Run them on the
