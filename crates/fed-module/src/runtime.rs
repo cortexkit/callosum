@@ -216,6 +216,7 @@ pub type CatalogWatchValue = Option<Result<Arc<LocalCatalog>, IncompatibleTermin
 /// `AuthorityLocked` and `Failed` are set from a boot snapshot and from a
 /// failed boot read. The org plane is deliberately unwired, so the read finds
 /// no rows and neither fires yet. Production still runs the boot read.
+// org plane deliberately unwired; boot read kept per owner ruling
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthorityBootStatus {
@@ -229,6 +230,7 @@ pub(crate) enum AuthorityBootStatus {
 ///
 /// Only the test accessors report it: the admission path asks `usable`
 /// instead, so a production build constructs none of these variants.
+// org plane deliberately unwired; boot read kept per owner ruling
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthorityAxisStatus {
@@ -253,10 +255,12 @@ struct AuthorityDomainState {
     local_orgs: HashMap<String, RuntimeAuthorityAxis>,
     /// Read only from the boot snapshot, which stays empty while the org plane
     /// is unwired in production.
+    // org plane deliberately unwired; boot read kept per owner ruling
     #[cfg_attr(not(test), allow(dead_code))]
     org_floors: HashMap<String, u64>,
     regressions: HashMap<String, AuthorityRegressionLatch>,
     // Read only from the boot snapshot while the org plane is unwired.
+    // org plane deliberately unwired; boot read kept per owner ruling
     #[cfg_attr(not(test), allow(dead_code))]
     legacy_unattributed_fence: Option<u64>,
 }

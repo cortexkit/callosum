@@ -146,6 +146,7 @@ impl FedStore {
     ///
     /// This is a boot-only aggregate for initializing authority before admission,
     /// not a way to enumerate authority tables.
+    // org plane deliberately unwired; boot read kept per owner ruling
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn authority_boot_snapshot(&self) -> Result<AuthorityBootSnapshot, StoreError> {
         self.store.with_conn(authority_boot_snapshot_conn)
