@@ -936,7 +936,8 @@
         drop(conflict_store);
         std::fs::remove_dir_all(conflict_dir).ok();
     }
-    /// See `F12-RETENTION-ANCHORS` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    /// Members expire from their last verification, suspended rows from their
+    /// fence time. Tombstoned and dissolved rows have no expiry.
     #[cfg(test)]
     #[test]
     fn retention_anchors_hold_for_every_severity() {
@@ -995,7 +996,7 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// F12-CLASS-RETENTION: positive controls prove each reclaimable class is
+    /// Positive controls prove each reclaimable class is
     /// swept; negative controls prove each permanent class remains.
     #[cfg(test)]
     #[test]
@@ -1248,7 +1249,7 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// F12-GC-SAFE: a referenced set remains protected by the foreign key, while
+    /// A referenced set remains protected by the foreign key, while
     /// dropping its last reference collects it in that same write transaction.
     #[cfg(test)]
     #[test]

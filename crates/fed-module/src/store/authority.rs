@@ -28,8 +28,6 @@ impl AuthoritySeverity {
 }
 
 /// Classify one legacy roster row without repairing absent or contradictory facts.
-///
-/// See `F12-LEGACY-CLASSIFIER` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
 pub fn classify_legacy_orggrant(entry: &RosterEntry) -> LegacyOrgGrantClassification {
     let Provenance::OrgGrant(membership) = entry.provenance else {
         return LegacyOrgGrantClassification::LocalTrust;
@@ -146,9 +144,8 @@ pub fn compare_authority_version(
 impl FedStore {
     /// Loads the bounded durable input for runtime authority reconstruction.
     ///
-    /// This is intentionally a boot-only aggregate rather than a general table
-    /// enumeration surface (`F12-BOOT-BEFORE-ADMIT`).
-    // org plane deliberately unwired; boot read kept per owner ruling
+    /// This is a boot-only aggregate for initializing authority before admission,
+    /// not a way to enumerate authority tables.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn authority_boot_snapshot(&self) -> Result<AuthorityBootSnapshot, StoreError> {
         self.store.with_conn(authority_boot_snapshot_conn)
@@ -1941,8 +1938,7 @@ where
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let value = f(&transaction)?;
-        // F12-CLASS-BUDGET checks the transaction's uncommitted authority pages
-        // before commit, so an over-limit candidate rolls back when it is dropped.
+        // Check the uncommitted authority pages so an over-limit write rolls back.
         enforce_authority_bounds(store, &transaction)?;
         transaction.commit()?;
         #[cfg(test)]
@@ -1980,8 +1976,8 @@ fn authority_retention_sweep_tx(
         )?;
         let rows = statement
             .query_map([], |row| {
-                // F12-CLASS-RETENTION requires severity to determine disposition
-                // before the deadline is read; NULL is not a permanent marker.
+                // Use severity to decide whether the row expires before reading
+                // its deadline. A NULL deadline alone does not make it permanent.
                 let severity = AuthoritySeverity::from_sql(&row.get::<_, String>(2)?)?;
                 let last_verified_ms = row.get::<_, Option<i64>>(3)?;
                 let fenced_at_ms = row.get::<_, Option<i64>>(4)?;

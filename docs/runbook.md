@@ -1,9 +1,6 @@
-# Federation runbook — phase 1
+# Federation runbook
 
-How to stand up, verify, and tear down a two-machine federation between two
-subc daemons. Everything here was executed against the reference rig
-(laptop ↔ cloud test server, ~50 ms RTT) — commands are copy-adjusted, not
-theoretical.
+How to set up, verify, and tear down federation between two subc daemons.
 
 ## 1. Binaries
 
@@ -20,10 +17,7 @@ cargo build --release -p fed-module --bin ck-callosum   # both machines
 One binary, two roles by argv: subc supervises it with `--subc` (serve mode);
 any other invocation is the operator CLI. It lives in the fleet bin dir
 (`~/.local/share/cortexkit/bin/ck-callosum`), which is where both the `ck`
-umbrella dispatch discovers it and subc.jsonc's program path points. The Cargo
-bin is "ck-callosum" and the e2e/WAN harnesses locate it via
-CARGO_BIN_EXE_ck-callosum, so the bin name is load-bearing: renaming it breaks
-those harnesses at compile time, which is the intent.
+umbrella dispatch discovers it and subc.jsonc's program path points.
 
 On macOS, deploy with `scripts/deploy-local.sh`, never by hand. It places a
 copy (not a symlink to `target/`), signed with hardened runtime and no
@@ -37,8 +31,8 @@ This is the macOS deploy path; on Linux and Windows there is no deploy script
 yet.
 
 The operator CLI is reached as `ck callosum <cmd>` (the umbrella `ck` transparently
-execs `ck-callosum <cmd>`) or as `ck-callosum <cmd>` directly. This runbook uses the
-`ck callosum` form; before the umbrella `ck` ships, run `ck-callosum <cmd>` directly.
+execs `ck-callosum <cmd>`) or as `ck-callosum <cmd>` directly. If `ck` is not installed,
+use `ck-callosum <cmd>` directly.
 
 `ck callosum --help` (also `-h` or `help`) lists the commands.
 `ck callosum --version` (also `-V`) prints one line,
@@ -47,9 +41,7 @@ it opens no store, reads no config and touches no network or daemon, so it is
 the way to confirm which build a copied binary is.
 
 The subc wire crates and the commons crates (`cortexkit-store`,
-`cortexkit-store-types`, `cortexkit-log`) come from crates.io. Only the
-end-to-end rigs need a sibling checkout: they build `ck-subc` from
-`../subconscious`. Keep that layout when building on a fresh box.
+`cortexkit-store-types`, `cortexkit-log`) come from crates.io.
 
 ## 2. Device identities
 
@@ -255,9 +247,8 @@ ck callosum verify-code /etc/fed/serving-profile.json --peer laptop
 ck callosum verify-code ~/.config/fed/origin-profile.json --peer box
 ```
 
-A swapped-key simulation is the MITM drill: if either profile pins the wrong
-public key, the codes differ. Do not confirm or expose anything until the
-operators resolve the mismatch.
+If either profile pins the wrong public key, the codes differ. Do not confirm
+or expose anything until the operators resolve the mismatch.
 
 4. After the humans compare matching codes, open a pairing ceremony on each
    machine before confirming. Every confirmation is bound to the enrollment ID
@@ -435,11 +426,11 @@ including new watch operations; `needs_review` stays false. Other modules' switc
 still hold added operations for review. The vault's separate
 `ck auth federation sharing off` opt-out remains enforced by the vault itself.
 
-To enable a named sharing switch for a paired computer, use its full 32-hex
-fingerprint from `ck callosum devices`:
+To enable a named sharing switch for a paired computer, replace the example
+fingerprint below with its full 32-hex fingerprint from `ck callosum devices`:
 
 ```sh
-ck callosum share a6d3b4e2c34fa09b348aa2381dc06e73 claustrum/vault on
+ck callosum share 0123456789abcdef0123456789abcdef claustrum/vault on
 ```
 
 Use `off` to disable the switch. A unique paired device name, such as
@@ -610,7 +601,7 @@ Both machines run the fed-module supervised, with managed storage and the
       "program": "~/.local/share/cortexkit/bin/ck-callosum",  // fleet bin dir: same binary `ck callosum` discovers
       "env": { "FED_PROFILE": "/path/to/profile.json" },
       "reserved": true,
-      "reserved_prefixes": ["fed:"]            // P2: nobody else may register fed:* ids
+      "reserved_prefixes": ["fed:"]            // nobody else may register fed:* ids
     }
     // serving side also lists the modules it exposes (e.g. "stub", "aft")
   }
@@ -621,11 +612,10 @@ Open the fed port on the serving side (`ufw allow 7841/tcp`). The listener
 is the only non-loopback socket in the deployment; the origin side needs no
 inbound rule at all.
 
-## 4b. Starting a rig daemon (full env block)
+### Start an isolated test daemon
 
-A rig daemon must be fully isolated from any production daemon on the same
-machine — same-port collision is the failure you hit otherwise (the prod
-daemon typically owns 8757). Set ALL of these, every time:
+Give a test daemon separate configuration, runtime and data directories and
+a separate listening port so it cannot conflict with an existing installation:
 
 ```sh
 XDG_CONFIG_HOME=/path/to/rig/config \      # holds cortexkit/subc.jsonc
@@ -637,21 +627,12 @@ subc-core
 
 `SUBC_PORT=0` picks an ephemeral port and writes it into the connection
 file, which is how consumers find the daemon — nothing needs the number in
-advance. Pin a port only when something outside the rig must reconnect
+advance. Pin a port only when a client outside the test setup must reconnect
 across daemon restarts.
 
-Fleet rule: a process named `ck-<name>` must be a production binary from
-`~/.local/share/cortexkit/bin/` or `~/.local/share/cortexkit/staging/`, so that
-Activity Monitor, `ps` and the health sentinel never show a test daemon as a
-production one. macOS lists a process by its executable's file name. So the
-automated rigs run every binary they
-spawn or name as a module `program` under a `ckdev-<name>` hard link
-(`ckdev_binary` in `crates/fed-module/tests/common/binary_cache.rs`):
-`ckdev-subc`, `ckdev-callosum`, `ckdev-fake-aft-stub`. The test
-`ckdev_binary_guard::every_test_run_binary_goes_through_ckdev_binary` fails on
-a built binary obtained without it, and `start_daemon_in` refuses a daemon or
-module program without the prefix. A hand-started rig should do the same: run a
-copy or hard link named `ckdev-subc`, not `ck-subc`.
+On macOS, use a copy or hard link named `ckdev-subc`, not `ck-subc`, for a
+test daemon. macOS shows the executable's name in process listings, so the
+`ckdev-` prefix distinguishes test processes from installed ones.
 
 ## 5. Verifying
 
@@ -670,9 +651,8 @@ FED_WAN_EXPECT=<expected stub result> \
 cargo test -p fed-module --test it -- wan_acceptance:: --ignored --nocapture
 ```
 
-It proves the exposed call, prints a 20-sample latency ledger, and asserts
-the typed `fed_not_exposed` refusal. Reference numbers: ~0.4 ms median
-federated-loopback, RTT + ~6 ms across a real WAN.
+It verifies the exposed call, prints 20 latency samples, and checks for the
+typed `fed_not_exposed` refusal.
 
 Health: `supervisor.health_probe` on `callosum` returns per-peer
 tunnel state (`dialing` / `awaiting_dial` / `established` / `closed:<why>`)
@@ -723,525 +703,13 @@ tcpdump -r /tmp/fed.pcap -A | grep -ciE "<tool name>|<result text>|fed_not_expos
 
 ## 8. Teardown
 
-Kill the daemons (they own the module processes), then remove the rig
-dirs. The managed store keeps the device incarnation + effect counters —
+Stop the daemons (they own the module processes), then remove any temporary
+test directories. The managed store keeps the device incarnation and effect counters —
 delete it only if you intend to reset the device's federation identity
 state (a fresh incarnation is minted on the next start; peers treat it as
 a new effect scope, which is safe but discards duplicate-refusal memory).
 
-## 9. WAN-mutating drill (phase 2, slice G)
-
-Proves exactly-once for a mutating tool (`aft edit`) across a real
-partition. Driver: `crates/fed-module/tests/it/wan_mutating.rs` (four
-`#[ignore]` tests, run in this order). Rig setup is §2–4 with two
-changes: the serving daemon supervises real `aft` (not the stub) and the
-serving profile exposes `{"module":"aft","tool":"read"}` and
-`{"module":"aft","tool":"edit"}`. Callosum supplies the route's harness
-from the roster class; the serving module must admit the appropriate `fed-phone:`,
-`fed-sim:`, `fed-app:`, `fed-computer:` or `fed-unknown:` prefix with its intended trust posture.
-Seed the serving
-project root: `wan-counter.txt` containing `wan-counter: 0` and a
-sentinel file for the partition step.
-
-1. **Latency ledger** (`wan_mutating_latency`): 20 pure reads then 20
-   sequential edits through the re-exported module. The mutating lane
-   pays two extra fsyncs (origin intent + serving outcome) and the
-   ledger admission on top of one RTT; expect single-digit ms over the
-   pure median on the same link.
-2. **Partition mid-effect** (`wan_partition_edit`): arm
-   `iptables -I OUTPUT 1 -p tcp --sport 7841 -j DROP` on the box, then
-   run. The serving side receives the call and applies the edit, but the
-   terminal cannot come back: the origin fails the local call with
-   `fed_partition` and prints the effect id. Keep it for steps 3–4.
-3. **Reconciliation** (`wan_effect_status`): remove the DROP rule, wait
-   for redial + reconnect (backoff starts at 1 s), then query the local
-   `fed.effect_status` op with the printed effect id. Expected:
-   `status:"recorded"` carrying the real aft outcome — the origin's
-   send-log settled from the serving ledger during recovery
-   reconciliation.
-4. **Dedup retry** (`wan_raw_retry`): re-send the SAME effect id through
-   a raw fed session (the test speaks fed-wire directly). Expected: the
-   recorded terminal replays byte-identical, and on the box the file
-   hash and mtime are unchanged while the audit chain shows
-   `replayed` (not a second `allowed`+`settled`) for that seq. Stop the
-   origin daemon first if it holds the peer slot: the serving side
-   admits one session per peer key, and a competing live session makes
-   the raw hello lose the tie-break (`early eof` at hello).
-
-Evidence to collect: the two `[wan-latency]` lines, the
-`[wan-partition]` effect id, the `[wan-status]` recorded JSON, the
-`[wan-retry]` replay body, plus on the box `md5sum` + `stat` of the
-edited file before/after the retry and
-`SELECT decision, outcome FROM fed_audit WHERE seq=<seq>` showing
-exactly one `allowed`/`settled` pair and one `replayed`.
-
-## 10. Relay + dormant drills (phase 3, slice H)
-
-Run against a deployed rendezvous Worker (dev: `subc-rendezvous-dev`, whose
-config is in cortexkit-cloud; ask CLOUD to deploy it) plus the two-daemon rig. The rig here
-is a temporary cloud VM ("the box") and the laptop; both enroll under one dev
-account (`ck callosum enroll ... --fake-verifier --dev-operator-secret @<secret-file>`).
-There is no standing box: create one for the drill, and delete it when the
-drill is done. A powered-off cloud server is usually still billed, so stopping
-it is not enough.
-Enrollment also creates a separate `push-seal.current` module secret. It is the
-private X25519 key for decrypting notification payloads, not the device's
-federation transport identity. Every enrollment, re-enrollment included,
-generates a fresh one and replaces the vault item after confirmation. Staged and
-retained keys use `push-seal.<first-52-public-hex>` items. Losing one costs notification
-authorship until the device is re-enrolled, but does not change the federation
-identity pinned by peers.
-The box has no IPv6 route the laptop can reach, so give the laptop's
-origin-profile the box peer a static `"address": "<box public IPv4>:7841"` for a
-non-degenerate DIRECT baseline (hand-edit the JSON — `ck callosum add-peer` refuses
-to update an existing peer). Open the box's fed port for the direct baseline:
-`ufw allow 7841/tcp` (keep the box's firewall default-closed and open only this
-port, even for a short-lived drill).
-
-**Forcing relay.** With a direct path established, cut it with
-`iptables -I INPUT 1 -p tcp --dport 7841 -j DROP` and
-`iptables -I OUTPUT 1 -p tcp --sport 7841 -j DROP` on the box (ufw won't cut an
-established conntrack flow). The direct session reaps `Stale` after the
-staleness window (~3× the keepalive), then the box (lower-pubkey initiator)
-issues a relay grant and both sides redeem a pipe. The health probe above
-shows `carrier=relay` once established.
-
-1. **Direct → relay fallover** (also the live floor for the G1.5 relay dialer).
-   Establish direct (`carrier=direct`), DROP 7841 both directions, watch the
-   `Stale` reap → relay fallover (`connected to <peer> via relay websocket
-   (pipe …)`), re-export re-registered, `carrier=relay`. Prove function: a
-   federated `aft read` of a seeded file over the relay carrier returns exact
-   content. Evidence: the reap-reason log line, the relay pipe id, the read
-   body, `carrier=relay`.
-2. **Exactly-once over relay** (phase-2 §9 replayed on the relay carrier). Same
-   four steps as §9, with two relay-specific changes: the partition is armed by
-   blocking the box's OUTBOUND 443 (over relay the data plane rides the box's WS
-   to Cloudflare:443, so the §9 `--sport 7841` cut does not apply — OUTBOUND-443
-   gives the same asymmetry, edit delivered+applied, terminal dropped), and the
-   dedup retry is cross-carrier: the effect is recorded over relay, then retried
-   over direct to `box:7841` (raw fed-wire, origin daemon stopped). Byte-
-   identical replay + unchanged box file (md5+mtime) + audit `1 allowed / 1
-   settled / 1 replayed` proves the ledger identity (Noise key + incarnation +
-   seq) survives the carrier flip.
-3. **Dormant reconnect vs grace-expiry** (F2b R3) and **revoke during
-   dormancy** (F2b R4). Mint genuine relay 4000-idle closes by lowering the dev
-   Worker's `RELAY_IDLE_TIMEOUT_MS` below the keepalive cadence (e.g. 4s idle vs
-   5s keepalive) and redeploying — the pipe then fires a real 4000 (→
-   `TransportClosed{Some(4000)}` → `classify_close(RelayWs,4000)` → Dormant) on
-   every quiet window. To HOLD one dormant window open (for R3/R4 assertions),
-   drop the box's outbound 443 ON the 4000 (its control-WS dies → `relay_open`
-   returns `target_offline` → the peer can't be re-dialed → dormancy holds); the
-   drop lands during the dormant window so it cuts no live pipe (dormant, not
-   partition). R3-A (reconnect-first, `reconnect_grace_ms` long): the re-export
-   stays registered mid-dormancy (`catalog.list` on the box shows it) and the
-   session resumes with no `closed:dormant_grace_elapsed`. R3-B (grace-first,
-   `reconnect_grace_ms` short + held window > grace): the grace-elapsed path
-   fires (`peer … left dormant: dormant reconnect grace elapsed`, health
-   `closed:dormant_grace_elapsed`, re-export withdrawn = catalog 2→1), then a
-   fresh session re-registers. R4 (`POST /v1/device/revoke` while dormant): the
-   peer goes Dormant→Tombstoned, the re-export is withdrawn, and re-entry is
-   REFUSED with a typed `fed_tombstoned` even when the peer is fully reachable,
-   surviving a daemon restart (store-persisted tombstone). Exactly-once holds
-   through continuous flapping: driving mutating edits through the 4000-storm
-   yields zero double-allocations, zero dedup duplicates, zero stuck
-   intent/sent.
-4. **Re-handshake cost + double-NAT.** Re-handshake: mine the close→connected
-   interval from the box (initiator) log under the 4s-idle flap for the WARM
-   dormant-resume number, and time fresh daemon starts (boot → re-export
-   registered) for the COLD full-establish number. Double-NAT: block 7841 both
-   directions so neither peer has a dialable direct candidate (assert positively
-   — external `nc` to `box:7841` times out, `carrier=relay` is the only
-   established path), then run `aft read`+`edit` over the relay-only path and
-   confirm on the box's RelayDO metering (`/v1/debug/pipe/:id`, dev only) that
-   real bytes flowed both directions.
-
-Reset `RELAY_IDLE_TIMEOUT_MS` back to 10 min and redeploy after the drills —
-the short idle is a dev-Worker constant artifact; the production timer never
-fires on a keepalived pipe (keepalives reset it well inside 10 min). Revert the
-rig-only profile edits (`reconnect_grace_ms`, `keepalive_interval_ms`, the
-static box `address`), clear the box iptables/ufw rules, and re-close `7841`.
-
-## 11. Phase-3 relay defect ledger
-
-**Verdict.** The relay path is production-shaped. Against a deployed rendezvous
-Worker and a real two-machine rig it survives partition (direct fails over to
-relay automatically and the re-export follows), holds exactly-once for mutating
-effects across a carrier flip and through 1044 real dormancy cycles with zero
-violations, revokes a device immediately and durably (reachable peers are
-refused with a typed error that survives a restart), and carries real tool
-traffic in the double-NAT home-user case where relay is the only path. Reconnect
-budgets are quantified: ~1.5 s to resume a dormant relay session (warm), 3-7 s
-for a cold full establish on daemon start (the number the CK app should surface
-as a connection-progress state on laptop-reopen, not pretend is instant). The
-drills found and fixed four real defects — a relay handshake race, a client-side
-session split-brain, harmful grant-refresh churn, and a revoke-path DO
-re-entrancy plus a 30-minute revocation-bypass window — all before any drill
-passed, which is the campaign's return on the standing WAN box.
-
-Four real defects surfaced by the live H drills before any drill passed —
-each fixed at root cause with a regression pin. Discovery order:
-
-1. **relay_ready barrier** (`05e9ee7`).
-   - *Symptom:* every relay dial failed deterministically (box→4008
-     `relay_hello_required`, laptop→4005 `peer_closed`).
-   - *Mechanism:* the dialer sent Noise msg1 before the RelayDO finished async
-     PoP auth of both sides; a binary frame arriving pre-auth closed the pipe.
-   - *Fix:* the RelayDO emits a plain `relay_ready` to both authenticated
-     sockets at the both-sides-authenticated branch, before bridging; the Rust
-     dialer waits for it after `relay_hello` and before Noise. `relay_ready` is
-     an untrusted timing signal only — Noise IK stays the sole authenticity
-     gate. Coordinated cut (WsCarrier treats a text frame as fatal, so DO +
-     dialer cut together).
-   - *Pin:* in-crate `rdv_relay` e2e drives the barrier through the spec-derived
-     server framing; the live workerd floor is drill 1.
-
-2. **client-side relay split-brain** (`da0a977`).
-   - *Symptom:* a relay session dropped ~20-30 s after establishing; the manager
-     reported `Failing` and redialed new pipes while the original stayed alive.
-   - *Mechanism:* `sleep_after_failed_dial` consumed a `PeerControl::RelayGrant`
-     during dial-backoff via a THROWAWAY local `active` slot. The RelayGrant arm
-     fully activated the session (spawned the driver, installed the
-     `SessionHandle` into `PeerLink`, registered the re-export), then the local
-     `active` was dropped on return — dropping `ActivePeerSession` detaches (not
-     aborts) the tokio task, so bytes kept flowing while `ConnectionManager.active`
-     stayed `None`.
-   - *Fix:* `sleep_after_failed_dial` returns `Option<RawConnection>` and the
-     RelayGrant bubbles to the outer active-owner install path (mirroring
-     `next_connection`). Guard: `log::error` if `link.session.current().is_some()`
-     while `active` is `None` (cannot false-positive — `current()` is `Some` only
-     in Active).
-   - *Pin:* `ActivePeerSession` doc comment records drop=orphan-not-close; the
-     6-minute live survival drill (same pipe stable, zero re-dials/guard-fires).
-
-3. **grant-refresh churn** (`da0a977`, same commit).
-   - *Symptom:* after the split-brain fix, 6 spurious relay re-dials at a regular
-     48 s cadence.
-   - *Mechanism:* G2's `relay_grant_refresh_due_ms` fired at 4/5 of the 60 s
-     grant TTL and re-requested a grant; the RelayDO mints a NEW pipe per grant
-     (no extend op), which only the refreshing side dialed → ReadyTimeout, and
-     the churn eventually 4005'd the original pipe.
-   - *Fix:* deleted the grant-refresh path entirely (209 lines). A redeemed pipe
-     lives on the RelayDO's 10-min idle timer (reset by keepalives), not on grant
-     expiry; the grant token is consumed once at redemption and nothing extends
-     it. Dead sessions are handled by reconnect/recovery.
-   - *Pin:* both refresh tests removed; the clean 6-min survival drill (same
-     original pipe past the 60 s TTL) is the gate. Docs corrected in
-     `phase-3-plan.md` and `rdv-wire.md` §7.3.
-
-4. **revoke re-entrancy + concurrent-grant TOCTOU** (`991eab7`).
-   - *Symptom:* `POST /v1/device/revoke` returned `Subrequest depth limit
-     exceeded` under concurrent pipe open/close load (the tombstone still landed).
-     Plus a latent up-to-30-min revocation-bypass window.
-   - *Mechanism (A):* `revokeDevice → closeAndRevoke` looped a device's
-     `live_pipes` calling `RelayDO.revoke_device`, whose `closePipe` called
-     `detachLivePipe` BACK into the same AccountDO (A→B→A). Under concurrent load
-     this stacked past the DO subrequest depth limit. *(B):* `handleRelayOpen`
-     checked liveness, then awaited cross-DO `init_pipe` (which OPENS the input
-     gate), then inserted `live_pipes` — a revoke interleaving at that await left
-     a live pipe for a revoked device with a pre-bump token_version, working
-     until `revalidatePipe` caught it (`RELAY_REVALIDATE_MS` = 30 min).
-   - *Fix (A):* `closePipe` takes `notifyAccount` (default true); `revoke_device`
-     passes false and the AccountDO deletes its own `live_pipes` rows directly.
-     *(B):* re-check both devices are live immediately before the INSERT with NO
-     await between recheck and INSERT; retire the pipe (`retire_pipe`, 4004 gate
-     kills its tokens) + typed refusal if either was revoked. Revoke response
-     reports truth (cleanup failure logs but returns 200 — tombstone already
-     durable).
-   - *Pin:* four non-vacuous tests — N=300 sequential-loop regression (a
-     `Promise.all` rewrite would reintroduce the depth blowup), broadcast-before-
-     cleanup ordering (inject cleanup failure), deterministic TOCTOU-abort (real
-     revoke fired at the `init_pipe` await), self-heal (revoke after INSERT).
-     Live-verified: revoke under 4s-flap with 26 accumulated pipes → HTTP 200,
-     zero depth errors, R4 re-pass.
-
-**Drill-pass matrix.** 1: direct→relay fallover + functional read (G1.5 live
-floor discharged). 2: exactly-once mutating over relay, cross-carrier dedup
-(recorded relay, replayed direct, file unchanged, audit 1/1/1). 3: R3-A
-(re-export retained through a held dormant window), R3-B (grace-elapsed path +
-withdrawal + fresh re-register), R4 (revoke→tombstone, reachable-refused,
-restart-durable), plus 17 mutating effects through 1044 real 4000-idle closes
-with zero exactly-once violations. 4: warm relay re-handshake p50 1.5 s (N=31,
-p99 1.79 s) / cold full establish p50 5.7 s (N=5); double-NAT relay-only
-`aft read`+`edit` with positive no-direct-path assertion + RelayDO byte
-metering.
-
-**Residuals and deferred (consciously left open).**
-
-- *Diagnosability — silent failed direct dial* (note #553): a failed direct TCP
-  dial (`runtime.rs` ~1639) does a bare `continue` with no log line, so the
-  direct→relay fallover ordering is not observable from the daemon log (the
-  double-NAT no-direct premise had to be proven externally with `nc` + iptables
-  + `carrier=relay`). Cheap fix — a `log::debug` in the timeout/Err arm.
-  Batched to the pre-cutover hygiene pass; zero correctness impact.
-- *Release-profile warning + CI gap* (note #532): `session.rs` imports
-  `parse_header`, used only under `#[cfg(debug_assertions)]` / `#[cfg(test)]`, so
-  a `--release` build warns `unused import`. CI's `clippy --all-targets` runs the
-  dev profile (tests compiled) and never catches it. Fix: gate the import to its
-  actual use, and add a release-profile lint gate to CI. Batched with #553.
-- *Cold-establish sample size:* the cold full-establish number is N=5 (p50
-  5.7 s, range 3.1-7.1 s). The variance is inherent to cold RelayDO/AccountDO
-  spin-up + discovery propagation, not sampling noise, but it is not a tight
-  distribution. The warm reconnect number (N=31, p99 1.79 s) is tight. Drill-3's
-  1044-cycle logs were rotated away by store-wipe restarts before mining, so the
-  warm number is a fresh N=31 rather than the full 1044 sample.
-- *Scope boundary:* the drills ran against the dev rendezvous Worker
-  (`FakeVerifier`, dev-operator-secret enrollment) on a personal Cloudflare
-  account. Production posture (a CortexKit-org account, real JWKS verification,
-  relay GA capacity/limits) is Phase-3b, not covered here. CKCRED account
-  integration (real login, the account-linking token audience check — note #543)
-  is likewise out of scope for the fed drills.
-
-
-## 12. F3 exactly-once drills (Wave E)
-
-Prereqs: both ends on the SAME fed master (≥ `ab3216b`) and the subconscious
-frozen rev (`f4c66051`, wire v2) — release builds of `fed-module` and `ck-subc`
-on box and laptop. Fresh stores + fresh enrollment on both ends (the send_log
-epoch columns and the required HELLO `ledger_epoch` want a known-clean state;
-wipe `<rig>/data`, re-enroll a fresh account per §10's procedure). Dev
-rendezvous worker unchanged (F3 never touched `workers/`). Box: `ufw allow
-7841/tcp` for direct-path drills; port re-closed at teardown.
-
-Evidence sources per drill: origin `send_log` (`state`, `peer_ledger_epoch`
-columns), serving `dedup_ledger` + `ledger_meta` (epoch), `peer_epoch_poison`
-table, `fed_audit`, daemon logs (`RUST_LOG=fed_module=debug`), and
-the health probe in §5 for gate/poison health.
-
-The store lives at `$XDG_DATA_HOME/cortexkit/<module_id>/store.db` (the
-daemon derives the path from the module id and hands it over on HELLO_ACK;
-fed-module does not choose it). READ IT READ-ONLY, WITH THE DAEMON RUNNING:
-
-```sh
-sqlite3 "file:$HOME/.local/share/cortexkit/callosum/store.db?mode=ro" \
-  "SELECT state, COUNT(*) FROM send_log GROUP BY state;"
-```
-
-`?mode=ro` is not politeness — the daemon holds a single-writer lease, and a
-plain `sqlite3 <path>` opens read-write, which creates sidecar files as a side
-effect of a "read". Read-only also refuses outright on a store whose `-wal`
-and `-shm` are absent, which is the signal described under E2.
-
-**E1 — store-recreation honesty (audit finding I-1).** Establish, run a few
-mutating edits, arm a partition (box outbound 443 drop for relay, or 7841
-iptables for direct) mid-effect so one effect remains `intent`-unsettled. Stop the
-box daemon, DELETE the box store.db (recreation → fresh epoch), restart,
-release the partition, reconnect. PASS: origin classifies the outstanding
-effect `ambiguous` (send_log state), NEVER `not_sent`; health shows the
-mutating gate closed until reconcile completes; a fresh mutating call then
-flows. (Pre-F3 behavior: false `not_sent` — double-execution on caller retry.)
-
-**E2 — rollback poison tripwire (design §9.3).** Establish, run mutating
-edits to seq N, snapshot the box store (see below), run more edits to seq N+k
-(settled, watermark advanced), stop the box daemon, restore the OLD snapshot
-(same epoch, missing N+1..N+k), restart, reconnect.
-
-> SNAPSHOT AND RESTORE THE WHOLE STORE DIRECTORY, NEVER `store.db` ALONE.
-> The store is four files: `store.db`, `store.db-wal`, `store.db-shm`, and the
-> `.lease`. The WAL holds committed rows not yet folded into `store.db`, so a
-> lone `cp store.db` is missing its tail from the instant it completes — the
-> snapshot would sit at some point BEFORE seq N and the drill would no longer
-> be testing the interval it claims. Restoring a lone `store.db` is worse: an
-> old main file left beside the live newer `-wal` is an inconsistent pairing.
-> Stop the daemon first and copy the directory; a clean shutdown folds the WAL
-> in and removes the sidecars, which is why a correctly-stopped store has only
-> `store.db` and `.lease`.
->
-> If the directory holds MORE THAN ONE `<hex>.lease` file, the extras are
-> orphans from a module rename: the lease name is derived from the module id,
-> not from the database path, so the pre-rename id left its own file behind
-> (the deployed computer carries `fdf596b6493749bf.lease` from `subc-federation` beside the
-> live `7c73b5ee23670d04.lease` for `callosum`). Do not delete them, and do
-> not read "a lease file exists" as "the daemon is running": the live one is
-> whichever a running process holds open (`lsof`), and an offline tool must
-> use the CURRENT module id or it will acquire the orphan and believe it is
-> alone while the daemon writes the same file. `trust import` refuses when
-> ANY lease in the directory is held, for exactly this reason.
->
-> To snapshot WITHOUT stopping the daemon, do not copy files at all: take the
-> snapshot through SQLite so it is transactionally consistent and complete,
-> `sqlite3 "file:<dir>/store.db?mode=ro" ".backup <copy>"`. Read the copy
-> with a PLAIN open (it lands in WAL mode without sidecars, so `?mode=ro`
-> refuses it with error 14; a read-write open on your private copy just
-> creates them). A `cp` of the
-> four files while the daemon writes is not atomic across them, and a `cp` of
-> `store.db` alone reads a STALE snapshot that `integrity_check` passes -- it
-> fails as a wrong answer about the store, never as an error (a fleet seat read
-> a v5 store back as v4 this way and for a minute believed the daemon had not
-> migrated).
->
-> That also makes `?mode=ro` AMBIGUOUS on a snapshot: read-only cannot create
-> the `-shm` it needs, so it refuses BOTH for a cleanly-stopped complete store
-> and for an incomplete copy. The discriminator is whether the daemon was
-> stopped first, which the check cannot see. Verify a snapshot by ROW COUNT
-> against the source (`fed_audit` is the sensitive one — it grows continuously,
-> while `fed_identity`, `roster` and `dedup_ledger` all read correctly from a
-> copy missing its tail).
-
-PASS: origin sentinel
-query hits a same-epoch complete-miss → `FED_LEDGER_EPOCH_POISON` log line,
-row in origin `peer_epoch_poison` (survives an origin daemon restart —
-assert), misses classify ambiguous, watermark does NOT advance past the
-contradiction, health shows the poisoned epoch. Then: wipe the box store
-fully (fresh epoch) → reconnect → traffic resumes (poison keys the OLD epoch
-only).
-
-**E3 — deadline-mid-mutation truth (audit finding H-3).** Issue a mutating
-call with a small `deadline_ms` against a serving op that takes longer (big
-aft edit, or a near-cap body). PASS: origin consumer receives `fed_deadline`
-WITH effect id; origin send_log row stays `intent` (unsettled), watermark
-unmoved; serving keeps the dispatch to its own terminal and records it;
-after reconnect/reconcile, `fed.effect_status` serves the REAL outcome and
-the row settles `recorded`. (Pre-F3: the fed_deadline terminal durably
-settled the row and advanced the watermark — divergence.)
-
-**E4 — dormancy × gate flapping (regression + gate cycling).** §10 drill-3
-rig (worker `RELAY_IDLE_TIMEOUT_MS=4s` < keepalive 5s) for ~15 min of
-continuous 4000-idle flaps with a mutating probe stream. PASS: exactly-once
-matrix holds (0 double-allocations, dedup rows exact, file marker single),
-zero stuck send_log rows, zero orphaned-guard log lines, gate
-closes/reopens per flap without wedging (health never stuck closed after
-recovery completes).
-
-**E5 — no-regression matrix (§9/§10 re-run).** The phase-2 exactly-once
-drill unchanged: latency ledger (pure vs mutating medians — expect the
-~9-11 ms premium, no F3 regression), partition-mid-effect →
-reconcile-on-restore → cross-carrier byte-identical dedup replay (md5 +
-mtime + audit chain 1 allowed/1 settled/1 replayed).
-
-**E6 — revoke + replay-before-listen (write-path live).** §10 R4 re-run
-(revoke mid-dormancy → tombstone lands, re-export withdrawn,
-reachable-but-refused, refusal survives origin restart) + the restart
-barrier: with a credential carrying the tombstone, restart the origin daemon
-and assert (log order) the tombstone replay completes before the WAN
-listener binds.
-
-Teardown per §8 + re-close 7841; revert any worker idle-timeout override to
-the committed 10-minute build.
-
-### §12 results (2026-07-13 campaign, direct WAN path, acct-e-drill)
-
-- **E1 PASS** — serving store deleted mid-unsettled-effect: origin classified
-  the outstanding row `ambiguous` (never `not_sent`), gate reopened after
-  reconcile, next mutation settled. The pre-F3 false-`not_sent` hole is closed
-  on the real wire.
-- **E2 PASS** — same-epoch rollback restore tripped the sentinel:
-  `FED_LEDGER_EPOCH_POISON` logged, durable `peer_epoch_poison` row survived an
-  origin restart, gate held closed; a fresh-epoch store resumed traffic
-  (poison keys the old epoch only).
-- **E3 PASS** — 5s-deadline mutation with the serving module SIGSTOPped:
-  origin got `fed_deadline` + effect id, row stayed unsettled, serving ran the
-  dispatch to its own terminal and recorded the REAL outcome
-  (`recorded|response`), reconcile served the truth.
-- **E5 PASS** — pure p50 79.6 ms vs mutating p50 99.4 ms (~20 ms premium, no
-  F3 regression); partition-mid-effect → ambiguous → heal → reconcile settled
-  `recorded`; single execution proven by file marker + md5.
-- **E6 PASS** — live revoke: durable tombstone, re-export withdrawn,
-  `closed:tombstoned` health, refusal survived origin restart while the box
-  stayed TCP-reachable.
-- **E4 PASS** (run same-day after re-enrollment, acct-e4-drill, relay
-  carrier, idle=4s flapping): 326 real 4000→dormant transitions over ~17 min
-  with a 4 s-cadence mutating stream. Exactly-once held: 100 recorded
-  send_log rows ↔ marker advanced exactly +100 (1:1), 2 honest `not_sent`
-  (refused pre-wire during gate-closed windows, probe-visible as failures,
-  never executed), ZERO stuck intent/sent rows, ZERO dedup duplicate rows,
-  ZERO orphan/guard-leak/panic log lines, ZERO poison rows. The gate
-  provably cycled (health sampled `gate_closed:true reason:dormant`
-  mid-flap, `gate_closed:false` after recovery) and ended OPEN with the
-  session established — no wedge after 326 close→fence→reconcile→reopen
-  cycles. Stream-level failures (103) are the expected probe-timeout face
-  of flapping (call lands in a dormant window), not effect losses: every
-  fired effect is accounted recorded or not_sent.
-
-Teardown note: delete drill iptables rules SPECIFICALLY (`iptables -D ...`);
-never flush a chain on this box — `-F INPUT` removes ufw's own ACCEPT rules
-under an INPUT DROP policy and locks out SSH (recovery: cloud test server
-reboot restores ufw's saved ruleset, no login needed).
-
-
-## Fed-cloud A4 signing key provisioning (2026-07-24)
-
-`FED_CLOUD_SIGNING_KEY_HEX` is provisioned on BOTH rendezvous workers
-(prod `subc-rendezvous` @ rdv.cortexkit.io and dev `subc-rendezvous-dev`),
-closing the gap where `GET /v1/device/record` (A4 device-record mint,
-key id `fed-cloud-v1`) would 503 `fed_cloud_key_unavailable` and the
-deploy preflight would refuse the next deploy.
-
-- The secret is the 32-byte Ed25519 SEED (hex), one DISTINCT key per
-  environment (a dev-signed A4 record must never verify against the
-  prod pin). The seeds live only in Cloudflare secret storage — never
-  in the repo, launch scripts, or on-disk rig state.
-- Public keys (for client-side `FedCloudKeyPin` config when the org/A4
-  client plane is wired):
-  - prod  (`fed-cloud-v1`): `e5b00b1bc8f5e255fcce2e021b85b38279bb989ea3702dcd3677488e69e70111`
-  - dev   (`fed-cloud-v1`): `318f9ee190cab47a5b9c70f49e1544cf7784006ec5bccccd3b7e6e892086cb30`
-- Rotation: mint a new seed, `wrangler secret put FED_CLOUD_SIGNING_KEY_HEX`
-  with `FED_CLOUD_SIGNING_KEY_ID` bumped (`fed-cloud-v2`), then update
-  client pins; the verifier rejects any envelope whose `key_id` differs
-  from the pinned id, so rotation is a coordinated pin cut.
-- Deployed-code note: `wrangler secret put` re-deploys the WORKER'S
-  CURRENTLY DEPLOYED bundle with the new secret; it does NOT push local
-  code. The prod worker still runs the phase-3b-era bundle (no
-  `/v1/device/record` route yet — 404 there today, 401-on-missing-auth on
-  dev which has the newer route); the secret sits ready for the next
-  real code deploy.
-
-
-## Dev peer provisioning errata (2026-07-25, live pair-today bring-up)
-
-Two version-drift traps in hand-authored dev profiles (both hit standing up
-the prod computer for the phone companion; the e2e rigs author these correctly so
-unit/integration coverage never surfaces them):
-
-1. `bind_identity` is REQUIRED on every peer entry since fed-wire §8.4
-   (r6): `{"session": "..."}`. `harness` is forbidden in the profile:
-   callosum sets it from the roster's device class. Legacy `project_root` values
-   are accepted but ignored; for now callosum supplies its own absolute store
-   directory on every loopback route.
-2. The `"verified": true` dev grant is ONE-SHOT and fail-loud: the first
-   serve-mode load migrates it into the durable roster (Local(Verified))
-   and rewrites the profile WITHOUT the field; re-adding it afterward is
-   a hard load error ("no longer accepted"), not a re-migration. After
-   migration the roster is the sole trust authority — later peers go
-   through `add-peer` + pairing, or a fresh profile + store wipe on
-   disposable rigs.
-
-
-## The rendezvous worker lives in cortexkit-cloud (since 2026-10-08)
-
-The `subc-rendezvous` Cloudflare Worker (rdv.cortexkit.io) moved, with its
-history, to the private cortexkit-cloud repository, which CLOUD owns. Its code,
-tests, deploys and post-deploy smoke checks live there; send any change to the
-worker to CLOUD. This repository keeps the wire contracts the worker
-implements (`docs/rdv-wire.md`, `docs/push-wire.md`) and their vectors
-(`test-vectors/rdv-wire`, `test-vectors/push-submit`). cortexkit-cloud pins
-copies of those and byte-compares them against this repository's first-parent
-master in CI, so a vector change lands here first and CLOUD then moves its pin.
-
-### device_epoch 0 on pre-2026-07-25 devices (expected, not an anomaly)
-
-The A4 device-record layer — the `device_epoch` column, the increment on
-re-enrollment/rotation, and the `GET /v1/device/record` route — all
-landed together in `82f9310` (2026-07-18). The prod worker ran a
-2026-07-16 bundle until the 2026-07-25 redeploy, so any device enrolled
-or rotated before that date did so on a worker with no epoch column at
-all. The migration adds it with `DEFAULT '0'`, so those rows read 0 and
-their signed A4 records honestly report 0.
-
-This is not a supersession gap: `/v1/device/record` returned 404 before
-the redeploy (verified in the deploy smoke), so no A4 record could have
-been minted pre-redeploy, and there is no stale signed record that a
-non-advanced epoch would fail to dominate.
-
-It self-heals: the next live-key rotation re-enroll or `rotate-token`
-reads the durable value and writes prior+1 (0 → 1), and it cannot
-compound because the increment is read-then-write against the row rather
-than derived from `token_version`. Rotating purely to make the number
-look right is unnecessary.
-
-Read `device_epoch` as "re-enrollments observed by epoch-aware code",
-never as a retroactive lifetime count.
-
-## Verifying the audit chain (2026-08-12)
+## Verifying the audit chain
 
 `ck callosum audit [--store /path/to/store.db]` prints the latest 100 rows
 read-only, with readable minute/count/latency fields for `read_summary`.
@@ -1296,12 +764,9 @@ store, checking TWO independent properties and reporting them separately:
 - **link continuity** — each row's `prev_hash` matches the previous row's stored
   `row_hash`, plus the checkpoint seam after a prune.
 
-It is a SECOND implementation, written from the schema, deliberately not sharing
-code with the daemon's own `verify_audit_chain`: a verifier that shares the
-writer's bug agrees with itself, and one implementation agreeing with itself is
-not evidence. Independence means implementing the same SPEC separately — NOT
-skipping the check, which is the trap this script fell into for its first three
-weeks (see below).
+The script implements the schema's hash rules independently of the daemon's
+`verify_audit_chain`, so a bug in one implementation is less likely to be
+repeated in the other.
 
     python3 scripts/verify-audit-chain.py              # deployed daemon's store
     python3 scripts/verify-audit-chain.py /path/to/store.db
@@ -1310,17 +775,9 @@ Exit codes: `0` chain intact, `1` a problem was found (payload mismatch, link
 break, seam break, or an unsupported `hash_version`), `2` REFUSED — the script
 could not prove it is able to detect a break, so it makes no claim either way.
 
-A full run over ~400k rows takes about 6 seconds, of which ~1s is the digest
-recomputation. It is deliberately fast enough that there is no reason to skip it.
-
-**Why it checks payloads, stated because the earlier version did not.** Link
-continuity alone proves only that the chain is self-consistent. Alter a row's
-`decision` or `outcome` while leaving `row_hash` untouched and every link still
-matches — a tamper-evident log whose verifier does not detect tampering. That was
-the real behaviour until 2026-08-16, and the first production prune was certified
-with it, so that certification established link continuity and nothing more.
-The self-test could not have caught it: it mutated `prev_hash`, the LINK field.
-A CONTROL SHAPED TO THE CHECK YOU IMPLEMENTED CANNOT REVEAL THE CHECK YOU SKIPPED.
+Link continuity alone does not verify the payloads. If a row's `decision` or
+`outcome` changes but its `row_hash` stays the same, every link still matches.
+Recomputing each row's hash catches changes to its contents.
 
 **Run it before the first retention prune.** The prune seals a boundary hash and
 roots all later verification at that seal, so a break below the boundary becomes
@@ -1351,9 +808,8 @@ The controls walk first to establish a baseline and compare only NEWLY-seen
 breaks, so a store that ALREADY has a genuine break does not make the control
 fail and silence the tool on the one occasion it matters most.
 
-Reading a copied store requires all sidecars (`-wal`, `-shm`) — see the WAL
-warning in Drill E2. The script opens `mode=ro`, which fails loudly on an
-incomplete copy instead of silently reporting a truncated row count.
+Include the `-wal` and `-shm` sidecars when copying a store in WAL mode. The
+script opens `mode=ro`, which can fail if a required sidecar is missing.
 
 A copy made with `.backup` lands in WAL mode WITHOUT sidecars, so `mode=ro`
 refuses it. Run `PRAGMA journal_mode=DELETE;` on the COPY (never the live store)
@@ -1364,10 +820,11 @@ before verifying it.
 The store lease is keyed on MODULE IDENTITY, not on the database file path:
 `fnv1a_hex(module_id \x1f backend \x1f scope_key)` names the file. So a module
 rename leaves the OLD identity's lease behind, and both files sit in one
-directory against one database. On the deployed computer today:
+directory against one database. If a module once named `subc-federation` is now
+named `callosum`, for example:
 
     7c73b5ee23670d04.lease   module_id "callosum"          <- live
-    fdf596b6493749bf.lease   module_id "subc-federation"   <- orphan, 2026-08-06 rename
+    fdf596b6493749bf.lease   module_id "subc-federation"   <- orphan
 
 **Do not delete the orphan.** It is inert (nothing holds it) and removing it
 fixes nothing — the hazard is the identity-derived key, not the leftover file.
@@ -1378,7 +835,7 @@ it holds exclusivity, while the running daemon holds its own lease on the SAME
 store.db. Two writers, each correctly convinced it is alone, contending on
 different names for one file. This is why the offline-ceremony procedure requires
 the daemon STOPPED and requires tools to derive coordinates from config rather
-than from operator input — see `.cortexkit/internal-docs/designs/f13-offline-authority-ceremonies.md`.
+than from operator input.
 
 If you see more than one, identify the live one by module id rather than by
 timestamp (a rename can leave the orphan newer than the survivor if the old
@@ -1389,7 +846,7 @@ for b in ("callosum\x1fsqlite\x1fdefault").encode():
     h^=b; h=(h*0x100000001b3)&0xFFFFFFFFFFFFFFFF
 print(f"{h:016x}.lease")'
 
-## Re-keying a paired local peer (2026-07-25)
+## Re-keying a paired local peer
 
 **A re-key is a machine rename, and nothing in this system can tell otherwise.**
 The Noise static key IS the per-machine identity here — there is no durable
@@ -1498,16 +955,10 @@ transaction**, so permanent trust cannot outlive the window that authorized it,
 and a stale concurrent ceremony fails instead of double-granting. A manual
 INSERT gets the row right and the invariant wrong.
 
-There used to be a `roster_cli_commit_verified` in `store.rs` — a bare upsert to
-`local_verified` with no ceremony, no callers, and a name that reads like the
-sanctioned path. It has been deleted rather than documented, because the next
-person searching for "the API for this" would have found it and had no way to
-know it skipped the window check.
+### What to expect after re-keying
 
-### Related surfaces that are not bugs
-
-- `ck callosum devices --store` lists re-enrolled-pending peers (the T1
-  re-pair-required set), not all local peers. A locally-verified peer is
+- `ck callosum devices --store` lists peers that re-enrolled and need re-pairing,
+  not all local peers. A locally verified peer is
   deliberately absent.
 - The stale roster row for the old key can be left in place temporarily. Use
   `ck callosum roster retire` after the key is absent from the profile when the
@@ -1515,7 +966,7 @@ know it skipped the window check.
 - The verify code is derived from both keys, so it changes when the peer re-keys.
   A cached code from the previous identity will not match.
 
-## Restoring trust from a backup (2026-09-06)
+## Restoring trust from a backup
 
 The store is one file per machine that holds two kinds of state with opposite
 restore rules: the TRUST axis (roster, supersession watermarks, tombstone
@@ -1525,7 +976,7 @@ audit chain, the counters, and the store identity must NEVER restore, because
 a stale copy presents past mutations as unexecuted under an incarnation peers
 already hold ledger rows for, and a restored audit tip lets new rows chain
 from it with a silent gap. Whole-file placement of a backup is therefore a
-refusal, not a procedure. Design: `.cortexkit/internal-docs/designs/b1-trust-only-restore.md`.
+refusal, not a procedure.
 
 Procedure (daemon STOPPED; the import refuses if any lease in the directory is
 held):
@@ -1547,8 +998,7 @@ history, re-applies every retirement in `roster-retirements.jsonl` beside the
 target (see "Retire the old key after re-keying"), verifies the result, and
 writes `trust-import.json` with the source incarnation and document digest.
 Every refusal names its cause and leaves the target untouched. A machine whose
-device key SURVIVED is a different case (origin store loss under a live key,
-design T4); re-enroll rather than import there.
+device key survived the loss of its store should re-enroll instead of importing.
 
 Step 2 records a machine id in the trust document: the one stored in the
 backed-up store (`fed_identity.machine_id`, written by the daemon that served
@@ -1575,149 +1025,6 @@ Do not adopt the id the refusal names when this machine is NOT the restore of
 the machine the backup came from: peers that paired with that machine would
 then see this one under its name.
 
-## Vendored cross-repo vectors: drift check (2026-08-06)
-
-The scan is executable: `python3 test-vectors/scan-vendored-ids.py` (`--verbose`
-for per-file counts), and CI runs it. The prose below is the reasoning behind
-each of its refusals, not a separate manual procedure -- a checklist re-derived
-by hand loses its coverage assertions first, which is the failure this check
-exists to catch.
-
-Fed vendors test vectors minted by other repositories, because a fixture written
-here encodes what THIS repository believes a producer emits and therefore agrees
-with its own misunderstanding. Vectors minted by the producer disagree out loud.
-
-Current vendored corpora and their sources are recorded INSIDE each file, under a
-`source` key naming repo, commit, path and family. That is what makes this check
-mechanical rather than archaeological.
-
-### The gap this check exists to cover
-
-`every_vendored_case_has_a_consumer` (in the consuming test) asserts that every
-case IN THE VENDORED FILE is executed. It reads the local snapshot and cannot
-see the producing repository, so it catches exactly one direction:
-
-| failure | caught? |
-|---|---|
-| a vendored case has no consumer here | YES, the suite goes red |
-| the producer ADDS a case and we never re-vendor | NO, the suite stays green forever |
-
-The second direction has no automatic mechanism. A CI check would need the
-sibling repository, which is not present in fed's CI — and a cross-repo test that
-silently SKIPS in CI is worse than no test, because it reports coverage it does
-not have. So this is a procedure step rather than a gate, and it is written down
-because that is the only thing keeping it real.
-
-### Enumerate OUR files, never the list we were handed
-
-A producer announcing a re-mint scopes the notice by what it believes we took,
-and it cannot know that. A request naming two corpora arrived once while this
-repository held a third, vendored months earlier from the same fixtures and
-forgotten; it carried the retired identifiers the re-mint existed to remove.
-
-So the first step is always `find test-vectors -type f` and check every file
-carrying a `source` key, INCLUDING any the notice did not name.
-
-### Scan by DECODING, never by grepping
-
-A fixture's values may sit base64url-encoded inside signed tokens, where a text
-search cannot reach them. A plaintext scan over such a corpus reports on the
-population it could see with the confidence of one that saw everything: run
-against two corpora carrying 13 affected tokens, a text search found 2 strings
-and called one of the files clean.
-
-Decode every JWS payload — split on `.`, base64url-decode the middle segment,
-parse it as JSON — and search the decoded claims.
-
-AND NAME SOMETHING THE SCAN MUST FIND BEFORE TRUSTING A ZERO. A decoder that
-silently matches nothing reports exactly what a clean corpus reports. Either
-count the tokens that carry the EXPECTED live values (a nonzero count turns the
-zero into a measurement) or run a synthetic token containing the value being
-hunted and assert the scanner sees it.
-
-TWO ASSERTIONS, NOT ONE. "Found something" catches a decoder that matches
-nothing; it does NOT catch one that matches SOME. A walker that skips a subset
--- because a token's shape or header falls outside what it recognises -- still
-satisfies a found-something control on the tokens it did visit, and a corpus
-passing because the offending token was never VISITED is indistinguishable from
-a clean one. So also assert the walker reached EVERY carrier: count carriers
-independently straight off the raw bytes and require the two counts to agree.
-
-THE TWO COUNTS MUST NOT SHARE A DISCOVERY MECHANISM. If both derive from the
-same pattern, anything that pattern misses is invisible to both: two numbers
-that move together and agree while both are wrong, which is a duplicate wearing
-the costume of a cross-check. Take the first count from the token-shaped walk
-and the second from an unanchored sweep of every base64-looking segment,
-regardless of token shape.
-
-That pairing is load-bearing rather than belt-and-braces. The walk cannot see an
-UNSIGNED token (`alg: none`), whose signature segment is empty and so fails a
-three-non-empty-segment pattern; a retired identifier inside one is invisible to
-both the walk and a plaintext grep. Measured here: for such a token the walk
-reports 0 and the segment sweep reports 1. The sweep covers exactly the walk's
-blind spot, which is the property that makes the second number informative
-rather than confirmatory.
-
-No unsigned token exists in these corpora -- verified by decoding every base64
-segment sitting outside a matched token and finding none that parse as JSON --
-and a producer emitting one into a signed-vector corpus would be a contract
-violation in its own right. The limit is recorded rather than patched: a fix
-aimed at a shape nothing emits adds a code path nothing exercises.
-
-A trap worth stating, because it cost a run here: a hand-built control token
-must have REALISTIC segment lengths. A minimal one whose header and signature
-segments are a few characters long will not match a token-shaped pattern, and
-the control then fails for its own reasons while looking like a scanner defect.
-THE CONTROL IS ONLY WORTH HAVING IF A FAILING CONTROL IS DIAGNOSABLE: one that
-can fail for reasons unrelated to what it measures is not a weaker control, it
-is a second thing that can mislead, sitting in the position of maximum trust.
-
-### Run before any release, and after any peer reports a corpus change
-
-One shape rule for any allowlist this check consults: REFUSE WHEN THE ALLOWLIST
-IS EMPTY rather than evaluating against it. An empty allowlist fails every
-identifier at once -- maximum noise at the moment of least information -- and the
-natural response to a wall of failures is to distrust the check and disable it,
-not to debug the source it read. A check whose failure mode is "everything is
-wrong" gets turned off.
-
-For each vendored file under `test-vectors/` that carries a `source` key:
-
-0. Verify the commit you were given is a FULL 40-character hash before using it.
-   A truncated hash that remains a unique prefix resolves silently to the right
-   commit, so the instrument degrades without any signal; git refuses a
-   malformed full-length hash outright, which is the loud failure worth keeping.
-1. Read the `source` block: repo, commit, path, family.
-2. In the sibling repository, compare that family at its current HEAD against the
-   vendored copy.
-3. A difference is REAL PRODUCER DRIFT, not noise — producer corpora are minted
-   deterministically (fixed `iat`, deterministic `jti`) precisely so that a diff
-   after regeneration means something changed.
-4. If the family GREW, re-vendor and add a consumer for each new case. The
-   consumer test will fail until every case has one, which is the direction that
-   direction is fenced.
-5. If a case CHANGED, treat it as a contract change and read what moved before
-   updating — a changed expectation may mean the producer's rule changed, not
-   that the fixture was corrected.
-
-### Assertion rules for any new vendored consumer
-
-- MIRROR THE PRODUCTION CHAIN, not a convenient entry point into it. Trace the
-  real consumer and enumerate every stage it runs; assert WHICH stage refused,
-  not merely that something did. A vector executed against the wrong stage
-  carries the authority of a cross-repo contract while measuring something else,
-  which is worse than a vector nobody runs.
-- ASSERT REFUSAL WHOLE, not non-acceptance. A truncating implementation also
-  stops short of applying an over-limit set, so a non-acceptance assertion
-  cannot separate the two — and truncation is the worse failure, because the
-  caller holds a silently narrowed set it believes is complete.
-- ORDER THE ACCEPT CASE FIRST. Every refusal is satisfied by an implementation
-  that refuses everything, which on an authority path is an outage, not a fence.
-- SIGNED families: verify at the corpus's own `verification_times`, never wall
-  clock, and assert the signature VERIFIES as a precondition of any negative —
-  otherwise a key mismatch masquerades as the refusal under test. Pure-data
-  families must NOT pin a clock.
-
 ## Local prefrontal integration
 
 The daemon catalog must register the module as `prefrontal`. Callosum sends
@@ -1725,108 +1032,3 @@ agent inbox notices and flow display lookups to that module ID. The local push
 and remote-provider operations require the daemon-stamped
 `reserved:prefrontal` caller; a request body cannot supply this identity. See
 [the local caller policy](push-wire.md#local-management-caller-policy).
-
-## Landing and deploying
-
-Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
-tests, fmt, workspace clippy and cheap scans **on the Linux build server**. The
-operator's computer only submits gates and deploys; it does not build or test for normal gating.
-Quick check snapshots working-tree changes and resolves the base commit before
-submission, so selection does not depend on remote refs in the job's snapshot;
-session, call-path, store/schema and rig changes also run the daemon e2e suites
-before deployment. The protected paths are listed in `scripts/lib/quick_check.py`.
-
-Commit and fast-forward local `master`, then run `scripts/deploy-local.sh` from
-that clean branch. **`scripts/deploy-local.sh` still builds the release binary on
-the local computer**, then signs and deploys it. It is macOS-only (it signs with
-`codesign`); on Linux and Windows there is no deploy script yet. An unpushed master is allowed with a warning.
-Watch
-`ck module status callosum` and `ck --json provenance callosum`, exercise the
-phone call path, and fix forward if needed. Signing, debugger refusal, health
-wait and schema-aware automatic rollback still apply; never downgrade a store
-whose schema exceeds the backup binary's support.
-
-After observing the deploy, run `scripts/remote-gate.sh HEAD` for the exact-commit
-Linux full gate and `scripts/e2e-remote.sh` for the daemon end-to-end suites,
-then push. For full working-tree gates, `scripts/local-gates.sh [--e2e]` also
-submits itself to the Linux build server despite its historical name. `--e2e`
-and the quick-check e2e lane run `scripts/e2e-gates.sh` directly inside that same
-job, without submitting a nested job. `remote-gate.sh` marks its exact-commit job
-the same way. `CALLOSUM_IN_JOB=1` is the explicit internal marker, not an OS or
-hostname heuristic; do not set it on the submitting machine.
-
-All three submission wrappers share `scripts/lib/motor_submit.sh`. It resolves
-`subconscious` next to the repository (`../subconscious` from the repository root)
-(also for linked worktrees), snapshots it with `ck motor run --sibling`, and
-sets `SUBCONSCIOUS_ROOT` and `CALLOSUM_SUBC_TARGET_DIR=$PWD/target/subc` in the job.
-The sibling snapshot is read-only, so the daemon must build in the job's own
-writable target directory. Set `SUBCONSCIOUS_ROOT` to override sibling discovery.
-The wrapper saves its reattach secret in a private temporary directory and
-streams all suite logs. If `ck motor run` returns 200 (the build server refused
-the job before it started, so nothing ran), it submits again up to 12 times,
-15 seconds apart (3 minutes of waiting); a job that ran and failed is never
-submitted again. If it
-returns 201 (connection lost), the wrapper reattaches to the same job, up to 8
-times with growing waits, and then reports the job id to reattach by hand. It
-returns the suites' exit code and never falls back to a local build.
-`scripts/remote-gate.sh` uses the same refusal retry and reattach. Its clean
-commit checkout defaults to `~/Work/Projects/CortexKit-scratch/callosum-remote-gate`;
-set `CALLOSUM_GATE_DIR` to put it elsewhere. It must sit outside the
-repository: the build server refuses nested workspaces, and the script refuses
-a gate path inside the repository for that reason.
-`scripts/e2e-gates.sh` is the standalone Linux daemon-rig job entrypoint.
-Full gates retain every test and scan
-check, print per-stage timings/log paths, and fail if any stage fails. GitHub CI
-is paused for private-repository billing; when restored, keep the Windows
-workflow in the post-deploy loop too.
-
-Linux never compiles `#[cfg(target_os = "macos")]` code. When changing those
-paths, explicitly opt into a native check with
-`CALLOSUM_LOCAL=1 scripts/quick-check.sh [base]` or
-`CALLOSUM_LOCAL=1 scripts/local-gates.sh`. The script prints a local-run warning;
-this is an exceptional macOS-only check, not the normal gating path. Even in
-this opt-in mode, selected daemon e2e suites still use `scripts/e2e-remote.sh`.
-
-## Native Windows CI
-
-`ci.yml` runs `Test (windows)` on `windows-2025` for the same triggers as
-`Test (ubuntu)`, including pushes to `train/**` and `master`. It runs
-`cargo clippy --locked --workspace --all-targets -- -D warnings` and
-`cargo test --locked --workspace` using native Windows Rust, not WSL or a
-cross-compiler. Both test jobs have a 180-minute timeout and a SHA-pinned Cargo
-cache keyed by runner OS, lockfile and compiler version.
-
-The Windows job is unconditional. `scripts/train-push.sh` delegates the landing
-verdict to `scripts/watch-ci.sh`, which checks the entire `ci.yml` run rather
-than an allowlist of Linux jobs: a Windows failure blocks landing too. Both
-scripts are lifted unchanged from AFT and watch `tests.yml` by default, so in
-this repository run them with `WATCH_CI_WORKFLOW=ci.yml`; without it they watch
-a workflow callosum does not have. The train
-precondition checker enforces the Windows cache rules as well as the shared
-trigger, condition, concurrency and timeout rules.
-
-The normal test command does not run `#[ignore]` daemon-rig suites. Those need a
-sibling `ck-subc` build and POSIX process-group teardown; continue to run the
-rigs on the Linux build server with `scripts/local-gates.sh --e2e`. Native Windows
-CI is runtime evidence for the non-ignored suite, not a Windows daemon installation,
-router discovery or WAN-probe test.
-
-Windows directory synchronization currently has an explicit interim no-op
-policy: file bytes are synced before publication and NTFS rename is atomic,
-but a freshly created directory entry may be lost after an immediate power
-cut. Unix directory sync and error handling remain unchanged.
-`windows_directory_sync_returns_ok_without_opening_parent` in
-`crates/fed-core/src/identity.rs` pins the no-op on every platform. The
-retirement journal retains the Windows read access needed for locking without
-changing append placement. Pairing confirmation reads through that
-same locked handle because Windows byte-range locks deny reads from a second
-handle. This interim policy should be replaced by a shared helper, planned in
-the cortexkit commons crates, that replaces a file durably on every platform,
-including making the directory entry survive a power cut on Windows. See
-cross-platform census findings 7, 8 and 12.
-
-`.gitattributes` preserves committed fixture bytes instead of relying on a
-CI-only Git configuration. Every Rust source retains LF line endings so
-structural scanners match exact source lines. Both test jobs print
-`git ls-files --eol` for the pinned files and check
-that fixture checkout bytes match the index.

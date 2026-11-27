@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Scan every vendored corpus for module ids that are not on the allowlist.
 
-The runbook's drift check ("Vendored cross-repo vectors") described this
-procedure in prose. Prose is re-derived by hand each time, and the parts most
-easily dropped are the coverage assertions rather than the search itself --
-which is the exact failure this check exists to catch. So it is a script.
+See docs/development.md for the companion procedure to compare vendored files
+with the producer's current corpora. This script checks the copies in this
+repository and checks that its own discovery methods can detect a retired ID.
 
 WHAT IT REFUSES, and why each refusal exists:
 

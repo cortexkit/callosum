@@ -557,7 +557,6 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// Enforces invariant `F12-POLICY-COMPLETE`.
     #[cfg(test)]
     #[test]
     fn a_member_row_cannot_exist_without_a_complete_policy() {
@@ -625,7 +624,6 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// Enforces invariant `F12-SEVERITY-DERIVED`.
     #[cfg(test)]
     #[test]
     fn schema_rejects_contradictory_severity_and_fence() {
@@ -753,7 +751,6 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// Enforces invariant `F12-EMPTY-NOT-NULL`.
     #[cfg(test)]
     #[test]
     fn empty_exposure_is_not_null_exposure() {
@@ -1265,8 +1262,8 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// Enforces invariant `F12-CONFLICT-DURABLE`, defined in
-    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    /// After reopening the store, neither conflicting payload may be accepted
+    /// at the version where the conflict was recorded.
     #[cfg(test)]
     #[test]
     fn an_authority_version_conflict_survives_restart() {
@@ -1353,8 +1350,7 @@
         drop(reopened);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// Enforces invariant `F12-CLASS-FLOOR`, defined in
-    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+    /// Concurrent account writes must leave the org floor at their maximum.
     #[cfg(test)]
     #[test]
     fn concurrent_account_floor_advances_keep_the_org_max_consistent() {
@@ -1425,8 +1421,6 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// Enforces invariant `F12-CLASS-FLOOR`, defined in
-    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
     #[cfg(test)]
     #[test]
     fn a_lower_account_floor_arriving_last_cannot_reduce_the_org_max() {
@@ -1475,8 +1469,6 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
-    /// Enforces invariant `F12-CLASS-FLOOR`, defined in
-    /// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
     #[cfg(test)]
     #[test]
     fn lower_per_axis_floor_writes_cannot_regress_receive_watermarks() {

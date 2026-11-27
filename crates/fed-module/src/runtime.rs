@@ -215,9 +215,7 @@ pub type CatalogWatchValue = Option<Result<Arc<LocalCatalog>, IncompatibleTermin
 ///
 /// `AuthorityLocked` and `Failed` are set from a boot snapshot and from a
 /// failed boot read. The org plane is deliberately unwired, so the read finds
-/// no rows and neither fires yet; the boot read stays in the shipped build
-/// per the owner's ruling.
-// org plane deliberately unwired; boot read kept per owner ruling
+/// no rows and neither fires yet. Production still runs the boot read.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthorityBootStatus {
@@ -231,7 +229,6 @@ pub(crate) enum AuthorityBootStatus {
 ///
 /// Only the test accessors report it: the admission path asks `usable`
 /// instead, so a production build constructs none of these variants.
-// org plane deliberately unwired; boot read kept per owner ruling
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthorityAxisStatus {
@@ -254,22 +251,20 @@ struct AuthorityDomainState {
     accounts: HashMap<(String, String), RuntimeAuthorityAxis>,
     devices: HashMap<(String, String), RuntimeAuthorityAxis>,
     local_orgs: HashMap<String, RuntimeAuthorityAxis>,
-    /// Both of these are filled only from a boot snapshot. The org plane is
-    /// deliberately unwired, so the snapshot they come from is always empty;
-    /// the boot read stays in the shipped build per the owner's ruling.
-    // org plane deliberately unwired; boot read kept per owner ruling
+    /// Read only from the boot snapshot, which stays empty while the org plane
+    /// is unwired in production.
     #[cfg_attr(not(test), allow(dead_code))]
     org_floors: HashMap<String, u64>,
     regressions: HashMap<String, AuthorityRegressionLatch>,
-    // org plane deliberately unwired; boot read kept per owner ruling
+    // Read only from the boot snapshot while the org plane is unwired.
     #[cfg_attr(not(test), allow(dead_code))]
     legacy_unattributed_fence: Option<u64>,
 }
 
-/// Process authority boot projection.
+/// In-memory projection of durable org authority for the process.
 ///
-/// See `F12-AXIS-DECOMP` and `F12-BOOT-BEFORE-ADMIT` in
-/// `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+/// Local org authority, account standing and device bindings are tracked separately.
+/// Org-domain admission stays closed until the boot snapshot is ready.
 #[derive(Debug, Default)]
 pub struct AuthorityDomains {
     state: StdRwLock<AuthorityDomainState>,
@@ -1275,7 +1270,7 @@ struct ProviderGeneration {
     force_cancel: CancellationToken,
 }
 
-/// Org-domain authority captured by a session (`F12-GEN-SET`).
+/// The session generation and the authority generations captured for each org.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthoritySnapshot {
     pub session_generation: u64,

@@ -1736,7 +1736,7 @@ Notices are current state followed by changes, not a replay log:
 ```json
 {"state":"open"}
 {"state":"foreign_attempt","source_addr":"192.168.1.9"}
-{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"a6d3b1040123456789abcdef01234567"}
+{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"0123456789abcdef0123456789abcdef"}
 {"state":"granted"}
 ```
 

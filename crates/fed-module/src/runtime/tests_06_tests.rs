@@ -1410,15 +1410,10 @@
             .unwrap();
         contender.await.unwrap();
     }
-    // R3 (grace-expiry racing a successful reconnect resolves to ONE outcome).
-    // The real transition owner is ConnectionManager::run_dormant_turn, whose
-    // single tokio::select! makes the race structurally single-owner — but it is
-    // behind a live-daemon Shared, so the unit-reachable surface here is the
-    // PeerLink SLOT dimension only: whichever arm wins, the slot ends either
-    // installed-with-one-live-handle (promote) or cleared-with-none (expiry),
-    // never a half-installed slot. The EXHAUSTIVE post-transition proof over ALL
-    // dimensions (slot + retained providers + reconnect timer) against a real
-    // relay 4000 is a named H-drill acceptance item (see .cortexkit/internal-docs/designs/phase-3-plan.md H).
+    // ConnectionManager::run_dormant_turn owns the race between grace expiry and
+    // reconnect. This test exercises the slot only: reconnect installs one live
+    // handle and expiry leaves none. It does not exercise provider retention or
+    // the reconnect timer against a live relay.
     #[cfg(test)]
     #[tokio::test]
     async fn r3_dormant_resolution_has_single_visible_slot_outcome() {

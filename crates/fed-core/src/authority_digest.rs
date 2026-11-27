@@ -79,8 +79,7 @@ impl ExposureSetDigest {
 
     /// Checks a row selected by this hash before that row is reused.
     ///
-    /// The stored canonical bytes and count must match the candidate as required
-    /// by F12-HASH-VERIFY.
+    /// The stored canonical bytes and count must match the candidate.
     pub fn matches_stored(
         &self,
         stored_hash: &Digest,
@@ -560,7 +559,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing golden vector {name}"))
     }
 
-    /// F12-HASH-DOMAINSEP: frozen vectors pin both domain-separated digests.
+    /// Frozen vectors pin both domain-separated digests.
     #[test]
     fn digest_golden_vectors_pin_both_domains() {
         let golden = golden_vectors();
@@ -574,7 +573,7 @@ mod tests {
         }
     }
 
-    /// F12-HASH-GRAMMAR: vectors and near misses pin the producer byte grammar.
+    /// Vectors and near misses pin the producer byte grammar.
     #[test]
     fn hash_grammar_golden_vectors() {
         let golden = golden_vectors();
@@ -635,7 +634,7 @@ mod tests {
         );
     }
 
-    /// F12-HASH-VERIFY: a matching hash is not enough to reuse stored exposure bytes.
+    /// A matching hash is not enough to reuse stored exposure bytes.
     #[test]
     fn exposure_hash_hit_verifies_stored_bytes() {
         let digest = digest_exposure_set(&[tool("inventory", "read")]).unwrap();

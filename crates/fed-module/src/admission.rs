@@ -244,9 +244,7 @@ pub struct OrgTransportAdmission {
     pub member_device_record: Option<DeviceRecord>,
 }
 
-/// Org-scoped session authority snapshot.
-///
-/// See `F12-GEN-SET` in `.cortexkit/internal-docs/designs/f12-authority-domains.md`.
+/// The local, account and device-binding generations captured for one org in a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrgAuthoritySnapshot {
     pub org: String,
@@ -325,11 +323,9 @@ impl std::error::Error for OrgBindingRefusal {}
 /// intentional: an unavailable, unauthenticated, or stale registry seam can
 /// never degrade into JWT-only admission.
 ///
-/// NOT CALLED BY PRODUCTION CODE YET, AND THAT IS DELIBERATE. The admission
-/// path that will call it carries the org membership assertion and the device
-/// record together, and cannot be switched on until the account service can
-/// supply consistent inputs for it. Sequencing and prerequisites are in
-/// `.cortexkit/internal-docs/designs/f12-authority-domains.md` §12.
+/// This check is deliberately not called in production. The admission path
+/// needs the org membership assertion and the device record together, and
+/// cannot be enabled until the account service can supply consistent inputs.
 ///
 /// Reachability analysis therefore reports this family as dead code. DO NOT
 /// DELETE IT ON THAT REPORT: its tests are what pin the refusal ORDER above,
