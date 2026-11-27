@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Exercise the release lane without Cargo builds, Apple services or GitHub."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts.release import assets
+
+
+REVISION = "0123456789abcdef0123456789abcdef01234567"
+VERSION = "0.1.0"
+TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+WORKFLOW_PARSER = runpy.run_path(str(ROOT / "scripts/lib/workflow-gates.py"))["parse_workflow"]
+
+
+def executable(path, body):
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
+class ReleaseAssetsTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.built = self.root / "built"
+
+    def archive(self, target):
+        return self.built / f"ck-callosum-{target}.zip"
+
+    def pack(self, target):
+        assets.pack(argparse.Namespace(source=self.source, directory=self.built, target=target))
+        return self.archive(target)
+
+    def verify(self, target):
+        assets.verify_target(argparse.Namespace(directory=self.built, target=target, revision=REVISION, version=VERSION))
+
+    def build_fixture(self, version=VERSION, stamp=REVISION[:12]):
+        executable(self.source / "ck-callosum", f'''#!/bin/sh
+[ "$1" = --version ] || exit 2
+printf '%s\\n' 'ck-callosum {version} ({stamp})'
+''')
+        executable(self.source / "ck-callosum-test-vault", "#!/bin/sh\nexit 9\n")
+        return self.pack("linux-x64")
+
+    def test_package_contains_only_the_main_binary_and_checksums_its_zip(self):
+        archive = self.build_fixture()
+        with ZipFile(archive) as zipped:
+            self.assertEqual(zipped.namelist(), ["ck-callosum"])
+        self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+        self.verify("linux-x64")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(archive.with_suffix(".zip.sha256").read_bytes(),
+                         f"{digest}  ck-callosum-linux-x64.zip\n".encode("ascii"))
+
+    def test_rejects_wrong_packaged_version_or_revision_without_a_checksum(self):
+        for version, stamp in (("0.2.0", REVISION[:12]), (VERSION, "0" * 12), (VERSION, "unknown")):
+            with self.subTest(version=version, stamp=stamp):
+                archive = self.build_fixture(version, stamp)
+                with self.assertRaisesRegex(ValueError, "unexpected --version"):
+                    self.verify("linux-x64")
+                self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+                archive.unlink()
+
+    def test_rejects_zip_with_the_test_vault_even_before_running_the_binary(self):
+        archive = self.build_fixture()
+        with ZipFile(archive, "a") as zipped:
+            zipped.write(self.source / "ck-callosum-test-vault", "ck-callosum-test-vault")
+        with self.assertRaisesRegex(ValueError, "expected only a nonempty ck-callosum"):
+            self.verify("linux-x64")
+
+    def make_inventory(self):
+        for target in TARGETS:
+            name = "ck-callosum.exe" if target.startswith("windows-") else "ck-callosum"
+            executable(self.source / name, f"fixture for {target}\n")
+            archive = self.pack(target)
+            with ZipFile(archive) as zipped:
+                self.assertEqual(zipped.namelist(), [name])
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
+
+    def assemble(self, name, *, floor="1.2.3", dry_run=False):
+        output = self.root / name
+        with patch.dict(os.environ, {"CALLOSUM_REQUIRES_CORE": floor}):
+            assets.assemble(argparse.Namespace(directory=self.built, output=output, revision=REVISION,
+                                                dry_run=dry_run))
+        return output
+
+    def test_core_floor_and_manifest_include_both_windows_targets(self):
+        self.make_inventory()
+        with self.assertRaisesRegex(ValueError, "CALLOSUM_REQUIRES_CORE must be set"):
+            self.assemble("missing-floor", floor="")
+        with self.assertRaisesRegex(ValueError, "MAJOR.MINOR.PATCH"):
+            self.assemble("bad-floor", floor="v1.2.3")
+        dry = self.assemble("dry", floor="", dry_run=True)
+        public = self.assemble("public")
+        manifest = {"binaries": {"ck-callosum": {"reports": REVISION}}}
+        self.assertEqual(json.loads((dry / "release-manifest.json").read_bytes()), manifest)
+        self.assertEqual(json.loads((public / "release-manifest.json").read_bytes()),
+                         {**manifest, "requires_core": "1.2.3"})
+        expected = {f"ck-callosum-{target}.zip{suffix}" for target in TARGETS for suffix in ("", ".sha256")}
+        for output in (dry, public):
+            self.assertEqual({path.name for path in output.iterdir()}, expected | {"release-manifest.json"})
+
+    def test_missing_corrupt_or_unexpected_assets_prevent_assembly(self):
+        self.make_inventory()
+        extra = self.built / "ck-callosum-test-vault-linux-x64.zip"
+        extra.write_bytes(b"unexpected")
+        with self.assertRaisesRegex(ValueError, "wrong asset inventory:.*test-vault"):
+            self.assemble("extra")
+        extra.unlink()
+        archive = self.archive("windows-arm64")
+        archive.unlink()
+        with self.assertRaisesRegex(ValueError, r"wrong asset inventory: missing .*windows-arm64.zip"):
+            self.assemble("missing")
+        archive.write_bytes(b"changed after verification")
+        with self.assertRaisesRegex(ValueError, r"windows-arm64.zip.sha256: checksum does not match"):
+            self.assemble("corrupt")
+        self.assertFalse((self.root / "corrupt").exists())
+
+    def test_release_requires_every_native_suite_and_the_loopback_step(self):
+        names = ["Test (ubuntu)", "Test (darwin-arm64)", "Test (linux-arm64)",
+                 "Test (windows-x64)", "Test (windows-arm64)"]
+        jobs = [{"name": name, "conclusion": "success", "steps": [{"name": "Test", "conclusion": "success"}]}
+                for name in names]
+        loopback = {"name": "Two-daemon e2e (loopback)", "conclusion": "success"}
+        jobs[0]["steps"].append(loopback)
+        assets.check_ci(jobs)
+        for index, name in enumerate(names):
+            with self.subTest(job=name):
+                with self.assertRaisesRegex(ValueError, "native CI did not pass") as failure:
+                    assets.check_ci(jobs[:index] + jobs[index + 1:])
+                self.assertIn(name, str(failure.exception))
+        jobs[-1]["conclusion"] = "failure"
+        with self.assertRaisesRegex(ValueError, "windows-arm64"):
+            assets.check_ci(jobs)
+        jobs[-1]["conclusion"] = "success"
+        loopback["conclusion"] = "skipped"
+        with self.assertRaisesRegex(ValueError, "ubuntu"):
+            assets.check_ci(jobs)
+
+    def test_release_matrix_matches_ci_native_runners(self):
+        release = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]
+        ci = WORKFLOW_PARSER(str(ROOT / ".github/workflows/ci.yml"))["jobs"]
+        builds = {row["target"]: row for row in release["build"]["strategy"]["matrix"]["include"]}
+        self.assertEqual(set(builds), set(TARGETS))
+        tested = {row["target"]: row for name in ("arm64-test", "windows-test")
+                  for row in ci[name]["strategy"]["matrix"]["include"]}
+        self.assertEqual(set(tested), set(TARGETS) - {"linux-x64"})
+        self.assertEqual(tested["windows-arm64"]["runner"], "windows-11-arm")
+        self.assertEqual(tested["linux-arm64"]["runner"], "ubuntu-24.04-arm")
+        for target, row in tested.items():
+            with self.subTest(target=target):
+                self.assertEqual(builds[target]["runner"], row["runner"])
+                self.assertEqual(builds[target]["rust_target"], row["rust_target"])
+        self.assertEqual(release["build"]["needs"], "verify")
+        verify = release["verify"]
+        self.assertNotIn("if", verify)
+        native_gate = next(step for step in verify["steps"] if " check-ci " in step.get("run", ""))
+        self.assertNotIn("if", native_gate)
+
+
+class ReleaseScriptsTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+        for name in ("release-build.sh", "check-release-binaries.sh"):
+            shutil.copyfile(ROOT / "scripts" / name, self.scripts / name)
+        shutil.copytree(ROOT / "scripts/release", self.scripts / "release")
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.target = self.root / "target/release"
+        self.target.mkdir(parents=True)
+        self.image = self.target / "ck-callosum"
+        self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", PYTHON=sys.executable,
+                        RELEASE_REVISION=REVISION, RELEASE_VERSION=VERSION, RELEASE_TAG=f"v{VERSION}",
+                        CARGO_TARGET_DIR=str(self.target.parent), TMPDIR=str(self.root),
+                        PYTHONDONTWRITEBYTECODE="1")
+        self.tool("git", f'''case "$1" in
+  rev-parse) echo {REVISION} ;;
+  status) if [ -f dirty ]; then echo '?? dirty'; fi ;;
+  *) exit 90 ;;
+esac
+''')
+        self.tool("cargo", f'''case "$1" in
+  metadata) printf '%s\\n' '{{"packages":[{{"name":"fed-module","version":"{VERSION}"}}]}}' ;;
+  tree) printf '%s\\n' 'fed-module v{VERSION} (/checkout/crates/fed-module)|' \
+    "cortexkit-fed-client v{VERSION} (/checkout/crates/fed-client)|daemon-host${{EXTRA_FEATURE:-}}" ;;
+  build)
+    [ "$*" = 'build --locked --release --no-default-features -p fed-module --bin ck-callosum' ] || exit 91
+    [ "$CARGO_PROFILE_RELEASE_STRIP:$CARGO_PROFILE_RELEASE_DEBUG" = debuginfo:0 ] || exit 92
+    touch built
+    ;;
+  *) exit 93 ;;
+esac
+''')
+        self.tool("uname", 'echo "${MOCK_PLATFORM:-Linux}"\n')
+        self.tool("objdump", 'printf "%s\\n" "  0 .text  00000100" "${MOCK_DEBUG:-}"\n')
+        self.tool("llvm-objdump", 'exec objdump "$@"\n')
+        self.tool("nm", 'printf "%s\\n" "${MOCK_DEBUG:-}"\n')
+        executable(self.image, f"#!/bin/sh\necho 'ck-callosum {VERSION} ({REVISION[:12]})'\n")
+
+    def tool(self, name, script):
+        return executable(self.bin / name, "#!/bin/sh\nset -eu\n" + script)
+
+    def run_script(self, name, *args, **env):
+        return subprocess.run(["bash", str(self.scripts / name), *map(str, args)], cwd=self.root,
+                              env=dict(self.env, **env), capture_output=True, text=True, timeout=15)
+
+    def assert_failed(self, result, error):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(error, result.stderr)
+
+    def test_release_build_tag_must_match_fed_module_before_building(self):
+        result = self.run_script("release-build.sh", RELEASE_TAG="v0.2.0")
+        self.assert_failed(result, "tag v0.2.0 does not match the fed-module crate version 0.1.0")
+        self.assertFalse((self.root / "built").exists())
+
+    def test_release_build_defaults_to_one_stripped_binary(self):
+        result = self.run_script("release-build.sh")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "built").is_file())
+        self.assertIn("no fault-hooks or test-probes", result.stdout)
+        self.assertIn(f"ck-callosum {VERSION} ({REVISION[:12]})", result.stdout)
+
+    def test_dirty_tree_or_test_feature_is_rejected_before_build(self):
+        dirty = self.root / "dirty"
+        dirty.touch()
+        self.assert_failed(self.run_script("release-build.sh"), "refusing to build from a dirty tree")
+        dirty.unlink()
+        for feature in ("fault-hooks", "test-probes"):
+            with self.subTest(feature=feature):
+                self.assert_failed(self.run_script("release-build.sh", EXTRA_FEATURE=f",{feature}"),
+                                   "test features in release graph")
+        self.assertFalse((self.root / "built").exists())
+
+    def test_binary_checker_rejects_fault_hook_marker(self):
+        with self.image.open("ab") as image:
+            image.write(b"\x00fault hook rejected roster read\x00")
+        result = self.run_script("check-release-binaries.sh", self.image)
+        self.assert_failed(result, "contains the fault-hooks marker")
+
+    def test_binary_checker_rejects_unstripped_binary(self):
+        for platform, debug in (("Linux", "  9 .debug_info 00004a00"),
+                                ("Darwin", "0000000000000000 - 03 0001   OSO build/obj.o")):
+            with self.subTest(platform=platform):
+                result = self.run_script("check-release-binaries.sh", self.image,
+                                         MOCK_PLATFORM=platform, MOCK_DEBUG=debug)
+                self.assert_failed(result, "retained debug information")
+
+    def mock_signing_tools(self):
+        self.tool("security", '''printf '%s\\n' '  1) HASH "Developer ID Application: Fixture (TEAM)"'
+''')
+        self.tool("codesign", '''case "$1" in
+  --force)
+    [ "$*" = '--force --options runtime --timestamp --sign Developer ID Application: Fixture (TEAM) --identifier ck-callosum target/release/ck-callosum' ] || exit 95
+    printf '%s\\n' '# signed' >> "$9"
+    ;;
+  --verify) [ "$2" = --strict ] && test -s "$3" ;;
+  -d)
+    case "$2" in
+      --verbose=4)
+        printf '%s\\n' "Identifier=${MOCK_IDENTIFIER:-ck-callosum}" \
+          "CodeDirectory flags=0x10000(${MOCK_FLAGS:-runtime})" 'Authority=Developer ID Application: Fixture (TEAM)' >&2
+        ;;
+      --entitlements) printf '%s' "${MOCK_ENTITLEMENTS:-}" ;;
+      *) exit 96 ;;
+    esac
+    ;;
+  *) exit 97 ;;
+esac
+''')
+        self.tool("xcrun", '''[ "$1 $2" = 'notarytool submit' ] && test -f "$3"
+printf '{"status":"%s"}\\n' "${MOCK_NOTARY_STATUS:-Accepted}"
+''')
+
+    def test_macos_requires_matching_signature_and_accepted_notarization(self):
+        self.mock_signing_tools()
+        key = self.root / "mock.key"
+        key.touch()
+        env = dict(APP_STORE_CONNECT_API_KEY_PATH=str(key), APP_STORE_CONNECT_API_KEY_ID="mock",
+                   APP_STORE_CONNECT_API_ISSUER_ID="mock")
+        script = "release/macos-sign-notarize.sh"
+        for name, bad, error in (("identifier", {"MOCK_IDENTIFIER": "other"}, "wrong signing identifier"),
+                                 ("runtime", {"MOCK_FLAGS": "adhoc"}, "hardened runtime is missing"),
+                                 ("entitlements", {"MOCK_ENTITLEMENTS": "get-task-allow"}, "signed with entitlements"),
+                                 ("notary", {"MOCK_NOTARY_STATUS": "Invalid"}, "notarization was not accepted")):
+            with self.subTest(name=name):
+                result = self.run_script(script, "target/release", name, "darwin-arm64", **env, **bad)
+                self.assert_failed(result, error)
+        passed = self.run_script(script, "target/release", "accepted", "darwin-arm64", **env)
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        with ZipFile(self.root / "accepted/ck-callosum-darwin-arm64.zip") as zipped:
+            self.assertIn(b"# signed\n", zipped.read("ck-callosum"))
+        rejected = subprocess.run(
+            [sys.executable, str(self.scripts / "release/assets.py"), "verify-target", "accepted", "darwin-arm64",
+             VERSION, REVISION], cwd=self.root, env=dict(self.env, MOCK_IDENTIFIER="other"),
+            capture_output=True, text=True, timeout=15)
+        self.assert_failed(rejected, "wrong signing identifier")
+        sidecar = self.root / "accepted/ck-callosum-darwin-arm64.zip.sha256"
+        self.assertFalse(sidecar.exists())
+        checked = subprocess.run(rejected.args, cwd=self.root, env=self.env,
+                                 capture_output=True, text=True, timeout=15)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertTrue(sidecar.is_file())
+
+    def test_draft_is_published_only_after_download_and_tag_checks(self):
+        workflow = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))
+        publish = workflow["jobs"]["publish"]
+        self.assertEqual(publish["if"], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')")
+        self.assertEqual(workflow["permissions"]["contents"], "read")
+        self.assertEqual(publish["permissions"]["contents"], "write")
+        step = next(step for step in publish["steps"] if "run" in step)
+        release = self.root / "release-assets"
+        release.mkdir()
+        (release / "release-manifest.json").write_text("mock manifest\n")
+        self.tool("gh", '''case "$1 $2" in
+  'release create')
+    [ "$3" = v0.1.0 ] && [ "$5 $6" = '--draft --verify-tag' ]
+    ;;
+  'release download')
+    cp -r release-assets draft-assets
+    if [ "${MOCK_CORRUPT:-0}" = 1 ]; then
+      echo corrupt >draft-assets/release-manifest.json
+    fi
+    ;;
+  'api repos/test/repo/commits/refs%2Ftags%2Fv0.1.0') printf '%s\\n' "$MOCK_TAG_REVISION" ;;
+  'release edit') [ "$4" = --draft=false ] && touch published ;;
+  *) exit 98 ;;
+esac
+''')
+        for corrupt, revision in (("1", REVISION), ("0", "0" * 40), ("0", REVISION)):
+            with self.subTest(corrupt=corrupt, revision=revision):
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+                                        cwd=self.root, capture_output=True, text=True, timeout=15,
+                                        env=dict(self.env, GITHUB_REF_NAME="v0.1.0", GITHUB_REPOSITORY="test/repo",
+                                                 MOCK_CORRUPT=corrupt, MOCK_TAG_REVISION=revision))
+                published = corrupt == "0" and revision == REVISION
+                self.assertEqual(result.returncode == 0, published, result.stderr + result.stdout)
+                self.assertEqual((self.root / "published").exists(), published)
+                shutil.rmtree(self.root / "draft-assets")
+
+
+if __name__ == "__main__":
+    unittest.main()

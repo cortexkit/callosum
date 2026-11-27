@@ -1,0 +1,262 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # Rehearse build, signing and assembly without writing to GitHub Releases.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Set to the oldest public core daemon that can run this release.
+  CALLOSUM_REQUIRES_CORE: ''
+
+jobs:
+  verify:
+    name: Verify release version and source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Test the release scripts
+        run: env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_release.py
+
+      - name: Compare the tag against the fed-module crate version
+        id: source
+        shell: bash
+        run: |
+          revision=$(git rev-parse HEAD)
+          [[ "$revision" == "$(git rev-parse --verify "${GITHUB_SHA}^{commit}")" ]]
+          flags=()
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            flags+=(--tag "$GITHUB_REF_NAME")
+          fi
+          version=$(python3 scripts/release/assets.py release-version "${flags[@]}")
+          printf 'revision=%s\nversion=%s\n' "$revision" "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Require passing native push CI for all five targets
+        shell: bash
+        env:
+          REVISION: ${{ steps.source.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 scripts/release/assets.py check-floor
+          fi
+          if ! git merge-base --is-ancestor "$REVISION" origin/master; then
+            echo "::error::$REVISION has not landed on origin/master"
+            exit 1
+          fi
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$REVISION" --branch master \
+            --event push --status success --limit 100 --json databaseId --jq '.[].databaseId')
+          for run in $runs; do
+            jobs=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs)
+            if python3 scripts/release/assets.py check-ci <<< "$jobs"; then
+              echo "Verified push CI run $run for $REVISION"
+              exit 0
+            fi
+          done
+          echo "::error::no successful ci.yml push run on master for $REVISION passed all five native suites"
+          exit 1
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+          - target: linux-x64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+          - target: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+          - target: windows-x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+          - target: windows-arm64
+            runner: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      PYTHON: python
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable-${{ matrix.rust_target }}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Build and inspect the production binary
+        run: |
+          case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
+            arm64:ARM64|x64:X64) ;;
+            *) echo "::error::$RELEASE_TARGET cannot be built natively on $RUNNER_ARCH"; exit 1 ;;
+          esac
+          rust_host=$(rustc -vV | awk '/^host: / { sub(/\r$/, "", $2); print $2 }')
+          if [[ "$rust_host" != "$RUST_TARGET" ]]; then
+            echo "::error::expected a native $RUST_TARGET toolchain, got $rust_host"
+            exit 1
+          fi
+          bash scripts/release-build.sh
+
+      - name: Import Developer ID certificate
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
+          DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
+        run: |
+          : "${DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64:?missing Developer ID certificate}"
+          : "${DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD:?missing Developer ID certificate password}"
+          umask 077
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          password=$(python -c 'import secrets; print(secrets.token_urlsafe(32))')
+          export CERTIFICATE_PATH="$RUNNER_TEMP/developer-id.p12"
+          python -c 'import base64,os; open(os.environ["CERTIFICATE_PATH"], "wb").write(base64.b64decode(os.environ["DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64"]))'
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$CERTIFICATE_PATH" -k "$keychain" -P "$DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security list-keychains -d user -s "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          rm -f "$CERTIFICATE_PATH"
+
+      - name: Sign, package and notarize the macOS archive
+        if: runner.os == 'macOS'
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+        run: |
+          : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
+          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
+          umask 077
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
+          unset APP_STORE_CONNECT_API_KEY
+          bash scripts/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET"
+
+      - name: Remove signing credentials
+        if: always() && runner.os == 'macOS'
+        run: |
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8"
+          keychain="$RUNNER_TEMP/developer-id.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security delete-keychain "$keychain"
+          fi
+
+      - name: Package Linux and Windows archives
+        if: runner.os != 'macOS'
+        run: python scripts/release/assets.py pack target/release target/release-assets "$RELEASE_TARGET"
+
+      - name: Verify the packaged binary and checksum the final ZIP
+        run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-${{ matrix.target }}
+          path: target/release-assets/
+          if-no-files-found: error
+
+  assemble:
+    name: Verify all assets and generate the release manifest
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: build-*
+          path: built-assets
+          merge-multiple: true
+
+      - name: Verify inventory, checksums and manifest inputs
+        shell: bash
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: |
+          flags=()
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            flags+=(--dry-run)
+          fi
+          python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" "${flags[@]}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    name: Verify uploaded draft and publish release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: [verify, assemble]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Upload to a draft, verify remote bytes, then publish
+        shell: bash
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
+            --title "Callosum $GITHUB_REF_NAME" --generate-notes
+          gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
+          diff -r release-assets draft-assets
+          tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_revision" != "$RELEASE_REVISION" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME no longer refers to $RELEASE_REVISION; leaving the release as a draft"
+            exit 1
+          fi
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest
