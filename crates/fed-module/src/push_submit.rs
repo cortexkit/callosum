@@ -452,6 +452,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
     // The caps below are the literal numbers from docs/push-wire.md, not the
@@ -538,6 +539,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
@@ -569,6 +571,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
@@ -608,6 +611,7 @@ mod tests {
             assert_eq!(sent, request(&body(params())).unwrap());
             assert_eq!(sent.as_object().unwrap().len(), 6);
             assert!(sent.get("title").is_none() && sent.get("body").is_none());
+            drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -622,6 +626,7 @@ mod tests {
             response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
             json!({"ok":false,"error":"rendezvous_unavailable","retryable":true})
         );
+        drop(reader);
         let (url, task) = push_device_stub("400 Bad Request", b"{}".to_vec()).await;
         let reader = test_push_device_reader(&url, &root);
         assert_eq!(
@@ -643,6 +648,7 @@ mod tests {
                 matches!(handle(reader.as_ref(),Some(&caller()),&body(params())).await,HandlerOutcome::Error { code,.. } if code=="fed_target_unavailable")
             );
         }
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
@@ -657,6 +663,7 @@ mod tests {
                 "HTTP {status} does not prove non-delivery"
             );
             task.await.unwrap();
+            drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -672,6 +679,7 @@ mod tests {
                 "HTTP {status} has no defined delivery outcome"
             );
             task.await.unwrap();
+            drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -698,6 +706,7 @@ mod tests {
                 "HTTP {status} must not be followed"
             );
             task.await.unwrap();
+            drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -764,6 +773,7 @@ mod tests {
             "an oversized streamed reply does not prove non-delivery"
         );
         task.await.unwrap();
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
@@ -781,6 +791,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
             task.await.unwrap();
+            drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -809,6 +820,7 @@ mod tests {
             json!({"ok":false,"error":"rendezvous_indeterminate","retryable":true})
         );
         task.await.unwrap();
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

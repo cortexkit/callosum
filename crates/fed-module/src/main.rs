@@ -4808,6 +4808,7 @@ mod tests {
             let request = String::from_utf8(request.await.unwrap()).unwrap();
             assert!(request.starts_with(&format!("GET /v1/push/device/{target} HTTP/1.1\r\n")));
             assert!(request.contains("authorization: Bearer test-device-bearer"));
+            drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -4830,6 +4831,7 @@ mod tests {
                 .is_err(),
             "malformed input must be rejected before contacting the cloud"
         );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -4845,6 +4847,7 @@ mod tests {
         assert_push_device_read_error(
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
 
         let root = temp_dir("push-device-missing-credential");
@@ -4856,6 +4859,7 @@ mod tests {
         assert_push_device_read_error(
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
 
         let root = temp_dir("push-device-source-unavailable");
@@ -4866,6 +4870,7 @@ mod tests {
         assert_push_device_read_error(
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
 
         for status in ["401 Unauthorized", "403 Forbidden"] {
@@ -4877,6 +4882,7 @@ mod tests {
                 handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
             );
             request.await.unwrap();
+            drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
 
@@ -4887,6 +4893,7 @@ mod tests {
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
         request.await.unwrap();
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
 
         let root = temp_dir("push-device-unknown-state");
@@ -4897,6 +4904,7 @@ mod tests {
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
         request.await.unwrap();
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
 

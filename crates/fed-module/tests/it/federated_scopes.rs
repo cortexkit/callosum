@@ -1,5 +1,4 @@
 //! Real-daemon coverage for roster base scopes and Cingulate-only onward routes.
-#![cfg(unix)]
 
 use crate::common::{
     self, ckdev_binary,
@@ -90,7 +89,10 @@ pub(super) fn fixture() -> PathBuf {
         .status()
         .unwrap();
     assert!(status.success(), "federated scope fixture must build");
-    let published = ckdev_binary(target.join("debug/examples/federated_scope_fixture"));
+    let published = ckdev_binary(target.join("debug/examples").join(format!(
+        "federated_scope_fixture{}",
+        std::env::consts::EXE_SUFFIX
+    )));
     drop(lock);
     published
 }

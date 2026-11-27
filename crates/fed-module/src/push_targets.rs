@@ -300,6 +300,7 @@ mod tests {
         );
         assert!(bytes.windows(raw.len()).any(|window| window == raw));
         task.await.unwrap();
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -366,6 +367,7 @@ mod tests {
             .unwrap();
         assert!(events.recv().await.is_some());
         assert!(events.recv().await.is_some());
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
 

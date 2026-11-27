@@ -145,12 +145,12 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
 
 /// Placement on another computer runs `ck-callosum --version` to confirm which
 /// build landed, so it prints exactly one line naming the crate version and the
-/// 12-hex commit the binary was built from, and exits 0. The test expects
-/// `build.rs` to have resolved HEAD to a commit; a build where it could not
-/// prints `unknown` in place of the commit and fails here.
+/// 12-hex commit the binary was built from, and exits 0. A source snapshot
+/// without Git metadata must report `unknown` rather than invent a commit.
 #[test]
 fn version_prints_the_crate_version_and_build_commit_and_exits_zero() {
     let prefix = format!("ck-callosum {} (", env!("CARGO_PKG_VERSION"));
+    let source_snapshot = env!("CK_CALLOSUM_BUILD_TREE_STATE") == "no_git_dir";
     for flag in ["--version", "-V"] {
         let output = cli_command().arg(flag).output().unwrap();
         assert!(output.status.success(), "{flag} must exit 0: {output:?}");
@@ -161,13 +161,17 @@ fn version_prints_the_crate_version_and_build_commit_and_exits_zero() {
             .strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(')'))
             .unwrap_or_else(|| panic!("{flag} printed {:?}, expected {prefix}<sha>)", lines[0]));
-        assert!(
-            sha.len() == 12
-                && sha
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-            "{flag} must name a 12-hex build commit, got {sha:?}"
-        );
+        if source_snapshot {
+            assert_eq!(sha, "unknown", "{flag} must not invent a build commit");
+        } else {
+            assert!(
+                sha.len() == 12
+                    && sha
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{flag} must name a 12-hex build commit, got {sha:?}"
+            );
+        }
     }
 }
 
