@@ -1575,16 +1575,9 @@
         assert_eq!(generations, vec![101, 102]);
         harness.cleanup();
     }
-    // R4 (revoke/tombstone during dormant tears the peer down and refuses
-    // reconnect). The real path is close_active_for_tombstone's dormant arm,
-    // which calls teardown_reachable_close and takes the dormant state — behind
-    // a live-daemon ConnectionManager, so unit-unreachable. What IS unit-reachable
-    // is the SLOT-CLEAR SEMANTICS that teardown relies on: clearing the link
-    // fails parked demand as Closed and leaves no reconnectable handle. The real
-    // "revoke lands during live dormancy → providers torn down, parked demand
-    // cleared, reconnect refused" path is a named H-drill acceptance item
-    // (.cortexkit/internal-docs/designs/phase-3-plan.md H). This test is named for the slot semantics it
-    // actually drives, not the tombstone control path it does not.
+    // Dormant tombstone handling relies on clearing the link to fail parked
+    // demand and leave no reconnectable handle. This test exercises slot
+    // clearing, not the full tombstone path through the connection manager.
     #[cfg(test)]
     #[tokio::test]
     async fn dormant_slot_clear_fails_parked_demand_and_leaves_no_handle() {

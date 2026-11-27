@@ -1,0 +1,128 @@
+# Developing Callosum
+
+## Vendored cross-repo vectors: drift check
+
+Run `python3 test-vectors/scan-vendored-ids.py` (`--verbose` for per-file counts).
+CI runs this check too. The scanner checks the snapshots in this repository, not
+the current files in the producing repositories.
+
+Producer-generated vectors check what another implementation actually emits,
+rather than what Callosum expects it to emit. Each vendored corpus records its
+source repository, commit, path and family in its `source` block. The consuming
+tests' `every_vendored_case_has_a_consumer` checks catch a vendored case with no
+consumer, but they cannot catch a producer adding cases that are not yet vendored.
+
+### What the scanner checks
+
+Module IDs can occur inside base64url-encoded JWS payloads. A plaintext search
+cannot see them. The scanner checks plaintext as well as IDs found by two
+independent methods: walking three-segment JWS tokens and decoding their payloads,
+and sweeping for base64-looking segments without assuming a token shape. The
+segment sweep must find every ID the token walk found. It can find more: an
+unsigned token has an empty signature segment, so the three-segment walk misses it.
+
+The scanner refuses an empty allowlist, unknown module IDs, or a scan that finds
+no IDs or only synthetic ones. Synthetic control tokens check that both
+discovery methods can find a known retired ID. The controls use realistic
+segment lengths so they exercise the same discovery logic as the corpora.
+
+### Compare against producer corpora
+
+Before a release or after a producer reports a corpus change:
+
+1. Run `find test-vectors -type f` and identify every file with a `source` block.
+   Do not rely on a producer's list of the corpora it believes Callosum vendors.
+2. Read each `source` block, verify the full 40-character commit hash, and
+   compare the vendored family with the current family in the producer checkout.
+3. Treat any difference as producer drift. Deterministic values such as `iat`
+   and `jti` prevent incidental changes when the vectors are regenerated.
+4. Re-vendor new cases and add a consumer for each. For a changed case, check
+   whether the producer changed a contract or corrected a fixture before updating.
+
+### Add a vector consumer
+
+- Exercise the stages the production consumer runs, and assert which stage
+  rejected a bad case rather than only asserting that something rejected it.
+- Assert that a refused input was not partially applied. Truncating an over-limit
+  set is not a refusal.
+- Run an acceptance case before the refusal cases, so a consumer that refuses
+  every input cannot pass.
+- For signed families, verify at the corpus's `verification_times`, not the
+  wall clock. Assert the signature verifies before testing a refusal that depends
+  on later checks. Pure-data families do not need a clock.
+
+## Landing and deploying
+
+Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
+tests, formatting, workspace Clippy and scans on the Linux build server. Quick
+check snapshots the working tree and resolves the base before submitting the
+job. Session, call-path, store/schema and test-harness changes also select the
+daemon end-to-end suites. The protected paths are in `scripts/lib/quick_check.py`.
+
+To deploy on macOS, commit and fast-forward local `master`, then run
+`scripts/deploy-local.sh` from the clean branch. The script builds the release
+binary locally and uses `codesign`; there is no Linux or Windows deploy script.
+Watch `ck module status callosum` and `ck --json provenance callosum` and exercise
+the phone call path. The script checks signing, debugger refusal and daemon health.
+It can roll back only when the backup binary supports the current store schema.
+
+After verifying the deployment, run `scripts/remote-gate.sh HEAD` for the
+exact-commit Linux gate and `scripts/e2e-remote.sh` for the daemon end-to-end
+suites, then push. To check the working tree, `scripts/local-gates.sh [--e2e]`
+also submits to the Linux build server. The `--e2e` and quick-check end-to-end
+lanes run `scripts/e2e-gates.sh` directly in that job. Do not set
+`CALLOSUM_IN_JOB=1` on the submitting machine; the wrappers set it inside the
+remote job to prevent nested submissions.
+
+The submission wrappers use `scripts/lib/motor_submit.sh`. By default it finds
+`subconscious` next to the repository, including when run in a linked worktree;
+set `SUBCONSCIOUS_ROOT` to override discovery. It snapshots the sibling using
+`ck motor run --sibling` and sets `SUBCONSCIOUS_ROOT` and
+`CALLOSUM_SUBC_TARGET_DIR=$PWD/target/subc` in the job so the daemon builds
+outside the read-only sibling snapshot.
+
+The wrappers stream suite logs and return the suites' exit code. They retry
+refused submissions (`ck motor run` exit 200) and reattach to the same job after
+connection loss (exit 201); they never restart a job that ran and failed or fall
+back to a local build. `scripts/remote-gate.sh` uses a clean checkout outside the
+repository; set `CALLOSUM_GATE_DIR` to override its location. The build server
+rejects nested workspaces. `scripts/e2e-gates.sh` is the standalone Linux entry
+point for the daemon suites. Full gates print timings and log paths and fail if
+any stage fails.
+
+Linux does not compile `#[cfg(target_os = "macos")]` code. For changes to those
+paths, opt into a native check with `CALLOSUM_LOCAL=1 scripts/quick-check.sh [base]`
+or `CALLOSUM_LOCAL=1 scripts/local-gates.sh`. Selected daemon end-to-end suites
+still run through `scripts/e2e-remote.sh`.
+
+## Native Windows CI
+
+`ci.yml` runs `Test (windows)` on `windows-2025` for the same triggers as
+`Test (ubuntu)`, including pushes to `train/**` and `master`. It runs
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and
+`cargo test --locked --workspace` using native Windows Rust, not WSL or a
+cross-compiler. Both jobs have a 180-minute timeout and a SHA-pinned Cargo cache
+keyed by runner OS, lockfile and compiler version.
+
+`scripts/train-push.sh` delegates the landing verdict to `scripts/watch-ci.sh`,
+which checks the whole workflow, so failures on Windows block landing too. Run
+both scripts with `WATCH_CI_WORKFLOW=ci.yml` in this repository; their default is
+`tests.yml`. The train precondition checker enforces the Windows cache rules and
+the shared trigger, condition, concurrency and timeout rules.
+
+The normal test command does not run `#[ignore]` daemon end-to-end suites. Those
+need a sibling `ck-subc` build and POSIX process-group teardown. Run them on the
+Linux build server with `scripts/local-gates.sh --e2e`. Windows CI tests the
+non-ignored suite, not Windows daemon installation, router discovery or WAN probes.
+
+Windows directory synchronization is a no-op: file bytes are synced before
+publication and NTFS rename is atomic, but a newly created directory entry may
+be lost after an immediate power cut. Unix directory sync is unaffected. The
+retirement journal retains the Windows read access needed for locking, and
+pairing confirmation reads through the locked handle because Windows byte-range
+locks deny reads from a second handle.
+
+`.gitattributes` preserves committed fixture bytes and Rust source LF line
+endings, so structural checks can match exact source lines. Both test jobs print
+`git ls-files --eol` for the pinned files and compare checked-out fixture bytes
+against the index.

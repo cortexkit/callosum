@@ -444,9 +444,8 @@ mod tests {
     // dual_pop_known_answer_vectors_match_expected_bytes, and the workerd
     // RelayDO is asserted to accept/reject exactly those constructions in the
     // TS suite; canonical JSON is golden both ways). What this test cannot
-    // show is the real thing: the Rust dialer completing this sequence
-    // against the deployed relay over the real network. That is checked by a
-    // manual relay drill (docs/runbook.md, "Relay + dormant drills").
+    // show is the Rust dialer completing this sequence against a deployed
+    // relay over a real network.
     //
     // The stand-in server's framing is SPEC-DERIVED: it emits RelayChallenge and
     // relay_ready and parses relay_hello through fed-core's own

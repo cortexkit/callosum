@@ -26,6 +26,7 @@ notifications work across all of them.
 - [Notifications and local management operations](docs/push-wire.md)
 - [Concurrency limits](docs/concurrency-limits.md)
 - [Operator runbook](docs/runbook.md)
+- [Development procedures](docs/development.md)
 
 Shared test vectors for other implementations are in `test-vectors/`.
 

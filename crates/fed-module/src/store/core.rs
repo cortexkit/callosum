@@ -71,8 +71,7 @@ impl FedStore {
                 outcome.recorded, outcome.chain_max, outcome.recorded
             )));
         }
-        // F12-CLASS-BUDGET requires boot to fail closed when durable authority
-        // cannot be measured within its bounds.
+        // Refuse to boot if durable authority cannot be measured within its bounds.
         probe_authority_byte_budget(&store)?;
         probe_authority_row_budget(&store)?;
         backfill_rdv_tombstone_summaries(&store)?;

@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! WAN mutating drill driver: run the steps in order — latency, partition,
-//! status, then raw retry — against an already-running origin daemon and WAN
-//! box.
+//! WAN mutation test driver: run the steps in order — latency, partition,
+//! status, then raw retry — against running origin and serving daemons.
 //!
-//! docs/runbook.md §WAN-mutating documents the full operator sequence.
-//!
-//! Each test is env-driven and ignored by default because it touches the live
-//! rig.
+//! Each test reads its configuration from the environment and is ignored by
+//! default because it uses a live deployment.
 //!
 //! Run: cargo test -p fed-module --test it -- wan_mutating:: --ignored --nocapture
 
