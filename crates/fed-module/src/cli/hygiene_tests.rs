@@ -249,6 +249,7 @@ fn daemon_login_keeps_store_tombstones_and_replaces_the_token_and_pin() {
             "pin_digest": cortexkit_fed_client::credential_pin_digest("", &pin),
         })
     );
+    drop(source);
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -9902,6 +9902,15 @@ mod tests {
         drop(fwd);
         drop(dispatch);
         drop(rx);
+        // An admitted mutation can outlive its session to record its outcome.
+        // Receiving its terminal doesn't join the task that sent it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while Arc::strong_count(&store) != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("ledgered dispatch did not release its store references");
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

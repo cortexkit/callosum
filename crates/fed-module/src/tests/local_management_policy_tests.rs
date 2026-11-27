@@ -34,6 +34,7 @@ async fn push_device_reply_rejects_body_over_64_kib_and_accepts_the_limit() {
         "oversized worker reply was not rejected by the body cap: {error}"
     );
     task.await.unwrap();
+    drop(reader);
     std::fs::remove_dir_all(&root).unwrap();
 
     let root = temp_dir("push-device-reply-cap-boundary");
@@ -43,6 +44,7 @@ async fn push_device_reply_rejects_body_over_64_kib_and_accepts_the_limit() {
     let reader = test_push_device_reader(&url, &root);
     assert_eq!(reader.read(&target).await.unwrap(), at_limit);
     task.await.unwrap();
+    drop(reader);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -510,7 +512,7 @@ async fn deferred_access_tool_dispatch_uses_bound_surface_and_scope() {
             "missing operation-specific log line {prefix:?}: {local:?}"
         );
     }
-    drop(module);
+    module.shutdown().await;
     drop(state);
     drop(handler);
     drop(store);
