@@ -583,9 +583,19 @@ mod tests {
     use subc_protocol::scope::{ScopeAttributes, ScopeKind};
 
     struct Fixture {
+        // Fields drop in declaration order; close SQLite before removing its directory.
         store: Arc<FedStore>,
-        root: std::path::PathBuf,
+        root: RemoveDir,
     }
+
+    struct RemoveDir(std::path::PathBuf);
+
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
     impl Fixture {
         fn new() -> Self {
             let root =
@@ -601,19 +611,14 @@ mod tests {
             };
             Self {
                 store: Arc::new(FedStore::open(&descriptor).unwrap()),
-                root,
+                root: RemoveDir(root),
             }
         }
         fn conn(&self) -> rusqlite::Connection {
-            rusqlite::Connection::open(self.root.join("store.db")).unwrap()
+            rusqlite::Connection::open(self.root.0.join("store.db")).unwrap()
         }
         fn counts(&self) -> (u64, u64) {
             self.conn().query_row("SELECT (SELECT COUNT(*) FROM deferred_calls), (SELECT COUNT(*) FROM deferred_receipts)",[],|row|Ok((row.get(0)?,row.get(1)?))).unwrap()
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.root).unwrap();
         }
     }
     fn caller(agent: &str) -> Caller {

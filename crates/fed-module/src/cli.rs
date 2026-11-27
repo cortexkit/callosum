@@ -2669,6 +2669,8 @@ mod tests {
         client.recover().await.unwrap();
         assert!(enrollment_key_path(&device, &old.public().to_hex()).exists());
         assert_eq!(secrets.credential().unwrap().device_token, token);
+        drop(client);
+        drop(secrets);
         fs::remove_dir_all(dir).unwrap();
     }
 
