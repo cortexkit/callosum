@@ -2187,3 +2187,84 @@ async fn share_framed_newest_session_releases_old_reservation_wait() {
     assert_eq!(pool.available_permits(), SHARE_PEER_BYTES_MAX);
     drop(session); h.cleanup();
 }
+
+#[tokio::test]
+async fn share_session_logs_open_and_close_with_call_count() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _dispatch) = context(&mut h);
+    let peer_name = fed_core::pairing::display_safe(&session.peer.name);
+    let peer_fp = session.peer.public_key.fingerprint();
+    let fp8 = peer_fp[..8].to_owned();
+    let mark = crate::rdv_control::install_test_logger();
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    // The serving task logs the open line, so it can land after `share_ready`
+    // arrives; wait for it instead of assuming the order.
+    async fn wait_for_share_line(mark: usize, fp8: &str, needle: &str) -> String {
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let hit = crate::rdv_control::test_records_since(mark)
+                    .into_iter()
+                    .find(|record| {
+                        record.target == "runtime"
+                            && record.level == tracing::Level::INFO
+                            && record.message.contains(fp8)
+                            && record.message.contains(needle)
+                    });
+                if let Some(hit) = hit {
+                    return hit.message;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("share log line")
+    }
+    let open = wait_for_share_line(mark, &fp8, "share hello with").await;
+    assert_eq!(
+        open,
+        format!(
+            "share hello with {peer_name} ({fp8}) settled version v1; via relay; budget 8 calls"
+        )
+    );
+    for suffix in 1..=2 {
+        assert_eq!(
+            phone.call(&share_id(suffix), "messages.send").await.body,
+            b"answer"
+        );
+    }
+    phone
+        .send(&fed_core::session::bye_header(BYE_SHARE_DONE, "done"), &[])
+        .await;
+    let closed = wait_for_share_line(mark, &fp8, "share session with").await;
+    assert!(
+        closed.starts_with(&format!(
+            "share session with {peer_name} ({fp8}) closed after "
+        )),
+        "close line names the peer and its lifetime: {closed}"
+    );
+    assert!(
+        closed.contains(&format!(
+            "; served 2 calls: peer closed ({BYE_SHARE_DONE})"
+        )),
+        "close line carries the call count and the peer's bye: {closed}"
+    );
+    for needle in ["share hello with", "share session with"] {
+        let lines = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|record| {
+                record.target == "runtime"
+                    && record.level == tracing::Level::INFO
+                    && record.message.contains(&fp8)
+                    && record.message.contains(needle)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines.len(),
+            1,
+            "one share session leaves exactly one {needle} line"
+        );
+    }
+    drop(session);
+    h.cleanup();
+}

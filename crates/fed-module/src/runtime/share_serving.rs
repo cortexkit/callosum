@@ -189,6 +189,7 @@ pub(super) async fn prepare(
         return;
     }
     let replaced = context.share_slot.replace();
+    let remote = raw.remote_endpoint;
     let v2 = fed_core::session::share_v2_negotiated(&ours.features, &negotiated.peer_features);
     let (driver, handle, events) =
         SessionDriver::new(raw.stream, raw.noise, negotiated, ours.clone());
@@ -219,6 +220,7 @@ pub(super) async fn prepare(
                 handle.clone(),
                 events,
                 replaced,
+                remote,
             )
             .await;
         }
@@ -243,9 +245,72 @@ async fn serve(
     v2: bool,
     epoch: String,
     handle: SessionHandle,
+    events: mpsc::Receiver<SessionEvent>,
+    replaced: watch::Receiver<&'static str>,
+    remote: RemoteEndpoint,
+) {
+    // The open line mirrors the ordinary session's hello line: the same peer
+    // facts the ordinary path prints that exist here, plus the negotiated
+    // share version and the per-session call budget that version carries.
+    // Call bodies and payloads never reach a log line, only these handshake
+    // facts. The close line below is the matching end record, so a slow
+    // share can be traced to one session with a known lifetime and call
+    // count. Every `serve_until_close` exit reports exactly one end reason.
+    let budget_calls = if v2 {
+        SHARE_V2_CALLS_MAX
+    } else {
+        SHARE_CALLS_MAX
+    };
+    tracing::info!(target: "runtime",
+        "share hello with {} ({}) settled version {}; {}; budget {} calls",
+        fed_core::pairing::display_safe(&peer.name),
+        &peer.public_key.fingerprint()[..8],
+        if v2 { "v2" } else { "v1" },
+        remote,
+        budget_calls,
+    );
+    let started = Instant::now();
+    let mut served: u64 = 0;
+    let reason = serve_until_close(
+        shared,
+        Arc::clone(&peer),
+        admission,
+        budget,
+        v2,
+        epoch,
+        handle,
+        events,
+        replaced,
+        &mut served,
+    )
+    .await;
+    tracing::info!(target: "runtime",
+        "share session with {} ({}) closed after {} ms; served {} calls: {reason}",
+        fed_core::pairing::display_safe(&peer.name),
+        &peer.public_key.fingerprint()[..8],
+        started.elapsed().as_millis(),
+        served,
+    );
+}
+
+/// Run a share session until it ends. Every exit returns the reason built
+/// from what the code knows there: the bye the peer sent, the transport
+/// error, the budget or lifetime that ran out, a replacement, the shutdown
+/// signal, or the revocation that fenced the peer. Nothing is invented: an
+/// exit that only knows a code or an error reports that code or error.
+#[allow(clippy::too_many_arguments)] // Keep session-owned resources explicit at the task handoff.
+async fn serve_until_close(
+    shared: Arc<Shared>,
+    peer: Arc<Peer>,
+    admission: Arc<PeerAdmission>,
+    budget: Arc<ExecutionBudget>,
+    v2: bool,
+    epoch: String,
+    handle: SessionHandle,
     mut events: mpsc::Receiver<SessionEvent>,
     mut replaced: watch::Receiver<&'static str>,
-) {
+    served: &mut u64,
+) -> String {
     let lifetime = Instant::now()
         + if v2 {
             SHARE_V2_LIFETIME
@@ -261,39 +326,53 @@ async fn serve(
     loop {
         tokio::select! {
             biased;
-            () = shared.shutdown.cancelled() => { let _ = handle.bye(SHUTDOWN_BYE).await; return; }
+            () = shared.shutdown.cancelled() => { let _ = handle.bye(SHUTDOWN_BYE).await; return "shutdown".to_string(); }
             _ = replaced.changed() => {
                 let code = *replaced.borrow();
-                let _ = handle.bye(if code.is_empty() { SHUTDOWN_BYE } else { code }).await;
-                return;
+                let code = if code.is_empty() { SHUTDOWN_BYE } else { code };
+                let _ = handle.bye(code).await;
+                return if code == BYE_SHARE_REPLACED {
+                    format!("replaced by a newer share session ({code})")
+                } else if code == SHUTDOWN_BYE {
+                    "shutdown".to_string()
+                } else {
+                    format!("revoked ({code})")
+                };
             }
-            () = tombstone.cancelled() => { let _ = handle.bye(RECIPIENT_TOMBSTONED_BYE).await; return; }
+            () = tombstone.cancelled() => { let _ = handle.bye(RECIPIENT_TOMBSTONED_BYE).await; return format!("revoked ({RECIPIENT_TOMBSTONED_BYE})"); }
             () = membership.cancelled() => {
                 let code = if admission.hard_fenced() { RECIPIENT_TOMBSTONED_BYE }
                     else if admission.local_membership.gate().hard_fenced { SENDER_MEMBERSHIP_FENCED_BYE }
                     else { FED_SUSPENDED_BYE };
                 let _ = handle.bye(code).await;
-                return;
+                return format!("revoked ({code})");
             }
             () = tokio::time::sleep_until(lifetime), if !expired => {
                 expired = true;
-                if pending.is_none() { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return; }
+                if pending.is_none() { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
             }
             result = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
                 pending = None;
-                let Ok(Ok(reply)) = result else { return; };
-                let Ok(header_json) = share_result_header(&pending_id, reply.kind, reply.never_ran) else { return; };
-                if handle.send(OutboundFrame { header_json, body: reply.body }).await.is_err() { return; }
+                let reply = match result {
+                    Ok(Ok(reply)) => reply,
+                    Err(join) => return format!("share call task failed: {join}"),
+                    Ok(Err(())) => return format!("share admission failed for {pending_id}"),
+                };
+                let Ok(header_json) = share_result_header(&pending_id, reply.kind, reply.never_ran) else { return "share result encoding failed".to_string(); };
+                if let Err(error) = handle.send(OutboundFrame { header_json, body: reply.body }).await {
+                    return format!("share reply send failed: {error}");
+                }
+                *served += 1;
                 if expired || Instant::now() >= lifetime {
                     let _ = handle.bye(BYE_SHARE_EXPIRED).await;
-                    return;
+                    return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})");
                 }
             }
             event = events.recv() => match event {
                 Some(SessionEvent::ShareFrame { frame, ownership }) => {
-                    let FedHeader::ShareCall { share_id, module, framed } = frame.header else { return; };
-                    if expired || Instant::now() >= lifetime { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return; }
-                    if pending.is_some() { let _ = handle.bye("fed_protocol_violation").await; return; }
+                    let FedHeader::ShareCall { share_id, module, framed } = frame.header else { return "unexpected frame on share session".to_string(); };
+                    if expired || Instant::now() >= lifetime { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
+                    if pending.is_some() { let _ = handle.bye("fed_protocol_violation").await; return "protocol violation (overlapping share call)".to_string(); }
                     pending_id = share_id.clone();
                     let shared = Arc::clone(&shared);
                     let peer = Arc::clone(&peer);
@@ -307,14 +386,37 @@ async fn serve(
                         epoch.clone(), share_id, module, frame.body, framed,
                     ).await }));
                 }
-                Some(SessionEvent::Closed(_)) | None => return,
+                Some(SessionEvent::Closed(reason)) => {
+                    return match reason {
+                        CloseReason::PeerBye { code } => format!("peer closed ({code})"),
+                        CloseReason::Transport { what } => format!("transport error: {what}"),
+                        CloseReason::TransportClosed { code } => format!("transport closed ({code:?})"),
+                        // The driver closes the session with this exact
+                        // violation when a share declaration exceeds the
+                        // per-session call or byte budget (or overlaps the
+                        // in-flight call). Any other driver verdict keeps its
+                        // debug rendering, like the ordinary close line.
+                        CloseReason::Violation { what } if what == "share declaration exceeds session budget or overlaps a call" => {
+                            format!("budget exhausted ({what})")
+                        }
+                        other => format!("closed: {other:?}"),
+                    };
+                }
+                None => return "event channel closed".to_string(),
                 _ => {}
             },
             _ = epoch_tick.tick() => {
                 let store = Arc::clone(&shared.store);
                 let expected = epoch.clone();
                 let valid = run_blocking("share epoch check", move || store.share_epoch_matches(&expected)).await;
-                if !matches!(valid, Ok(Ok(true))) { return; }
+                if !matches!(valid, Ok(Ok(true))) {
+                    return match valid {
+                        Ok(Ok(false)) => "revoked (ledger epoch changed)".to_string(),
+                        // A store or timeout failure is not an epoch change:
+                        // report the check failure instead of claiming one.
+                        other => format!("epoch check failed: {other:?}"),
+                    };
+                }
             }
         }
     }
