@@ -1,6 +1,6 @@
 //! Account-removal facts are durable before the optional local bus is contacted.
 
-use super::RendezvousRuntime;
+use super::{HealthState, RendezvousRuntime};
 use crate::{blocking::run_blocking, paired_devices_read::DeviceRemovedEvent, store::FedStore};
 use cortexkit_bus_client::{BusClient, BusClientOptions};
 use std::{sync::Arc, time::Duration};
@@ -54,19 +54,47 @@ impl RendezvousRuntime {
         let store = Arc::clone(&self.shared.store);
         let consumer = self.shared.dispatch.bus_consumer();
         let shutdown = self.shared.shutdown.clone();
+        let health = Arc::clone(&self.shared.health);
         tokio::spawn(async move {
             if let Some(consumer) = consumer {
                 run(
                     store,
-                    LocalBus {
-                        consumer,
-                        bus: None,
+                    HealthNotingPublisher {
+                        inner: LocalBus {
+                            consumer,
+                            bus: None,
+                        },
+                        health,
                     },
                     shutdown,
                 )
                 .await;
             }
         })
+    }
+}
+
+/// Notes every bus attempt in health, without changing what the publisher
+/// does. A success clears the failure run; a failure starts it (or keeps its
+/// start); an empty outbox attempts nothing, so it notes nothing. The error
+/// text stays in the publisher's log: health carries only the fixed reason.
+struct HealthNotingPublisher<P> {
+    inner: P,
+    health: Arc<HealthState>,
+}
+
+#[async_trait::async_trait]
+impl<P> RemovalPublisher for HealthNotingPublisher<P>
+where
+    P: RemovalPublisher + Send,
+{
+    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+        let outcome = self.inner.publish(event).await;
+        match outcome {
+            Ok(()) => self.health.note_bus_publish_succeeded(),
+            Err(_) => self.health.note_bus_publish_failed(),
+        }
+        outcome
     }
 }
 
@@ -142,3 +170,7 @@ pub(crate) async fn run(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "device_removed_tests.rs"]
+mod device_removed_tests;
