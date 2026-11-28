@@ -6,6 +6,7 @@ fn computer(fingerprint: &str, box_id: Option<&str>, name: &str, modules: &[&str
         box_id: box_id.map(str::to_owned),
         name: name.into(),
         reachable: false,
+        away_since_ms: None,
         modules: modules.iter().map(|module| (*module).into()).collect(),
     }
 }
@@ -64,6 +65,19 @@ fn remote_providers_snapshot_content_ordering_and_revision() {
         json!({"version":"2", "computers":[]})
     );
     assert_eq!(revision.snapshot(vec![])["version"], "2");
+}
+
+#[test]
+fn remote_providers_revision_tracks_changes_to_the_away_timestamp() {
+    let mut revision = Revision::default();
+    let mut snapshot = |since: &str| {
+        let mut row = computer(&"11".repeat(16), None, "Fixture desktop", &["aft"]);
+        row.away_since_ms = Some(since.into());
+        revision.snapshot(vec![row])
+    };
+    assert_eq!(snapshot("100")["version"], "1");
+    assert_eq!(snapshot("100")["version"], "1");
+    assert_eq!(snapshot("200")["version"], "2");
 }
 
 #[tokio::test]
@@ -203,10 +217,28 @@ async fn remote_providers_vectors() {
     let prefrontal = caller("prefrontal");
     assert!(check_request(Some(&prefrontal), &request, REMOTE_PROVIDERS_READ_OPERATION).is_ok());
     let retired = caller("prefrontal-core");
+    let desktop = || {
+        computer(
+            &"11".repeat(16),
+            Some(&"aa".repeat(16)),
+            "Fixture desktop",
+            &["occipital", "aft"],
+        )
+    };
+    let mut revision = Revision::default();
+    let no_away = revision.snapshot(vec![desktop()]);
+    let mut away = desktop();
+    away.away_since_ms = Some("1735689600000".into());
+    let away = revision.snapshot(vec![away]);
+    let mut back = desktop();
+    back.reachable = true;
+    let back = revision.snapshot(vec![back]);
     let generated = json!({"cases":[
         {"name":"empty", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![])},
-        {"name":"one-computer", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![computer(&"11".repeat(16), Some(&"aa".repeat(16)), "Fixture desktop", &["occipital","aft"])])},
-        {"name":"two-computers-one-unbound", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![computer(&"22".repeat(16), None, "Fixture laptop", &["aft"]),computer(&"11".repeat(16), Some(&"aa".repeat(16)), "Fixture desktop", &["occipital","aft"])])},
+        {"name":"one-computer", "caller":"reserved:prefrontal", "request":request, "reply":no_away},
+        {"name":"one-computer-away", "caller":"reserved:prefrontal", "request":request, "reply":away},
+        {"name":"one-computer-back", "caller":"reserved:prefrontal", "request":request, "reply":back},
+        {"name":"two-computers-one-unbound", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![computer(&"22".repeat(16), None, "Fixture laptop", &["aft"]),desktop()])},
         {"name":"refused-caller", "caller":"direct", "request":request, "refusal":refusal(handle_value(None, Some(&Principal::Direct), &request).await)},
         {"name":"retired-caller", "caller":"reserved:prefrontal-core", "request":request, "refusal":refusal(handle_value(None, Some(&retired), &request).await)}
     ]});
@@ -214,12 +246,12 @@ async fn remote_providers_vectors() {
     if let Some(root) = std::env::var_os("CK_REGENERATE_REMOTE_PROVIDERS_VECTORS") {
         let root = std::path::PathBuf::from(root);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("cases-v1.1.json"), generated).unwrap();
+        std::fs::write(root.join("cases-v1.2.json"), generated).unwrap();
     } else {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/remote-providers-v1");
         assert_eq!(
-            std::fs::read_to_string(root.join("cases-v1.1.json")).unwrap(),
+            std::fs::read_to_string(root.join("cases-v1.2.json")).unwrap(),
             generated
         );
     }

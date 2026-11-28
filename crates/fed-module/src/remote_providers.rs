@@ -16,6 +16,8 @@ pub(crate) struct Computer {
     pub box_id: Option<String>,
     pub name: String,
     pub reachable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away_since_ms: Option<String>,
     pub modules: Vec<String>,
 }
 
@@ -51,6 +53,7 @@ pub(crate) fn change_key(snapshot: &Value) -> Value {
     let mut key = snapshot.clone();
     if let Some(computers) = key["computers"].as_array_mut() {
         for computer in computers.iter_mut().filter_map(Value::as_object_mut) {
+            // Raw session churn is not an inventory change. Keep the grace-qualified away state.
             computer.remove("reachable");
         }
     }
