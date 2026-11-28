@@ -1406,16 +1406,14 @@ whose `expose_profile` names it.
 
 ### Named sharing switches: `callosum.sharing_set` and `peer-sharing/v1`
 
-Pairing or re-pairing a computer turns on the automatic shares `claustrum/vault`
-and `ckbus/hub` in the same store transaction as its verified roster grant.
-For ck-bus federation, computer pairing turns on hub sign-up automatically,
-but not access to other hub operations: approval is limited to
-`ckbus.hub_leaf_issue`. Pairing already carries the operator's approval,
-so these defaults need no separate operator confirmation on the computer. Phone, simulator and
-unknown-class pairing do not enable them, nor does a later class edit. No other
-sharing switch is enabled by pairing. The operator, through the `ck` command or
-the desktop app (the daemon's direct caller), can also enable a module-owned
-switch without editing `fed-profile.json`:
+Pairing or re-pairing a computer turns on the automatic shares `claustrum/vault`,
+`ckbus/hub` and `entorhinal/hub-move` in the same store transaction as its
+verified roster grant. Pairing already carries the operator's approval, so
+these defaults need no separate operator confirmation on the computer. Phone,
+simulator, desktop-app and unknown-class pairing do not enable them, nor does a
+later class edit. No other sharing switch is enabled by pairing. The operator,
+through the `ck` command or the desktop app (the daemon's direct caller), can
+also enable a module-owned switch without editing `fed-profile.json`:
 
 ```json
 {"method":"callosum.sharing_set","params":{"fingerprint":"<peer fingerprint>","module":"claustrum","share":"vault","enabled":true}}
@@ -1488,15 +1486,23 @@ applies the same one-time default to its verified computers. The vault separatel
 enforces its own opt-out (`ck auth federation sharing off`); callosum does not
 read that setting.
 
-For `ckbus/hub`, pairing approves exactly `ckbus.hub_leaf_issue`, which issues a
-leaf credential for this computer's hub from the caller's leaf public key. The
-switch appears with the label from ck-bus's `peer-sharing/v1` declaration; there
-is no built-in hub declaration. Added operations are held with `needs_review`
-until the operator confirms re-approval through `callosum.sharing_set`, which
-approves the exact live operation set. Migration 71 enables this one-operation
-default once for already-paired verified computers; pre-71 trust imports apply
-the same default. Its rollout marker and explicit off rows travel with trust
-exports. Turning it off persists until re-pairing, just like the vault share.
+The fixed automatic set for `ckbus/hub` is `ckbus.hub_leaf_issue`, which issues a
+leaf credential for this computer's hub, and the read-only `ckbus.hub_status`.
+The fixed automatic set for `entorhinal/hub-move` is just the read-only
+`hub.move_status`. These reads let a paired computer check hub move progress.
+The switches appear with their modules' `peer-sharing/v1` labels; neither has
+a built-in declaration. An undeclared switch is not listed, and an undeclared
+operation is neither advertised nor callable through these shares.
+
+An enabled fixed share approves its current fixed set, including a newly added
+fixed operation such as `ckbus.hub_status`, without separate review. Other added
+operations are held with `needs_review` until the operator confirms re-approval
+through `callosum.sharing_set`. Such confirmation adds the live operation set to
+the fixed approval. Migration 71 enables `ckbus/hub` once for already-paired
+verified computers; migration 77 does the same for `entorhinal/hub-move`.
+Trust imports from before each rollout apply its one-time default. Rollout
+markers and explicit off rows travel with trust exports. An explicit off
+survives upgrades and restarts; re-pairing turns the switch back on.
 Automatic shares are available only to a peer whose current roster class is
 `computer`, even if a declaration also lists phone or simulator classes.
 Callosum relays arguments unchanged: the hub reads the caller fingerprint from

@@ -23,7 +23,7 @@ use fed_core::{
     rdv::{DecimalString, LocalTombstoneRecord},
 };
 use serde_json::json;
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 struct Fixture {
     root: PathBuf,
@@ -951,11 +951,11 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares
     let before = fixture.store.roster_ceremony_counter(peer).unwrap();
     fixture.pair(peer, Some(DeviceClass::Computer));
     assert_ne!(fixture.store.roster_ceremony_counter(peer).unwrap(), before);
-    // Re-pairing keeps only the two automatic shares, each with its own policy.
+    // Re-pairing keeps only the automatic shares, each with its own policy.
     let approvals = fixture.store.sharing_approvals(peer).unwrap();
     assert_eq!(
         approvals.len(),
-        2,
+        3,
         "other switches must not survive re-pairing"
     );
     assert!(!approvals.contains_key(&("other".into(), "files".into())));
@@ -965,12 +965,17 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares
     );
     assert_eq!(
         approvals[&("ckbus".into(), "hub".into())],
-        crate::sharing::Approval::Snapshot(
-            ["ckbus.hub_leaf_issue".to_string()].into_iter().collect()
-        )
+        crate::sharing::Approval::Snapshot(BTreeSet::from([
+            "ckbus.hub_leaf_issue".into(),
+            "ckbus.hub_status".into()
+        ]))
     );
-    // The other computer keeps vault, hub and its own files switch.
-    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 3);
+    assert_eq!(
+        approvals[&("entorhinal".into(), "hub-move".into())],
+        crate::sharing::Approval::Snapshot(BTreeSet::from(["hub.move_status".into()]))
+    );
+    // The other computer keeps its automatic shares and its own files switch.
+    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 4);
 }
 
 #[test]

@@ -7,6 +7,8 @@ use subc_control::CatalogEntry;
 
 pub const OPERATION: &str = "callosum.sharing_set";
 pub const ROLE: &str = "peer-sharing/v1";
+pub(crate) const HUB_MOVE_SHARE: (&str, &str) = ("entorhinal", "hub-move");
+pub(crate) const HUB_MOVE_SHARING_SCHEMA: u32 = 77;
 
 pub enum AutomaticOperations {
     AllDeclared,
@@ -32,9 +34,16 @@ pub const AUTOMATIC_SHARES: &[AutomaticShare] = &[
     AutomaticShare {
         module: "ckbus",
         share: "hub",
-        operations: AutomaticOperations::Fixed(&["ckbus.hub_leaf_issue"]),
+        operations: AutomaticOperations::Fixed(&["ckbus.hub_leaf_issue", "ckbus.hub_status"]),
         introduced_schema: 71,
         rollout_marker: "peer_sharing_hub_default_v1",
+    },
+    AutomaticShare {
+        module: HUB_MOVE_SHARE.0,
+        share: HUB_MOVE_SHARE.1,
+        operations: AutomaticOperations::Fixed(&["hub.move_status"]),
+        introduced_schema: HUB_MOVE_SHARING_SCHEMA,
+        rollout_marker: "peer_sharing_hub_move_default_v1",
     },
 ];
 
@@ -89,13 +98,16 @@ impl Approval {
         Self::snapshot(module, &share.id, share.operations.clone())
     }
 
-    /// Operator confirmation approves the live set. Only an all-declared
-    /// automatic policy also approves operations that may be declared later.
-    pub fn snapshot(module: &str, share: &str, operations: BTreeSet<String>) -> Self {
-        if automatic_share(module, share).is_some_and(AutomaticShare::follows_declaration) {
-            Self::AllDeclared
-        } else {
-            Self::Snapshot(operations)
+    /// Keep confirmed operations in addition to the current automatic allowlist.
+    /// A declaration still has to expose an operation before either can grant it.
+    pub fn snapshot(module: &str, share: &str, mut operations: BTreeSet<String>) -> Self {
+        match automatic_share(module, share).map(|automatic| &automatic.operations) {
+            Some(AutomaticOperations::AllDeclared) => Self::AllDeclared,
+            Some(AutomaticOperations::Fixed(ops)) => {
+                operations.extend(ops.iter().map(|op| (*op).into()));
+                Self::Snapshot(operations)
+            }
+            None => Self::Snapshot(operations),
         }
     }
 }

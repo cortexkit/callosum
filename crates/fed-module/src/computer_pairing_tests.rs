@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v3";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v4";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -425,10 +425,19 @@ async fn inventory_pairing_cases() -> Vec<Case> {
             crate::sharing::tests::entry("claustrum", sharing::VAULT_OPERATIONS, None, true),
             crate::sharing::tests::entry(
                 "ckbus",
-                &["ckbus.hub_leaf_issue"],
+                &["ckbus.hub_leaf_issue", "ckbus.hub_status"],
                 Some(crate::sharing::tests::hub_declaration(&[
                     "ckbus.hub_leaf_issue",
+                    "ckbus.hub_status",
                 ])),
+                true,
+            ),
+            crate::sharing::tests::entry(
+                "entorhinal",
+                &["hub.move_status"],
+                Some(
+                    json!({"shares":[{"id":"hub-move", "label":"Read hub move progress", "operations":["hub.move_status"], "peer_classes":["computer"]}]}),
+                ),
                 true,
             ),
         ],
@@ -488,7 +497,8 @@ async fn devices_pairing_fields_preserve_shares_and_tunnel_time() {
         granted["shares"],
         json!([
             {"module":"ckbus", "share":"hub", "label":"Sign up for this computer's hub", "enabled":true, "needs_review":false},
-            {"module":"claustrum", "share":"vault", "label":"Use this computer's vault", "enabled":true, "needs_review":false}
+            {"module":"claustrum", "share":"vault", "label":"Use this computer's vault", "enabled":true, "needs_review":false},
+            {"module":"entorhinal", "share":"hub-move", "label":"Read hub move progress", "enabled":true, "needs_review":false}
         ])
     );
     assert_eq!(granted["since_unix_ms"], 0);
@@ -509,7 +519,7 @@ async fn devices_pairing_fields_preserve_shares_and_tunnel_time() {
 }
 
 #[test]
-fn vault_default_cpair_enables_all_declared_operations() {
+fn hub_move_status_cpair_enables_all_automatic_shares() {
     let source = Fixture::new();
     synced_registry(&source);
     let peer = available();
@@ -524,35 +534,55 @@ fn vault_default_cpair_enables_all_declared_operations() {
             ),
             (
                 ("ckbus".into(), "hub".into()),
-                sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
+                sharing::Approval::Snapshot(BTreeSet::from([
+                    "ckbus.hub_leaf_issue".into(),
+                    "ckbus.hub_status".into(),
+                ]))
+            ),
+            (
+                ("entorhinal".into(), "hub-move".into()),
+                sharing::Approval::Snapshot(BTreeSet::from(["hub.move_status".into()]))
             )
         ])
     );
 }
 
 #[test]
-fn hub_default_cpair_reenables_signup_after_operator_switch_off() {
+fn hub_move_status_cpair_reenables_switches_after_operator_switch_off() {
     let source = Fixture::new();
     synced_registry(&source);
     let peer = available();
     grant_inventory_peer(&source, peer);
-    assert!(source
-        .store
-        .sharing_set(peer, "ckbus", "hub", None)
-        .unwrap());
-    assert_eq!(
-        source.store.sharing_approvals(peer).unwrap()[&("ckbus".into(), "hub".into())],
-        sharing::Approval::Off
-    );
+    let switches = [
+        (
+            "ckbus",
+            "hub",
+            &["ckbus.hub_leaf_issue", "ckbus.hub_status"][..],
+        ),
+        ("entorhinal", "hub-move", &["hub.move_status"][..]),
+    ];
+    let before = source.store.sharing_approvals(peer).unwrap();
+    for (module, share, _) in switches {
+        let key = (module.into(), share.into());
+        assert!(before.get(&key).is_some_and(sharing::Approval::enabled));
+        assert!(source.store.sharing_set(peer, module, share, None).unwrap());
+        assert_eq!(
+            source.store.sharing_approvals(peer).unwrap()[&key],
+            sharing::Approval::Off
+        );
+    }
     source
         .store
         .roster_upsert(peer, RosterEntry::local(LocalTrust::Pending, 1))
         .unwrap();
     grant_inventory_peer(&source, peer);
-    assert_eq!(
-        source.store.sharing_approvals(peer).unwrap()[&("ckbus".into(), "hub".into())],
-        sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
-    );
+    let after = source.store.sharing_approvals(peer).unwrap();
+    for (module, share, ops) in switches {
+        assert_eq!(
+            after[&(module.into(), share.into())],
+            sharing::Approval::Snapshot(ops.iter().map(|op| (*op).into()).collect())
+        );
+    }
 }
 
 #[test]
@@ -1260,7 +1290,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v3",
+            version: "computer-pairing-ops-v4",
             cases,
         })
         .unwrap()
@@ -1335,12 +1365,12 @@ async fn vectors_match_production() {
         "9e12f8cd78676206e615dc6041f346707103d3624c691c0cfe07d996abaee566"
     );
     assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9 + 3);
-    // Pairing inventory bodies moved when ckbus/hub became an automatic share.
+    // The last three cases declare all automatic shares, including hub move status.
     assert_eq!(
         hex::encode(Sha256::digest(
             serde_json::to_vec(&cases[cases.len() - 3..]).unwrap()
         )),
-        "b1fbd49fa1b90657bee4c0b2073ced31ad8a0beb33e8d4fc5bb5a9b7a1e3944d"
+        "b5a1cfa3d6beea876b5be95b6db87f646e0876e7afc51ac18292ea45ce4d737f"
     );
     // Published cases never change: the ten published through
     // computer-pairing-ops-v1.1 come first, in their published order.
