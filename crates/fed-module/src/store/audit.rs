@@ -1,5 +1,15 @@
 use super::*;
 
+impl AuditEvent {
+    pub(crate) fn refusal_detail(code: &str, payload_len: Option<usize>) -> String {
+        let mut detail = serde_json::json!({ "code": code });
+        if let Some(payload_len) = payload_len {
+            detail["payload_bytes"] = serde_json::json!(payload_len);
+        }
+        detail.to_string()
+    }
+}
+
 /// Read the latest 100 audit rows without opening a writer or migrating a store.
 pub fn audit_cli_rows(path: &Path) -> Result<Vec<AuditEvent>, StoreError> {
     let conn = open_read_only_store(path)?;

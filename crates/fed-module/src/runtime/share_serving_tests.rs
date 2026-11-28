@@ -931,6 +931,83 @@ async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_prove
     h.cleanup();
 }
 
+#[tokio::test]
+async fn refusal_diagnostics_for_share_admission_and_malformed_calls() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context_for_module(&mut h, "occipital");
+    let exposure = ExposeEntry::Operation {
+        module: "occipital".into(),
+        operation: "upload.begin".into(),
+    };
+    {
+        let mut state = h.admission.lock_state();
+        state.static_expose = vec![exposure.clone()].into();
+        state.share_operations = vec![exposure].into();
+    }
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    h.health.serving_drain().begin_draining();
+    let mark = crate::rdv_control::install_test_logger();
+    let peer_fp = session.peer.public_key.fingerprint();
+    let name = fed_core::pairing::display_safe(&session.peer.name);
+    let busy = share_id(1);
+    let malformed = share_id(2);
+    let cases: [(&str, &[u8], &str, &str, bool); 2] = [
+        (
+            &busy,
+            br#"{"method":"upload.begin","params":{"marker":"private"}}"#,
+            "upload.begin",
+            "fed_busy",
+            true,
+        ),
+        (
+            &malformed,
+            br#"{"params":{"marker":"private"}}"#,
+            "",
+            ERR_BAD_CALL,
+            false,
+        ),
+    ];
+    for (id, body, _, code, never_ran) in cases {
+        phone
+            .send(&share_call_header(id, "occipital").unwrap(), body)
+            .await;
+        error(&phone.next().await, code, never_ran);
+    }
+    let rows = crate::store::audit_cli_rows(&h.root.join("store.db")).unwrap();
+    assert_eq!(rows.len(), cases.len());
+    for (row, (id, _, op, code, _)) in rows.iter().zip(cases) {
+        assert_eq!(row.peer_fingerprint, peer_fp);
+        assert_eq!(row.incarnation, id);
+        assert_eq!(row.module, "occipital");
+        assert_eq!(row.tool, op);
+        assert_eq!(row.decision, "refused");
+        assert_eq!(row.outcome.as_deref(), Some("error"));
+        assert_eq!(row.detail, Some(format!(r#"{{"code":"{code}"}}"#)));
+    }
+    let lines: Vec<_> = crate::rdv_control::test_records_since(mark)
+        .into_iter()
+        .filter(|line| line.target == "runtime" && line.message.contains(&peer_fp))
+        .map(|line| {
+            assert_eq!(line.level, tracing::Level::INFO);
+            line.message
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        cases.map(|(_, _, op, code, _)| format!(
+            "fed share call refused peer={peer_fp} name={name:?} module=\"occipital\" op={op:?} code={code}"
+        ))
+    );
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    assert_eq!(
+        h.store.verify_audit_chain().unwrap(),
+        crate::store::AuditChainState::Intact
+    );
+    drop(session);
+    h.cleanup();
+}
+
 #[tokio::test(start_paused = true)]
 async fn share_failed_boot_sweep_retries_after_sixty_seconds_before_advertising() {
     let mut h = Harness::new(&[]).await;

@@ -1355,6 +1355,9 @@
     async fn rotation_refusal_holds_quiescence_until_busy_is_on_wire() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, _dispatch, link) = harness.peer_session(None, None);
+        let name = fed_core::pairing::display_safe(&session.peer().name);
+        let peer_fp = harness.peer_fp.clone();
+        let mark = crate::rdv_control::install_test_logger();
         link.enable_fake_provider_spawn();
         let (entered_tx, entered_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -1419,6 +1422,26 @@
             serde_json::from_slice::<serde_json::Value>(&busy.body).unwrap()["code"],
             "fed_busy"
         );
+        let lines: Vec<_> = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|line| {
+                line.target == "runtime"
+                    && line.message.contains(&peer_fp)
+                    && line.message.starts_with("fed call refused ")
+            })
+            .map(|line| {
+                assert_eq!(line.level, tracing::Level::INFO);
+                line.message
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [format!("fed call refused peer={peer_fp} name={name:?} module=\"remote\" op=\"mutate\" code=fed_busy")]
+        );
+        assert!(crate::store::audit_cli_rows(&harness.root.join("store.db"))
+            .unwrap()
+            .iter()
+            .all(|row| row.incarnation != refused.incarnation || row.seq != refused.seq));
         let bye = harness.next_peer_non_keepalive().await;
         assert!(matches!(bye.header, FedHeader::Bye { code, .. } if code == FED_REKEY_BYE));
         assert!(matches!(

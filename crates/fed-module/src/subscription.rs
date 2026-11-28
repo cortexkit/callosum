@@ -1370,10 +1370,6 @@ impl SubscriptionRelay {
         let (mut watch, device_class) = match subscribed {
             Ok(subscribed) => subscribed,
             Err(error) => {
-                tracing::info!(target: "subscription",
-                    "module {module} did not accept subscription {id} from peer {}: {error}",
-                    self.peer.name
-                );
                 drop(slot);
                 // The module's own refusal is not relayed, only that the
                 // target could not take the subscription.
@@ -1975,8 +1971,13 @@ impl SubscriptionRelay {
 
     /// Write the refusal row, then send the refusal.
     async fn refuse(&self, id: u64, module: &str, op: &str, code: &str) {
-        self.audit(id, module, op, DECISION_REFUSED, Some(code), None)
-            .await;
+        tracing::info!(target: "subscription",
+            "fed subscription refused peer={} name={:?} module={module:?} op={op:?} code={code}",
+            self.peer_fp, fed_core::pairing::display_safe(&self.peer.name),
+        );
+        let mut event = self.audit_event(id, module, op, DECISION_REFUSED, Some(code), None);
+        event.detail = Some(AuditEvent::refusal_detail(code, None));
+        self.append_audit(event).await;
         self.wire
             .send(
                 FedHeader::SubscriptionRefused {
@@ -4725,9 +4726,9 @@ mod tests {
     // Opening writes the opened row with every column, counts the
     // subscription live in health and logs one open line. Notices add no
     // row and no log line, and their bodies are recorded nowhere. A refusal
-    // writes its own row with the code as outcome.
+    // writes its own row with the code and logs the refusal.
     #[tokio::test]
-    async fn open_records_its_row_health_and_log_line_and_notices_record_nothing() {
+    async fn refusal_diagnostics_for_subscription_admission_and_no_notice_records() {
         let mark = crate::rdv_control::install_test_logger();
         let mut fixture = Fixture::new(16);
         assert_eq!(fixture.health_counts(), (0, 0, 0));
@@ -4753,6 +4754,7 @@ mod tests {
             full_audit_rows(&fixture.dir, 2),
             vec![AuditRow {
                 module: "other".to_string(),
+                detail: Some(r#"{"code":"fed_unknown_module"}"#.into()),
                 ..fixture.row(2, DECISION_REFUSED, Some(FED_UNKNOWN_MODULE), None)
             }]
         );
@@ -4761,7 +4763,15 @@ mod tests {
             (1, 0, 0),
             "a refusal is never live"
         );
-        assert_eq!(fixture.log_lines(mark), vec![fixture.open_line(1)]);
+        let peer_fp = fixture.fp();
+        let name = fed_core::pairing::display_safe(&fixture.peer.name);
+        assert_eq!(fixture.log_lines(mark), vec![fixture.open_line(1), format!(
+            "fed subscription refused peer={peer_fp} name={name:?} module=\"other\" op={WATCH:?} code=fed_unknown_module"
+        )]);
+        assert_eq!(
+            fixture.store.verify_audit_chain().unwrap(),
+            crate::store::AuditChainState::Intact
+        );
         assert!(
             !crate::rdv_control::test_records_since(mark)
                 .iter()

@@ -341,7 +341,7 @@ async fn a_framed_head_gets_the_strict_json_and_management_checks() {
 }
 
 #[tokio::test]
-async fn a_framed_call_to_an_operation_without_a_declaration_is_not_accepted() {
+async fn refusal_diagnostics_for_a_framed_call_without_a_payload_declaration() {
     let profile = upload_profile();
     let peer = &profile.peers[0];
     let mut rig = Rig::new("framed-undeclared", upload_catalog(WireOpKind::Mutate, 1_048_576), true);
@@ -356,7 +356,10 @@ async fn a_framed_call_to_an_operation_without_a_declaration_is_not_accepted() {
     rig.assert_refused_before_admission(&terminal, FED_PAYLOAD_NOT_ACCEPTED, 1);
     assert_eq!(
         audit_details(&rig.dir, &effect(1)),
-        vec![Some(format!("payload_bytes={}", MARKER.len()))]
+        vec![Some(format!(
+            r#"{{"code":"{FED_PAYLOAD_NOT_ACCEPTED}","payload_bytes":{}}}"#,
+            MARKER.len()
+        ))]
     );
 }
 
@@ -397,7 +400,7 @@ async fn a_framed_call_on_the_tool_surface_is_not_accepted() {
 }
 
 #[tokio::test]
-async fn a_payload_over_the_declared_limit_is_too_large_and_one_at_it_is_admitted() {
+async fn refusal_diagnostics_for_an_oversize_payload_and_admission_at_the_limit() {
     let profile = upload_profile();
     let peer = &profile.peers[0];
     let head = br#"{"method":"chunk","params":{"offset":0}}"#;
@@ -410,7 +413,10 @@ async fn a_payload_over_the_declared_limit_is_too_large_and_one_at_it_is_admitte
     over.assert_refused_before_admission(&terminal, FED_PAYLOAD_TOO_LARGE, 1);
     assert_eq!(
         audit_details(&over.dir, &effect(1)),
-        vec![Some(format!("payload_bytes={}", MARKER.len()))]
+        vec![Some(format!(
+            r#"{{"code":"{FED_PAYLOAD_TOO_LARGE}","payload_bytes":{}}}"#,
+            MARKER.len()
+        ))]
     );
 
     let mut at = Rig::new("framed-at-limit", upload_catalog(WireOpKind::Mutate, limit), true);
