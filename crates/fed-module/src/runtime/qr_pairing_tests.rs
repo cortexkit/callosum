@@ -185,6 +185,7 @@ impl Fixture {
             ProbeWatch::default(),
             shutdown.clone(),
             Arc::new(limits),
+            Arc::new(HealthState::default()),
         ));
         (addr, shutdown, task, router)
     }

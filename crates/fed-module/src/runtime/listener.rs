@@ -155,6 +155,7 @@ pub async fn run_listener(
     router: Arc<AcceptRouter>,
     probe_watch: ProbeWatch,
     shutdown: CancellationToken,
+    health: Arc<HealthState>,
 ) {
     run_listener_with_pairing_limits(
         listener,
@@ -164,10 +165,12 @@ pub async fn run_listener(
         probe_watch,
         shutdown,
         Arc::new(crate::qr_pairing::TrialLimits::default()),
+        health,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)] // The accept loop's socket, keys, router, watches and limits stay explicit parameters.
 pub(super) async fn run_listener_with_pairing_limits(
     listener: TcpListener,
     keypair: Arc<DeviceKeypair>,
@@ -176,6 +179,7 @@ pub(super) async fn run_listener_with_pairing_limits(
     probe_watch: ProbeWatch,
     shutdown: CancellationToken,
     pairing_limits: Arc<crate::qr_pairing::TrialLimits>,
+    health: Arc<HealthState>,
 ) {
     let half_open = Arc::new(tokio::sync::Semaphore::new(LISTENER_HALF_OPEN_CAP));
     let source_limits = SourceLimits::new(
@@ -184,6 +188,9 @@ pub(super) async fn run_listener_with_pairing_limits(
         MSG1_RATE_BURST,
         MSG1_SOURCE_TABLE_CAP,
     );
+    // Lifetime refused-handshake totals for the health snapshot. The
+    // listener keeps counting under its own lock; health only reads.
+    health.set_inbound_source_limits(source_limits.clone());
     loop {
         let Some((stream, addr)) = accept_with_backoff(|| listener.accept(), &shutdown).await
         else {

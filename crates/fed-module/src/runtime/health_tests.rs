@@ -3,6 +3,11 @@
 //! runtime's tokio clock, so these tests pause it and advance it instead of
 //! waiting.
 use super::*;
+use crate::listener_rate::SourceLimits;
+use crate::runtime::{
+    LISTENER_SOURCE_HALF_OPEN_CAP, MSG1_RATE_BURST, MSG1_RATE_PER_MINUTE, MSG1_SOURCE_TABLE_CAP,
+};
+use std::net::{IpAddr, Ipv4Addr};
 
 #[tokio::test(start_paused = true)]
 async fn bus_unreachable_stays_ok_before_sixty_seconds_of_failures() {
@@ -106,5 +111,82 @@ async fn bus_unreachable_failure_after_a_success_restarts_the_window() {
         health.snapshot()["bus_unreachable"],
         "bus_unreachable",
         "the restarted run reports the same fixed reason"
+    );
+}
+
+/// Lifetime refused-handshake totals survive the per-minute reset: the
+/// snapshot keeps every drop while the summary window clears, carries the
+/// last-drop time, and health stays ok.
+#[tokio::test(start_paused = true)]
+async fn inbound_drop_totals_survive_the_minute_reset() {
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    let health = HealthState::default();
+    // Before the listener starts nothing is installed: zeros and null.
+    let snapshot = health.snapshot();
+    assert_eq!(snapshot["inbound_handshakes_dropped_msg1_rate"], 0);
+    assert_eq!(snapshot["inbound_handshakes_dropped_source_half_open"], 0);
+    assert_eq!(snapshot["inbound_handshakes_dropped_global_half_open"], 0);
+    assert!(
+        snapshot["inbound_handshakes_last_drop_unix_ms"].is_null(),
+        "no drop yet means a null last-drop time"
+    );
+
+    let limits = SourceLimits::new(
+        LISTENER_SOURCE_HALF_OPEN_CAP,
+        MSG1_RATE_PER_MINUTE,
+        MSG1_RATE_BURST,
+        MSG1_SOURCE_TABLE_CAP,
+    );
+    health.set_inbound_source_limits(limits.clone());
+    let start = tokio::time::Instant::now();
+
+    // 2 msg1 overdraws from one source, 1 over-cap admission from another.
+    let metered = v4(203, 0, 113, 41);
+    let slot = limits.try_open(metered, start).unwrap();
+    for _ in 0..MSG1_RATE_BURST {
+        assert!(slot.charge_msg1(start));
+    }
+    assert!(!slot.charge_msg1(start));
+    assert!(!slot.charge_msg1(start));
+    drop(slot);
+    let capped = v4(203, 0, 113, 42);
+    let held: Vec<_> = (0..LISTENER_SOURCE_HALF_OPEN_CAP)
+        .map(|_| limits.try_open(capped, start).unwrap())
+        .collect();
+    assert!(limits.try_open(capped, start).is_none());
+    drop(held);
+
+    let snapshot = health.snapshot();
+    assert_eq!(snapshot["inbound_handshakes_dropped_msg1_rate"], 2);
+    assert_eq!(snapshot["inbound_handshakes_dropped_source_half_open"], 1);
+    assert_eq!(snapshot["inbound_handshakes_dropped_global_half_open"], 0);
+    assert!(
+        snapshot["inbound_handshakes_last_drop_unix_ms"]
+            .as_u64()
+            .is_some_and(|ms| ms != 0),
+        "the snapshot carries the last-drop time"
+    );
+
+    // The per-minute reset (flushed here by a fresh admission after the
+    // minute) clears the window but keeps the lifetime totals.
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    let _flushed = limits
+        .try_open(v4(203, 0, 113, 43), tokio::time::Instant::now())
+        .expect("a fresh source is admitted");
+    let snapshot = health.snapshot();
+    assert_eq!(snapshot["inbound_handshakes_dropped_msg1_rate"], 2);
+    assert_eq!(snapshot["inbound_handshakes_dropped_source_half_open"], 1);
+    assert_eq!(snapshot["inbound_handshakes_dropped_global_half_open"], 0);
+    assert!(
+        !snapshot["inbound_handshakes_last_drop_unix_ms"].is_null(),
+        "the last-drop time survives the reset"
+    );
+    assert_eq!(
+        health.status(),
+        (false, false),
+        "refused-handshake totals never degrade health"
     );
 }

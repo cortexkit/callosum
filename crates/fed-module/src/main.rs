@@ -1129,6 +1129,7 @@ async fn run_module(
                 Arc::clone(&router),
                 probe_watch,
                 shutdown.clone(),
+                Arc::clone(&shared.health),
             ),
             shutdown.clone(),
         ))

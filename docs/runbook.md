@@ -695,6 +695,18 @@ in the metrics payload; status is `failing` when every peer is down,
 mandatory, so the bare `subc-probe --health-probe <id>` form does not run.
 A device-removal bus outage also degrades health with reason `bus_unreachable` once publishes fail continuously for 60 s; the next success clears it.
 
+Refused inbound handshakes are silent on the wire (zero bytes, no per-refusal
+log) and never degrade health, but they are counted: at most once a minute
+the log carries one INFO line on target `runtime` like `inbound handshakes
+dropped in the last minute: 7 (msg1 rate 5, source half-open 2, global
+half-open 0) from 2 sources`, and the health payload carries lifetime totals
+per reason (`inbound_handshakes_dropped_msg1_rate`,
+`inbound_handshakes_dropped_source_half_open`,
+`inbound_handshakes_dropped_global_half_open`) plus the last refusal time
+(`inbound_handshakes_last_drop_unix_ms`, null when none). The line and the
+payload carry only numbers, never an address. When a phone cannot connect
+directly, these tell whether the limiter dropped it.
+
 ## 6. Partition behavior (what you will see)
 
 - Serving daemon dies → origin sees transport loss immediately; a silent

@@ -27,13 +27,15 @@
 //! Time is `tokio::time::Instant` so that tests running under tokio's paused
 //! clock observe the same refill schedule production does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+
+use fed_core::time::now_ms as unix_now_ms;
 
 // One holder of an IPv6 /48 controls 65,536 /64s, so without this cap it could
 // fill the whole shared 4096-entry source table and lock every new peer out. A
@@ -48,6 +50,96 @@ fn ipv6_allocation(source: IpAddr) -> Option<u128> {
         IpAddr::V4(_) => None,
     }
 }
+
+/// A refusal of one inbound connection before authentication, by cause.
+///
+/// Every refusal closes the connection with zero bytes written and nothing
+/// logged, so these counters and the once-a-minute summary below are the
+/// only record: a phone that cannot connect can be diagnosed without handing
+/// a flooder a log amplifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundDropReason {
+    /// The source spent its msg1 token budget (fed-wire §3.4 rate).
+    Msg1Rate,
+    /// The source was refused at admission: over its half-open allowance, or
+    /// the source table (or its IPv6 /48 allowance) had no room for a new
+    /// source. All three refuse before any process-wide permit is taken, so
+    /// the operator sees them as one source-side cause.
+    SourceHalfOpen,
+    /// The source was admitted but every process-wide half-open slot was held.
+    GlobalHalfOpen,
+}
+
+/// Drops of inbound handshakes, counted per [`InboundDropReason`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DropCounts {
+    msg1_rate: u64,
+    source_half_open: u64,
+    global_half_open: u64,
+}
+
+impl DropCounts {
+    fn add(&mut self, reason: InboundDropReason) {
+        match reason {
+            InboundDropReason::Msg1Rate => self.msg1_rate += 1,
+            InboundDropReason::SourceHalfOpen => self.source_half_open += 1,
+            InboundDropReason::GlobalHalfOpen => self.global_half_open += 1,
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.msg1_rate + self.source_half_open + self.global_half_open
+    }
+}
+
+/// Lifetime drop totals per reason and the last-drop time, for the health
+/// snapshot. The per-minute reset never touches these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InboundDropTotals {
+    pub(crate) msg1_rate: u64,
+    pub(crate) source_half_open: u64,
+    pub(crate) global_half_open: u64,
+    /// Wall-clock unix ms of the most recent drop; 0 when none was recorded.
+    /// Wall clock (not tokio time) because this is an operator-facing
+    /// timestamp; the summary window below uses tokio time so paused-clock
+    /// tests can drive it.
+    pub(crate) last_drop_unix_ms: u64,
+}
+
+/// One per-minute summary of refused inbound handshakes. Built under the
+/// table lock and logged after it is released, so formatting and I/O never
+/// hold the lock the accept path uses.
+struct DropSummary {
+    counts: DropCounts,
+    /// Distinct normalized sources dropped in the window. Saturates at
+    /// [`DROP_WINDOW_SOURCE_CAP`]; the per-reason totals still count every
+    /// drop.
+    sources: usize,
+}
+
+impl DropSummary {
+    /// The one INFO line per minute, on target `runtime`. It carries only
+    /// numbers: never an address, a /64, or anything identifying a source.
+    fn log(self) {
+        tracing::info!(target: "runtime",
+            "inbound handshakes dropped in the last minute: {} (msg1 rate {}, source half-open {}, global half-open {}) from {} {}",
+            self.counts.total(),
+            self.counts.msg1_rate,
+            self.counts.source_half_open,
+            self.counts.global_half_open,
+            self.sources,
+            if self.sources == 1 { "source" } else { "sources" });
+    }
+}
+
+/// A summary line is emitted at most once per this interval, and only when
+/// the window is non-empty.
+const DROP_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
+/// Distinct sources remembered per summary window. Sixty-four entries
+/// describe a small fleet event precisely; a wider spray still counts every
+/// drop in the per-reason totals while the source count saturates here, so a
+/// flood of fresh addresses cannot grow memory.
+const DROP_WINDOW_SOURCE_CAP: usize = 64;
 
 /// One source's msg1 token bucket. Tokens are whole handshakes; `refilled_at`
 /// is the instant from which the next token accrues.
@@ -107,6 +199,18 @@ struct Table {
     max_sources: usize,
     /// When [`Table::evict_stateless`] last swept the table, if ever.
     last_sweep: Option<Instant>,
+    /// Drops in the current summary window, per reason.
+    window: DropCounts,
+    /// Distinct normalized sources dropped in the current window, capped at
+    /// [`DROP_WINDOW_SOURCE_CAP`]. Cleared with the window after each summary.
+    window_sources: HashSet<IpAddr>,
+    /// Lifetime drops per reason; the per-minute reset never touches these.
+    lifetime: DropCounts,
+    /// When the current window's first drop arrived (tokio time, so
+    /// paused-clock tests drive the summary). `None` before the first drop.
+    window_started_at: Option<Instant>,
+    /// Wall-clock unix ms of the most recent drop; 0 when none was recorded.
+    last_drop_unix_ms: u64,
     /// Entries visited by sweeps, so tests can bound the work done under
     /// the lock without timing it.
     #[cfg(test)]
@@ -175,6 +279,45 @@ impl Table {
             keep
         });
     }
+
+    /// Count one refused connection. Runs under the table lock the accept
+    /// path already holds, so counting takes no lock it does not already
+    /// hold. The key must already be normalized by [`source_key`].
+    fn record_drop(&mut self, key: IpAddr, reason: InboundDropReason, now: Instant) {
+        self.window.add(reason);
+        self.lifetime.add(reason);
+        // A capped set: precise while few sources drop (one misconfigured
+        // phone reads as one source), bounded while many do. Beyond the cap
+        // the per-reason totals still count every drop and only the distinct
+        // count saturates.
+        if self.window_sources.len() < DROP_WINDOW_SOURCE_CAP {
+            self.window_sources.insert(key);
+        }
+        if self.window_started_at.is_none() {
+            self.window_started_at = Some(now);
+        }
+        self.last_drop_unix_ms = unix_now_ms();
+    }
+
+    /// Take the window's numbers when a summary is due: the window is
+    /// non-empty and a minute has passed since its first drop. The caller
+    /// emits the summary after releasing the lock. Lifetime totals are kept.
+    fn take_summary_if_due(&mut self, now: Instant) -> Option<DropSummary> {
+        let started = self.window_started_at?;
+        if self.window.total() == 0 {
+            return None;
+        }
+        if now.saturating_duration_since(started) < DROP_SUMMARY_INTERVAL {
+            return None;
+        }
+        let summary = DropSummary {
+            counts: std::mem::take(&mut self.window),
+            sources: self.window_sources.len(),
+        };
+        self.window_sources.clear();
+        self.window_started_at = Some(now);
+        Some(summary)
+    }
 }
 
 /// Per-source half-open cap and msg1 token buckets, shared by the accept loop
@@ -209,6 +352,11 @@ impl SourceLimits {
                 interval: Duration::from_secs(60) / per_minute,
                 max_sources,
                 last_sweep: None,
+                window: DropCounts::default(),
+                window_sources: HashSet::new(),
+                lifetime: DropCounts::default(),
+                window_started_at: None,
+                last_drop_unix_ms: 0,
                 #[cfg(test)]
                 entry_visits: 0,
             })),
@@ -219,14 +367,37 @@ impl SourceLimits {
     /// `None` when the source already holds its maximum, or when it is a
     /// source not yet tracked and the table is full of sources that still
     /// carry state. The slot is released when the returned value is dropped.
+    ///
+    /// A refusal is counted under the table lock this already holds, and a
+    /// due per-minute summary is emitted after the lock is released.
     pub(crate) fn try_open(&self, source: IpAddr, now: Instant) -> Option<SourceSlot> {
-        let key = source_key(source);
-        let mut table = lock(&self.table);
+        let shared = Arc::clone(&self.table);
+        let (slot, summary) = {
+            let mut table = lock(&self.table);
+            let slot = Self::try_open_locked(&mut table, &shared, source_key(source), now);
+            let summary = table.take_summary_if_due(now);
+            (slot, summary)
+        };
+        if let Some(summary) = summary {
+            summary.log();
+        }
+        slot
+    }
+
+    /// Admission decision with the table lock held. Refusals are recorded
+    /// here; the caller emits any due summary after releasing the lock.
+    fn try_open_locked(
+        table: &mut Table,
+        shared: &Arc<Mutex<Table>>,
+        key: IpAddr,
+        now: Instant,
+    ) -> Option<SourceSlot> {
         if !table.entries.contains_key(&key) {
             if let Some(allocation) = ipv6_allocation(key) {
                 if table.allocation_sources(allocation) >= IPV6_ALLOCATION_SOURCE_CAP {
                     table.evict_stateless(now);
                     if table.allocation_sources(allocation) >= IPV6_ALLOCATION_SOURCE_CAP {
+                        table.record_drop(key, InboundDropReason::SourceHalfOpen, now);
                         return None;
                     }
                 }
@@ -239,6 +410,7 @@ impl SourceLimits {
                 // source rather than evict one: evicting would let a spray of
                 // fresh addresses reset a real flooder's bucket, while refusing
                 // keeps memory bounded and fails closed until a bucket refills.
+                table.record_drop(key, InboundDropReason::SourceHalfOpen, now);
                 return None;
             }
             let burst = table.burst;
@@ -254,18 +426,54 @@ impl SourceLimits {
             );
         }
         let max_half_open = table.max_half_open;
-        let entry = table
-            .entries
-            .get_mut(&key)
-            .expect("entry for this source was just ensured");
-        if entry.half_open >= max_half_open {
+        let admitted = {
+            let entry = table
+                .entries
+                .get_mut(&key)
+                .expect("entry for this source was just ensured");
+            if entry.half_open >= max_half_open {
+                false
+            } else {
+                entry.half_open += 1;
+                true
+            }
+        };
+        if !admitted {
+            table.record_drop(key, InboundDropReason::SourceHalfOpen, now);
             return None;
         }
-        entry.half_open += 1;
         Some(SourceSlot {
-            table: Arc::clone(&self.table),
+            table: Arc::clone(shared),
             key,
         })
+    }
+
+    /// Count a refusal that happens where the table lock is not already
+    /// held (the process-wide half-open refusal in [`admit_inbound`]): the
+    /// same lock admission uses, held briefly, with the summary emitted after
+    /// it is released.
+    fn record_inbound_drop(&self, source: IpAddr, reason: InboundDropReason, now: Instant) {
+        let summary = {
+            let mut table = lock(&self.table);
+            table.record_drop(source_key(source), reason, now);
+            table.take_summary_if_due(now)
+        };
+        if let Some(summary) = summary {
+            summary.log();
+        }
+    }
+
+    /// Lifetime drop totals per reason and the last-drop time, for the
+    /// health snapshot. Takes the table lock briefly; health never degrades
+    /// on these numbers.
+    pub(crate) fn inbound_drop_totals(&self) -> InboundDropTotals {
+        let table = lock(&self.table);
+        InboundDropTotals {
+            msg1_rate: table.lifetime.msg1_rate,
+            source_half_open: table.lifetime.source_half_open,
+            global_half_open: table.lifetime.global_half_open,
+            last_drop_unix_ms: table.last_drop_unix_ms,
+        }
     }
 
     #[cfg(test)]
@@ -320,19 +528,43 @@ pub(crate) struct SourceSlot {
 impl SourceSlot {
     /// Charge one msg1 token to this connection's source at `now`. Returns
     /// false when the source has none left and the connection must be closed
-    /// without answering.
+    /// without answering. A refusal is counted under the table lock this
+    /// already holds, and a due per-minute summary is emitted after the lock
+    /// is released.
     pub(crate) fn charge_msg1(&self, now: Instant) -> bool {
-        let mut table = lock(&self.table);
-        let (interval, burst) = (table.interval, table.burst);
-        let Some(entry) = table.entries.get_mut(&self.key) else {
-            // Unreachable while this slot is alive; refusing is the safe answer.
-            return false;
+        let (charged, summary) = {
+            let mut table = lock(&self.table);
+            let charged = Self::charge_msg1_locked(&mut table, self.key, now);
+            let summary = table.take_summary_if_due(now);
+            (charged, summary)
         };
-        entry.bucket.refill(now, interval, burst);
-        if entry.bucket.tokens == 0 {
+        if let Some(summary) = summary {
+            summary.log();
+        }
+        charged
+    }
+
+    /// Token charge with the table lock held. A refusal is recorded here;
+    /// the caller emits any due summary after releasing the lock.
+    fn charge_msg1_locked(table: &mut Table, key: IpAddr, now: Instant) -> bool {
+        let (interval, burst) = (table.interval, table.burst);
+        let exhausted = match table.entries.get_mut(&key) {
+            Some(entry) => {
+                entry.bucket.refill(now, interval, burst);
+                if entry.bucket.tokens == 0 {
+                    true
+                } else {
+                    entry.bucket.tokens -= 1;
+                    false
+                }
+            }
+            // Unreachable while this slot is alive; refusing is the safe answer.
+            None => return false,
+        };
+        if exhausted {
+            table.record_drop(key, InboundDropReason::Msg1Rate, now);
             return false;
         }
-        entry.bucket.tokens -= 1;
         true
     }
 }
@@ -380,7 +612,16 @@ pub(crate) fn admit_inbound<S>(
     now: Instant,
 ) -> Option<(S, SourceSlot, OwnedSemaphorePermit)> {
     let slot = limits.try_open(source, now)?;
-    let permit = Arc::clone(half_open).try_acquire_owned().ok()?;
+    let permit = match Arc::clone(half_open).try_acquire_owned().ok() {
+        Some(permit) => permit,
+        None => {
+            // Release the source slot before counting: the refusal is then
+            // recorded under the same table lock admission already uses.
+            drop(slot);
+            limits.record_inbound_drop(source, InboundDropReason::GlobalHalfOpen, now);
+            return None;
+        }
+    };
     Some((stream, slot, permit))
 }
 
@@ -393,6 +634,7 @@ mod source_table_cost_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rdv_control::{install_test_logger, test_records_since};
     use crate::reachability::{ProbeWatch, PROBE_PREFACE_BYTES};
     use crate::runtime::{
         inspect_listener_stream, ListenerHandshakeError, LISTENER_HALF_OPEN_CAP,
@@ -855,5 +1097,222 @@ mod tests {
             !takes_own_permit,
             "run_listener must not take a half-open permit outside admit_inbound"
         );
+    }
+
+    /// INFO message bodies on target `runtime` since `mark`. Tests run in
+    /// parallel into one shared sink, so each summary test filters for its
+    /// own exact line (every test below uses distinct counts).
+    fn runtime_info_since(mark: usize) -> Vec<String> {
+        test_records_since(mark)
+            .into_iter()
+            .filter(|record| record.target == "runtime" && record.level == tracing::Level::INFO)
+            .map(|record| record.message)
+            .collect()
+    }
+
+    /// Summary lines since `mark` exactly equal to `expected`.
+    fn summary_lines_since(mark: usize, expected: &str) -> Vec<String> {
+        runtime_info_since(mark)
+            .into_iter()
+            .filter(|message| message == expected)
+            .collect()
+    }
+
+    /// Every refusal path counts its own reason: an over-cap source, an
+    /// exhausted msg1 budget, and a full process-wide cap each increment
+    /// only their counter, and the first drop stamps the last-drop time.
+    #[tokio::test(start_paused = true)]
+    async fn drops_in_each_reason_increment_the_right_counter() {
+        let limits = production_limits();
+        let now = Instant::now();
+
+        // Source half-open: fill one source's allowance, then refuse two more.
+        let capped = v4(203, 0, 113, 7);
+        let held: Vec<_> = (0..LISTENER_SOURCE_HALF_OPEN_CAP)
+            .map(|_| limits.try_open(capped, now).expect("within the cap"))
+            .collect();
+        assert!(limits.try_open(capped, now).is_none());
+        assert!(limits.try_open(capped, now).is_none());
+        let totals = limits.inbound_drop_totals();
+        assert_eq!(totals.source_half_open, 2);
+        assert_eq!(totals.msg1_rate, 0);
+        assert_eq!(totals.global_half_open, 0);
+        assert_ne!(
+            totals.last_drop_unix_ms, 0,
+            "the first drop stamps the last-drop time"
+        );
+        drop(held);
+
+        // msg1 rate: exhaust a fresh source's burst, then overdraw twice.
+        let metered = v4(203, 0, 113, 8);
+        assert_eq!(
+            charge(&limits, metered, MSG1_RATE_BURST, now),
+            MSG1_RATE_BURST
+        );
+        let slot = limits.try_open(metered, now).unwrap();
+        assert!(!slot.charge_msg1(now));
+        assert!(!slot.charge_msg1(now));
+        drop(slot);
+        let totals = limits.inbound_drop_totals();
+        assert_eq!(totals.msg1_rate, 2);
+        assert_eq!(totals.source_half_open, 2);
+        assert_eq!(totals.global_half_open, 0);
+
+        // Global half-open: no process-wide permit left for a fresh source.
+        let half_open = Arc::new(Semaphore::new(0));
+        let crowded = v4(203, 0, 113, 9);
+        assert!(
+            admit_inbound((), crowded, &limits, &half_open, now).is_none(),
+            "a connection with no process-wide permit is refused"
+        );
+        assert_eq!(
+            limits.half_open(crowded),
+            0,
+            "the refused connection keeps no source slot"
+        );
+        let totals = limits.inbound_drop_totals();
+        assert_eq!(totals.msg1_rate, 2);
+        assert_eq!(totals.source_half_open, 2);
+        assert_eq!(totals.global_half_open, 1);
+    }
+
+    /// The per-minute summary logs once with the window's numbers, then
+    /// stays quiet: no second line in the same minute, and no line at all
+    /// when nothing was dropped.
+    #[tokio::test(start_paused = true)]
+    async fn drop_summary_logs_once_per_minute_then_goes_quiet() {
+        let mark = install_test_logger();
+        let limits = production_limits();
+        let start = Instant::now();
+
+        // 5 msg1 overdraws from one source, 2 over-cap admissions from
+        // another: 7 drops from 2 sources.
+        let metered = v4(198, 51, 100, 21);
+        assert_eq!(
+            charge(&limits, metered, MSG1_RATE_BURST, start),
+            MSG1_RATE_BURST
+        );
+        let slot = limits.try_open(metered, start).unwrap();
+        for _ in 0..5 {
+            assert!(!slot.charge_msg1(start));
+        }
+        drop(slot);
+        let capped = v4(198, 51, 100, 22);
+        let held: Vec<_> = (0..LISTENER_SOURCE_HALF_OPEN_CAP)
+            .map(|_| limits.try_open(capped, start).unwrap())
+            .collect();
+        assert!(limits.try_open(capped, start).is_none());
+        assert!(limits.try_open(capped, start).is_none());
+        drop(held);
+
+        // A summary is due only after the minute passes: a fresh admission
+        // flushes the window without adding to it.
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let flushed = v4(198, 51, 100, 23);
+        let _flushed = limits
+            .try_open(flushed, Instant::now())
+            .expect("a fresh source is admitted");
+        let expected = "inbound handshakes dropped in the last minute: 7 \
+            (msg1 rate 5, source half-open 2, global half-open 0) from 2 sources";
+        assert_eq!(summary_lines_since(mark, expected).len(), 1);
+
+        // Another drop in the same minute is counted but not logged again.
+        let held: Vec<_> = (0..LISTENER_SOURCE_HALF_OPEN_CAP)
+            .map(|_| limits.try_open(capped, Instant::now()).unwrap())
+            .collect();
+        assert!(limits.try_open(capped, Instant::now()).is_none());
+        drop(held);
+        assert_eq!(
+            summary_lines_since(mark, expected).len(),
+            1,
+            "no second line in the same minute"
+        );
+
+        // An idle minute logs nothing: a limiter with no drops stays silent
+        // across the minute boundary, and time passing alone emits nothing.
+        let idle = production_limits();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let _idle = idle.try_open(v4(198, 51, 100, 24), Instant::now());
+        assert_eq!(
+            summary_lines_since(mark, expected).len(),
+            1,
+            "no summary when nothing was dropped"
+        );
+    }
+
+    /// The summary line carries only numbers: no address, /64, or anything
+    /// identifying a source, even when the drops come from two families.
+    #[tokio::test(start_paused = true)]
+    async fn summary_line_carries_counts_but_no_addresses() {
+        let mark = install_test_logger();
+        let limits = production_limits();
+        let start = Instant::now();
+
+        let dialer = v4(203, 0, 113, 97);
+        assert_eq!(
+            charge(&limits, dialer, MSG1_RATE_BURST, start),
+            MSG1_RATE_BURST
+        );
+        let slot = limits.try_open(dialer, start).unwrap();
+        for _ in 0..3 {
+            assert!(!slot.charge_msg1(start));
+        }
+        drop(slot);
+        let other = v6("2001:db8:7::1");
+        let held: Vec<_> = (0..LISTENER_SOURCE_HALF_OPEN_CAP)
+            .map(|_| limits.try_open(other, start).unwrap())
+            .collect();
+        assert!(limits.try_open(other, start).is_none());
+        drop(held);
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let _flushed = limits
+            .try_open(v4(203, 0, 113, 98), Instant::now())
+            .expect("a fresh source is admitted");
+        let expected = "inbound handshakes dropped in the last minute: 4 \
+            (msg1 rate 3, source half-open 1, global half-open 0) from 2 sources";
+        let lines = summary_lines_since(mark, expected);
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(
+            !line.contains("203.0.113.97"),
+            "the line must not carry the IPv4 source: {line}"
+        );
+        assert!(
+            !line.contains("2001"),
+            "the line must not carry the IPv6 /64: {line}"
+        );
+    }
+
+    /// Distinct sources per window are bounded: 100 distinct sources each
+    /// refused once count 100 drops while the source count saturates at the
+    /// cap instead of growing with the flood.
+    #[tokio::test(start_paused = true)]
+    async fn distinct_sources_per_window_are_bounded() {
+        let mark = install_test_logger();
+        let limits = production_limits();
+        let start = Instant::now();
+
+        let mut held = Vec::new();
+        for n in 0..100u32 {
+            let source = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n));
+            for _ in 0..LISTENER_SOURCE_HALF_OPEN_CAP {
+                held.push(limits.try_open(source, start).expect("within the cap"));
+            }
+            assert!(limits.try_open(source, start).is_none());
+        }
+        drop(held);
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let _flushed = limits
+            .try_open(v4(198, 51, 100, 99), Instant::now())
+            .expect("a fresh source is admitted");
+        let expected = "inbound handshakes dropped in the last minute: 100 \
+            (msg1 rate 0, source half-open 100, global half-open 0) from 64 sources";
+        assert_eq!(summary_lines_since(mark, expected).len(), 1);
+        let totals = limits.inbound_drop_totals();
+        assert_eq!(totals.source_half_open, 100);
+        assert_eq!(totals.msg1_rate, 0);
+        assert_eq!(totals.global_half_open, 0);
     }
 }

@@ -389,6 +389,11 @@ pub struct HealthState {
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,
+    /// The WAN listener's source limits, installed when the listener starts,
+    /// so health can report lifetime refused-handshake totals. `None` on
+    /// dial-only processes or before the listener starts, where the totals
+    /// read as zero; health never degrades on these numbers.
+    inbound_source_limits: std::sync::Mutex<Option<Arc<SourceLimits>>>,
     /// Where this machine's own key record comes from. It lives here, beside
     /// the alerts it feeds, because every peer runtime already shares this
     /// value and no other shared value can be extended without touching every

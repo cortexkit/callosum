@@ -208,6 +208,7 @@ async fn start_listener_with(
         router,
         probe_watch,
         shutdown.clone(),
+        Arc::new(fed_module::runtime::HealthState::default()),
     ));
     RunningListener {
         addr,
