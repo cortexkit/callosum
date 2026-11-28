@@ -68,6 +68,9 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_row_count;
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_reserved_bytes;
              ALTER TABLE ledger_peer_usage DROP COLUMN deferred_settled_bytes;
+             DROP TRIGGER hub_roster_delete;
+             DROP TABLE hub_peer_choices;
+             DROP TABLE hub_joined;
              DROP TABLE hub;
              DROP TABLE device_removed_outbox;
              ALTER TABLE fed_identity DROP COLUMN public_key_hex;

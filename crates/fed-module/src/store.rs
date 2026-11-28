@@ -1895,7 +1895,8 @@ mod tests {
             "44".repeat(32),
         ];
         store.store.with_conn(|conn| {
-            // Keep the bootstrap markers a running older store would have.
+            // Remove the hub tables and trigger to simulate a store created
+            // before this migration.
             conn.execute_batch("DROP TRIGGER hub_roster_delete; DROP TABLE hub_peer_choices; DROP TABLE hub_joined;")?;
             conn.execute("DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version = ?1", [HUB_JOINED_SCHEMA])?;
             for (key, (class, provenance)) in keys.iter().zip([

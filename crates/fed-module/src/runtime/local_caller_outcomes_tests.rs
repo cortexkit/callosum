@@ -105,7 +105,8 @@ async fn local_admission_examples() -> Vec<(&'static str, &'static str, Value)> 
         .handle_attested_request(route, CancellationToken::new(), vec![])
         .await;
     let mut public_unauthorized = local_error(unauthorized);
-    // The live diagnostic names a private principal; the public example does not.
+    // The live refusal names the caller's module identity; the published
+    // restricted-route sample uses a generic message instead.
     public_unauthorized["message"] =
         json!("restricted re-exports require an authorized local caller");
 
