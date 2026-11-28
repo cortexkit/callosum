@@ -1,10 +1,17 @@
-//! Local hub projection and operator-confirmed account-wide choice.
+//! Local hub discovery and account-wide hub choice.
 use crate::runtime::RendezvousRuntime;
 use fed_core::frame::{valid_machine_id, HubAnnouncement};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
 use subc_protocol::Principal;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnconfirmedSelfChoice {
+    AlreadySelected,
+    FirstChoice,
+    ConfirmationRequired,
+}
 
 /// The hub computer sees its own choice before ck-bus has published a pin:
 /// ck-bus sets up the hub only after it reads `source: "self"`, and the pin
@@ -200,6 +207,21 @@ where
     let fingerprint = if params.get("clear") == Some(&json!(true)) {
         None
     } else if params.get("self") == Some(&json!(true)) {
+        let lookup = Arc::clone(&runtime);
+        match crate::blocking::run_blocking("self hub choice lookup", move || {
+            lookup.hub_can_set_self_unconfirmed()
+        })
+        .await
+        {
+            Ok(Ok(true)) => return runtime.hub_set_self_unconfirmed().await,
+            Ok(Ok(false)) => {}
+            _ => {
+                return crate::sharing::error(
+                    "fed_target_unavailable",
+                    "could not read hub choice or paired computers",
+                )
+            }
+        }
         Some(runtime.own_fingerprint())
     } else if let Some(fingerprint) = params
         .get("fingerprint")

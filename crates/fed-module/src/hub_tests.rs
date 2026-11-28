@@ -1,4 +1,5 @@
 use super::*;
+use crate::devices_read::fixture::InventoryFixture;
 use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
 use fed_core::{
     frame::{HelloAnnouncement, HubChoice, HubPin},
@@ -32,7 +33,7 @@ fn peer() -> PublicKey {
 }
 
 fn receive(
-    f: &crate::devices_read::fixture::InventoryFixture,
+    f: &InventoryFixture,
     peer: PublicKey,
     hub: HubAnnouncement,
 ) -> crate::store::SessionFactsOutcome {
@@ -304,6 +305,218 @@ async fn hub_new_ops_refuse_other_callers_before_params_or_state_access() {
         code(read(None, Some(&caller), &json!({"params": {"extra": true}})).await),
         "fed_bad_request"
     );
+}
+
+#[tokio::test]
+async fn hub_lone_computer_sets_initial_self_without_confirmation() {
+    let f = InventoryFixture::new("hub-lone-computer", peer());
+    let own = f.runtime.own_fingerprint();
+    let request = json!({"params": {"self": true}});
+    let other_caller = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    let unauthorized = set_with(
+        Some(f.runtime.clone()),
+        Some(&other_caller),
+        &request,
+        |_| async { panic!("non-direct caller must not reach confirmation") },
+    )
+    .await;
+    assert_eq!(code(unauthorized), "fed_not_authorized");
+
+    for selector in [json!({"fingerprint": own}), json!({"clear": true})] {
+        let refused = set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &json!({"params": selector}),
+            |_| async { Err(OperatorConfirmError::OperationInvalid) },
+        )
+        .await;
+        assert_eq!(code(refused), "fed_operator_confirmation_refused");
+        assert!(f.shared.store.hub_read().unwrap().is_none());
+    }
+
+    assert_self_without_confirmation(&f, "first self choice on a lone computer").await;
+    let initial = announcement(&own, 1, &own);
+    assert_eq!(f.shared.store.hub_read().unwrap().as_ref(), Some(&initial));
+
+    // Replacing another hub or a cleared choice is not first-time setup.
+    for fingerprint in [Some(A), None] {
+        assert!(f.shared.store.hub_set(fingerprint, &own, None).unwrap());
+        assert_hub_self_requires_confirmation(&f).await;
+    }
+}
+
+#[tokio::test]
+async fn hub_repeated_self_skips_confirmation_and_does_not_write() {
+    let f = InventoryFixture::new("hub-repeated-self", peer());
+    let own = f.runtime.own_fingerprint();
+    let mut revision = f.shared.store.management_signals.subscribe_hub();
+    for (attempt, scenario) in [
+        "first self choice",
+        "repeated self choice",
+        "self after pairing",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if attempt == 2 {
+            add_hub_test_roster_row(&f, DeviceClass::Computer, LocalTrust::Verified);
+        }
+        assert_self_without_confirmation(&f, scenario).await;
+        assert_eq!(
+            f.shared.store.hub_read().unwrap(),
+            Some(announcement(&own, 1, &own))
+        );
+        assert_eq!(revision.has_changed().unwrap(), attempt == 0);
+        assert_eq!(*revision.borrow_and_update(), 1);
+    }
+
+    let mut confirmed = false;
+    let rewritten = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"fingerprint": own}}),
+        |_| {
+            confirmed = true;
+            async { Ok(()) }
+        },
+    )
+    .await;
+    assert_hub_set_succeeded(rewritten);
+    assert!(confirmed, "an explicit fingerprint must still prompt");
+    assert_eq!(
+        f.shared.store.hub_read().unwrap(),
+        Some(announcement(&own, 2, &own))
+    );
+    assert_eq!(*revision.borrow_and_update(), 2);
+}
+
+fn assert_hub_set_succeeded(outcome: HandlerOutcome) {
+    assert!(
+        matches!(&outcome, HandlerOutcome::Response(body) if body == b"{}"),
+        "{outcome:?}"
+    );
+}
+
+async fn assert_self_without_confirmation(f: &InventoryFixture, scenario: &str) {
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"self": true}}),
+        |_| async { panic!("{scenario} must not prompt") },
+    )
+    .await;
+    assert_hub_set_succeeded(outcome);
+}
+
+async fn assert_hub_self_requires_confirmation(f: &InventoryFixture) {
+    let before = f.shared.store.hub_read().unwrap();
+    let refused = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"self": true}}),
+        |_| async { Err(OperatorConfirmError::OperationInvalid) },
+    )
+    .await;
+    assert_eq!(code(refused), "fed_operator_confirmation_refused");
+    assert_eq!(f.shared.store.hub_read().unwrap(), before);
+}
+
+fn add_hub_test_roster_row(f: &InventoryFixture, class: DeviceClass, trust: LocalTrust) {
+    let row = f
+        .shared
+        .store
+        .roster_upsert(peer(), RosterEntry::local(trust, 1))
+        .unwrap();
+    crate::store::roster_cli_set_class(
+        &f.store_root.as_ref().unwrap().join("store.db"),
+        peer(),
+        row.roster_version,
+        None,
+        class.as_str(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn hub_initial_self_confirmation_depends_on_roster_class_not_trust() {
+    for (trust, tombstoned) in [
+        (LocalTrust::Pending, false),
+        (LocalTrust::Verified, false),
+        (LocalTrust::Verified, true),
+    ] {
+        let f = InventoryFixture::new("hub-computer-roster", peer());
+        add_hub_test_roster_row(&f, DeviceClass::Computer, trust);
+        if tombstoned {
+            f.shared
+                .store
+                .rdv_append_tombstone(&fed_core::rdv::LocalTombstoneRecord {
+                    x25519_pubkey_hex: peer().to_hex(),
+                    enrollment_id: "enrollment".into(),
+                    generation: 1.into(),
+                    supersession_generation: None,
+                    issued_at_ms: 1.into(),
+                })
+                .unwrap();
+        }
+        assert_hub_self_requires_confirmation(&f).await;
+    }
+
+    for class in [DeviceClass::Phone, DeviceClass::Sim, DeviceClass::App] {
+        let f = InventoryFixture::new("hub-other-device-roster", peer());
+        add_hub_test_roster_row(&f, class, LocalTrust::Verified);
+        assert_self_without_confirmation(&f, &format!("first self choice with a {class:?} peer"))
+            .await;
+        let own = f.runtime.own_fingerprint();
+        assert_eq!(
+            f.shared.store.hub_read().unwrap(),
+            Some(announcement(&own, 1, &own))
+        );
+    }
+}
+
+#[tokio::test]
+async fn hub_initial_self_rechecks_roster_and_choice_before_commit() {
+    for choice_appeared in [false, true] {
+        let f = InventoryFixture::new("hub-initial-race", peer());
+        assert!(f.runtime.hub_can_set_self_unconfirmed().unwrap());
+        let before = if choice_appeared {
+            assert!(f.shared.store.hub_set(Some(A), B, None).unwrap());
+            Some(announcement(A, 1, B))
+        } else {
+            add_hub_test_roster_row(&f, DeviceClass::Computer, LocalTrust::Verified);
+            None
+        };
+        let refused = f.runtime.hub_set_self_unconfirmed().await;
+        assert!(
+            matches!(
+                &refused,
+                HandlerOutcome::Error { code, message }
+                    if code == "fed_hub_confirmation_required" && message == "a computer was paired; confirm the hub choice"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(f.shared.store.hub_read().unwrap(), before);
+        assert_hub_self_requires_confirmation(&f).await;
+    }
+}
+
+#[tokio::test]
+async fn hub_initial_self_accepts_concurrent_self_choice_without_writing() {
+    let f = InventoryFixture::new("hub-concurrent-self", peer());
+    let own = f.runtime.own_fingerprint();
+    let mut revision = f.shared.store.management_signals.subscribe_hub();
+    assert!(f.runtime.hub_can_set_self_unconfirmed().unwrap());
+    assert!(f.shared.store.hub_set(Some(&own), &own, None).unwrap());
+    assert_eq!(*revision.borrow_and_update(), 1);
+
+    assert_hub_set_succeeded(f.runtime.hub_set_self_unconfirmed().await);
+    assert_eq!(
+        f.shared.store.hub_read().unwrap(),
+        Some(announcement(&own, 1, &own))
+    );
+    assert!(!revision.has_changed().unwrap());
 }
 
 #[tokio::test]

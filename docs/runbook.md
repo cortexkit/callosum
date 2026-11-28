@@ -587,6 +587,24 @@ the issued device token.
 Neither `login` nor `enroll` accepts `--key`. `keygen` and `key upgrade` are removed;
 identity provisioning and legacy companion upgrade happen only at daemon startup.
 
+### Choosing a message hub
+
+`ck setup` makes a new computer its own message hub with `ck callosum hub set self`.
+`ck upgrade` uses the same command to set up a hub on an older computer that
+has none. There is no extra prompt if no hub choice has been recorded and there
+are no computer pairing records, including records still awaiting verification
+or marked as removed. Setup or upgrade confirmation is enough because the
+change affects only this computer. Paired phones, simulators and desktop apps
+do not receive hub choices and do not trigger a prompt.
+
+If this computer is already the hub, `hub set self` does nothing and does not
+prompt. Otherwise, an existing choice (including a cleared choice) or any
+computer pairing record requires confirmation. Setting a hub by name or
+fingerprint and clearing the hub also require confirmation. If a computer pairs
+or a different choice is recorded while the first hub is being set, rerun the
+command to confirm; the unconfirmed request changes nothing. Use
+`ck callosum hub show` to see the current choice.
+
 ## 4. Daemon config
 
 Both machines run the fed-module supervised, with managed storage and the

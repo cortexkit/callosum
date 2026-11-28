@@ -2236,14 +2236,29 @@ authority. `devices_read` and `devices_watch` include the same
 
 Direct callers choose with `callosum.hub_set {"fingerprint":"<32 hex>"}`,
 `{"self":true}` or `{"clear":true}` (exactly one selector). A target must be this
-computer or a currently paired computer-class peer. The operator must confirm
+computer or a currently paired computer-class peer. Unless a `self` exception below
+applies, the operator must confirm
 `Make "<computer name>" the hub for all your computers?`, or
 `Stop using a hub for your computers?` for clear, using the same prompt and typed
 confirmation fallback as sharing: when the daemon reports that this platform
 has no prompt, the trusted Direct app's own confirmation counts as the operator
-act. There is no confirmation token in the request. A refusal leaves the choice unchanged. An
-accepted change writes the next generation with this computer as setter and
-rotates computer sessions to propagate it. Hosted hubs cannot be set locally.
+act. There is no confirmation token in the request.
+
+`{"self":true}` skips the first-time prompt if no hub choice has been recorded
+(not even a cleared choice) and there are no computer pairing records. Records
+still awaiting verification or marked as removed count. Phones, simulators and
+desktop apps do not count: hub choices travel only to paired computers. The
+setup or upgrade confirmation is enough when the choice affects only this
+computer. If this computer is already the hub, including when another request
+selects it first, `{"self":true}` returns `{}` without a prompt or write; the
+`fingerprint` selector still requires confirmation. If a computer pairing
+record or a different hub choice appears before an unconfirmed write, the call
+returns `fed_hub_confirmation_required` and changes nothing; retry to confirm
+the choice.
+
+A refusal leaves the choice unchanged. An accepted change writes the next
+generation with this computer as setter and rotates computer sessions to
+propagate it. Hosted hubs cannot be set locally.
 The CLI is `ck callosum hub show`, `hub set <name or fingerprint|self>` or
 `hub clear`; exact fingerprints take precedence and ambiguous names list matches.
 

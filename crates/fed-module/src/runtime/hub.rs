@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::UnconfirmedSelfChoice;
 use fed_core::frame::HubPin;
 use serde_json::{json, Value};
 
@@ -301,6 +302,37 @@ impl RendezvousRuntime {
             true,
             None,
         ))
+    }
+
+    pub(crate) fn hub_can_set_self_unconfirmed(&self) -> Result<bool, StoreError> {
+        self.shared
+            .store
+            .hub_can_set_self_unconfirmed(&self.own_fingerprint())
+    }
+
+    pub(crate) async fn hub_set_self_unconfirmed(&self) -> subc_client_rs::HandlerOutcome {
+        let runtime = self.clone();
+        match crate::blocking::run_blocking("self hub choice publication", move || {
+            let outcome = runtime
+                .shared
+                .store
+                .hub_set_self_unconfirmed(&runtime.own_fingerprint())?;
+            if outcome == UnconfirmedSelfChoice::FirstChoice {
+                runtime.shared.health.own_record_sessions().record_changed();
+            }
+            Ok::<_, StoreError>(outcome)
+        })
+        .await
+        {
+            Ok(Ok(UnconfirmedSelfChoice::AlreadySelected | UnconfirmedSelfChoice::FirstChoice)) => {
+                subc_client_rs::HandlerOutcome::Response(b"{}".to_vec())
+            }
+            Ok(Ok(UnconfirmedSelfChoice::ConfirmationRequired)) => crate::sharing::error(
+                "fed_hub_confirmation_required",
+                "a computer was paired; confirm the hub choice",
+            ),
+            _ => crate::sharing::error("fed_target_unavailable", "could not save hub choice"),
+        }
     }
 
     pub(crate) fn hub_target(
