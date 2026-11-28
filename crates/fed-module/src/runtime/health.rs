@@ -25,6 +25,7 @@ impl Default for HealthState {
             rendezvous_credential_error: AtomicBool::new(false),
             identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
+            bus_first_failure: std::sync::Mutex::new(None),
             wan_port_mapping: std::sync::Mutex::new((
                 crate::wan_mapping::MappingState::Unsupported,
                 None,
@@ -97,6 +98,11 @@ pub(super) fn serialize_last_seen<S: serde::Serializer>(
     let value = timestamp.load(Ordering::Relaxed);
     serde::Serialize::serialize(&((value != 0).then_some(value)), serializer)
 }
+
+/// How long device-removal bus publishes must keep failing before health
+/// goes Degraded. The window rides out a bus restart without flapping, and
+/// the first success after it clears the failure run at once.
+const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
 
 impl HealthState {
     pub(super) fn set_away_for_peer(&self, peer: PublicKey, name: &str) {
@@ -776,6 +782,43 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner()) = status;
     }
 
+    /// Record a failed device-removal bus publish. The first failure of a run
+    /// starts the 60 s window below; failures that follow keep its start, so
+    /// a bus restart rides out without flapping. The error text stays in the
+    /// publisher's log: health carries only the fixed `bus_unreachable`
+    /// reason, never the error.
+    pub(crate) fn note_bus_publish_failed(&self) {
+        let mut first_failure = self
+            .bus_first_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if first_failure.is_none() {
+            *first_failure = Some(tokio::time::Instant::now());
+        }
+    }
+
+    /// Record a successful device-removal bus publish. Success ends the
+    /// failure run, so health goes back to ok on the next check.
+    pub(crate) fn note_bus_publish_succeeded(&self) {
+        *self
+            .bus_first_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Whether the bus failure run is old enough to degrade health. The run
+    /// ages while attempts keep failing; an outbox that drains empty attempts
+    /// nothing, so it leaves the run alone either way.
+    fn bus_unreachable(&self) -> bool {
+        let first_failure = self
+            .bus_first_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        first_failure.is_some_and(|started| {
+            tokio::time::Instant::now().saturating_duration_since(started) >= BUS_UNREACHABLE_AFTER
+        })
+    }
+
     pub fn set_wan_port_mapping(
         &self,
         state: crate::wan_mapping::MappingState,
@@ -1047,6 +1090,10 @@ impl HealthState {
             .rendezvous_credential_error
             .load(Ordering::Relaxed)
             .then_some("local_device_credential_invalid");
+        // Fixed diagnostic code, like the credential error above: the bus
+        // error text stays in the publisher's log and never becomes a health
+        // payload. Null while publishes succeed (or are never attempted).
+        let bus_unreachable = self.bus_unreachable().then_some("bus_unreachable");
         let candidate_publication = *self
             .candidate_publication
             .lock()
@@ -1072,6 +1119,7 @@ impl HealthState {
             "audit": audit,
             "rendezvous": rendezvous,
             "rendezvous_credential_error": rendezvous_credential_error,
+            "bus_unreachable": bus_unreachable,
             "identity_error": *crate::lock_poison::lock(&self.identity_error),
             "candidate_publication": candidate_publication,
             "wan_port_mapping": wan_port_mapping,
@@ -1148,6 +1196,7 @@ impl HealthState {
             || wan_port_mapping_down
             || profile_down
             || key_record_echoed
+            || self.bus_unreachable()
             || self
                 .audit_chain_broken
                 .lock()
@@ -1254,3 +1303,7 @@ mod tunnel_transition_time_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "health_tests.rs"]
+mod health_tests;

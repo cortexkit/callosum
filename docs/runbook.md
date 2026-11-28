@@ -685,6 +685,7 @@ in the metrics payload; status is `failing` when every peer is down,
 
 `subc-probe` is NOT on `PATH` — invoke it by full path — and `--subc` is
 mandatory, so the bare `subc-probe --health-probe <id>` form does not run.
+A device-removal bus outage also degrades health with reason `bus_unreachable` once publishes fail continuously for 60 s; the next success clears it.
 
 ## 6. Partition behavior (what you will see)
 

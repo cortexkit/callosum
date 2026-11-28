@@ -374,6 +374,12 @@ pub struct HealthState {
     rendezvous_credential_error: AtomicBool,
     identity_error: std::sync::Mutex<Option<&'static str>>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
+    /// When the device-removal bus publisher's current run of consecutive
+    /// failures started. The first failing publish starts the run, later
+    /// failures keep its start, and the first success clears it; an empty
+    /// outbox attempts nothing, so it neither starts nor clears a run.
+    /// Tokio time, so paused-clock tests can drive the 60 s rule in health.
+    bus_first_failure: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// The mapping state and the last reachability verdict, written together
     /// from the same mapping-controller step.
     wan_port_mapping: std::sync::Mutex<(
@@ -2500,10 +2506,12 @@ source_files!(
         "runtime/catalog_device_class_tests.rs",
         "runtime/catalog_drop_tests.rs",
         "runtime/catalog_send_cap_tests.rs",
+        "runtime/device_removed_tests.rs",
         "runtime/dial_planning_churn_tests.rs",
         "runtime/exposure_conformance.rs",
         "runtime/exposure_reload_tests.rs",
         "runtime/health_keyed_tests.rs",
+        "runtime/health_tests.rs",
         "runtime/join_error_tests.rs",
         "runtime/n1_identity_tests_01_tests.rs",
         "runtime/hub_announcement_tests.rs",
