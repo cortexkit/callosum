@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::UnconfirmedSelfChoice;
 use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 
 fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>> {
@@ -32,6 +33,27 @@ fn write(conn: &rusqlite::Connection, hub: &HubAnnouncement) -> rusqlite::Result
             hub.pin.as_ref().map(|pin| pin.leaf_port)],
     )?;
     Ok(())
+}
+
+fn unconfirmed_self_choice(
+    conn: &rusqlite::Connection,
+    own: &str,
+) -> rusqlite::Result<UnconfirmedSelfChoice> {
+    // Count all computer rows, not just peers that can currently receive a hub update.
+    let (already_self, first_choice): (bool, bool) = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub WHERE kind = 'computer' AND fingerprint = ?1),
+                NOT EXISTS(SELECT 1 FROM hub)
+                AND NOT EXISTS(SELECT 1 FROM roster WHERE device_class = ?2)",
+        [own, DeviceClass::Computer.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(if already_self {
+        UnconfirmedSelfChoice::AlreadySelected
+    } else if first_choice {
+        UnconfirmedSelfChoice::FirstChoice
+    } else {
+        UnconfirmedSelfChoice::ConfirmationRequired
+    })
 }
 
 /// Called only inside the session-facts transaction, after its pairing checks.
@@ -70,6 +92,43 @@ impl FedStore {
         #[cfg(test)]
         self.fault_hooks.check(crate::store::FaultPoint::HubRead);
         self.store.with_conn(read)
+    }
+
+    pub(crate) fn hub_can_set_self_unconfirmed(&self, own: &str) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            Ok(unconfirmed_self_choice(conn, own)? != UnconfirmedSelfChoice::ConfirmationRequired)
+        })
+    }
+
+    pub(crate) fn hub_set_self_unconfirmed(
+        &self,
+        own: &str,
+    ) -> Result<UnconfirmedSelfChoice, StoreError> {
+        let outcome = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let outcome = unconfirmed_self_choice(&tx, own)?;
+            if outcome != UnconfirmedSelfChoice::FirstChoice {
+                return Ok(outcome);
+            }
+            write(
+                &tx,
+                &HubAnnouncement {
+                    choice: HubChoice {
+                        kind: "computer".into(),
+                        fingerprint: Some(own.into()),
+                        generation: 1,
+                        set_by: own.into(),
+                    },
+                    pin: None,
+                },
+            )?;
+            tx.commit()?;
+            Ok(outcome)
+        })?;
+        if outcome == UnconfirmedSelfChoice::FirstChoice {
+            self.management_signals.hub_changed();
+        }
+        Ok(outcome)
     }
 
     pub fn hub_set(
