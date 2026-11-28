@@ -1401,6 +1401,84 @@ Settlement (any of recorded/not_sent/ambiguous) advances the origin's settlement
 
 **Local status op:** `fed.effect_status {incarnation, seq} → not_sent | recorded(outcome) | ambiguous | unknown` — a management operation on the fed-module's OWN manifest (local consumers/harnesses); distinct from the wire exchange above. A missing send-log row is split by incarnation, the same proof boundary as the epoch conditioning above: a miss under the store's CURRENT incarnation means the intent fsync never happened in this database, so non-execution is proven and the answer is `not_sent` (a caller retry is safe); a miss under any OTHER incarnation means the row died with a recreated store and the effect may have executed remotely, so the answer is `ambiguous` — never `not_sent`, which would license a retry and risk double execution. A `recorded` answer carries `body_compacted` and, when present, `outcome_kind` and `outcome` (the recorded terminal body: its JSON value when it parses, otherwise a string). The local answer is capped at 1 MiB of recorded body: a larger body is left out and the answer carries `outcome_omitted:"too_large"` instead of `outcome`, so a caller can tell an omitted body from a recorded row that has none.
 
+#### 8.8.1 Error outcomes for local callers of a re-export
+
+This table applies to local tool calls and management operations (including
+watches) on `fed:<fingerprint>:<module>` providers. It covers errors returned
+by the federation layer, including route-bind refusals, not errors from the
+local routing transport or the federation service's own management API.
+
+**A pure (read-only) call is safe to retry regardless of its error code.** It
+skips both the origin send log and the serving execution ledger; retrying a
+watch opens a new stream (§8.9). Use the classes below to decide whether to
+retry a **change request**. Branch on `code`, never on `message`:
+
+- **Never sent:** the remote module did not receive this invocation. Retrying
+  cannot repeat it, though the reason for the refusal may still apply.
+- **Possibly forwarded:** the code alone does not prove non-execution. Do not
+  resend the change. Treat a code missing from the table the same way for retry.
+- **Module answer:** the remote module ran and returned an error; report it as
+  the result of the invocation, not as a failure to send.
+
+| Code | Class | Meaning |
+| --- | --- | --- |
+| `executor_error` | module answer | The module returned an error; this also covers a module error wrapped for using a reserved code. |
+| `fed_admission_fenced` | possibly forwarded | The serving side's authority check fenced the call; the origin does not settle it as never sent on this code alone. |
+| `fed_bad_call` | never sent | The request, operation name, or call framing was invalid. |
+| `fed_bad_route` | never sent | The local route had no usable tool or management surface. |
+| `fed_body_too_large` | possibly forwarded | A request exceeded a frame size limit, or a remote result exceeded the receiving side's cap. |
+| `fed_busy` | never sent | A call could not enter a local queue in time, or the peer refused admission at capacity or during rotation. |
+| `fed_cancelled` | possibly forwarded | The caller cancelled, but the module may already have received the request. |
+| `fed_claim_mismatch` | possibly forwarded | The effect is already associated with a different claim. |
+| `fed_claim_unsupported` | never sent | The route attribution was not accepted, or the call could not carry its claim. |
+| `fed_deadline` | possibly forwarded | The deadline expired before a result could be delivered. |
+| `fed_deferred_quota_full` | never sent | The peer refused a deferred attempt before admission because its quota was full. |
+| `fed_dispatch_ambiguous` | possibly forwarded | Dispatch or recovery could not establish an outcome, or a replay omitted the result. |
+| `fed_duplicate_effect` | never sent | The peer refused this invocation because its effect ID was already in use. |
+| `fed_effects_unsupported` | never sent | The peer did not negotiate the ledger feature needed to send a change. |
+| `fed_internal` | possibly forwarded | A local or remote processing failure occurred; this code does not identify the dispatch stage. |
+| `fed_ledger_full` | never sent | The peer's execution ledger lacked capacity to admit the change. |
+| `fed_limits_unsupported` | never sent | The peer did not advertise the required serving subscription cap. |
+| `fed_mutability_stale` | never sent | The peer refused a call declared pure because the current operation requires ledgering. |
+| `fed_not_authorized` | never sent | The local caller was not authorized to use the re-export. |
+| `fed_not_deferrable` | never sent | The serving module did not allow deferred invocation of the requested operation. |
+| `fed_not_exposed` | possibly forwarded | An exposure check refused the request; for watches this can happen after the module was asked to open the stream. |
+| `fed_not_ready` | never sent | The serving side had not established the module's exposure settings. |
+| `fed_not_sent` | never sent | Recovery proved that the module never received the change. |
+| `fed_outcome_expired` | possibly forwarded | The serving ledger no longer retained the effect's outcome. |
+| `fed_partition` | possibly forwarded | No usable session was available, or the session was lost before the outcome arrived. |
+| `fed_payload_not_accepted` | never sent | The operation did not accept a framed payload. |
+| `fed_payload_too_large` | never sent | The request payload exceeded the operation's advertised cap. |
+| `fed_peer_away` | never sent | The peer was known but offline (§7.3). |
+| `fed_seq_fenced` | possibly forwarded | The effect sequence was fenced and might belong to an earlier dispatch. |
+| `fed_session_closed` | possibly forwarded | The serving session closed before a definite outcome was available. |
+| `fed_shutdown` | possibly forwarded | The federation service shut down before a definite outcome was available. |
+| `fed_subscription_ended` | possibly forwarded | A watch ended abnormally or its session was lost; `detail.reason` describes the end. |
+| `fed_subscription_limit` | never sent | A watch could not reserve a slot or a subscription ID. |
+| `fed_subscription_unsupported` | never sent | The session did not negotiate subscription support. |
+| `fed_suspended` | possibly forwarded | Membership was suspended; a live change terminal with this code leaves settlement to recovery. |
+| `fed_target_unavailable` | possibly forwarded | The serving target was unavailable or did not accept the request; this can be a watch module's refusal. |
+| `fed_tombstoned` | never sent | The origin refused mutation admission because the peer had been removed. |
+| `fed_unknown_module` | never sent | The requested module was not known or configured for exposure to this peer. |
+| Other module-defined codes (§8.5) | module answer | The remote module returned its own error. An unrecognized code is not a retry signal. |
+
+The `fed_` prefix is reserved for the federation layer: any `fed_*` code a
+module emits is rewrapped as `executor_error` (§8.5, §8.9). A `fed_*` code on
+the local `fed:` route is therefore always a federation-layer code, never the
+module's own error code.
+
+Some individual paths prove non-execution without a distinct local code. A
+pre-send partition, a local request-size refusal, and certain internal failures
+before enqueue can all prevent dispatch. A ledgered unary `fed_not_exposed`
+or `fed_target_unavailable` terminal carries the zero-dispatch guarantee of
+§8.8, unlike a watch refusal with the same code. Do not infer these subcases
+from the human-readable message. The change ID, when included, is carried only
+in the message text; a structured proof that a call was never sent would be a
+later protocol addition.
+
+See [local caller outcome examples](../test-vectors/local-caller-outcomes-v1/)
+for sample local error bodies and their classes.
+
 ### 8.9 Subscriptions (r6.7, requires `subscribe-v1`)
 
 A subscription lets an origin hold one of a serving module's watch operations (§7.1 `delivery`) open and receive a `notice` each time the data behind it changes, instead of polling. The serving side opens a held subscription on the module's local route and relays every notice the module sends, byte for byte, until the subscription ends. Everything here applies only to sessions where `subscribe-v1` was negotiated (§6); elsewhere the six types are §12 violations. The frames' bytes are pinned by the `fed-subscriptions-v1` vectors (§5.1).

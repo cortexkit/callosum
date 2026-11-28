@@ -144,6 +144,21 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # device-token renewal routes: they record that service's real requests and
 # replies.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/local-caller-outcomes-v1/README.md": {
+        "sha256": "143020d423d13e51a33a6b7b022f4e3c13ee1182c5f97351ba0ad46dc4d7e448",
+        "source_repo": "callosum (local-caller-outcomes-v1 vectors)",
+        "source_path": "test-vectors/local-caller-outcomes-v1/README.md",
+    },
+    "test-vectors/local-caller-outcomes-v1/SHA256SUMS": {
+        "sha256": "7cb17dd4226b217cafff383fc7a92c751b89d2d0a4f7ad5e5182390855c6906e",
+        "source_repo": "callosum (local-caller-outcomes-v1 vectors)",
+        "source_path": "test-vectors/local-caller-outcomes-v1/SHA256SUMS",
+    },
+    "test-vectors/local-caller-outcomes-v1/cases.json": {
+        "sha256": "88cbe3cfa45bc5f7568999024dce29e41caf466268e4fb00ef633cdb2526ed98",
+        "source_repo": "callosum (production-generated local-caller-outcomes-v1 vectors)",
+        "source_path": "crates/fed-module/src/runtime/local_caller_outcomes_tests.rs",
+    },
     "test-vectors/call-origin-v1/README.md": {
         "sha256": "8d2bc117e78ed96cbfeb3437b64dd5eaba3fef6f766f22b65cadc0b02654af08",
         "source_repo": "callosum (call-origin-v1 vectors)",
