@@ -35,7 +35,7 @@ fn peer() -> PublicKey {
 fn receive(
     f: &InventoryFixture,
     peer: PublicKey,
-    hub: HubAnnouncement,
+    hub: impl Into<Option<HubAnnouncement>>,
 ) -> crate::store::SessionFactsOutcome {
     let captured = f
         .shared
@@ -49,7 +49,7 @@ fn receive(
             peer,
             captured,
             &HelloAnnouncement {
-                hub: Some(hub),
+                hub: hub.into(),
                 ..Default::default()
             },
             fed_core::time::now_ms(),
@@ -62,6 +62,223 @@ fn code(outcome: HandlerOutcome) -> String {
         HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => code,
         other => panic!("expected refusal: {other:?}"),
     }
+}
+
+fn joined(f: &InventoryFixture, peer: PublicKey) -> bool {
+    rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db"))
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_joined WHERE peer_key_hex = ?1)",
+            [peer.to_hex()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn hub_join_only_after_an_unjoined_peer_names_a_hub_we_can_adopt_or_already_share() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let store = &f.shared.store;
+    let cleared = HubAnnouncement {
+        choice: HubChoice {
+            kind: "none".into(),
+            fingerprint: None,
+            generation: 90,
+            set_by: B.into(),
+        },
+        pin: None,
+    };
+    receive(&f, peer, cleared.clone());
+    assert!(
+        store.hub_read().unwrap().is_none(),
+        "an unjoined clear is not adopted"
+    );
+    assert!(!joined(&f, peer));
+
+    let mut theirs = announcement(&peer.fingerprint(), 1, B);
+    theirs.pin = Some(pin());
+    receive(&f, peer, theirs.clone());
+    assert_eq!(store.hub_read().unwrap(), Some(theirs));
+    assert!(joined(&f, peer));
+    receive(&f, peer, cleared.clone());
+    assert_eq!(store.hub_read().unwrap(), Some(cleared.clone()));
+
+    let f = crate::sharing::tests::setup(peer);
+    let store = &f.shared.store;
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    receive(&f, peer, None);
+    receive(&f, peer, cleared);
+    assert_eq!(
+        store
+            .hub_read()
+            .unwrap()
+            .unwrap()
+            .choice
+            .fingerprint
+            .as_deref(),
+        Some(own.as_str())
+    );
+    assert!(!joined(&f, peer));
+
+    store.hub_set(None, &own, None).unwrap();
+    let old = store.hub_read().unwrap();
+    receive(&f, peer, announcement(&peer.fingerprint(), 100, B));
+    assert_eq!(
+        store.hub_read().unwrap(),
+        old,
+        "a locally confirmed clear is not an empty store"
+    );
+    assert!(f.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_none());
+    assert!(!joined(&f, peer));
+
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let agrees = announcement(&own, 10, B);
+    receive(&f, peer, agrees.clone());
+    assert_eq!(store.hub_read().unwrap(), Some(agrees));
+    assert!(joined(&f, peer));
+    let moved = announcement(&peer.fingerprint(), 11, B);
+    receive(&f, peer, moved.clone());
+    assert_eq!(store.hub_read().unwrap(), Some(moved));
+}
+
+#[tokio::test]
+async fn hub_conflict_devices_watch_reports_hold_and_confirmed_switch() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let store = &f.shared.store;
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    store.hub_update_local_pin(&own, Some(pin())).unwrap();
+
+    let (send, mut notices) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let runtime = f.runtime.clone();
+    let watch = tokio::spawn(async move {
+        crate::devices_watch::serve(
+            Some(&runtime),
+            Some(&Principal::Direct),
+            &json!({"method": "callosum.devices_watch", "params": {}}),
+            None,
+            || Some(vec![]),
+            |bytes| std::future::ready(send.send(serde_json::from_slice(&bytes).unwrap()).is_ok()),
+            std::future::pending(),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+    });
+    let first = next_hub_event(&mut notices).await;
+    assert!(first.get("unpaired_hub").is_none());
+    assert!(first["devices"][0].get("hub_conflict").is_none());
+
+    let old = store.hub_read().unwrap();
+    let mut theirs = announcement(&peer.fingerprint(), 9, B);
+    theirs.pin = Some(HubPin {
+        spki_sha256: "ef".repeat(32),
+        leaf_port: 7423,
+    });
+    assert!(matches!(
+        receive(&f, peer, theirs.clone()),
+        crate::store::SessionFactsOutcome::Applied {
+            hub_changed: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        store.hub_read().unwrap(),
+        old,
+        "neither the choice nor the conflicting pin was taken"
+    );
+    assert!(!joined(&f, peer));
+    let held = next_hub_event(&mut notices).await;
+    assert_eq!(
+        held["devices"][0]["hub_conflict"],
+        json!({"their_hub_fingerprint": peer.fingerprint()})
+    );
+    assert_eq!(held["devices"][0]["shares"], first["devices"][0]["shares"]);
+    assert_eq!(held["hub"], first["hub"]);
+    assert_eq!(f.runtime.hub_read().unwrap(), json!({"hub": first["hub"]}));
+
+    receive(&f, peer, None);
+    let omitted = next_hub_event(&mut notices).await;
+    assert!(omitted["devices"][0].get("hub_conflict").is_none());
+    receive(&f, peer, theirs.clone());
+    assert!(next_hub_event(&mut notices).await["devices"][0]
+        .get("hub_conflict")
+        .is_some());
+    assert_hub_set_succeeded(
+        set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &json!({"params": {"fingerprint": peer.fingerprint()}}),
+            |_| async { Ok(()) },
+        )
+        .await,
+    );
+    let clear = next_hub_event(&mut notices).await;
+    assert!(clear["devices"][0].get("hub_conflict").is_none());
+    assert!(
+        clear.get("unpaired_hub").is_none(),
+        "a paired hub without a pin is not unpaired"
+    );
+    assert!(
+        !joined(&f, peer),
+        "join only after the next agreement on a session"
+    );
+    receive(&f, peer, theirs.clone());
+    assert!(joined(&f, peer));
+    assert_eq!(store.hub_read().unwrap(), Some(theirs));
+    watch.abort();
+    assert!(watch.await.unwrap_err().is_cancelled());
+}
+
+#[test]
+fn hub_conflict_unpair_drops_the_joined_row_and_forgets_the_latest_choice() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let store_path = f.store_root.as_ref().unwrap().join("store.db");
+    let profile_path = f.root.join("profile.json");
+    let key_path = f.root.join("key");
+    f.shared
+        .store
+        .record_public_key(f.shared.keypair.public(), None)
+        .unwrap();
+    std::fs::write(
+        &profile_path,
+        json!({"device_key_path": key_path, "peers": []}).to_string(),
+    )
+    .unwrap();
+    receive(&f, peer, announcement(&peer.fingerprint(), 1, B));
+    assert!(joined(&f, peer));
+    crate::cli::unpair::unpair(&profile_path, &store_path, &peer.fingerprint()).unwrap();
+    assert!(!joined(&f, peer));
+    assert!(f.shared.store.roster_entry(peer).unwrap().is_none());
+
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Computer);
+    let entry = f.shared.store.roster_upsert(peer, entry).unwrap();
+    crate::store::roster_cli_set_class(&store_path, peer, entry.roster_version, None, "computer")
+        .unwrap();
+    let own = f.shared.keypair.public().fingerprint();
+    let choice = announcement(&own, 3, B);
+    receive(&f, peer, choice);
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"],
+        json!({"their_hub_fingerprint": own})
+    );
+    crate::cli::unpair::unpair(&profile_path, &store_path, &peer.fingerprint()).unwrap();
+    assert!(f.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_none());
+    let rows: i64 = rusqlite::Connection::open(store_path)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM hub_peer_choices", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 #[test]
@@ -222,6 +439,7 @@ fn hub_read_none_self_peer_unpaired_and_tombstoned() {
     assert_eq!(self_body["hub"]["source"], "self");
     assert_eq!(self_body["hub"]["candidates"], json!([]));
     assert_eq!(f.runtime.devices_read().unwrap()["hub"], self_body["hub"]);
+    receive(&f, peer, f.shared.store.hub_read().unwrap().unwrap());
     let mut remote = announcement(&peer.fingerprint(), 9, B);
     remote.pin = Some(pin());
     receive(&f, peer, remote);
@@ -408,6 +626,105 @@ async fn assert_self_without_confirmation(f: &InventoryFixture, scenario: &str) 
     )
     .await;
     assert_hub_set_succeeded(outcome);
+}
+
+async fn set_self_only_if_lone(f: &InventoryFixture) -> HandlerOutcome {
+    set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"self": true, "only_if_lone": true}}),
+        |_| async { panic!("a guarded self choice must never call confirmation") },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn hub_only_if_lone_sets_an_initial_self_choice() {
+    let f = InventoryFixture::new("hub-only-if-lone", peer());
+    let own = f.runtime.own_fingerprint();
+    assert_hub_set_succeeded(set_self_only_if_lone(&f).await);
+    assert_eq!(
+        f.shared.store.hub_read().unwrap(),
+        Some(announcement(&own, 1, &own))
+    );
+}
+
+#[tokio::test]
+async fn hub_only_if_lone_is_idempotent_even_after_pairing() {
+    let f = crate::sharing::tests::setup(peer());
+    let own = f.runtime.own_fingerprint();
+    let store = &f.shared.store;
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let before = store.hub_read().unwrap();
+    let revision = store.management_signals.subscribe_hub();
+    assert_hub_set_succeeded(set_self_only_if_lone(&f).await);
+    assert_eq!(store.hub_read().unwrap(), before);
+    assert!(!revision.has_changed().unwrap());
+}
+
+#[tokio::test]
+async fn hub_only_if_lone_refuses_a_hub_choice_or_computer_without_prompting() {
+    let f = InventoryFixture::new("hub-only-if-lone-existing-choice", peer());
+    for fingerprint in [Some(A), None] {
+        f.shared.store.hub_set(fingerprint, B, None).unwrap();
+        let before = f.shared.store.hub_read().unwrap();
+        assert_eq!(
+            code(set_self_only_if_lone(&f).await),
+            "fed_hub_confirmation_required"
+        );
+        assert_eq!(f.shared.store.hub_read().unwrap(), before);
+    }
+    let f = crate::sharing::tests::setup(peer());
+    assert_eq!(
+        code(set_self_only_if_lone(&f).await),
+        "fed_hub_confirmation_required"
+    );
+    assert!(f.shared.store.hub_read().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn hub_only_if_lone_refuses_a_computer_that_appears_after_a_lone_check() {
+    let f = InventoryFixture::new("hub-only-if-lone-race", peer());
+    assert!(f.runtime.hub_can_set_self_unconfirmed().unwrap());
+    add_hub_test_roster_row(&f, DeviceClass::Computer, LocalTrust::Pending);
+    assert_eq!(
+        code(set_self_only_if_lone(&f).await),
+        "fed_hub_confirmation_required"
+    );
+    assert!(f.shared.store.hub_read().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn hub_only_if_lone_accepts_only_the_exact_self_selector() {
+    for params in [
+        json!({"only_if_lone": true}),
+        json!({"self": false, "only_if_lone": true}),
+        json!({"self": true, "only_if_lone": false}),
+        json!({"self": true, "only_if_lone": "true"}),
+        json!({"self": true, "only_if_lone": null}),
+        json!({"fingerprint": A, "only_if_lone": true}),
+        json!({"clear": true, "only_if_lone": true}),
+        json!({"clear": true, "self": true, "only_if_lone": true}),
+        json!({"self": true, "only_if_lone": true, "extra": true}),
+    ] {
+        let answer = set_with(
+            None,
+            Some(&Principal::Direct),
+            &json!({"params": params}),
+            |_| async { panic!("validation must not reach confirmation") },
+        )
+        .await;
+        assert_eq!(code(answer), "fed_bad_request", "params: {params}");
+    }
+    // Without a runtime only the valid selector reaches the readiness check.
+    let valid = set_with(
+        None,
+        Some(&Principal::Direct),
+        &json!({"params": {"self": true, "only_if_lone": true}}),
+        |_| async { panic!("validation must not reach confirmation") },
+    )
+    .await;
+    assert_eq!(code(valid), "fed_not_ready");
 }
 
 async fn assert_hub_self_requires_confirmation(f: &InventoryFixture) {
@@ -875,6 +1192,7 @@ fn hub_revision_follows_commits_and_ignores_failed_or_unchanged_writes() {
         .hub_set(Some("invalid fingerprint"), &own, None)
         .is_err());
     assert!(!revision.has_changed().unwrap());
+    receive(&f, peer, f.shared.store.hub_read().unwrap().unwrap());
     receive(&f, peer, announcement(A, 2, B));
     assert_eq!(*revision.borrow_and_update(), 3);
     assert_eq!(
@@ -1069,6 +1387,100 @@ fn hub_vectors_production_matches_published_samples() {
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/hub-v1/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn hub_conflict_vectors_production_matches_published_samples() {
+    fn fixed_fixture(peer: PublicKey) -> InventoryFixture {
+        let mut seed = crate::sharing::tests::setup(peer);
+        let mut key_bytes = [0x21; 65];
+        key_bytes[0] = 1;
+        let keypair = fed_core::identity::DeviceKeypair::from_secret_bytes(&key_bytes).unwrap();
+        let mut fixture = InventoryFixture::with_named_peer(
+            "hub-conflict-vectors",
+            peer,
+            "Studio",
+            seed.shared.store.clone(),
+            Arc::new(keypair),
+        );
+        fixture.store_root = seed.store_root.take();
+        fixture.runtime.publish_roster_entry_startup(
+            peer,
+            fixture.shared.store.roster_entry(peer).unwrap().unwrap(),
+        );
+        fixture
+    }
+
+    async fn read(f: &InventoryFixture) -> Value {
+        let mut reply = crate::devices_read::read_reply(Some(&f.runtime), None, Some(vec![]))
+            .await
+            .unwrap();
+        // Startup records the real time. Keep the published examples fixed.
+        reply["devices"][0]["since_unix_ms"] = json!(1795876000000_i64);
+        reply["devices"][0]["away_since_ms"] = json!(1795876000000_i64);
+        reply
+    }
+
+    let peer = peer();
+    let f = fixed_fixture(peer);
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    let no_conflict = read(&f).await;
+    assert!(no_conflict.get("unpaired_hub").is_none());
+    assert!(no_conflict["devices"][0].get("hub_conflict").is_none());
+    receive(
+        &f,
+        peer,
+        announcement(&peer.fingerprint(), 2, &peer.fingerprint()),
+    );
+    let conflict = read(&f).await;
+    assert_eq!(conflict["hub"], no_conflict["hub"]);
+    assert_eq!(
+        conflict["devices"][0]["hub_conflict"],
+        json!({"their_hub_fingerprint": peer.fingerprint()})
+    );
+
+    let f = fixed_fixture(peer);
+    let hub = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    receive(
+        &f,
+        peer,
+        announcement(&hub.fingerprint(), 4, &peer.fingerprint()),
+    );
+    let unnamed = read(&f).await;
+    assert_eq!(
+        unnamed["unpaired_hub"],
+        json!({"fingerprint": hub.fingerprint(), "name": hub.fingerprint()})
+    );
+    f.shared
+        .store
+        .rdv_apply_authoritative_registry_row_with_name(
+            (hub, &[], None, None, false),
+            1,
+            Some("linux"),
+            Some("Workshop"),
+        )
+        .unwrap();
+    let unpaired_hub = read(&f).await;
+    assert_eq!(unpaired_hub["hub"], Value::Null);
+    assert_eq!(
+        unpaired_hub["unpaired_hub"],
+        json!({"fingerprint": hub.fingerprint(), "name": "Workshop"})
+    );
+    assert!(unpaired_hub["devices"][0].get("hub_conflict").is_none());
+
+    let cases =
+        json!({"conflict": conflict, "unpaired_hub": unpaired_hub, "no_conflict": no_conflict});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("HUB_CONFLICT_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/hub-conflicts-v1/cases.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
     }
 }

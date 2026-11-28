@@ -2,6 +2,11 @@ use super::*;
 use crate::hub::UnconfirmedSelfChoice;
 use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 
+pub(crate) struct HubInventory {
+    pub(crate) hub: Option<HubAnnouncement>,
+    pub(crate) conflicts: BTreeMap<String, String>,
+}
+
 fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>> {
     conn.query_row(
         "SELECT kind, fingerprint, generation, set_by, spki_sha256, leaf_port FROM hub WHERE singleton = 1",
@@ -59,13 +64,45 @@ fn unconfirmed_self_choice(
 /// Called only inside the session-facts transaction, after its pairing checks.
 pub(super) fn merge(
     conn: &rusqlite::Connection,
-    sender: &str,
-    incoming: &HubAnnouncement,
+    sender: PublicKey,
+    incoming: Option<&HubAnnouncement>,
 ) -> rusqlite::Result<bool> {
-    if incoming.choice.kind == "hosted" {
-        return Ok(false);
-    }
+    let key = sender.to_hex();
+    let already_joined: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hub_joined WHERE peer_key_hex = ?1)",
+        [&key],
+        |row| row.get(0),
+    )?;
+    let incoming = incoming.filter(|hub| hub.choice.kind != "hosted");
     let old = read(conn)?;
+    if !already_joined {
+        let Some(fingerprint) = incoming.and_then(|hub| hub.choice.fingerprint.as_deref()) else {
+            conn.execute(
+                "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
+                [&key],
+            )?;
+            return Ok(false);
+        };
+        if old
+            .as_ref()
+            .is_some_and(|hub| hub.choice.fingerprint.as_deref() != Some(fingerprint))
+        {
+            conn.execute(
+                "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)
+                 ON CONFLICT(peer_key_hex) DO UPDATE SET fingerprint = excluded.fingerprint",
+                [&key, fingerprint],
+            )?;
+            return Ok(false);
+        }
+        conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
+        conn.execute(
+            "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
+            [&key],
+        )?;
+    }
+    let Some(incoming) = incoming else {
+        return Ok(false);
+    };
     let mut next = match &old {
         Some(old) if !incoming.choice.supersedes(&old.choice) => old.clone(),
         _ => HubAnnouncement {
@@ -73,7 +110,8 @@ pub(super) fn merge(
             pin: None,
         },
     };
-    if next.choice.fingerprint.as_deref() == Some(sender)
+    // A peer that just joined can supply the pin, but only for its own hub.
+    if next.choice.fingerprint.as_deref() == Some(sender.fingerprint().as_str())
         && incoming.choice.fingerprint == next.choice.fingerprint
     {
         // Only the hub itself can withdraw its TLS identity. A forwarded
@@ -92,6 +130,54 @@ impl FedStore {
         #[cfg(test)]
         self.fault_hooks.check(crate::store::FaultPoint::HubRead);
         self.store.with_conn(read)
+    }
+
+    pub(crate) fn hub_inventory(&self) -> Result<HubInventory, StoreError> {
+        #[cfg(test)]
+        self.fault_hooks.check(crate::store::FaultPoint::HubRead);
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let hub = read(&snapshot)?;
+            let conflicts = if let Some(fingerprint) =
+                hub.as_ref().and_then(|hub| hub.choice.fingerprint.as_deref())
+            {
+                let mut statement = snapshot.prepare_cached(
+                    "SELECT choices.peer_key_hex, choices.fingerprint FROM hub_peer_choices choices
+                     JOIN roster ON roster.peer_pubkey_hex = choices.peer_key_hex
+                     WHERE choices.fingerprint != ?1 AND roster.device_class = 'computer'
+                       AND roster.provenance NOT IN (
+                         'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned')",
+                )?;
+                let rows = statement
+                    .query_map([fingerprint], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                rows
+            } else {
+                BTreeMap::new()
+            };
+            snapshot.commit()?;
+            Ok(HubInventory { hub, conflicts })
+        })
+    }
+
+    pub(crate) fn hub_registry_name(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT peer_pubkey_hex, registry_name FROM rdv_registry_platform
+                 WHERE registry_name IS NOT NULL ORDER BY peer_pubkey_hex",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                if PublicKey::from_hex(&key).is_ok_and(|key| key.fingerprint() == fingerprint) {
+                    return row.get(1);
+                }
+            }
+            Ok(None)
+        })
     }
 
     pub(crate) fn hub_can_set_self_unconfirmed(&self, own: &str) -> Result<bool, StoreError> {

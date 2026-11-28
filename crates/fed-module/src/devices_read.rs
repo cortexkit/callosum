@@ -320,6 +320,16 @@ pub(crate) mod fixture {
             store: Arc<FedStore>,
             keypair: Arc<DeviceKeypair>,
         ) -> Self {
+            Self::with_named_peer(tag, peer, "phone", store, keypair)
+        }
+
+        pub(crate) fn with_named_peer(
+            tag: &str,
+            peer: PublicKey,
+            name: &str,
+            store: Arc<FedStore>,
+            keypair: Arc<DeviceKeypair>,
+        ) -> Self {
             let root = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
             let profile_raw = serde_json::json!({
@@ -332,7 +342,7 @@ pub(crate) mod fixture {
                     ]}
                 },
                 "peers": [{
-                    "name": "phone",
+                    "name": name,
                     "public_key_hex": peer.to_hex(),
                     "expose_profile": "mobile",
                     "bind_identity": {"project_root": ".", "session": "test"}

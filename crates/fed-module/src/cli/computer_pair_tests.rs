@@ -101,8 +101,8 @@ async fn hub_cli_uses_direct_inventory_and_resolves_fingerprints_before_names() 
         serde_json::json!({"clear": true})
     );
     assert_eq!(
-        hub_command(&ops, "show", None).await.unwrap(),
-        serde_json::json!({"hub": null})
+        hub_show(&hub_command(&ops, "show", None).await.unwrap()),
+        (serde_json::json!({"hub": null}), vec![])
     );
     let ambiguous = FakeOps::new(vec![]).with_devices(serde_json::json!([
         {"name": "build", "fingerprint": "11".repeat(16)},
@@ -113,6 +113,24 @@ async fn hub_cli_uses_direct_inventory_and_resolves_fingerprints_before_names() 
         .unwrap_err();
     assert!(error.message.contains(&"11".repeat(16)) && error.message.contains(&"22".repeat(16)));
     assert_eq!(ambiguous.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
+    let inventory = serde_json::json!({
+        "hub": null,
+        "unpaired_hub": {"fingerprint": "11".repeat(16), "name": "Workshop"},
+        "devices": [{
+            "name": "Other's computer", "fingerprint": "22".repeat(16),
+            "hub_conflict": {"their_hub_fingerprint": "22".repeat(16)},
+        }],
+    });
+    let (json, lines) = hub_show(&inventory);
+    assert_eq!(json, serde_json::json!({"hub": null}));
+    assert_eq!(lines[0], "pair with Workshop to reach the hub");
+    assert!(lines[1].starts_with("Hub conflict: Other's computer chose"));
+    assert!(lines[2].ends_with("ck callosum hub set 'Other'\\''s computer'"));
+    assert!(lines[3].ends_with(&format!("ck callosum hub set {}", "11".repeat(16))));
 }
 
 #[tokio::test]

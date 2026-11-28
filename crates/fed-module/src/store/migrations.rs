@@ -1554,4 +1554,26 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    Migration {
+        version: HUB_JOINED_SCHEMA,
+        statements: "
+            CREATE TABLE hub_joined (
+                peer_key_hex TEXT PRIMARY KEY NOT NULL REFERENCES roster(peer_pubkey_hex)
+            );
+            CREATE TABLE hub_peer_choices (
+                peer_key_hex TEXT PRIMARY KEY NOT NULL REFERENCES roster(peer_pubkey_hex),
+                fingerprint TEXT NOT NULL CHECK (length(fingerprint) = 32)
+            );
+            -- Existing verified computers already exchanged hub choices without a hold.
+            INSERT INTO hub_joined (peer_key_hex)
+                SELECT peer_pubkey_hex FROM roster WHERE device_class = 'computer'
+                AND provenance NOT IN (
+                    'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned');
+
+            CREATE TRIGGER hub_roster_delete AFTER DELETE ON roster BEGIN
+                DELETE FROM hub_joined WHERE peer_key_hex = OLD.peer_pubkey_hex;
+                DELETE FROM hub_peer_choices WHERE peer_key_hex = OLD.peer_pubkey_hex;
+            END;
+        ",
+    },
 ];

@@ -1,0 +1,139 @@
+{
+  "conflict": {
+    "devices": [
+      {
+        "away_since_ms": 1795876000000,
+        "device_class": "computer",
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "hub_conflict": {
+          "their_hub_fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        },
+        "last_seen_unix_ms": null,
+        "name": "Studio",
+        "release_build": false,
+        "shares": [],
+        "since_unix_ms": 1795876000000,
+        "subscriptions_live": 0,
+        "trust": "verified",
+        "tunnel": "away"
+      }
+    ],
+    "hub": {
+      "candidates": [],
+      "fingerprint": "f05fcd1fe8d7be51f79bf91c6b7cf285",
+      "generation": "1",
+      "source": "self"
+    },
+    "self": {
+      "account_name": null,
+      "expose_profiles": [
+        {
+          "name": "mobile",
+          "operation_count": 2,
+          "peers_using": 1
+        },
+        {
+          "name": "zeta",
+          "operation_count": 0,
+          "peers_using": 0
+        }
+      ],
+      "fingerprint": "f05fcd1fe8d7be51f79bf91c6b7cf285",
+      "lan_addrs": [],
+      "listen_addr": null,
+      "rendezvous": "disabled",
+      "wan_port_mapping": "unsupported",
+      "wan_reachability": null,
+      "watch_ops_offered": 1
+    }
+  },
+  "no_conflict": {
+    "devices": [
+      {
+        "away_since_ms": 1795876000000,
+        "device_class": "computer",
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "last_seen_unix_ms": null,
+        "name": "Studio",
+        "release_build": false,
+        "shares": [],
+        "since_unix_ms": 1795876000000,
+        "subscriptions_live": 0,
+        "trust": "verified",
+        "tunnel": "away"
+      }
+    ],
+    "hub": {
+      "candidates": [],
+      "fingerprint": "f05fcd1fe8d7be51f79bf91c6b7cf285",
+      "generation": "1",
+      "source": "self"
+    },
+    "self": {
+      "account_name": null,
+      "expose_profiles": [
+        {
+          "name": "mobile",
+          "operation_count": 2,
+          "peers_using": 1
+        },
+        {
+          "name": "zeta",
+          "operation_count": 0,
+          "peers_using": 0
+        }
+      ],
+      "fingerprint": "f05fcd1fe8d7be51f79bf91c6b7cf285",
+      "lan_addrs": [],
+      "listen_addr": null,
+      "rendezvous": "disabled",
+      "wan_port_mapping": "unsupported",
+      "wan_reachability": null,
+      "watch_ops_offered": 1
+    }
+  },
+  "unpaired_hub": {
+    "devices": [
+      {
+        "away_since_ms": 1795876000000,
+        "device_class": "computer",
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+        "last_seen_unix_ms": null,
+        "name": "Studio",
+        "release_build": false,
+        "shares": [],
+        "since_unix_ms": 1795876000000,
+        "subscriptions_live": 0,
+        "trust": "verified",
+        "tunnel": "away"
+      }
+    ],
+    "hub": null,
+    "self": {
+      "account_name": null,
+      "expose_profiles": [
+        {
+          "name": "mobile",
+          "operation_count": 2,
+          "peers_using": 1
+        },
+        {
+          "name": "zeta",
+          "operation_count": 0,
+          "peers_using": 0
+        }
+      ],
+      "fingerprint": "f05fcd1fe8d7be51f79bf91c6b7cf285",
+      "lan_addrs": [],
+      "listen_addr": null,
+      "rendezvous": "disabled",
+      "wan_port_mapping": "unsupported",
+      "wan_reachability": null,
+      "watch_ops_offered": 1
+    },
+    "unpaired_hub": {
+      "fingerprint": "4113d54b0b611294b7f595b691c9db54",
+      "name": "Workshop"
+    }
+  }
+}

@@ -1,6 +1,56 @@
 use super::*;
 
 #[tokio::test]
+async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() {
+    use fed_core::frame::{HelloAnnouncement, HubAnnouncement, HubChoice, HubPin};
+
+    let remote = DeviceKeypair::generate().unwrap().public();
+    let node = node("held-hub-announcement", Some(ID_LOCAL), &[(remote, None)]);
+    node.set_class(remote, DeviceClass::Computer);
+    let store = &node.shared.store;
+    node.runtime
+        .publish_roster_entry_startup(remote, store.roster_entry(remote).unwrap().unwrap());
+    let own = node.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let old = store.hub_read().unwrap();
+    let sessions = node.shared.health.own_record_sessions();
+    let generation = sessions.generation();
+    let their_hub = remote.fingerprint();
+    SessionPreparation::record_peer_announcement_blocking(
+        &node.shared,
+        node.shared.profile.peer_by_key(&remote).unwrap(),
+        &node.admission(remote),
+        store.roster_ceremony_counter(remote).unwrap(),
+        &HelloAnnouncement {
+            hub: Some(HubAnnouncement {
+                choice: HubChoice {
+                    kind: "computer".into(),
+                    fingerprint: Some(their_hub.clone()),
+                    generation: 12,
+                    set_by: their_hub.clone(),
+                },
+                pin: Some(HubPin {
+                    spki_sha256: "ee".repeat(32),
+                    leaf_port: 7422,
+                }),
+            }),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        sessions.generation(),
+        generation,
+        "only an effective hub change rotates sessions"
+    );
+    assert_eq!(store.hub_read().unwrap(), old);
+    assert_eq!(
+        node.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"],
+        serde_json::json!({"their_hub_fingerprint": their_hub})
+    );
+    node.stop();
+}
+
+#[tokio::test]
 async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_announced_pin() {
     struct Restarting;
     #[async_trait::async_trait]

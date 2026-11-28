@@ -294,6 +294,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
         "source_path": "crates/fed-core/src/session_bridge_tests.rs",
     },
+    "test-vectors/hub-conflicts-v1/README.md": {
+        "sha256": "3b9d0e0e8da501662ca8c4c5180f09d53aafd9b5c022d521d4adda74541cab4d",
+        "source_repo": "callosum (hub-conflicts-v1 vectors)",
+        "source_path": "test-vectors/hub-conflicts-v1/README.md",
+    },
+    "test-vectors/hub-conflicts-v1/SHA256SUMS": {
+        "sha256": "c51c17eef8c600499b5b5afdb8a6c7dfa0aba30618cf4ac120e9f4562786e720",
+        "source_repo": "callosum (hub-conflicts-v1 vectors)",
+        "source_path": "test-vectors/hub-conflicts-v1/SHA256SUMS",
+    },
+    "test-vectors/hub-conflicts-v1/cases.json": {
+        "sha256": "b2dece0e750a8a9b2a506301ecaa656148a8647e6390b47b849359620c7be44f",
+        "source_repo": "callosum (production-generated hub-conflicts-v1 vectors)",
+        "source_path": "crates/fed-module/src/hub_tests.rs:hub_conflict_vectors_production_matches_published_samples",
+    },
     "test-vectors/hub-v1/README.md": {
         "sha256": "c16fc202bf0476e7d868900f8bfe0a160a8aa1c53eea415b70a577f454d7b1eb",
         "source_repo": "callosum (production-generated hub-v1 vectors)",

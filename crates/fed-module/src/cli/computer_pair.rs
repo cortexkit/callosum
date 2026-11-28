@@ -532,11 +532,10 @@ pub(crate) async fn hub_command(
 ) -> Result<Value, CliError> {
     let params = match (action, wanted) {
         ("show", None) => {
-            let inventory = ops
+            return ops
                 .call("callosum.devices_read", serde_json::json!({}))
                 .await
-                .map_err(ops_error)?;
-            return Ok(serde_json::json!({"hub": inventory["hub"]}));
+                .map_err(ops_error);
         }
         ("clear", None) => serde_json::json!({"clear": true}),
         ("set", Some("self")) => serde_json::json!({"self": true}),
@@ -564,6 +563,61 @@ pub(crate) async fn hub_command(
     ops.call("callosum.hub_set", params)
         .await
         .map_err(ops_error)
+}
+
+fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
+    let mut lines = Vec::new();
+    if let Some(name) = inventory["unpaired_hub"]["name"].as_str() {
+        lines.push(format!(
+            "pair with {} to reach the hub",
+            fed_core::pairing::display_safe(name)
+        ));
+    }
+    let mut devices = inventory["devices"].as_array().cloned().unwrap_or_default();
+    devices.push(serde_json::json!({
+        "fingerprint": inventory["self"]["fingerprint"], "name": inventory["self"]["account_name"],
+    }));
+    let ours = inventory["hub"]["fingerprint"]
+        .as_str()
+        .or_else(|| inventory["unpaired_hub"]["fingerprint"].as_str())
+        .unwrap_or("<your hub fingerprint>");
+    for device in &devices {
+        let Some(theirs) = device["hub_conflict"]["their_hub_fingerprint"].as_str() else {
+            continue;
+        };
+        let computer = device["name"].as_str().unwrap_or_else(|| {
+            device["fingerprint"]
+                .as_str()
+                .unwrap_or("the paired computer")
+        });
+        let computer = fed_core::pairing::display_safe(computer);
+        let name = resolve_paired_device(&devices, theirs)
+            .ok()
+            .and_then(|hub| hub["name"].as_str())
+            .unwrap_or(theirs);
+        let safe_name = fed_core::pairing::display_safe(name);
+        let argument = if name == safe_name
+            && name != "self"
+            && resolve_paired_device(&devices, name)
+                .is_ok_and(|hub| hub["fingerprint"].as_str() == Some(theirs))
+        {
+            name
+        } else {
+            theirs
+        };
+        let argument = format!("'{}'", argument.replace('\'', "'\\''"));
+        lines.push(format!(
+            "Hub conflict: {computer} chose {safe_name} ({theirs})."
+        ));
+        lines.push(format!(
+            "To switch this computer, run: ck callosum hub set {argument}"
+        ));
+        // The other computer's display names may differ, but fingerprints do not.
+        lines.push(format!(
+            "To keep this computer's hub, run on {computer}: ck callosum hub set {ours}"
+        ));
+    }
+    (serde_json::json!({"hub": inventory["hub"]}), lines)
 }
 
 pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
@@ -602,6 +656,15 @@ pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
             wanted.as_deref(),
         )
         .await?;
+        let reply = if action == "show" {
+            let (reply, lines) = hub_show(&reply);
+            for line in lines {
+                eprintln!("{line}");
+            }
+            reply
+        } else {
+            reply
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&reply).expect("hub reply")

@@ -1317,6 +1317,19 @@ gate or roster tombstone applies, otherwise `verified` for local Verified or org
 Member, otherwise `suspended` (including Pending, Revoked, Suspended and Dissolved).
 Names use the runtime/profile name, falling back to the fingerprint.
 
+A verified paired computer has `hub_conflict: {"their_hub_fingerprint":"<32 lowercase hex>"}`
+when it has not yet agreed with this computer's hub and its latest hello names
+a different hub. The fingerprint identifies the hub it chose, which may not be
+the announcing computer. The member is omitted when no conflict applies. A
+conflict holds the hub choice, not the pairing, calls, watches or sharing.
+
+When the stored choice names a computer that is not verified and paired here,
+`hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop"}`
+identifies the computer to pair with next. The name comes from the account's
+device list, falling back to the fingerprint. Otherwise `unpaired_hub` is
+omitted, including when a paired hub is only missing its TLS pin. See the
+[inventory examples](../test-vectors/hub-conflicts-v1/README.md).
+
 Tunnel, carrier, transition time and live subscription count use the same
 `HealthState` entries as health.check. Tunnel values are `established`, `dormant`,
 `dialing`, `awaiting_dial`, `away`, or `closed:<reason>` (health's `unpaired` and
@@ -1555,9 +1568,10 @@ Each notice is a complete inventory snapshot, byte for byte the reply body
 `devices_read` would send at that moment. The first notice is sent at once.
 After that callosum re-reads the inventory once a second and sends a fresh
 snapshot when a device appears or leaves, or when any device's `trust`,
-`tunnel`, `carrier`, `release_build`, `name`, `device_class`, `shares`, `platform`
-or `pairing`, or anything
-in `self`, has changed since the last notice. Changes to only
+`tunnel`, `carrier`, `release_build`, `name`, `device_class`, `shares`, `platform`,
+`pairing` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
+changed since the last notice. When a conflict ends, the next snapshot omits
+its `hub_conflict` member. Changes to only
 `since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
 their own, but every notice carries their current values. Notices are at
 least one second apart, so changes inside that second arrive as one
@@ -2231,8 +2245,10 @@ before its pin is known, with `spki_sha256` omitted: ckbus sets up the hub only
 after it reads that choice, and the pin exists only after that setup. For a peer, current candidate
 addresses are best first and use the announced leaf port. Addresses are advisory;
 the hub's TLS public-key pin (the SHA-256 of its SubjectPublicKeyInfo) is the
-authority. `devices_read` and `devices_watch` include the same
-`hub` member so the desktop can display it.
+authority. These ckbus-only operations report the usable hub, not conflicts or
+unpaired choices. Direct callers find the same `hub` plus the optional
+`hub_conflict` and `unpaired_hub` information in `devices_read` and
+`devices_watch`.
 
 Direct callers choose with `callosum.hub_set {"fingerprint":"<32 hex>"}`,
 `{"self":true}` or `{"clear":true}` (exactly one selector). A target must be this
@@ -2256,11 +2272,23 @@ record or a different hub choice appears before an unconfirmed write, the call
 returns `fed_hub_confirmation_required` and changes nothing; retry to confirm
 the choice.
 
+Setup and upgrade use `{"self":true,"only_if_lone":true}` to avoid promoting
+an existing fleet member. It never prompts. In the same transaction as the
+write, it checks that no hub choice or computer pairing record exists. If
+this computer is already named as the hub, it returns `{}` without writing.
+Otherwise, if any choice or computer record exists, it returns
+`fed_hub_confirmation_required` without writing. `only_if_lone` is valid
+only as `true` with exactly `self: true`; all other uses return `fed_bad_request`.
+
 A refusal leaves the choice unchanged. An accepted change writes the next
 generation with this computer as setter and rotates computer sessions to
 propagate it. Hosted hubs cannot be set locally.
 The CLI is `ck callosum hub show`, `hub set <name or fingerprint|self>` or
 `hub clear`; exact fingerprints take precedence and ambiguous names list matches.
+`hub show` prints conflict and pairing instructions alongside the current choice.
+To resolve a conflict, confirm `hub set` on each computer that must switch to
+the chosen hub. The next session in which both computers name it lets their
+later choices propagate normally.
 
 While this computer is hub, callosum queries the local ckbus module's management
 operation `ckbus.hub_identity_read {}` at start, on ckbus catalog changes and

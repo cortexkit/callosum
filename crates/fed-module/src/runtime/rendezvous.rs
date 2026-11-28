@@ -1518,6 +1518,7 @@ impl RendezvousRuntime {
     /// Build from the live roster so pending and unverified peers remain visible;
     /// connection and subscription state come from the existing health entries.
     pub fn devices_read(&self) -> Result<serde_json::Value, StoreError> {
+        let hub = self.shared.store.hub_inventory()?;
         let health = self.shared.health.snapshot();
         let names: HashMap<_, _> = self
             .peers
@@ -1614,6 +1615,13 @@ impl RendezvousRuntime {
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
             }
+            if let Some(fingerprint) = hub.conflicts.get(&key.to_hex()).filter(|_| {
+                !tombstoned
+                    && entry.effective_verified()
+                    && entry.device_class == Some(DeviceClass::Computer)
+            }) {
+                device["hub_conflict"] = serde_json::json!({"their_hub_fingerprint": fingerprint});
+            }
             if let Some(metadata) = metadata.get(&key) {
                 if let Some(platform) = &metadata.platform {
                     device["platform"] =
@@ -1688,7 +1696,10 @@ impl RendezvousRuntime {
                 .sum();
             own["watch_ops_offered"] = serde_json::json!(count);
         }
-        Ok(serde_json::json!({"devices": devices, "self": own, "hub": self.hub_read()?["hub"]}))
+        let mut reply = self.hub_projection(hub.hub.as_ref(), true)?;
+        reply["devices"] = serde_json::json!(devices);
+        reply["self"] = own;
+        Ok(reply)
     }
 
     /// Cancelled when the process starts shutting down, so a long-held local

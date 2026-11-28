@@ -758,6 +758,26 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
             ("account_signing_key", serde_json::json!(public_pin)),
         ])
         .unwrap();
+    let computer = PublicKey::from_hex(&"33".repeat(32)).unwrap();
+    source
+        .record_session_facts(
+            computer,
+            TRUST_CONFIRMER_GENERATION,
+            &fed_core::frame::HelloAnnouncement {
+                hub: Some(fed_core::frame::HubAnnouncement {
+                    choice: fed_core::frame::HubChoice {
+                        kind: "computer".into(),
+                        fingerprint: Some(computer.fingerprint()),
+                        generation: 1,
+                        set_by: computer.fingerprint(),
+                    },
+                    pin: None,
+                }),
+                ..Default::default()
+            },
+            1,
+        )
+        .unwrap();
     drop(source);
     let document_path = temp.path.join("trust.json");
     let source_document = export_trust(&source_path, &document_path);
@@ -781,6 +801,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "ledger_incarnation_generation",
         "remote_pair_permissions",
         "remote_pair_grants",
+        "hub_joined",
     ];
     assert_eq!(
         source_document["tables"].as_object().unwrap().len(),

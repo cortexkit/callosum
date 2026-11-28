@@ -195,15 +195,31 @@ where
     if let Err(refusal) = authorize(caller, true) {
         return refusal;
     }
-    let Some(params) = value["params"]
-        .as_object()
-        .filter(|params| params.len() == 1)
-    else {
+    let Some(params) = value["params"].as_object() else {
         return crate::sharing::error("fed_bad_request", "choose exactly one hub selector");
     };
+    let only_if_lone = params.contains_key("only_if_lone");
+    if only_if_lone {
+        if params.len() != 2
+            || params.get("self") != Some(&Value::Bool(true))
+            || params.get("only_if_lone") != Some(&Value::Bool(true))
+        {
+            return crate::sharing::error(
+                "fed_bad_request",
+                "only_if_lone must be true and used with only self: true",
+            );
+        }
+    } else if params.len() != 1 {
+        return crate::sharing::error("fed_bad_request", "choose exactly one hub selector");
+    }
     let Some(runtime) = runtime else {
         return crate::sharing::error("fed_not_ready", "hub choice is not ready");
     };
+    if only_if_lone {
+        // Setup must not fall through to confirmation. The write transaction
+        // decides whether any computer or hub choice is already recorded.
+        return runtime.hub_set_self_unconfirmed().await;
+    }
     let fingerprint = if params.get("clear") == Some(&json!(true)) {
         None
     } else if params.get("self") == Some(&json!(true)) {

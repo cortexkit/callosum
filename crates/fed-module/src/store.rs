@@ -99,6 +99,7 @@ const DEVICE_CLASS_COMPUTER_SCHEMA: u32 = 49;
 /// The schema that adds the share-session once-only record (`share_calls`)
 /// and its per-device prune floor (`share_prune_boundary`).
 const SHARE_SESSIONS_SCHEMA: u32 = 50;
+const HUB_JOINED_SCHEMA: u32 = 76;
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
@@ -213,6 +214,11 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "build_class",
         ],
         order_by: "peer_pubkey_hex",
+    },
+    TrustTableSpec {
+        name: "hub_joined",
+        columns: &["peer_key_hex"],
+        order_by: "peer_key_hex",
     },
     // Switch approvals are local trust, not session state. Restoring them must
     // preserve snapshot approvals, all-declared vault approvals and explicit off.
@@ -388,6 +394,7 @@ const DERIVED_TABLES: &[&str] = &[
 const EPHEMERAL_TABLES: &[&str] = &[
     // Learned from paired computers again after a trust import.
     "hub",
+    "hub_peer_choices",
     // Catalogs are local observations, not pairing authority restored by import.
     "peer_catalogs",
     // Ceremony evidence is local observation, never restored trust authority.
@@ -1876,6 +1883,57 @@ mod tests {
     include!("store/tests_07_tests.rs");
     include!("store/tests_08_tests.rs");
     include!("store/enrollment_tests.rs");
+
+    #[test]
+    fn hub_joined_upgrade_and_legacy_trust_join_only_existing_verified_computers() {
+        let source = temp_dir("hub-joined-upgrade");
+        let store = FedStore::open(&descriptor(&source)).unwrap();
+        let keys = [
+            "11".repeat(32),
+            "22".repeat(32),
+            "33".repeat(32),
+            "44".repeat(32),
+        ];
+        store.store.with_conn(|conn| {
+            // Keep the bootstrap markers a running older store would have.
+            conn.execute_batch("DROP TRIGGER hub_roster_delete; DROP TABLE hub_peer_choices; DROP TABLE hub_joined;")?;
+            conn.execute("DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version = ?1", [HUB_JOINED_SCHEMA])?;
+            for (key, (class, provenance)) in keys.iter().zip([
+                ("computer", "local_verified"), ("computer", "org_member"),
+                ("computer", "local_pending"), ("phone", "local_verified"),
+            ]) {
+                conn.execute("INSERT INTO roster (peer_pubkey_hex, device_class, provenance, roster_version, device_epoch)
+                              VALUES (?1, ?2, ?3, 1, '0')", rusqlite::params![key, class, provenance])?;
+            }
+            Ok(())
+        }).unwrap();
+        drop(store);
+        let artifact = export_trust_document(&source.join("store.db")).unwrap();
+        let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+        assert_eq!(document.schema_version, HUB_JOINED_SCHEMA - 1);
+        document.tables.remove("hub_joined");
+        document.digest = trust_digest(&document).unwrap();
+        let restored = temp_dir("hub-joined-legacy-restore");
+        import_trust_document(&serde_json::to_vec(&document).unwrap(), &restored, None).unwrap();
+
+        for root in [source, restored] {
+            let store = FedStore::open(&descriptor(&root)).unwrap();
+            let joined = store
+                .store
+                .with_conn(|conn| {
+                    let mut stmt =
+                        conn.prepare("SELECT peer_key_hex FROM hub_joined ORDER BY peer_key_hex")?;
+                    let rows = stmt
+                        .query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows)
+                })
+                .unwrap();
+            assert_eq!(joined, keys[..2]);
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 }
 
 mod audit;
