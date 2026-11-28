@@ -782,6 +782,16 @@ At 6,000 reads/minute across three devices and one operation, this is three
 rows/minute rather than 6,000. Successful-read **auditing** does no per-call
 store I/O/locking; admission still reads the serving ledger.
 
+Serving refusals that have audit rows keep one row per refusal. Read the reason
+with `json_extract(detail, '$.code')` on rows where `json_valid(detail)` is true.
+For example, a share-call
+refusal still has `decision = 'refused'` and `outcome = 'error'`; `detail` now
+identifies the `fed_*` code. Framed forwarder refusals that already recorded a
+payload length include it as `payload_bytes` in the same JSON object. Older
+rows are unchanged. The `runtime`, `forwarder` and `subscription` INFO logs
+give the peer, module, operation (when known), and code, without arguments,
+result bodies or payloads.
+
 `scripts/verify-audit-chain.py` verifies the `fed_audit` hash chain in a live
 store, checking TWO independent properties and reporting them separately:
 

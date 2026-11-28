@@ -1890,7 +1890,14 @@ impl PeerSession {
         self.handle.send(frame).await.is_ok()
     }
 
-    async fn refuse_inbound_call(&self, effect: &EffectRef, code: &str, message: &str) {
+    async fn refuse_inbound_call(&self, call: &InboundCall, code: &str, message: &str) {
+        let effect = &call.effect;
+        let peer = self.peer();
+        tracing::info!(target: "runtime",
+            "fed call refused peer={} name={:?} module={:?} op={:?} code={code}",
+            peer.public_key.fingerprint(), fed_core::pairing::display_safe(&peer.name), call.module,
+            call.operation_for_refusal_log().unwrap_or_default(),
+        );
         #[cfg(test)]
         let wait = self
             .rotation_refusal_wait
@@ -1946,7 +1953,7 @@ impl PeerSession {
         use crate::forwarder::AdmissionDecision;
         let decision = forwarder.classify_existing_call(call).await;
         if matches!(decision, AdmissionDecision::Admit) {
-            self.refuse_inbound_call(&call.effect, "fed_busy", "session is rotating")
+            self.refuse_inbound_call(call, "fed_busy", "session is rotating")
                 .await;
             return;
         }
@@ -1967,7 +1974,7 @@ impl PeerSession {
             );
             let Some(authority_guard) = permit.and_then(|permit| permit.admit_dispatch()) else {
                 self.refuse_inbound_call(
-                    &call.effect,
+                    call,
                     "fed_dispatch_ambiguous",
                     "effect replay is unavailable under current authority",
                 )
@@ -1976,7 +1983,10 @@ impl PeerSession {
             };
             Some(authority_guard)
         };
-        if let Some(output) = forwarder.existing_call_frame(call, decision).await {
+        if let Some(output) = forwarder
+            .existing_call_frame(self.peer(), call, decision)
+            .await
+        {
             self.send_forwarder_output(
                 output.with_wire_handoff(Some(authority_guard.unwrap_or(guard))),
             )
@@ -2105,7 +2115,7 @@ impl PeerSession {
                 ) else {
                     if self.link.admission.membership_refused() {
                         self.refuse_inbound_call(
-                            &effect,
+                            &call,
                             FED_SUSPENDED_BYE,
                             "peer membership is suspended",
                         )
@@ -2120,7 +2130,7 @@ impl PeerSession {
                 let Some(dispatch_guard) = permit.admit_dispatch() else {
                     if self.link.admission.membership_refused() {
                         self.refuse_inbound_call(
-                            &effect,
+                            &call,
                             FED_SUSPENDED_BYE,
                             "peer membership is suspended",
                         )

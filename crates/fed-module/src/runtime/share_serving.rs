@@ -461,7 +461,7 @@ async fn call(
                 Some(&reply),
                 0,
             );
-            append_refusal_audit(Arc::clone(&shared.store), event).await;
+            append_refusal_audit(Arc::clone(&shared.store), &peer, event, ERR_BAD_CALL).await;
             return Ok(reply);
         }
     };
@@ -550,27 +550,25 @@ async fn call(
     let (owner, attempt, _permit, _gauge, authority, _scope_dispatch, committed_at) = match admitted
     {
         ShareAdmit::Reply(reply) => {
-            if reply.kind == ShareResultKind::Error
-                && serde_json::from_slice::<serde_json::Value>(&reply.body)
-                    .ok()
-                    .and_then(|body| {
-                        body["code"].as_str().map(|code| {
-                            code.starts_with("fed_") && code != ERR_SHARE_OUTCOME_WITHHELD
-                        })
-                    })
-                    .unwrap_or(false)
-            {
-                let event = audit(
-                    &peer_fp,
-                    &id,
-                    0,
-                    &module,
-                    &method,
-                    "refused",
-                    Some(&reply),
-                    0,
-                );
-                append_refusal_audit(store, event).await;
+            if reply.kind == ShareResultKind::Error {
+                let body = serde_json::from_slice::<serde_json::Value>(&reply.body).ok();
+                if let Some(code) = body
+                    .as_ref()
+                    .and_then(|body| body["code"].as_str())
+                    .filter(|code| code.starts_with("fed_") && *code != ERR_SHARE_OUTCOME_WITHHELD)
+                {
+                    let event = audit(
+                        &peer_fp,
+                        &id,
+                        0,
+                        &module,
+                        &method,
+                        "refused",
+                        Some(&reply),
+                        0,
+                    );
+                    append_refusal_audit(store, &peer, event, code).await;
+                }
             }
             return Ok(reply);
         }
@@ -708,7 +706,17 @@ fn cap_outcome(kind: ShareResultKind, body: Vec<u8>) -> ShareReply {
     }
 }
 
-async fn append_refusal_audit(store: Arc<FedStore>, event: AuditEvent) {
+async fn append_refusal_audit(
+    store: Arc<FedStore>,
+    peer: &Peer,
+    mut event: AuditEvent,
+    code: &str,
+) {
+    tracing::info!(target: "runtime",
+        "fed share call refused peer={} name={:?} module={:?} op={:?} code={code}",
+        event.peer_fingerprint, fed_core::pairing::display_safe(&peer.name), event.module, event.tool,
+    );
+    event.detail = Some(AuditEvent::refusal_detail(code, None));
     let _ = tokio::time::timeout(
         SHARE_STORE_BOUND,
         run_blocking("share refusal audit", move || store.append_audit(&event)),
