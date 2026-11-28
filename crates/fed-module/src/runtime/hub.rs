@@ -1,6 +1,6 @@
 use super::*;
 use crate::hub::UnconfirmedSelfChoice;
-use fed_core::frame::HubPin;
+use fed_core::frame::{HubAnnouncement, HubPin};
 use serde_json::{json, Value};
 
 pub(crate) struct HubTarget {
@@ -162,7 +162,15 @@ impl RendezvousRuntime {
         self.shared.keypair.public().fingerprint()
     }
     pub fn hub_read(&self) -> Result<Value, StoreError> {
-        let Some(hub) = self.shared.store.hub_read()? else {
+        self.hub_projection(self.shared.store.hub_read()?.as_ref(), false)
+    }
+
+    pub(super) fn hub_projection(
+        &self,
+        hub: Option<&HubAnnouncement>,
+        include_unpaired: bool,
+    ) -> Result<Value, StoreError> {
+        let Some(hub) = hub else {
             return Ok(json!({"hub": null}));
         };
         let Some(fingerprint) = hub.choice.fingerprint.as_deref() else {
@@ -170,44 +178,66 @@ impl RendezvousRuntime {
         };
         let own = self.shared.keypair.public();
         let is_self = fingerprint == own.fingerprint();
-        let pin = match (hub.pin.as_ref(), is_self) {
-            (Some(pin), _) => Some(pin),
-            (None, true) => None,
-            (None, false) => return Ok(json!({"hub": null})),
-        };
-        let key = if is_self {
-            own
-        } else {
-            let Some((key, _)) = self
-                .shared
-                .roster
-                .entries()
-                .into_iter()
-                .find(|(key, entry)| {
-                    key.fingerprint() == fingerprint
-                        && entry.effective_verified()
-                        && entry.device_class == Some(DeviceClass::Computer)
-                })
-            else {
-                return Ok(json!({"hub": null}));
-            };
-            if !self.shared.store.roster_entry(key)?.is_some_and(|entry| {
-                entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
-            }) {
-                return Ok(json!({"hub": null}));
+        if is_self {
+            if !self.router.transiently_tombstoned(own)
+                && !self.shared.store.rdv_is_tombstoned(own)?
+            {
+                return Ok(crate::hub::read_body(hub, true, Vec::new()));
             }
-            key
-        };
-        if self.router.transiently_tombstoned(key) || self.shared.store.rdv_is_tombstoned(key)? {
             return Ok(json!({"hub": null}));
         }
-        let candidates = if is_self {
-            Vec::new()
-        } else {
-            let pin = pin.expect("another computer's choice is projected only with a pin");
-            self.hub_candidates(key, pin.leaf_port)?
+        if hub.pin.is_none() && !include_unpaired {
+            return Ok(json!({"hub": null}));
+        }
+        let Some(key) = self.paired_hub_key(fingerprint)? else {
+            if include_unpaired {
+                let name = self
+                    .shared
+                    .store
+                    .hub_registry_name(fingerprint)?
+                    .map(|name| fed_core::pairing::display_safe(&name))
+                    .unwrap_or_else(|| fingerprint.to_owned());
+                return Ok(
+                    json!({"hub": null, "unpaired_hub": {"fingerprint": fingerprint, "name": name}}),
+                );
+            }
+            return Ok(json!({"hub": null}));
         };
-        Ok(crate::hub::read_body(&hub, is_self, candidates))
+        let Some(pin) = &hub.pin else {
+            return Ok(json!({"hub": null}));
+        };
+        Ok(crate::hub::read_body(
+            hub,
+            false,
+            self.hub_candidates(key, pin.leaf_port)?,
+        ))
+    }
+
+    fn paired_hub_key(&self, fingerprint: &str) -> Result<Option<PublicKey>, StoreError> {
+        let verified_computer = |entry: &RosterEntry| {
+            entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+        };
+        let Some((key, _)) = self
+            .shared
+            .roster
+            .entries()
+            .into_iter()
+            .find(|(key, entry)| key.fingerprint() == fingerprint && verified_computer(entry))
+        else {
+            return Ok(None);
+        };
+        if self.router.transiently_tombstoned(key)
+            || self.shared.store.rdv_is_tombstoned(key)?
+            || !self
+                .shared
+                .store
+                .roster_entry(key)?
+                .as_ref()
+                .is_some_and(verified_computer)
+        {
+            return Ok(None);
+        }
+        Ok(Some(key))
     }
 
     fn hub_candidates(&self, key: PublicKey, port: u16) -> Result<Vec<Value>, StoreError> {

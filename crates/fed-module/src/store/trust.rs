@@ -277,6 +277,9 @@ fn export_table_rows(
         if is_remote_pair_trust_table(spec.name) && source_schema < 75 {
             return Ok(Vec::new());
         }
+        if spec.name == "hub_joined" && source_schema < HUB_JOINED_SCHEMA {
+            return Ok(Vec::new());
+        }
         return Err(trust_error(format!(
             "source store is missing trust table '{}'",
             spec.name
@@ -433,6 +436,9 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
                 continue;
             }
             if is_remote_pair_trust_table(spec.name) && document.schema_version < 75 {
+                continue;
+            }
+            if spec.name == "hub_joined" && document.schema_version < HUB_JOINED_SCHEMA {
                 continue;
             }
             return Err(trust_error(format!(
@@ -694,9 +700,9 @@ fn prepared_trust_rows(
     Ok(prepared)
 }
 
-/// Backups made before an automatic share's rollout need the same one-time
-/// default as an upgraded store. Newer backups retain their off rows and marker.
-fn upgrade_trust_sharing(document: &mut TrustDocument) {
+/// Older backups need the same defaults for verified computers as an upgraded
+/// store. Newer backups keep their recorded choices and approvals.
+fn upgrade_legacy_trust(document: &mut TrustDocument) {
     if document.schema_version as usize >= STORE_SCHEMA_VERSION {
         return;
     }
@@ -709,6 +715,15 @@ fn upgrade_trust_sharing(document: &mut TrustDocument) {
         })
         .filter_map(|row| row.get("peer_pubkey_hex").cloned())
         .collect();
+    if document.schema_version < HUB_JOINED_SCHEMA {
+        document.tables.insert(
+            "hub_joined".into(),
+            peers
+                .iter()
+                .map(|peer| TrustRow::from([("peer_key_hex".into(), peer.clone())]))
+                .collect(),
+        );
+    }
     let rows = document.tables.entry("peer_sharing".into()).or_default();
     if document.schema_version < 67 {
         for row in rows.iter_mut() {
@@ -1251,23 +1266,29 @@ fn verify_trust_import(
             imported_marker_count(document)
         } else if matches!(
             spec.name,
-            // Replaying a retirement deletes the roster row, and the
-            // remote-pair tables follow it through their cascade and trigger.
+            // Replaying a retirement deletes the roster row and its dependent rows.
             "roster"
                 | "rdv_supersession"
                 | "fed_exposure"
                 | "peer_sharing"
                 | "remote_pair_permissions"
                 | "remote_pair_grants"
+                | "hub_joined"
         ) {
             document
                 .tables
                 .get(spec.name)
                 .into_iter()
                 .flatten()
-                .filter(|row| match row.get("peer_pubkey_hex") {
-                    Some(TrustSqlValue::Text(peer)) => !retired_keys.contains(peer),
-                    _ => true,
+                .filter(|row| {
+                    match row.get(if spec.name == "hub_joined" {
+                        "peer_key_hex"
+                    } else {
+                        "peer_pubkey_hex"
+                    }) {
+                        Some(TrustSqlValue::Text(peer)) => !retired_keys.contains(peer),
+                        _ => true,
+                    }
                 })
                 .count()
         } else {
@@ -1491,7 +1512,7 @@ pub(super) fn import_trust_document_with_clock(
         .map_err(|error| trust_error(format!("parse trust document: {error}")))?;
     validate_trust_document(&document)?;
     check_trust_document_machine(document.machine_id.as_ref(), local_machine_id)?;
-    upgrade_trust_sharing(&mut document);
+    upgrade_legacy_trust(&mut document);
     let prepared = prepared_trust_rows(&document)?;
     fs::create_dir_all(store_directory).map_err(|error| {
         trust_error(format!(

@@ -604,11 +604,10 @@ impl FedStore {
                 SessionFactsOutcome::Applied {
                     name_conflict,
                     keys: outcomes,
-                    hub_changed: match (&announced.hub, entry.device_class) {
-                        (Some(hub), Some(DeviceClass::Computer)) => {
-                            super::hub::merge(tx, &peer.fingerprint(), hub)?
-                        }
-                        _ => false,
+                    hub_changed: if entry.device_class == Some(DeviceClass::Computer) {
+                        super::hub::merge(tx, peer, announced.hub.as_ref())?
+                    } else {
+                        false
                     },
                 },
                 facts_changed,

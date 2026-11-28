@@ -589,21 +589,29 @@ identity provisioning and legacy companion upgrade happen only at daemon startup
 
 ### Choosing a message hub
 
-`ck setup` makes a new computer its own message hub with `ck callosum hub set self`.
-`ck upgrade` uses the same command to set up a hub on an older computer that
-has none. There is no extra prompt if no hub choice has been recorded and there
-are no computer pairing records, including records still awaiting verification
-or marked as removed. Setup or upgrade confirmation is enough because the
-change affects only this computer. Paired phones, simulators and desktop apps
-do not receive hub choices and do not trigger a prompt.
+`ck setup` and `ck upgrade` make a lone computer its own message hub without
+an extra prompt. They do not promote a computer with an existing hub choice
+or computer pairing record, including a pairing still awaiting verification
+or marked as removed. Paired phones, simulators and desktop apps do not
+receive hub choices or prevent solo setup.
 
-If this computer is already the hub, `hub set self` does nothing and does not
-prompt. Otherwise, an existing choice (including a cleared choice) or any
+To choose a hub yourself, run `ck callosum hub set self`. If this computer is
+already the hub, this does nothing and does not prompt. Otherwise, an
+existing choice (including a cleared choice) or any
 computer pairing record requires confirmation. Setting a hub by name or
 fingerprint and clearing the hub also require confirmation. If a computer pairs
 or a different choice is recorded while the first hub is being set, rerun the
 command to confirm; the unconfirmed request changes nothing. Use
-`ck callosum hub show` to see the current choice.
+`ck callosum hub show` to see the current choice and any conflict.
+
+If two computers already run different hubs when they pair, neither switches
+automatically. Pairing and sharing still work. Choose which hub to keep, then
+run and confirm `ck callosum hub set <name or fingerprint>` on the computer
+that must switch. That computer must already be paired with the chosen hub.
+Moving an existing fleet's hub to the joining computer is a hub move; use
+`ck hub move` to move the shared data instead of treating pairing as a data copy.
+If `hub show` says `pair with <name> to reach the hub`, pair with that computer
+next. This can happen when you first pair with another member of a fleet.
 
 ## 4. Daemon config
 

@@ -708,15 +708,28 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   (0..=2^63-1). Unknown kinds, extra or missing members, nulls and malformed
   known fields receive `fed_limits_unsupported`, not partial acceptance.
   `hosted` is reserved: a valid hosted choice is ignored and cannot be set
-  locally. Of the other choices, highest generation wins; on a tie, the lower
-  `set_by` fingerprint wins. Equal generation and setter do not replace a choice.
+  locally. A computer accepts hub updates from a paired computer once the two
+  have agreed on a hub. Pairings that predate this rule already count as agreed.
+  For a new pairing, a receiver with no recorded choice can adopt a named hub
+  and count the pair as agreed. A receiver with a recorded choice waits until
+  both name the same hub. An absent choice or `none` from the new peer does not
+  establish agreement; an explicit local clear is not the same as having no
+  recorded choice. When two named hubs differ, neither choice nor pin is taken
+  from the new peer. This holds only the hub information; the session, calls,
+  watches and sharing still work.
+
+  Once agreed, highest generation wins; on a tie, the lower `set_by`
+  fingerprint wins. Equal generation and setter do not replace a choice.
   A changed choice clears the previous pin. A pin is accepted only from the
   session of the computer named by the winning choice; forwarded pins, including
   a pin for a different hub, are ignored. An omitted pin withdraws a stored pin
   only when received from that hub computer's own session, with a choice naming
   the same hub; a forwarded omission retains it. A changed choice or pin rotates computer
-  sessions, as a changed key record does. A peer that predates this field ignores
-  it under the unknown-hello-field rule.
+  sessions, as a changed key record does. The hold needs no new hello field;
+  older implementations that accept `hub` but predate the hold apply the
+  generation and setter rules without waiting for agreement. A peer that
+  predates `hub` ignores it under the
+  unknown-hello-field rule.
 - **r6.6 replaces r6.5's `key_record` and `key_record_seen` shapes.** No implementation ever emitted the r6.5 shapes (the key source did not exist yet), so there is no transition: a receiver accepts only the r6.6 shapes.
 - The device class is set by pairing and read from the live roster, never from `hello`. An `app` is a calling-only peer. It does not receive or announce `hub`, `key_record` or `key_record_seen`, and cannot use the phone-only session assertion (§3.6.1) to mark its routes as a production build.
 - Until both hellos are processed, only `hello` may be sent. Calls/catalog before negotiation completes are a protocol violation.
