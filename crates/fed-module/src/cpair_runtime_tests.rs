@@ -187,6 +187,7 @@ impl Computer {
             Arc::new(router),
             ProbeWatch::default(),
             shutdown.clone(),
+            Arc::clone(&shared.health),
         ));
         Self {
             dir,

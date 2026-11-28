@@ -33,6 +33,7 @@ impl Default for HealthState {
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
+            inbound_source_limits: std::sync::Mutex::new(None),
             own_key_record: std::sync::RwLock::new(Arc::new(NoOwnKeyRecord)),
             identity_alerts: std::sync::Mutex::new(IdentityAlerts::default()),
             serving_drain: crate::forwarder::ServingDrain::new(),
@@ -840,6 +841,16 @@ impl HealthState {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Install the WAN listener's source limits once it starts, so the
+    /// snapshot can report lifetime drop totals. Dial-only processes never
+    /// install one, and the totals read as zero until the listener does.
+    pub(crate) fn set_inbound_source_limits(&self, limits: crate::listener_rate::SourceLimits) {
+        *self
+            .inbound_source_limits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(limits));
+    }
+
     /// Replace the source of this machine's own key record.
     pub fn set_own_key_record_source(&self, source: Arc<dyn OwnKeyRecordSource>) {
         *crate::lock_poison::write(&self.own_key_record) = source;
@@ -1105,6 +1116,15 @@ impl HealthState {
             .clone();
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
+        // Lifetime refused-handshake totals per limiter reason, plus the
+        // last refusal time. The listener counts these under its own lock;
+        // health only reads them, never degrades on them.
+        let inbound_drops = self
+            .inbound_source_limits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|limits| limits.inbound_drop_totals());
         let (filtered_catalog_requests, last_filtered_catalog_request_unix_ms) =
             super::deferred_catalog::filtered_catalog_metrics();
         // `ledgered_in_flight` is the Busy gauge the manifest declares. The
@@ -1126,6 +1146,10 @@ impl HealthState {
             "wan_reachability": wan_reachability,
             "last_successful_poll_ms": last_successful_poll_ms,
             "unverified_offers_dropped": unverified_offers_dropped,
+            "inbound_handshakes_dropped_msg1_rate": inbound_drops.map_or(0, |drops| drops.msg1_rate),
+            "inbound_handshakes_dropped_source_half_open": inbound_drops.map_or(0, |drops| drops.source_half_open),
+            "inbound_handshakes_dropped_global_half_open": inbound_drops.map_or(0, |drops| drops.global_half_open),
+            "inbound_handshakes_last_drop_unix_ms": inbound_drops.and_then(|drops| (drops.last_drop_unix_ms != 0).then_some(drops.last_drop_unix_ms)),
             "filtered_catalog_requests": filtered_catalog_requests,
             "last_filtered_catalog_request_unix_ms": (last_filtered_catalog_request_unix_ms != 0).then_some(last_filtered_catalog_request_unix_ms),
             "identity": self.identity_alerts_snapshot(),

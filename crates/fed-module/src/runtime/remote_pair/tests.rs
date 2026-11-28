@@ -1646,6 +1646,7 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
         router.clone(),
         Default::default(),
         shared.shutdown.clone(),
+        Arc::clone(&shared.health),
     ));
 
     // The status variant seeds a settled receipt through a store-backed hub
