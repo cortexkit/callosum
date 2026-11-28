@@ -2232,6 +2232,10 @@ mod tests {
     include!("runtime/away_tests.rs");
     include!("runtime/remote_providers_tests.rs");
 
+    mod local_caller_outcomes {
+        include!("runtime/local_caller_outcomes_tests.rs");
+    }
+
     mod catalog_device_class_tests {
         include!("runtime/catalog_device_class_tests.rs");
     }
@@ -2521,6 +2525,7 @@ source_files!(
         "runtime/pure_call_force_cancel_tests.rs",
         "runtime/pure_call_session_loss_tests.rs",
         "runtime/pure_call_terminal_tests.rs",
+        "runtime/local_caller_outcomes_tests.rs",
         "runtime/push_targets_tests_01_tests.rs",
         "runtime/qr_pairing_integrity_tests.rs",
         "runtime/qr_pairing_tests.rs",
