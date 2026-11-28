@@ -88,31 +88,37 @@ impl PeerAdmission {
         })
     }
 
-    pub(super) fn away_error(
-        &self,
-        generation: u64,
-        machine: &str,
-    ) -> Option<subc_client_rs::HandlerOutcome> {
-        let since = {
-            let _barrier = self.local_membership.admission_barrier();
-            let state = self.lock_state();
-            if !self.local_membership.gate().allows_new
-                || state.tombstoned
-                || state.membership_latched
-                || !state.roster_entry.as_ref().is_some_and(|entry| {
-                    entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
-                })
-                || !state.providers.get(&generation).is_some_and(|provider| {
+    /// Calls also check the provider generation; inventory reports the peer's state
+    /// even when it has no registered modules.
+    pub(super) fn computer_away_since_ms(&self, provider_generation: Option<u64>) -> Option<u64> {
+        let _barrier = self.local_membership.admission_barrier();
+        let state = self.lock_state();
+        if !self.local_membership.gate().allows_new
+            || state.tombstoned
+            || state.membership_latched
+            || !state.roster_entry.as_ref().is_some_and(|entry| {
+                entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+            })
+            || provider_generation.is_some_and(|generation| {
+                !state.providers.get(&generation).is_some_and(|provider| {
                     matches!(
                         provider.lifecycle,
                         ProviderLifecycle::Active | ProviderLifecycle::Away
                     )
                 })
-            {
-                return None;
-            }
-            state.away_since_ms?
-        };
+            })
+        {
+            return None;
+        }
+        state.away_since_ms
+    }
+
+    pub(super) fn away_error(
+        &self,
+        generation: u64,
+        machine: &str,
+    ) -> Option<subc_client_rs::HandlerOutcome> {
+        let since = self.computer_away_since_ms(Some(generation))?;
         // Every re-exported call asks, and the peer is almost never away. Read
         // its current display name, which takes the shared health lock, only
         // when there is an error to name it in.

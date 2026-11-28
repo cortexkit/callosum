@@ -5,12 +5,238 @@ fn remote_providers_test_runtime(shared: Arc<Shared>) -> Arc<RendezvousRuntime> 
     ))
 }
 
+fn remote_providers_register_test_peer(
+    runtime: &RendezvousRuntime,
+    key: PublicKey,
+    admission: Arc<PeerAdmission>,
+) {
+    let (tx, _rx) = mpsc::channel(1);
+    runtime.peers.lock().unwrap().insert(
+        key,
+        RendezvousPeerEntry {
+            admission,
+            control: PeerControlHandle { tx },
+            origin: PeerOrigin::StaticProfile,
+            withdrawing: false,
+            retired: CancellationToken::new(),
+            hub_live_candidates: vec![],
+        },
+    );
+}
+
 async fn remote_providers_next(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> serde_json::Value {
     let body = timeout(Duration::from_secs(30), rx.recv())
         .await
         .expect("remote providers watch snapshot timed out")
         .expect("watch ended");
     serde_json::from_slice(&body).unwrap()
+}
+
+async fn remote_providers_away_fixture() -> (Harness, Arc<RendezvousRuntime>, ConnectionManager) {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+    session.shared.roster.publish(harness.peer_public, entry);
+    let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    remote_providers_register_test_peer(
+        &runtime,
+        harness.peer_public,
+        Arc::clone(&harness.admission),
+    );
+    let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let mut manager = ConnectionManager::new(PeerRuntime {
+        shared: Arc::clone(&session.shared),
+        peer: Arc::clone(&session.peer),
+        origin: PeerOrigin::StaticProfile,
+        admission: Arc::clone(&harness.admission),
+        mutating_lane: Arc::clone(&harness.lane),
+        accepted_rx,
+        control_rx,
+    });
+    manager.link = link;
+    manager.link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "aft".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    manager
+        .link
+        .process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    manager.link.wait_for_provider_reconcile_quiescence().await;
+    remote_providers_test_reachable(&runtime, harness.peer_public, true);
+    (harness, runtime, manager)
+}
+
+fn remote_providers_test_reachable(runtime: &RendezvousRuntime, key: PublicKey, reachable: bool) {
+    // The harness installs the session directly, bypassing the connection manager's active map.
+    let mut active = runtime.shared.active_peers.lock().unwrap();
+    if reachable {
+        active.insert(key.fingerprint(), (0, 1000));
+    } else {
+        active.remove(&key.fingerprint());
+    }
+}
+
+async fn remote_providers_drop_computer(
+    harness: &Harness,
+    runtime: &RendezvousRuntime,
+    manager: &ConnectionManager,
+) -> DormantPeerState {
+    remote_providers_test_reachable(runtime, harness.peer_public, false);
+    assert!(matches!(
+        manager
+            .after_session_close(&CloseReason::Stale, CarrierKind::Tcp)
+            .await,
+        SessionCloseClass::Dormant
+    ));
+    manager.enter_dormant(harness.negotiated.clone())
+}
+
+async fn remote_providers_expire_grace(manager: &mut ConnectionManager, dormant: DormantPeerState) {
+    tokio::time::advance(dormant.deadline.saturating_duration_since(Instant::now())).await;
+    assert!(matches!(
+        manager.run_dormant_turn(dormant).await,
+        DormantTransition::Cleared
+    ));
+}
+
+async fn remote_providers_reconnect_computer(
+    harness: &Harness,
+    runtime: &RendezvousRuntime,
+    manager: &ConnectionManager,
+) -> Harness {
+    let successor = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let (generation, _, _) = harness
+        .admission
+        .bind_session(successor.handle.clone(), &successor.negotiated, false)
+        .unwrap();
+    assert!(
+        manager
+            .link
+            .activate_session(generation, DEFAULT_MAX_IN_FLIGHT as usize)
+            .await
+    );
+    remote_providers_test_reachable(runtime, harness.peer_public, true);
+    successor
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_providers_runtime_away_adds_disconnect_time_and_revision_after_grace() {
+    let (harness, runtime, mut manager) = remote_providers_away_fixture().await;
+    let before = runtime.remote_providers_read().unwrap();
+    assert_eq!(before["computers"][0]["reachable"], true);
+    assert!(before["computers"][0].get("away_since_ms").is_none());
+
+    let dormant = remote_providers_drop_computer(&harness, &runtime, &manager).await;
+    let within_grace = runtime.remote_providers_read().unwrap();
+    assert_eq!(within_grace["computers"][0]["reachable"], false);
+    assert!(within_grace["computers"][0].get("away_since_ms").is_none());
+    assert_eq!(within_grace["version"], before["version"]);
+
+    remote_providers_expire_grace(&mut manager, dormant).await;
+    let provider = manager.link.provider_snapshot()[0].1;
+    let Some(subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. }) =
+        harness.admission.away_error(provider, "peer")
+    else {
+        panic!("expired reconnect grace must report fed_peer_away");
+    };
+    assert_eq!(code, "fed_peer_away");
+    let away = runtime.remote_providers_read().unwrap();
+    assert_eq!(
+        away["computers"][0]["away_since_ms"],
+        detail["away_since_ms"].as_u64().unwrap().to_string()
+    );
+    assert_eq!(away["version"], "2");
+    manager.link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_providers_runtime_away_reconnect_removes_time_and_advances_revision() {
+    let (harness, runtime, mut manager) = remote_providers_away_fixture().await;
+    let dormant = remote_providers_drop_computer(&harness, &runtime, &manager).await;
+    remote_providers_expire_grace(&mut manager, dormant).await;
+    let away = runtime.remote_providers_read().unwrap();
+
+    let successor = remote_providers_reconnect_computer(&harness, &runtime, &manager).await;
+    let back = runtime.remote_providers_read().unwrap();
+    assert!(back["computers"][0].get("away_since_ms").is_none());
+    assert_eq!(back["computers"][0]["reachable"], true);
+    assert_ne!(
+        back["version"], away["version"],
+        "a reconnect from away must advance the revision"
+    );
+    assert_eq!(back["version"], "2");
+    manager.link.teardown_providers().await;
+    successor.cleanup();
+    harness.cleanup();
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_providers_runtime_away_watch_emits_away_and_back_but_not_a_short_drop() {
+    let (harness, runtime, mut manager) = remote_providers_away_fixture().await;
+    let stop = CancellationToken::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let interval = crate::devices_watch::NOTICE_INTERVAL;
+    let task =
+        tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            let stop = stop.clone();
+            async move {
+                crate::remote_providers::serve_watch(
+                Some(&runtime),
+                Some(&subc_protocol::Principal::Reserved { module_id: "prefrontal".into() }),
+                &serde_json::json!({"method":crate::REMOTE_PROVIDERS_WATCH_OPERATION,"params":{}}),
+                |body| {
+                    let sent = tx.send(body).is_ok();
+                    async move { sent }
+                },
+                stop.cancelled(),
+                interval,
+            )
+            .await
+            }
+        });
+    let first = remote_providers_next(&mut rx).await;
+    assert_eq!(first["version"], "1");
+    assert!(first["computers"][0].get("away_since_ms").is_none());
+
+    let dormant = remote_providers_drop_computer(&harness, &runtime, &manager).await;
+    assert!(
+        timeout(interval * 2, rx.recv()).await.is_err(),
+        "a drop inside the grace must not emit"
+    );
+    assert!(Instant::now() < dormant.deadline);
+    let successor = remote_providers_reconnect_computer(&harness, &runtime, &manager).await;
+    assert!(
+        timeout(interval * 2, rx.recv()).await.is_err(),
+        "a reconnect inside the grace must not emit"
+    );
+
+    let dormant = remote_providers_drop_computer(&harness, &runtime, &manager).await;
+    successor.cleanup();
+    remote_providers_expire_grace(&mut manager, dormant).await;
+    let away = remote_providers_next(&mut rx).await;
+    assert_eq!(away["version"], "2");
+    assert!(away["computers"][0]["away_since_ms"].as_str().is_some());
+    assert_eq!(away["computers"][0]["reachable"], false);
+
+    let successor = remote_providers_reconnect_computer(&harness, &runtime, &manager).await;
+    let back = remote_providers_next(&mut rx).await;
+    assert_eq!(back["version"], "3");
+    assert!(back["computers"][0].get("away_since_ms").is_none());
+    assert_eq!(back["computers"][0]["reachable"], true);
+    stop.cancel();
+    assert!(matches!(
+        task.await.unwrap(),
+        subc_client_rs::HandlerOutcome::Streamed
+    ));
+    manager.link.teardown_providers().await;
+    successor.cleanup();
+    harness.cleanup();
 }
 
 #[tokio::test]
@@ -212,6 +438,10 @@ async fn remote_providers_runtime_restores_asleep_computer_from_stored_catalog()
         .store
         .save_peer_catalog(harness.peer_public, entry.roster_version, &body, 1234)
         .unwrap());
+    harness
+        .store
+        .mark_peer_catalog_away(harness.peer_public, 5678)
+        .unwrap();
     let (session, _events, _dispatch, _live) = harness.peer_session(None, None);
     session
         .shared
@@ -240,12 +470,14 @@ async fn remote_providers_runtime_restores_asleep_computer_from_stored_catalog()
     restarted.enable_fake_provider_spawn();
     restarted.restore_away_catalog().await.unwrap();
     let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    remote_providers_register_test_peer(&runtime, harness.peer_public, Arc::clone(&peer.admission));
     let snapshot = runtime.remote_providers_read().unwrap();
     assert_eq!(
         snapshot["computers"][0]["modules"],
         serde_json::json!(["aft"])
     );
     assert_eq!(snapshot["computers"][0]["reachable"], false);
+    assert_eq!(snapshot["computers"][0]["away_since_ms"], "5678");
     assert!(snapshot["computers"][0].get("box_id").is_none());
     restarted.teardown_providers().await;
     harness.cleanup();
@@ -312,18 +544,7 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
         "Fixture renamed computer".into(),
         DEFAULT_MAX_BODY_BYTES,
     );
-    let (tx, _rx) = mpsc::channel(1);
-    runtime.peers.lock().unwrap().insert(
-        harness.peer_public,
-        RendezvousPeerEntry {
-            admission: renamed,
-            control: PeerControlHandle { tx },
-            origin: PeerOrigin::StaticProfile,
-            withdrawing: false,
-            retired: CancellationToken::new(),
-            hub_live_candidates: vec![],
-        },
-    );
+    remote_providers_register_test_peer(&runtime, harness.peer_public, renamed);
     let renamed = remote_providers_next(&mut rx).await;
     assert_eq!(renamed["computers"][0]["name"], "Fixture renamed computer");
     let read = crate::remote_providers::handle_value(
