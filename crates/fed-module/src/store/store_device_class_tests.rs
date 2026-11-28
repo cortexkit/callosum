@@ -1,6 +1,99 @@
 use super::*;
 
 #[test]
+fn hub_move_status_backfill_runs_once_for_verified_computers_and_preserves_off() {
+    use crate::sharing::Approval;
+
+    let dir = temp_dir("hub-move-status-upgrade");
+    let legacy = open_sqlite(&descriptor(&dir)).unwrap();
+    legacy.migrate("fed", &MIGRATIONS[..76]).unwrap();
+    let [computer, off, pending, phone, sim, app, later] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let marker = "peer_sharing_hub_move_default_v1";
+    let insert = |conn: &rusqlite::Connection, peer: PublicKey, class, provenance| {
+        conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES (?1, ?2, 1, '0', ?3)", rusqlite::params![peer.to_hex(), provenance, class])
+    };
+    legacy.with_conn(|conn| {
+        for (peer, class, provenance) in [
+            (computer, "computer", "local_verified"),
+            (off, "computer", "org_member"),
+            (pending, "computer", "local_pending"),
+            (phone, "phone", "local_verified"),
+            (sim, "sim", "local_verified"),
+            (app, "app", "local_verified"),
+        ] {
+            insert(conn, peer, class, provenance)?;
+        }
+        conn.execute(
+            "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+             VALUES (?1, 'ckbus', 'hub', '[\"ckbus.hub_leaf_issue\"]', '299f6e57526e27dbabbb8dc72a9a3754270f882025202b62f4ea39152f1cc2b9', 'snapshot')",
+            [computer.to_hex()],
+        )?;
+        for (module, share) in [("ckbus", "hub"), ("entorhinal", "hub-move")] {
+            conn.execute("INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind) VALUES (?1, ?2, ?3, '[]', '', 'off')", rusqlite::params![off.to_hex(), module, share])?;
+        }
+        Ok(())
+    }).unwrap();
+    drop(legacy);
+
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let hub = ("ckbus".into(), "hub".into());
+    let hub_move = ("entorhinal".into(), "hub-move".into());
+    let approvals = store.sharing_approvals(computer).unwrap();
+    assert_eq!(
+        approvals.get(&hub_move),
+        Some(&Approval::Snapshot(BTreeSet::from([
+            "hub.move_status".into()
+        ])))
+    );
+    assert_eq!(
+        approvals.get(&hub),
+        Some(&Approval::Snapshot(BTreeSet::from([
+            "ckbus.hub_leaf_issue".into(),
+            "ckbus.hub_status".into()
+        ])))
+    );
+    let off_approvals = store.sharing_approvals(off).unwrap();
+    assert_eq!(off_approvals.get(&hub), Some(&Approval::Off));
+    assert_eq!(off_approvals.get(&hub_move), Some(&Approval::Off));
+    for peer in [pending, phone, sim, app] {
+        assert!(store.sharing_approvals(peer).unwrap().is_empty());
+    }
+    assert!(store
+        .sharing_set(computer, "entorhinal", "hub-move", None)
+        .unwrap());
+    store
+        .store
+        .with_conn(|conn| {
+            insert(conn, later, "computer", "local_verified")?;
+            conn.execute_batch(
+                MIGRATIONS
+                    .iter()
+                    .find(|migration| migration.version == 77)
+                    .unwrap()
+                    .statements,
+            )?;
+            let markers: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM fed_migration_markers WHERE name = ?1",
+                [marker],
+                |row| row.get(0),
+            )?;
+            assert_eq!(markers, 1);
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(
+        store.sharing_approvals(computer).unwrap().get(&hub_move),
+        Some(&Approval::Off)
+    );
+    assert!(store.sharing_approvals(later).unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn hub_default_backfill_runs_once_and_only_for_verified_computers() {
     let dir = temp_dir("hub-default-upgrade");
     let legacy = open_sqlite(&descriptor(&dir)).unwrap();
@@ -30,7 +123,10 @@ fn hub_default_backfill_runs_once_and_only_for_verified_computers() {
     let hub = ("ckbus".into(), "hub".into());
     assert_eq!(
         store.sharing_approvals(computer).unwrap()[&hub],
-        crate::sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
+        crate::sharing::Approval::Snapshot(BTreeSet::from([
+            "ckbus.hub_leaf_issue".into(),
+            "ckbus.hub_status".into()
+        ]))
     );
     assert_eq!(
         store.sharing_approvals(off).unwrap()[&hub],
@@ -86,8 +182,10 @@ fn hub_default_legacy_pair_and_repair_but_not_phone_sim_or_reclass() {
     );
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     let hub = ("ckbus".into(), "hub".into());
-    let expected =
-        crate::sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]));
+    let expected = crate::sharing::Approval::Snapshot(BTreeSet::from([
+        "ckbus.hub_leaf_issue".into(),
+        "ckbus.hub_status".into(),
+    ]));
     assert_eq!(store.sharing_approvals(computer).unwrap()[&hub], expected);
     for peer in [phone, sim, unknown] {
         assert!(store.sharing_approvals(peer).unwrap().is_empty());

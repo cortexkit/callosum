@@ -55,20 +55,24 @@ pub(crate) fn hub_declaration(operations: &[&str]) -> Value {
 }
 
 #[test]
-fn hub_automatic_approval_is_fixed_to_signup() {
+fn hub_automatic_approval_is_fixed_to_signup_and_status() {
     let automatic = automatic_share("ckbus", "hub").unwrap();
     let approval = automatic.approval();
-    let expected = BTreeSet::from(["ckbus.hub_leaf_issue".into()]);
+    let expected = BTreeSet::from(["ckbus.hub_leaf_issue".into(), "ckbus.hub_status".into()]);
     assert_eq!(approval, Approval::Snapshot(expected.clone()));
     assert_eq!(
         operation_digest(&expected),
-        "299f6e57526e27dbabbb8dc72a9a3754270f882025202b62f4ea39152f1cc2b9"
+        "f9d624aad46b777902f55d85e3c0af7f8430d8e016ac1f403a303dd316c88a41"
     );
 }
 
 #[test]
 fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
-    for (module, id) in [("claustrum", "vault"), ("ckbus", "hub")] {
+    for (module, id) in [
+        ("claustrum", "vault"),
+        ("ckbus", "hub"),
+        ("entorhinal", "hub-move"),
+    ] {
         let share = Share {
             id: id.into(),
             label: "Share".into(),

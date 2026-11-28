@@ -1576,4 +1576,20 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    Migration {
+        version: crate::sharing::HUB_MOVE_SHARING_SCHEMA,
+        statements: "
+            -- Preserve any existing switch choice and exclude unverified peers.
+            INSERT OR IGNORE INTO peer_sharing
+                (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+                SELECT peer_pubkey_hex, 'entorhinal', 'hub-move', '[\"hub.move_status\"]',
+                    '7c853d2b60c8e539ecc0d21c6512bd9ac9590630d4c168724bfeefba268c643c', 'snapshot'
+                FROM roster WHERE device_class = 'computer' AND provenance NOT IN (
+                    'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned')
+                AND NOT EXISTS (SELECT 1 FROM fed_migration_markers
+                    WHERE name = 'peer_sharing_hub_move_default_v1');
+            INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms)
+                VALUES ('peer_sharing_hub_move_default_v1', 0);
+        ",
+    },
 ];

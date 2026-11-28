@@ -21,6 +21,18 @@ fn hub_entry_for_all_classes(operations: &[&str]) -> subc_control::CatalogEntry 
     entry("ckbus", operations, Some(declaration), true)
 }
 
+fn hub_move_status_entry(operations: &[&str]) -> subc_control::CatalogEntry {
+    entry(
+        "entorhinal",
+        operations,
+        Some(serde_json::json!({"shares":[{
+            "id":"hub-move", "label":"Read hub move progress", "operations":operations,
+            "peer_classes":["computer", "phone", "sim"]
+        }]})),
+        true,
+    )
+}
+
 fn pair_automatic(
     f: &crate::devices_read::fixture::InventoryFixture,
     peer: PublicKey,
@@ -117,7 +129,11 @@ async fn hub_default_holds_added_operations_until_confirmed_reapproval() {
     assert!(allowed(extra));
     assert_eq!(
         f.shared.store.sharing_approvals(peer).unwrap()[&("ckbus".into(), "hub".into())],
-        sharing::Approval::Snapshot(BTreeSet::from([signup.into(), extra.into()]))
+        sharing::Approval::Snapshot(BTreeSet::from([
+            signup.into(),
+            "ckbus.hub_status".into(),
+            extra.into()
+        ]))
     );
     install(&f, &[hub_entry(&[signup, extra, "ckbus.hub_future"])]);
     assert_eq!(row()["needs_review"], true);
@@ -126,12 +142,19 @@ async fn hub_default_holds_added_operations_until_confirmed_reapproval() {
 }
 
 #[tokio::test]
-async fn hub_default_phone_gets_no_ckbus_exposure_or_switch() {
+async fn hub_move_status_phone_gets_neither_automatic_share() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;
     let f = setup(peer);
-    let signup = "ckbus.hub_leaf_issue";
-    install(&f, &[hub_entry_for_all_classes(&[signup])]);
+    let hub_ops = ["ckbus.hub_leaf_issue", "ckbus.hub_status"];
+    let move_status = "hub.move_status";
+    install(
+        &f,
+        &[
+            hub_entry_for_all_classes(&hub_ops),
+            hub_move_status_entry(&[move_status]),
+        ],
+    );
     pair_automatic(&f, peer, "phone");
     assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
     assert_eq!(
@@ -141,6 +164,10 @@ async fn hub_default_phone_gets_no_ckbus_exposure_or_switch() {
     assert!(f
         .runtime
         .sharing_target(&peer.fingerprint(), "ckbus", "hub")
+        .is_err());
+    assert!(f
+        .runtime
+        .sharing_target(&peer.fingerprint(), "entorhinal", "hub-move")
         .is_err());
     let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
     let (session, _events, _, _) =
@@ -156,29 +183,186 @@ async fn hub_default_phone_gets_no_ckbus_exposure_or_switch() {
         .sharing
         .register(&f.shared.store, peer, &harness.admission)
         .unwrap();
-    assert!(harness
-        .admission
-        .final_start(
-            session.peer(),
-            CallSurfaceKind::Management,
-            "ckbus",
-            signup,
-            &harness.admission.authority_snapshot()
-        )
-        .is_none());
+    for (module, op) in [
+        ("ckbus", hub_ops[0]),
+        ("ckbus", hub_ops[1]),
+        ("entorhinal", move_status),
+    ] {
+        assert!(harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                module,
+                op,
+                &harness.admission.authority_snapshot()
+            )
+            .is_none());
+    }
     let local = sender_local_catalog(
         1,
-        vec![sender_local_module(
-            "ckbus".into(),
-            vec![],
-            vec![signup.into()],
-        )],
+        vec![
+            sender_local_module("ckbus".into(), vec![], hub_ops.map(str::to_owned).to_vec()),
+            sender_local_module("entorhinal".into(), vec![], vec![move_status.into()]),
+        ],
     );
     session.send_snapshot(&local, &mut None).await;
     assert_eq!(
         catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
         serde_json::json!([])
     );
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn hub_move_status_stays_inert_and_unadvertised_until_declared() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let signup = "ckbus.hub_leaf_issue";
+    let hub_status = "ckbus.hub_status";
+    let move_status = "hub.move_status";
+    let old_hub = entry(
+        "ckbus",
+        &[signup, hub_status],
+        Some(sharing::tests::hub_declaration(&[signup])),
+        true,
+    );
+    install(
+        &f,
+        &[old_hub, entry("entorhinal", &[move_status], None, true)],
+    );
+    pair_automatic(&f, peer, "computer");
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let admission = Arc::clone(&harness.admission);
+    let allowed = |module, op| {
+        admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                module,
+                op,
+                &admission.authority_snapshot(),
+            )
+            .is_some()
+    };
+    assert!(allowed("ckbus", signup));
+    assert!(!allowed("ckbus", hub_status));
+    assert!(!allowed("entorhinal", move_status));
+    let snapshot = harness.admission.authority_snapshot();
+    assert!(!snapshot.module_unavailable("entorhinal"));
+    assert!(!snapshot.module_unavailable("ckbus"));
+    let shares = f.runtime.devices_read().unwrap()["devices"][0]["shares"].clone();
+    assert_eq!(shares.as_array().unwrap().len(), 1);
+    assert_eq!(shares[0]["module"], "ckbus");
+    let local = sender_local_catalog(
+        1,
+        vec![
+            sender_local_module(
+                "ckbus".into(),
+                vec![],
+                vec![signup.into(), hub_status.into()],
+            ),
+            sender_local_module("entorhinal".into(), vec![], vec![move_status.into()]),
+        ],
+    );
+    let names = |catalog: serde_json::Value| {
+        catalog["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|module| module["management"]["operations"].as_array().unwrap())
+            .map(|op| op["name"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let mut last_sent = None;
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        names(catalog_frame(harness.next_peer_catalog_frame().await).1),
+        BTreeSet::from([signup.into()])
+    );
+
+    install(
+        &f,
+        &[
+            hub_entry(&[signup, hub_status]),
+            hub_move_status_entry(&[move_status]),
+        ],
+    );
+    assert!(allowed("ckbus", hub_status));
+    assert!(allowed("entorhinal", move_status));
+    session.send_snapshot(&local, &mut last_sent).await;
+    assert_eq!(
+        names(catalog_frame(harness.next_peer_catalog_frame().await).1),
+        BTreeSet::from([signup.into(), hub_status.into(), move_status.into()])
+    );
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn hub_move_status_extends_enabled_hub_snapshot_without_review() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let signup = "ckbus.hub_leaf_issue";
+    let status = "ckbus.hub_status";
+    let extra = "ckbus.hub_admin";
+    assert!(f
+        .shared
+        .store
+        .sharing_set(
+            peer,
+            "ckbus",
+            "hub",
+            Some(&BTreeSet::from([signup.into(), extra.into()]))
+        )
+        .unwrap());
+    install(&f, &[hub_entry(&[signup, status, extra])]);
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let row = &f.runtime.devices_read().unwrap()["devices"][0]["shares"][0];
+    assert_eq!(row["enabled"], true);
+    assert_eq!(row["needs_review"], false);
+    for op in [signup, status, extra] {
+        assert!(
+            harness
+                .admission
+                .final_start(
+                    session.peer(),
+                    CallSurfaceKind::Management,
+                    "ckbus",
+                    op,
+                    &harness.admission.authority_snapshot()
+                )
+                .is_some(),
+            "{op}"
+        );
+    }
     harness.cleanup();
 }
 

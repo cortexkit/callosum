@@ -70,8 +70,10 @@ import sys
 # across a rename.
 ALLOWED_MODULE_IDS = {
     "claustrum",
-    # Hub sign-up sharing vectors name the live ck-bus module.
+    # Pairing vectors show the switch for hub sign-up and status reads.
     "ckbus",
+    # Pairing vectors show the switch for reading progress when the hub moves.
+    "entorhinal",
     "insula",
     # Live locally and exercised by this repository's own wire vectors.
     "aft",
@@ -1321,6 +1323,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     },
     "test-vectors/computer-pairing-ops-v3/cases.json": {
         "sha256": "e3267835c4ab38feb4df1c141a71ffaf5180830086603934939ef981c6f5f864",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+    },
+    "test-vectors/computer-pairing-ops-v4/cases.json": {
+        "sha256": "eaa4d6cedb881e006e10c2f3a79cd56479fff4625fa35d0b26d0c64a57adb1a2",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
     },

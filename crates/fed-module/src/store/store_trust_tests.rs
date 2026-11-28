@@ -29,7 +29,10 @@ fn hub_default_pre71_trust_import_and_current_opt_out_roundtrip() {
     let hub = ("ckbus".into(), "hub".into());
     assert_eq!(
         restored.sharing_approvals(computer).unwrap()[&hub],
-        crate::sharing::Approval::Snapshot(BTreeSet::from(["ckbus.hub_leaf_issue".into()]))
+        crate::sharing::Approval::Snapshot(BTreeSet::from([
+            "ckbus.hub_leaf_issue".into(),
+            "ckbus.hub_status".into()
+        ]))
     );
     assert!(!restored
         .sharing_approvals(phone)
