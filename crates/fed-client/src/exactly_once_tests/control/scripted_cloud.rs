@@ -444,8 +444,11 @@ async fn control_tombstone_lookup_error_prevents_a_relay_open_write() {
         );
         assert_no_additional_client_frame(&mut ws).await;
         stop.cancel();
+        // Hold the socket until the client has seen the cancel: dropping it
+        // here races the client into reading a reset instead of stopping.
+        ws
     };
-    let (result, ()) = timeout(GUARD, async {
+    let (result, _ws) = timeout(GUARD, async {
         tokio::join!(client.run_once(&mut requests, None), server)
     })
     .await
