@@ -1056,7 +1056,7 @@ impl FedStore {
             + 'static,
     {
         self.store
-            .with_conn(|conn| sqlite_test_hooks::authorizer(conn, Some(observer)))
+            .with_conn_mut(|conn| conn.authorizer(Some(observer)))
     }
 }
 

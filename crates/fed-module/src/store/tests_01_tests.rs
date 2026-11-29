@@ -36,9 +36,9 @@
         let counter = Arc::clone(&prepares);
         store
             .store
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.flush_prepared_statement_cache();
-                sqlite_test_hooks::authorizer(conn, Some(move |context: AuthContext<'_>| {
+                conn.authorizer(Some(move |context: AuthContext<'_>| {
                     if predicate(context.action) {
                         counter.fetch_add(1, Ordering::SeqCst);
                     }
@@ -49,8 +49,8 @@
         operation();
         store
             .store
-            .with_conn(|conn| {
-                sqlite_test_hooks::authorizer(conn, None::<fn(AuthContext<'_>) -> Authorization>)
+            .with_conn_mut(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             })
             .unwrap();
         prepares.load(Ordering::SeqCst)
@@ -676,9 +676,9 @@
         let counter = Arc::clone(&prepares);
         store
             .store
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.flush_prepared_statement_cache();
-                sqlite_test_hooks::authorizer(conn, Some(move |context: AuthContext<'_>| {
+                conn.authorizer(Some(move |context: AuthContext<'_>| {
                     if matches!(
                         context.action,
                         AuthAction::Insert {
@@ -696,8 +696,8 @@
         store.append_audit_batch(&events).unwrap();
         store
             .store
-            .with_conn(|conn| {
-                sqlite_test_hooks::authorizer(conn, None::<fn(AuthContext<'_>) -> Authorization>)
+            .with_conn_mut(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             })
             .unwrap();
         assert_eq!(store.durable_transaction_commit_count(), before + 1);

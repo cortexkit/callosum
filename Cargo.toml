@@ -32,7 +32,7 @@ subc-client-rs = "=0.41.4"
 # dependency puts the sibling's exact version in Cargo.lock, so every commons
 # release would break `--locked` gates here until the lock is refreshed. Move
 # with `cargo update -p <crate>` when a release is wanted.
-cortexkit-store = "0.5"
+cortexkit-store = "0.5.1"
 cortexkit-store-types = "0.2"
 cortexkit-lease = "0.1.2"
 cortexkit-role-tool-provider = "=0.15.19"

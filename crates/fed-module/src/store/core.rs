@@ -426,13 +426,28 @@ fn load_reserved(store: &SqliteStore, name: &str) -> Result<u64, StoreError> {
     })
 }
 
+#[cfg(not(test))]
+fn with_write_connection<T>(
+    store: &SqliteStore,
+    run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    store.with_conn(run)
+}
+
+#[cfg(test)]
+fn with_write_connection<T>(
+    store: &SqliteStore,
+    run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    // Keep the writer locked from busy-handler installation through its reset.
+    store.with_conn_mut(|conn| super::remote_pair::with_grant_busy_probe(conn, run))
+}
+
 pub(super) fn with_write_transaction<T, F>(store: &FedStore, f: F) -> Result<T, StoreError>
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 {
-    store.store.with_conn(|conn| {
-        #[cfg(test)]
-        let _busy_probe = super::remote_pair::watch_grant_busy(conn)?;
+    with_write_connection(&store.store, |conn| {
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let value = f(&transaction)?;
@@ -527,9 +542,7 @@ pub(super) fn with_maybe_write_transaction<T, F>(store: &FedStore, f: F) -> Resu
 where
     F: FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<(T, bool)>,
 {
-    store.store.with_conn(|conn| {
-        #[cfg(test)]
-        let _busy_probe = super::remote_pair::watch_grant_busy(conn)?;
+    with_write_connection(&store.store, |conn| {
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
         let (value, commit) = f(&transaction)?;

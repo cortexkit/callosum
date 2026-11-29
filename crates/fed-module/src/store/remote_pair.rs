@@ -849,7 +849,7 @@ impl Drop for GrantBusyProbe {
 }
 
 #[cfg(test)]
-pub(super) struct BusyHandlerReset<'a>(&'a rusqlite::Connection);
+struct BusyHandlerReset<'a>(&'a rusqlite::Connection);
 
 #[cfg(test)]
 impl Drop for BusyHandlerReset<'_> {
@@ -861,20 +861,22 @@ impl Drop for BusyHandlerReset<'_> {
 }
 
 #[cfg(test)]
-pub(super) fn watch_grant_busy(
-    conn: &rusqlite::Connection,
-) -> rusqlite::Result<Option<BusyHandlerReset<'_>>> {
+pub(super) fn with_grant_busy_probe<T>(
+    conn: &mut rusqlite::Connection,
+    run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
     if !GRANT_BUSY.with(|slot| slot.borrow().is_some()) {
-        return Ok(None);
+        return run(conn);
     }
-    sqlite_test_hooks::busy_handler(conn, |tries| {
+    conn.busy_handler(Some(|tries| {
         if let Some(probe) = GRANT_BUSY.with(|slot| slot.take()) {
             let _ = probe.send(());
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
         tries < 1000
-    })?;
-    Ok(Some(BusyHandlerReset(conn)))
+    }))?;
+    let _reset = BusyHandlerReset(conn);
+    run(conn)
 }
 
 pub(crate) struct RemotePairGrant<'a> {

@@ -1959,9 +1959,6 @@ use ledger::*;
 mod migrations;
 use migrations::*;
 
-#[cfg(test)]
-mod sqlite_test_hooks;
-
 mod pairing_cli;
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony;
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony_for_machine;
@@ -2062,7 +2059,6 @@ source_files!(
         "store/audit_read_summary_tests.rs",
         "store/device_approval_tests.rs",
         "store/engram_catalog_tests_01_tests.rs",
-        "store/sqlite_test_hooks.rs",
         "store/store_cli_tests.rs",
         "store/store_device_class_tests.rs",
         "store/store_app_attest_tests.rs",

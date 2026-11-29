@@ -170,12 +170,12 @@ impl FedStore {
         let commits = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&commits);
         self.store
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 // SQLite invokes the hook only for transactions that wrote.
-                sqlite_test_hooks::commit_hook(conn, move || {
+                conn.commit_hook(Some(move || {
                     counter.fetch_add(1, Ordering::SeqCst);
                     false
-                })
+                }))
             })
             .expect("install the writer commit counter");
         commits
