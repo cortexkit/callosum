@@ -618,7 +618,8 @@ mod tests {
             rusqlite::Connection::open(self.root.0.join("store.db")).unwrap()
         }
         fn counts(&self) -> (u64, u64) {
-            self.conn().query_row("SELECT (SELECT COUNT(*) FROM deferred_calls), (SELECT COUNT(*) FROM deferred_receipts)",[],|row|Ok((row.get(0)?,row.get(1)?))).unwrap()
+            let (calls, receipts): (i64, i64) = self.conn().query_row("SELECT (SELECT COUNT(*) FROM deferred_calls), (SELECT COUNT(*) FROM deferred_receipts)",[],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+            (calls.try_into().unwrap(), receipts.try_into().unwrap())
         }
     }
     fn caller(agent: &str) -> Caller {
@@ -736,7 +737,7 @@ mod tests {
         assert_eq!(
             f.conn()
                 .query_row("SELECT count(*) FROM rdv_registry_platform", [], |r| r
-                    .get::<_, u64>(0))
+                    .get::<_, i64>(0))
                 .unwrap(),
             0
         );
@@ -986,7 +987,7 @@ mod tests {
         let fake = Fake::new(RouteAuthorizeOutcome::Authorized);
         let namespace = identity(&caller("sage")).unwrap().0;
         f.conn().execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1024)
-            INSERT INTO deferred_receipts SELECT ?1, printf('receipt-%d',x), printf('request-%d',x), zeroblob(32),0,?2 FROM n",rusqlite::params![&namespace,super::super::unix_now_ms()]).unwrap();
+            INSERT INTO deferred_receipts SELECT ?1, printf('receipt-%d',x), printf('request-%d',x), zeroblob(32),0,?2 FROM n",rusqlite::params![&namespace,i64::try_from(super::super::unix_now_ms()).unwrap()]).unwrap();
         assert_eq!(code(send(&f, params(), &fake).await), "receipts_full");
         assert_eq!(f.counts(), (0, 1024));
         f.conn()
@@ -1087,7 +1088,7 @@ mod tests {
             cancelled,
             value(access(Arc::clone(&f.store), &direct, p.clone(), true).await)
         );
-        let outbox: u64 = f
+        let outbox: i64 = f
             .conn()
             .query_row("SELECT COUNT(*) FROM deferred_outbox", [], |r| r.get(0))
             .unwrap();
@@ -1225,7 +1226,7 @@ mod tests {
             (true, b"{\"ok\":true}".as_slice(), false),
             (false, b"\xff".as_slice(), false),
         ] {
-            f.conn().execute("UPDATE deferred_calls SET state='settled', outcome_kind='response', outcome_code='ok',result_body=?1,result_size=?2,result_binary=?3",rusqlite::params![body,body.len(),binary]).unwrap();
+            f.conn().execute("UPDATE deferred_calls SET state='settled', outcome_kind='response', outcome_code='ok',result_body=?1,result_size=?2,result_binary=?3",rusqlite::params![body,i64::try_from(body.len()).unwrap(),binary]).unwrap();
             let reply =
                 value(access(Arc::clone(&f.store), &caller("sage"), p.clone(), false).await);
             assert_eq!(reply["outcome_kind"], "response");

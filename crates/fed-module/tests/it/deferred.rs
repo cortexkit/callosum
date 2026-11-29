@@ -866,7 +866,7 @@ async fn deferred_e2e_delivery_flow_and_run_never_post() {
         posts(&rig).is_empty(),
         "flow and run sources must never be posted"
     );
-    let run_rows: u64 = store_connection(&rig)
+    let run_rows: i64 = store_connection(&rig)
         .query_row(
             "SELECT count(*) FROM deferred_receipts WHERE client_request_id=?1",
             [&run_client],
