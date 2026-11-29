@@ -1660,7 +1660,7 @@ async fn assert_dropped_mutation_lifecycle(late_terminal: bool) {
 }
 
 #[tokio::test]
-async fn nonsettling_mutation_retires_transport_for_recovery() {
+async fn origin_mutation_advisory_times_out_and_leaves_row_unsettled() {
     assert_uncertain_mutation_retires_transport(true).await;
 }
 
@@ -1674,11 +1674,12 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
     let mut wire = Wire::connect_origin(&client, true, true).await;
     let session = wire.install_origin(&client).await;
     assert!(wire.catalog(1, "mutate").await);
-    let call = tokio::spawn({
+    let deadline_ms = if reply { ORIGIN_DEADLINE_MS } else { 500 };
+    let mut call = tokio::spawn({
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), 500)
+                .call_mutating(&session, "remote", framed_chunk(), deadline_ms)
                 .await
         }
     });
@@ -1694,14 +1695,27 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
         )
         .await;
     }
+    assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+    if reply {
+        tokio::time::pause();
+        assert!(
+            timeout(ABSENCE, &mut call).await.is_err(),
+            "advisory returned before the caller's deadline without a recovery answer"
+        );
+        tokio::time::advance(Duration::from_millis(deadline_ms)).await;
+        tokio::time::resume();
+    }
     let error = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
+    assert!(
+        matches!(&error, OriginCallError::OutcomeUnknown { effect: actual, .. } if *actual == effect),
+        "{error:?}"
+    );
     assert!(
         error
             .to_string()
             .contains(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
         "{error}"
     );
-    assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
     assert!(matches!(
         row_state(&client, effect.clone()).await,
         SendLogState::Unsettled
@@ -1719,6 +1733,133 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
         SendLogState::Recorded { .. }
     ));
     client.shutdown().await;
+}
+
+async fn start_mutation_with_advisory(
+    client: &Arc<Client>,
+) -> (
+    EffectRef,
+    JoinHandle<Result<(Terminal, MutationVerdict), OriginCallError>>,
+) {
+    let mut first = Wire::connect_origin(client, true, true).await;
+    let session = first.install_origin(client).await;
+    assert!(first.catalog(1, "mutate").await);
+    let pending = tokio::spawn({
+        let client = Arc::clone(client);
+        async move {
+            client
+                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        }
+    });
+    let effect = first.chunk(true).await;
+    first
+        .write_terminal(
+            &effect,
+            &Terminal {
+                kind: CallFrameKind::Error,
+                binary: false,
+                body: br#"{"code":"fed_deadline","message":"peer deadline elapsed"}"#.to_vec(),
+            },
+        )
+        .await;
+    assert!(matches!(first.next_event().await, SessionEvent::Closed(_)));
+    (effect, pending)
+}
+
+#[tokio::test]
+async fn origin_mutation_advisory_returns_recorded_result() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (effect, pending) = start_mutation_with_advisory(&client).await;
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let installed = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    let result = timeout(GUARD, pending).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        result,
+        (
+            Terminal {
+                kind: CallFrameKind::Response,
+                binary: true,
+                body: vec![0xff, 0x00],
+            },
+            MutationVerdict::Ran,
+        )
+    );
+    assert!(timeout(GUARD, installed).await.unwrap().unwrap().is_ok());
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::Recorded { .. }
+    ));
+}
+
+#[tokio::test]
+async fn origin_mutation_advisory_returns_proven_not_sent() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (effect, pending) = start_mutation_with_advisory(&client).await;
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let installed = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::NotFound, true)
+        .await;
+    let result = timeout(GUARD, pending).await.unwrap().unwrap();
+    assert!(
+        matches!(result, Err(OriginCallError::NotSent)),
+        "{result:?}"
+    );
+    assert!(timeout(GUARD, installed).await.unwrap().unwrap().is_ok());
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::NotSent
+    ));
+}
+
+#[tokio::test]
+async fn origin_mutation_advisory_releases_lane_for_next_write() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (effect, mut pending) = start_mutation_with_advisory(&client).await;
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let installed = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    assert!(
+        timeout(ABSENCE, &mut pending).await.is_err(),
+        "advisory returned while successor recovery was still pending"
+    );
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    let session = timeout(GUARD, installed).await.unwrap().unwrap().unwrap();
+    *successor.origin_route.lock().unwrap() = Some(session.clone());
+    assert!(successor.catalog(2, "mutate").await);
+    let later = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .await
+        }
+    });
+    let next = successor.chunk(true).await;
+    assert_eq!(
+        next.seq,
+        effect.seq + 1,
+        "the first call must not be resent"
+    );
+    let terminal = Terminal {
+        kind: CallFrameKind::Response,
+        binary: true,
+        body: vec![0x01],
+    };
+    successor.write_terminal(&next, &terminal).await;
+    assert_eq!(
+        timeout(GUARD, later).await.unwrap().unwrap().unwrap(),
+        terminal
+    );
+    assert!(timeout(GUARD, pending).await.unwrap().unwrap().is_ok());
 }
 
 #[tokio::test]

@@ -906,9 +906,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
         Ok(reply.terminal)
     }
 
-    /// Log, send once, and settle a catalog-mutating request. A reply lost with
-    /// its transport may be recovered on a successor, without resending the
-    /// request. The terminal is returned only after its durable settlement.
+    /// Log, send once, and settle a catalog-mutating request. If the answer is
+    /// lost or the peer reports an interruption instead of a final result,
+    /// wait for recovery on a successor connection until the call deadline,
+    /// without resending the request. Recovery returns the recorded terminal,
+    /// [`OriginCallError::NotSent`] if it proves the call did not run, or
+    /// [`OriginCallError::OutcomeUnknown`] if it cannot establish the outcome.
+    /// The terminal is returned only after its durable settlement.
     /// Use [`Self::call_mutating_with_verdict`] to also get the dispatch verdict.
     pub async fn call_mutating(
         &self,
@@ -923,10 +927,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     /// Like [`Self::call_mutating`], but also returns the dispatch verdict from
-    /// durable settlement. A recorded recovery result is [`MutationVerdict::Ran`].
+    /// durable settlement. If the answer is lost, a terminal recovered by the
+    /// call deadline is returned with [`MutationVerdict::Ran`]. Without a terminal,
+    /// recovery returns [`OriginCallError::NotSent`] only if it proves the call
+    /// did not run, and [`OriginCallError::OutcomeUnknown`] otherwise.
     /// [`MutationVerdict::DidNotRun`] permits retrying the same change;
-    /// [`MutationVerdict::Unknown`] never does. Errors are unchanged, including
-    /// [`OriginCallError::NotSent`] when non-dispatch is proved without a terminal.
+    /// [`MutationVerdict::Unknown`] never does.
     pub async fn call_mutating_with_verdict(
         &self,
         session: &OriginSession,
@@ -1182,31 +1188,45 @@ impl<S: ClientStore> QueuedMutation<S> {
                 } else {
                     None
                 };
-                if let Some((code, message)) = advisory {
-                    // Revoke this exact transport before releasing the lane.
-                    // Its successor can recover the durable unsettled row.
-                    session.close();
-                    return Err(unknown_mutation(effect, format!("{code}: {message}")));
+                if advisory.is_none() {
+                    if reply.terminal.binary && reply.terminal.kind == CallFrameKind::Error {
+                        tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq,
+                            "binary error terminal cannot prove the mutation outcome");
+                    }
+                    return mutation
+                        .settle_live(reply.terminal, reply.body_omitted)
+                        .await
+                        .map_err(|error| {
+                            session.close();
+                            unknown_mutation(effect, error.to_string())
+                        });
                 }
-                if reply.terminal.binary && reply.terminal.kind == CallFrameKind::Error {
-                    tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq,
-                        "binary error terminal cannot prove the mutation outcome");
-                }
-                return mutation
-                    .settle_live(reply.terminal, reply.body_omitted)
-                    .await
-                    .map_err(|error| {
-                        session.close();
-                        unknown_mutation(effect, error.to_string())
-                    });
+                // Revoke this exact transport before releasing the lane.
+                session.close();
             }
-            Err(OriginCallError::SessionClosed) => drop(mutation),
+            Err(OriginCallError::SessionClosed) => {}
             Err(error) => {
-                if !matches!(error, OriginCallError::Deadline) || !session.is_rotating() {
+                let timed_out = matches!(error, OriginCallError::Deadline);
+                if !timed_out || !session.is_rotating() {
                     session.close();
                 }
-                return Err(unknown_mutation(effect, error.to_string()));
+                if timed_out
+                    || matches!(
+                        error,
+                        OriginCallError::Coordinator(CoordinatorError::Stopped)
+                    )
+                {
+                    return Err(unknown_mutation(effect, error.to_string()));
+                }
             }
+        }
+        // Recovery needs this same lane to read and settle the durable row.
+        drop(mutation);
+        if Instant::now() >= deadline {
+            return Err(unknown_mutation(
+                effect,
+                OriginCallError::Deadline.to_string(),
+            ));
         }
         // The next connection takes over this call and answers only once it has
         // asked the peer for the call's recorded outcome and saved it. A closed
