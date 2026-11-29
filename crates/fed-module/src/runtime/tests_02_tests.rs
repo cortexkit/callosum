@@ -2040,15 +2040,7 @@ async fn deferred_audit_binary_wire_reply_survives_restart() {
         let row = reopened.deferred_status("request", None).unwrap().unwrap();
         assert_eq!(row.state, "settled");
         assert!(row.result_binary, "mutating={mutating}");
-        let status = deferred_tools::status_reply(Some(row), "request", false);
-        assert_eq!(
-            status["result_base64"],
-            json!(base64::Engine::encode(
-                &base64::engine::general_purpose::STANDARD,
-                &body
-            ))
-        );
-        assert!(status.get("result").is_none());
+        assert_eq!(row.result_body.as_deref(), Some(body.as_slice()));
         let notice = deferred_delivery::post_body(
             &reopened
                 .deferred_delivery_next(unix_now_ms())
@@ -2060,7 +2052,10 @@ async fn deferred_audit_binary_wire_reply_survives_restart() {
         let notice: serde_json::Value = serde_json::from_slice(&notice).unwrap();
         assert_eq!(
             deferred_delivery::notice_call(&notice["params"]["notice"])["result_base64"],
-            status["result_base64"]
+            json!(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                &body
+            ))
         );
         assert!(deferred_delivery::notice_call(&notice["params"]["notice"])
             .get("result")

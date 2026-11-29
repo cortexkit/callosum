@@ -3,22 +3,35 @@
 
 use super::*;
 use crate::store::{DeferredAttempt, DeferredQueued};
-use subc_protocol::scope::{RouteAuthorizeOutcome, RouteAuthorizeResponse};
+use serde::{Deserialize, Serialize};
+use subc_protocol::{
+    scope::{
+        RouteAuthorizeExpected, RouteAuthorizeOutcome, RouteAuthorizeResponse, RouteAuthorizeScope,
+    },
+    Principal,
+};
+
+/// Source identity and expected claim inputs persisted with an admitted request,
+/// so an attempt can reauthorize the original source without a live caller.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Source {
+    pub principal: Principal,
+    pub scope: RouteAuthorizeScope,
+    pub expected: RouteAuthorizeExpected,
+    pub claim: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<serde_json::Value>,
+    pub target: String,
+}
 
 #[async_trait::async_trait]
 pub(crate) trait Authorizer: Send + Sync {
-    async fn authorize(
-        &self,
-        source: &deferred_tools::Source,
-    ) -> Result<RouteAuthorizeResponse, String>;
+    async fn authorize(&self, source: &Source) -> Result<RouteAuthorizeResponse, String>;
 }
 
 #[async_trait::async_trait]
 impl Authorizer for ModuleHandle {
-    async fn authorize(
-        &self,
-        source: &deferred_tools::Source,
-    ) -> Result<RouteAuthorizeResponse, String> {
+    async fn authorize(&self, source: &Source) -> Result<RouteAuthorizeResponse, String> {
         self.route_authorize(
             source.principal.clone(),
             source.scope.clone(),
@@ -40,7 +53,7 @@ pub(crate) enum SourceAnswer {
 
 pub(crate) async fn source_check(
     authorizer: &dyn Authorizer,
-    source: &deferred_tools::Source,
+    source: &Source,
     bound: Duration,
 ) -> SourceAnswer {
     match tokio::time::timeout(bound, authorizer.authorize(source)).await {
@@ -65,7 +78,7 @@ pub(crate) async fn source_check(
 
 pub(crate) struct Dispatch {
     pub row: DeferredQueued,
-    pub source: deferred_tools::Source,
+    pub source: Source,
     pub version: Option<String>,
     pub authorizer: Arc<dyn Authorizer>,
     pub operation: Option<(bool, bool)>,
@@ -420,8 +433,7 @@ impl Activation {
             {
                 continue;
             }
-            let source: deferred_tools::Source = match serde_json::from_str(&row.admission_context)
-            {
+            let source: Source = match serde_json::from_str(&row.admission_context) {
                 Ok(source) => source,
                 Err(error) => {
                     end_unusable_source(
@@ -741,26 +753,19 @@ impl RendezvousRuntime {
         let shutdown = self.shared.shutdown.clone();
         tokio::spawn(activation.run(store, Arc::new(handle), shutdown))
     }
-
-    pub fn wake_deferred_activation(&self) {
-        self.shared.dispatch.deferred_activation.wake.notify_one();
-    }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
     use serde_json::json;
-    use subc_protocol::{
-        scope::{RouteAuthorizeExpected, RouteAuthorizeScope, ScopeAttributes, ScopeKind},
-        Principal,
-    };
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind};
 
-    pub(crate) fn source(target: String) -> deferred_tools::Source {
+    pub(crate) fn source(target: String) -> Source {
         let mut attributes = ScopeAttributes::default();
         attributes.agent_id = Some("sage".into());
         attributes.delegates = true;
-        deferred_tools::Source {
+        Source {
             principal: Principal::Reserved {
                 module_id: "prefrontal".into(),
             },
@@ -790,10 +795,7 @@ pub(super) mod tests {
 
     #[async_trait::async_trait]
     impl Authorizer for Fake {
-        async fn authorize(
-            &self,
-            source: &deferred_tools::Source,
-        ) -> Result<RouteAuthorizeResponse, String> {
+        async fn authorize(&self, source: &Source) -> Result<RouteAuthorizeResponse, String> {
             assert_eq!(source.expected.agent_id.as_deref(), Some("sage"));
             assert_eq!(source.scope.scope_ref, "head");
             assert_eq!(source.scope.epoch, 7);

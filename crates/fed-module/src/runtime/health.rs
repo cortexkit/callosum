@@ -1125,8 +1125,6 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .map(|limits| limits.inbound_drop_totals());
-        let (filtered_catalog_requests, last_filtered_catalog_request_unix_ms) =
-            super::deferred_catalog::filtered_catalog_metrics();
         // `ledgered_in_flight` is the Busy gauge the manifest declares. The
         // daemon reads each declared gauge as an unsigned integer at the top
         // level of this object and waits for it to read 0 before it ends a
@@ -1150,8 +1148,6 @@ impl HealthState {
             "inbound_handshakes_dropped_source_half_open": inbound_drops.map_or(0, |drops| drops.source_half_open),
             "inbound_handshakes_dropped_global_half_open": inbound_drops.map_or(0, |drops| drops.global_half_open),
             "inbound_handshakes_last_drop_unix_ms": inbound_drops.and_then(|drops| (drops.last_drop_unix_ms != 0).then_some(drops.last_drop_unix_ms)),
-            "filtered_catalog_requests": filtered_catalog_requests,
-            "last_filtered_catalog_request_unix_ms": (last_filtered_catalog_request_unix_ms != 0).then_some(last_filtered_catalog_request_unix_ms),
             "identity": self.identity_alerts_snapshot(),
         })
     }

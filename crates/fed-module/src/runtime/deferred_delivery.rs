@@ -1,7 +1,7 @@
 //! Durable, quiet result delivery. Core, not callosum, decides whether a stored
 //! source scope is live or has an owning head that can receive a worker's result.
 
-use super::{deferred_tools::Source, RendezvousRuntime};
+use super::{deferred_activation::Source, RendezvousRuntime};
 use crate::{
     blocking::run_blocking,
     store::{DeferredDelivery, FedStore, DEFERRED_DELIVERY_TTL_MS},
@@ -74,7 +74,6 @@ pub(super) fn post_body(row: &DeferredDelivery) -> Result<Option<Vec<u8>>, serde
         fields.remove("result");
         fields.remove("result_base64");
         fields.insert("result_size".into(), json!(status.result_size));
-        fields.insert("status_tool".into(), json!(crate::CALL_STATUS_TOOL));
         built = notice(&call)?;
     }
     if serde_json::to_vec(&built)?.len() > MAX_NOTICE_BYTES {
@@ -670,11 +669,26 @@ mod tests {
         let f = Fixture::new();
         f.seed("head", ScopeKind::Head, ScopeAttributes::default());
         let mut row = f.row(NOW).unwrap();
-        for (body, binary, size) in [
-            (Some(br#"{"text":"private"}"#.to_vec()), false, None),
-            (Some(vec![0, 255, 1]), true, None),
-            (Some(vec![0; 12_288]), true, Some(12_288)),
-            (None, false, Some(1_048_577)),
+        for (body, binary, size, expected) in [
+            (
+                Some(br#"{"text":"private"}"#.to_vec()),
+                false,
+                None,
+                r#""result":{"text":"private"}"#,
+            ),
+            (
+                Some(vec![0, 255, 1]),
+                true,
+                None,
+                r#""result_base64":"AP8B""#,
+            ),
+            (
+                Some(vec![0; 12_288]),
+                true,
+                Some(12_288),
+                r#""result_size":12288"#,
+            ),
+            (None, false, Some(1_048_577), r#""result_size":1048577"#),
         ] {
             row.status.result_body = body;
             row.status.result_binary = binary;
@@ -684,6 +698,14 @@ mod tests {
                 serde_json::from_value(post["params"].clone()).expect("core decodes the post");
             cortexkit_role_agent_inbox::post::check_notice_len(&request.notice)
                 .expect("notice within core's limit");
+            let expected_text = format!(
+                concat!(
+                    "“Study computer”: messages.send finished with response (ok).\n",
+                    r#"{{"client_request_id":"client-1","machine_fingerprint":"peer","machine_name":"Study computer","module":"messages","name":"send","outcome_code":"ok","outcome_kind":"response","request_id":"request-1",{}}}"#,
+                ),
+                expected,
+            );
+            assert_eq!(post["params"]["notice"]["content"]["text"], expected_text);
         }
     }
 
@@ -719,7 +741,7 @@ mod tests {
         assert!(call.get("result").is_none());
         assert!(call.get("result_base64").is_none());
         assert_eq!(call["result_size"], result_size);
-        assert_eq!(call["status_tool"], "federation_call_status");
+        assert!(call.get("status_tool").is_none());
         assert!(serde_json::to_vec(&over).unwrap().len() <= 16_384);
     }
 

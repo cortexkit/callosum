@@ -383,7 +383,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 "scope-on-behalf-of/v1".into(), "flow-scopes/v1".into(),
                 "flow-identity-scopes/v1".into(), "agent-run-scopes/v1".into(),
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
-                "route-authorize/v1".into(), cortexkit_role_tool_provider::PROVIDES.into()],
+                "route-authorize/v1".into()],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
         }))
@@ -590,7 +590,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             observability: vec![],
             identity_scope: vec![],
             concurrency: Concurrency::ModuleManaged,
-    }, fed_module::runtime::deferred_tools::provider_role()])
+    }])
     // `consumes` is descriptive: the daemon reads it nowhere. It names
     // claustrum because callosum reads this machine's public key record from
     // claustrum's management surface. That dependency is deliberately not a
@@ -752,7 +752,6 @@ async fn run_module(
         push_device_reader: std::sync::Mutex::new(None),
         account_source: std::sync::Mutex::new(None),
         push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
-        deferred_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
         candidate_updates: std::sync::OnceLock::new(),
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
@@ -1456,9 +1455,6 @@ struct FedModuleHandlerState {
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     account_source: std::sync::Mutex<Option<Arc<fed_module::secret_source::SecretSource>>>,
     push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
-    deferred_callers: std::sync::Mutex<
-        std::collections::HashMap<(u16, u32), fed_module::runtime::deferred_tools::Caller>,
-    >,
     candidate_updates:
         std::sync::OnceLock<tokio::sync::watch::Receiver<fed_module::rdv_control::CandidateSet>>,
     device_keypair: std::sync::Mutex<Option<Arc<DeviceKeypair>>>,
@@ -1520,18 +1516,6 @@ fn log_local_management_call(
     let outcome = local_outcome_label(outcome);
     tracing::debug!(target: "callosum",
         "local {operation} caller {caller} {outcome} in {elapsed_ms}ms");
-}
-
-fn local_tool_operation(body: &[u8]) -> String {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "unknown".into())
 }
 
 #[async_trait::async_trait]
@@ -1611,7 +1595,7 @@ impl ModuleHandler for FedModuleHandler {
             // what the caller tried to reach.
             let operation = LocalManagementRequest::decode(&body)
                 .map(|request| request.method)
-                .unwrap_or_else(|_| local_tool_operation(&body));
+                .unwrap_or_else(|_| "unknown".into());
             finish!(
                 operation,
                 HandlerOutcome::Error {
@@ -1620,33 +1604,6 @@ impl ModuleHandler for FedModuleHandler {
                 }
             );
         };
-        let source = match self.state.deferred_callers.lock() {
-            Ok(callers) => callers.get(&(route.channel, route.epoch)).cloned(),
-            Err(_) => finish!(
-                local_tool_operation(&body),
-                HandlerOutcome::Error {
-                    code: "not_authorized".into(),
-                    message: "caller context unavailable".into()
-                }
-            ),
-        };
-        if let Some(source) = source {
-            let runtime = self
-                .state
-                .peer_keys
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let outcome = fed_module::runtime::deferred_tools::handle(
-                store,
-                runtime.as_deref(),
-                &source,
-                &body,
-                &ctx.module_handle(),
-            )
-            .await;
-            finish!(local_tool_operation(&body), outcome);
-        }
         let request = match LocalManagementRequest::decode(&body) {
             Ok(request) => request,
             Err(message) => {
@@ -2128,26 +2085,6 @@ impl ModuleHandler for FedModuleHandler {
         &self,
         req: &subc_client_rs::RouteBindRequest,
     ) -> subc_client_rs::BindDecision {
-        match self.state.deferred_callers.lock() {
-            Ok(mut callers) => {
-                callers.remove(&(req.handle.channel, req.handle.epoch));
-                if matches!(req.target, subc_protocol::RouteTarget::ToolProvider { .. }) {
-                    callers.insert(
-                        (req.handle.channel, req.handle.epoch),
-                        fed_module::runtime::deferred_tools::Caller {
-                            principal: req.principal.clone(),
-                            scope: req.scope.clone(),
-                        },
-                    );
-                }
-            }
-            Err(_) => {
-                return subc_client_rs::BindDecision::reject(
-                    "not_authorized",
-                    "caller context unavailable",
-                )
-            }
-        }
         self.state
             .push_callers
             .lock()
@@ -2164,9 +2101,6 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
-        if let Ok(mut callers) = self.state.deferred_callers.lock() {
-            callers.remove(&(handle.channel, handle.epoch));
-        }
         self.state
             .push_callers
             .lock()
@@ -3125,6 +3059,23 @@ mod tests {
     }
 
     #[test]
+    fn local_manifest_does_not_serve_retired_waiting_call_tools() {
+        let manifest = local_manifest("callosum");
+        let wire = serde_json::to_string(&manifest).unwrap();
+        for retired in [
+            "federation_call_when_online",
+            "federation_call_status",
+            "federation_call_cancel",
+        ] {
+            assert!(!wire.contains(retired), "manifest still serves {retired}");
+        }
+        assert!(!manifest
+            .provides
+            .iter()
+            .any(|role| matches!(role, ProviderRole::ToolProvider { .. })));
+    }
+
+    #[test]
     fn local_manifest_declares_bind_no_project() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         assert_eq!(
@@ -3136,32 +3087,11 @@ mod tests {
                 "flow-identity-scopes/v1",
                 "agent-run-scopes/v1",
                 "scope-workdir/v1",
-                "route-authorize/v1",
-                "tool-provider/v1"
+                "route-authorize/v1"
             ])
         );
         assert_eq!(wire["capabilities"]["requires"], json!([]));
         assert_eq!(wire["capabilities"]["must_never_reach"], json!([]));
-        let tools = wire["provides"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|role| role.get("tools").is_some())
-            .unwrap();
-        let names: Vec<_> = tools["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                fed_module::CALL_WHEN_ONLINE_TOOL,
-                fed_module::CALL_STATUS_TOOL,
-                fed_module::CALL_CANCEL_TOOL
-            ]
-        );
     }
 
     /// The local manifest declares exactly one self-signal, `Busy`, anchored
@@ -3476,7 +3406,6 @@ mod tests {
             push_device_reader: std::sync::Mutex::new(None),
             account_source: std::sync::Mutex::new(None),
             push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
-            deferred_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
             candidate_updates: std::sync::OnceLock::new(),
             device_keypair: std::sync::Mutex::new(None),
             peer_keys: std::sync::Mutex::new(None),
@@ -3646,7 +3575,7 @@ mod tests {
 
         // The process-wide capture also sees other tests' operations.
         log_local_management_call(
-            fed_module::CALL_STATUS_TOOL,
+            "unrelated.test_operation",
             Some(&subc_protocol::Principal::Direct),
             &HandlerOutcome::Response(Vec::new()),
             0,
@@ -3714,7 +3643,6 @@ mod tests {
                 push_device_reader: std::sync::Mutex::new(None),
                 account_source: std::sync::Mutex::new(None),
                 push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
-                deferred_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
                 candidate_updates: std::sync::OnceLock::new(),
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),

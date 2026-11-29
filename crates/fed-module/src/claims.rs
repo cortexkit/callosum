@@ -257,6 +257,7 @@ impl Claim {
         serde_json::to_value(&self.remote).expect("claim identity serializes")
     }
 
+    #[cfg(test)]
     pub(crate) fn legacy_identity(&self) -> Value {
         let mut value = self.canonical_value();
         strip_call_origin_members(&mut value);

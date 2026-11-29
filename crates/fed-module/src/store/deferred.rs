@@ -2572,7 +2572,7 @@ mod tests {
         impl Authorizer for NoAuthorization {
             async fn authorize(
                 &self,
-                _: &crate::runtime::deferred_tools::Source,
+                _: &crate::runtime::deferred_activation::Source,
             ) -> Result<subc_protocol::scope::RouteAuthorizeResponse, String> {
                 panic!("no endpoint was registered for authorization")
             }

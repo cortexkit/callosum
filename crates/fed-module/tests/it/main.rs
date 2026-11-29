@@ -47,7 +47,6 @@ mod sqlite_memstatus;
 mod std_lock_interop;
 mod test_includes;
 mod test_support_guards;
-mod tool_provider_conformance;
 mod two_daemon_e2e;
 mod vault_transport_guards;
 mod wan_acceptance;

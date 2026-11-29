@@ -17,8 +17,10 @@ use fed_core::{
     frame::{EffectRef, FedHeader},
     session::{call_frame_header, HelloParams},
 };
+use fed_module::store::{DeferredAdmission, DeferredAdmitOutcome, DeferredStatus, FedStore};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use subc_client_rs::{
     BindDecision, CallError, ConsumerOptions, HandlerOutcome, ModuleHandler, RequestCtx,
     RouteBindRequest, SubcConsumer,
@@ -26,9 +28,9 @@ use subc_client_rs::{
 use subc_protocol::{
     manifest::{CapabilityDeclarations, ModuleManifest},
     scope::{
-        FederatedAttributes, FederatedPeerClass, ScopeAttributes, ScopeCarrier, ScopeKind,
-        ScopeRecord, ScopeRecordOutcome, ScopeRecordResult, ScopeSelector,
-        SCOPE_FEDERATED_CAPABILITY,
+        FederatedAttributes, FederatedPeerClass, RemoteClaim, RouteAuthorizeExpected,
+        RouteAuthorizeScope, ScopeAttributes, ScopeCarrier, ScopeKind, ScopeRecord,
+        ScopeRecordOutcome, ScopeRecordResult, ScopeSelector, SCOPE_FEDERATED_CAPABILITY,
     },
     BindIdentity, Principal, RouteTarget,
 };
@@ -243,8 +245,8 @@ fn deferred_rig_catalog_readiness_requires_stored_peer_and_operation() {
     };
     let mut target = ListeningPeer::catalog_entry(REMOTE, true, false);
     target["tools"][0]["deferrable"] = json!(true);
-    // A live re-export alone is insufficient: submit reads this peer's durable
-    // catalog, which may still be absent when module registration is visible.
+    // The catalog may not have been persisted when module registration becomes
+    // visible. The reconnect scenarios need the durable copy before going away.
     assert!(!stored_deferred_target_ready(&store, "peer"));
     publish("other-peer", target.clone());
     assert!(!stored_deferred_target_ready(&store, "peer"));
@@ -281,6 +283,7 @@ fn source(reference: &str, kind: ScopeKind, target: &str) -> ScopeRecord {
 
 struct Rig {
     daemon: DaemonRig,
+    store: FedStore,
     peer: ListeningPeer,
     consumer: Arc<SubcConsumer>,
     target: String,
@@ -355,9 +358,9 @@ impl Rig {
         // than changing it while the initial catalog is being accepted.
         let root = common::unique_temp_dir("deferred-e2e");
         let key = fed_core::identity::PublicKey::from_hex(&keys.peer_pub).unwrap();
-        let store = seed_computer_roster(&root, key);
+        let store_path = seed_computer_roster(&root, key);
         let daemon = common::start_daemon_in(&common::ckdev_subc(), root, None, config, WAIT).await;
-        let reference = super::federated_scopes::scope_ref_for(key, &store);
+        let reference = super::federated_scopes::scope_ref_for(key, &store_path);
         let (observer, observer_task) =
             super::federated_scopes::observer_at(&daemon.connection_file).await;
         super::federated_scopes::wait_scope(&observer, &reference, |scope| {
@@ -369,6 +372,15 @@ impl Rig {
             .await;
         let target = format!("fed:{}:{REMOTE}", keys.peer_fp);
         let rig = Self {
+            store: FedStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: store_path.to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
             consumer: Arc::new(
                 SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
                     .await
@@ -381,8 +393,7 @@ impl Rig {
             keys,
         };
         wait_module(&rig.daemon, &rig.target, None).await;
-        // Re-export registration can precede the durable catalog used by submit.
-        // Observe both before a test submits or disconnects the initial session.
+        // Re-export registration can precede persistence of the away catalog.
         wait_deferred_catalog(&rig).await;
         wait_module(&rig.daemon, CORE, None).await;
         wait_module(&rig.daemon, CALLER, None).await;
@@ -390,52 +401,92 @@ impl Rig {
         rig
     }
 
-    async fn submit_result(&self, record: &ScopeRecord, client: &str) -> Result<Value, CallError> {
-        tool_result(&self.consumer, CALLER, "stamp", json!({"action":"call", "module":"callosum",
-            "scope":selector(CORE, record), "body":{"name":"federation_call_when_online", "arguments":{
-                "machine_fingerprint":self.keys.peer_fp, "surface":"tool", "module":REMOTE,
-                "name":"write", "arguments":{"message":"once"}, "expires_in":3600, "client_request_id":client,
-            }}})).await
+    // Seed the same durable queue the daemon uses. Reconnecting the peer wakes
+    // activation, which still has to authorize the stored source over subc.
+    fn seed(&self, record: &ScopeRecord, kind: ScopeKind, claim: RemoteClaim) -> (String, String) {
+        let client_request_id = client_id();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let peer = fed_core::identity::PublicKey::from_hex(&self.keys.peer_pub).unwrap();
+        let pairing_id = format!(
+            "{}:{}",
+            self.store.incarnation(),
+            self.store.roster_ceremony_counter(peer).unwrap().unwrap(),
+        );
+        let admission = DeferredAdmission {
+            request_id: request_id.clone(),
+            client_request_id,
+            namespace: "deferred-e2e".into(),
+            admission_context: json!({
+                "principal":reserved(CALLER),
+                "scope":RouteAuthorizeScope::new(reserved(CORE), &record.scope_ref, record.scope_epoch),
+                "expected":RouteAuthorizeExpected::new(kind, &record.attributes),
+                "claim":claim,
+                "target":self.target,
+            }),
+            target_fingerprint: self.keys.peer_fp.clone(),
+            machine_name: "scripted".into(),
+            pairing_id,
+            surface: "tool".into(),
+            module: REMOTE.into(),
+            name: "write".into(),
+            mutating: true,
+            request_body: br#"{"name":"write","arguments":{"message":"once"}}"#.to_vec(),
+            deadline_ms: (client_request_id.as_u128() >> 80) as u64 + 3_600_000,
+            digest: [1; 32],
+        };
+        assert!(matches!(
+            self.store.deferred_admit(&admission).unwrap(),
+            DeferredAdmitOutcome::Admitted(ref receipt) if receipt.state == "queued"
+        ));
+        (request_id, client_request_id.to_string())
     }
 
-    async fn submit(&self, record: &ScopeRecord) -> (String, String) {
-        let client = client_id();
-        let reply = self
-            .submit_result(record, &client)
-            .await
-            .expect("submit must admit");
-        assert_eq!(reply["state"], "queued");
-        (reply["request_id"].as_str().unwrap().into(), client)
+    fn disconnect(&self) -> (Arc<tokio::sync::Semaphore>, u64) {
+        let reconnect = self.peer.hold_successor_hello();
+        let previous = self.peer.only_open_session();
+        self.peer.drop_stream(previous);
+        (reconnect, previous)
     }
 
-    async fn status(&self, request: &str) -> Value {
-        tool_result(
-            &self.consumer,
-            "callosum",
-            "federation_call_status",
-            json!({"request_id":request}),
-        )
-        .await
-        .unwrap()
-    }
-
-    async fn terminal(&self, request: &str, state: &str) -> Value {
+    async fn wait_away(&self) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let status = self.status(request).await;
-            if status["state"] == state {
+            let away: bool = store_connection(self)
+                .query_row(
+                    "SELECT away_since_ms IS NOT NULL FROM peer_catalogs WHERE peer_pubkey_hex=?1",
+                    [&self.keys.peer_pub],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if away {
+                return;
+            }
+            assert!(Instant::now() < deadline, "peer did not become away");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn status(&self, request: &str) -> DeferredStatus {
+        self.store.deferred_status(request, None).unwrap().unwrap()
+    }
+
+    async fn terminal(&self, request: &str, state: &str) -> DeferredStatus {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let status = self.status(request);
+            if status.state == state {
                 return status;
             }
             assert!(
                 Instant::now() < deadline,
-                "request never reached {state}: {status}"
+                "request never reached {state}: {status:?}"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 }
 
-fn client_id() -> String {
+fn client_id() -> uuid::Uuid {
     let mut bytes = *uuid::Uuid::new_v4().as_bytes();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -443,7 +494,7 @@ fn client_id() -> String {
         .as_millis() as u64;
     bytes[..6].copy_from_slice(&now.to_be_bytes()[2..]);
     bytes[6] = (bytes[6] & 0x0f) | 0x70;
-    uuid::Uuid::from_bytes(bytes).to_string()
+    uuid::Uuid::from_bytes(bytes)
 }
 
 struct BindProbe(Arc<std::sync::atomic::AtomicUsize>);
@@ -580,26 +631,10 @@ async fn deferred_e2e_carrier_removed() {
     let rig = Rig::start().await;
     let record = source("carrier-source", ScopeKind::Head, &rig.target);
     sync(&rig.consumer, CORE, 1, vec![record.clone()]).await;
-    let reconnect = rig.peer.hold_successor_hello();
-    let previous = rig.peer.only_open_session();
-    rig.peer.drop_stream(previous);
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let away: bool = store_connection(&rig)
-            .query_row(
-                "SELECT away_since_ms IS NOT NULL FROM peer_catalogs WHERE peer_pubkey_hex=?1",
-                [&rig.keys.peer_pub],
-                |row| row.get(0),
-            )
-            .unwrap();
-        if away {
-            break;
-        }
-        assert!(Instant::now() < deadline, "peer did not become away");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (request, _) = rig.submit(&record).await;
-    assert_eq!(rig.status(&request).await["state"], "queued");
+    let (reconnect, previous) = rig.disconnect();
+    rig.wait_away().await;
+    let (request, _) = rig.seed(&record, ScopeKind::Head, RemoteClaim::agent("sage"));
+    assert_eq!(rig.status(&request).state, "queued");
     let mut revoked = record;
     revoked.carriers.clear();
     sync(&rig.consumer, CORE, 2, vec![revoked]).await;
@@ -624,8 +659,8 @@ async fn deferred_e2e_carrier_removed() {
     assert_eq!(rig.peer.only_open_session(), reconnected);
     let status = rig.terminal(&request, "source_gone").await;
     // The state and code explain why it ended; the kind says no attempt ran.
-    assert_eq!(status["outcome_kind"], "never_ran");
-    assert_eq!(status["outcome_code"], "source_gone");
+    assert_eq!(status.outcome_kind.as_deref(), Some("never_ran"));
+    assert_eq!(status.outcome_code.as_deref(), Some("source_gone"));
     assert!(
         calls(&rig.peer.log()).is_empty(),
         "revoked source reached the peer"
@@ -717,7 +752,7 @@ fn assert_post(
     record: &ScopeRecord,
     request: &str,
     client: &str,
-    status: &Value,
+    status: &DeferredStatus,
     result: &Value,
 ) {
     assert_eq!(post["method"], "inbox.post");
@@ -748,7 +783,7 @@ fn assert_post(
             "request_id":request, "client_request_id":client,
             "machine_fingerprint":rig.keys.peer_fp, "machine_name":"scripted",
             "module":REMOTE, "name":"write", "outcome_kind":"recorded",
-            "outcome_code":status["outcome_code"], "result":result,
+            "outcome_code":status.outcome_code, "result":result,
         })
     );
     assert!(serde_json::to_vec(notice).unwrap().len() <= 16_384);
@@ -768,8 +803,16 @@ async fn deferred_e2e_delivery_ended_worker_posts_to_recorded_scope() {
         head.scope_epoch,
     ));
     sync(&rig.consumer, CORE, 1, vec![head.clone(), worker.clone()]).await;
+    let (reconnect, _) = rig.disconnect();
+    rig.wait_away().await;
     rig.peer.script_call(ServeAction::Silence);
-    let (request, client) = rig.submit(&worker).await;
+    let worker_digest = hex::encode(Sha256::digest(format!("{CORE}\0{}", worker.scope_ref)));
+    let (request, client) = rig.seed(
+        &worker,
+        ScopeKind::Worker,
+        RemoteClaim::worker(CORE, worker_digest, Some("sage".into())),
+    );
+    reconnect.add_permits(1);
     let (session, effect) = wire_call(&rig, 1).await;
 
     // End the source only after dispatch. The in-flight attempt may have run,
@@ -777,7 +820,7 @@ async fn deferred_e2e_delivery_ended_worker_posts_to_recorded_scope() {
     sync(&rig.consumer, CORE, 2, vec![head]).await;
     let result = finish(&rig, session, &effect);
     let status = rig.terminal(&request, "settled").await;
-    assert_eq!(status["result"], result);
+    assert_result(&status, &result);
     delivery_drained(&rig, &request).await;
     let delivered = posts(&rig);
     assert_eq!(
@@ -803,12 +846,16 @@ async fn deferred_e2e_delivery_scope_ended_keeps_result_readable() {
     let rig = Rig::start().await;
     let head = source("ended-reply", ScopeKind::Head, &rig.target);
     sync(&rig.consumer, CORE, 1, vec![head.clone()]).await;
+    let (reconnect, _) = rig.disconnect();
+    rig.wait_away().await;
     std::fs::write(rig.journal.join("scope-ended"), b"scope_ended").unwrap();
     rig.peer.script_call(ServeAction::Silence);
-    let (request, client) = rig.submit(&head).await;
+    let (request, client) = rig.seed(&head, ScopeKind::Head, RemoteClaim::agent("sage"));
+    reconnect.add_permits(1);
     let (session, effect) = wire_call(&rig, 1).await;
     let result = finish(&rig, session, &effect);
     let status = rig.terminal(&request, "settled").await;
+    assert_result(&status, &result);
     delivery_drained(&rig, &request).await;
     let delivered = posts(&rig);
     assert_eq!(
@@ -825,58 +872,46 @@ async fn deferred_e2e_delivery_scope_ended_keeps_result_readable() {
         &status,
         &result,
     );
-    let after_drop = rig.status(&request).await;
-    assert_eq!(
-        after_drop, status,
-        "dropping delivery must not discard or alter the result"
-    );
-    assert_eq!(after_drop["result"], result);
+    let after_drop = rig.status(&request);
+    assert_eq!(after_drop.state, status.state);
+    assert_eq!(after_drop.outcome_kind, status.outcome_kind);
+    assert_eq!(after_drop.outcome_code, status.outcome_code);
+    assert_result(&after_drop, &result);
 }
 
 #[tokio::test]
 #[ignore = "needs core's ended-worker delivery"]
-async fn deferred_e2e_delivery_flow_and_run_never_post() {
+async fn deferred_e2e_delivery_flow_keeps_result_without_posting() {
     let rig = Rig::start().await;
     let mut flow = source("flow-source", ScopeKind::Head, &rig.target);
     flow.attributes.flow_id = Some("flow".into());
     flow.attributes.flow_version = Some(1);
     flow.attributes.flow_install_id = Some(uuid::Uuid::new_v4().to_string());
     flow.attributes.flow_code_hash = Some("ab".repeat(32));
-    let mut run = source("run-source", ScopeKind::Head, &rig.target);
-    run.attributes.run_id = Some("run".into());
-    run.attributes.delegates = false;
-    sync(&rig.consumer, CORE, 1, vec![flow.clone(), run.clone()]).await;
-
-    // Runs are refused at submit, whereas a flow is admitted and retains a
-    // pollable result. Neither path is allowed to send an inbox notice.
-    let run_client = client_id();
-    let refused = rig.submit_result(&run, &run_client).await;
-    assert!(
-        matches!(refused, Err(CallError::Module(ref error)) if error.code == "deferred_run_claim"),
-        "run submit must fail before admission: {refused:?}"
-    );
+    sync(&rig.consumer, CORE, 1, vec![flow.clone()]).await;
+    let (reconnect, _) = rig.disconnect();
+    rig.wait_away().await;
     rig.peer.script_call(ServeAction::Silence);
-    let (request, _) = rig.submit(&flow).await;
+    let claim = RemoteClaim::flow(
+        "flow",
+        1,
+        flow.attributes.flow_install_id.as_deref().unwrap(),
+        flow.attributes.flow_code_hash.as_deref().unwrap(),
+    )
+    .with_flow_agent("sage");
+    let (request, _) = rig.seed(&flow, ScopeKind::Head, claim);
+    reconnect.add_permits(1);
     let (session, effect) = wire_call(&rig, 1).await;
     let result = finish(&rig, session, &effect);
     let status = rig.terminal(&request, "settled").await;
-    assert_eq!(status["result"], result);
+    assert_result(&status, &result);
     delivery_drained(&rig, &request).await;
-    assert!(
-        posts(&rig).is_empty(),
-        "flow and run sources must never be posted"
-    );
-    let run_rows: u64 = store_connection(&rig)
-        .query_row(
-            "SELECT count(*) FROM deferred_receipts WHERE client_request_id=?1",
-            [&run_client],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(run_rows, 0, "a run refusal must not leave a receipt");
-    assert_eq!(
-        calls(&rig.peer.log()).len(),
-        1,
-        "only the admitted flow may dispatch"
-    );
+    assert!(posts(&rig).is_empty(), "flow sources must never be posted");
+    assert_eq!(calls(&rig.peer.log()).len(), 1);
+}
+
+fn assert_result(status: &DeferredStatus, result: &Value) {
+    assert!(!status.result_binary);
+    let stored: Value = serde_json::from_slice(status.result_body.as_deref().unwrap()).unwrap();
+    assert_eq!(&stored, result);
 }

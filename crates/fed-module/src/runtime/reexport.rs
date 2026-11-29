@@ -174,42 +174,6 @@ pub(super) fn parse_origin_call_metadata(body: &[u8], name_field: &str) -> Origi
     parsed.unwrap_or_default()
 }
 
-pub(super) fn with_deferred_away_hint(
-    mut outcome: subc_client_rs::HandlerOutcome,
-    modules: &[RemoteModule],
-    module_id: &str,
-    surface: CallSurfaceKind,
-    name: Option<&str>,
-) -> subc_client_rs::HandlerOutcome {
-    let deferrable = name.is_some_and(|name| {
-        modules
-            .iter()
-            .find(|module| module.module_id == module_id)
-            .is_some_and(|module| match surface {
-                CallSurfaceKind::Tool => module
-                    .tools
-                    .iter()
-                    .any(|tool| tool.name == name && tool.deferrable),
-                CallSurfaceKind::Management => {
-                    module.management.as_ref().is_some_and(|management| {
-                        management
-                            .operations
-                            .iter()
-                            .any(|operation| operation.name == name && operation.deferrable)
-                    })
-                }
-            })
-    });
-    if deferrable {
-        if let subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } = &mut outcome {
-            if code == "fed_peer_away" {
-                detail["hint"] = serde_json::json!("federation_call_when_online");
-            }
-        }
-    }
-    outcome
-}
-
 impl ProviderCallEffects {
     fn lost_effect(&self) -> Option<&EffectRef> {
         self.ledgered.get().or_else(|| {
@@ -1149,40 +1113,7 @@ impl ReexportHandler {
             .admission
             .away_error(self.provider_generation, &self.peer_name)
         {
-            let name_field = match surface_kind {
-                CallSurfaceKind::Tool => "name",
-                CallSurfaceKind::Management => "method",
-            };
-            let name = parse_origin_call_metadata(&body, name_field).call_name;
-            let modules = if name.is_some() {
-                if let Some((peer, store)) = self.admission.exposure_context.as_ref() {
-                    let peer = *peer;
-                    let store = Arc::clone(store);
-                    // Restoration honors the locally saved deferred-v1 negotiation
-                    // flag; a peer's deferrable mark alone must not enable the hint.
-                    run_blocking("away hint catalog", move || {
-                        store
-                            .peer_catalog(peer)
-                            .ok()
-                            .flatten()
-                            .and_then(|(body, _)| translate_and_validate_stored_catalog(&body).ok())
-                            .unwrap_or_default()
-                    })
-                    .await
-                    .unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            return with_deferred_away_hint(
-                outcome,
-                &modules,
-                &self.remote_module,
-                surface_kind,
-                name.as_deref(),
-            );
+            return outcome;
         }
         let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
             return subc_client_rs::HandlerOutcome::Error {

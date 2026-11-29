@@ -862,7 +862,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/subc-protocol/tests/golden/config_gate/consent_v1_response_unknown.json",
     },
     "test-vectors/fed-deferred-tools-v2/README.md": {
-        "sha256": "9523e17bd7b549e2d222d0ebcdcaaa26183c29ebe864bc0e793876bef391e98f",
+        "sha256": "7616c9c5632bcddd56f10dfcc32098776ae799b2c6e3feedbe2ba85cb88ed351",
         "source_repo": "callosum (fed-deferred-tools-v2, awaiting release tag)",
         "source_path": "test-vectors/fed-deferred-tools-v2/README.md",
     },
