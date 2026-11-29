@@ -28,8 +28,6 @@ fn peer_exposing_tool_and_operation() -> Peer {
 
 fn module_without_concurrency(management: bool) -> LocalModule {
     LocalModule {
-        operation_deferral: Default::default(),
-        scope_federated: false,
         module_id: "quota".into(),
         module_version: "1.0.0".into(),
         concurrency: None,
@@ -42,7 +40,6 @@ fn module_without_concurrency(management: bool) -> LocalModule {
         management: management.then(|| ManagementSurface {
             operations: vec![ManagementOp {
                 payload_max_bytes: None,
-                deferrable: false,
                 name: "usage.get".into(),
                 kind: WireOpKind::Query,
             }],
@@ -66,7 +63,6 @@ fn snapshot(local: &[LocalModule], peer: &Peer) -> Value {
         false,
         false,
         true,
-        false,
     )
 }
 

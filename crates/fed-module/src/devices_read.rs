@@ -356,8 +356,6 @@ pub(crate) mod fixture {
                 phone_declarations: Default::default(),
                 generation: 1,
                 modules: vec![LocalModule {
-                    operation_deferral: Default::default(),
-                    scope_federated: false,
                     module_id: "inventory".into(),
                     module_version: "1".into(),
                     concurrency: None,
@@ -366,19 +364,16 @@ pub(crate) mod fixture {
                         operations: vec![
                             ManagementOp {
                                 payload_max_bytes: None,
-                                deferrable: false,
                                 name: "watch".into(),
                                 kind: WireOpKind::Query,
                             },
                             ManagementOp {
                                 payload_max_bytes: None,
-                                deferrable: false,
                                 name: "mutate".into(),
                                 kind: WireOpKind::Mutate,
                             },
                             ManagementOp {
                                 payload_max_bytes: None,
-                                deferrable: false,
                                 name: "unary".into(),
                                 kind: WireOpKind::Query,
                             },

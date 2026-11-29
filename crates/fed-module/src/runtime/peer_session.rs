@@ -328,9 +328,6 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_call_origin() {
         features.push(fed_core::session::FEATURE_CALL_ORIGIN_V1);
     }
-    if negotiated.peer_supports_deferred() {
-        features.push(fed_core::session::FEATURE_DEFERRED_V1);
-    }
     if negotiated.peer_supports_leaf_bridge() {
         features.push(fed_core::session::FEATURE_LEAF_BRIDGE_V1);
     }
@@ -1729,7 +1726,6 @@ impl PeerSession {
             self.negotiated.peer_supports_subscriptions(),
             self.negotiated.peer_supports_framed_calls(),
             authority.device_class == Some(DeviceClass::Computer),
-            self.negotiated.peer_supports_deferred(),
         );
         let mut body_value = body_value;
         if catalog_key.1 {
@@ -1943,17 +1939,18 @@ impl PeerSession {
         }
     }
 
-    async fn handle_rotating_call(
+    async fn handle_replay_only_call(
         &self,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
         call: &InboundCall,
         guard: InboundDispatchGuard,
         already_authorized: bool,
+        fresh_refusal: (&str, &str),
     ) {
         use crate::forwarder::AdmissionDecision;
         let decision = forwarder.classify_existing_call(call).await;
         if matches!(decision, AdmissionDecision::Admit) {
-            self.refuse_inbound_call(call, "fed_busy", "session is rotating")
+            self.refuse_inbound_call(call, fresh_refusal.0, fresh_refusal.1)
                 .await;
             return;
         }
@@ -2085,7 +2082,6 @@ impl PeerSession {
                     on_behalf_of,
                     origin,
                     peer_call_origin_v1: self.negotiated.peer_supports_call_origin(),
-                    deferred,
                     module,
                     surface,
                     mutating,
@@ -2096,8 +2092,16 @@ impl PeerSession {
                     framed,
                     body: frame.body,
                 };
+                // A marked call may read an existing outcome but never admits
+                // new work. Only a fresh effect can get proof it did not run.
+                let retired_marker = deferred.is_some();
+                let fresh_refusal = if retired_marker {
+                    ("fed_bad_call", "deferred calls are retired")
+                } else {
+                    ("fed_busy", "session is rotating")
+                };
                 if let Some(hold) = self.link.admission.hold_rotating_inbound_dispatch() {
-                    self.handle_rotating_call(forwarder, &call, hold, false)
+                    self.handle_replay_only_call(forwarder, &call, hold, false, fresh_refusal)
                         .await;
                     return PeerSessionState::Active;
                 }
@@ -2146,9 +2150,15 @@ impl PeerSession {
                     .store
                     .fault_hooks()
                     .check(FaultPoint::AfterInboundDispatchPermit);
-                if self.link.admission.is_rotating() {
-                    self.handle_rotating_call(forwarder, &call, dispatch_guard, true)
-                        .await;
+                if retired_marker || self.link.admission.is_rotating() {
+                    self.handle_replay_only_call(
+                        forwarder,
+                        &call,
+                        dispatch_guard,
+                        true,
+                        fresh_refusal,
+                    )
+                    .await;
                     return PeerSessionState::Active;
                 }
                 let dispatch_guard = if let Some(ranges) = confirmed_effects {
@@ -2269,7 +2279,6 @@ impl PeerSession {
                         generation,
                         &frame.body,
                         credit,
-                        self.negotiated.peer_supports_deferred(),
                     )
                     .await
                 {

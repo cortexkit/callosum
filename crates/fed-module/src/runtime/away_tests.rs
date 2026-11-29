@@ -138,7 +138,7 @@ async fn away_catalog_accepted_before_computer_classification_is_persisted() {
 }
 
 #[tokio::test]
-async fn deferred_away_hint_uses_persisted_catalog_after_restart_and_preserves_detail() {
+async fn away_errors_preserve_detail_with_a_legacy_stored_catalog() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let entry = away_test_computer(&harness);
     let roster_version = entry.roster_version;
@@ -162,12 +162,7 @@ async fn deferred_away_hint_uses_persisted_catalog_after_restart_and_preserves_d
     let body = serde_json::to_vec(&catalog).unwrap();
     assert!(harness
         .store
-        .save_peer_catalog(
-            harness.peer_public,
-            roster_version,
-            &catalog_body_for_storage(&body, true),
-            1234,
-        )
+        .save_peer_catalog(harness.peer_public, roster_version, &body, 1234,)
         .unwrap());
     let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
     let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
@@ -215,77 +210,20 @@ async fn deferred_away_hint_uses_persisted_catalog_after_restart_and_preserves_d
     assert!(detail["away_since_ms"].as_u64().is_some());
     assert_eq!(detail.as_object().unwrap().len(), 2);
     let before = harness.store.next_seq().unwrap();
-    for (surface, request, hinted) in [
+    for (surface, request) in [
         (
             CallSurfaceKind::Tool,
             serde_json::json!({"name":"shared", "arguments":{}}),
-            true,
         ),
         (
             CallSurfaceKind::Management,
             serde_json::json!({"method":"later", "params":{}}),
-            true,
-        ),
-        (
-            CallSurfaceKind::Management,
-            serde_json::json!({"method":"shared", "params":{}}),
-            false,
         ),
         (
             CallSurfaceKind::Tool,
-            serde_json::json!({"name":"later", "arguments":{}}),
-            false,
+            serde_json::json!({"name":"plain", "arguments":{}}),
         ),
-        (
-            CallSurfaceKind::Tool,
-            serde_json::json!({"name":"plain"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Tool,
-            serde_json::json!({"name":"false"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Tool,
-            serde_json::json!({"name":"string"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Management,
-            serde_json::json!({"method":"false"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Management,
-            serde_json::json!({"method":"string"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Tool,
-            serde_json::json!({"name":"elsewhere"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Tool,
-            serde_json::json!({"method":"shared"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Management,
-            serde_json::json!({"name":"later"}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Tool,
-            serde_json::json!({"name":true}),
-            false,
-        ),
-        (
-            CallSurfaceKind::Tool,
-            serde_json::json!({"arguments":{}}),
-            false,
-        ),
+        (CallSurfaceKind::Tool, serde_json::json!({"arguments":{}})),
     ] {
         let outcome = handler
             .handle_provider_request(
@@ -302,21 +240,13 @@ async fn deferred_away_hint_uses_persisted_catalog_after_restart_and_preserves_d
         else {
             panic!("away request {request} must retain its detailed error")
         };
-        let mut expected = detail.clone();
-        if hinted {
-            expected["hint"] = serde_json::json!("federation_call_when_online");
-        }
         assert_eq!(actual_code, code);
         assert_eq!(actual_message, message);
-        assert_eq!(actual_detail, expected, "{surface:?}: {request}");
+        assert_eq!(actual_detail, detail, "{surface:?}: {request}");
     }
-    // The provider's in-memory catalog remains marked. Removing the saved
-    // deferred-v1 negotiation flag or corrupting stored JSON must suppress the hint.
-    for stored in [
-        catalog_body_for_storage(&body, false),
-        body,
-        b"not JSON".to_vec(),
-    ] {
+    // An unreadable saved catalog does not change the refusal from a route
+    // already registered as away.
+    for stored in [body, b"not JSON".to_vec()] {
         assert!(harness
             .store
             .save_peer_catalog(harness.peer_public, roster_version, &stored, 1234)
@@ -1087,7 +1017,7 @@ async fn away_restore_keeps_the_stored_catalog_when_local_registration_fails() {
          "tools":[{"name":"shared", "execution_mode":"pure", "schema":{}}]}
     ]});
     let body = serde_json::to_vec(&catalog).unwrap();
-    let stored = catalog_body_for_storage(&body, true);
+    let stored = body;
     assert!(harness
         .store
         .save_peer_catalog(harness.peer_public, roster_version, &stored, 1234)

@@ -54,8 +54,6 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
             sharing: Default::default(),
         generation: 1,
         modules: vec![LocalModule {
-            operation_deferral: Default::default(),
-            scope_federated: false,
             module_id: "upload".to_string(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: [("chunk".to_string(), limit)].into(),
@@ -68,13 +66,11 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
                 operations: vec![
                     ManagementOp {
                         payload_max_bytes: None,
-                        deferrable: false,
                         name: "chunk".to_string(),
                         kind,
                     },
                     ManagementOp {
                         payload_max_bytes: None,
-                        deferrable: false,
                         name: "plain".to_string(),
                         kind,
                     },
@@ -216,7 +212,6 @@ async fn fed_call_vector_is_admitted_and_forwarded_byte_exact_with_the_framed_fl
     };
     assert!(framed);
     let call = InboundCall {
-        deferred: None,
         on_behalf_of: None,
         origin: None,
         peer_call_origin_v1: false,

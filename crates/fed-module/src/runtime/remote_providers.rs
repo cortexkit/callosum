@@ -1,12 +1,67 @@
 use super::*;
 
+#[derive(Default)]
+pub(crate) struct Registrations {
+    endpoints: StdMutex<HashMap<(String, String), std::sync::Weak<Registration>>>,
+    revision: StdMutex<crate::remote_providers::Revision>,
+}
+
+struct Registration(Arc<ReexportHandler>);
+
+impl Registrations {
+    pub(super) fn register(&self, handler: Arc<ReexportHandler>) -> impl Send + 'static {
+        let registration = Arc::new(Registration(handler));
+        let mut endpoints = crate::lock_poison::lock(&self.endpoints);
+        endpoints.retain(|_, endpoint| endpoint.strong_count() != 0);
+        endpoints.insert(
+            (
+                registration.0.peer_fp.clone(),
+                registration.0.remote_module.clone(),
+            ),
+            Arc::downgrade(&registration),
+        );
+        registration
+    }
+
+    fn registered_modules(&self) -> HashMap<String, Vec<String>> {
+        let mut peers: HashMap<String, Vec<String>> = HashMap::new();
+        let live: Vec<_> = crate::lock_poison::lock(&self.endpoints)
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        for registration in live {
+            let handler = &registration.0;
+            // A catalog entry alone does not make a route. Only a serving or
+            // away registration is visible in the operator's inventory.
+            if handler
+                .admission
+                .lock_state()
+                .providers
+                .get(&handler.provider_generation)
+                .is_some_and(|provider| {
+                    matches!(
+                        provider.lifecycle,
+                        ProviderLifecycle::Active | ProviderLifecycle::Away
+                    )
+                })
+            {
+                peers
+                    .entry(handler.peer_fp.clone())
+                    .or_default()
+                    .push(handler.remote_module.clone());
+            }
+        }
+        peers
+    }
+}
+
 impl RendezvousRuntime {
     pub(crate) fn remote_providers_read(&self) -> Result<serde_json::Value, StoreError> {
-        let activation = &self.shared.dispatch.deferred_activation;
+        let registrations = &self.shared.dispatch.remote_provider_registrations;
         // Serialize complete reads so concurrent read/watch requests cannot
         // publish an older sampled inventory under a newer revision.
-        let mut revision = crate::lock_poison::lock(&activation.remote_providers_revision);
-        let modules = activation.registered_modules();
+        let mut revision = crate::lock_poison::lock(&registrations.revision);
+        let modules = registrations.registered_modules();
         let admissions: HashMap<_, _> = self
             .peers
             .lock()

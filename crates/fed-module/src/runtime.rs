@@ -1212,7 +1212,6 @@ pub(crate) struct SessionFacts {
     pub peer_effects_v1: bool,
     pub peer_on_behalf_v1: bool,
     pub peer_call_origin_v1: bool,
-    pub peer_deferred_v1: bool,
     pub peer_max_body: u64,
 }
 
@@ -1651,7 +1650,6 @@ struct AcceptedPeerCatalog {
     peer_incarnation: Option<String>,
     generation: u64,
     body: Vec<u8>,
-    peer_deferred_v1: bool,
 }
 
 struct PeerLink {
@@ -2365,11 +2363,6 @@ use audit_retention::*;
 
 mod authority;
 mod away;
-pub(crate) mod deferred_activation;
-mod deferred_catalog;
-mod deferred_delivery;
-pub(crate) mod deferred_reducer;
-pub mod deferred_tools;
 
 mod catalog;
 pub(crate) mod federated;
@@ -2427,7 +2420,7 @@ mod providers;
 use providers::*;
 
 mod reexport;
-mod remote_providers;
+pub(crate) mod remote_providers;
 #[cfg(test)]
 use reexport::*;
 
@@ -2472,12 +2465,7 @@ source_files!(
         "runtime/audit_retention.rs",
         "runtime/authority.rs",
         "runtime/away.rs",
-        "runtime/deferred_tools.rs",
-        "runtime/deferred_catalog.rs",
-        "runtime/deferred_activation.rs",
-        "runtime/deferred_delivery.rs",
         "runtime/device_removed.rs",
-        "runtime/deferred_reducer.rs",
         "runtime/catalog.rs",
         "runtime/federated.rs",
         "runtime/sharing.rs",

@@ -201,7 +201,6 @@
             module_version: "1".to_string(),
             concurrency: Some(fed_core::catalog::WireConcurrency::Serial),
             tools: vec![fed_core::catalog::RemoteTool {
-                deferrable: false,
                 name: "read".to_string(),
                 description: None,
                 execution_mode: WireExecutionMode::Pure,
@@ -234,8 +233,6 @@
         operation_names: Vec<String>,
     ) -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
-            operation_deferral: Default::default(),
-            scope_federated: false,
             module_id,
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: Default::default(),
@@ -259,7 +256,6 @@
                         .into_iter()
                         .map(|name| fed_core::catalog::ManagementOp {
                             payload_max_bytes: None,
-                            deferrable: false,
                             name,
                             kind: WireOpKind::Query,
                         })

@@ -16,7 +16,6 @@ fn module(id: &str, tools: usize) -> RemoteModule {
         concurrency: Some(WireConcurrency::StatelessParallel),
         tools: (0..tools)
             .map(|tool| RemoteTool {
-                deferrable: false,
                 name: format!("tool_{tool}"),
                 description: Some(format!("Tool {tool}.")),
                 execution_mode: WireExecutionMode::Pure,
@@ -30,13 +29,11 @@ fn module(id: &str, tools: usize) -> RemoteModule {
             operations: vec![
                 ManagementOp {
                     payload_max_bytes: None,
-                    deferrable: false,
                     name: "state.get".to_string(),
                     kind: WireOpKind::Query,
                 },
                 ManagementOp {
                     payload_max_bytes: None,
-                    deferrable: false,
                     name: "state.reset".to_string(),
                     kind: WireOpKind::Mutate,
                 },
@@ -152,7 +149,6 @@ fn any_change_to_a_module_measures_it_again() {
                 .operations
                 .push(ManagementOp {
                     payload_max_bytes: None,
-                    deferrable: false,
                     name: "state.list".to_string(),
                     kind: WireOpKind::Query,
                 })

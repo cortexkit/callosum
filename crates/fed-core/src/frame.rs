@@ -218,7 +218,8 @@ pub enum FedHeader {
         on_behalf_of: Option<Value>,
         /// Preserve every JSON type so invalid origin values are admission errors.
         origin: Option<Value>,
-        /// Preserve every JSON type for new-call validation after replay lookup.
+        /// Retired marker. Preserve presence even for `null` so a receiver
+        /// can refuse the call instead of treating it as an ordinary one.
         deferred: Option<Value>,
         module: String,
         surface: CallSurface,

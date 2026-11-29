@@ -180,7 +180,6 @@
     #[cfg(test)]
     fn pure_inbound(effect: EffectRef, peer: &Peer) -> InboundCall {
         InboundCall {
-            deferred: None,
             on_behalf_of: None,
             origin: None,
             peer_call_origin_v1: false,
@@ -400,6 +399,211 @@
             body: call_body("mutate"),
         }
     }
+
+    #[cfg(test)]
+    async fn receive_call_with_legacy_marker(
+        harness: &mut Harness,
+        events: &mut mpsc::Receiver<SessionEvent>,
+        effect: &EffectRef,
+        marker: Option<serde_json::Value>,
+        body: &[u8],
+    ) -> SessionEvent {
+        let mut header: serde_json::Value = serde_json::from_slice(&fed_core::session::call_header(
+            &effect.incarnation,
+            effect.seq,
+            "remote",
+            None,
+            Some(true),
+            Some(effect),
+            30_000,
+        ))
+        .unwrap();
+        if let Some(marker) = marker {
+            header["deferred"] = marker;
+        }
+        let frame = encode_frame(&serde_json::to_vec(&header).unwrap(), body).unwrap();
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frame)
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, SessionEvent::Frame(..)), "{event:?}");
+        event
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn retired_waiting_call_marker_refuses_before_admission() {
+        let on_behalf = fed_core::session::FEATURE_ON_BEHALF_V1;
+        let mut harness = Harness::new_with_phone_hello(
+            &[FEATURE_MGMT_V1, on_behalf],
+            false,
+            PhoneHello::Params(params(
+                "peer",
+                INC_B,
+                &[
+                    FEATURE_MGMT_V1,
+                    FEATURE_EFFECTS_V1,
+                    on_behalf,
+                    "deferred-v1",
+                ],
+                60_000,
+            )),
+        )
+        .await;
+        let (session, mut events, dispatch, _link) = harness.peer_session(None, None);
+        assert!(session.negotiated.peer_supports_on_behalf());
+        assert!(session
+            .negotiated
+            .peer_offered_features
+            .iter()
+            .any(|f| f == "deferred-v1"));
+        assert!(!session
+            .negotiated
+            .peer_features
+            .iter()
+            .any(|f| f == "deferred-v1"));
+        let (session, forwarder, retention, mut incoming) = serving_parts(session, dispatch.clone());
+        let mut state = PeerSessionState::Active;
+
+        for (index, marker) in [json!(true), json!(false), json!(null)]
+            .into_iter()
+            .enumerate()
+        {
+            let effect = EffectRef {
+                incarnation: INC_B.into(),
+                seq: index as u64 + 1,
+            };
+            let event = receive_call_with_legacy_marker(
+                &mut harness,
+                &mut events,
+                &effect,
+                Some(marker),
+                &call_body("mutate"),
+            )
+            .await;
+            assert!(session
+                .handle_session_event(
+                    Some(event),
+                    &forwarder,
+                    &retention,
+                    &mut incoming,
+                    &mut state,
+                    None,
+                )
+                .await
+                .is_none());
+            let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+            assert!(
+                matches!(frame.header, FedHeader::CallFrame {
+                    effect: ref returned, kind: CallFrameKind::Error, last: true, ..
+                } if returned == &effect),
+                "{frame:?}"
+            );
+            let body: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
+            assert_eq!(body.code, "fed_bad_call");
+            assert_eq!(
+                cortexkit_fed_client::ledgered_terminal_disposition(
+                    &effect,
+                    CallFrameKind::Error,
+                    &frame.body,
+                ),
+                cortexkit_fed_client::LedgeredTerminalDisposition::NotSent
+            );
+            assert_eq!(
+                harness.store.ledger_quota_usage(&harness.peer_fp).unwrap(),
+                (0, 0)
+            );
+            assert!(harness
+                .store
+                .ledger_meta_get(&harness.peer_fp, INC_B)
+                .unwrap()
+                .is_none());
+            assert_eq!(dispatch.dispatched_calls(), 0);
+        }
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn retired_waiting_call_marker_replays_a_recorded_effect() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let effect = EffectRef {
+            incarnation: INC_B.into(),
+            seq: 5,
+        };
+        assert!(
+            harness
+                .store
+                .ledger_admit_typed(
+                    &harness.peer_fp,
+                    &effect,
+                    64,
+                    64,
+                    4096,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .unwrap()
+                .committed
+        );
+        let recorded = [0_u8, 255, 17];
+        harness
+            .store
+            .ledger_record(&harness.peer_fp, &effect, "response", &recorded, true, 0)
+            .unwrap();
+        let usage = harness.store.ledger_usage(&harness.peer_fp).unwrap();
+        let (session, mut events, dispatch, _link) = harness.peer_session(None, None);
+        let (session, forwarder, retention, mut incoming) = serving_parts(session, dispatch.clone());
+        let mut state = PeerSessionState::Active;
+        for marker in [None, Some(json!(true))] {
+            // Drive both calls through the session driver: it must know the
+            // request is outstanding before it can send a terminal for it.
+            let event = receive_call_with_legacy_marker(
+                &mut harness,
+                &mut events,
+                &effect,
+                marker,
+                b"not an ordinary call body",
+            )
+            .await;
+            assert!(session
+                .handle_session_event(
+                    Some(event),
+                    &forwarder,
+                    &retention,
+                    &mut incoming,
+                    &mut state,
+                    None,
+                )
+                .await
+                .is_none());
+            // This test drives individual session events rather than the run loop,
+            // so it must also send any reply that the event queued for that loop.
+            while let Ok(output) = incoming.try_recv() {
+                session.send_forwarder_output(output).await;
+            }
+            let reply = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+            assert!(
+                matches!(reply.header, FedHeader::CallFrame {
+                effect: ref returned, kind: CallFrameKind::Response, binary: true, last: true, ..
+            } if returned == &effect),
+                "{reply:?}"
+            );
+            assert_eq!(reply.body, recorded);
+        }
+        assert_eq!(harness.store.ledger_usage(&harness.peer_fp).unwrap(), usage);
+        assert_eq!(dispatch.dispatched_calls(), 0);
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
     #[cfg(test)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn admitted_call_folds_accrual_and_watermark_in_one_durable_transaction() {

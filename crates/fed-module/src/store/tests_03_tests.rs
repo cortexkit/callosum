@@ -2063,10 +2063,9 @@
             rows
         };
         let mut expected = store.with_conn(snapshot).unwrap();
-        // Existing rows gain remote_claim = NULL and deferred = 0.
+        // The current schema retains the added claim column, not the retired waiting-call flag.
         for row in &mut expected {
             row.push(rusqlite::types::Value::Null);
-            row.push(rusqlite::types::Value::Integer(0));
         }
         assert_eq!(MIGRATIONS[59].version, 60);
         store.migrate("fed", &MIGRATIONS[59..]).unwrap();

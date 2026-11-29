@@ -112,7 +112,6 @@ pub struct ManagementSurface {
 pub struct ManagementOp {
     pub name: String,
     pub kind: WireOpKind,
-    pub deferrable: bool,
     /// The valid raw-payload limit advertised for this unary operation, if any.
     pub payload_max_bytes: Option<u64>,
 }
@@ -136,7 +135,6 @@ pub struct RemoteTool {
     pub execution_mode: WireExecutionMode,
     /// JSON schema, carried verbatim (never interpreted here).
     pub schema: Value,
-    pub deferrable: bool,
 }
 
 /// What the serving side knows about one local module when building a
@@ -161,10 +159,6 @@ pub struct LocalModule {
     /// Management operation names advertised with a caller-confirmation hint.
     /// Only declared, exposed operations receive the wire mark.
     pub confirm_operations: Vec<String>,
-    /// Provider opt-in keyed by `tool:<name>` or `management:<name>`.
-    pub operation_deferral: BTreeMap<String, bool>,
-    /// The provider declares `scope-federated/v1`, required for deferred calls.
-    pub scope_federated: bool,
 }
 
 /// The largest `max_bytes` a module may declare for one operation (8 MiB),
@@ -173,12 +167,6 @@ pub struct LocalModule {
 pub const MAX_DECLARED_PAYLOAD_BYTES: u64 = 8_388_608;
 
 impl LocalModule {
-    /// Both provider declarations are required; neither one alone is enough.
-    pub fn is_deferrable(&self, surface: &str, name: &str) -> bool {
-        self.scope_federated
-            && self.operation_deferral.get(&format!("{surface}:{name}")) == Some(&true)
-    }
-
     /// The payload limit of `op`, when it accepts framed calls: a declared
     /// management operation that is not a watch, with a limit from 1 byte to
     /// [`MAX_DECLARED_PAYLOAD_BYTES`]. The daemon validates declarations at
@@ -244,7 +232,6 @@ pub fn build_snapshot_with_exposure(
     peer_subscribe_v1: bool,
     peer_framed_calls_v1: bool,
     peer_is_computer: bool,
-    peer_deferred_v1: bool,
 ) -> Value {
     let exposed_modules = peer.exposed_modules(verified, static_expose, org_grant_exposure);
     let mut modules = Vec::new();
@@ -282,9 +269,6 @@ pub fn build_snapshot_with_exposure(
                         Value::String(tool.execution_mode.as_str().into()),
                     );
                     obj.insert("schema".into(), tool.schema.clone());
-                    if peer_deferred_v1 && module.is_deferrable("tool", &tool.name) {
-                        obj.insert("deferrable".into(), Value::Bool(true));
-                    }
                     Value::Object(obj)
                 })
                 .collect();
@@ -313,9 +297,6 @@ pub fn build_snapshot_with_exposure(
                             "name": op.name,
                             "kind": op.kind.as_str(),
                         });
-                        if peer_deferred_v1 && module.is_deferrable("management", &op.name) {
-                            operation["deferrable"] = json!(true);
-                        }
                         if module.is_watch_operation(&op.name) {
                             operation["delivery"] = json!("watch");
                         }
@@ -378,7 +359,6 @@ pub fn build_snapshot_with_exposure(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CatalogNegotiation {
     pub subscriptions: bool,
-    pub deferred_v1: bool,
 }
 
 /// Receiving side (§7.2 before-typed-decode): parse, filter, and translate a
@@ -493,8 +473,6 @@ pub fn translate_snapshot(
                     description,
                     execution_mode,
                     schema,
-                    deferrable: negotiation.deferred_v1
-                        && tool_obj.get("deferrable") == Some(&Value::Bool(true)),
                 });
             }
             let concurrency = if tools.is_empty() {
@@ -559,8 +537,6 @@ pub fn translate_snapshot(
                         operations.push(ManagementOp {
                             name: name.to_string(),
                             kind,
-                            deferrable: negotiation.deferred_v1
-                                && operation_obj.get("deferrable") == Some(&Value::Bool(true)),
                             payload_max_bytes: operation_obj
                                 .get("payload")
                                 .and_then(|payload| payload.get("max_bytes"))
@@ -651,7 +627,6 @@ mod tests {
             body,
             CatalogNegotiation {
                 subscriptions: true,
-                deferred_v1: false,
             },
         )
         .unwrap();
@@ -704,15 +679,12 @@ mod tests {
             peer_subscribe_v1,
             false,
             true,
-            false,
         )
     }
 
     fn local_catalog() -> Vec<LocalModule> {
         vec![
             LocalModule {
-                operation_deferral: Default::default(),
-                scope_federated: false,
                 module_id: "stub".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -738,13 +710,11 @@ mod tests {
                     operations: vec![
                         ManagementOp {
                             payload_max_bytes: None,
-                            deferrable: false,
                             name: "usage.get".into(),
                             kind: WireOpKind::Query,
                         },
                         ManagementOp {
                             payload_max_bytes: None,
-                            deferrable: false,
                             name: "usage.reset".into(),
                             kind: WireOpKind::Mutate,
                         },
@@ -753,8 +723,6 @@ mod tests {
                 }),
             },
             LocalModule {
-                operation_deferral: Default::default(),
-                scope_federated: false,
                 module_id: "aft".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -771,8 +739,6 @@ mod tests {
                 management: None,
             },
             LocalModule {
-                operation_deferral: Default::default(),
-                scope_federated: false,
                 module_id: "quota".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -784,7 +750,6 @@ mod tests {
                 management: Some(ManagementSurface {
                     operations: vec![ManagementOp {
                         payload_max_bytes: None,
-                        deferrable: false,
                         name: "usage.get".into(),
                         kind: WireOpKind::Query,
                     }],
@@ -792,329 +757,6 @@ mod tests {
                 }),
             },
         ]
-    }
-
-    #[test]
-    fn deferred_catalog_sender_requires_negotiation_scope_and_exact_operation_key() {
-        let peer = peer_with_expose(&[
-            r#"{"module":"stub","tool":"stub_echo"}"#,
-            r#"{"module":"stub","operation":"usage.reset"}"#,
-        ]);
-        for negotiated in [false, true] {
-            for scope_federated in [false, true] {
-                for declared in [false, true] {
-                    let mut local = local_catalog();
-                    let module = &mut local[0];
-                    module.scope_federated = scope_federated;
-                    module.operation_deferral = BTreeMap::from([
-                        ("tool:stub_echo".into(), declared),
-                        ("management:usage.reset".into(), declared),
-                        ("tool:stub_hidden".into(), true),
-                        ("management:usage.get".into(), true),
-                    ]);
-                    let snapshot = build_snapshot_with_exposure(
-                        &local,
-                        &peer,
-                        true,
-                        &peer.expose,
-                        None,
-                        true,
-                        false,
-                        false,
-                        true,
-                        negotiated,
-                    );
-                    let module = &snapshot["modules"][0];
-                    let expected =
-                        (negotiated && scope_federated && declared).then_some(json!(true));
-                    assert_eq!(module["tools"][0].get("deferrable"), expected.as_ref());
-                    assert_eq!(
-                        module["management"]["operations"][0].get("deferrable"),
-                        expected.as_ref()
-                    );
-                    assert!(!snapshot.to_string().contains("stub_hidden"));
-                    assert!(!snapshot.to_string().contains("usage.get"));
-                }
-            }
-        }
-        let mut local = local_catalog();
-        local[0].scope_federated = true;
-        local[0].operation_deferral = BTreeMap::from([
-            ("stub_echo".into(), true),
-            ("management:stub_echo".into(), true),
-            ("usage.reset".into(), true),
-            ("tool:usage.reset".into(), true),
-        ]);
-        let snapshot = build_snapshot_with_exposure(
-            &local,
-            &peer,
-            true,
-            &peer.expose,
-            None,
-            true,
-            false,
-            false,
-            true,
-            true,
-        );
-        assert!(!snapshot.to_string().contains("deferrable"));
-    }
-
-    #[test]
-    fn deferred_catalog_receiver_keeps_operations_and_marks_only_true_on_negotiated_sessions() {
-        for negotiated in [false, true] {
-            for mark in [
-                None,
-                Some(json!(true)),
-                Some(json!(false)),
-                Some(json!(null)),
-                Some(json!("true")),
-                Some(json!(1)),
-                Some(json!([])),
-                Some(json!({})),
-            ] {
-                let mut snapshot = json!({"modules":[{"module_id":"stub", "module_version":"1",
-                    "concurrency":"serial", "tools":[{"name":"echo", "execution_mode":"pure", "schema":{}}],
-                    "management":{"operations":[{"name":"usage.reset", "kind":"mutate"}]}}]});
-                if let Some(value) = &mark {
-                    snapshot["modules"][0]["tools"][0]["deferrable"] = value.clone();
-                    snapshot["modules"][0]["management"]["operations"][0]["deferrable"] =
-                        value.clone();
-                }
-                let translated = translate_snapshot(
-                    &serde_json::to_vec(&snapshot).unwrap(),
-                    CatalogNegotiation {
-                        subscriptions: false,
-                        deferred_v1: negotiated,
-                    },
-                )
-                .unwrap();
-                assert_eq!(translated.len(), 1);
-                assert_eq!(translated[0].tools.len(), 1);
-                let operations = &translated[0].management.as_ref().unwrap().operations;
-                assert_eq!(operations.len(), 1);
-                let expected = negotiated && mark == Some(json!(true));
-                assert_eq!(translated[0].tools[0].deferrable, expected);
-                assert_eq!(operations[0].deferrable, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn deferred_catalog_mark_round_trips_from_provider_declarations() {
-        let peer = peer_with_expose(&[
-            r#"{"module":"stub","tool":"stub_echo"}"#,
-            r#"{"module":"stub","tool":"stub_hidden"}"#,
-            r#"{"module":"stub","operation":"usage.get"}"#,
-            r#"{"module":"stub","operation":"usage.reset"}"#,
-        ]);
-        let mut local = local_catalog();
-        local[0].scope_federated = true;
-        local[0].operation_deferral = BTreeMap::from([
-            ("tool:stub_echo".into(), true),
-            ("management:usage.reset".into(), true),
-        ]);
-        let snapshot = build_snapshot_with_exposure(
-            &local,
-            &peer,
-            true,
-            &peer.expose,
-            None,
-            true,
-            false,
-            false,
-            true,
-            true,
-        );
-        let translated = translate_snapshot(
-            &serde_json::to_vec(&snapshot).unwrap(),
-            CatalogNegotiation {
-                subscriptions: false,
-                deferred_v1: true,
-            },
-        )
-        .unwrap();
-        assert!(translated[0].tools[0].deferrable);
-        assert!(!translated[0].tools[1].deferrable);
-        let operations = &translated[0].management.as_ref().unwrap().operations;
-        assert!(!operations[0].deferrable);
-        assert!(operations[1].deferrable);
-    }
-
-    fn deferred_catalog_vector_rows() -> Vec<Value> {
-        use crate::{frame::encode_frame, session::*};
-        let incarnation = "11111111-1111-4111-8111-111111111111";
-        let params = HelloParams {
-            max_subscriptions: crate::profile::DEFAULT_MAX_SUBSCRIPTIONS,
-            max_body_bytes: 16_777_216,
-            max_in_flight: 64,
-            keepalive_interval_ms: 15_000,
-            incarnation: incarnation.into(),
-            ledger_epoch: "fixture-ledger".into(),
-            device_name: "fixture-computer".into(),
-            connection_attempt_id: None,
-            features: [
-                FEATURE_DEFERRED_V1,
-                FEATURE_MGMT_V1,
-                FEATURE_EFFECTS_V1,
-                FEATURE_ON_BEHALF_V1,
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect(),
-        };
-        let row = |name: &str, header: Vec<u8>, body: Vec<u8>| {
-            json!({"name":name, "header":serde_json::from_slice::<Value>(&header).unwrap(),
-                "body": if body.is_empty() { Value::Null } else { serde_json::from_slice::<Value>(&body).unwrap() },
-                "frame_hex":hex::encode(encode_frame(&header, &body).unwrap())})
-        };
-        let mut rows = vec![row(
-            "hello_deferred_v1",
-            encode_hello(&params, &Default::default()),
-            vec![],
-        )];
-        let call = call_header_with_claim(
-            &call_header(
-                incarnation,
-                1,
-                "fixture-module",
-                None,
-                Some(true),
-                None,
-                30_000,
-            ),
-            Some(&json!({"kind":"agent", "agent_id":"fixture-agent"})),
-        );
-        for (name, marker) in [
-            ("call_deferred_true", json!(true)),
-            ("call_deferred_false", json!(false)),
-            ("call_deferred_non_boolean", json!("later")),
-        ] {
-            rows.push(row(
-                name,
-                call_header_with_deferred(&call, &marker),
-                serde_json::to_vec(&json!({"name":"stub_echo", "arguments":{}})).unwrap(),
-            ));
-        }
-        let peer = peer_with_expose(&[
-            r#"{"module":"fixture-module","tool":"stub_echo"}"#,
-            r#"{"module":"fixture-module","tool":"stub_hidden"}"#,
-            r#"{"module":"fixture-module","operation":"usage.get"}"#,
-            r#"{"module":"fixture-module","operation":"usage.reset"}"#,
-        ]);
-        let mut local = local_catalog();
-        local.truncate(1);
-        local[0].module_id = "fixture-module".into();
-        local[0].scope_federated = true;
-        local[0].operation_deferral = BTreeMap::from([
-            ("tool:stub_echo".into(), true),
-            ("management:usage.reset".into(), true),
-        ]);
-        let snapshot = build_snapshot_with_exposure(
-            &local,
-            &peer,
-            true,
-            &peer.expose,
-            None,
-            true,
-            false,
-            false,
-            true,
-            true,
-        );
-        rows.push(row(
-            "catalog_deferrable",
-            catalog_header(1),
-            serde_json::to_vec(&snapshot).unwrap(),
-        ));
-        for (code, message) in [
-            (
-                "fed_not_deferrable",
-                "deferred provider unavailable or operation not deferrable",
-            ),
-            (
-                "fed_deferred_quota_full",
-                "deferred serving ledger quota is exhausted for this peer",
-            ),
-        ] {
-            rows.push(row(
-                code,
-                call_frame_header(incarnation, 1, "error", false, true, false),
-                serde_json::to_vec(&json!({"code":code, "message":message})).unwrap(),
-            ));
-        }
-        rows
-    }
-
-    #[test]
-    fn deferred_catalog_vectors_match_production_builders() {
-        use sha2::{Digest, Sha256};
-        let rows = deferred_catalog_vector_rows();
-        assert_eq!(rows.len(), 7, "the receiving-side corpus must not shrink");
-        let generated = rows
-            .iter()
-            .map(|row| serde_json::to_string(row).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n";
-        let sums = format!(
-            "{}  deferred.jsonl\n",
-            hex::encode(Sha256::digest(generated.as_bytes()))
-        );
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/fed-deferred-v1");
-        if std::env::var_os("CALLOSUM_GENERATE_DEFERRED_VECTORS").is_some() {
-            std::fs::create_dir_all(&directory).unwrap();
-            std::fs::write(directory.join("deferred.jsonl"), &generated).unwrap();
-            std::fs::write(directory.join("SHA256SUMS"), &sums).unwrap();
-        }
-        assert_eq!(
-            std::fs::read_to_string(directory.join("deferred.jsonl")).unwrap(),
-            generated
-        );
-        assert_eq!(
-            std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap(),
-            sums
-        );
-        for row in rows {
-            let header =
-                crate::frame::parse_header(&serde_json::to_vec(&row["header"]).unwrap()).unwrap();
-            match row["name"].as_str().unwrap() {
-                "hello_deferred_v1" => {
-                    assert!(matches!(header, crate::frame::FedHeader::Hello(hello) if
-                    crate::session::deferred_negotiated(&hello.features, &hello.features)))
-                }
-                "catalog_deferrable" => {
-                    let modules = translate_snapshot(
-                        &serde_json::to_vec(&row["body"]).unwrap(),
-                        CatalogNegotiation {
-                            subscriptions: false,
-                            deferred_v1: true,
-                        },
-                    )
-                    .unwrap();
-                    assert!(modules[0].tools[0].deferrable);
-                    assert!(modules[0].management.as_ref().unwrap().operations[1].deferrable);
-                }
-                "fed_not_deferrable" | "fed_deferred_quota_full" => {
-                    assert!(matches!(
-                        header,
-                        crate::frame::FedHeader::CallFrame {
-                            kind: crate::frame::CallFrameKind::Error,
-                            binary: false,
-                            last: true,
-                            body_omitted: false,
-                            ..
-                        }
-                    ));
-                    assert_eq!(row["body"]["code"], row["name"]);
-                }
-                _ => assert!(
-                    matches!(header, crate::frame::FedHeader::Call { deferred: Some(value), .. }
-                    if value == row["header"]["deferred"])
-                ),
-            }
-        }
     }
 
     #[test]
@@ -1155,7 +797,6 @@ mod tests {
                 true,
                 false,
                 computer,
-                false,
             )
         };
         let computer = snapshot(true);
@@ -1212,7 +853,6 @@ mod tests {
             false,
             false,
             true,
-            false,
         );
         let modules = snapshot["modules"].as_array().unwrap();
 
@@ -1244,7 +884,6 @@ mod tests {
             false,
             false,
             true,
-            false,
         );
         assert!(empty["modules"].as_array().unwrap().is_empty());
         let peer = peer_with_expose(&[]);
@@ -1262,7 +901,6 @@ mod tests {
             false,
             false,
             true,
-            false,
         );
         assert_eq!(snapshot["modules"][0]["tools"][0]["name"], "stub_echo");
     }
@@ -1547,7 +1185,6 @@ mod tests {
                 false,
                 framed,
                 true,
-                false,
             ))
             .unwrap()
         };
@@ -1576,7 +1213,6 @@ mod tests {
             false,
             true,
             true,
-            false,
         );
         assert_eq!(without_mgmt, json!({"modules": []}));
     }
@@ -1603,7 +1239,6 @@ mod tests {
                         subscribe,
                         framed_calls,
                         computer,
-                        false,
                     );
                     assert_eq!(
                         snapshot["modules"][0]["management"]["operations"],
@@ -1677,13 +1312,11 @@ mod tests {
             vec![
                 ManagementOp {
                     payload_max_bytes: None,
-                    deferrable: false,
                     name: "usage.get".into(),
                     kind: WireOpKind::Query
                 },
                 ManagementOp {
                     payload_max_bytes: None,
-                    deferrable: false,
                     name: "usage.reset".into(),
                     kind: WireOpKind::Mutate
                 },
@@ -1717,7 +1350,6 @@ mod tests {
             modules[0].management.as_ref().unwrap().operations,
             vec![ManagementOp {
                 payload_max_bytes: None,
-                deferrable: false,
                 name: "usage.get".into(),
                 kind: WireOpKind::Query,
             }]

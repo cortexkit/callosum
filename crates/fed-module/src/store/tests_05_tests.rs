@@ -1115,11 +1115,6 @@
         let legacy_dir = temp_dir("send-log-compaction-epoch-plan-v45");
         let legacy = open_sqlite(&descriptor(&legacy_dir)).unwrap();
         legacy.migrate("fed", &MIGRATIONS[..45]).unwrap();
-        legacy
-            .with_conn(|conn| {
-                conn.execute_batch("ALTER TABLE send_log ADD COLUMN deferred_request_id TEXT NULL;")
-            })
-            .unwrap();
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let explain = |conn: &rusqlite::Connection| {
             let query_plans = |query: &str| -> rusqlite::Result<Vec<String>> {

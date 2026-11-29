@@ -494,7 +494,6 @@ impl OriginSession {
             body,
             CatalogNegotiation {
                 subscriptions: wire.negotiated.peer_supports_subscriptions(),
-                deferred_v1: wire.negotiated.peer_supports_deferred(),
             },
         )
         .map_err(OriginCallError::InvalidCatalog)?;

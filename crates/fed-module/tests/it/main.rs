@@ -12,7 +12,6 @@ mod aft_federation_e2e;
 #[allow(clippy::module_inception)]
 mod build_script;
 mod ckdev_binary_guard;
-mod deferred;
 mod device_class;
 mod effect_status_list_packing;
 mod fed_cli;
@@ -47,7 +46,6 @@ mod sqlite_memstatus;
 mod std_lock_interop;
 mod test_includes;
 mod test_support_guards;
-mod tool_provider_conformance;
 mod two_daemon_e2e;
 mod vault_transport_guards;
 mod wan_acceptance;

@@ -35,14 +35,6 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              DROP TABLE cpair_windows;
              DROP TABLE consent_keys;
              DROP TABLE peer_sharing;
-             DROP TABLE deferred_outbox;
-             DROP TABLE deferred_calls;
-             DROP TABLE deferred_receipts;
-             DROP TABLE deferred_retirement_boundary;
-             DROP TABLE deferred_terminal_usage;
-             DROP TABLE deferred_terminal_stack;
-             DROP INDEX send_log_deferred;
-             ALTER TABLE send_log DROP COLUMN deferred_request_id;
              ALTER TABLE send_log DROP COLUMN outcome_code;
              ALTER TABLE send_log DROP COLUMN outcome_binary;
              DROP TABLE rdv_own_registry_name;
@@ -64,10 +56,6 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
               ALTER TABLE rdv_registry_platform DROP COLUMN enrollment_id;
               ALTER TABLE rdv_registry_platform DROP COLUMN supersession_generation;
               ALTER TABLE rdv_registry_platform DROP COLUMN capabilities;
-             ALTER TABLE dedup_ledger DROP COLUMN deferred;
-             ALTER TABLE ledger_peer_usage DROP COLUMN deferred_row_count;
-             ALTER TABLE ledger_peer_usage DROP COLUMN deferred_reserved_bytes;
-             ALTER TABLE ledger_peer_usage DROP COLUMN deferred_settled_bytes;
              DROP TRIGGER hub_roster_delete;
              DROP TABLE hub_peer_choices;
              DROP TABLE hub_joined;
