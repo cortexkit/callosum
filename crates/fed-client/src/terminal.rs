@@ -106,8 +106,6 @@ pub fn ledgered_terminal_disposition(
         | "fed_unknown_module"
         | "fed_bad_call"
         | "fed_claim_unsupported"
-        | "fed_not_deferrable"
-        | "fed_deferred_quota_full"
         | "fed_payload_not_accepted"
         | "fed_payload_too_large"
         | "fed_busy"
@@ -141,6 +139,9 @@ mod tests {
             ("fed_internal", Ambiguous),
             ("fed_peer_away", Ambiguous),
             ("fed_payload_not_accepted", NotSent),
+            ("fed_bad_call", NotSent),
+            ("fed_not_deferrable", Ambiguous),
+            ("fed_deferred_quota_full", Ambiguous),
             ("fed_payload_too_large", NotSent),
             ("fed_target_unavailable", NotSent),
         ] {

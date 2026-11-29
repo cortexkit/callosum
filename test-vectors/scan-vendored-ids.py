@@ -867,7 +867,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/subc-protocol/tests/golden/config_gate/consent_v1_response_unknown.json",
     },
     "test-vectors/fed-deferred-tools-v2/README.md": {
-        "sha256": "7616c9c5632bcddd56f10dfcc32098776ae799b2c6e3feedbe2ba85cb88ed351",
+        "sha256": "e15148dae6aae0b020da9abb4e331e7212911adaafef57f10bf6a950dea8959c",
         "source_repo": "callosum (fed-deferred-tools-v2, awaiting release tag)",
         "source_path": "test-vectors/fed-deferred-tools-v2/README.md",
     },
@@ -882,7 +882,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/runtime/deferred_tools.rs",
     },
     "test-vectors/fed-deferred-v1/README.md": {
-        "sha256": "a69e9f1e19d349112e860504619a49559707a3638c78f7e777b3a49e48c13cc1",
+        "sha256": "f0c82da7d809b83d4da3dd9f2b5d0085ae3e511c31110b39eaa4426f2798859a",
         "source_repo": "callosum (fed-deferred-v1, awaiting release tag)",
         "source_path": "test-vectors/fed-deferred-v1/README.md",
     },

@@ -395,7 +395,6 @@ async fn remote_providers_runtime_uses_registered_not_preflight_refused_catalog(
             &refused,
             CatalogSource::Session(CatalogNegotiation {
                 subscriptions: false,
-                deferred_v1: false,
             }),
         )
         .await

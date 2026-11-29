@@ -28,7 +28,7 @@ complete `not_found` without changing the wire vocabulary (§8.5, §8.8).
 
 - **I1 — sole WAN endpoint.** The fed-module is the only process that binds a non-loopback socket, and only the profile's `listen_addr`. subc-core on both machines is untouched and loopback-only.
 - **I2 — fail-closed pre-auth.** Until a Noise session is established with a *pinned* peer static key, inbound bytes produce **no** response of any kind on failure: no error frame, no TCP RST timing oracle beyond close, no log line containing attacker-controlled bytes. Drop and close.
-- **I3 — opaque bodies, with bounded durable retention.** Tool-call argument bodies cross the wire as opaque bytes. For forwarding, the fed-module parses only the v1 tool-call contract's routing fields (§8.3) for exposure enforcement; it never interprets or logs arguments or results. Persistence is limited to the receiving effect ledger's terminal bodies (§8.8) and the origin's deferred-call store. For an admitted deferred call, the request body is stored until the request becomes terminal, then deleted. A result body is kept only up to 1 MiB; a larger body is dropped while its outcome and size are retained. The store file is owner-only (0600).
+- **I3 — opaque bodies, with bounded durable retention.** Tool-call argument bodies cross the wire as opaque bytes. For forwarding, the fed-module parses only the v1 tool-call contract's routing fields (§8.3) for exposure enforcement; it never interprets or logs arguments or results. Call request bodies are not stored; durable outcomes are subject to the effect-ledger retention rules (§8.8). The store file is owner-only (0600).
 - **I4 — no key material or bodies in logs.** Static/ephemeral/session keys, handshake material, and tool bodies never appear in logs or error messages at any level.
 - **I5 — identity from the session, never from the message.** Any peer-identity-bearing decision (exposure policy, namespace, effect-id origin, audit) uses the Noise-authenticated static key of the session the message arrived on. A message field claiming an identity is never trusted.
 - **I6 — address-agnostic transport.** Peer addresses come from the profile only; nothing in the protocol assumes RFC1918 vs public, hostname vs IP, or same-LAN. WAN cutover is config.
@@ -677,7 +677,6 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 - **Features:** capability-gated evolution, like subc's `control_ops`. A sender MUST NOT emit a non-v1-baseline type or field unless the peer advertised the governing feature. Unknown feature strings are ignored. The following features are defined:
   - **`on-behalf-v1`** — `call` headers may carry `on_behalf_of` (§8.11). Negotiated only when both hellos list it and `mgmt-v1`. A daemon-backed receiver lists it only when its daemon advertises `scope-federated/v1`.
   - **`call-origin-v1`** — `call` headers may carry `origin`, and run and flow claims may carry additional identity members (§8.12). Negotiated only when both hellos list `call-origin-v1`, `on-behalf-v1` and `mgmt-v1`. Callosum offers it only to paired computers, and only when it offers `on-behalf-v1` and its daemon advertises `scope-federated/v2`.
-  - **`deferred-v1`** — `call` headers may carry `deferred`, and tool and management catalog entries may carry `deferrable` (§7.1). Negotiated only when BOTH hellos list `deferred-v1`, `mgmt-v1`, `effects-v1` and `on-behalf-v1`. A daemon-backed receiver offers it only when it offers `on-behalf-v1` and its connected daemon is at least 0.44.5, which supports required federated stamps. A `deferred` member of any JSON type on a session without negotiated `deferred-v1` is a §12 protocol violation. Header decoding preserves any JSON value, including `null`; on a negotiated session, validation of a new call requires exactly `true` and an `on_behalf_of` claim, otherwise `fed_bad_call`. Replay lookup precedes that new-call validation (§8.11).
   - **`mgmt-v1`** — the peer understands ManagementSurface catalog entries (§7.1) and `surface:"management"` calls (§8.1). A sender never includes `management` entries in snapshots toward, or emits management calls toward, a peer without it.
   - **`effects-v1`** — the peer implements the §8.8 effect ledger: the `mutating` call marker, `effect_status`/`effect_status_result`, and the `confirmed_watermark` field. A MUTATING call toward a peer without `effects-v1` is refused at the origin with `fed_effects_unsupported` — never sent unprotected. Pure calls interop with phase-1 peers unchanged.
   - **`effects-v2`** — the peer understands §8.8 list queries and confirmed ranges. `effect_status_list`, `effect_status_list_result`, `confirmed_effects`, the `confirmed` status and `body_deferred` are legal only when BOTH hellos listed `effects-v1` and `effects-v2`; receiving one from a peer whose hello lacked either is a §12 protocol violation. Readers ship first: an origin sends these types and fields only when the other side advertises `effects-v2` (and both hellos listed `effects-v1`).
@@ -687,6 +686,16 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   - **`leaf-bridge-v1`** (r6.13) — this side opens and serves leaf bridges (§3.9). A computer lists it only in hellos to peers whose roster class is `computer`. It is negotiated when both hellos list it; `bridge_request` and `bridge_refused` are legal only on an ordinary session where it is negotiated, and a computer opens a bridge only to a peer whose current ordinary session negotiated it.
   - **`remote-pair-v1`** (r6.14) — this computer understands the §3.10 C↔T control frames. List it only in ordinary hellos to peers whose roster class is `computer`. Both hellos must list it before either side sends any remote-pairing control frame. It does not itself give permission to confirm.
   - **`framed-calls-v1`** (r6.9) — the peer understands framed management calls: a `call` with `framed: true` whose body is the §8.1 length-prefixed JSON head followed by raw payload bytes (§8.3), and the catalog's operation `payload` declarations (§7.1). It is negotiated only when BOTH hellos list `framed-calls-v1` AND `mgmt-v1` (only management operations accept payloads), the same both-sides rule as `subscribe-v1`. An origin (a phone) sends a framed call only on a session where it is negotiated; receiving one on any other session is a §12 protocol violation, closed before anything is admitted or dispatched. On a session without it the serving side shows no `payload` declarations, so the catalog bytes are exactly those of a module that declares none. Callosum lists it in every hello as a serving side; it never originates framed calls.
+
+  **Retired: `deferred-v1`.** Older peers may still offer this feature, but
+  callosum neither offers nor negotiates it. Old `deferrable` catalog marks are
+  ignored. A call with any `deferred` member still gets the ledger's existing
+  answer for a known effect; a fresh effect gets `fed_bad_call` before admission.
+  A marked call never runs as an ordinary call. The former `fed_not_deferrable`
+  and `fed_deferred_quota_full` codes were specific to the retired feature and
+  are no longer emitted. Ordinary calls to away providers still get
+  `fed_peer_away` (§7.3); no call is queued for later execution.
+
 - **Limits:** effective `max_body_bytes` for each direction = the **receiver's advertised value** (sender enforces the peer's cap on send; receiver enforces its own on receive — the two views agree by construction). Same rule for `max_in_flight`. Defaults: 16 MiB, 64. Both are profile knobs per peer (§13); a sender with a payload over the peer's cap fails the call locally with `fed_body_too_large` — it MUST NOT transmit it.
 - **Valid ranges (hello is rejected outside them):** `max_body_bytes` ∈ [4096, 2^32−1]; `max_in_flight` ∈ [1, 4096]; `max_subscriptions`, when present, an integer ∈ [1, 64]; `keepalive_interval_ms` ∈ [1000, 60000]; `versions` non-empty, ≤ 16 entries; `features` ≤ 64 entries; `incarnation` a UUID-format string; `ledger_epoch` a non-empty string; `device_name` ≤ 256 bytes. A hello outside these bounds gets `bye {code:"fed_limits_unsupported"}` + close — a peer advertising a 10^15 ms keepalive is asking to be unreapable, and the answer is no.
 - **`session_kind` (r6.8):** optional. Absent means an ordinary session, exactly as before r6.8. The defined values are the string `"share"`, which opens a §3.7 share session, and, from r6.13, the string `"leaf_bridge"`, which opens a §3.9 leaf bridge and follows the same rules as `"share"` below. Any other value (another string, a different case, `"ordinary"`, an empty string, a non-string or `null`) gets `bye {code:"fed_limits_unsupported"}` + close, and the session is never arbitrated. A hello with `session_kind: "share"` MUST NOT carry `connection_attempt_id`; one that does gets `bye {code:"fed_limits_unsupported"}` + close. Only the Noise initiator may send `session_kind: "share"`; from the responder it is a protocol violation (`fed_protocol_violation`). The kind is read from the hello, before any of its other fields are stored or acted on.
@@ -786,10 +795,6 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 **Operation `confirm` (r6.9).** A management operation MAY carry `"confirm": true`, which says the serving module guards it with the daemon's operator confirmation, so the origin can ask its own user before sending it. When absent, the operation is shown exactly as before. Rules:
 - **Sender.** The serving side reads `confirm_operations`, a list of management operation names the daemon copies from the module's manifest, from each module's subc catalog entry and marks those operations `"confirm": true`. A name that isn't a management operation the module declares is ignored. It is offered on every session, since receivers that predate it ignore an unknown operation member. Exposure applies as usual, and the mark never makes an unexposed operation visible.
 - **Receiver.** A value other than the JSON boolean `true` drops that operation, as a bad `delivery` does. Callosum doesn't originate confirmed calls and ignores the member. The mark is advice to the origin's user interface: the module's own `operator.confirm` remains the check.
-
-**Operation `deferrable` (`deferred-v1`).** A tool or management operation MAY carry `"deferrable": true`, advertising that it supports deferred calls. When absent the operation is not deferrable. Rules:
-- **Sender.** The mark is emitted only on a session with negotiated `deferred-v1`, when the provider declares `scope-federated/v1` and its local `operation_deferral` map has the JSON boolean `true` for `tool:<name>` or `management:<name>`, respectively. Other values and keys do not mark an operation. Exposure and the other operation filters still apply; the mark never exposes an otherwise hidden operation.
-- **Receiver.** Only the JSON boolean `true` marks an operation as deferrable. Any other value means not deferrable and does not drop the operation. On a session without negotiated `deferred-v1`, a received mark is ignored. The translated catalog and its persisted away-state copy retain the mark, so an origin can use the last fresh catalog while the peer is away. The serving side still checks the current provider before admitting a deferred call; a catalog mark is not authority to bypass that check.
 
 - A receiver applies a snapshot iff `generation` exceeds the last applied generation for the peer's current incarnation; an unseen incarnation (peer's store was recreated) resets the expectation and any generation is accepted as the new baseline. Stale generations are ignored silently.
 - **Identifier validation (receiver, during §7.2 filtering):** `module_id` and tool `name` MUST be 1–128 bytes of printable ASCII excluding `:`, `.`, and whitespace; entries failing this are dropped (module or tool respectively).
@@ -892,20 +897,6 @@ away providers. Reconnect clears away. Unpair, tombstone, verification loss and
 a rejecting Class-A catalog violation (§7.2's normative wire caps) withdraw the
 providers and discard the catalog.
 Phones and sims retain their existing disconnect behavior.
-
-Deferred-call unpair cleanup is two steps, not one transaction. Roster retirement
-commits first; a separate transaction then marks the peer's queued deferred
-requests `target_gone` and settles their still-unsettled `send_log` rows
-`ambiguous`. A startup sweep repeats that cleanup after a crash between the two
-steps. A `send_log` row that already has a final outcome (`recorded` or
-`not_sent`) keeps it; only rows still waiting for one become `ambiguous`.
-Suspension with the same roster pairing holds queued work and leaves unsettled
-rows alone.
-
-Deferred result notices use the computer name shown by local away notices,
-captured when the request is submitted. A static profile name does not require
-an account-registry row. The fingerprint is used only when no name is available;
-later renames do not change stored results or notice retries.
 
 - One loopback provider connection per (peer, remote module), module id `fed:<fp>:<module_id>`, one HELLO each, under the P2 `fed:` prefix reservation (owner nonce = the fed-module's own launch nonce). Unverified peers build **no** loopback providers even if they advertise a non-empty catalog.
 - `concurrency` is copied through (role fidelity). `trust_tier` on the re-exported manifest is **locally decided**: v0 stamps `untrusted` (conservative; a phase-2 profile knob may raise it). The remote's own trust claims are never copied.
@@ -1237,26 +1228,6 @@ Because the peer retains no pure-call outcome for recovery, session loss after a
 
 **I3/I4 carve-out (explicit; broker-confirmed).** The AUDIT log never stores arguments or results (§8.4, unchanged). The effects ledger is different by design necessity: it persists the opaque TERMINAL BODY of **ledgered mutating effects ONLY** — that body is the recorded outcome dedup re-serves; pure calls never touch the ledger, so the retained-body surface is exactly the mutation-outcome set, nothing broader — and nothing else (never call arguments). The trust analysis: the ledger lives on the serving machine, which executed the call and held the result anyway — persistence extends DURATION on the same trust domain, never AUDIENCE across machines. Bodies are stored opaque, never parsed or logged, encrypted at rest only insofar as the store is, and pruned by watermark or confirmation, plus grace. Bounds: per-peer ledger quotas (`max_ledger_rows_per_peer` default 4096, `max_ledger_bytes_per_peer` default 256 MiB, profile knobs); a mutating call that would exceed either is refused pre-dispatch with `fed_ledger_full` (typed, zero dispatch — the origin surfaces it; the fix is watermark advancement or quota raise). Byte-quota accounting is PROSPECTIVE (r6.1, receiver-local): an admitted effect charges the negotiated per-call body cap as a worst-case reservation until its outcome is recorded (actual size) or the row is pruned or definitively abandoned; `fed_ledger_full` fires when settled bytes plus outstanding reservations plus the new reservation would exceed the quota. The byte quota is a logical worst-case outcome-body commitment, not a stored-bytes-so-far meter — a peer whose negotiated body cap times its unresolved admissions reaches the quota is refused before dispatch even while stored bytes are far below it.
 
-**Deferred mutations (`deferred-v1`).** A ledger row admitted with
-`deferred:true` carries a persisted `deferred` flag and also charges a per-peer
-deferred sub-quota: one quarter of the main ledger quota in both rows and bytes
-(by default 1,024 rows and 64 MiB out of 4,096 rows and 256 MiB). The flag and
-both quota usages survive restart. A deferred mutation reserves **1 MiB** in
-both quotas, instead of the negotiated per-call body cap; its reply is capped
-at 1 MiB (and remains subject to the negotiated cap). A larger reply is replaced
-by the serving-recorded `fed_body_too_large` outcome, as for the ordinary cap.
-Settlement reduces both byte charges to the recorded size. Admission,
-settlement, orphan release (abandoned admissions and drained orphans),
-`not_dispatched` recording and both pruning paths update the sub-quota in the
-same transaction as the row and main quota. Once a newer attested origin
-generation supersedes an incarnation, that incarnation's rows and bytes no
-longer charge either quota. A `not_dispatched` row releases both byte
-reservations but retains its row charge in both quotas until pruning. Thus the
-default 64 MiB sub-quota permits at most 64 unsettled deferred mutations per
-peer. If only the sub-quota is full, refuse `fed_deferred_quota_full` before
-admission, with no row; if both quotas are full, `fed_ledger_full` wins. Pure
-deferred calls write no ledger row and spend neither quota.
-
 **Origin obligations (send-log, design §6.1):**
 - Before the first network write of a mutating call: a durable (fsynced) `intent` row keyed by the effect id. After the write: mark `sent` (durability optional — recovery treats `intent` and `sent` identically). Before the local consumer sees any terminal: the outcome row is durable.
 - **One ordered mutating lane per peer, across sessions.** The serving fence assumes mutating arrival order matches seq order; TCP guarantees order only within one session. The origin therefore never admits mutating seq N+k to the network — on ANY session — before every mutating seq ≤ N toward that peer has terminally settled or the sessions carrying them have been declared lost and their effects entered recovery. During rotation, new mutating calls wait through the drain and redial; mutating seq N+k is not written on the successor until every earlier mutating seq ≤ N has terminally settled or entered recovery. Pure calls are exempt from lane ordering, but calls issued after the rotation trigger park for the successor rather than moving to another session during the drain.
@@ -1266,7 +1237,7 @@ deferred calls write no ledger row and spend neither quota.
 1. **Dedup:** exact recorded hit → re-send the RECORDED terminal (byte-verbatim body and the recorded binary flag), zero dispatch. The serving ledger persists the response's binary flag with its outcome body, including late outcomes recorded after an advisory. Error outcomes are stored and replayed with `binary:false`; stores upgraded from before binary-flag recording read existing outcomes as `binary:false`. A replay whose body exceeds the current negotiated cap sends an empty body with `body_omitted:true` and `binary:false`, without changing the stored outcome or its flag.
 2. **Expired:** seq ≤ the expired floor (and not a recorded hit) → `fed_outcome_expired`, zero dispatch, never a fabricated outcome. (The floor stands in for per-row tombstones: anything at or below it was either settled-and-pruned or fenced when the floor advanced; a floor answer is honest for both.)
 3. **Fence:** seq at-or-below the high-water mark → `fed_seq_fenced`, zero dispatch. (Unseen incarnation → fresh fence space; old-incarnation rows keep answering dedup until pruned.)
-4. **Quota:** over either main per-peer ledger quota → `fed_ledger_full`, zero dispatch. For a deferred mutation, only after the main quota passes, over either deferred sub-quota → `fed_deferred_quota_full`, zero dispatch and no row. The new-call validation, final-hop deferrability check and placement in §8.11 run between the fence and this quota step.
+4. **Quota:** over either per-peer ledger quota → `fed_ledger_full`, zero dispatch. The new-call validation and placement in §8.11 run between the fence and this quota step.
 5. **Execution slot (§8.7):** try-acquire one non-waiting execution permit from the per-peer-static-key budget. (The §8.3 exposure/validation checks run before quota, in the §8.11 receiver order, and are likewise zero-dispatch.) Failure → the serving side sends `fed_busy`, zero dispatch, no admitted row; the ORIGIN, on receiving it, durably settles its send-log row `not_sent` (proof-of-non-execution, §8.5). Every zero-dispatch answer — steps 1–4 above and the §8.3 refusals — acquires NO permit; only this step, on the path that actually dispatches, does. Ownership pre-commit belongs to the admission attempt and transfers to the dispatch at commit, released only per the §8.7 lifetime rules.
 6. **Admission row, then dispatch, then outcome row.** A durable `admitted` row is fsynced BEFORE local dispatch; the terminal outcome row is fsynced BEFORE the terminal `call_frame` is sent. Outcome-before-reply makes a clean ledger answer authoritative; admitted-before-dispatch makes the crash window enumerable — on serving restart, every `admitted`-without-outcome row joins the ORPHAN SET for its origin, and `effect_status` for exactly those effects answers `not_found` + `ledger_complete:false`. For every other in-epoch, in-retention effect the ledger's answer is complete: miss = proof of non-execution.
 7. **Retention:** a settled row lives until the origin's confirmed settlement watermark or a confirmed range naming it passes it, plus a bounded reachable-time grace (per-peer PROFILE knob `ledger_retention_grace_ms`, default 24 h); confirmation deletion waits for the same 24 h reachable-time grace as watermark pruning. Watermark pruning advances the expired floor; confirmation deletion removes only `recorded` and `not_dispatched` rows and does NOT advance the expired floor. Orphan-set entries are pruned by the watermark rule only, never by confirmation (the origin advancing its settlement watermark past an orphaned seq declares it durably settled-as-ambiguous on the origin side — the serving side no longer owes an answer). **Retention is floor-bounded by the watermark co-definition:** a configured retention below the age of any unsettled effect would break reconciliation; the fed-module REFUSES such a configuration fail-loud at profile load/reload (never clamps silently), and pruning never removes a row that neither the watermark nor a confirmed range has passed, regardless of the knob.
@@ -1333,7 +1304,7 @@ live hello and answer epochs agree, and must settle `ambiguous` otherwise.
 
 **Ledgered terminal disposition (exhaustive).** Before consumer delivery, the origin durably classifies a ledgered effect's terminal as exactly ONE of:
 - **`recorded`** — a body-present `response`, a module-originated `error`, a recorded replay, or the serving-recorded `fed_body_too_large` cap substitution (the cap-compliant terminal IS the recorded outcome, stored==transmitted).
-- **`not_sent`** — a refusal that PROVES non-execution: `fed_claim_unsupported` (always before admission), `fed_not_deferrable` (the registered provider fails the final-hop deferrability check, §8.11), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (r6.9, §8.3), `fed_busy` (§8.7 step 5 — no admitted row exists), `fed_ledger_full` and `fed_deferred_quota_full` (quota refusals precede permit, admitted row, and dispatch), `fed_duplicate_effect` (cross-class collision below — refused before any admitted row or dispatch), `fed_not_ready` (§8.3: the serving side sends it only from checks that run before ledger admission and before the dispatch fence lets the call run, so the module never saw the call), and `fed_target_unavailable`/`fed_internal` ONLY when emitted under the §8.5 provably-before-dispatch rule. Both deferred refusals write no ledger row.
+- **`not_sent`** — a refusal that PROVES non-execution: `fed_claim_unsupported` (always before admission), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (r6.9, §8.3), `fed_busy` (§8.7 step 5 — no admitted row exists), `fed_ledger_full` (quota refusals precede permit, admitted row, and dispatch), `fed_duplicate_effect` (cross-class collision below — refused before any admitted row or dispatch), `fed_not_ready` (§8.3: the serving side sends it only from checks that run before ledger admission and before the dispatch fence lets the call run, so the module never saw the call), and `fed_target_unavailable`/`fed_internal` ONLY when emitted under the §8.5 provably-before-dispatch rule.
 - **`ambiguous`** — `fed_claim_mismatch` (the effect belongs to a different claim), `fed_seq_fenced` (a fenced seq may be an admitted orphan whose outcome is unknown) or `fed_outcome_expired` (the effect may have been executed and pruned). Neither proves non-execution; neither is retried.
 - **UNSETTLED, pending reconciliation** — the four NON-SETTLING control advisories `fed_deadline`, `fed_cancelled`, `fed_shutdown`, `fed_dispatch_ambiguous`, and any `body_omitted:true` replay: receipt MUST NOT settle the send-log or advance the confirmed watermark; §8.8 recovery reconciliation is the settler. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
 
@@ -1427,7 +1398,6 @@ retry a **change request**. Branch on `code`, never on `message`:
 | `fed_claim_mismatch` | possibly forwarded | The effect is already associated with a different claim. |
 | `fed_claim_unsupported` | never sent | The route attribution was not accepted, or the call could not carry its claim. |
 | `fed_deadline` | possibly forwarded | The deadline expired before a result could be delivered. |
-| `fed_deferred_quota_full` | never sent | The peer refused a deferred attempt before admission because its quota was full. |
 | `fed_dispatch_ambiguous` | possibly forwarded | Dispatch or recovery could not establish an outcome, or a replay omitted the result. |
 | `fed_duplicate_effect` | never sent | The peer refused this invocation because its effect ID was already in use. |
 | `fed_effects_unsupported` | never sent | The peer did not negotiate the ledger feature needed to send a change. |
@@ -1436,7 +1406,6 @@ retry a **change request**. Branch on `code`, never on `message`:
 | `fed_limits_unsupported` | never sent | The peer did not advertise the required serving subscription cap. |
 | `fed_mutability_stale` | never sent | The peer refused a call declared pure because the current operation requires ledgering. |
 | `fed_not_authorized` | never sent | The local caller was not authorized to use the re-export. |
-| `fed_not_deferrable` | never sent | The serving module did not allow deferred invocation of the requested operation. |
 | `fed_not_exposed` | possibly forwarded | An exposure check refused the request; for watches this can happen after the module was asked to open the stream. |
 | `fed_not_ready` | never sent | The serving side had not established the module's exposure settings. |
 | `fed_not_sent` | never sent | Recovery proved that the module never received the change. |
@@ -1707,12 +1676,11 @@ truncated or silently stripped on a negotiated session.
 
 Receiver order is normative:
 
-1. Decode `deferred`, when present on a `call`, as any strict JSON value; its
-   type never causes a header decode failure.
-2. Enforce the negotiated-feature rules: `on_behalf_of` without `on-behalf-v1`,
-   or any `deferred` member without `deferred-v1`, is a §12 protocol violation.
-3. Read the ledger, floor and fence in §8.8 order, before checking a new claim
-   or deferred marker.
+1. Detect the retired `deferred` member by presence, including `null`. A marked
+   call can replay or receive a fence answer but cannot admit new work.
+2. Enforce the negotiated-feature rule: `on_behalf_of` without `on-behalf-v1`
+   is a §12 protocol violation.
+3. Read the ledger, floor and fence in §8.8 order before checking a new claim.
    Claim identity is immutable metadata on every durable row, never part of its
    effect key. For an existing admitted, recorded or not-dispatched row, compare
    the incoming claim before any replay: mismatch answers `fed_claim_mismatch`
@@ -1724,43 +1692,27 @@ Receiver order is normative:
    mutating high-water fence, so pure seq N may follow mutating seq N+1.
    An existing effect is answered here; none of the new-call checks below runs
    or replaces a replay with a not-sent refusal.
-4. For a new call only, refuse malformed/unknown claims, **any claim from a
-   non-`computer` peer**, a `deferred` value other than `true`, or
-   `deferred:true` without `on_behalf_of`, with `fed_bad_call` before admission.
-   The session lives.
-5. Apply §8.3 body, exposure, payload and mutability checks. An operation's
-   deferrability is revealed only after these checks pass.
-6. For a deferred call only, check the live provider registry: a registered
-   provider must declare `scope-federated/v1` and
-   `operation_deferral["tool:<name>"|"management:<name>"]` equal to `true` for
-   the requested surface and operation. Otherwise refuse `fed_not_deferrable`;
-   an unregistered provider (for example, while restarting) instead gets
-   `fed_busy`. Both answers precede placement and admission and write no row.
-   A provider that passes necessarily supports the claim, so a downgraded
-   provider never reaches `fed_claim_unsupported` for a deferred call.
-7. A flow/run claim to a provider not declaring `scope-federated/v1` is refused
+   If the marked effect is fresh, refuse it with `fed_bad_call` before admission.
+4. For a new call only, refuse malformed or unknown claims and **any claim from
+   a non-`computer` peer** with `fed_bad_call` before admission. The session lives.
+5. Apply §8.3 body, exposure, payload and mutability checks.
+6. A flow/run claim to a provider not declaring `scope-federated/v1` is refused
    `fed_claim_unsupported`, with no ledger row or claim-budget spend. Agent and
    worker claims to such a provider use legacy claimless provider behavior.
    Declarations come from local `catalog.list` `capabilities.provides`. The daemon
    also refuses a flow/run bind if the target loses the declaration meanwhile.
-8. Find/create the claim scope and install a carrier naming the provider's
+7. Find/create the claim scope and install a carrier naming the provider's
    daemon-verified principal, permitting it to open onward routes under this
-   scope to Cingulate only, before dispatch. Any placement failure answers `fed_busy`, never falling back
-   to the base scope. A deferred call uses its own claim scope with
-   `stamp_required:true` in its `FederatedAttributes`, before any legacy
-   unstamped-provider path. If the provider loses `scope-federated/v1` before
-   bind, the daemon refuses `federated_stamp_required` instead of stripping the
-   stamp; after admission this follows §8.8's durable `not_dispatched` path,
-   not a rowless refusal. A placement failure takes no permit, writes no row
-   and changes neither quota. Claim scopes are children of the pairing's base,
-   use fresh random refs, persist while idle, and end in the same apply whenever that base
-   ends or re-epochs. Routes close after 60 seconds idle; scopes do not.
-9. Only now, for a mutation, check the main quota, then the deferred sub-quota
-   when applicable, acquire the §8.7 permit and write the admitted row; then
-   dispatch. A deferred row reserves 1 MiB in both quotas (§8.8).
-   `fed_ledger_full` takes precedence over `fed_deferred_quota_full` when both
-   quotas are full. Pure calls skip ledger admission and quotas but still need
-   the execution permit. No execution permit is held across placement.
+   scope to Cingulate only, before dispatch. Any placement failure answers
+   `fed_busy`, never falls back to the base scope, takes no permit, writes
+   no row and does not change the ledger quota. Claim scopes are children of the
+   pairing's base, use fresh random refs, persist while idle, and end in the same
+   apply whenever that base ends or re-epochs. Routes close after 60 seconds idle;
+   scopes do not.
+8. Only now, for a mutation, check the ledger quota, acquire the §8.7 permit and
+   write the admitted row; then dispatch. Pure calls skip ledger admission and
+   quotas but still need the execution permit. No execution permit is held
+   across placement.
 
 Claim scopes per peer are capped at min(`max_in_flight`,64), with idle LRU
 scope eviction; creation is capped at 60 per peer/hour and 600 per stack/hour.
@@ -1810,10 +1762,8 @@ the caller's bind identity or arguments. A verified reserved module or direct
 principal supplies `principal` even without a scope; an absent or unverified
 principal supplies no `origin`. The project is included only when both project
 keys are stamped. A run contributes its stamped `run_id`; a flow contributes
-its stamped `agent_id` if present. A newly submitted deferred call captures
-these same facts at submission; an older queued item never reconstructs missing
-facts. The existing local refusal rules remain in force. Without
-`call-origin-v1`, the sender uses the old wire shape: no `origin`, and no new
+its stamped `agent_id` if present. The existing local refusal rules remain in
+force. Without `call-origin-v1`, the sender uses the old wire shape: no `origin`, and no new
 members on run or flow claims. Watches carry no `origin` in v1; `subscribe`
 and share headers remain closed.
 

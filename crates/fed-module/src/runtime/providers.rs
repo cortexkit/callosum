@@ -354,10 +354,6 @@ impl ProviderSet {
             .filter(|module| reexportable_for_peer(&self.fingerprint, self.roster.1, module))
             .map(|module| (module.module_id.clone(), module))
             .collect();
-        self.shared.dispatch.deferred_activation.catalog(
-            &self.fingerprint,
-            incoming.values().map(|module| (*module).clone()).collect(),
-        );
         let mut manifests = match manifest_preflight_outcome(
             preflight_manifests(
                 &mut self.manifest_cache,
@@ -613,7 +609,6 @@ impl ProviderSet {
             spawned.registration.commit();
         }
         catalog_reservation.commit(self.providers.len());
-        self.shared.dispatch.deferred_activation.wake.notify_one();
         self.shared.health.set_catalog_refusal_for_peer(
             self.admission
                 .health
@@ -684,10 +679,10 @@ impl ProviderSet {
             #[cfg(test)]
             metadata_parse_count: AtomicU64::new(0),
         });
-        let activation_endpoint = self
+        let inventory_registration = self
             .shared
             .dispatch
-            .deferred_activation
+            .remote_provider_registrations
             .register(Arc::clone(&handler));
         #[cfg(test)]
         if self
@@ -700,7 +695,7 @@ impl ProviderSet {
             };
             let task = tokio::spawn(ProviderServeTask::new(
                 async move {
-                    let _activation_endpoint = activation_endpoint;
+                    let _inventory_registration = inventory_registration;
                     std::future::pending::<()>().await;
                 },
                 termination,
@@ -739,7 +734,7 @@ impl ProviderSet {
             .serve_with_handle(
                 &self.shared.connection_file,
                 manifest,
-                reexport::DeferredProviderHandler(handler),
+                reexport::SharedProviderHandler(handler),
             )
             .await
         {
@@ -760,7 +755,7 @@ impl ProviderSet {
         };
         let task = tokio::spawn(ProviderServeTask::new(
             async move {
-                let _activation_endpoint = activation_endpoint;
+                let _inventory_registration = inventory_registration;
                 if let Err(e) = serve_future.await {
                     tracing::warn!(target: "runtime", "re-export provider serve loop ended: {e}");
                 }

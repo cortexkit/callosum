@@ -6,40 +6,6 @@ fn module(id: &str) -> Value {
 }
 
 #[test]
-fn deferred_catalog_away_copy_retains_only_marks_negotiated_when_observed() {
-    let body = serde_json::to_vec(&json!({"modules":[{
-        "module_id":"provider", "module_version":"1", "concurrency":"serial",
-        "tools":[{"name":"read", "execution_mode":"pure", "schema":{}, "deferrable":true}],
-        "management":{"operations":[{"name":"usage.get", "kind":"query", "deferrable":true}]}
-    }]}))
-    .unwrap();
-    for negotiated in [false, true] {
-        let stored = catalog_body_for_storage(&body, negotiated);
-        // Away restoration trusts only a stamp written from local negotiation.
-        let restored = translate_and_validate_stored_catalog(&stored).unwrap();
-        assert_eq!(restored.len(), 1);
-        assert_eq!(restored[0].tools.len(), 1);
-        assert_eq!(restored[0].tools[0].deferrable, negotiated);
-        let operations = &restored[0].management.as_ref().unwrap().operations;
-        assert_eq!(operations.len(), 1);
-        assert_eq!(operations[0].deferrable, negotiated);
-    }
-    let legacy = translate_and_validate_stored_catalog(&body).unwrap();
-    assert!(!legacy[0].tools[0].deferrable);
-    assert!(!legacy[0].management.as_ref().unwrap().operations[0].deferrable);
-    let mut forged: Value = serde_json::from_slice(&body).unwrap();
-    forged["$callosum.store.peer_catalog.deferred-v1"] = json!(true);
-    let stored = catalog_body_for_storage(&serde_json::to_vec(&forged).unwrap(), false);
-    let restored = translate_and_validate_stored_catalog(&stored).unwrap();
-    assert!(!restored[0].tools[0].deferrable);
-    assert!(!restored[0].management.as_ref().unwrap().operations[0].deferrable);
-    assert!(serde_json::from_slice::<Value>(&stored)
-        .unwrap()
-        .get("$callosum.store.peer_catalog.deferred-v1")
-        .is_none());
-}
-
-#[test]
 fn stored_away_catalog_withholds_watches_until_live_subscription_republish() {
     use subc_protocol::manifest::{OperationDelivery, ProviderRole};
 
@@ -63,70 +29,55 @@ fn stored_away_catalog_withholds_watches_until_live_subscription_republish() {
     }]}))
     .unwrap();
 
-    for deferred_v1 in [false, true] {
-        let live_negotiation = CatalogNegotiation {
-            subscriptions: true,
-            deferred_v1,
-        };
-        let live = translate_and_validate_catalog(&body, live_negotiation).unwrap();
-        assert_eq!(live.len(), 2);
-        assert_eq!(live[0].tools[0].deferrable, deferred_v1);
-        let operations = &live[0].management.as_ref().unwrap().operations;
-        assert_eq!(operations.len(), 2);
-        assert!(operations.iter().all(|op| op.deferrable == deferred_v1));
-        let manifest = crate::reexport::reexport_manifest("peer", &live[0]);
-        assert_eq!(
-            manifest.operation_delivery["usage.watch"],
-            OperationDelivery::Watch
-        );
+    let live_negotiation = CatalogNegotiation {
+        subscriptions: true,
+    };
+    let live = translate_and_validate_catalog(&body, live_negotiation).unwrap();
+    assert_eq!(live.len(), 2);
+    let operations = &live[0].management.as_ref().unwrap().operations;
+    assert_eq!(operations.len(), 2);
+    let manifest = crate::reexport::reexport_manifest("peer", &live[0]);
+    assert_eq!(
+        manifest.operation_delivery["usage.watch"],
+        OperationDelivery::Watch
+    );
 
-        let stored = catalog_body_for_storage(&body, deferred_v1);
-        let restored = translate_and_validate_stored_catalog(&stored).unwrap();
-        assert_eq!(
-            restored.len(),
-            1,
-            "away watch-only and forbidden modules disappear"
-        );
-        assert_eq!(restored[0].tools[0].deferrable, deferred_v1);
-        let operations = &restored[0].management.as_ref().unwrap().operations;
-        assert_eq!(operations.len(), 1);
-        assert_eq!(operations[0].name, "usage.get");
-        assert_eq!(operations[0].deferrable, deferred_v1);
-        assert!(restored[0].operation_delivery.is_empty());
-        let manifest = crate::reexport::reexport_manifest("peer", &restored[0]);
-        assert!(manifest.operation_delivery.is_empty());
-        let operations = manifest
-            .provides
+    let restored = translate_and_validate_stored_catalog(&body).unwrap();
+    assert_eq!(
+        restored.len(),
+        1,
+        "away watch-only and forbidden modules disappear"
+    );
+    let operations = &restored[0].management.as_ref().unwrap().operations;
+    assert_eq!(operations.len(), 1);
+    assert_eq!(operations[0].name, "usage.get");
+    assert!(restored[0].operation_delivery.is_empty());
+    let manifest = crate::reexport::reexport_manifest("peer", &restored[0]);
+    assert!(manifest.operation_delivery.is_empty());
+    let operations = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        operations
             .iter()
-            .find_map(|role| match role {
-                ProviderRole::ManagementSurface { operations, .. } => Some(operations),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            operations
-                .iter()
-                .map(|op| op.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["usage.get"]
-        );
+            .map(|op| op.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["usage.get"]
+    );
 
-        for subscriptions in [false, true] {
-            let republished = translate_and_validate_catalog(
-                &body,
-                CatalogNegotiation {
-                    subscriptions,
-                    deferred_v1,
-                },
-            )
-            .unwrap();
-            let manifest = crate::reexport::reexport_manifest("peer", &republished[0]);
-            assert_eq!(
-                manifest.operation_delivery.contains_key("usage.watch"),
-                subscriptions
-            );
-            assert_eq!(republished[0].tools[0].deferrable, deferred_v1);
-        }
+    for subscriptions in [false, true] {
+        let republished =
+            translate_and_validate_catalog(&body, CatalogNegotiation { subscriptions }).unwrap();
+        let manifest = crate::reexport::reexport_manifest("peer", &republished[0]);
+        assert_eq!(
+            manifest.operation_delivery.contains_key("usage.watch"),
+            subscriptions
+        );
     }
 }
 

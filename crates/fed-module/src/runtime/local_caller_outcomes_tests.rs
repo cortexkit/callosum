@@ -10,6 +10,7 @@ const VECTORS: &str = concat!(
 const NEVER_SENT: &str = "never sent";
 const POSSIBLY_FORWARDED: &str = "possibly forwarded";
 const MODULE_ANSWER: &str = "module answer";
+const RETIRED_WAITING_CALL_CODES: &[&str] = &["fed_deferred_quota_full", "fed_not_deferrable"];
 
 fn documented_cases() -> BTreeMap<&'static str, &'static str> {
     let (_, section) = include_str!("../../../../docs/fed-wire.md")
@@ -340,12 +341,25 @@ async fn local_admission_and_examples_match_documented_local_outcomes() {
         assert!(examples.insert(code.clone(), body).is_none(), "{code}");
     }
     assert_eq!(
-        examples.keys().map(String::as_str).collect::<Vec<_>>(),
+        examples
+            .keys()
+            .map(String::as_str)
+            .filter(|code| !RETIRED_WAITING_CALL_CODES.contains(code))
+            .collect::<Vec<_>>(),
         rows.keys().copied().collect::<Vec<_>>()
     );
+    // The published v1 examples still include the old classifications. Keep
+    // their bytes pinned without treating the retired codes as current usage.
     let cases: Vec<_> = examples
         .into_iter()
-        .map(|(code, body)| json!({"class": rows[code.as_str()], "error": body}))
+        .map(|(code, body)| {
+            let class = if RETIRED_WAITING_CALL_CODES.contains(&code.as_str()) {
+                NEVER_SENT
+            } else {
+                rows[code.as_str()]
+            };
+            json!({"class": class, "error": body})
+        })
         .collect();
     let published = format!(
         "{}\n",

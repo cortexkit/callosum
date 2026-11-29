@@ -266,7 +266,6 @@ impl SessionPreparation {
                 .map(|feature| (*feature).to_string())
                 .chain(identity_features(
                     self.shared.dispatch.federated_scopes.get().is_some(),
-                    self.shared.catalog.supports_deferred_calls(),
                     self.shared.catalog.supports_call_origin()
                         && self
                             .admission
@@ -503,15 +502,10 @@ pub(super) fn hostname() -> String {
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "unknown-device".to_string())
 }
-fn identity_features(
-    on_behalf: bool,
-    deferred_daemon: bool,
-    call_origin: bool,
-) -> impl Iterator<Item = String> {
+fn identity_features(on_behalf: bool, call_origin: bool) -> impl Iterator<Item = String> {
     [
         on_behalf.then_some(fed_core::session::FEATURE_ON_BEHALF_V1),
         (on_behalf && call_origin).then_some(fed_core::session::FEATURE_CALL_ORIGIN_V1),
-        (on_behalf && deferred_daemon).then_some(fed_core::session::FEATURE_DEFERRED_V1),
     ]
     .into_iter()
     .flatten()
@@ -520,10 +514,14 @@ fn identity_features(
 
 #[cfg(test)]
 #[test]
-fn deferred_feature_requires_on_behalf_and_supported_daemon() {
+fn hello_does_not_offer_retired_waiting_calls() {
     for on_behalf in [false, true] {
         for daemon in [false, true] {
-            let features: Vec<_> = identity_features(on_behalf, daemon, daemon).collect();
+            let features: Vec<_> = SUPPORTED_FEATURES
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .chain(identity_features(on_behalf, daemon))
+                .collect();
             assert_eq!(
                 features
                     .iter()
@@ -536,12 +534,7 @@ fn deferred_feature_requires_on_behalf_and_supported_daemon() {
                     .any(|s| s == fed_core::session::FEATURE_CALL_ORIGIN_V1),
                 on_behalf && daemon
             );
-            assert_eq!(
-                features
-                    .iter()
-                    .any(|s| s == fed_core::session::FEATURE_DEFERRED_V1),
-                on_behalf && daemon
-            );
+            assert!(!features.iter().any(|feature| feature == "deferred-v1"));
         }
     }
 }

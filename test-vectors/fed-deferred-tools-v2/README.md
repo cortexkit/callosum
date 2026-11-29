@@ -1,6 +1,6 @@
 # Deferred-call tool vectors v2
 
-Callosum retired these tools; the vectors and regeneration instructions below are historical.
+Callosum retired waiting calls and these tools; the vectors and regeneration instructions below are historical.
 
 These local ToolProvider vectors complement the separate `fed-deferred-v1`
 fed-wire set. Version 2 uses the model-safe names `federation_call_when_online`,

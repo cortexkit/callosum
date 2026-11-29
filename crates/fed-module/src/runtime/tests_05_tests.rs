@@ -1919,12 +1919,6 @@
             vec![FEATURE_MGMT_V1, on_behalf]
         );
         assert_eq!(with(&[on_behalf]), Vec::<&str>::new());
-        let deferred = fed_core::session::FEATURE_DEFERRED_V1;
-        assert_eq!(
-            with(&[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, on_behalf, deferred]),
-            vec![FEATURE_MGMT_V1, FEATURE_EFFECTS_V1, on_behalf, deferred]
-        );
-        assert_eq!(with(&[deferred]), Vec::<&str>::new());
         // A negotiated leaf bridge is listed, so the hello line shows it.
         let leaf_bridge = fed_core::session::FEATURE_LEAF_BRIDGE_V1;
         assert_eq!(
@@ -1944,7 +1938,6 @@
         // so they sit outside `SUPPORTED_FEATURES`.
         for feature in [
             fed_core::session::FEATURE_ON_BEHALF_V1,
-            fed_core::session::FEATURE_DEFERRED_V1,
             fed_core::session::FEATURE_LEAF_BRIDGE_V1,
             fed_core::session::FEATURE_CALL_ORIGIN_V1,
             fed_core::remote_pair::FEATURE,
@@ -1976,7 +1969,7 @@
             FEATURE_MGMT_V1.into(),
             FEATURE_EFFECTS_V1.into(),
             fed_core::session::FEATURE_ON_BEHALF_V1.into(),
-            fed_core::session::FEATURE_DEFERRED_V1.into(),
+            "deferred-v1".into(),
             "future-\u{200b}feature\n".into(),
         ];
         let endpoint = RemoteEndpoint::Outbound("192.168.1.33:7841".parse().unwrap());
@@ -1998,7 +1991,6 @@
             FEATURE_MGMT_V1,
             FEATURE_EFFECTS_V1,
             fed_core::session::FEATURE_ON_BEHALF_V1,
-            fed_core::session::FEATURE_DEFERRED_V1,
         ]
         .into_iter()
         .map(str::to_string)
@@ -2012,7 +2004,7 @@
             .find(|r| r.message.contains(&peer.name))
             .unwrap();
         assert!(line.message.contains(
-            "settled features [mgmt-v1, effects-v1, on-behalf-v1, deferred-v1]"
+            "settled features [mgmt-v1, effects-v1, on-behalf-v1]"
         ), "{}", line.message);
     }
     #[cfg(test)]

@@ -1048,8 +1048,6 @@
             sharing: Default::default(),
             generation: 1,
             modules: vec![fed_core::catalog::LocalModule {
-                operation_deferral: Default::default(),
-                scope_federated: false,
                 module_id: "remote".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),

@@ -2542,12 +2542,6 @@ impl ConnectionManager {
         } else {
             ReconcileResult::Complete
         };
-        self.runtime
-            .shared
-            .dispatch
-            .deferred_activation
-            .wake
-            .notify_one();
         if result != ReconcileResult::Complete {
             return result;
         }

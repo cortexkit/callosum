@@ -382,8 +382,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 "scope-on-behalf-of/v1".into(), "flow-scopes/v1".into(),
                 "flow-identity-scopes/v1".into(), "agent-run-scopes/v1".into(),
-                subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
-                "route-authorize/v1".into()],
+                subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
         }))
@@ -1155,8 +1154,6 @@ async fn run_module(
     let roster_poller = rendezvous_runtime.spawn_roster_poller();
     let assertion_grace_sweeper = rendezvous_runtime.spawn_assertion_grace_sweeper();
     let exposure_recovery = rendezvous_runtime.spawn_exposure_recovery();
-    let deferred_activation = rendezvous_runtime.spawn_deferred_activation(handle.clone());
-    let deferred_delivery = rendezvous_runtime.spawn_deferred_delivery();
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
 
     // Three ways this process ends. The daemon closes the registration
@@ -1214,8 +1211,6 @@ async fn run_module(
     let teardown_started = std::time::Instant::now();
     tracing::info!(target: "callosum", "tearing down: {cause}");
     shutdown.cancel();
-    let _ = deferred_delivery.await;
-    let _ = deferred_activation.await;
     assertion_grace_sweeper.abort();
     let tasks = ServeTasks {
         listener: listener_task,
@@ -3086,8 +3081,7 @@ mod tests {
                 "flow-scopes/v1",
                 "flow-identity-scopes/v1",
                 "agent-run-scopes/v1",
-                "scope-workdir/v1",
-                "route-authorize/v1"
+                "scope-workdir/v1"
             ])
         );
         assert_eq!(wire["capabilities"]["requires"], json!([]));
@@ -4982,7 +4976,6 @@ mod tests {
         let recorded_without_a_body = |body_compacted| SendLogRow {
             outcome_binary: false,
             outcome_code: None,
-            deferred_request_id: None,
             incarnation: "origin-incarnation".to_string(),
             seq: 7,
             peer_fp: "peer".to_string(),
@@ -5149,7 +5142,6 @@ mod tests {
         let row = |state: &str| SendLogRow {
             outcome_binary: false,
             outcome_code: None,
-            deferred_request_id: None,
             incarnation: incarnation.to_string(),
             seq: 7,
             peer_fp: "peer".to_string(),

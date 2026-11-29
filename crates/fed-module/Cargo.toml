@@ -120,8 +120,6 @@ cortexkit-fed-client = { path = "../fed-client", features = ["test-probes"] }
 snow = { workspace = true }
 rusqlite = { workspace = true, features = ["hooks"] }
 cortexkit-test-support = "0.1.1"
-# Core's published inbox decoder; the waiting-call result notice round-trips through it.
-cortexkit-role-agent-inbox = "=0.1.0"
 # The end-to-end rigs spawn `ck-subc` with tokio::process. The feature was
 # reaching this crate through the now-removed subc-core dev-dep's own tokio
 # features; a test target's requirements are declared here, not inherited.

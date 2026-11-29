@@ -840,7 +840,7 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
     ) -> Result<(), String> {
-        self.accept_catalog(session_generation, generation, body, false)
+        self.accept_catalog(session_generation, generation, body)
             .await
             .map_err(|error| error.to_string())
     }
@@ -851,7 +851,6 @@ impl PeerLink {
         generation: u64,
         body: &[u8],
         credit: CatalogCredit,
-        peer_deferred_v1: bool,
     ) -> Result<(), CatalogAcceptError> {
         if !credit.is_held() {
             return Err(CatalogAcceptError::Peer(
@@ -859,7 +858,7 @@ impl PeerLink {
             ));
         }
         let result = self
-            .accept_catalog(session_generation, generation, body, peer_deferred_v1)
+            .accept_catalog(session_generation, generation, body)
             .await;
         drop(credit);
         result
@@ -870,7 +869,6 @@ impl PeerLink {
         session_generation: u64,
         generation: u64,
         body: &[u8],
-        peer_deferred_v1: bool,
     ) -> Result<(), CatalogAcceptError> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
@@ -881,10 +879,7 @@ impl PeerLink {
         let translated = self
             .translate_catalog(
                 body,
-                CatalogSource::Session(CatalogNegotiation {
-                    subscriptions,
-                    deferred_v1: peer_deferred_v1,
-                }),
+                CatalogSource::Session(CatalogNegotiation { subscriptions }),
             )
             .await;
         let modules = match translated {
@@ -932,7 +927,6 @@ impl PeerLink {
                 peer_incarnation,
                 generation,
                 body: body.to_vec(),
-                peer_deferred_v1,
             };
             if self.admission.is_computer() {
                 self.persist_catalog(&accepted, version)
@@ -958,9 +952,7 @@ impl PeerLink {
         let peer = *peer;
         let store = Arc::clone(store);
         let body = accepted.body.clone();
-        let peer_deferred_v1 = accepted.peer_deferred_v1;
         run_blocking("persist peer catalog", move || {
-            let body = catalog_body_for_storage(&body, peer_deferred_v1);
             for _ in 0..3 {
                 if store.save_peer_catalog(peer, version, &body, unix_now_ms())? {
                     return Ok(());

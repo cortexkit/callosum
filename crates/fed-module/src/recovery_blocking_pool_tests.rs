@@ -158,7 +158,6 @@ fn recorded_row(outcome_kind: Option<&str>, outcome_body: Option<&[u8]>) -> Send
     SendLogRow {
         outcome_binary: false,
         outcome_code: None,
-        deferred_request_id: None,
         incarnation: "origin-incarnation".to_string(),
         seq: 7,
         peer_fp: "peer".to_string(),

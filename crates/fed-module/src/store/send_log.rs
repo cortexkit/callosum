@@ -257,7 +257,7 @@ impl FedStore {
     ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
         let incoming_digest = send_log_body_digest(outcome_body);
-        let result = self.store.with_conn(|conn| {
+        self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4,
@@ -309,12 +309,7 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
-        })?;
-        #[cfg(test)]
-        if matches!(result, SettlementTransition::Applied) {
-            super::deferred::deferred_fault(super::deferred::DeferredFault::Settlement)?;
-        }
-        Ok(result)
+        })
     }
 
     /// Durably settle a recovery state without overwriting another winner.
@@ -329,7 +324,7 @@ impl FedStore {
             ));
         }
         let settled_ms = now_unix_ms();
-        let result = self.store.with_conn(|conn| {
+        self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE send_log
                  SET state = ?3, outcome_kind = NULL, outcome_body = NULL, settled_ms = ?4
@@ -355,12 +350,30 @@ impl FedStore {
             } else {
                 Ok(SettlementTransition::Conflict)
             }
+        })
+    }
+
+    /// Persist the peer's typed refusal alongside the local not-sent state.
+    pub(crate) fn send_log_settle_not_sent(
+        &self,
+        effect: &EffectRef,
+        code: Option<&str>,
+    ) -> Result<SettlementTransition, StoreError> {
+        let changed = core::with_write_transaction(self, |tx| {
+            let changed = tx.execute("UPDATE send_log SET state = 'not_sent', outcome_code = ?3,
+                settled_ms = ?4 WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
+                rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?, code, sql_seq(now_unix_ms(), "settled time")?])?;
+            Ok(changed != 0)
         })?;
-        #[cfg(test)]
-        if matches!(result, SettlementTransition::Applied) {
-            super::deferred::deferred_fault(super::deferred::DeferredFault::Settlement)?;
+        if changed {
+            return Ok(SettlementTransition::Applied);
         }
-        Ok(result)
+        Ok(match self.send_log_get(effect)? {
+            Some(row) if row.state == "not_sent" => {
+                SettlementTransition::AlreadyTerminal(Box::new(row))
+            }
+            _ => SettlementTransition::Conflict,
+        })
     }
 
     /// Non-terminal rows (`intent` or `sent`) consumed by the recovery slice.
@@ -370,7 +383,7 @@ impl FedStore {
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
                          created_ms, settled_ms, body_compacted, body_digest,
-                         outcome_code, deferred_request_id, outcome_binary
+                         outcome_code, outcome_binary
                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
                  WHERE mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY peer_fp ASC, incarnation ASC, seq ASC",
@@ -392,7 +405,7 @@ impl FedStore {
                 "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                          state, module, name, mutating, outcome_kind, outcome_body,
                          created_ms, settled_ms, body_compacted, body_digest,
-                         outcome_code, deferred_request_id, outcome_binary
+                         outcome_code, outcome_binary
                   FROM send_log INDEXED BY send_log_mutating_unsettled_peer_seq
                  WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
                  ORDER BY seq ASC",
@@ -556,7 +569,7 @@ impl FedStore {
             )?;
             let mut compact = transaction.prepare(
                 "UPDATE send_log SET outcome_body = NULL, body_compacted = 1, body_digest = ?3
-                 WHERE incarnation = ?1 AND seq = ?2 AND deferred_request_id IS NULL",
+                 WHERE incarnation = ?1 AND seq = ?2",
             )?;
             for (incarnation, seq, body_len, stored_digest) in &candidates {
                 let digest = match stored_digest {
@@ -840,7 +853,7 @@ pub(super) fn send_log_get_conn(
         "SELECT incarnation, seq, peer_fp, peer_incarnation, peer_ledger_epoch,
                 state, module, name, mutating, outcome_kind, outcome_body,
                 created_ms, settled_ms, body_compacted, body_digest,
-                outcome_code, deferred_request_id, outcome_binary
+                outcome_code, outcome_binary
          FROM send_log
          WHERE incarnation = ?1 AND seq = ?2",
         rusqlite::params![effect.incarnation, sql_seq(effect.seq, "effect seq")?],
@@ -874,8 +887,7 @@ fn row_to_send_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SendLogRow> {
         body_compacted: row.get::<_, i64>(13)? != 0,
         body_digest: row.get(14)?,
         outcome_code: row.get(15)?,
-        deferred_request_id: row.get(16)?,
-        outcome_binary: row.get(17)?,
+        outcome_binary: row.get(16)?,
     })
 }
 

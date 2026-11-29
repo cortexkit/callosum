@@ -2579,15 +2579,10 @@ after review and dependency confirmation; generation does not create the tag.
   are unchanged pending regeneration from the live rendezvous route by the
   cortexkit-cloud maintainers.
 
-## Stored deferred calls
+## Retired waiting calls
 
-Callosum no longer serves local deferred-call tools and has no local submission
-operation. Requests admitted earlier can still activate and settle under the
-fed-wire deferred-call protocol. Attempts reauthorize the stored source
-principal, scope owner/ref/epoch and expected claim against the original target.
-
-Eligible result notices still go to prefrontal via `inbox.post`. The notice
-content is text: a summary line followed by compact JSON with the request id,
-target and outcome. Results that fit are included as JSON or base64; larger or
-omitted results are described by `result_size`. A stored result does not depend
-on notice delivery succeeding.
+Waiting calls and their result notices are retired. Callosum no longer accepts
+submissions or sends notices for queued calls, and upgrading the store deletes
+the queue and its receipts and outbox. Runners choose a machine per tool using
+`tool_routes`; a call to an away provider is refused, not queued. An older peer
+may still offer `deferred-v1`, but callosum does not negotiate it.

@@ -52,44 +52,6 @@ fn map(roles: Vec<ProviderRole>) -> LocalModule {
         .expect("a module with tools or operations is advertised")
 }
 
-#[test]
-fn deferred_catalog_projects_operation_opt_in_and_provider_scope_capability() {
-    for supports_scope in [false, true] {
-        let mut entry = CatalogEntry::new(
-            "multi",
-            vec![
-                tool_role(&["echo"], Concurrency::Serial),
-                management_role(&["usage.get"], Concurrency::Serial, json!({})),
-            ],
-            vec![],
-        );
-        entry.operation_deferral = Some(
-            [
-                ("tool:echo".into(), true),
-                ("management:usage.get".into(), false),
-            ]
-            .into_iter()
-            .collect(),
-        );
-        if supports_scope {
-            entry.capabilities = Some(subc_protocol::manifest::CapabilityDeclarations {
-                provides: vec![subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.into()],
-                requires: vec![],
-                must_never_reach: vec![],
-            });
-        }
-        let module = local_module_from_catalog_entry(entry).unwrap();
-        assert_eq!(module.scope_federated, supports_scope);
-        assert_eq!(module.operation_deferral.get("tool:echo"), Some(&true));
-        assert_eq!(
-            module.operation_deferral.get("management:usage.get"),
-            Some(&false)
-        );
-        assert_eq!(module.is_deferrable("tool", "echo"), supports_scope);
-        assert!(!module.is_deferrable("management", "usage.get"));
-    }
-}
-
 fn tool_names(module: &LocalModule) -> Vec<&str> {
     module.tools.iter().map(|tool| tool.name.as_str()).collect()
 }

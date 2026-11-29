@@ -277,7 +277,6 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
         })]),
         fed_core::catalog::CatalogNegotiation {
             subscriptions: true,
-            deferred_v1: false,
         },
     )
     .unwrap();
@@ -656,7 +655,6 @@ async fn origin_watch_manifest_requires_nonzero_serving_cap() {
             &body,
             CatalogNegotiation {
                 subscriptions: session.supported(),
-                deferred_v1: false,
             },
         )
         .unwrap();
@@ -702,7 +700,6 @@ fn origin_watch_never_federate_operations_are_not_reexported() {
         &body,
         CatalogNegotiation {
             subscriptions: true,
-            deferred_v1: false,
         },
     )
     .unwrap();

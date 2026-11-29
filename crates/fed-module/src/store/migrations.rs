@@ -1592,4 +1592,21 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 VALUES ('peer_sharing_hub_move_default_v1', 0);
         ",
     },
+    Migration {
+        version: 78,
+        statements: "
+            DROP TABLE deferred_outbox;
+            DROP TABLE deferred_calls;
+            DROP TABLE deferred_receipts;
+            DROP TABLE deferred_retirement_boundary;
+            DROP TABLE deferred_terminal_usage;
+            DROP TABLE deferred_terminal_stack;
+            DROP INDEX send_log_deferred;
+            ALTER TABLE send_log DROP COLUMN deferred_request_id;
+            ALTER TABLE dedup_ledger DROP COLUMN deferred;
+            ALTER TABLE ledger_peer_usage DROP COLUMN deferred_row_count;
+            ALTER TABLE ledger_peer_usage DROP COLUMN deferred_reserved_bytes;
+            ALTER TABLE ledger_peer_usage DROP COLUMN deferred_settled_bytes;
+        ",
+    },
 ];

@@ -373,10 +373,6 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
 ];
 
 const NEVER_RESTORE_TABLES: &[&str] = &[
-    "deferred_calls",
-    "deferred_receipts",
-    "deferred_retirement_boundary",
-    "deferred_outbox",
     "dedup_ledger",
     "send_log",
     "ledger_meta",
@@ -482,7 +478,6 @@ const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "WITH RECURSIVE epoch_keys(peer_l
             FROM send_log INDEXED BY send_log_compaction_eligible_by_epoch
            WHERE peer_fp = ?1
              AND state = 'recorded'
-             AND deferred_request_id IS NULL
              AND body_compacted = 0
              AND outcome_body IS NOT NULL
              AND peer_ledger_epoch IS NOT NULL
@@ -493,7 +488,6 @@ const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "WITH RECURSIVE epoch_keys(peer_l
                 FROM send_log AS candidate INDEXED BY send_log_compaction_eligible_by_epoch
                WHERE candidate.peer_fp = ?1
                  AND candidate.state = 'recorded'
-                 AND candidate.deferred_request_id IS NULL
                  AND candidate.body_compacted = 0
                  AND candidate.outcome_body IS NOT NULL
                  AND candidate.peer_ledger_epoch IS NOT NULL
@@ -512,7 +506,6 @@ const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "WITH RECURSIVE epoch_keys(peer_l
               WHERE eligible.peer_fp = ?1
                 AND eligible.peer_ledger_epoch = epoch_keys.peer_ledger_epoch
                 AND eligible.state = 'recorded'
-                AND eligible.deferred_request_id IS NULL
                 AND eligible.body_compacted = 0
                 AND eligible.outcome_body IS NOT NULL
                 AND eligible.peer_ledger_epoch IS NOT NULL
@@ -530,7 +523,6 @@ const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
         AND peer_ledger_epoch = ?2
         AND mutating = 1
         AND state = 'recorded'
-        AND deferred_request_id IS NULL
         AND body_compacted = 0
         AND outcome_body IS NOT NULL
         AND settled_ms IS NOT NULL
@@ -1291,9 +1283,6 @@ pub struct SendLogRow {
     pub mutating: bool,
     pub outcome_kind: Option<String>,
     pub outcome_code: Option<String>,
-    /// Retained until the durable settlement has been applied to the linked
-    /// deferred request, so recovery can reconcile the winning outcome.
-    pub deferred_request_id: Option<String>,
     pub outcome_body: Option<Vec<u8>>,
     pub outcome_binary: bool,
     pub created_ms: u64,
@@ -1399,7 +1388,6 @@ pub enum LedgerAdmitDecision {
     LedgerFull {
         reservation_driven: bool,
     },
-    DeferredQuotaFull,
     Busy,
 }
 
@@ -1440,10 +1428,6 @@ pub struct PeerLedgerMeta {
     pub incarnation: String,
     pub meta: LedgerMeta,
 }
-
-/// Deferred mutations reserve this many reply bytes in the main serving-ledger
-/// quota and its deferred sub-quota.
-pub const DEFERRED_REPLY_CAP_BYTES: u64 = 1024 * 1024;
 
 /// Transactional per-peer serving-ledger usage across every origin incarnation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1570,16 +1554,13 @@ struct RelayRetentionSchedule {
 
 const NONE_SEQ: i64 = -1;
 
-type LedgerRowState = (String, Option<String>, Option<Vec<u8>>, i64, bool, bool);
+type LedgerRowState = (String, Option<String>, Option<Vec<u8>>, i64, bool);
 
 #[derive(Clone, Copy, Default)]
 struct LedgerUsageRow {
     row_count: i64,
     reserved_bytes: i64,
     settled_bytes: i64,
-    deferred_row_count: i64,
-    deferred_reserved_bytes: i64,
-    deferred_settled_bytes: i64,
     superseded_through_generation: u64,
 }
 
@@ -1602,9 +1583,6 @@ struct PrunedLedgerRows {
     charged_row_count: u64,
     charged_reserved_bytes: u64,
     charged_settled_bytes: u64,
-    deferred_row_count: u64,
-    deferred_reserved_bytes: u64,
-    deferred_settled_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1886,21 +1864,151 @@ mod tests {
     include!("store/tests_08_tests.rs");
     include!("store/enrollment_tests.rs");
 
+    fn store_at_schema(root: &Path, through: u32) -> SqliteStore {
+        let store = open_sqlite(&descriptor(root)).unwrap();
+        let last = MIGRATIONS.partition_point(|migration| migration.version <= through);
+        store.migrate("fed", &MIGRATIONS[..last]).unwrap();
+        backfill_rdv_tombstone_summaries(&store).unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO fed_identity (id, incarnation, ledger_epoch) VALUES (0, ?1, ?2)",
+                    [
+                        uuid::Uuid::new_v4().to_string(),
+                        uuid::Uuid::new_v4().to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+    }
+
+    fn seed_retired_call(store: &SqliteStore) {
+        store.with_conn(|conn| conn.execute_batch(
+            "INSERT INTO deferred_calls (request_id, namespace, client_request_id,
+               admission_context, target_fingerprint, pairing_id, surface, module,
+               name, mutability, admitted_ms, deadline_ms, state, not_before_ms,
+               result_body, terminal_ms, outbox_pending)
+             VALUES ('old-call', 'agent', 'old-client', '{}', 'peer', 'pair', 'tool',
+               'stub', 'send', 'mutating', 1, 2, 'settled', 1, X'FF', 2, 1);
+             INSERT INTO deferred_outbox VALUES ('old-call', 2, 2, 0);
+             INSERT INTO deferred_receipts VALUES ('agent', 'old-client', 'old-call', zeroblob(32), 1, 1);
+             INSERT INTO deferred_retirement_boundary VALUES (1, 1);",
+        )).unwrap();
+    }
+
+    fn retired_schema_objects(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema
+             WHERE name GLOB 'deferred_*' OR name = 'send_log_deferred'",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    #[test]
+    fn retirement_migration_drops_waiting_tables_and_keeps_the_main_ledger() {
+        let root = temp_dir("waiting-call-upgrade");
+        let old = store_at_schema(&root, crate::sharing::HUB_MOVE_SHARING_SCHEMA);
+        seed_retired_call(&old);
+        old.with_conn(|conn| {
+            assert_eq!(retired_schema_objects(conn)?, 14);
+            // Marked and ordinary rows were both charged to the main ledger.
+            // Their replay fences and main charges must survive the migration.
+            conn.execute_batch(
+                "INSERT INTO dedup_ledger (peer_fp, incarnation, seq, state, outcome_kind,
+                   outcome_body, admitted_ms, recorded_ms, admitted_reachable_ms,
+                   recorded_reachable_ms, reservation_bytes, outcome_binary, deferred)
+                 VALUES ('peer', 'old-peer', 1, 'recorded', 'response', X'FF', 1, 2, 0, 0, 0, 1, 1),
+                        ('peer', 'old-peer', 2, 'admitted', NULL, NULL, 1, NULL, 0, NULL, 17, 0, 0);
+                 INSERT INTO ledger_peer_usage (peer_fp, row_count, reserved_bytes, settled_bytes,
+                   deferred_row_count, deferred_reserved_bytes, deferred_settled_bytes)
+                 VALUES ('peer', 2, 17, 1, 1, 0, 1);",
+            )
+        })
+        .unwrap();
+        drop(old);
+
+        let store = FedStore::open(&descriptor(&root)).unwrap();
+        store.store.with_conn(|conn| {
+            assert_eq!(current_schema_version(conn)? as usize, STORE_SCHEMA_VERSION);
+            assert_eq!(retired_schema_objects(conn)?, 0);
+            let columns: i64 = conn.query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('dedup_ledger') WHERE name = 'deferred')
+                      + (SELECT count(*) FROM pragma_table_info('ledger_peer_usage') WHERE name GLOB 'deferred_*')
+                      + (SELECT count(*) FROM pragma_table_info('send_log') WHERE name = 'deferred_request_id')",
+                [], |row| row.get(0),
+            )?;
+            assert_eq!(columns, 0);
+            assert_eq!(conn.query_row(
+                "SELECT outcome_body, outcome_binary FROM dedup_ledger WHERE seq = 1", [],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+            )?, (vec![255], true));
+            assert_eq!(conn.query_row(
+                "SELECT state, reservation_bytes FROM dedup_ledger WHERE seq = 2", [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?, ("admitted".into(), 17));
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.ledger_quota_usage("peer").unwrap(), (2, 18));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retirement_imports_legacy_trust_without_waiting_calls() {
+        let source = temp_dir("waiting-call-backup");
+        let old = store_at_schema(&source, crate::sharing::HUB_MOVE_SHARING_SCHEMA);
+        seed_retired_call(&old);
+        let key = DeviceKeypair::generate().unwrap().public();
+        old.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch)
+                 VALUES (?1, 'local_verified', 1, '0')",
+                [key.to_hex()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(old);
+
+        let artifact = export_trust_document(&source.join("store.db")).unwrap();
+        let document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+        assert_eq!(
+            document.schema_version,
+            crate::sharing::HUB_MOVE_SHARING_SCHEMA
+        );
+        assert!(!document
+            .tables
+            .keys()
+            .any(|name| name.starts_with("deferred_")));
+        let target = temp_dir("waiting-call-backup-import");
+        import_trust_document(&artifact.bytes, &target, None).unwrap();
+        let restored = FedStore::open(&descriptor(&target)).unwrap();
+        assert!(restored
+            .roster_entry(key)
+            .unwrap()
+            .unwrap()
+            .effective_verified());
+        assert_ne!(restored.incarnation(), document.source_incarnation);
+        assert_eq!(restored.store.with_conn(retired_schema_objects).unwrap(), 0);
+        drop(restored);
+        std::fs::remove_dir_all(source).unwrap();
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
     #[test]
     fn hub_joined_upgrade_and_legacy_trust_join_only_existing_verified_computers() {
         let source = temp_dir("hub-joined-upgrade");
-        let store = FedStore::open(&descriptor(&source)).unwrap();
+        let store = store_at_schema(&source, HUB_JOINED_SCHEMA - 1);
         let keys = [
             "11".repeat(32),
             "22".repeat(32),
             "33".repeat(32),
             "44".repeat(32),
         ];
-        store.store.with_conn(|conn| {
-            // Remove the hub tables and trigger to simulate a store created
-            // before this migration.
-            conn.execute_batch("DROP TRIGGER hub_roster_delete; DROP TABLE hub_peer_choices; DROP TABLE hub_joined;")?;
-            conn.execute("DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version >= ?1", [HUB_JOINED_SCHEMA])?;
+        store.with_conn(|conn| {
             for (key, (class, provenance)) in keys.iter().zip([
                 ("computer", "local_verified"), ("computer", "org_member"),
                 ("computer", "local_pending"), ("phone", "local_verified"),
@@ -1999,9 +2107,6 @@ mod send_log;
 #[cfg(test)]
 use send_log::*;
 
-mod deferred;
-pub use deferred::*;
-
 mod trust;
 #[cfg(test)]
 pub(crate) use trust::arm_pairing_before_commit_fault;
@@ -2038,7 +2143,6 @@ source_files!(
         "store/consent_key.rs",
         "store/core.rs",
         "store/cpair.rs",
-        "store/deferred.rs",
         "store/ledger.rs",
         "store/hub.rs",
         "store/migrations.rs",

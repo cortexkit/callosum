@@ -458,7 +458,6 @@ mod tests {
             &bytes,
             CatalogNegotiation {
                 subscriptions: true,
-                deferred_v1: false,
             },
         )
         .unwrap();
@@ -549,7 +548,6 @@ mod tests {
             module_version: "1.2.3".to_string(),
             concurrency: Some(WireConcurrency::StatelessParallel),
             tools: vec![RemoteTool {
-                deferrable: false,
                 name: "read".to_string(),
                 description: Some("Read a file".to_string()),
                 execution_mode: WireExecutionMode::Pure,
@@ -569,7 +567,6 @@ mod tests {
             management: Some(ManagementSurface {
                 operations: vec![ManagementOp {
                     payload_max_bytes: None,
-                    deferrable: false,
                     name: "usage.get".to_string(),
                     kind: WireOpKind::Query,
                 }],

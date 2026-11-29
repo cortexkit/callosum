@@ -421,29 +421,6 @@ impl serde::Serialize for HostRefusalReason {
 /// them on a separate watch route, and callosum originates none (§8.1).
 #[async_trait::async_trait]
 pub trait LocalDispatch: Send + Sync + 'static {
-    /// Recheck the provider's live declaration only after body and exposure
-    /// checks, so deferrability cannot reveal an unexposed operation.
-    fn check_deferred(
-        &self,
-        _module: &str,
-        _surface: CallSurfaceKind,
-        _name: &str,
-    ) -> Result<(), &'static str> {
-        Err("fed_busy")
-    }
-
-    async fn prepare_deferred_claim(
-        &self,
-        _module: &str,
-        _surface: CallSurfaceKind,
-        _claim: Option<&Value>,
-        _origin: Option<&Value>,
-        _max_claims: usize,
-        _module_window: usize,
-    ) -> Result<PreparedDispatch, &'static str> {
-        Err("fed_busy")
-    }
-
     async fn prepare_claim(
         &self,
         _module: &str,
@@ -606,24 +583,6 @@ pub trait EffectAdmission: Send + Sync + 'static {
                 committed: false,
             }),
         }
-    }
-
-    /// Deferred mutations must reserve the main quota and deferred sub-quota.
-    /// Policies without that transaction refuse before taking a permit or
-    /// writing a row.
-    fn admit_deferred_ledgered(
-        &self,
-        _peer_fp: &str,
-        _call: &CallMeta,
-        _try_acquire: &mut dyn FnMut() -> bool,
-    ) -> Result<TypedAdmissionResult, String> {
-        Ok(TypedAdmissionResult {
-            decision: AdmissionDecision::Refuse {
-                code: "fed_busy",
-                message: "deferred admission unavailable".into(),
-            },
-            committed: false,
-        })
     }
 
     /// Queue a definitive orphan for release in the next existing ledger transaction.
@@ -1553,7 +1512,6 @@ pub struct InboundCall {
     pub on_behalf_of: Option<Value>,
     pub origin: Option<Value>,
     pub peer_call_origin_v1: bool,
-    pub deferred: Option<Value>,
     pub module: String,
     pub surface: CallSurface,
     pub mutating: Option<bool>,
@@ -2068,24 +2026,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                     .wire(),
             );
         }
-        if call
-            .deferred
-            .as_ref()
-            .is_some_and(|value| value != &Value::Bool(true))
-            || (call.deferred.is_some() && call.on_behalf_of.is_none())
-        {
-            return Some(
-                self.refuse(
-                    peer,
-                    &call,
-                    "",
-                    "fed_bad_call",
-                    "deferred calls require true and a claim",
-                )
-                .await,
-            );
-        }
-
         let (surface_kind, canonical) = match self.check_call(peer, &call) {
             Ok(checked) => checked,
             Err(refusal) => {
@@ -2102,24 +2042,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                 );
             }
         };
-
-        if call.deferred.is_some() {
-            if let Err(code) =
-                self.dispatch
-                    .check_deferred(&call.module, surface_kind, &canonical.name)
-            {
-                return Some(
-                    self.refuse(
-                        peer,
-                        &call,
-                        &canonical.name,
-                        code,
-                        "deferred provider unavailable or operation not deferrable",
-                    )
-                    .await,
-                );
-            }
-        }
 
         let module_window = self
             .local_catalog_rx
@@ -2176,31 +2098,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                     tokio::time::timeout_at(
                         (received_at + Duration::from_millis(call.deadline_ms))
                             .min(tokio::time::Instant::now() + CLAIM_PLACEMENT_BUDGET),
-                        async {
-                            if call.deferred.is_some() {
-                                self.dispatch
-                                    .prepare_deferred_claim(
-                                        &call.module,
-                                        surface_kind,
-                                        call.on_behalf_of.as_ref(),
-                                        call.origin.as_ref(),
-                                        peer.max_in_flight.min(64) as usize,
-                                        module_window,
-                                    )
-                                    .await
-                            } else {
-                                self.dispatch
-                                    .prepare_claim(
-                                        &call.module,
-                                        surface_kind,
-                                        call.on_behalf_of.as_ref(),
-                                        call.origin.as_ref(),
-                                        peer.max_in_flight.min(64) as usize,
-                                        module_window,
-                                    )
-                                    .await
-                            }
-                        },
+                        self.dispatch.prepare_claim(
+                            &call.module,
+                            surface_kind,
+                            call.on_behalf_of.as_ref(),
+                            call.origin.as_ref(),
+                            peer.max_in_flight.min(64) as usize,
+                            module_window,
+                        ),
                     ),
                 )
                 .await
@@ -2650,7 +2555,6 @@ impl<D: LocalDispatch> Forwarder<D> {
         let drain = Arc::clone(&self.drain);
         let blocking_precommit = Arc::clone(&precommit);
         let reservation_bytes = self.peer_max_body_bytes;
-        let deferred = call.deferred.is_some();
         let mut admission_task = crate::blocking::start_blocking("ledger admission", move || {
             let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
             // After the daemon's drain notice no new call may start, so
@@ -2683,16 +2587,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                     blocking_precommit.acquire(AdmissionSlot { permit, ledgered })
                 })
             };
-            let result = if deferred {
-                admission.admit_deferred_ledgered(&peer_fingerprint, &admission_call, &mut acquire)
-            } else {
-                admission.admit_ledgered(
-                    &peer_fingerprint,
-                    &admission_call,
-                    reservation_bytes,
-                    &mut acquire,
-                )
-            };
+            let result = admission.admit_ledgered(
+                &peer_fingerprint,
+                &admission_call,
+                reservation_bytes,
+                &mut acquire,
+            );
             match &result {
                 Ok(result) if result.committed => {
                     let owner_alive = match blocking_precommit.commit() {
@@ -3171,12 +3071,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             cancel,
             deadline: Duration::from_millis(call.deadline_ms.saturating_sub(elapsed_ms)),
             started: received_at,
-            peer_max_body_bytes: if call.deferred.is_some() && call.mutating == Some(true) {
-                self.peer_max_body_bytes
-                    .min(crate::store::DEFERRED_REPLY_CAP_BYTES)
-            } else {
-                self.peer_max_body_bytes
-            },
+            peer_max_body_bytes: self.peer_max_body_bytes,
             final_start_guard,
         }
     }
@@ -5014,436 +4909,69 @@ mod tests {
         include!("forwarder_framed_call_tests.rs");
     }
 
-    mod deferred_tests {
-        use super::*;
+    #[derive(Default)]
+    struct UnsupportedClaimDispatch {
+        placements: AtomicUsize,
+        calls: AtomicUsize,
+    }
 
-        struct DeferredDispatch {
-            inner: FakeDispatch,
-            status: Result<(), &'static str>,
-            placement: Result<(), &'static str>,
-            checks: AtomicUsize,
-            placements: AtomicUsize,
+    #[async_trait::async_trait]
+    impl LocalDispatch for UnsupportedClaimDispatch {
+        async fn prepare_claim(
+            &self,
+            _: &str,
+            _: CallSurfaceKind,
+            _: Option<&Value>,
+            _: Option<&Value>,
+            _: usize,
+            _: usize,
+        ) -> Result<PreparedDispatch, &'static str> {
+            self.placements.fetch_add(1, Ordering::SeqCst);
+            Err("fed_claim_unsupported")
         }
+        async fn call(
+            &self,
+            _: &EffectRef,
+            _: &str,
+            _: CallSurfaceKind,
+            _: Vec<u8>,
+            _: bool,
+        ) -> DispatchOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            panic!("refused claim reached dispatch")
+        }
+        async fn cancel(&self, _: &EffectRef) {}
+    }
 
-        impl DeferredDispatch {
-            fn new(
-                status: Result<(), &'static str>,
-                placement: Result<(), &'static str>,
-                outcome: DispatchOutcome,
-            ) -> Arc<Self> {
-                Arc::new(Self {
-                    inner: FakeDispatch::quick(outcome),
-                    status,
-                    placement,
-                    checks: AtomicUsize::new(0),
-                    placements: AtomicUsize::new(0),
-                })
-            }
-            fn ready() -> Arc<Self> {
-                Self::new(
-                    Ok(()),
-                    Ok(()),
-                    DispatchOutcome::Response {
-                        body: b"{}".to_vec(),
-                        binary: false,
-                    },
-                )
-            }
-        }
-
-        #[async_trait::async_trait]
-        impl LocalDispatch for DeferredDispatch {
-            fn check_deferred(
-                &self,
-                _module: &str,
-                _surface: CallSurfaceKind,
-                _name: &str,
-            ) -> Result<(), &'static str> {
-                self.checks.fetch_add(1, Ordering::SeqCst);
-                self.status
-            }
-            async fn prepare_claim(
-                &self,
-                _module: &str,
-                _surface: CallSurfaceKind,
-                _claim: Option<&Value>,
-                _origin: Option<&Value>,
-                _max_claims: usize,
-                _module_window: usize,
-            ) -> Result<PreparedDispatch, &'static str> {
-                self.placements.fetch_add(1, Ordering::SeqCst);
-                Err("fed_claim_unsupported")
-            }
-            async fn prepare_deferred_claim(
-                &self,
-                _module: &str,
-                _surface: CallSurfaceKind,
-                _claim: Option<&Value>,
-                _origin: Option<&Value>,
-                _max_claims: usize,
-                _module_window: usize,
-            ) -> Result<PreparedDispatch, &'static str> {
-                self.placements.fetch_add(1, Ordering::SeqCst);
-                self.placement.map(|_| PreparedDispatch::default())
-            }
-            async fn call(
-                &self,
-                effect: &EffectRef,
-                module: &str,
-                surface: CallSurfaceKind,
-                body: Vec<u8>,
-                framed: bool,
-            ) -> DispatchOutcome {
-                self.inner.call(effect, module, surface, body, framed).await
-            }
-            async fn cancel(&self, effect: &EffectRef) {
-                self.inner.cancel(effect).await;
-            }
-        }
-
-        fn deferred_call(seq: u64) -> InboundCall {
-            let mut call = effects_call(seq, "stub", "stub_echo", true);
-            call.on_behalf_of = Some(json!({"kind":"agent", "agent_id":"sage"}));
-            call.deferred = Some(Value::Bool(true));
-            call.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
-            call
-        }
-
-        async fn assert_no_admission(
-            dispatch: Arc<DeferredDispatch>,
-            call: InboundCall,
-            expected: &str,
-        ) {
-            let profile = test_peer();
-            let (store, dir) = temp_store("deferred-pre-admission");
-            let (fwd, mut rx) = ledger_forwarder_with_cap(
-                dispatch.clone(),
-                store.clone(),
-                0,
-                0,
-                0,
-                Duration::from_secs(30),
-                2 * 1024 * 1024,
-            );
-            let main = store.ledger_usage("fp").unwrap();
-            let deferred = store.ledger_deferred_usage("fp").unwrap();
-            fwd.on_call(&profile.peers[0], call.clone()).await;
-            assert_eq!(
-                error_code(&recv_frame(&mut rx, "deferred refusal").await),
-                expected
-            );
-            assert_eq!(dedup_ledger_rows(&dir, &call.effect), 0);
-            assert_eq!(store.ledger_usage("fp").unwrap(), main);
-            assert_eq!(store.ledger_deferred_usage("fp").unwrap(), deferred);
-            assert_eq!(fwd.drain.ledgered_in_flight(), 0);
-            assert_eq!(dispatch.inner.calls.load(Ordering::SeqCst), 0);
-            std::fs::remove_dir_all(dir).ok();
-        }
-
-        #[tokio::test]
-        async fn deferred_receiver_order_3_replay_precedes_marker_body_and_provider_checks() {
-            let profile = test_peer();
-            let dispatch = DeferredDispatch::ready();
-            let (store, dir) = temp_store("deferred-replay-order");
-            let (fwd, mut rx) = ledger_forwarder_with_cap(
-                dispatch.clone(),
-                store.clone(),
-                4,
-                64,
-                u64::MAX,
-                Duration::from_secs(30),
-                2 * 1024 * 1024,
-            );
-            fwd.on_call(&profile.peers[0], deferred_call(1)).await;
-            let original = recv_frame(&mut rx, "original deferred outcome").await;
-            let mut replay = deferred_call(1);
-            replay.deferred = Some(json!(false));
-            replay.body = b"invalid json".to_vec();
-            replay.authority_snapshot.static_expose = Arc::from([]);
-            fwd.on_call(&profile.peers[0], replay).await;
-            let replay = recv_frame(&mut rx, "recorded replay").await;
-            assert_eq!(replay.body, original.body);
-            assert_eq!(replay.kind, original.kind);
-            assert_eq!(dispatch.checks.load(Ordering::SeqCst), 1);
-            assert_eq!(dispatch.placements.load(Ordering::SeqCst), 1);
-            assert_eq!(dispatch.inner.calls.load(Ordering::SeqCst), 1);
-            std::fs::remove_dir_all(dir).ok();
-        }
-
-        #[tokio::test]
-        async fn deferred_receiver_order_4_marker_precedes_exposure_and_placement() {
-            let dispatch = DeferredDispatch::ready();
-            let mut call = deferred_call(1);
-            call.deferred = Some(json!(false));
-            call.authority_snapshot.static_expose = Arc::from([]);
-            assert_no_admission(dispatch.clone(), call, "fed_bad_call").await;
-            assert_eq!(dispatch.checks.load(Ordering::SeqCst), 0);
-            assert_eq!(dispatch.placements.load(Ordering::SeqCst), 0);
-        }
-
-        #[tokio::test]
-        async fn deferred_marker_requires_true_and_on_behalf_of() {
-            for value in [
-                json!(false),
-                Value::Null,
-                json!(1),
-                json!("true"),
-                json!([]),
-                json!({}),
-            ] {
-                let mut call = deferred_call(1);
-                call.deferred = Some(value);
-                assert_no_admission(DeferredDispatch::ready(), call, "fed_bad_call").await;
-            }
-            let mut call = deferred_call(1);
-            call.on_behalf_of = None;
-            assert_no_admission(DeferredDispatch::ready(), call, "fed_bad_call").await;
-        }
-
-        #[tokio::test]
-        async fn deferred_receiver_order_5_exposure_hides_deferrability() {
-            let dispatch = DeferredDispatch::new(
-                Err("fed_not_deferrable"),
-                Err("fed_busy"),
-                DispatchOutcome::Response {
-                    body: vec![],
-                    binary: false,
-                },
-            );
-            let mut call = deferred_call(1);
-            call.authority_snapshot.static_expose = Arc::from([ExposeEntry::Tool {
-                module: "stub".into(),
-                tool: "other".into(),
-            }]);
-            assert_no_admission(dispatch.clone(), call, "fed_not_exposed").await;
-            assert_eq!(dispatch.checks.load(Ordering::SeqCst), 0);
-        }
-
-        #[tokio::test]
-        async fn deferred_receiver_order_6_final_hop_precedes_claim_support_and_placement() {
-            for code in ["fed_not_deferrable", "fed_busy"] {
-                let dispatch = DeferredDispatch::new(
-                    Err(code),
-                    Err("fed_claim_unsupported"),
-                    DispatchOutcome::Response {
-                        body: vec![],
-                        binary: false,
-                    },
-                );
-                let mut call = deferred_call(1);
-                call.on_behalf_of = Some(json!({"kind":"run","agent_id":"sage"}));
-                assert_no_admission(dispatch.clone(), call, code).await;
-                assert_eq!(dispatch.checks.load(Ordering::SeqCst), 1);
-                assert_eq!(dispatch.placements.load(Ordering::SeqCst), 0);
-            }
-        }
-
-        #[tokio::test]
-        async fn deferred_receiver_order_7_ordinary_unsupported_claim_precedes_quota() {
-            let dispatch = DeferredDispatch::ready();
-            let mut call = deferred_call(1);
-            call.deferred = None;
-            call.on_behalf_of = Some(json!({"kind":"run","agent_id":"sage"}));
-            assert_no_admission(dispatch.clone(), call, "fed_claim_unsupported").await;
-            assert_eq!(dispatch.checks.load(Ordering::SeqCst), 0);
-            assert_eq!(dispatch.placements.load(Ordering::SeqCst), 1);
-        }
-
-        #[tokio::test]
-        async fn deferred_receiver_order_8_placement_failure_precedes_quotas_and_permit() {
-            let dispatch = DeferredDispatch::new(
-                Ok(()),
-                Err("fed_busy"),
-                DispatchOutcome::Response {
-                    body: vec![],
-                    binary: false,
-                },
-            );
-            assert_no_admission(dispatch.clone(), deferred_call(1), "fed_busy").await;
-            assert_eq!(dispatch.checks.load(Ordering::SeqCst), 1);
-            assert_eq!(dispatch.placements.load(Ordering::SeqCst), 1);
-        }
-
-        #[tokio::test]
-        async fn deferred_receiver_order_9_subquota_precedes_execution_permit() {
-            let profile = test_peer();
-            let dispatch = DeferredDispatch::ready();
-            let (store, dir) = temp_store("deferred-subquota-permit");
-            let (fwd, mut rx) = ledger_forwarder_with_cap(
-                dispatch.clone(),
-                store.clone(),
-                1,
-                4,
-                u64::MAX,
-                Duration::from_secs(30),
-                2 * 1024 * 1024,
-            );
-            fwd.on_call(&profile.peers[0], deferred_call(1)).await;
-            recv_frame(&mut rx, "first deferred mutation").await;
-            wait_for_in_flight_drain(&fwd).await;
-            let _held = fwd.execution_budget.try_acquire().unwrap();
-            let main = store.ledger_usage("fp").unwrap();
-            let deferred = store.ledger_deferred_usage("fp").unwrap();
-            fwd.on_call(&profile.peers[0], deferred_call(2)).await;
-            assert_eq!(
-                error_code(&recv_frame(&mut rx, "subquota refusal").await),
-                "fed_deferred_quota_full"
-            );
-            assert_eq!(dedup_ledger_rows(&dir, &effect(2)), 0);
-            assert_eq!(store.ledger_usage("fp").unwrap(), main);
-            assert_eq!(store.ledger_deferred_usage("fp").unwrap(), deferred);
-            assert_eq!(dispatch.inner.calls.load(Ordering::SeqCst), 1);
-            std::fs::remove_dir_all(dir).ok();
-        }
-
-        #[tokio::test]
-        async fn deferred_quota_main_full_wins_over_subquota_and_busy() {
-            let profile = test_peer();
-            let dispatch = DeferredDispatch::ready();
-            let (store, dir) = temp_store("deferred-main-quota");
-            let (fwd, mut rx) = ledger_forwarder_with_cap(
-                dispatch,
-                store.clone(),
-                1,
-                1,
-                u64::MAX,
-                Duration::from_secs(30),
-                2 * 1024 * 1024,
-            );
-            fwd.on_call(
-                &profile.peers[0],
-                effects_call(1, "stub", "stub_echo", true),
-            )
-            .await;
-            recv_frame(&mut rx, "ordinary mutation").await;
-            wait_for_in_flight_drain(&fwd).await;
-            let _held = fwd.execution_budget.try_acquire().unwrap();
-            fwd.on_call(&profile.peers[0], deferred_call(2)).await;
-            assert_eq!(
-                error_code(&recv_frame(&mut rx, "main quota refusal").await),
-                "fed_ledger_full"
-            );
-            assert_eq!(dedup_ledger_rows(&dir, &effect(2)), 0);
-            assert_eq!(store.ledger_deferred_usage("fp").unwrap().row_count, 0);
-            std::fs::remove_dir_all(dir).ok();
-        }
-
-        #[tokio::test]
-        async fn deferred_quota_reply_cap_replaces_oversized_outcome_and_replays_it() {
-            let profile = test_peer();
-            let cap = crate::store::DEFERRED_REPLY_CAP_BYTES;
-            for size in [cap, cap + 1] {
-                let body = vec![b'x'; size as usize];
-                let dispatch = DeferredDispatch::new(
-                    Ok(()),
-                    Ok(()),
-                    DispatchOutcome::Response {
-                        body: body.clone(),
-                        binary: true,
-                    },
-                );
-                let (store, dir) = temp_store("deferred-reply-cap");
-                let (fwd, mut rx) = ledger_forwarder_with_cap(
-                    dispatch.clone(),
-                    store.clone(),
-                    4,
-                    64,
-                    u64::MAX,
-                    Duration::from_secs(30),
-                    2 * cap,
-                );
-                fwd.on_call(&profile.peers[0], deferred_call(1)).await;
-                let frame = recv_frame(&mut rx, "capped deferred outcome").await;
-                if size == cap {
-                    assert_eq!(frame.body, body);
-                } else {
-                    assert_eq!(error_code(&frame), "fed_body_too_large");
-                }
-                assert_eq!(
-                    store.ledger_deferred_usage("fp").unwrap().settled_bytes,
-                    frame.body.len() as u64
-                );
-                fwd.on_call(&profile.peers[0], deferred_call(1)).await;
-                assert_eq!(recv_frame(&mut rx, "capped replay").await.body, frame.body);
-                assert_eq!(dispatch.inner.calls.load(Ordering::SeqCst), 1);
-                std::fs::remove_dir_all(dir).ok();
-            }
-        }
-
-        #[tokio::test]
-        async fn deferred_not_dispatched_proof_releases_both_reservations_and_fences_replay() {
-            for cause in ["whole-call non-dispatch", "federated_stamp_required"] {
-                let profile = test_peer();
-                let dispatch = DeferredDispatch::new(
-                    Ok(()),
-                    Ok(()),
-                    DispatchOutcome::NotDispatched(cause.into(), None),
-                );
-                let (store, dir) = temp_store("deferred-non-dispatch");
-                let (fwd, mut rx) = ledger_forwarder_with_cap(
-                    dispatch.clone(),
-                    store.clone(),
-                    4,
-                    64,
-                    u64::MAX,
-                    Duration::from_secs(30),
-                    2 * 1024 * 1024,
-                );
-                fwd.on_call(&profile.peers[0], deferred_call(1)).await;
-                assert_eq!(
-                    error_code(&recv_frame(&mut rx, "non-dispatch proof").await),
-                    "fed_target_unavailable"
-                );
-                assert_eq!(
-                    store.ledger_lookup("fp", &effect(1)).unwrap(),
-                    LedgerAnswer::NotDispatched
-                );
-                assert_eq!(store.ledger_quota_usage("fp").unwrap(), (1, 0));
-                let usage = store.ledger_deferred_usage("fp").unwrap();
-                assert_eq!(
-                    (usage.row_count, usage.reserved_bytes, usage.settled_bytes),
-                    (1, 0, 0)
-                );
-                for mutating in [true, false] {
-                    let mut replay = deferred_call(1);
-                    replay.mutating = Some(mutating);
-                    replay.deferred = Some(json!(false));
-                    fwd.on_call(&profile.peers[0], replay).await;
-                    assert_eq!(
-                        error_code(&recv_frame(&mut rx, "proof replay fence").await),
-                        "fed_seq_fenced"
-                    );
-                }
-                assert_eq!(dispatch.inner.calls.load(Ordering::SeqCst), 1);
-                std::fs::remove_dir_all(dir).ok();
-            }
-        }
-
-        #[tokio::test]
-        async fn deferred_quota_unsupported_admission_policy_refuses_without_fallback() {
-            let dispatch = DeferredDispatch::ready();
-            let (store, dir) = temp_store("deferred-admission-default");
-            let admission = Arc::new(DelayedLedgerAdmission::new(store.clone(), Duration::ZERO));
-            let (fwd, mut rx, budget, _catalog) = catalog_forwarder(
-                dispatch.clone(),
-                admission,
-                store.clone(),
-                1,
-                true,
-                tool_catalog(1, WireExecutionMode::Mutating),
-            );
-            fwd.on_call(&test_peer().peers[0], deferred_call(1)).await;
-            assert_eq!(
-                error_code(&recv_frame(&mut rx, "unsupported deferred policy").await),
-                "fed_busy"
-            );
-            assert_eq!(budget.available_permits(), 1);
-            assert_eq!(dedup_ledger_rows(&dir, &effect(1)), 0);
-            assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
-            assert_eq!(store.ledger_deferred_usage("fp").unwrap().row_count, 0);
-            assert_eq!(dispatch.inner.calls.load(Ordering::SeqCst), 0);
-            std::fs::remove_dir_all(dir).ok();
-        }
+    #[tokio::test]
+    async fn ordinary_unsupported_claim_precedes_quota() {
+        let profile = test_peer();
+        let (store, dir) = temp_store("unsupported-claim-before-quota");
+        let dispatch = Arc::new(UnsupportedClaimDispatch::default());
+        let (fwd, mut rx) = ledger_forwarder_with_cap(
+            dispatch.clone(),
+            store.clone(),
+            0,
+            0,
+            0,
+            Duration::from_secs(30),
+            2 * 1024 * 1024,
+        );
+        let main = store.ledger_usage("fp").unwrap();
+        let mut call = effects_call(1, "stub", "stub_echo", true);
+        call.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+        call.on_behalf_of = Some(json!({"kind":"run", "agent_id":"sage"}));
+        fwd.on_call(&profile.peers[0], call.clone()).await;
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "claim refusal").await),
+            "fed_claim_unsupported"
+        );
+        assert_eq!(dedup_ledger_rows(&dir, &call.effect), 0);
+        assert_eq!(store.ledger_usage("fp").unwrap(), main);
+        assert_eq!(fwd.drain.ledgered_in_flight(), 0);
+        assert_eq!(dispatch.placements.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn inline_forwarder_send_sites(source: &str) -> Vec<String> {
@@ -6396,8 +5924,6 @@ mod tests {
             phone_declarations: Default::default(),
             generation,
             modules: vec![LocalModule {
-                operation_deferral: Default::default(),
-                scope_federated: false,
                 module_id: "stub".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -6422,8 +5948,6 @@ mod tests {
             phone_declarations: Default::default(),
             generation,
             modules: vec![LocalModule {
-                operation_deferral: Default::default(),
-                scope_federated: false,
                 module_id: "quota".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -6435,7 +5959,6 @@ mod tests {
                 management: Some(fed_core::catalog::ManagementSurface {
                     operations: vec![ManagementOp {
                         payload_max_bytes: None,
-                        deferrable: false,
                         name: "usage.set".to_string(),
                         kind,
                     }],
@@ -6480,7 +6003,6 @@ mod tests {
 
     fn call(seq: u64, module: &str, tool: &str) -> InboundCall {
         InboundCall {
-            deferred: None,
             on_behalf_of: None,
             origin: None,
             peer_call_origin_v1: false,
@@ -6499,7 +6021,6 @@ mod tests {
 
     fn management_call(seq: u64, module: &str, method: &str) -> InboundCall {
         InboundCall {
-            deferred: None,
             on_behalf_of: None,
             origin: None,
             peer_call_origin_v1: false,
@@ -6518,7 +6039,6 @@ mod tests {
 
     fn effects_call(seq: u64, module: &str, tool: &str, mutating: bool) -> InboundCall {
         InboundCall {
-            deferred: None,
             on_behalf_of: None,
             origin: None,
             peer_call_origin_v1: false,

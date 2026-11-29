@@ -53,23 +53,6 @@ pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 /// Advertised only when the local daemon can place federated claim scopes.
 pub const FEATURE_ON_BEHALF_V1: &str = "on-behalf-v1";
 pub const FEATURE_CALL_ORIGIN_V1: &str = "call-origin-v1";
-/// Offered only when the daemon supports `stamp_required` on federated scopes,
-/// so a provider cannot silently receive a call without its claimed identity.
-pub const FEATURE_DEFERRED_V1: &str = "deferred-v1";
-
-pub fn deferred_negotiated(ours: &[String], theirs: &[String]) -> bool {
-    [ours, theirs].iter().all(|features| {
-        [
-            FEATURE_DEFERRED_V1,
-            FEATURE_MGMT_V1,
-            FEATURE_EFFECTS_V1,
-            FEATURE_ON_BEHALF_V1,
-        ]
-        .iter()
-        .all(|required| features.iter().any(|feature| feature == required))
-    })
-}
-
 pub fn on_behalf_negotiated(ours: &[String], theirs: &[String]) -> bool {
     [ours, theirs].iter().all(|features| {
         [FEATURE_MGMT_V1, FEATURE_ON_BEHALF_V1]
@@ -200,9 +183,6 @@ impl NegotiatedSession {
             .any(|feature| feature == FEATURE_LEAF_BRIDGE_V1)
     }
 
-    pub fn peer_supports_deferred(&self) -> bool {
-        deferred_negotiated(&self.peer_features, &self.peer_features)
-    }
     pub fn peer_supports_on_behalf(&self) -> bool {
         self.peer_supports_mgmt()
             && self
@@ -1058,8 +1038,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                             || on_behalf_negotiated(&ours.features, &theirs.features))
                         && (*feature != FEATURE_CALL_ORIGIN_V1
                             || call_origin_negotiated(&ours.features, &theirs.features))
-                        && (*feature != FEATURE_DEFERRED_V1
-                            || deferred_negotiated(&ours.features, &theirs.features))
+                        && *feature != "deferred-v1"
                         && (*feature != FEATURE_EFFECTS_V2
                             || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
                                 && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
@@ -2252,14 +2231,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let first_frame = !std::mem::replace(&mut self.inbound_frame_seen, true);
         match &frame.header {
             FedHeader::Call {
-                deferred: Some(_), ..
-            } if !self.negotiated.peer_supports_deferred() => {
-                Dispatch::Close(CloseReason::Violation {
-                    what: "deferred without deferred-v1".into(),
-                })
-            }
-            FedHeader::Call {
                 on_behalf_of: Some(_),
+                deferred: None,
                 ..
             } if !self.negotiated.peer_supports_on_behalf() => {
                 Dispatch::Close(CloseReason::Violation {
@@ -2756,15 +2729,6 @@ pub fn call_header_with_origin(header: &[u8], origin: &serde_json::Value) -> Vec
     let mut value: serde_json::Value =
         serde_json::from_slice(header).expect("production call header is JSON");
     value["origin"] = origin.clone();
-    serde_json::to_vec(&value).expect("call header serialization cannot fail")
-}
-
-/// Add a deferred marker only after the caller has checked session negotiation.
-/// Readers preserve all values; new-call admission requires exactly `true`.
-pub fn call_header_with_deferred(header: &[u8], deferred: &serde_json::Value) -> Vec<u8> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(header).expect("production call header is JSON");
-    value["deferred"] = deferred.clone();
     serde_json::to_vec(&value).expect("call header serialization cannot fail")
 }
 
@@ -8214,51 +8178,6 @@ mod tests {
         assert_eq!(consumed, committed.len(), "every row is consumed");
     }
 
-    #[tokio::test]
-    async fn deferred_feature_requires_all_four_features_in_both_hellos() {
-        let required = [
-            FEATURE_DEFERRED_V1,
-            FEATURE_MGMT_V1,
-            FEATURE_EFFECTS_V1,
-            FEATURE_ON_BEHALF_V1,
-        ];
-        for ours_mask in 0..16 {
-            for theirs_mask in 0..16 {
-                let features = |mask| {
-                    required
-                        .iter()
-                        .enumerate()
-                        .filter(|(bit, _)| mask & (1 << bit) != 0)
-                        .map(|(_, feature)| *feature)
-                        .collect::<Vec<_>>()
-                };
-                let ours = features(ours_mask);
-                let theirs = features(theirs_mask);
-                let ((_, _, a), (_, _, b)) = establish_pair_with_params(
-                    CarrierKind::Tcp,
-                    params_with_features("alice", INC_A, &ours),
-                    params_with_features("bob", INC_B, &theirs),
-                )
-                .await;
-                let expected = ours_mask == 15 && theirs_mask == 15;
-                for negotiated in [a, b] {
-                    assert_eq!(
-                        negotiated.peer_supports_deferred(),
-                        expected,
-                        "{ours:?}/{theirs:?}"
-                    );
-                    assert_eq!(
-                        negotiated
-                            .peer_features
-                            .iter()
-                            .any(|f| f == FEATURE_DEFERRED_V1),
-                        expected
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn deferred_marker_decode_preserves_every_json_type_and_absence() {
         let header = call_header(INC_A, 1, "stub", None, None, None, 30_000);
@@ -8276,93 +8195,11 @@ mod tests {
             serde_json::json!([]),
             serde_json::json!({"future": [true]}),
         ] {
-            let bytes = call_header_with_deferred(&header, &value);
+            let mut marked: serde_json::Value = serde_json::from_slice(&header).unwrap();
+            marked["deferred"] = value.clone();
+            let bytes = serde_json::to_vec(&marked).unwrap();
             assert!(
                 matches!(parse_header(&bytes).unwrap(), FedHeader::Call { deferred: Some(decoded), .. } if decoded == value)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn deferred_marker_unnegotiated_closes_before_delivery_for_every_type() {
-        for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
-            for value in [
-                serde_json::json!(true),
-                serde_json::json!(false),
-                serde_json::json!(null),
-                serde_json::json!(42),
-                serde_json::json!("later"),
-                serde_json::json!([]),
-                serde_json::json!({}),
-            ] {
-                let ((mut sender, mut noise, _), (stream, session, negotiated)) =
-                    establish_pair(carrier).await;
-                let (driver, _handle, mut events) =
-                    SessionDriver::new(stream, session, negotiated, params("bob", INC_B));
-                let task = tokio::spawn(driver.run());
-                let header = call_header_with_deferred(
-                    &call_header(INC_A, 1, "stub", None, None, None, 30_000),
-                    &value,
-                );
-                send_plaintext(
-                    &mut sender,
-                    &mut noise,
-                    &encode_frame(&header, b"{}").unwrap(),
-                )
-                .await
-                .unwrap();
-                let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(
-                    matches!(event, SessionEvent::Closed(CloseReason::Violation { ref what }) if what == "deferred without deferred-v1"),
-                    "unnegotiated marker reached application: {event:?}"
-                );
-                task.await.unwrap();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn deferred_marker_negotiated_values_reach_new_call_validation_unchanged() {
-        let features = [
-            FEATURE_DEFERRED_V1,
-            FEATURE_MGMT_V1,
-            FEATURE_EFFECTS_V1,
-            FEATURE_ON_BEHALF_V1,
-        ];
-        let ((_, _, _), (stream, noise, negotiated)) = establish_pair_with_params(
-            CarrierKind::Tcp,
-            params_with_features("alice", INC_A, &features),
-            params_with_features("bob", INC_B, &features),
-        )
-        .await;
-        let (mut driver, _, _) = SessionDriver::new(
-            stream,
-            noise,
-            negotiated,
-            params_with_features("bob", INC_B, &features),
-        );
-        for value in [
-            serde_json::json!(true),
-            serde_json::json!(false),
-            serde_json::json!(null),
-            serde_json::json!("later"),
-        ] {
-            let header = call_header_with_deferred(
-                &call_header(INC_A, 1, "stub", None, None, None, 30_000),
-                &value,
-            );
-            let frame = FedFrame {
-                header: parse_header(&header).unwrap(),
-                body: b"{}".to_vec(),
-            };
-            let Dispatch::Event(event) = driver.dispatch(frame, None) else {
-                panic!("negotiated marker was not delivered")
-            };
-            assert!(
-                matches!(*event, SessionEvent::Frame(FedFrame { header: FedHeader::Call { deferred: Some(decoded), .. }, .. }) if decoded == value)
             );
         }
     }
@@ -8376,7 +8213,7 @@ mod tests {
             FEATURE_SUBSCRIBE_V1,
             FEATURE_FRAMED_CALLS_V1,
             FEATURE_ON_BEHALF_V1,
-            FEATURE_DEFERRED_V1,
+            "deferred-v1",
             "future-\u{200b}feature\n",
         ]
         .into_iter()
@@ -8399,7 +8236,7 @@ mod tests {
         assert!(!local.peer_supports_subscriptions());
         assert!(!local.peer_supports_framed_calls());
         assert!(!local.peer_supports_on_behalf());
-        assert!(!local.peer_supports_deferred());
+        assert!(!local.peer_features.iter().any(|f| f == "deferred-v1"));
         assert!(local
             .peer_features
             .iter()

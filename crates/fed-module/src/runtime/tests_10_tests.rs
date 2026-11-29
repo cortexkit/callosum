@@ -271,7 +271,6 @@
             .on_call(
                 &peer,
                 InboundCall {
-                    deferred: None,
                     on_behalf_of: None,
                     origin: None,
                     peer_call_origin_v1: false,
@@ -362,7 +361,6 @@
             .on_call(
                 &peer,
                 InboundCall {
-                    deferred: None,
                     on_behalf_of: None,
                     origin: None,
                     peer_call_origin_v1: false,
@@ -426,7 +424,6 @@
                 "a rename pause must not revoke a live subscription");
             let effect = EffectRef { incarnation: INC_B.into(), seq: 47 };
             forwarder.on_call(&peer, InboundCall {
-                deferred: None,
                 on_behalf_of: None,
                 origin: None,
                 peer_call_origin_v1: false,

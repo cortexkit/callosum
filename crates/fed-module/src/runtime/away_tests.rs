@@ -138,7 +138,7 @@ async fn away_catalog_accepted_before_computer_classification_is_persisted() {
 }
 
 #[tokio::test]
-async fn deferred_away_errors_preserve_detail_without_advertising_a_tool() {
+async fn away_errors_preserve_detail_with_a_legacy_stored_catalog() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let entry = away_test_computer(&harness);
     let roster_version = entry.roster_version;
@@ -162,12 +162,7 @@ async fn deferred_away_errors_preserve_detail_without_advertising_a_tool() {
     let body = serde_json::to_vec(&catalog).unwrap();
     assert!(harness
         .store
-        .save_peer_catalog(
-            harness.peer_public,
-            roster_version,
-            &catalog_body_for_storage(&body, true),
-            1234,
-        )
+        .save_peer_catalog(harness.peer_public, roster_version, &body, 1234,)
         .unwrap());
     let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
     let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
@@ -249,13 +244,9 @@ async fn deferred_away_errors_preserve_detail_without_advertising_a_tool() {
         assert_eq!(actual_message, message);
         assert_eq!(actual_detail, detail, "{surface:?}: {request}");
     }
-    // A missing negotiation flag or unreadable saved catalog must not change
-    // the away refusal from an already-registered provider.
-    for stored in [
-        catalog_body_for_storage(&body, false),
-        body,
-        b"not JSON".to_vec(),
-    ] {
+    // An unreadable saved catalog does not change the refusal from a route
+    // already registered as away.
+    for stored in [body, b"not JSON".to_vec()] {
         assert!(harness
             .store
             .save_peer_catalog(harness.peer_public, roster_version, &stored, 1234)
@@ -1026,7 +1017,7 @@ async fn away_restore_keeps_the_stored_catalog_when_local_registration_fails() {
          "tools":[{"name":"shared", "execution_mode":"pure", "schema":{}}]}
     ]});
     let body = serde_json::to_vec(&catalog).unwrap();
-    let stored = catalog_body_for_storage(&body, true);
+    let stored = body;
     assert!(harness
         .store
         .save_peer_catalog(harness.peer_public, roster_version, &stored, 1234)

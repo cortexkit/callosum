@@ -234,8 +234,6 @@
     #[cfg(test)]
     fn exposure_catalog_module() -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
-            operation_deferral: Default::default(),
-            scope_federated: false,
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: Default::default(),
             confirm_operations: Default::default(),
