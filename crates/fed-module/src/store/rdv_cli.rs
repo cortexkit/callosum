@@ -425,7 +425,10 @@ pub fn rdv_cli_request_join_acks(
                     "INSERT OR IGNORE INTO rdv_ack_outbox (join_event_id, requested_at_ms)
                      SELECT join_event_id, ?2 FROM rdv_join_notices
                       WHERE join_event_id = ?1 AND acked_at_ms IS NULL",
-                    rusqlite::params![join_event_id, requested_at_ms],
+                    rusqlite::params![
+                        join_event_id,
+                        decimal_sql_value(requested_at_ms, "join ack request time")?
+                    ],
                 )
                 .map_err(|error| StoreError::Backend(format!("write fed ack outbox: {error}")))?;
         }

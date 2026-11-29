@@ -736,7 +736,7 @@ async fn ended_session_cannot_grant(eof: bool) {
         .roster_entry(rig.device.public())
         .unwrap()
         .is_none());
-    let receipts: u64 = rig
+    let receipts: i64 = rig
         .db()
         .query_row(
             "SELECT COUNT(*) FROM remote_pair_receipts WHERE window_id = ?1",
@@ -770,7 +770,7 @@ async fn remote_pair_poisoned_registration_does_not_admit_a_control() {
             },
         )
         .await;
-    let windows: u64 = rig
+    let windows: i64 = rig
         .db()
         .query_row("SELECT COUNT(*) FROM remote_pair_windows", [], |row| {
             row.get(0)

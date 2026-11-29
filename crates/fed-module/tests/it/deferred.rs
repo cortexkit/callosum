@@ -666,7 +666,7 @@ async fn deferred_e2e_carrier_removed() {
         "revoked source reached the peer"
     );
     let store = store_connection(&rig);
-    let attempts: u64 = store
+    let attempts: i64 = store
         .query_row(
             "SELECT count(*) FROM send_log WHERE deferred_request_id=?1",
             [&request],
@@ -702,7 +702,7 @@ async fn delivery_drained(rig: &Rig, request: &str) {
     let deadline = Instant::now() + WAIT;
     loop {
         let store = store_connection(rig);
-        let (pending, entries): (u64, u64) = store.query_row(
+        let (pending, entries): (i64, i64) = store.query_row(
             "SELECT outbox_pending, (SELECT count(*) FROM deferred_outbox WHERE request_id=?1) FROM deferred_calls WHERE request_id=?1",
             [request], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
         if (pending, entries) == (0, 0) {

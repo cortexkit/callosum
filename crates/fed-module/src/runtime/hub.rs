@@ -165,6 +165,20 @@ impl RendezvousRuntime {
         self.hub_projection(self.shared.store.hub_read()?.as_ref(), false)
     }
 
+    pub(crate) fn hub_account_display_name(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<String>, StoreError> {
+        // The account device list name for a hub fingerprint, sanitized for
+        // display. Returns None when the list does not name it, so callers
+        // that must not fall back to the fingerprint can omit their member.
+        Ok(self
+            .shared
+            .store
+            .hub_registry_name(fingerprint)?
+            .map(|name| fed_core::pairing::display_safe(&name)))
+    }
+
     pub(super) fn hub_projection(
         &self,
         hub: Option<&HubAnnouncement>,
@@ -192,10 +206,7 @@ impl RendezvousRuntime {
         let Some(key) = self.paired_hub_key(fingerprint)? else {
             if include_unpaired {
                 let name = self
-                    .shared
-                    .store
-                    .hub_registry_name(fingerprint)?
-                    .map(|name| fed_core::pairing::display_safe(&name))
+                    .hub_account_display_name(fingerprint)?
                     .unwrap_or_else(|| fingerprint.to_owned());
                 return Ok(
                     json!({"hub": null, "unpaired_hub": {"fingerprint": fingerprint, "name": name}}),

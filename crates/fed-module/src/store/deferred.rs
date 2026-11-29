@@ -324,7 +324,7 @@ impl FedStore {
                             now.saturating_sub(DEFERRED_DELIVERY_TTL_MS),
                             "delivery cutoff"
                         )?,
-                        DEFERRED_DELIVERY_TTL_MS
+                        sql_integer(DEFERRED_DELIVERY_TTL_MS)?
                     ],
                     |r| {
                         Ok((
@@ -334,7 +334,7 @@ impl FedStore {
                             r.get(3)?,
                             r.get(4)?,
                             r.get(5)?,
-                            r.get(6)?,
+                            sql_unsigned::<u64>(r, 6)?,
                         ))
                     },
                 )
@@ -375,7 +375,7 @@ impl FedStore {
                 .query_row(
                     "SELECT created_ms, attempts FROM deferred_outbox WHERE request_id = ?1",
                     [id],
-                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u32>(1)?)),
+                    |r| Ok((sql_unsigned::<u64>(r, 0)?, r.get::<_, u32>(1)?)),
                 )
                 .optional()?;
             let Some((created, attempts)) = row else {
@@ -416,7 +416,7 @@ impl FedStore {
                     let counter: u64 = tx.query_row(
                         "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
                         [peer.to_hex()],
-                        |r| r.get(0),
+                        |r| sql_unsigned(r, 0),
                     )?;
                     pairings.insert(
                         peer.fingerprint(),
@@ -483,8 +483,8 @@ impl FedStore {
                         attempt: DeferredAttempt { request_id: id.clone(), attempt_id: r.get(0)?,
                             effect: EffectRef { incarnation: incarnation.to_owned(), seq } },
                         mutating: r.get(2)?, stop_reason: r.get(3)?,
-                        deadline_ms: r.get(4)?, charged_attempts: r.get(5)?, capacity_refusals: r.get(6)?,
-                        observation_kind: r.get(7)?, observation_code: r.get(8)?, body: r.get(9)?, size: r.get(10)?,
+                        deadline_ms: sql_unsigned(r, 4)?, charged_attempts: r.get(5)?, capacity_refusals: r.get(6)?,
+                        observation_kind: r.get(7)?, observation_code: r.get(8)?, body: r.get(9)?, size: sql_optional_unsigned(r, 10)?,
                         binary: r.get(11)?, winner: None, retired, recovering, now,
                     })
                 })?;
@@ -531,7 +531,7 @@ impl FedStore {
                             request_body = NULL, outbox_pending = 1, capacity_refusals = 0, result_binary = ?10
                             WHERE request_id = ?1 AND current_attempt_id = ?2 AND current_effect_id = ?3
                             AND state IN ('dispatching', 'sent', 'outcome_pending')",
-                            params![id, input.attempt.attempt_id, effect, state, kind, code, body, size,
+                            params![id, input.attempt.attempt_id, effect, state, kind, code, body, size.map(sql_integer).transpose()?,
                                 sql_seq(now, "terminal time")?, binary])?;
                         outbox_conn(tx, &id, now)?;
                         prune_terminals_conn(tx, now)?;
@@ -575,7 +575,7 @@ impl FedStore {
                 "SELECT MIN(not_before_ms) FROM deferred_calls WHERE state = 'queued'
                 AND stop_requested = 0 AND not_before_ms > ?1",
                 [sql_seq(now, "activation time")?],
-                |r| r.get(0),
+                |r| sql_optional_unsigned(r, 0),
             )
         })
     }
@@ -589,7 +589,7 @@ impl FedStore {
             let rows = stmt.query_map([sql_seq(now, "activation time")?], |r| Ok(DeferredQueued {
                 request_id: r.get(0)?, admission_context: r.get(1)?, target_fingerprint: r.get(2)?,
                 pairing_id: r.get(3)?, surface: r.get(4)?, module: r.get(5)?, name: r.get(6)?,
-                mutating: r.get(7)?, body: r.get(8)?, deadline_ms: r.get(9)?,
+                mutating: r.get(7)?, body: r.get(8)?, deadline_ms: sql_unsigned(r, 9)?,
             }))?;
             rows.collect()
         })
@@ -668,7 +668,7 @@ impl FedStore {
                     "SELECT stop_requested, deadline_ms, not_before_ms FROM deferred_calls
                  WHERE request_id = ?1 AND state = 'queued'",
                     [&row.request_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, sql_unsigned(r, 1)?, sql_unsigned(r, 2)?)),
                 )
                 .optional()?;
             let Some((stop, deadline, not_before)) = eligible else {
@@ -689,7 +689,7 @@ impl FedStore {
                     let counter: u64 = tx.query_row(
                         "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
                         [peer.to_hex()],
-                        |r| r.get(0),
+                        |r| sql_unsigned(r, 0),
                     )?;
                     pairing_id = Some(format!("{}:{}", self.incarnation(), counter));
                     verified = entry.effective_verified();
@@ -868,7 +868,7 @@ impl FedStore {
                 AND current_effect_id = ?3 AND state IN ('dispatching', 'sent', 'outcome_pending')
                 AND (outcome_kind IS NULL OR outcome_kind IN ('transport_lost', 'received_advisory', 'pure_post_dispatch_error'))",
                 params![attempt.request_id, attempt.attempt_id, deferred_effect_id(&attempt.effect),
-                    kind, code, body.filter(|body| body.len() <= 1_048_576), body.map(|body| body.len() as u64), binary])?;
+                    kind, code, body.filter(|body| body.len() <= 1_048_576), body.map(|body| sql_integer(body.len())).transpose()?, binary])?;
             Ok(())
         })
     }
@@ -893,7 +893,7 @@ fn status_conn(
                 outcome_kind: row.get(4)?,
                 outcome_code: row.get(5)?,
                 result_body: row.get(6)?,
-                result_size: row.get(7)?,
+                result_size: sql_optional_unsigned(row, 7)?,
                 result_binary: row.get(8)?,
             })
         },
@@ -1108,14 +1108,14 @@ fn check_receipt_conn(
         .query_row(
             "SELECT retired_through_ms FROM deferred_retirement_boundary WHERE singleton = 1",
             [],
-            |row| row.get(0),
+            |row| sql_unsigned(row, 0),
         )
         .optional()?;
     let imported: Option<u64> = conn
         .query_row(
             "SELECT applied_ms FROM fed_migration_markers WHERE name = ?1",
             [TRUST_IMPORT_MARKER],
-            |row| row.get(0),
+            |row| sql_unsigned(row, 0),
         )
         .optional()?;
     let boundary = retired
@@ -1147,7 +1147,7 @@ fn retire_receipts_conn(conn: &Connection, now_ms: u64) -> rusqlite::Result<u64>
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, u64>(2)?,
+                sql_unsigned::<u64>(row, 2)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1174,8 +1174,8 @@ fn receipts_full_conn(conn: &Connection, namespace: &str) -> rusqlite::Result<bo
              OR (SELECT COUNT(*) FROM deferred_receipts) >= ?3",
         params![
             namespace,
-            DEFERRED_RECEIPTS_PER_NAMESPACE,
-            DEFERRED_RECEIPTS_PER_STACK
+            sql_integer(DEFERRED_RECEIPTS_PER_NAMESPACE)?,
+            sql_integer(DEFERRED_RECEIPTS_PER_STACK)?
         ],
         |row| row.get(0),
     )
@@ -1312,13 +1312,13 @@ mod tests {
     fn counts(store: &FedStore) -> (u64, u64) {
         store.store.with_conn(|conn| conn.query_row(
             "SELECT (SELECT COUNT(*) FROM deferred_calls), (SELECT COUNT(*) FROM deferred_receipts)",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
+            [], |row| Ok((sql_unsigned(row, 0)?, sql_unsigned(row, 1)?)),
         )).unwrap()
     }
 
     fn terminal(store: &FedStore, request: &str, at: u64) {
         store.store.with_conn(|conn| {
-            conn.execute("UPDATE deferred_calls SET state = 'settled', terminal_ms = ?2, request_body = NULL WHERE request_id = ?1", params![request, at])?;
+            conn.execute("UPDATE deferred_calls SET state = 'settled', terminal_ms = ?2, request_body = NULL WHERE request_id = ?1", params![request, sql_integer(at)?])?;
             Ok(())
         }).unwrap();
     }
@@ -1342,8 +1342,8 @@ mod tests {
                      VALUES (?1, ?2, ?1, '{}', ?3, 'pair', 'tool', 'module', 'name', 'pure', ?4, ?4,
                              ?5, ?6, ?4, X'')",
                     params![format!("seed-{i}"), if same_namespace { "agent:sage".into() } else { format!("namespace-{i}") },
-                        if same_peer { "peer".into() } else { format!("peer-{i}") }, NOW,
-                        if young_terminal { "settled" } else { "queued" }, young_terminal.then_some(NOW)],
+                        if same_peer { "peer".into() } else { format!("peer-{i}") }, sql_integer(NOW)?,
+                        if young_terminal { "settled" } else { "queued" }, young_terminal.then_some(sql_integer(NOW)?)],
                 )?;
             }
             Ok(())
@@ -1436,7 +1436,7 @@ mod tests {
                     "SELECT charged_attempts, capacity_refusals, not_before_ms
             FROM deferred_calls WHERE request_id = ?1",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, sql_unsigned(r, 2)?)),
                 )
             })
             .unwrap()
@@ -1466,7 +1466,7 @@ mod tests {
                 c.query_row(
                     "SELECT row_count, body_bytes FROM deferred_terminal_stack",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((sql_unsigned(r, 0)?, sql_unsigned(r, 1)?)),
                 )
             })
             .unwrap();
@@ -1496,7 +1496,7 @@ mod tests {
                     mutability, admitted_ms, deadline_ms, state, not_before_ms, terminal_ms, result_body)
                     VALUES (?1, 'seed', ?1, '{}', ?2, 'pair', 'tool', 'm', 'n', 'pure', ?3, ?3,
                     'settled', ?3, ?3, ?4)", params![format!("old-{n:05}"),
-                    if same_peer { "peer".into() } else { format!("peer-{n}") }, NOW + n,
+                    if same_peer { "peer".into() } else { format!("peer-{n}") }, sql_integer(NOW + n)?,
                     vec![0_u8; bytes]])?;
             }
             Ok(())
@@ -1509,8 +1509,8 @@ mod tests {
         retention_seed(&f.store, 4100, false, 0);
         f.store.store.with_conn(|c| {
             c.execute("UPDATE deferred_calls SET outbox_pending = 1 WHERE request_id = 'old-00000'", [])?;
-            c.execute("UPDATE deferred_calls SET terminal_ms = ?1 WHERE request_id = 'old-00001'", [NOW + 2 * DEFERRED_YOUNG_TERMINAL_MS])?;
-            c.execute("UPDATE deferred_calls SET state = 'queued', terminal_ms = NULL, deadline_ms = ?1 WHERE request_id = 'old-00002'", [NOW + 9 * DEFERRED_YOUNG_TERMINAL_MS])?;
+            c.execute("UPDATE deferred_calls SET terminal_ms = ?1 WHERE request_id = 'old-00001'", [sql_integer(NOW + 2 * DEFERRED_YOUNG_TERMINAL_MS)?])?;
+            c.execute("UPDATE deferred_calls SET state = 'queued', terminal_ms = NULL, deadline_ms = ?1 WHERE request_id = 'old-00002'", [sql_integer(NOW + 9 * DEFERRED_YOUNG_TERMINAL_MS)?])?;
             Ok(())
         }).unwrap();
         f.store
@@ -1578,7 +1578,7 @@ mod tests {
                 c.query_row(
                     "SELECT row_count, body_bytes FROM deferred_terminal_stack",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((sql_unsigned(r, 0)?, sql_unsigned(r, 1)?)),
                 )
             })
             .unwrap();
@@ -1797,7 +1797,7 @@ mod tests {
                 tx.execute(
                     "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms, registry_name)
                      VALUES (?1, 'computer', ?2, 'Registry computer')",
-                    params![peer.to_hex(), NOW],
+                    params![peer.to_hex(), sql_integer(NOW)?],
                 )?;
                 Ok(())
             })
@@ -1872,7 +1872,7 @@ mod tests {
                 .store
                 .with_conn(|tx| {
                     tx.query_row("SELECT count(*) FROM rdv_registry_platform", [], |r| {
-                        r.get(0)
+                        sql_unsigned(r, 0)
                     })
                 })
                 .unwrap();
@@ -2123,7 +2123,7 @@ mod tests {
                     "SELECT roster_version FROM roster
             WHERE peer_pubkey_hex = ?1",
                     [peer.to_hex()],
-                    |r| r.get(0),
+                    |r| sql_unsigned(r, 0),
                 )
             })
             .unwrap();
@@ -2902,7 +2902,7 @@ mod tests {
                     let charged: u64 = conn.query_row(
                         "SELECT charged_attempts FROM deferred_calls WHERE request_id = ?1",
                         [&row.request_id],
-                        |r| r.get(0),
+                        |r| sql_unsigned(r, 0),
                     )?;
                     assert_eq!(charged, 0);
                     Ok(())
@@ -3129,7 +3129,7 @@ mod tests {
                 conn.query_row(
                     "SELECT retired_through_ms FROM deferred_retirement_boundary",
                     [],
-                    |row| row.get(0),
+                    |row| sql_unsigned(row, 0),
                 )
             })
             .unwrap();
@@ -3162,7 +3162,7 @@ mod tests {
                 let boundary_rows: u64 = conn.query_row(
                     "SELECT COUNT(*) FROM deferred_retirement_boundary",
                     [],
-                    |row| row.get(0),
+                    |row| sql_unsigned(row, 0),
                 )?;
                 assert_eq!(
                     boundary_rows, 0,
@@ -3181,7 +3181,7 @@ mod tests {
                     "INSERT INTO deferred_receipts (namespace, client_request_id, request_id, digest, client_timestamp_ms, inserted_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
                     params![if same_namespace { "agent:sage".into() } else { format!("namespace-{i}") },
-                        id(NOW, i).to_string(), format!("old-{i}"), [7_u8; 32].as_slice(), NOW],
+                        id(NOW, i).to_string(), format!("old-{i}"), [7_u8; 32].as_slice(), sql_integer(NOW)?],
                 )?;
             }
             Ok(())
@@ -3266,7 +3266,7 @@ mod tests {
                     assert!(!EPHEMERAL_TABLES.contains(&table));
                     let rows: u64 =
                         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                            row.get(0)
+                            sql_unsigned(row, 0)
                         })?;
                     assert_eq!(
                         rows, 0,
@@ -3337,12 +3337,12 @@ mod tests {
             if table == "deferred_retirement_boundary" {
                 conn.execute(
                     "INSERT INTO deferred_retirement_boundary VALUES (1, ?1)",
-                    [NOW],
+                    [sql_integer(NOW).unwrap()],
                 )
                 .unwrap();
             }
             if table == "deferred_outbox" {
-                conn.execute("INSERT INTO deferred_outbox (request_id, created_ms, not_before_ms) VALUES ('request-1', ?1, ?1)", [NOW]).unwrap();
+                conn.execute("INSERT INTO deferred_outbox (request_id, created_ms, not_before_ms) VALUES ('request-1', ?1, ?1)", [sql_integer(NOW).unwrap()]).unwrap();
             }
             drop(conn);
             let error = import_trust_document(&document.bytes, &target, None)
@@ -3355,7 +3355,7 @@ mod tests {
             let conn = Connection::open(target.join("store.db")).unwrap();
             let rows: u64 = conn
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
+                    sql_unsigned(row, 0)
                 })
                 .unwrap();
             assert_eq!(rows, 1);
@@ -3420,7 +3420,7 @@ mod tests {
         old.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO send_log (incarnation, seq, peer_fp, state, module, name, mutating, created_ms)
-                 VALUES ('origin', 1, 'peer', 'intent', 'module', 'name', 1, ?1)", [NOW],
+                 VALUES ('origin', 1, 'peer', 'intent', 'module', 'name', 1, ?1)", [sql_integer(NOW)?],
             )?;
             Ok(())
         }).unwrap();
@@ -3437,7 +3437,7 @@ mod tests {
         store.store.with_conn(|conn| {
             conn.execute("UPDATE send_log SET outcome_code = 'fed_busy', deferred_request_id = 'request-1'", [])?;
             for table in ["deferred_calls", "deferred_receipts", "deferred_retirement_boundary", "deferred_outbox"] {
-                let rows: u64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))?;
+                let rows: u64 = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| sql_unsigned(row, 0))?;
                 assert_eq!(rows, 0);
             }
             Ok(())

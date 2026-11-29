@@ -36,23 +36,21 @@
         let counter = Arc::clone(&prepares);
         store
             .store
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.flush_prepared_statement_cache();
                 conn.authorizer(Some(move |context: AuthContext<'_>| {
                     if predicate(context.action) {
                         counter.fetch_add(1, Ordering::SeqCst);
                     }
                     Authorization::Allow
-                }));
-                Ok(())
+                }))
             })
             .unwrap();
         operation();
         store
             .store
-            .with_conn(|conn| {
-                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-                Ok(())
+            .with_conn_mut(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             })
             .unwrap();
         prepares.load(Ordering::SeqCst)
@@ -678,7 +676,7 @@
         let counter = Arc::clone(&prepares);
         store
             .store
-            .with_conn(|conn| {
+            .with_conn_mut(|conn| {
                 conn.flush_prepared_statement_cache();
                 conn.authorizer(Some(move |context: AuthContext<'_>| {
                     if matches!(
@@ -690,8 +688,7 @@
                         counter.fetch_add(1, Ordering::SeqCst);
                     }
                     Authorization::Allow
-                }));
-                Ok(())
+                }))
             })
             .unwrap();
         let before = store.durable_transaction_commit_count();
@@ -699,9 +696,8 @@
         store.append_audit_batch(&events).unwrap();
         store
             .store
-            .with_conn(|conn| {
-                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-                Ok(())
+            .with_conn_mut(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
             })
             .unwrap();
         assert_eq!(store.durable_transaction_commit_count(), before + 1);
@@ -934,8 +930,10 @@
         // import checks those markers. Open it at the current schema, then
         // remove later migration markers and replay migration 44's table.
         let source = temp_dir("vault-push-key-export");
-        drop(FedStore::open(&descriptor(&source)).unwrap());
-        let rewind = open_sqlite(&descriptor(&source)).unwrap();
+        let mut source_descriptor = descriptor(&source);
+        source_descriptor.storage_namespace = "export-source".into();
+        drop(FedStore::open(&source_descriptor).unwrap());
+        let rewind = open_sqlite(&source_descriptor).unwrap();
         rewind
             .with_conn(|conn| {
                 conn.execute(
@@ -950,6 +948,12 @@
                     ["44".repeat(32)],
                 )?;
                 assert_eq!(current_schema_version(conn)?, 44);
+                let owner: String = conn.query_row(
+                    "SELECT storage_namespace FROM cortexkit_owner",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(owner, "export-source");
                 Ok(())
             })
             .unwrap();
@@ -958,6 +962,7 @@
         let document: serde_json::Value = serde_json::from_slice(&artifact.bytes).unwrap();
         assert_eq!(document["schema_version"], 44);
         assert!(document["tables"].get("vault_push_seal_key").is_none());
+        assert!(document["tables"].get("cortexkit_owner").is_none());
         let target = temp_dir("vault-push-key-import");
         import_trust_document(&artifact.bytes, &target, None).unwrap();
         let restored = FedStore::open(&descriptor(&target)).unwrap();
@@ -966,6 +971,12 @@
             .with_conn(|conn| {
                 assert_eq!(current_schema_version(conn)? as usize, STORE_SCHEMA_VERSION);
                 assert!(!vault_push_seal_key_table_exists(conn)?);
+                let owner: (String, String) = conn.query_row(
+                    "SELECT module_id, storage_namespace FROM cortexkit_owner",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(owner, (TRUST_STORE_MODULE_ID.into(), TRUST_STORE_NAMESPACE.into()));
                 Ok(())
             })
             .unwrap();
@@ -1649,6 +1660,24 @@
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(test)]
+    #[test]
+    fn store_sqlite_includes_the_wal_reset_fix() {
+        let dir = temp_dir("sqlite-version");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let version: String = store
+            .store
+            .with_conn(|conn| conn.query_row("SELECT sqlite_version()", [], |row| row.get(0)))
+            .unwrap();
+        let components: Vec<u32> = version.split('.').map(|part| part.parse().unwrap()).collect();
+        assert!(
+            components.as_slice() >= &[3, 51, 3],
+            "SQLite {version} is older than the WAL-reset fix in 3.51.3"
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The backup planner declares the journal as a portable file, and an
     /// absent portable path fails the fleet capture; so a store open must
     /// leave the journal present even when nothing has been retired.

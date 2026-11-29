@@ -293,7 +293,7 @@ pub(crate) mod fixture {
             std::fs::create_dir_all(&root).unwrap();
             let store = Arc::new(
                 FedStore::open(&StorageDescriptor {
-                    module_id: "devices-read-test".into(),
+                    module_id: "callosum".into(),
                     storage_namespace: "default".into(),
                     isolation: Isolation::Module,
                     backend: StorageBackend::Sqlite {

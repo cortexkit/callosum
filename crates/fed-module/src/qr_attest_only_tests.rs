@@ -50,11 +50,7 @@ fn untouched_state(f: &Fixture) -> (Vec<String>, Vec<String>, Option<Vec<u8>>) {
     let conn = rusqlite::Connection::open(&f.path).unwrap();
     let dump = |query: &str| -> Vec<String> {
         let mut statement = conn.prepare(query).unwrap();
-        let columns: Vec<String> = statement
-            .column_names()
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let columns: Vec<String> = statement.column_names().map(String::from).collect();
         statement
             .query_map([f.phone.to_hex()], |row| {
                 let mut fields = Vec::new();

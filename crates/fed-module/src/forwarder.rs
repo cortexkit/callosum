@@ -11684,7 +11684,7 @@ mod tests {
         let connection = rusqlite::Connection::open(dir.join("store.db")).unwrap();
         let state: String = connection.query_row(
             "SELECT state FROM dedup_ledger WHERE peer_fp = 'fp' AND incarnation = ?1 AND seq = ?2",
-            rusqlite::params![effect.incarnation, effect.seq], |row| row.get(0),
+            rusqlite::params![effect.incarnation, i64::try_from(effect.seq).unwrap()], |row| row.get(0),
         ).unwrap();
         assert_eq!(
             state, "admitted",

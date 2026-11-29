@@ -290,7 +290,7 @@ fn was_recorded_at_target(store: &rusqlite::Connection, leaf: &str, effect: &Eff
         .query_row(
             "SELECT outcome_kind, outcome_body FROM dedup_ledger
          WHERE peer_fp=?1 AND incarnation=?2 AND seq=?3 AND state='recorded'",
-            rusqlite::params![leaf, effect.incarnation, effect.seq],
+            rusqlite::params![leaf, effect.incarnation, i64::try_from(effect.seq).unwrap()],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .optional()

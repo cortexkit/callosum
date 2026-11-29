@@ -1078,8 +1078,7 @@
                     Ok(connection
                         .prepare(query)?
                         .column_names()
-                        .iter()
-                        .map(|column| (*column).to_string())
+                        .map(str::to_owned)
                         .collect())
                 };
                 Ok((

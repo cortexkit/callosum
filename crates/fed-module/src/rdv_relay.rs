@@ -1092,7 +1092,10 @@ mod tests {
         let db = rusqlite::Connection::open(dir.join("store.db")).unwrap();
         db.execute(
             "INSERT INTO remote_pair_receipts VALUES(?1, zeroblob(16), 1, zeroblob(32), NULL, ?2)",
-            rusqlite::params![device_key.to_hex(), fed_core::time::now_ms() + 60_000],
+            rusqlite::params![
+                device_key.to_hex(),
+                i64::try_from(fed_core::time::now_ms() + 60_000).unwrap()
+            ],
         )
         .unwrap();
         let hub = crate::remote_pair_runtime::RemotePairHub::new(Arc::clone(&store));

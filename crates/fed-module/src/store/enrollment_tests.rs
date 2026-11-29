@@ -198,15 +198,14 @@ fn authentication_snapshot_never_reads_revocation_history() {
     let store = h.secrets.store_for_test();
     store
         .store
-        .with_conn(|connection| {
+        .with_conn_mut(|connection| {
             connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
                 AuthAction::Read {
                     table_name: "rdv_tombstones",
                     ..
                 } => Authorization::Deny,
                 _ => Authorization::Allow,
-            }));
-            Ok(())
+            }))
         })
         .unwrap();
     let authentication = h.secrets.authentication_credential().unwrap();
@@ -222,9 +221,8 @@ fn authentication_snapshot_never_reads_revocation_history() {
     );
     store
         .store
-        .with_conn(|connection| {
-            connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-            Ok(())
+        .with_conn_mut(|connection| {
+            connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
         })
         .unwrap();
 }

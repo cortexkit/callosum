@@ -269,12 +269,13 @@ fn share_prune_boundary_survives_clock_rollback_and_future_ids_cannot_advance_it
             conn.query_row(
                 "SELECT through_uuid_ms FROM share_prune_boundary WHERE peer_fp='phone'",
                 [],
-                |r| r.get::<_, u64>(0),
+                |r| r.get::<_, i64>(0),
             )
         })
         .unwrap();
     assert_eq!(
-        floor, NOW,
+        floor,
+        i64::try_from(NOW).unwrap(),
         "future-dated refusal must not move the boundary"
     );
 }
@@ -289,7 +290,7 @@ fn share_prune_is_atomic_and_running_rows_are_never_deleted() {
     f.sql("CREATE TRIGGER fail_prune BEFORE DELETE ON share_calls BEGIN SELECT RAISE(ABORT,'prune error'); END;");
     assert!(f.store.share_prune(NOW + 999_999_999).is_err());
     assert!(f.state(&id).is_some());
-    let count: u64 = f
+    let count: i64 = f
         .store
         .store
         .with_conn(|conn| {
@@ -418,12 +419,16 @@ fn share_row_cap_refuses_without_eviction_and_replays_at_capacity() {
         ERR_DISPATCH_AMBIGUOUS,
         false,
     );
-    let count: usize = f
+    let count: i64 = f
         .store
         .store
         .with_conn(|conn| conn.query_row("SELECT count(*) FROM share_calls", [], |r| r.get(0)))
         .unwrap();
-    assert_eq!(count, SHARE_ROWS_MAX, "no cap eviction");
+    assert_eq!(
+        count,
+        i64::try_from(SHARE_ROWS_MAX).unwrap(),
+        "no cap eviction"
+    );
 }
 
 #[test]
@@ -610,7 +615,7 @@ fn share_owner_is_live_before_commit_and_audit_ids_and_attempts_do_not_collide()
             conn.prepare(
                 "SELECT incarnation,seq FROM fed_audit WHERE decision='allowed' ORDER BY row_id",
             )?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()
         })
         .unwrap();
@@ -640,11 +645,15 @@ fn share_prune_floor_never_decreases_when_later_pruning_an_older_uuid() {
             conn.query_row(
                 "SELECT through_uuid_ms FROM share_prune_boundary",
                 [],
-                |r| r.get::<_, u64>(0),
+                |r| r.get::<_, i64>(0),
             )
         })
         .unwrap();
-    assert_eq!(boundary, NOW + 1, "prune floor must be monotone");
+    assert_eq!(
+        boundary,
+        i64::try_from(NOW + 1).unwrap(),
+        "prune floor must be monotone"
+    );
 }
 
 #[test]

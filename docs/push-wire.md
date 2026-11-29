@@ -1323,6 +1323,14 @@ a different hub. The fingerprint identifies the hub it chose, which may not be
 the announcing computer. The member is omitted when no conflict applies. A
 conflict holds the hub choice, not the pairing, calls, watches or sharing.
 
+`hub_conflict` carries an optional `their_hub_name` alongside
+`their_hub_fingerprint`. When their hub is a verified computer in this same
+reply, it is that computer's `devices[]` name, so the card matches the list
+it draws beside it. Otherwise it is the account device list name for that
+fingerprint, filtered for display the same way as the top-level
+`unpaired_hub.name`. The member is omitted when neither names it; unlike
+`unpaired_hub.name`, it never falls back to the fingerprint.
+
 When the stored choice names a computer that is not verified and paired here,
 `hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop"}`
 identifies the computer to pair with next. The name comes from the account's

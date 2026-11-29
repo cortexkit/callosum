@@ -205,7 +205,7 @@ impl ReloadSession {
 
     fn assert_confirmed(&self) {
         let conn = rusqlite::Connection::open(self.harness.root.join("store.db")).unwrap();
-        let count: u64 = conn.query_row("SELECT count(*) FROM ledger_confirmed_ranges WHERE peer_fp=?1 AND incarnation=?2 AND from_seq=1 AND to_seq=1",
+        let count: i64 = conn.query_row("SELECT count(*) FROM ledger_confirmed_ranges WHERE peer_fp=?1 AND incarnation=?2 AND from_seq=1 AND to_seq=1",
             rusqlite::params![self.harness.peer_fp, INC_B], |row| row.get(0)).unwrap();
         assert_eq!(
             count, 1,
@@ -226,10 +226,7 @@ impl ReloadSession {
 
     async fn finish(self, hang_guard: Duration) {
         self.runtime.shared.shutdown.cancel();
-        timeout(hang_guard, self.task)
-            .await
-            .unwrap()
-            .unwrap();
+        timeout(hang_guard, self.task).await.unwrap().unwrap();
         self.harness.cleanup();
     }
 }

@@ -72,7 +72,12 @@ impl FedStore {
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                  roster_version = excluded.roster_version, catalog = excluded.catalog,
                  observed_ms = excluded.observed_ms, away_since_ms = NULL",
-                rusqlite::params![peer.to_hex(), roster_version, catalog, observed_ms],
+                rusqlite::params![
+                    peer.to_hex(),
+                    sql_integer(roster_version)?,
+                    catalog,
+                    sql_integer(observed_ms)?
+                ],
             )?;
             Ok(true)
         })
@@ -93,7 +98,7 @@ impl FedStore {
             }
             tx.query_row(
                 "SELECT catalog, COALESCE(away_since_ms, ?2) FROM peer_catalogs WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer.to_hex(), now_unix_ms()],
+                rusqlite::params![peer.to_hex(), sql_integer(now_unix_ms())?],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -122,7 +127,7 @@ impl FedStore {
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             tx.execute("UPDATE peer_catalogs SET away_since_ms = COALESCE(away_since_ms, ?2) WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer.to_hex(), since])?;
+                rusqlite::params![peer.to_hex(), sql_integer(since)?])?;
             Ok(())
         })
     }

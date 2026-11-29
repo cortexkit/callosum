@@ -229,7 +229,7 @@ pub fn roster_cli_class_binding(
     conn.query_row(
         "SELECT device_class, peer_machine_id, roster_version FROM roster WHERE peer_pubkey_hex = ?1",
         [peer.to_hex()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, sql_unsigned(row, 2)?)),
     ).map_err(|error| StoreError::Backend(format!("read roster class binding: {error}")))
 }
 
@@ -251,7 +251,7 @@ pub fn roster_cli_set_class(
     let changed = conn.execute(
         "UPDATE roster SET device_class = ?2, roster_version = ?5
          WHERE peer_pubkey_hex = ?1 AND device_class IS NULL AND roster_version = ?3 AND peer_machine_id IS ?4",
-        rusqlite::params![peer.to_hex(), class, version, machine_id, next_version],
+        rusqlite::params![peer.to_hex(), class, decimal_sql_value(version, "roster_version")?, machine_id, next_version],
     ).map_err(|error| StoreError::Backend(format!("set roster device_class: {error}")))?;
     if changed != 1 {
         return Err(StoreError::Backend(

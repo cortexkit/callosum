@@ -235,12 +235,12 @@ fn window_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QrWindow> {
         psk: psk.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?,
         class: row.get(2)?,
         group: row.get(3)?,
-        expires_at_ms: row.get(4)?,
+        expires_at_ms: sql_unsigned(row, 4)?,
         state: row.get(5)?,
         peer,
         source: row.get(7)?,
         name: row.get(8)?,
-        claimed_at_ms: row.get(9)?,
+        claimed_at_ms: sql_optional_unsigned(row, 9)?,
         words_hash: row.get(10)?,
         failed_trials: row.get(11)?,
         attest_public_key: row
@@ -267,7 +267,7 @@ fn query_window(
              AND (?2 IS NULL OR (state = 'open' AND expires_at_ms > ?2))
          ORDER BY id DESC LIMIT 1"
         ),
-        rusqlite::params![id, usable_after],
+        rusqlite::params![id, usable_after.map(sql_integer).transpose()?],
         window_row,
     )
     .optional()
@@ -346,7 +346,10 @@ fn expire(tx: &rusqlite::Transaction<'_>, now: u64, replace: bool) -> rusqlite::
             " RETURNING ",
             window_columns!()
         ))?
-        .query_map(rusqlite::params![now, replace, QR_PENDING_MS], window_row)?
+        .query_map(
+            rusqlite::params![sql_integer(now)?, replace, sql_integer(QR_PENDING_MS)?],
+            window_row,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // RETURNING order is unspecified; chain the audit rows by window id.
     expired.sort_by_key(|row| row.id);
@@ -377,9 +380,10 @@ fn retirement_due(conn: &rusqlite::Connection, now: u64) -> rusqlite::Result<boo
         due_windows!(),
         ")"
     ))?
-    .query_row(rusqlite::params![now, unbound, QR_PENDING_MS], |row| {
-        row.get(0)
-    })
+    .query_row(
+        rusqlite::params![sql_integer(now)?, unbound, sql_integer(QR_PENDING_MS)?],
+        |row| row.get(0),
+    )
 }
 
 /// Read a window as `invalidate`, `expire` and `window` would leave it,
@@ -539,7 +543,7 @@ fn open_window_row(
         }
         let (class, group, target) = kind(&tx)?;
         expire(&tx, now, true)?;
-        tx.execute("INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state, attest_target_pubkey) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)", rusqlite::params![psk.as_slice(), class, group, now, now + QR_WINDOW_MS, target.map(|key| key.to_hex())])?;
+        tx.execute("INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state, attest_target_pubkey) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)", rusqlite::params![psk.as_slice(), class, group, sql_integer(now)?, sql_integer(now.saturating_add(QR_WINDOW_MS))?, target.map(|key| key.to_hex())])?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
@@ -676,7 +680,7 @@ pub fn qr_cli_confirm(
             tx.commit()?;
             return Ok(None);
         }
-        let (version, enrollment): (u64, Option<String>) = tx.query_row("SELECT expected_roster_version, expected_enrollment_id FROM qr_pairing_windows WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (version, enrollment): (u64, Option<String>) = tx.query_row("SELECT expected_roster_version, expected_enrollment_id FROM qr_pairing_windows WHERE id = ?1", [id], |r| Ok((sql_unsigned(r, 0)?, r.get(1)?)))?;
         let granted = roster_cli_compare_and_grant_tx(
             &tx,
             &peer.to_hex(),
@@ -863,8 +867,8 @@ impl FedStore {
                 rusqlite::params![
                     id,
                     key.map(|key| key.public_key.as_slice()),
-                    QR_PENDING_MS,
-                    now
+                    sql_integer(QR_PENDING_MS)?,
+                    sql_integer(now)?
                 ],
             )
             .map(|changed| changed == 1)
@@ -977,7 +981,7 @@ impl FedStore {
                 .query_row(
                     "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
                     [peer.to_hex()],
-                    |r| r.get(0),
+                    |r| sql_unsigned(r, 0),
                 )
                 .optional()?
                 .unwrap_or(0);
@@ -992,8 +996,8 @@ impl FedStore {
                     peer.to_hex(),
                     source,
                     name,
-                    now,
-                    version,
+                    sql_integer(now)?,
+                    sql_integer(version)?,
                     enrollment,
                     QR_FAILED_TRIAL_CAP
                 ],
@@ -1051,10 +1055,8 @@ impl FedStore {
             + Send
             + 'static,
     {
-        self.store.with_conn(|conn| {
-            conn.authorizer(Some(observer));
-            Ok(())
-        })
+        self.store
+            .with_conn_mut(|conn| conn.authorizer(Some(observer)))
     }
 }
 

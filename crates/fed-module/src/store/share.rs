@@ -187,7 +187,7 @@ impl FedStore {
                 }
                 let row: Option<StoredShareRow> = tx.query_row(
                     "SELECT digest, state, owner, attempt, outcome_kind, outcome_body, epoch FROM share_calls WHERE peer_fp=?1 AND share_id=?2",
-                    params![request.peer, request.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                    params![request.peer, request.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, sql_unsigned(r, 3)?, r.get(4)?, r.get(5)?, r.get(6)?))
                 ).optional()?;
                 let mut attempt = 1;
                 let existing = row.is_some();
@@ -222,7 +222,7 @@ impl FedStore {
                     }
                 } else {
                     let stamp = share_id_unix_ms(request.id).ok_or(rusqlite::Error::ExecuteReturnedResults)?;
-                    let floor: Option<u64> = tx.query_row("SELECT through_uuid_ms FROM share_prune_boundary WHERE peer_fp=?1", [request.peer], |r| r.get(0)).optional()?;
+                    let floor: Option<u64> = tx.query_row("SELECT through_uuid_ms FROM share_prune_boundary WHERE peer_fp=?1", [request.peer], |r| sql_unsigned(r, 0)).optional()?;
                     if floor.is_some_and(|floor| stamp <= floor) {
                         return Ok(ShareAdmit::Reply(ShareReply::error(ERR_SHARE_EXPIRED_ID, false)));
                     }
@@ -234,7 +234,7 @@ impl FedStore {
                     Ok(resources) => resources,
                     Err(code) => return Ok(ShareAdmit::Reply(ShareReply::error(code, true))),
                 };
-                let count: usize = tx.query_row("SELECT COUNT(*) FROM share_calls WHERE peer_fp=?1", [request.peer], |r| r.get(0))?;
+                let count: usize = tx.query_row("SELECT COUNT(*) FROM share_calls WHERE peer_fp=?1", [request.peer], |r| sql_unsigned(r, 0))?;
                 if !existing && count >= SHARE_ROWS_MAX {
                     return Ok(ShareAdmit::Reply(ShareReply::error("fed_busy", true)));
                 }
@@ -244,11 +244,11 @@ impl FedStore {
                 };
                 if existing {
                     let changed = tx.execute("UPDATE share_calls SET state='running', attempt=?3, owner=?4, settled_ms=NULL, outcome_kind=NULL, outcome_body=NULL WHERE peer_fp=?1 AND share_id=?2 AND state='not_run' AND digest=?5 AND epoch=?6",
-                        params![request.peer, request.id, attempt, owner.id, request.digest, request.epoch])?;
+                        params![request.peer, request.id, sql_integer(attempt)?, owner.id, request.digest, request.epoch])?;
                     if changed != 1 { return Err(rusqlite::Error::ExecuteReturnedResults); }
                 } else {
                     tx.execute("INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,created_ms) VALUES (?1,?2,?3,?4,?5,'running',1,?6,?7)",
-                        params![request.peer, request.id, share_id_unix_ms(request.id).unwrap(), request.digest, request.epoch, owner.id, request.now_ms])?;
+                        params![request.peer, request.id, sql_integer(share_id_unix_ms(request.id).unwrap())?, request.digest, request.epoch, owner.id, sql_integer(request.now_ms)?])?;
                 }
                 owner.live.lock().unwrap_or_else(|p| p.into_inner()).insert(owner.id.clone());
                 append_audit_rows_tx(&tx, &[AuditEvent {
@@ -296,7 +296,7 @@ impl FedStore {
                 let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
                 within_bound(deadline)?;
                 let changed = tx.execute("UPDATE share_calls SET state=?5, outcome_kind=?6, outcome_body=?7, settled_ms=?8 WHERE peer_fp=?1 AND share_id=?2 AND owner=?3 AND epoch=?4 AND state='running'",
-                    params![peer, id, owner, epoch, state, reply.map(|r| r.kind.as_str()), reply.map(|r| &r.body), now_ms])?;
+                    params![peer, id, owner, epoch, state, reply.map(|r| r.kind.as_str()), reply.map(|r| &r.body), sql_integer(now_ms)?])?;
                 if changed != 1 { return Err(rusqlite::Error::ExecuteReturnedResults); }
                 if let Some(audit) = audit { append_audit_rows_tx(&tx, std::slice::from_ref(audit))?; }
                 conn.busy_timeout(within_bound(deadline)?)?;
@@ -321,11 +321,11 @@ impl FedStore {
             let (cursor, ceiling) = *scan;
             // Freeze the pass boundary so new arrivals cannot postpone revisiting older owners.
             let ceiling = if ceiling == 0 {
-                tx.query_row("SELECT COALESCE(MAX(rowid),0) FROM share_calls INDEXED BY share_calls_running WHERE state='running'", [], |row| row.get::<_,u64>(0))?
+                tx.query_row("SELECT COALESCE(MAX(rowid),0) FROM share_calls INDEXED BY share_calls_running WHERE state='running'", [], |row| sql_unsigned(row, 0))?
             } else { ceiling };
             let live = self.share.live.lock().unwrap_or_else(|p| p.into_inner()).clone();
             let mut candidates = tx.prepare("SELECT rowid, peer_fp, share_id, owner FROM share_calls INDEXED BY share_calls_running WHERE state='running' AND rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT 128")?;
-            let running = candidates.query_map([cursor, ceiling], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
+            let running = candidates.query_map([sql_integer(cursor)?, sql_integer(ceiling)?], |row| Ok((sql_unsigned::<u64>(row, 0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (_, peer, id, owner) in &running {
                 within_bound(deadline)?;
@@ -341,22 +341,22 @@ impl FedStore {
             let cutoff = now_ms.saturating_sub(SHARE_ROW_RETENTION.as_millis() as u64);
             let mut stmt = tx.prepare("SELECT peer_fp, share_id, uuid_ms FROM share_calls WHERE state!='running' AND created_ms < ?1 ORDER BY created_ms LIMIT 128")?;
             let rows = stmt
-                .query_map([cutoff], |r| {
+                .query_map([sql_integer(cutoff)?], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
-                        r.get::<_, u64>(2)?,
+                        sql_unsigned::<u64>(r, 2)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (peer, id, stamp) in &rows {
-                tx.execute("INSERT INTO share_prune_boundary(peer_fp,through_uuid_ms) VALUES (?1,?2) ON CONFLICT(peer_fp) DO UPDATE SET through_uuid_ms=MAX(through_uuid_ms,excluded.through_uuid_ms)", params![peer, stamp])?;
+                tx.execute("INSERT INTO share_prune_boundary(peer_fp,through_uuid_ms) VALUES (?1,?2) ON CONFLICT(peer_fp) DO UPDATE SET through_uuid_ms=MAX(through_uuid_ms,excluded.through_uuid_ms)", params![peer, sql_integer(*stamp)?])?;
                 tx.execute(
                     "DELETE FROM share_calls WHERE peer_fp=?1 AND share_id=?2 AND state!='running'",
                     params![peer, id],
                 )?;
             }
-            tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT 128)", [now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64)])?;
+            tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT 128)", [sql_integer(now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64))?])?;
             Ok((rows.len(), cursor, ceiling))
         })?;
         *scan = (cursor, ceiling);

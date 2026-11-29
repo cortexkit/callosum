@@ -179,7 +179,7 @@ fn store(path: &Path) -> Connection {
 fn row(db: &Connection, effect: &EffectRef) -> (String, String) {
     db.query_row(
         "SELECT state, peer_ledger_epoch FROM send_log WHERE incarnation=?1 AND seq=?2",
-        (&effect.incarnation, effect.seq),
+        (&effect.incarnation, i64::try_from(effect.seq).unwrap()),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .unwrap()

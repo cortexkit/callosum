@@ -6035,12 +6035,12 @@ async fn malformed_tombstone_history_refuses_only_its_peer_in_a_bulk_snapshot() 
 
 #[tokio::test]
 async fn snapshot_before_backlog_tombstone_resets_empty_history_before_signaling_and_restart() {
-    let (root, shared, runtime, peer) = loop {
+    let (root, shared, runtime, peer, tag) = loop {
         let peer = DeviceKeypair::generate().unwrap().public();
         let tag = format!("t1-snapshot-before-backlog-{}", peer.fingerprint());
         let (root, shared, runtime) = test_runtime_with_peer(&tag, Some((peer, true)));
         if lower_pubkey_initiates(shared.keypair.public(), peer) {
-            break (root, shared, runtime, peer);
+            break (root, shared, runtime, peer, tag);
         }
         shared.shutdown.cancel();
         drop(runtime);
@@ -6148,7 +6148,7 @@ async fn snapshot_before_backlog_tombstone_resets_empty_history_before_signaling
     drop(shared);
     let reopened = FedStore::open(&StorageDescriptor {
         module_id: "fed-rdv-control-test".into(),
-        storage_namespace: "restart-check".into(),
+        storage_namespace: tag,
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {
             path: root.join("store.db").to_string_lossy().into_owned(),

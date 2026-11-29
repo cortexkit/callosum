@@ -1030,7 +1030,7 @@ mod tests {
                 d.public().to_hex(),
                 attempt.window.id,
                 attempt.transcript_hash,
-                fed_core::time::now_ms() + 60_000
+                i64::try_from(fed_core::time::now_ms() + 60_000).unwrap()
             ],
         )
         .unwrap();

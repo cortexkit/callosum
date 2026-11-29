@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::sql_unsigned;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -55,7 +56,9 @@ fn rows(store: &FedStore) -> Vec<(String, u64, String)> {
                 "SELECT decision, ts_unix_ms, COALESCE(detail, '') FROM fed_audit ORDER BY row_id",
             )?;
             let result = query
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .query_map([], |row| {
+                    Ok((row.get(0)?, sql_unsigned(row, 1)?, row.get(2)?))
+                })?
                 .collect();
             result
         })

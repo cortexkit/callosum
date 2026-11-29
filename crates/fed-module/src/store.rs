@@ -180,6 +180,8 @@ struct TrustTableSpec {
     order_by: &'static str,
 }
 
+// A trust export carries only the tables listed here. The backend's
+// cortexkit_owner row belongs to the local database, not to the restored trust.
 const TRUST_TABLES: &[TrustTableSpec] = &[
     // The account's public signing pin authenticates roster updates, so its
     // account binding must travel with it. Tombstones use rdv_tombstones below.

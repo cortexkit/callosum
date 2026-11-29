@@ -281,6 +281,26 @@ fn read_only_cli_opens_cannot_write_the_store() {
 }
 
 #[test]
+fn read_only_opens_do_not_claim_a_legacy_store() {
+    use rusqlite::{Connection, OpenFlags};
+
+    let (_dir, path) = migrated_store("read-only-unowned");
+    let writer = Connection::open(&path).unwrap();
+    writer.execute_batch("DROP TABLE cortexkit_owner").unwrap();
+    drop(writer);
+
+    let cli = open_daemon_migrated_store_read_only(&path).unwrap();
+    let snapshot = Connection::open_with_flags(
+        format!("file:{}?mode=ro", path.display()),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    for conn in [cli, snapshot] {
+        assert!(!table_exists(&conn, "cortexkit_owner").unwrap());
+    }
+}
+
+#[test]
 fn read_only_cli_opens_keep_the_migrated_store_refusals() {
     let dir =
         std::env::temp_dir().join(format!("fed-store-cli-unmigrated-{}", uuid::Uuid::new_v4()));

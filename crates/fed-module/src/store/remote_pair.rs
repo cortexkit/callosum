@@ -91,7 +91,7 @@ fn verified_generation(
             super::roster::encode_provenance(Provenance::Local(LocalTrust::Verified)),
             class
         ],
-        |row| row.get(0),
+        |row| sql_unsigned(row, 0),
     )
     .optional()
 }
@@ -103,7 +103,7 @@ pub(super) fn permission_conn(
 ) -> rusqlite::Result<RemotePairPermission> {
     Ok(conn.query_row(
         "SELECT phone, app FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1 AND pairing_generation = ?2",
-        rusqlite::params![peer_hex, generation],
+        rusqlite::params![peer_hex, sql_integer(generation)?],
         |row| Ok(RemotePairPermission { phone: row.get(0)?, app: row.get(1)? }),
     ).optional()?.unwrap_or_default())
 }
@@ -166,7 +166,7 @@ impl FedStore {
                 "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                  pairing_generation = excluded.pairing_generation, phone = excluded.phone, app = excluded.app",
-                rusqlite::params![peer.to_hex(), generation, permission.phone, permission.app],
+                rusqlite::params![peer.to_hex(), sql_integer(generation)?, permission.phone, permission.app],
             )?;
             Ok(true)
         })?;
@@ -184,7 +184,7 @@ impl FedStore {
             conn.query_row(
                 "SELECT g.pairing_generation FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
                  WHERE g.peer_pubkey_hex = ?1 AND g.pairing_generation = r.ceremony_counter AND g.vault_held = 1",
-                [peer.to_hex()], |row| row.get(0),
+                [peer.to_hex()], |row| sql_unsigned(row, 0),
             ).optional()
         })
     }
@@ -201,7 +201,7 @@ impl FedStore {
             let updated = tx.execute(
                 "UPDATE remote_pair_grants SET vault_held = 0 WHERE peer_pubkey_hex = ?1
                  AND pairing_generation = ?2 AND vault_held = 1",
-                rusqlite::params![peer.to_hex(), generation],
+                rusqlite::params![peer.to_hex(), sql_integer(generation)?],
             )?;
             Ok(updated == 1)
         })?;
@@ -330,8 +330,8 @@ fn receipt(
     tx.execute(
         "INSERT INTO remote_pair_receipts (device, window_id, generation, transcript, pairing_id, expires_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![window.device.key.to_hex(), window.wire.id, window.wire.generation.get(),
-            transcript.map(|hash| hash.as_slice()), pairing, now + 1000 * wire::RECEIPT_LIFETIME_S],
+        rusqlite::params![window.device.key.to_hex(), window.wire.id, sql_integer(window.wire.generation.get())?,
+            transcript.map(|hash| hash.as_slice()), pairing, sql_integer(now.saturating_add(1000 * wire::RECEIPT_LIFETIME_S))?],
     )?;
     Ok(())
 }
@@ -342,14 +342,14 @@ fn reap_dead(tx: &rusqlite::Transaction<'_>, now: u64, restarting: bool) -> rusq
         WHERE (?2 OR deadline_ms <= ?1) AND crossed = 1 AND transcript IS NULL ORDER BY generation",
     )?;
     let refunds = refunds
-        .query_map(rusqlite::params![now, restarting], |row| {
+        .query_map(rusqlite::params![sql_integer(now)?, restarting], |row| {
             let key = |column| {
                 PublicKey::from_hex(&row.get::<_, String>(column)?)
                     .map_err(|_| rusqlite::Error::InvalidQuery)
             };
             Ok((
                 row.get::<_, wire::WindowId>(0)?,
-                row.get::<_, u64>(1)?,
+                sql_unsigned::<u64>(row, 1)?,
                 key(2)?,
                 key(3)?,
                 row.get::<_, String>(4)?,
@@ -359,7 +359,7 @@ fn reap_dead(tx: &rusqlite::Transaction<'_>, now: u64, restarting: bool) -> rusq
     for (id, generation, device, confirmer, class) in refunds {
         if tx.execute(
             "DELETE FROM remote_pair_opens WHERE confirmer = ?1 AND generation = ?2",
-            rusqlite::params![confirmer.to_hex(), generation],
+            rusqlite::params![confirmer.to_hex(), sql_integer(generation)?],
         )? != 0
         {
             pair_audit(
@@ -378,11 +378,11 @@ fn reap_dead(tx: &rusqlite::Transaction<'_>, now: u64, restarting: bool) -> rusq
          WHERE (?2 OR w.deadline_ms <= ?1) AND w.terminal_receipt = 1
          AND COALESCE(r.roster_version, 0) = w.roster_version
          AND NOT EXISTS (SELECT 1 FROM rdv_tombstones t WHERE t.x25519_pubkey_hex = w.device)",
-        rusqlite::params![now, restarting, now + 1000 * wire::RECEIPT_LIFETIME_S],
+        rusqlite::params![sql_integer(now)?, restarting, sql_integer(now.saturating_add(1000 * wire::RECEIPT_LIFETIME_S))?],
     )?;
     Ok(tx.execute(
         "DELETE FROM remote_pair_windows WHERE ?2 OR deadline_ms <= ?1",
-        rusqlite::params![now, restarting],
+        rusqlite::params![sql_integer(now)?, restarting],
     )? != 0)
 }
 
@@ -391,7 +391,7 @@ impl FedStore {
         self.store.with_conn(|conn| conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM remote_pair_receipts WHERE window_id = ?1 AND generation = ?2 AND pairing_id IS NOT NULL)
                 OR EXISTS(SELECT 1 FROM remote_pair_profile_commits WHERE window_id = ?1 AND generation = ?2)",
-            rusqlite::params![window.id, window.generation.get()], |row| row.get(0),
+            rusqlite::params![window.id, sql_integer(window.generation.get())?], |row| row.get(0),
         ))
     }
     pub fn remote_pair_recover(&self) -> Result<(), StoreError> {
@@ -418,7 +418,7 @@ impl FedStore {
             let now = fed_core::time::now_ms();
             tx.execute(
                 "UPDATE remote_pair_windows SET dead = 1 WHERE deadline_ms <= ?1 AND dead = 0",
-                [now],
+                [sql_integer(now)?],
             )?;
             if let Err(code) = allow_confirmer(
                 tx,
@@ -444,7 +444,7 @@ impl FedStore {
             let busy: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM remote_pair_windows WHERE (confirmer = ?1 OR device = ?2)
                   AND dead = 0 AND deadline_ms > ?3)",
-                rusqlite::params![confirmer_hex, device_hex, now], |row| row.get(0),
+                rusqlite::params![confirmer_hex, device_hex, sql_integer(now)?], |row| row.get(0),
             )?;
             if busy {
                 return Ok(Err(refusal(RefusalCode::Busy)));
@@ -452,16 +452,16 @@ impl FedStore {
             let rate_window_ms = u64::from(wire::OPEN_RATE_WINDOW_S) * 1000;
             tx.execute(
                 "DELETE FROM remote_pair_opens WHERE opened_ms <= ?1",
-                [now.saturating_sub(rate_window_ms)],
+                [sql_integer(now.saturating_sub(rate_window_ms))?],
             )?;
             tx.execute(
                 "DELETE FROM remote_pair_receipts WHERE expires_ms <= ?1",
-                [now],
+                [sql_integer(now)?],
             )?;
             let (count, earliest): (usize, Option<u64>) = tx.query_row(
                 "SELECT COUNT(*), MIN(opened_ms) FROM remote_pair_opens WHERE confirmer = ?1",
                 [&confirmer_hex],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((sql_unsigned(row, 0)?, sql_optional_unsigned(row, 1)?)),
             )?;
             if count >= wire::OPENS_PER_HOUR {
                 let retry = earliest
@@ -486,9 +486,9 @@ impl FedStore {
                 "INSERT INTO remote_pair_windows (window_id, confirmer, confirmer_generation, session_id,
                         device, enrollment_id, supersession, roster_version, class, profile, profile_digest, opened_ms, deadline_ms)
                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                rusqlite::params![request.id, confirmer_hex, request.confirmer_generation, request.session_id,
-                    device_hex, device.enrollment_id, device.supersession, roster_version,
-                     request.class.as_str(), profile.name, profile.digest, now, deadline_ms],
+                rusqlite::params![request.id, confirmer_hex, sql_integer(request.confirmer_generation)?, request.session_id,
+                    device_hex, device.enrollment_id, device.supersession, sql_integer(roster_version)?,
+                     request.class.as_str(), profile.name, profile.digest, sql_integer(now)?, sql_integer(deadline_ms)?],
             )?;
             let generation = tx
                 .last_insert_rowid()
@@ -498,7 +498,11 @@ impl FedStore {
                 .ok_or(rusqlite::Error::InvalidQuery)?;
             tx.execute(
                 "INSERT INTO remote_pair_opens VALUES (?1, ?2, ?3)",
-                rusqlite::params![confirmer_hex, generation.get(), now],
+                rusqlite::params![
+                    confirmer_hex,
+                    sql_integer(generation.get())?,
+                    sql_integer(now)?
+                ],
             )?;
             Ok(Ok(RemotePairWindow {
                 wire: wire::Window {
@@ -529,9 +533,9 @@ impl FedStore {
                   AND owner IS NULL AND dead = 0 AND deadline_ms > ?4",
                 rusqlite::params![
                     window.id,
-                    window.generation.get(),
+                    sql_integer(window.generation.get())?,
                     owner,
-                    fed_core::time::now_ms()
+                    sql_integer(fed_core::time::now_ms())?
                 ],
             )? == 1)
         })
@@ -546,7 +550,7 @@ impl FedStore {
             Ok(tx.execute(
                 "UPDATE remote_pair_windows SET consumed = 1 WHERE window_id = ?1 AND generation = ?2
                   AND owner = ?3 AND consumed = 0 AND dead = 0 AND deadline_ms > ?4",
-                rusqlite::params![window.id, window.generation.get(), owner, fed_core::time::now_ms()],
+                rusqlite::params![window.id, sql_integer(window.generation.get())?, owner, sql_integer(fed_core::time::now_ms())?],
             )? == 1)
         })
     }
@@ -559,15 +563,15 @@ impl FedStore {
         with_write_transaction(self, |tx| {
             Ok(tx.execute("UPDATE remote_pair_windows SET transcript = ?4 WHERE window_id = ?1 AND generation = ?2
                 AND owner = ?3 AND consumed = 1 AND transcript IS NULL AND dead = 0 AND deadline_ms > ?5",
-                rusqlite::params![attempt.window.id, attempt.window.generation.get(), owner,
-                    attempt.transcript_hash, fed_core::time::now_ms()])? == 1)
+                rusqlite::params![attempt.window.id, sql_integer(attempt.window.generation.get())?, owner,
+                    attempt.transcript_hash, sql_integer(fed_core::time::now_ms())?])? == 1)
         })
     }
 
     pub(crate) fn remote_pair_mark_crossed(&self, window: wire::Window) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             tx.execute("UPDATE remote_pair_windows SET crossed = 1 WHERE window_id = ?1 AND generation = ?2 AND dead = 0",
-                rusqlite::params![window.id, window.generation.get()])?;
+                rusqlite::params![window.id, sql_integer(window.generation.get())?])?;
             Ok(())
         })
     }
@@ -579,7 +583,7 @@ impl FedStore {
     ) -> Result<bool, StoreError> {
         with_write_transaction(self, |tx| {
             Ok(tx.execute("UPDATE remote_pair_windows SET dead = 1, terminal_receipt = ?3 WHERE window_id = ?1 AND generation = ?2",
-                rusqlite::params![window.id, window.generation.get(), save_receipt])? == 1)
+                rusqlite::params![window.id, sql_integer(window.generation.get())?, save_receipt])? == 1)
         })
     }
 
@@ -595,7 +599,7 @@ impl FedStore {
                 .query_row(
                     "DELETE FROM remote_pair_windows WHERE window_id = ?1 AND generation = ?2
                  RETURNING transcript, crossed",
-                    rusqlite::params![window.wire.id, window.wire.generation.get()],
+                    rusqlite::params![window.wire.id, sql_integer(window.wire.generation.get())?],
                     |row| Ok((row.get::<_, Option<wire::Hash>>(0)?, row.get::<_, bool>(1)?)),
                 )
                 .optional()?;
@@ -606,7 +610,10 @@ impl FedStore {
             if refund {
                 tx.execute(
                     "DELETE FROM remote_pair_opens WHERE confirmer = ?1 AND generation = ?2",
-                    rusqlite::params![window.confirmer.to_hex(), window.wire.generation.get()],
+                    rusqlite::params![
+                        window.confirmer.to_hex(),
+                        sql_integer(window.wire.generation.get())?
+                    ],
                 )?;
             }
             audit(tx, window, cause, refund, now)?;
@@ -627,7 +634,7 @@ impl FedStore {
             conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM remote_pair_receipts WHERE device = ?1 AND expires_ms > ?2)
              AND NOT EXISTS(SELECT 1 FROM remote_pair_profile_commits WHERE device = ?1)",
-            rusqlite::params![device.to_hex(), fed_core::time::now_ms()], |row| row.get(0),
+            rusqlite::params![device.to_hex(), sql_integer(fed_core::time::now_ms())?], |row| row.get(0),
         )
         })
     }
@@ -642,7 +649,7 @@ impl FedStore {
                       WHERE p.window_id = ?1 AND p.generation = ?2 AND p.device = ?3
                       AND p.pairing_generation = r.ceremony_counter),
                     EXISTS(SELECT 1 FROM remote_pair_windows WHERE window_id = ?1 AND generation = ?2 AND device = ?3)",
-            rusqlite::params![window.id, window.generation.get(), key.to_hex()], |row| Ok((row.get(0)?, row.get(1)?)),
+            rusqlite::params![window.id, sql_integer(window.generation.get())?, key.to_hex()], |row| Ok((row.get(0)?, row.get(1)?)),
         ))
     }
 
@@ -656,7 +663,7 @@ impl FedStore {
             let rows = query.query_map([], |row| {
                 let id = row.get(0)?;
                 let generation =
-                    NonZeroU64::new(row.get(1)?).ok_or(rusqlite::Error::InvalidQuery)?;
+                    NonZeroU64::new(sql_unsigned(row, 1)?).ok_or(rusqlite::Error::InvalidQuery)?;
                 let key = PublicKey::from_hex(&row.get::<_, String>(2)?)
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
                 Ok((wire::Window { id, generation }, key, row.get(3)?))
@@ -672,7 +679,7 @@ impl FedStore {
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             tx.execute("DELETE FROM remote_pair_profile_commits WHERE window_id = ?1 AND generation = ?2 AND device = ?3",
-                rusqlite::params![window.id, window.generation.get(), key.to_hex()])?;
+                rusqlite::params![window.id, sql_integer(window.generation.get())?, key.to_hex()])?;
             Ok(())
         })
     }
@@ -681,7 +688,7 @@ impl FedStore {
         self.store.with_conn(|conn| {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM remote_pair_receipts WHERE expires_ms > ?1)",
-                [fed_core::time::now_ms()],
+                [sql_integer(fed_core::time::now_ms())?],
                 |row| row.get(0),
             )
         })
@@ -699,8 +706,8 @@ impl FedStore {
                     WHERE p.device = ?1 AND p.window_id = ?2 AND p.generation = ?3 AND p.transcript = ?4
                         AND p.expires_ms > ?5 AND p.pairing_id = ?6 || ':' || r.ceremony_counter
                         AND NOT EXISTS(SELECT 1 FROM remote_pair_profile_commits pending WHERE pending.device = p.device))",
-                rusqlite::params![device.to_hex(), attempt.window.id, attempt.window.generation.get(),
-                    attempt.transcript_hash, fed_core::time::now_ms(), self.incarnation()], |row| row.get(0),
+                rusqlite::params![device.to_hex(), attempt.window.id, sql_integer(attempt.window.generation.get())?,
+                    attempt.transcript_hash, sql_integer(fed_core::time::now_ms())?, self.incarnation()], |row| row.get(0),
             )?;
             Ok(if current { wire::Outcome::Granted {target_key: *own.as_bytes(), machine_id: None} } else { wire::Outcome::NotGranted })
         })
@@ -730,7 +737,7 @@ impl FedStore {
                 "SELECT EXISTS(SELECT 1 FROM remote_pair_windows WHERE window_id = ?1 AND generation = ?2
                   AND owner = ?3 AND consumed = 1 AND deadline_ms > ?4 AND transcript = ?5
                   AND session_id = ?6 AND dead = 0)",
-                  rusqlite::params![window.wire.id, window.wire.generation.get(), grant.owner, now, grant.transcript, grant.session_id],
+                  rusqlite::params![window.wire.id, sql_integer(window.wire.generation.get())?, grant.owner, sql_integer(now)?, grant.transcript, grant.session_id],
                 |row| row.get(0),
             )?;
             if !owned || grant.session_id != window.session_id || !live() {
@@ -779,21 +786,21 @@ impl FedStore {
             let generation: u64 = tx.query_row(
                 "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
                 [&peer_hex],
-                |row| row.get(0),
+                |row| sql_unsigned(row, 0),
             )?;
             tx.execute("INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
-                VALUES (?1, ?2, ?3, ?4)", rusqlite::params![peer_hex, generation, window.confirmer.to_hex(), window.class == Class::Phone])?;
+                VALUES (?1, ?2, ?3, ?4)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex(), window.class == Class::Phone])?;
             audit(tx, window, "granted", false, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
             receipt(tx, window, Some(grant.transcript), Some(&pairing), now)?;
             if grant.profile_pending {
                 tx.execute("INSERT INTO remote_pair_profile_commits (window_id, generation, device, pairing_generation, profile)
                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![window.wire.id, window.wire.generation.get(), peer_hex, generation, window.profile.name])?;
+                    rusqlite::params![window.wire.id, sql_integer(window.wire.generation.get())?, peer_hex, sql_integer(generation)?, window.profile.name])?;
             }
             tx.execute(
                 "DELETE FROM remote_pair_windows WHERE generation = ?1",
-                [window.wire.generation.get()],
+                [sql_integer(window.wire.generation.get())?],
             )?;
             // The grant takes effect at this final check, while the writer
             // and every other grant lock are still held.
@@ -842,7 +849,7 @@ impl Drop for GrantBusyProbe {
 }
 
 #[cfg(test)]
-pub(super) struct BusyHandlerReset<'a>(&'a rusqlite::Connection);
+struct BusyHandlerReset<'a>(&'a rusqlite::Connection);
 
 #[cfg(test)]
 impl Drop for BusyHandlerReset<'_> {
@@ -854,11 +861,12 @@ impl Drop for BusyHandlerReset<'_> {
 }
 
 #[cfg(test)]
-pub(super) fn watch_grant_busy(
-    conn: &rusqlite::Connection,
-) -> rusqlite::Result<Option<BusyHandlerReset<'_>>> {
+pub(super) fn with_grant_busy_probe<T>(
+    conn: &mut rusqlite::Connection,
+    run: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
     if !GRANT_BUSY.with(|slot| slot.borrow().is_some()) {
-        return Ok(None);
+        return run(conn);
     }
     conn.busy_handler(Some(|tries| {
         if let Some(probe) = GRANT_BUSY.with(|slot| slot.take()) {
@@ -867,7 +875,8 @@ pub(super) fn watch_grant_busy(
         std::thread::sleep(std::time::Duration::from_millis(5));
         tries < 1000
     }))?;
-    Ok(Some(BusyHandlerReset(conn)))
+    let _reset = BusyHandlerReset(conn);
+    run(conn)
 }
 
 pub(crate) struct RemotePairGrant<'a> {

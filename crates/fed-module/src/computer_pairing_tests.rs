@@ -735,7 +735,7 @@ fn devices_pairing_trust_restore_leaves_evidence_absent() {
     let target = source.dir.join("restored");
     crate::store::import_trust_document(&artifact.bytes, &target, None).unwrap();
     let store = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
-        module_id: "restore-pairing-test".into(),
+        module_id: "callosum".into(),
         storage_namespace: "default".into(),
         isolation: cortexkit_store::Isolation::Module,
         backend: cortexkit_store::StorageBackend::Sqlite {
