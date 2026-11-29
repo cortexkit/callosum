@@ -1327,9 +1327,9 @@ conflict holds the hub choice, not the pairing, calls, watches or sharing.
 `their_hub_fingerprint`. When their hub is a verified computer in this same
 reply, it is that computer's `devices[]` name, so the card matches the list
 it draws beside it. Otherwise it is the account device list name for that
-fingerprint, resolved the same way as the top-level `unpaired_hub.name`
-(`hub_registry_name` passed through `display_safe`). The member is omitted
-when neither names it; the fingerprint is never used as a name.
+fingerprint, filtered for display the same way as the top-level
+`unpaired_hub.name`. The member is omitted when neither names it; unlike
+`unpaired_hub.name`, it never falls back to the fingerprint.
 
 When the stored choice names a computer that is not verified and paired here,
 `hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop"}`
