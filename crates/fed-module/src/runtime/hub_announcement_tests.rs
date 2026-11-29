@@ -45,7 +45,7 @@ async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() 
     assert_eq!(store.hub_read().unwrap(), old);
     assert_eq!(
         node.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"],
-        serde_json::json!({"their_hub_fingerprint": their_hub})
+        serde_json::json!({"their_hub_fingerprint": their_hub, "their_hub_name": "p0"})
     );
     node.stop();
 }

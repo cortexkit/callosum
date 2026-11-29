@@ -1648,6 +1648,39 @@ impl RendezvousRuntime {
             }
             devices.push(device);
         }
+        // Name the conflicting hub the way the top-level unpaired hub is
+        // named: the paired computer's devices[] name when their hub is in
+        // this reply, otherwise the account device list name. Omit the member
+        // when neither names it; the fingerprint is never a name.
+        let paired_names: HashMap<String, String> = devices
+            .iter()
+            .filter_map(|device| {
+                Some((
+                    device.get("fingerprint")?.as_str()?.to_owned(),
+                    device.get("name")?.as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        for device in devices.iter_mut() {
+            let Some(their) = device["hub_conflict"]["their_hub_fingerprint"]
+                .as_str()
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let paired = paired_names
+                .get(&their)
+                .filter(|name| *name != &their)
+                .map(|name| fed_core::pairing::display_safe(name));
+            let name = if paired.is_some() {
+                paired
+            } else {
+                self.hub_account_display_name(&their)?
+            };
+            if let Some(name) = name {
+                device["hub_conflict"]["their_hub_name"] = serde_json::json!(name);
+            }
+        }
         let own_key = self.shared.keypair.public();
         // The registry name is a store read like the tombstone checks above,
         // and fails the whole read the same way.
