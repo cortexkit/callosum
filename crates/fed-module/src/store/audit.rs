@@ -19,9 +19,9 @@ pub fn audit_cli_rows(path: &Path) -> Result<Vec<AuditEvent>, StoreError> {
                     decision, outcome, duration_ms, detail FROM fed_audit ORDER BY row_id DESC LIMIT 100"
         )?;
         let mut rows = query.query_map([], |row| Ok(AuditEvent {
-            ts_unix_ms: row.get(0)?, peer_fingerprint: row.get(1)?, incarnation: row.get(2)?,
-            seq: row.get(3)?, module: row.get(4)?, tool: row.get(5)?, decision: row.get(6)?,
-            outcome: row.get(7)?, duration_ms: row.get(8)?, detail: row.get(9)?,
+            ts_unix_ms: sql_unsigned(row, 0)?, peer_fingerprint: row.get(1)?, incarnation: row.get(2)?,
+            seq: sql_unsigned(row, 3)?, module: row.get(4)?, tool: row.get(5)?, decision: row.get(6)?,
+            outcome: row.get(7)?, duration_ms: sql_optional_unsigned(row, 8)?, detail: row.get(9)?,
         }))?.collect::<rusqlite::Result<Vec<_>>>()?;
         rows.reverse();
         Ok(rows)

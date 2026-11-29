@@ -149,19 +149,19 @@ fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
             "acceptor" => Role::Acceptor,
             _ => return Err(rusqlite::Error::InvalidQuery),
         },
-        pinned_roster_version: row.get(5)?,
+        pinned_roster_version: sql_unsigned(row, 5)?,
         pinned_enrollment_id: row.get(6)?,
         pinned_supersession_generation: row.get(7)?,
-        opened_at_ms: row.get(8)?,
-        expires_at_ms: row.get(9)?,
+        opened_at_ms: sql_unsigned(row, 8)?,
+        expires_at_ms: sql_unsigned(row, 9)?,
         state: CpairState::parse(&state)?,
         hold_token: row.get(11)?,
         owner: row.get(12)?,
-        claimed_at_ms: row.get(13)?,
+        claimed_at_ms: sql_optional_unsigned(row, 13)?,
         own_machine_id: row.get(14)?,
         peer_machine_id: row.get(15)?,
         end_detail: row.get(16)?,
-        hold_expires_at_ms: row.get(17)?,
+        hold_expires_at_ms: sql_optional_unsigned(row, 17)?,
     })
 }
 
@@ -234,7 +234,7 @@ fn end_window(
              end_detail = ?3,
              ended_at_ms = ?4
          WHERE id = ?1 AND state IN ('open', 'held', 'owned', 'consumed')",
-        rusqlite::params![row.id, state.as_str(), reason, now],
+        rusqlite::params![row.id, state.as_str(), reason, sql_integer(now)?],
     )? == 1;
     if changed {
         cpair_audit(tx, row, state.as_str(), Some(reason), now)?;
@@ -251,7 +251,7 @@ fn sweep(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE cpair_windows SET state = 'open', hold_token = NULL, hold_expires_at_ms = NULL
          WHERE state = 'held' AND (hold_expires_at_ms IS NULL OR hold_expires_at_ms <= ?1)",
-        [now],
+        [sql_integer(now)?],
     )?;
     let Some(row) = cpair_active_conn(tx)? else {
         return Ok(());
@@ -324,7 +324,7 @@ fn coordinates(
         .query_row(
             "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
             [&hex],
-            |row| row.get(0),
+            |row| sql_unsigned(row, 0),
         )
         .optional()?
         .unwrap_or(0);
@@ -382,11 +382,11 @@ impl FedStore {
                     target.to_hex(),
                     name,
                     role.as_str(),
-                    version,
+                    sql_integer(version)?,
                     enrollment,
                     supersession,
-                    now,
-                    now + WINDOW_LIFETIME_MS,
+                    sql_integer(now)?,
+                    sql_integer(now.saturating_add(WINDOW_LIFETIME_MS))?,
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -445,7 +445,12 @@ impl FedStore {
                 "UPDATE cpair_windows SET state = 'held', hold_token = ?3,
                      hold_expires_at_ms = ?4
                  WHERE id = ?1 AND generation = ?2 AND state = 'open'",
-                rusqlite::params![row.id, row.generation, token, now + hold_ms],
+                rusqlite::params![
+                    row.id,
+                    row.generation,
+                    token,
+                    sql_integer(now.saturating_add(hold_ms))?
+                ],
             )? == 1;
             if !held {
                 return Ok(None);
@@ -488,7 +493,7 @@ impl FedStore {
                  WHERE id = ?1 AND generation = ?2 AND expires_at_ms > ?5
                    AND ((?4 IS NULL AND state = 'open' AND role = 'dialer')
                      OR (state = 'held' AND hold_token = ?4 AND role = 'acceptor'))",
-                rusqlite::params![id, generation, attempt, hold_token, now],
+                rusqlite::params![id, generation, attempt, hold_token, sql_integer(now)?],
             )? == 1;
             if owned {
                 if let Some(row) = cpair_window_conn(tx, id)? {
@@ -696,7 +701,7 @@ impl FedStore {
                     own_machine_id.as_str(),
                     peer_machine_id.as_str(),
                     confirmed_with,
-                    now
+                    sql_integer(now)?
                 ],
             )?;
             cpair_audit(tx, &row, "granted", Some(confirmed_with), now)?;

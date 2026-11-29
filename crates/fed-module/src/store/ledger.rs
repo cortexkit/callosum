@@ -172,11 +172,10 @@ impl FedStore {
         self.store
             .with_conn(|conn| {
                 // SQLite invokes the hook only for transactions that wrote.
-                conn.commit_hook(Some(move || {
+                sqlite_test_hooks::commit_hook(conn, move || {
                     counter.fetch_add(1, Ordering::SeqCst);
                     false
-                }));
-                Ok(())
+                })
             })
             .expect("install the writer commit counter");
         commits
@@ -3122,7 +3121,7 @@ mod deferred_quota_tests {
                 );
                 assert_eq!(
                     conn.query_row("SELECT COUNT(*) FROM ledger_peer_usage", [], |row| row
-                        .get::<_, u64>(0))?,
+                        .get::<_, i64>(0))?,
                     1
                 );
                 Ok(())
@@ -3135,7 +3134,7 @@ mod deferred_quota_tests {
                 for table in ["dedup_ledger", "ledger_peer_usage"] {
                     assert_eq!(
                         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
-                            .get::<_, u64>(0))?,
+                            .get::<_, i64>(0))?,
                         0
                     );
                 }

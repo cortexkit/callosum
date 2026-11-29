@@ -681,7 +681,7 @@ async fn share_limits_refuse_overlap_ninth_call_and_new_admission_during_drain()
     );
     assert_eq!(dispatch.dispatched_calls(), 8);
     let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
-    let rows: usize = conn
+    let rows: i64 = conn
         .query_row(
             "SELECT count(*) FROM share_calls WHERE share_id=?1",
             [refused_id],
@@ -905,7 +905,7 @@ async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_prove
     assert_eq!(identities[0].harness, format!("fed-unknown:{}", h.peer_fp));
     let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
     let rows=conn.prepare("SELECT incarnation,seq,decision FROM fed_audit WHERE decision IN ('allowed','settled') ORDER BY row_id").unwrap()
-        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?,r.get::<_,String>(2)?))).unwrap()
+        .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?))).unwrap()
         .collect::<rusqlite::Result<Vec<_>>>().unwrap();
     assert_eq!(
         rows,
@@ -916,7 +916,7 @@ async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_prove
             (id, 2, "settled".into())
         ]
     );
-    let refused: usize = conn
+    let refused: i64 = conn
         .query_row(
             "SELECT count(*) FROM fed_audit WHERE decision='refused'",
             [],
@@ -1592,7 +1592,7 @@ async fn share_foreign_epoch_resend_is_ambiguous_without_dispatch() {
     let id = share_id(103);
     rusqlite::Connection::open(h.root.join("store.db")).unwrap().execute(
         "INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,created_ms) VALUES (?1,?2,?3,?4,'foreign-epoch','not_run',1,'old-owner',?3)",
-        rusqlite::params![h.peer_fp,id,unix_now_ms(),vec![0u8;32]],
+        rusqlite::params![h.peer_fp,id,i64::try_from(unix_now_ms()).unwrap(),vec![0u8;32]],
     ).unwrap();
     for _ in 0..2 {
         error(
@@ -1669,7 +1669,7 @@ async fn share_maintenance_sweeps_stranded_rows_while_serving_is_ready() {
     let id = share_id(105);
     rusqlite::Connection::open(h.root.join("store.db")).unwrap().execute(
         "INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,created_ms) VALUES (?1,?2,?3,?4,?5,'running',1,'dead-owner',?3)",
-        rusqlite::params![h.peer_fp,id,unix_now_ms(),vec![0u8;32],h.store.ledger_epoch()],
+        rusqlite::params![h.peer_fp,id,i64::try_from(unix_now_ms()).unwrap(),vec![0u8;32],h.store.ledger_epoch()],
     ).unwrap();
     let sweep = tokio::spawn(share_serving::maintenance(Arc::clone(&context.shared)));
     timeout(Duration::from_secs(10), async {

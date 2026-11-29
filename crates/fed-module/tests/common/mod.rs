@@ -777,11 +777,13 @@ pub(crate) fn count_origin_send_log_rows(root: &Path, module: &str) -> usize {
         let Ok(count) = connection.query_row(
             "SELECT COUNT(*) FROM send_log WHERE module = ?1",
             [module],
-            |row| row.get::<_, usize>(0),
+            |row| row.get::<_, i64>(0),
         ) else {
             return;
         };
-        *rows += count;
+        if let Ok(count) = usize::try_from(count) {
+            *rows += count;
+        }
     }
 
     let mut rows = 0;
@@ -1003,7 +1005,7 @@ pub(crate) fn assert_origin_effect_unsettled(rig: &DaemonRig, effect: &fed_core:
     let state: String = conn
         .query_row(
             "SELECT state FROM send_log WHERE incarnation = ?1 AND seq = ?2",
-            rusqlite::params![&effect.incarnation, effect.seq],
+            rusqlite::params![&effect.incarnation, i64::try_from(effect.seq).unwrap()],
             |row| row.get(0),
         )
         .unwrap();

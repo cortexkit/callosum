@@ -2161,7 +2161,7 @@ async fn deferred_source_not_authorized_ends_before_attempt() {
         assert_eq!(status.outcome_kind.as_deref(), Some("never_ran"));
         assert_eq!(status.outcome_code.as_deref(), Some("source_gone"));
         assert!(authorizer.0.lock().unwrap().is_empty());
-        let attempts: u64 = rusqlite::Connection::open_with_flags(
+        let attempts: i64 = rusqlite::Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )

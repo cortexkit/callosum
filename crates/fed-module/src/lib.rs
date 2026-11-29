@@ -2,7 +2,10 @@
 //! integration tests (in-process daemons, e2e rigs) drive the same code paths
 //! the production binary runs.
 
-#![forbid(unsafe_code)]
+// Unit tests need one hook-registration adapter for the managed SQLite writer.
+// Keep unsafe code forbidden in production and deny it in all other test code.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(test, deny(unsafe_code))]
 
 /// Local management operation that reads this device's public federation identity.
 pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";

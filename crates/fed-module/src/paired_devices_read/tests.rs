@@ -191,7 +191,7 @@ impl Drop for Fixture {
 
 fn descriptor(root: &std::path::Path) -> StorageDescriptor {
     StorageDescriptor {
-        module_id: "paired-devices-test".into(),
+        module_id: "callosum".into(),
         storage_namespace: "default".into(),
         isolation: Isolation::Module,
         backend: StorageBackend::Sqlite {

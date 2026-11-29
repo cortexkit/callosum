@@ -647,13 +647,13 @@ async fn partition_retains_the_computer_reexport_as_away() {
     .unwrap();
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let away_since = loop {
-        let since: Option<u64> = store
+        let since: Option<i64> = store
             .query_row("SELECT away_since_ms FROM peer_catalogs", [], |row| {
                 row.get(0)
             })
             .unwrap();
         if let Some(since) = since {
-            break since;
+            break u64::try_from(since).unwrap();
         }
         assert!(Instant::now() < deadline, "computer did not become away");
         tokio::time::sleep(Duration::from_millis(20)).await;

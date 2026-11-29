@@ -340,6 +340,32 @@ impl FedStore {
     }
 }
 
+pub(super) fn sql_unsigned<T: TryFrom<i64>>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    let value: i64 = row.get(column)?;
+    T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+}
+
+pub(super) fn sql_optional_unsigned<T: TryFrom<i64>>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<i64>>(column)?
+        .map(|value| {
+            T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+        })
+        .transpose()
+}
+
+pub(super) fn sql_integer<T>(value: T) -> rusqlite::Result<i64>
+where
+    i64: TryFrom<T, Error = std::num::TryFromIntError>,
+{
+    i64::try_from(value).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
 pub(super) fn checked_nonnegative(value: i64, name: &str) -> rusqlite::Result<i64> {
     if value < 0 {
         return Err(counter_error(&format!("{name} is negative")));

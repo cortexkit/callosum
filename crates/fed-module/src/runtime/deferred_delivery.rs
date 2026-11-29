@@ -430,7 +430,7 @@ mod tests {
                 'Study computer', 1)",
                 rusqlite::params![
                     serde_json::to_string(&source).unwrap(),
-                    NOW,
+                    i64::try_from(NOW).unwrap(),
                     br#"{"text":"private"}"#.as_slice()
                 ],
             )
@@ -438,7 +438,7 @@ mod tests {
             conn.execute(
                 "INSERT INTO deferred_outbox (request_id, created_ms, not_before_ms)
                 VALUES ('request-1', ?1, ?1)",
-                [NOW],
+                [i64::try_from(NOW).unwrap()],
             )
             .unwrap();
         }
@@ -774,7 +774,7 @@ mod tests {
         f.conn()
             .execute(
                 "UPDATE deferred_outbox SET not_before_ms = ?1",
-                [NOW + 2 * DEFERRED_DELIVERY_TTL_MS],
+                [i64::try_from(NOW + 2 * DEFERRED_DELIVERY_TTL_MS).unwrap()],
             )
             .unwrap();
         assert!(f.row(NOW + DEFERRED_DELIVERY_TTL_MS - 1).is_none());
@@ -809,7 +809,7 @@ mod tests {
         f.conn()
             .execute(
                 "UPDATE deferred_outbox SET created_ms = ?1, not_before_ms = ?1",
-                [super::super::unix_now_ms()],
+                [i64::try_from(super::super::unix_now_ms()).unwrap()],
             )
             .unwrap();
         let core = Arc::new(Core::new([Answer::Pending]));
@@ -854,7 +854,7 @@ mod tests {
             )
             .unwrap();
         f.conn().execute("INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms, registry_name)
-            VALUES (?1, 'computer', ?2, 'Study computer')", rusqlite::params![peer.to_hex(), NOW]).unwrap();
+            VALUES (?1, 'computer', ?2, 'Study computer')", rusqlite::params![peer.to_hex(), i64::try_from(NOW).unwrap()]).unwrap();
         let core = Core::new([
             Answer::Error(Some("scope_unknown")),
             Answer::Error(Some("busy")),

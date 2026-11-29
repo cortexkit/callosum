@@ -16,7 +16,7 @@ fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>
             Ok(HubAnnouncement {
                 choice: HubChoice {
                     kind: row.get(0)?, fingerprint: row.get(1)?,
-                    generation: row.get(2)?, set_by: row.get(3)?,
+                    generation: sql_unsigned(row, 2)?, set_by: row.get(3)?,
                 },
                 pin: match spki {
                     Some(spki_sha256) => Some(HubPin { spki_sha256, leaf_port: row.get(5)? }),
@@ -33,7 +33,7 @@ fn write(conn: &rusqlite::Connection, hub: &HubAnnouncement) -> rusqlite::Result
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(singleton) DO UPDATE SET
          kind = excluded.kind, fingerprint = excluded.fingerprint, generation = excluded.generation,
          set_by = excluded.set_by, spki_sha256 = excluded.spki_sha256, leaf_port = excluded.leaf_port",
-        rusqlite::params![hub.choice.kind, hub.choice.fingerprint, hub.choice.generation,
+        rusqlite::params![hub.choice.kind, hub.choice.fingerprint, sql_integer(hub.choice.generation)?,
             hub.choice.set_by, hub.pin.as_ref().map(|pin| &pin.spki_sha256),
             hub.pin.as_ref().map(|pin| pin.leaf_port)],
     )?;

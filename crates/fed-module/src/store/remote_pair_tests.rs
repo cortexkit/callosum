@@ -185,7 +185,7 @@ async fn remote_pair_end_reads_transcript_after_waiting_on_its_writer() {
         .unwrap();
     writer.execute_batch("COMMIT").unwrap();
     assert!(end.await.unwrap().unwrap());
-    let charge: u64 = writer
+    let charge: i64 = writer
         .query_row("SELECT COUNT(*) FROM remote_pair_opens", [], |row| {
             row.get(0)
         })
@@ -250,10 +250,10 @@ fn remote_pair_reaped_crossing_audits_the_refund_atomically() {
     conn.execute("UPDATE remote_pair_windows SET deadline_ms = 0", [])
         .unwrap();
     open(&fixture, confirmer, generation, 2).unwrap();
-    let charge: u64 = conn
+    let charge: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM remote_pair_opens WHERE generation = ?1",
-            [window.generation.get()],
+            [i64::try_from(window.generation.get()).unwrap()],
             |row| row.get(0),
         )
         .unwrap();
@@ -479,15 +479,7 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
     let artifact = export_trust_document(&copy).unwrap();
     let target = fixture.dir.join("restored");
     import_trust_document(&artifact.bytes, &target, None).unwrap();
-    let restored = FedStore::open(&StorageDescriptor {
-        module_id: "restore-pairing-test".into(),
-        storage_namespace: "default".into(),
-        isolation: cortexkit_store::Isolation::Module,
-        backend: cortexkit_store::StorageBackend::Sqlite {
-            path: target.join("store.db").to_string_lossy().into_owned(),
-        },
-    })
-    .unwrap();
+    let restored = FedStore::open(&trust_store_descriptor(&target.join("store.db"))).unwrap();
     assert_eq!(
         restored.remote_pair_vault_hold(fixture.phone).unwrap(),
         Some(0)

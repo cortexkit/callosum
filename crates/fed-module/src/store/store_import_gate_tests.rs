@@ -30,7 +30,10 @@ fn fill(conn: &rusqlite::Connection, table: &str, rows: usize) {
 
 /// The SQL functions SQLite is asked to call while `operation` prepares its
 /// statements, read through the authorizer hook.
-fn functions_called(conn: &rusqlite::Connection, operation: impl FnOnce()) -> Vec<String> {
+fn functions_called(
+    conn: &mut rusqlite::Connection,
+    operation: impl FnOnce(&rusqlite::Connection),
+) -> Vec<String> {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
@@ -41,9 +44,11 @@ fn functions_called(conn: &rusqlite::Connection, operation: impl FnOnce()) -> Ve
                 .push(function_name.to_ascii_lowercase());
         }
         Authorization::Allow
-    }));
-    operation();
-    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    }))
+    .unwrap();
+    operation(conn);
+    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .unwrap();
     let functions = seen.lock().unwrap().clone();
     functions
 }
@@ -74,10 +79,10 @@ fn import_gates_name_the_first_table_holding_a_row() {
 /// `count` call in the statements they prepare means they do not.
 #[test]
 fn import_gates_never_count_a_table() {
-    let conn = gate_tables();
-    let functions = functions_called(&conn, || {
-        assert_eq!(nonempty_never_restore_table(&conn).unwrap(), None);
-        assert_eq!(nonempty_trust_table(&conn).unwrap(), None);
+    let mut conn = gate_tables();
+    let functions = functions_called(&mut conn, |conn| {
+        assert_eq!(nonempty_never_restore_table(conn).unwrap(), None);
+        assert_eq!(nonempty_trust_table(conn).unwrap(), None);
     });
     assert!(
         !functions.iter().any(|function| function == "count"),

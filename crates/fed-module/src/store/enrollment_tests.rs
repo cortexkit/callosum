@@ -199,14 +199,16 @@ fn authentication_snapshot_never_reads_revocation_history() {
     store
         .store
         .with_conn(|connection| {
-            connection.authorizer(Some(|context: AuthContext<'_>| match context.action {
-                AuthAction::Read {
-                    table_name: "rdv_tombstones",
-                    ..
-                } => Authorization::Deny,
-                _ => Authorization::Allow,
-            }));
-            Ok(())
+            sqlite_test_hooks::authorizer(
+                connection,
+                Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Read {
+                        table_name: "rdv_tombstones",
+                        ..
+                    } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }),
+            )
         })
         .unwrap();
     let authentication = h.secrets.authentication_credential().unwrap();
@@ -223,8 +225,7 @@ fn authentication_snapshot_never_reads_revocation_history() {
     store
         .store
         .with_conn(|connection| {
-            connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-            Ok(())
+            sqlite_test_hooks::authorizer(connection, None::<fn(AuthContext<'_>) -> Authorization>)
         })
         .unwrap();
 }
