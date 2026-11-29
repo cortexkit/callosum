@@ -3748,15 +3748,10 @@ fn load_profile(path: &Path) -> Profile {
     Profile::parse(&raw, own_public_key).unwrap()
 }
 
+// The store records its first writer's descriptor and refuses any other, so the
+// CLI tests open every store as the daemon does.
 fn store_descriptor(path: &Path) -> StorageDescriptor {
-    StorageDescriptor {
-        module_id: "fed-cli-test".to_string(),
-        storage_namespace: "pair-window".to_string(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: path.to_string_lossy().into_owned(),
-        },
-    }
+    trust_store_descriptor(path)
 }
 
 fn initialize_store(path: &Path) {
