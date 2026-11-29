@@ -195,7 +195,7 @@ async fn hub_conflict_devices_watch_reports_hold_and_confirmed_switch() {
     let held = next_hub_event(&mut notices).await;
     assert_eq!(
         held["devices"][0]["hub_conflict"],
-        json!({"their_hub_fingerprint": peer.fingerprint()})
+        json!({"their_hub_fingerprint": peer.fingerprint(), "their_hub_name": "phone"})
     );
     assert_eq!(held["devices"][0]["shares"], first["devices"][0]["shares"]);
     assert_eq!(held["hub"], first["hub"]);
@@ -1437,9 +1437,11 @@ async fn hub_conflict_vectors_production_matches_published_samples() {
     );
     let conflict = read(&f).await;
     assert_eq!(conflict["hub"], no_conflict["hub"]);
+    // The other hub is the paired computer itself, so the card shows its
+    // devices[] name rather than only the fingerprint.
     assert_eq!(
         conflict["devices"][0]["hub_conflict"],
-        json!({"their_hub_fingerprint": peer.fingerprint()})
+        json!({"their_hub_fingerprint": peer.fingerprint(), "their_hub_name": "Studio"})
     );
 
     let f = fixed_fixture(peer);
@@ -1477,10 +1479,151 @@ async fn hub_conflict_vectors_production_matches_published_samples() {
     if let Some(output) = std::env::var_os("HUB_CONFLICT_VECTOR_OUTPUT") {
         let output = std::path::PathBuf::from(output);
         std::fs::create_dir_all(&output).unwrap();
-        std::fs::write(output.join("cases.json"), bytes).unwrap();
+        std::fs::write(output.join("cases-v1.1.json"), bytes).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/hub-conflicts-v1/cases.json");
+            .join("../../test-vectors/hub-conflicts-v1/cases-v1.1.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
     }
+}
+
+#[test]
+fn hub_conflict_names_paired_computer_hub() {
+    // The announcing computer chose itself as the hub. The card shows the
+    // same name as the devices[] row beside it, not only the fingerprint.
+    let peer_key = peer();
+    let f = crate::sharing::tests::setup(peer_key);
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    receive(
+        &f,
+        peer_key,
+        announcement(&peer_key.fingerprint(), 2, &peer_key.fingerprint()),
+    );
+    let inventory = f.runtime.devices_read().unwrap();
+    let row = &inventory["devices"][0];
+    let paired_name = row["name"].as_str().unwrap().to_owned();
+    assert_ne!(paired_name, peer_key.fingerprint());
+    assert_eq!(
+        row["hub_conflict"],
+        json!({
+            "their_hub_fingerprint": peer_key.fingerprint(),
+            "their_hub_name": paired_name,
+        })
+    );
+}
+
+#[test]
+fn hub_conflict_names_hub_known_only_from_account_device_list() {
+    // Their hub is a third computer this computer is not paired with. The
+    // account device list names it Workshop, so the card shows Workshop.
+    let peer_key = peer();
+    let f = crate::sharing::tests::setup(peer_key);
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    let hub = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    receive(
+        &f,
+        peer_key,
+        announcement(&hub.fingerprint(), 4, &peer_key.fingerprint()),
+    );
+    f.shared
+        .store
+        .rdv_apply_authoritative_registry_row_with_name(
+            (hub, &[], None, None, false),
+            1,
+            Some("linux"),
+            Some("Workshop"),
+        )
+        .unwrap();
+    let inventory = f.runtime.devices_read().unwrap();
+    assert_eq!(
+        inventory["devices"][0]["hub_conflict"],
+        json!({
+            "their_hub_fingerprint": hub.fingerprint(),
+            "their_hub_name": "Workshop",
+        })
+    );
+}
+
+#[test]
+fn hub_conflict_omits_name_when_hub_unknown() {
+    // Their hub is neither a paired computer nor in the account device list.
+    // The conflict keeps only the fingerprint; the fingerprint is never used
+    // as a name.
+    let peer_key = peer();
+    let f = crate::sharing::tests::setup(peer_key);
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    let hub = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    receive(
+        &f,
+        peer_key,
+        announcement(&hub.fingerprint(), 4, &peer_key.fingerprint()),
+    );
+    let inventory = f.runtime.devices_read().unwrap();
+    let conflict = &inventory["devices"][0]["hub_conflict"];
+    assert_eq!(
+        conflict,
+        &json!({"their_hub_fingerprint": hub.fingerprint()})
+    );
+    assert!(conflict.get("their_hub_name").is_none());
+}
+
+#[tokio::test]
+async fn hub_conflict_name_change_sends_watch_notice() {
+    // Adding only the account device list name for their hub sends a fresh
+    // devices_watch snapshot carrying that name.
+    let peer_key = peer();
+    let f = crate::sharing::tests::setup(peer_key);
+    let store = &f.shared.store;
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let hub = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    let (send, mut notices) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let runtime = f.runtime.clone();
+    let watch = tokio::spawn(async move {
+        crate::devices_watch::serve(
+            Some(&runtime),
+            Some(&Principal::Direct),
+            &json!({"method": "callosum.devices_watch", "params": {}}),
+            None,
+            || Some(vec![]),
+            |bytes| std::future::ready(send.send(serde_json::from_slice(&bytes).unwrap()).is_ok()),
+            std::future::pending(),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+    });
+    let first = next_hub_event(&mut notices).await;
+    assert!(first["devices"][0].get("hub_conflict").is_none());
+    receive(
+        &f,
+        peer_key,
+        announcement(&hub.fingerprint(), 4, &peer_key.fingerprint()),
+    );
+    let unnamed = next_hub_event(&mut notices).await;
+    assert_eq!(
+        unnamed["devices"][0]["hub_conflict"],
+        json!({"their_hub_fingerprint": hub.fingerprint()})
+    );
+    store
+        .rdv_apply_authoritative_registry_row_with_name(
+            (hub, &[], None, None, false),
+            1,
+            Some("linux"),
+            Some("Workshop"),
+        )
+        .unwrap();
+    let named = next_hub_event(&mut notices).await;
+    assert_eq!(
+        named["devices"][0]["hub_conflict"],
+        json!({
+            "their_hub_fingerprint": hub.fingerprint(),
+            "their_hub_name": "Workshop",
+        })
+    );
+    assert_eq!(named["hub"], unnamed["hub"]);
+    watch.abort();
+    assert!(watch.await.unwrap_err().is_cancelled());
 }
