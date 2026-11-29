@@ -1649,11 +1649,17 @@ impl RendezvousRuntime {
             devices.push(device);
         }
         // Name the conflicting hub the way the top-level unpaired hub is
-        // named: the paired computer's devices[] name when their hub is in
-        // this reply, otherwise the account device list name. Omit the member
-        // when neither names it; the fingerprint is never a name.
+        // named: the paired computer's devices[] name when their hub is a
+        // verified computer in this reply, otherwise the account device list
+        // name. Omit the member when neither names it; the fingerprint is
+        // never a name.
         let paired_names: HashMap<String, String> = devices
             .iter()
+            .filter(|device| {
+                device.get("trust").and_then(|trust| trust.as_str()) == Some("verified")
+                    && device.get("device_class").and_then(|class| class.as_str())
+                        == Some("computer")
+            })
             .filter_map(|device| {
                 Some((
                     device.get("fingerprint")?.as_str()?.to_owned(),
