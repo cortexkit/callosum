@@ -167,7 +167,7 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
             assert_eq!(
                 summary,
                 format!(
-                    "Let \"phone\" ({}) use \"Use this computer's vault\" on this computer (6 operations)?",
+                    "Allow \"phone\" ({}) on this computer: Use this computer's vault (6 operations)?",
                     peer.fingerprint()
                 )
             );

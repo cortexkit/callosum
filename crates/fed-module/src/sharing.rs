@@ -389,7 +389,7 @@ where
     };
     if enabled {
         let summary = format!(
-            "Let \"{}\" ({}) use \"{}\" on this computer ({} operations)?",
+            "Allow \"{}\" ({}) on this computer: {} ({} operations)?",
             fed_core::pairing::display_safe(&target.name),
             target.peer.fingerprint(),
             fed_core::pairing::display_safe(&target.share.label),

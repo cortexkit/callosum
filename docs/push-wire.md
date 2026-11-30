@@ -1431,8 +1431,10 @@ The `fingerprint` parameter requires the exact 32-hex fingerprint, not a name or
 prefix. This local-only mutate operation replies `{}`. Enabling, including re-approval,
 uses the daemon's `operator.confirm` with kind `enrollment`, the prompt a daemon
 never skips, with the summary
-`Let "<peer name>" (<32-hex fingerprint>) use "<label>" on this computer (<n> operations)?`. The name
-and label pass through `display_safe`. On a platform where the daemon reports
+`Allow "<peer name>" (<32-hex fingerprint>) on this computer: <label> (<n> operations)?`.
+Modules write labels as a plain action the paired computer may take, such as
+`Join this message hub`, so the label reads after the colon. The name and label
+pass through `display_safe`. On a platform where the daemon reports
 that it has no operator prompt (`operator_presence_unavailable` with reason
 `unsupported_platform`), the direct caller's own request counts as the operator
 act, as for computer pairing; any other unavailability refuses. Refusal changes
