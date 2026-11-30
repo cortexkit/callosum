@@ -314,6 +314,126 @@ pub(crate) mod tests {
         }
     }
 
+    mod terminal_reason {
+        use super::*;
+        use cortexkit_fed_client::renewal::TerminalReason;
+
+        async fn assert_refusal(
+            status: u16,
+            code: &str,
+            renew_step: bool,
+            expected: TerminalReason,
+        ) {
+            let h = Harness::new(-1);
+            if renew_step {
+                h.http.push(Ok(challenge()));
+            }
+            h.http
+                .push(Ok(reply(status, serde_json::json!({"error": code}))));
+            assert_eq!(h.renewal.check(true).await, CheckOutcome::Terminal);
+            assert_eq!(h.renewal.terminal_reason(), Some(expected), "{code}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn device_removed() {
+            assert_refusal(401, "device_removed", false, TerminalReason::DeviceRemoved).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn revoked() {
+            assert_refusal(401, "revoked", false, TerminalReason::Revoked).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn account_not_active() {
+            assert_refusal(
+                403,
+                "account_not_active",
+                false,
+                TerminalReason::AccountNotActive,
+            )
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn signature_invalid() {
+            assert_refusal(
+                401,
+                "signature_invalid",
+                true,
+                TerminalReason::SignatureInvalid,
+            )
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn other_refusal_keeps_the_code() {
+            assert_refusal(
+                401,
+                "auth_failed",
+                false,
+                TerminalReason::OtherRefusal("auth_failed".into()),
+            )
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn local_keypair_mismatch() {
+            let mut h = Harness::new(-1);
+            h.original.device_token = token(&DeviceKeypair::generate().unwrap(), NOW - 1);
+            h.secrets.replace_for_test(h.original.clone()).unwrap();
+            assert_eq!(h.renewal.check(true).await, CheckOutcome::Terminal);
+            assert_eq!(
+                h.renewal.terminal_reason(),
+                Some(TerminalReason::Local("exchange.keypair_mismatch"))
+            );
+            assert_eq!(h.http.count(), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn watch_reports_stop_and_credential_change() {
+            let mut h = Harness::new(-1);
+            let mut changes = h.renewal.terminal_changes();
+            assert_eq!(*changes.borrow_and_update(), None);
+            assert!(!changes.has_changed().unwrap());
+
+            h.http.push(Ok(reply(
+                401,
+                serde_json::json!({"error": "device_removed"}),
+            )));
+            assert_eq!(h.renewal.check(true).await, CheckOutcome::Terminal);
+            assert!(changes.has_changed().unwrap(), "watch must report the stop");
+            assert_eq!(
+                *changes.borrow_and_update(),
+                Some(TerminalReason::DeviceRemoved)
+            );
+            assert_eq!(
+                *h.renewal.terminal_changes().borrow(),
+                Some(TerminalReason::DeviceRemoved)
+            );
+            assert_eq!(h.renewal.check(true).await, CheckOutcome::Terminal);
+            assert!(
+                !changes.has_changed().unwrap(),
+                "same credential stays stopped"
+            );
+
+            h.original.device_token = token(&h.keypair, NOW + 90 * DAY_MS);
+            h.secrets.replace_for_test(h.original.clone()).unwrap();
+            assert_eq!(h.renewal.check(false).await, CheckOutcome::Usable);
+            assert!(
+                changes.has_changed().unwrap(),
+                "watch must report the reset"
+            );
+            assert_eq!(*changes.borrow_and_update(), None);
+            assert_eq!(h.renewal.terminal_reason(), None);
+            assert_eq!(
+                h.http.count(),
+                1,
+                "the new credential does not need renewal yet"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn conflict_refetches_challenge_and_is_bounded() {
         for code in ["challenge_expired", "challenge_spent"] {

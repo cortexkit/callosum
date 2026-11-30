@@ -1,6 +1,8 @@
 //! Possession-proved renewal of the enrolled rendezvous device credential.
 //! Local expiry is a scheduling hint; only the service authorizes renewal.
 //! If an HTTP renewal reply is lost, a later eligible check may start another exchange.
+//! Read the current stop reason with [`Renewal::terminal_reason`] or watch it with
+//! [`Renewal::terminal_changes`].
 
 use std::{
     collections::HashSet,
@@ -13,7 +15,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::identity::{CloudSigner, IdentityProvider, ProviderError};
 use fed_core::rdv::DecimalString;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Mutex, time::Instant};
+use tokio::{
+    sync::{watch, Mutex},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{work::Work, CredentialStore};
@@ -513,7 +518,6 @@ fn renewal_base(control_url: &str) -> Result<String, Failure> {
 #[derive(Default)]
 struct State {
     observed_token: Option<String>,
-    terminal: bool,
     provider_error: Option<ProviderError>,
     pending_replacement: Option<String>,
     next_attempt: Option<Instant>,
@@ -521,6 +525,25 @@ struct State {
     renewed_token: Option<String>,
     failed_attempts: u64,
     refusal: Option<RetryReason>,
+}
+
+/// Why renewal stopped for the current credential. A check of a different
+/// credential clears the reason before evaluating the new one.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalReason {
+    /// The service reports that the device was removed from the account.
+    DeviceRemoved,
+    /// The service reports that the bearer was revoked.
+    Revoked,
+    /// The service reports that the account is not active.
+    AccountNotActive,
+    /// The service refused the renewal proof's signature.
+    SignatureInvalid,
+    /// Another terminal service refusal, carrying its protocol code.
+    OtherRefusal(String),
+    /// Renewal cannot run locally, with the site that reported the failure.
+    Local(&'static str),
 }
 
 /// Result of a scheduled or forced credential check.
@@ -547,6 +570,7 @@ pub struct Renewal {
     http: Arc<dyn RenewalHttp>,
     clock: Arc<dyn RenewalClock>,
     state: Mutex<State>,
+    terminal: watch::Sender<Option<TerminalReason>>,
     work: Arc<Work>,
     warned: Arc<StdMutex<HashSet<RetryReason>>>,
 }
@@ -583,6 +607,7 @@ impl Renewal {
             http,
             clock,
             state: Mutex::new(State::default()),
+            terminal: watch::channel(None).0,
             work: Arc::new(Work::default()),
             warned: WARNED
                 .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
@@ -725,6 +750,20 @@ impl Renewal {
         })
     }
 
+    /// Return the current terminal reason, if any. Shutdown and signer
+    /// provider errors do not set a terminal reason.
+    pub fn terminal_reason(&self) -> Option<TerminalReason> {
+        self.terminal.borrow().clone()
+    }
+
+    /// Subscribe to the current terminal reason, which is `None` until a check
+    /// records a reason and resets to `None` when a check observes a different
+    /// credential. A new receiver starts with the current value; changes can
+    /// coalesce if it falls behind.
+    pub fn terminal_changes(&self) -> watch::Receiver<Option<TerminalReason>> {
+        self.terminal.subscribe()
+    }
+
     /// Check the renewal schedule, or request a renewal if this bearer has not
     /// already been renewed by this instance.
     pub async fn check(&self, force: bool) -> CheckOutcome {
@@ -804,6 +843,8 @@ impl Renewal {
                 failed_attempts: state.failed_attempts,
                 ..State::default()
             };
+            self.terminal
+                .send_if_modified(|reason| reason.take().is_some());
         }
         // A concurrent renewal or sign-in may already have replaced the bearer
         // that the control socket presented. A past renewal of the rejected
@@ -814,7 +855,7 @@ impl Renewal {
         if let Some(error) = state.provider_error {
             return CheckOutcome::Provider(error);
         }
-        if state.terminal {
+        if self.terminal.borrow().is_some() {
             return CheckOutcome::Terminal;
         }
         if let Some(deadline) = state
@@ -872,7 +913,6 @@ impl Renewal {
                 CheckOutcome::Provider(error)
             }
             Err(Failure::Terminal(code)) => {
-                state.terminal = true;
                 state.refusal = Some(RetryReason::http(
                     "renew.refusal",
                     if code == "account_not_active" {
@@ -884,15 +924,22 @@ impl Renewal {
                 ));
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
+                let reason = match code.as_str() {
+                    "device_removed" => TerminalReason::DeviceRemoved,
+                    "revoked" => TerminalReason::Revoked,
+                    "account_not_active" => TerminalReason::AccountNotActive,
+                    "signature_invalid" => TerminalReason::SignatureInvalid,
+                    _ => TerminalReason::OtherRefusal(code),
+                };
+                self.terminal.send_replace(Some(reason));
                 CheckOutcome::Terminal
             }
             Err(Failure::LocalTerminal(site)) => {
-                // Stored like a service refusal: a changed credential resets
-                // the state above, so a re-enrolled device is evaluated again.
-                state.terminal = true;
                 state.refusal = None;
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.identity.public_key().fingerprint());
+                self.terminal
+                    .send_replace(Some(TerminalReason::Local(site)));
                 CheckOutcome::Terminal
             }
             Err(failure @ Failure::Retry { .. }) => self.retry_later(state, failure),
