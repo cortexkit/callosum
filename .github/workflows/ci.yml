@@ -55,6 +55,16 @@ jobs:
       run:
         working-directory: subc-federation
     steps:
+      # The hosted image leaves about 20 GB free, and building the workspace
+      # tests plus the sibling ck-subc for the two-daemon e2e fills it. Remove
+      # preinstalled toolchains this job never uses before anything is built.
+      - name: Free runner disk
+        working-directory: /
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Checkout subc-federation
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -76,7 +86,7 @@ jobs:
       - name: Fixture checkout bytes
         run: |
           git --version
-          eol=$(git ls-files --eol -- test-vectors '*.rs')
+          eol=$(git ls-files --eol -- test-vectors crates/fed-core/data '*.rs')
           printf '%s\n' "$eol"
           test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
           crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')
@@ -85,7 +95,7 @@ jobs:
             printf '%s\n' "$crlf"
             exit 1
           fi
-          git diff --exit-code -- test-vectors
+          git diff --exit-code -- test-vectors crates/fed-core/data
 
       # The subc wire crates and the commons crates come from crates.io, but the
       # end-to-end rig builds `ck-subc` from the cortexkit/subconscious sibling
@@ -243,7 +253,7 @@ jobs:
       - name: Fixture checkout bytes
         run: |
           git --version
-          eol=$(git ls-files --eol -- test-vectors '*.rs')
+          eol=$(git ls-files --eol -- test-vectors crates/fed-core/data '*.rs')
           printf '%s\n' "$eol"
           test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
           crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')
@@ -252,7 +262,7 @@ jobs:
             printf '%s\n' "$crlf"
             exit 1
           fi
-          git diff --exit-code -- test-vectors
+          git diff --exit-code -- test-vectors crates/fed-core/data
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:

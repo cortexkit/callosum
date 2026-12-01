@@ -3,6 +3,10 @@
 # -text also leaves non-text fixtures unchanged rather than normalizing content.
 test-vectors/** -text
 
+# fed-core embeds these with include_str!/include_bytes!, and its tests compare
+# them byte for byte with the published samples, so they keep their LF bytes.
+crates/fed-core/data/** -text
+
 # Callosum's structural scanners match exact source lines.
 # Keep every Rust source at LF on disk so future scanners work on Windows too.
 *.rs text eol=lf
