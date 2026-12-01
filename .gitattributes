@@ -7,6 +7,10 @@ test-vectors/** -text
 # them byte for byte with the published samples, so they keep their LF bytes.
 crates/fed-core/data/** -text
 
+# Tests embed the wire specs with include_str! and split them on "\n"-anchored
+# headings, so the specs keep their LF line endings on Windows too.
+docs/*.md text eol=lf
+
 # Callosum's structural scanners match exact source lines.
 # Keep every Rust source at LF on disk so future scanners work on Windows too.
 *.rs text eol=lf
