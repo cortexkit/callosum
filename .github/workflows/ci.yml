@@ -56,7 +56,7 @@ jobs:
         working-directory: subc-federation
     steps:
       # The hosted image leaves about 20 GB free, and building the workspace
-      # tests plus the sibling ck-subc for the two-daemon e2e fills it. Remove
+      # tests plus the sibling ck-subc for the two-daemon end-to-end tests fills it. Remove
       # preinstalled toolchains this job never uses before anything is built.
       - name: Free runner disk
         working-directory: /

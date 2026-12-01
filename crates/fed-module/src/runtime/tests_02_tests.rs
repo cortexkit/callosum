@@ -569,7 +569,8 @@ fn catalog_test_shared(label: &str, results: Vec<ScriptedCatalogResult>) -> (Pat
 #[cfg(test)]
 async fn wait_for_catalog_io<T>(operation: &str, io: impl std::future::Future<Output = T>) -> T {
     // Socket and store work can leave the executor idle. Keep it runnable so
-    // the paused clock can't jump ahead to a timeout or a hub timer.
+    // the paused clock can't jump ahead to a test timeout or to the catalog
+    // hub's retry and five-minute backstop timers.
     let started = std::time::Instant::now();
     tokio::select! {
         biased;
