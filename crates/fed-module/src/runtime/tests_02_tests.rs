@@ -567,6 +567,22 @@ fn catalog_test_shared(label: &str, results: Vec<ScriptedCatalogResult>) -> (Pat
 }
 
 #[cfg(test)]
+async fn wait_for_catalog_io<T>(operation: &str, io: impl std::future::Future<Output = T>) -> T {
+    // Socket and store work can leave the executor idle. Keep it runnable so
+    // the paused clock can't jump ahead to a timeout or a hub timer.
+    let started = std::time::Instant::now();
+    tokio::select! {
+        biased;
+        result = io => result,
+        () = async {
+            while started.elapsed() < Duration::from_secs(30) {
+                tokio::task::yield_now().await;
+            }
+        } => panic!("catalog test timed out waiting for {operation}"),
+    }
+}
+
+#[cfg(test)]
 async fn catalog_watch_test_shared(
     label: &str,
     results: Vec<ScriptedCatalogResult>,
@@ -576,12 +592,18 @@ async fn catalog_watch_test_shared(
     crate::subc::scripted_daemon::ScriptedDaemon,
 ) {
     let (root, mut shared) = catalog_test_shared(label, results);
-    let (dispatch, daemon) = crate::subc::scripted_daemon::start(label).await;
+    let (dispatch, daemon) = wait_for_catalog_io(
+        "the scripted daemon connection",
+        crate::subc::scripted_daemon::start(label),
+    )
+    .await;
     Arc::get_mut(&mut shared).unwrap().dispatch = dispatch;
     let mut peer = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
     peer.keepalive_interval_ms = 1_000;
     shared.register_active_peer(&peer);
-    seed_catalog_hub(&shared).await.unwrap();
+    wait_for_catalog_io("the initial catalog", seed_catalog_hub(&shared))
+        .await
+        .unwrap();
     (root, shared, daemon)
 }
 
@@ -594,6 +616,13 @@ async fn next_catalog_watch(daemon: &mut crate::subc::scripted_daemon::ScriptedD
         "catalog.watch"
     );
     frame.header.corr
+}
+
+#[cfg(test)]
+async fn next_catalog_watch_while_paused(
+    daemon: &mut crate::subc::scripted_daemon::ScriptedDaemon,
+) -> u64 {
+    wait_for_catalog_io("a catalog.watch request", next_catalog_watch(daemon)).await
 }
 
 #[cfg(test)]
@@ -638,7 +667,7 @@ async fn catalog_hub_watch_generation_triggers_one_read_and_fans_out() {
     let mut first = shared.catalog_tx.subscribe();
     let mut second = shared.catalog_tx.subscribe();
     let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
-    let corr = next_catalog_watch(&mut daemon).await;
+    let corr = next_catalog_watch_while_paused(&mut daemon).await;
     push_catalog_generation(&daemon, corr, 1);
     wait_for_catalog_condition(|| shared.catalog.watch_generation() == 1).await;
     assert_eq!(
@@ -702,7 +731,7 @@ async fn catalog_hub_watch_burst_queues_at_most_one_followup_read() {
     )
     .await;
     let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
-    let corr = next_catalog_watch(&mut daemon).await;
+    let corr = next_catalog_watch_while_paused(&mut daemon).await;
     push_catalog_generation(&daemon, corr, 2);
     wait_for_catalog_condition(|| shared.catalog.poll_count() == 2).await;
     for generation in 3..=20 {
@@ -742,7 +771,7 @@ async fn catalog_hub_watch_stays_idle_until_five_minute_backstop() {
     )
     .await;
     let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
-    let corr = next_catalog_watch(&mut daemon).await;
+    let corr = next_catalog_watch_while_paused(&mut daemon).await;
     push_catalog_generation(&daemon, corr, 1);
     wait_for_catalog_condition(|| shared.catalog.watch_generation() == 1).await;
     tokio::time::advance(Duration::from_secs(299)).await;
@@ -777,7 +806,7 @@ async fn catalog_hub_watch_retries_a_failed_read_before_the_backstop() {
     )
     .await;
     let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
-    let corr = next_catalog_watch(&mut daemon).await;
+    let corr = next_catalog_watch_while_paused(&mut daemon).await;
     push_catalog_generation(&daemon, corr, 2);
     wait_for_catalog_condition(|| shared.catalog.poll_count() == 2).await;
     // The watch reports generation 2 only once, so only a retry of the failed
@@ -808,7 +837,7 @@ async fn catalog_hub_watch_refusal_keeps_keepalive_cadence() {
     )
     .await;
     let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
-    let corr = next_catalog_watch(&mut daemon).await;
+    let corr = next_catalog_watch_while_paused(&mut daemon).await;
     daemon.send(crate::subc::scripted_daemon::reply(
         subc_protocol::FrameType::Error,
         0,
