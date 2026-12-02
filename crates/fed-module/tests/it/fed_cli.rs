@@ -536,6 +536,13 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
         .unwrap();
     transaction
         .execute(
+            "INSERT INTO declared_operation_off (peer_pubkey_hex, module, surface, name)
+             VALUES (?1, 'alpha', 'tool', 'beta')",
+            [&third_peer],
+        )
+        .unwrap();
+    transaction
+        .execute(
             "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
              VALUES (?1, ?2, 1, 0)",
             rusqlite::params![third_peer, TRUST_CONFIRMER_GENERATION],
@@ -797,6 +804,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "legacy_unattributed_fence",
         "fed_exposure",
         "peer_sharing",
+        "declared_operation_off",
         "peer_epoch_poison",
         "ledger_incarnation_generation",
         "remote_pair_permissions",

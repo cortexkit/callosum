@@ -25,6 +25,15 @@ const ALLOWED: &[(&str, &str)] = &[
     ("roster.rs", "learned_facts_read"),
     // Federated scope stamps read the pairing-bound id, not a session announcement.
     ("roster.rs", "pairing_roster_identity"),
+    // The remote-providers inventory reads the same pairing-bound id for every
+    // verified computer in one transaction; it reads no learned facts.
+    ("roster.rs", "remote_provider_computers"),
+    // Its test asserts that this read never touches `peer_facts`. The file is
+    // included from a `#[cfg(test)]` module this per-file scan cannot see.
+    (
+        "remote_providers_tests.rs",
+        "remote_provider_poll_reads_only_inventory_facts_in_one_transaction",
+    ),
     // The session writer that records a peer's key record and name conflict.
     ("roster.rs", "record_session_facts_with_barrier"),
     // Schema: the migration that creates the column and the table.
