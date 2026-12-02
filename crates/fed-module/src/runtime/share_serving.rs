@@ -193,8 +193,10 @@ pub(super) async fn prepare(
     let v2 = fed_core::session::share_v2_negotiated(&ours.features, &negotiated.peer_features);
     let (driver, handle, events) =
         SessionDriver::new(raw.stream, raw.noise, negotiated, ours.clone());
+    let (ready_written, ready) = oneshot::channel();
     let driver = driver
         .serving_shares()
+        .with_share_ready_receipt(ready_written)
         .with_share_credits(Arc::clone(&context.share_slot.credits));
     let shared = Arc::clone(&context.shared);
     let peer = Arc::clone(&context.peer);
@@ -220,6 +222,7 @@ pub(super) async fn prepare(
                 handle.clone(),
                 events,
                 replaced,
+                ready,
                 remote,
             )
             .await;
@@ -247,6 +250,7 @@ async fn serve(
     handle: SessionHandle,
     events: mpsc::Receiver<SessionEvent>,
     replaced: watch::Receiver<&'static str>,
+    ready: oneshot::Receiver<Instant>,
     remote: RemoteEndpoint,
 ) {
     // The open line mirrors the ordinary session's hello line: the same peer
@@ -281,6 +285,7 @@ async fn serve(
         handle,
         events,
         replaced,
+        ready,
         &mut served,
     )
     .await;
@@ -309,14 +314,16 @@ async fn serve_until_close(
     handle: SessionHandle,
     mut events: mpsc::Receiver<SessionEvent>,
     mut replaced: watch::Receiver<&'static str>,
+    ready: oneshot::Receiver<Instant>,
     served: &mut u64,
 ) -> String {
-    let lifetime = Instant::now()
-        + if v2 {
-            SHARE_V2_LIFETIME
-        } else {
-            SHARE_LIFETIME
-        };
+    let lifetime_budget = if v2 {
+        SHARE_V2_LIFETIME
+    } else {
+        SHARE_LIFETIME
+    };
+    let mut lifetime = None;
+    let mut ready = Some(ready);
     let mut pending: Option<tokio::task::JoinHandle<Result<ShareReply, ()>>> = None;
     let mut pending_id = String::new();
     let mut expired = false;
@@ -348,7 +355,13 @@ async fn serve_until_close(
                 let _ = handle.bye(code).await;
                 return format!("revoked ({code})");
             }
-            () = tokio::time::sleep_until(lifetime), if !expired => {
+            written = async { ready.as_mut().unwrap().await }, if ready.is_some() => {
+                ready = None;
+                if let Ok(written) = written {
+                    lifetime = Some(written + lifetime_budget);
+                }
+            }
+            () = async { tokio::time::sleep_until(lifetime.unwrap()).await }, if lifetime.is_some() && !expired => {
                 expired = true;
                 if pending.is_none() { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
             }
@@ -364,7 +377,7 @@ async fn serve_until_close(
                     return format!("share reply send failed: {error}");
                 }
                 *served += 1;
-                if expired || Instant::now() >= lifetime {
+                if expired || lifetime.is_some_and(|deadline| Instant::now() >= deadline) {
                     let _ = handle.bye(BYE_SHARE_EXPIRED).await;
                     return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})");
                 }
@@ -372,7 +385,7 @@ async fn serve_until_close(
             event = events.recv() => match event {
                 Some(SessionEvent::ShareFrame { frame, ownership }) => {
                     let FedHeader::ShareCall { share_id, module, framed } = frame.header else { return "unexpected frame on share session".to_string(); };
-                    if expired || Instant::now() >= lifetime { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
+                    if expired || lifetime.is_some_and(|deadline| Instant::now() >= deadline) { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
                     if pending.is_some() { let _ = handle.bye("fed_protocol_violation").await; return "protocol violation (overlapping share call)".to_string(); }
                     pending_id = share_id.clone();
                     let shared = Arc::clone(&shared);
