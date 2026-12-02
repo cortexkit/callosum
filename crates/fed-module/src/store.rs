@@ -63,6 +63,7 @@ pub(crate) use remote_pair::{
 
 #[path = "store/sharing.rs"]
 mod sharing;
+pub(crate) use sharing::SharingWrite;
 
 #[path = "store/hub.rs"]
 mod hub;

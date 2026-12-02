@@ -338,6 +338,11 @@ pub(crate) struct SharingTarget {
     pub module: String,
     pub share: Share,
     roster: RosterEntry,
+    ceremony_counter: i64,
+}
+
+fn pairing_changed() -> subc_client_rs::HandlerOutcome {
+    crate::sharing::error("fed_not_paired", "pairing changed during confirmation")
 }
 
 impl RendezvousRuntime {
@@ -357,6 +362,15 @@ impl RendezvousRuntime {
             .find(|(key, _)| key.fingerprint() == fingerprint)
             .filter(|(key, _)| *key != self.shared.keypair.public())
             .ok_or_else(|| crate::sharing::error("fed_not_paired", "device is not paired"))?;
+        let (_, ceremony_counter) = self
+            .shared
+            .store
+            .sharing_pairing_coordinates(peer)
+            .map_err(|_| {
+                crate::sharing::error("fed_target_unavailable", "could not read sharing switch")
+            })?
+            .filter(|(version, _)| *version == roster.roster_version)
+            .ok_or_else(pairing_changed)?;
         let state = self
             .shared
             .sharing
@@ -400,6 +414,7 @@ impl RendezvousRuntime {
             module: module.into(),
             share,
             roster,
+            ceremony_counter,
         })
     }
 
@@ -429,10 +444,7 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if self.shared.roster.entry(target.peer).as_ref() != Some(&target.roster) {
-            return Err(crate::sharing::error(
-                "fed_not_paired",
-                "pairing changed during confirmation",
-            ));
+            return Err(pairing_changed());
         }
         if state
             .declarations
@@ -447,8 +459,9 @@ impl RendezvousRuntime {
         let saved = self
             .shared
             .store
-            .sharing_set(
+            .sharing_set_if_current(
                 target.peer,
+                (target.roster.roster_version, target.ceremony_counter),
                 &target.module,
                 &target.share.id,
                 enabled.then_some(&target.share.operations),
@@ -456,11 +469,15 @@ impl RendezvousRuntime {
             .map_err(|_| {
                 crate::sharing::error("fed_target_unavailable", "could not save sharing switch")
             })?;
-        if !saved {
-            return Err(crate::sharing::error(
-                "fed_not_paired",
-                "device is no longer paired",
-            ));
+        match saved {
+            crate::store::SharingWrite::Saved => {}
+            crate::store::SharingWrite::PairingChanged => return Err(pairing_changed()),
+            crate::store::SharingWrite::NoPeer => {
+                return Err(crate::sharing::error(
+                    "fed_not_paired",
+                    "device is no longer paired",
+                ))
+            }
         }
         // Mutate cached approval only after the durable write succeeds.
         if let Some((admission, approvals)) = state.peers.get_mut(&target.peer) {

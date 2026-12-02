@@ -2,6 +2,24 @@ use super::*;
 
 const CLAUSTRUM_DECLARED: &str = "peer_sharing_claustrum_declared_v1";
 
+pub(crate) enum SharingWrite {
+    Saved,
+    NoPeer,
+    PairingChanged,
+}
+
+fn sharing_pairing_coordinates_conn(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<Option<(u64, i64)>> {
+    conn.query_row(
+        "SELECT roster_version, ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+        |row| Ok((nonnegative_i64(row.get(0)?, "roster_version")?, row.get(1)?)),
+    )
+    .optional()
+}
+
 impl FedStore {
     /// The built-in must never return after a module upgrade or downgrade.
     /// Migration markers travel with trust exports and are not cleared on import.
@@ -52,18 +70,47 @@ impl FedStore {
         })
     }
 
-    pub fn sharing_set(
+    pub(crate) fn sharing_pairing_coordinates(
+        &self,
+        peer: PublicKey,
+    ) -> Result<Option<(u64, i64)>, StoreError> {
+        self.store
+            .with_conn(|conn| sharing_pairing_coordinates_conn(conn, peer))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sharing_set(
         &self,
         peer: PublicKey,
         module: &str,
         share: &str,
         operations: Option<&BTreeSet<String>>,
     ) -> Result<bool, StoreError> {
+        let Some(expected) = self.sharing_pairing_coordinates(peer)? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.sharing_set_if_current(peer, expected, module, share, operations)?,
+            SharingWrite::Saved
+        ))
+    }
+
+    pub(crate) fn sharing_set_if_current(
+        &self,
+        peer: PublicKey,
+        expected: (u64, i64),
+        module: &str,
+        share: &str,
+        operations: Option<&BTreeSet<String>>,
+    ) -> Result<SharingWrite, StoreError> {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            // A prompt that outlived unpair cannot recreate the peer's grants.
-            if roster::roster_entry_conn(&tx, &peer.to_hex())?.is_none() {
-                return Ok(false);
+            // A CLI pairing can commit before the runtime publishes the new
+            // roster. An older prompt must not write into the new pairing.
+            match sharing_pairing_coordinates_conn(&tx, peer)? {
+                None => return Ok(SharingWrite::NoPeer),
+                Some(current) if current != expected => return Ok(SharingWrite::PairingChanged),
+                Some(_) => {}
             }
             let kind = match operations {
                 None => "off",
@@ -76,7 +123,7 @@ impl FedStore {
             tx.execute("INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(peer_pubkey_hex, module, share) DO UPDATE SET approved_operations = excluded.approved_operations, approved_digest = excluded.approved_digest, approval_kind = excluded.approval_kind",
                 rusqlite::params![peer.to_hex(), module, share, json, crate::sharing::operation_digest(operations), kind])?;
             tx.commit()?;
-            Ok(true)
+            Ok(SharingWrite::Saved)
         })
     }
 }

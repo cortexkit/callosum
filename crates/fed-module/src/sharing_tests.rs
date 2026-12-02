@@ -155,6 +155,58 @@ fn open_store(root: &std::path::Path) -> crate::store::FedStore {
 }
 
 #[tokio::test]
+async fn sharing_set_refuses_an_external_repair_during_confirmation() {
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let f = setup(peer);
+    let operations = ["custom.apply"];
+    install(
+        &f,
+        &[entry(
+            "custom",
+            &operations,
+            Some(declaration(&operations)),
+            true,
+        )],
+    );
+    let request = json!({"method": OPERATION, "params": {
+        "fingerprint": peer.fingerprint(), "module": "custom", "share": "vault", "enabled": true
+    }});
+    let roster = f.shared.roster.entry(peer).unwrap();
+    let path = f.store_root.as_ref().unwrap().join("store.db");
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request,
+        |_| async {
+            assert!(crate::store::roster_cli_compare_and_grant(
+                &path,
+                &peer.to_hex(),
+                None,
+                roster.roster_version,
+            )
+            .unwrap());
+            assert_eq!(f.shared.roster.entry(peer), Some(roster));
+            Ok(())
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            HandlerOutcome::Error { ref code, ref message }
+                if code == "fed_not_paired" && message == "pairing changed during confirmation"
+        ),
+        "unexpected sharing_set outcome: {outcome:?}"
+    );
+    assert!(!f
+        .shared
+        .store
+        .sharing_approvals(peer)
+        .unwrap()
+        .contains_key(&("custom".into(), "vault".into())));
+}
+
+#[tokio::test]
 async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() {
     let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
     let f = setup(peer);

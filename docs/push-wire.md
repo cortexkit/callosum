@@ -1428,7 +1428,9 @@ nothing and returns
 by the daemon. Disabling needs no prompt. An unknown peer returns
 `fed_not_paired`; an unknown switch or incompatible current roster class returns
 `fed_bad_request`. A declaration or pairing that changes during the prompt must
-be selected and approved again. Non-Direct callers receive `fed_not_authorized`.
+be selected and approved again. The switch write checks the durable pairing in
+its transaction, so a CLI re-pair refuses the old confirmation even before the
+daemon refreshes its roster. Non-Direct callers receive `fed_not_authorized`.
 Federation always refuses the operation, even if a profile or switch names it.
 
 `ck callosum share <fingerprint> <module>/<share> on|off` resolves the
