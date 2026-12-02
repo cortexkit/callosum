@@ -299,6 +299,7 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
             subc_capabilities: Vec::new(),
             storage: None,
             machine_id: None,
+            resume_token: None,
         };
         write_frame(
             &mut stream,

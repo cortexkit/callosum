@@ -2757,6 +2757,10 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
         CallError::OutcomeUnknown(e) => {
             DispatchOutcome::Ambiguous(format!("outcome unknown after send: {e}"))
         }
+        // A dead route does not establish whether an earlier send ran.
+        CallError::RouteDead(body) => {
+            DispatchOutcome::Ambiguous(format!("route died: {}", body.code))
+        }
         CallError::SubscriptionBackpressure(e) => {
             DispatchOutcome::Internal(format!("unexpected subscription error: {e}"))
         }
@@ -3764,6 +3768,9 @@ pub(crate) mod scripted_daemon {
             capability_requirements: Vec::new(),
             machine_id: None,
             config_path: None,
+            pid: None,
+            uptime_ms: None,
+            disk: None,
         })
         .unwrap();
         Some(reply(FrameType::Response, 0, 0, request.header.corr, body))
@@ -4338,6 +4345,13 @@ pub(crate) mod tests {
              classifying it Unavailable would tell the origin a possibly-executed \
              mutation never ran, which is the double-execution direction"
         );
+
+        assert!(matches!(
+            classify_call_error(CallError::RouteDead(Box::new(
+                subc_protocol::ErrorBody::new("unknown_channel", "route died"),
+            ))),
+            DispatchOutcome::Ambiguous(_)
+        ));
 
         // A module's own typed error is a definitive answer and relays verbatim.
         assert!(matches!(
