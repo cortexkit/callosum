@@ -435,9 +435,10 @@ fn the_caller_rule_needs_a_phone_harness_and_a_verified_release_build() {
     }
 }
 
-/// The forwarder is the one place a peer call can skip the exposure check,
-/// and only for this fixed list: every exposure-bypassing branch in it names
-/// `consent_key_call`, which only `is_phone_consent_key_call` sets.
+/// The forwarder is the one place a peer call can skip the exposure check.
+/// Exactly two flags may bypass it: `consent_key_call`, which only
+/// `is_phone_consent_key_call` sets, and `declared`, which only a module's
+/// declaration grant for a release-proven phone sets (`declaration_fence`).
 #[test]
 fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     let source = include_str!("forwarder.rs");
@@ -449,11 +450,18 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
         1
     );
     for guarded in [
-        "!consent_key_call\n            && !peer.configured_module(",
-        "!consent_key_call\n            && !surface.exposed(",
+        "!consent_key_call\n            && !declared\n            && !peer.configured_module(",
+        "!consent_key_call\n            && !declared\n            && !surface.exposed(",
     ] {
         assert_eq!(production.matches(guarded).count(), 1, "{guarded}");
     }
+    assert_eq!(
+        production
+            .matches("let declared = call\n            .authority_snapshot\n            .declaration_fence(")
+            .count(),
+        1
+    );
+    assert_eq!(production.matches("!declared").count(), 2);
     assert_eq!(production.matches("peer.configured_module(").count(), 1);
     assert_eq!(production.matches("surface.exposed(").count(), 1);
     // The flag's own uses (set once, the class gate, the two guards, the

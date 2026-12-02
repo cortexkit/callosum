@@ -1573,8 +1573,9 @@ approved set. Duplicate entries combine their audiences.
 The declaration adds to the phone's configured expose profile; it cannot remove
 profile access. A declaration-only request must reach the same spawn,
 incarnation and effective declaration digest that granted it. A mismatch fails
-as retryable, never sent, and triggers a catalog reread. Prefix children have no
-such digest. Changes take effect through the live permission update without
+as retryable, never sent, and triggers a catalog reread. A route served by a
+child process that a module starts under its own id prefix carries no such
+digest, so a declaration admits nothing on it. Changes take effect through the live permission update without
 disconnecting the phone. The current SUBC client can pin a route for tools and
 watches, but cannot preserve a unary management reply's binary flag or send a
 framed request on that pinned route. Declaration-only unary management calls
