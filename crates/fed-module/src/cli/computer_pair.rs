@@ -582,7 +582,8 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
         .or_else(|| inventory["unpaired_hub"]["fingerprint"].as_str())
         .unwrap_or("<your hub fingerprint>");
     for device in &devices {
-        let Some(theirs) = device["hub_conflict"]["their_hub_fingerprint"].as_str() else {
+        let conflict = &device["hub_conflict"];
+        let Some(theirs) = conflict["their_hub_fingerprint"].as_str() else {
             continue;
         };
         let computer = device["name"].as_str().unwrap_or_else(|| {
@@ -591,27 +592,37 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
                 .unwrap_or("the paired computer")
         });
         let computer = fed_core::pairing::display_safe(computer);
-        let name = resolve_paired_device(&devices, theirs)
-            .ok()
-            .and_then(|hub| hub["name"].as_str())
-            .unwrap_or(theirs);
+        let paired_hub = devices
+            .iter()
+            .find(|hub| hub["fingerprint"].as_str() == Some(theirs));
+        let name = match paired_hub {
+            Some(hub) => hub["name"].as_str(),
+            None => conflict["their_hub_name"].as_str(),
+        }
+        .unwrap_or(theirs);
         let safe_name = fed_core::pairing::display_safe(name);
-        let argument = if name == safe_name
-            && name != "self"
-            && resolve_paired_device(&devices, name)
-                .is_ok_and(|hub| hub["fingerprint"].as_str() == Some(theirs))
-        {
-            name
-        } else {
-            theirs
-        };
-        let argument = format!("'{}'", argument.replace('\'', "'\\''"));
         lines.push(format!(
             "Hub conflict: {computer} chose {safe_name} ({theirs})."
         ));
-        lines.push(format!(
-            "To switch this computer, run: ck callosum hub set {argument}"
-        ));
+        if paired_hub.is_some() {
+            let argument = if name == safe_name
+                && name != "self"
+                && resolve_paired_device(&devices, name)
+                    .is_ok_and(|hub| hub["fingerprint"].as_str() == Some(theirs))
+            {
+                name
+            } else {
+                theirs
+            };
+            let argument = format!("'{}'", argument.replace('\'', "'\\''"));
+            lines.push(format!(
+                "To switch this computer, run: ck callosum hub set {argument}"
+            ));
+        } else {
+            lines.push(format!(
+                "To switch this computer, pair with {safe_name} first."
+            ));
+        }
         // The other computer's display names may differ, but fingerprints do not.
         lines.push(format!(
             "To keep this computer's hub, run on {computer}: ck callosum hub set {ours}"
