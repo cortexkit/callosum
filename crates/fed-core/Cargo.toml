@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 publish = true
-description = "CortexKit federation protocol core: Noise sessions, frame codec, pairing codes and rendezvous message types. Pure protocol logic; no network or storage."
+description = "Core of callosum's peer protocol: Noise sessions, frame codec, pairing codes and rendezvous message types. Pure protocol logic; no network or storage."
 # Tests read fixtures from the repository's test-vectors folder, which is not
 # part of the published package, so they ship only in the repository.
 exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]

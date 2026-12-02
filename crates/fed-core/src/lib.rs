@@ -1,5 +1,5 @@
-//! InterSUBC federation core: pure protocol logic per `docs/fed-wire.md` and
-//! `docs/rdv-wire.md`.
+//! Core of callosum's peer protocol: pure protocol logic per `docs/fed-wire.md`
+//! and `docs/rdv-wire.md`.
 //!
 //! This crate owns everything below the subc wiring: device identity and
 //! fingerprints, profile parsing and validation, the Noise IK session layer over
