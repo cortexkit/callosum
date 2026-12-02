@@ -1198,10 +1198,8 @@ the wrong peer. The same reasoning already admits self-reported LAN
 addresses. Rules:
 
 - The DO applies the §6.5.1 ranges to `public_candidates`; a private IP in
-  `public_candidates` is rejected `bad_request`. Its check that a
-  `public_candidates` entry does not squat on another device's `observed`
-  candidate is inert now that no public `observed` rows are minted, and stays
-  harmless for older rows.
+  `public_candidates` is rejected `bad_request`. That address check is the only
+  reason a self-reported public candidate is refused.
 - Dial order within the public class is `observed` first, then
   `self_reported` (§6.5). With no observed public rows minted, the public
   class is in practice self-reported only. A dual-stack server covers both

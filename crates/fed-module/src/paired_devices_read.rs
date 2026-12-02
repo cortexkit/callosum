@@ -208,7 +208,7 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         }
         if !matches!(
             device.get("class").and_then(Value::as_str),
-            Some("phone" | "sim" | "computer" | "unknown")
+            Some("phone" | "sim" | "app" | "computer" | "unknown")
         ) {
             return Err("device_class");
         }

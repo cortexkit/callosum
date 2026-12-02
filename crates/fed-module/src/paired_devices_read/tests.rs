@@ -265,6 +265,32 @@ fn valid_replies_pass_for_both_callers() {
 }
 
 #[test]
+fn every_roster_device_class_passes_the_reply_contract() {
+    // The reply carries each device's roster class (or "unknown"). A class
+    // the contract check refused would turn every read into fed_not_ready for
+    // as long as one such device stayed paired.
+    let classes = [
+        DeviceClass::Phone,
+        DeviceClass::Sim,
+        DeviceClass::App,
+        DeviceClass::Computer,
+    ];
+    for class in classes
+        .into_iter()
+        .map(DeviceClass::as_str)
+        .chain(["unknown"])
+    {
+        let mut reply = contract_reply();
+        reply["devices"][0]["class"] = json!(class);
+        assert_eq!(validate_reply(&reply, "claustrum"), Ok(()), "{class}");
+        let device = reply["devices"][0].as_object_mut().unwrap();
+        device.remove("pairing_id");
+        device.remove("shares");
+        assert_eq!(validate_reply(&reply, "ckbus"), Ok(()), "{class}");
+    }
+}
+
+#[test]
 fn malformed_reply_fields_are_rejected() {
     for (path, field, reason) in [
         ("/self", Value::Null, "self_key_shape"),

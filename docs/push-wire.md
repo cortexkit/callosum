@@ -2380,7 +2380,8 @@ hex characters; a typed `fed-computer:<fingerprint>` can be checked against it.
 If the serving identity is unavailable, the operation refuses rather than
 omitting `self`. If a snapshot would violate the reply contract, the operation
 returns `fed_not_ready` instead of sending it. Class
-is `phone`, `sim`, `computer`, or `unknown` for an unclassified roster entry. Class
+is `phone`, `sim`, `app` (a paired desktop app), `computer`, or `unknown` for an
+unclassified roster entry. Readers must accept a class they don't know. Class
 and fingerprint use the same derivation as the `fed-<class>:<fingerprint>` route
 harness. Only effectively verified peers appear: pending, revoked, suspended,
 dissolved and tombstoned peers are excluded, including durable and transient
