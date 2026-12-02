@@ -1153,6 +1153,41 @@ async fn hub_peer_hello_assignment_wakes_identity_refresh_without_polling() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn hub_refresh_retries_failed_store_read_without_a_new_revision() {
+    let f = crate::sharing::tests::setup(peer());
+    let store = &f.shared.store;
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+
+    // Hide the row from the reader without changing its choice or publishing
+    // a hub revision when the store becomes readable again.
+    let conn = rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db")).unwrap();
+    conn.execute_batch("ALTER TABLE hub RENAME TO hub_unavailable")
+        .unwrap();
+    assert!(store.hub_read().is_err());
+    let (task, mut reads, mut waits) = start_hub_refresh(&f, pin().to_wire());
+    next_hub_event(&mut waits).await;
+    assert!(reads.try_recv().is_err());
+    conn.execute_batch("ALTER TABLE hub_unavailable RENAME TO hub")
+        .unwrap();
+    assert!(store.hub_read().unwrap().unwrap().pin.is_none());
+
+    let failed_at = tokio::time::Instant::now();
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    assert!(reads.try_recv().is_err());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        next_hub_event(&mut reads).await,
+        failed_at + std::time::Duration::from_secs(60),
+        "retry without needing a new hub revision"
+    );
+    next_hub_event(&mut waits).await;
+    assert_eq!(store.hub_read().unwrap().unwrap().pin, Some(pin()));
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn hub_missing_self_pin_retries_at_sixty_seconds_and_on_ckbus_restart() {
     let f = crate::sharing::tests::setup(peer());
     let own = f.shared.keypair.public().fingerprint();
