@@ -256,13 +256,13 @@ impl ControlCredentials for CallosumCredentials {
             .map_err(ControlError::LocalCredential)
     }
 
-    fn waiting_for_approval(&self) -> bool {
+    fn waiting_for_approval(&self) -> Result<bool, ControlError> {
         self.0
             .secrets()
             .and_then(|secrets| {
                 crate::rdv_pending::waiting_for_approval(secrets.as_ref(), &self.0.keypair)
             })
-            .unwrap_or(false)
+            .map_err(|error| ControlError::Store(crate::secret_source::client_store_error(error)))
     }
 }
 

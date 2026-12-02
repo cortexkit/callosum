@@ -521,7 +521,8 @@ accepted at `/v1/ws`.
 - Daemon health is `waiting_for_approval`, not broken. No control socket is
   attempted for an enrollment that matches both configured keys, even if an
   old credential exists, and neither the socket nor possession renewal may
-  use that old credential. A stale journal for other keys is ignored with
+  use that old credential. If the journal cannot be read, control backs off and
+  retries the read before dialing. A stale journal for other keys is ignored with
   one mismatch warning and cannot disable the active computer. Successful
   installation replaces the credential and deletes the matching journal, so
   the ordinary control path resumes.
