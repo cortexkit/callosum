@@ -1,50 +1,6 @@
-# push-wire — the CortexKit notification delivery surface (v1 draft)
+# push-wire: notification delivery and callosum local operations
 
-**Status:** r16 — submit contract replacement BUILT, deployment pending; the
-previous contract was deployed but not yet exercised by a producer. Every
-requirement here is stated in the present tense because that is how a
-specification reads, so the build state is given per section rather than
-inferred. Live state below was verified against production on 2026-08-16 by
-probing the live origin. The new submit contract is verified locally, not deployed:
-
-| section | state |
-| --- | --- |
-| §3.1 registration, §3.1a fingerprint refusal, §3.1b same-account lookup, §3.1c route table | **LIVE** — `POST /v1/push/route` and `GET /v1/push/device/:x25519_pubkey_hex` return 401 unauthenticated (control: an absent route returns 404) |
-| §3.1a's exit: re-enrollment clears the fence and stale fingerprint | **LIVE** |
-| §3.2 route death | **LIVE** — routes are deleted inside the device-revocation transaction |
-| §3.3 restoration | **LIVE** on this side (re-enable on matching re-registration); the device half — republish on launch, foreground and token-refresh — is the client's, and shipped |
-| §4 submit | **BUILT, rollout pending** — replaces the previously live request contract with kinds, fixed alert text, silent pushes, collapse id, interruption level and separate 120/hour budgets. Endpoint and response classifier (`push-submit-outcome.ts`) remain in place. |
-| §5 gating | **LIVE** — sender authority is account-scoped by construction: the storage instance is derived from the authenticated token's account and the sender must be a current device within it |
-| §6 content rules | NOT this surface's to enforce, by design (§2) — they are keepable only at composition and consumption |
-| §7 threat model | not a build item |
-| enrollment-time storage of the sealing key | **LIVE**, described in `rdv-wire.md` rather than here |
-
-**Deployed is not exercised.** No producer sends through this surface yet, so
-every path above is proven by tests and by unauthenticated probes rather than by
-traffic. The first real send is still the first real evidence.
-
-**This header was wrong for four days in the dangerous direction** — it claimed
-§4 was "not built — no endpoint, no platform call, no response classification"
-after all three had shipped, and asserted a production 404 that was by then a
-401. A reader would have rebuilt what already existed. Recorded because the
-failure is generic: a per-section build table is written once, at the moment of
-maximum knowledge, and is never wrong until it is — and nothing in the repository
-fails when it drifts. Re-probe before trusting it.
-
-This is stated first, and in these words, because a mechanism described in
-enough detail to reason about is indistinguishable in a summary from one that
-exists — detail reads as existence. A reader who lands mid-document has no
-other signal: the requirements are written exactly as they will be written once
-they ship.
-
-Companion to `rdv-wire.md`; runs on the same rendezvous worker and shares its
-identity material, authority model, and refusal shapes.
-
-**Companion documents.** The *payload* format is specified separately in
-`subconscious:docs/specs/push-sealed-payload.md`, and this document deliberately
-does not restate it. The two halves are owned by different parties because they
-are enforced by different parties: the payload is opaque here by construction,
-so nothing in it is checkable at this surface.
+This document specifies two related surfaces. Sections 1 to 8 define the hosted push surface: the routes and the submit endpoint that the CortexKit rendezvous service uses to deliver sealed notifications to phones, beside the control plane in `rdv-wire.md`, whose identity material, authority model and refusal shapes it shares. The unnumbered sections after §8 define the local management operations that callosum (binary `ck-callosum`) serves through the subc daemon, including `callosum.push_submit`, the local path that hands a sealed notification to the hosted surface. Both surfaces are in use; changes arrive as new payload versions (§4.1, §6.2), new kinds, new operations and new versioned test-vector sets, and the revision history at the end records each one. The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119, and where the text names a set under `test-vectors/`, that set pins the exact bytes.
 
 ---
 
@@ -53,25 +9,23 @@ so nothing in it is checkable at this surface.
 A device holding an unanswered question should learn about it without polling.
 That is the whole feature.
 
-**It matters more than it looks, because of who consumes it.** The phone client is
-a deliberately lazy peer: it has no standing control connection, and on a home
+It matters more than it looks because of who consumes it. The phone client is a
+deliberately lazy peer. It keeps no standing control connection, and on a home
 network it connects to its daemon directly and opens no cloud connection at all.
-So this endpoint is not an accelerant on an existing channel the way it would be
-for a resident daemon — **it is that device's only unsolicited channel from the
-cloud plane**. Anything the cloud ever needs to tell a phone has exactly one
-route, and this is it.
+For a resident daemon this endpoint would only speed up an existing channel. For
+the phone it is the only unsolicited channel from the cloud plane: anything the
+cloud ever needs to tell a phone travels this one route.
 
-That fact is load-bearing in the other direction too, and is recorded here so a
-future reader does not weaken it by accident: the laziness is safe *only* because
-revocation is enforced server-side and unconditionally, at every dial, from the
-serving daemon's own durable tombstone store. **A revoked device learning of its
-revocation is a courtesy, not a control.** If enforcement ever moved to trusting
-a peer's own view of its status, that client's design would silently become
-unsafe with nothing changing in its repository.
+That fact constrains the other direction too. The phone's laziness is safe only
+because revocation is enforced on the server side, unconditionally, at every
+dial, from the serving daemon's own durable tombstone store. A revoked device
+that learns of its revocation is receiving a courtesy, not a control. If
+enforcement ever moved to trusting a peer's own view of its status, the phone
+client's design would become unsafe without any change to the client.
 
 ## 2. Trust boundary
 
-Three parties, and each holds exactly one thing:
+Three parties each hold exactly one thing:
 
 | party | holds | cannot |
 | --- | --- | --- |
@@ -79,66 +33,63 @@ Three parties, and each holds exactly one thing:
 | this surface | sealed bytes, route table | read the payload |
 | device | private key | — |
 
-**HOW THE COMPOSING DAEMON OBTAINS THAT PUBLIC KEY — stated because this table
-asserted it for weeks without saying, and a reader reasonably took it as solved.**
-Submit requires `sealed_payload_base64`, so the SENDER seals and therefore needs
-the recipient's public sealing key BEFORE composing. This surface stores that key
-at enrollment (`push_seal_pubkey_hex`) and, as of this writing, EXPOSES IT NOWHERE:
-`GET /v1/device/record` does not carry it, and it appears nowhere in the daemon —
-not in the peer profile, not in the federation catalog. The gap was found by
-checking rather than by a failed build.
+**How the composing daemon obtains the recipient's public key.** Submit requires
+`sealed_payload_base64`, so the sender seals the payload and needs the
+recipient's public sealing key before composing. This surface stores that key at
+enrollment (`push_seal_pubkey_hex`) and exposes it only through the same-account
+lookup in §3.1b. `GET /v1/device/record` does not carry it, and neither does the
+peer profile or the federation catalog. Callosum reads the lookup for its local
+producer through `callosum.push_device_read` and `callosum.push_targets_read`
+(see the local operations after §8).
 
-- **v1, in use today:** operator configuration. The producer's config carries a
-  fixture device (platform token + sealing public key), pasted by hand. Livable
-  ONLY because staleness is DETECTABLE rather than silent: a key that has rotated
-  makes `POST /v1/push/route` return `delivery_disabled` with
-  `disabled_reason: "key_mismatch"` (§3.1a), so a producer can pre-flight the
-  route when a send does not open on the device.
-- **The durable fix, agreed and not yet built:** a SAME-ACCOUNT authenticated read
-  route on this surface, returning the stored key for a device in the caller's own
-  account. It matches where the key already lives and needs no wire change. Build
-  it when a consumer is ready, not before.
-- **Explicitly rejected: carrying the key as a federation wire field.** It rotates
-  on a lifecycle independent of fed sessions, so a wire field couples two
-  lifetimes that a device registry separates cleanly.
-- **Also rejected: a CROSS-account lookup.** Every route here derives its storage
+A sender that holds a copy of the key obtained some other way, such as operator
+configuration, can still detect that the copy is stale: a key that has rotated
+makes `POST /v1/push/route` return `delivery_disabled` with
+`disabled_reason: "key_mismatch"` (§3.1a), so the producer can check the route
+when a notification it sent does not open on the device.
+
+Two other ways of distributing the key were rejected:
+
+- **A federation wire field.** The key rotates on a lifecycle independent of
+  federation sessions, so a wire field would couple two lifetimes that a device
+  registry keeps apart.
+- **A cross-account lookup.** Every route on this surface derives its storage
   from the authenticated credential, and that partition is load-bearing. A device
-  in another account is unreachable BY CONSTRUCTION, which is the partition
-  working; the device holding the token can always answer for itself.
+  in another account is unreachable by construction, which is the partition
+  working. The device that holds the token can always answer for itself.
 
-Note that a sender holding the provider credential directly may bypass this
-surface altogether and deliver to the platform itself — in which case none of the
-above applies, because there is no relay in that path. This surface becomes
-necessary when a host that does NOT hold the provider credential needs to send.
+A sender that holds the provider credential itself may bypass this surface and
+deliver to the platform directly. None of the above applies then, because no
+relay is involved. This surface is needed when a host that does not hold the
+provider credential has to send.
 
-**This surface enforces a byte cap and nothing else about payload content.** Not
-a schema, not a field list, not any interpretation of the sealed bytes. That is
-a design choice rather than a gap: the payload is sealed to the device, so any
-check here would require the cloud to hold a key that would make the sealing
+**This surface enforces a byte cap and nothing else about payload content.** It
+applies no schema, no field list and no interpretation of the sealed bytes. That
+is a design choice, not a gap: the payload is sealed to the device, so any check
+here would require the cloud to hold a key, which would make the sealing
 pointless.
 
-**The one exception, stated here so §4.1 does not contradict this section:** the
-leading VERSION BYTE is read, and only to select which byte cap applies. It is
-not parsed, not validated against a schema, and nothing else is derived from it.
+**The one exception**, stated here so §4.1 does not contradict this section: the
+leading version byte is read, and only to select which byte cap applies. It is
+not parsed or validated against a schema, and nothing else is derived from it.
 
-That exception needs a guard, because the byte is chosen by the SENDER and this
-surface cannot verify it — the version is authenticated as associated data
-INSIDE the seal, which means the DEVICE detects a lie and this surface cannot.
-So a sender that declares a version with larger overhead buys itself more
-accepted bytes. **Therefore an unknown version byte MUST be refused, naming the
-observed value.** Reject-unknown is what bounds the lie to versions this surface
-has a measured cap for; without it, the version-derived cap is a hole rather
-than a refinement.
+The exception needs a guard. The sender chooses the version byte and this
+surface cannot verify it: the version is authenticated as associated data inside
+the seal, so the device detects a false version and this surface cannot. A
+sender that declares a version with larger overhead would therefore buy itself
+more accepted bytes. **An unknown version byte MUST therefore be refused, naming
+the observed value.** Refusing unknown versions limits the lie to versions this
+surface has a measured cap for; without that rule the version-derived cap would
+be a hole rather than a refinement.
 
-The residual is accepted and small: a sender may still declare a KNOWN version
-other than its true one, buying at most the difference between two known caps.
-That is bounded by the table, and closing it entirely would require parsing the
-payload, which is the thing this section exists to forbid.
+The remaining risk is accepted and small. A sender may still declare a known
+version other than its true one, gaining at most the difference between two
+known caps. The table of caps bounds that, and closing it entirely would require
+parsing the payload, which this section forbids.
 
-The consequence must be stated wherever a rule about payload *contents* appears:
-**a content rule is enforceable only at composition and at consumption, never in
-the middle.** Two such rules exist (§6), and both are the daemon's and the
-device's to keep.
+Wherever a rule about payload contents appears, its consequence applies: **a
+content rule is enforceable only at composition and at consumption, never in the
+middle.** Two such rules exist (§6), and the daemon and the device keep them.
 
 ## 3. Routes
 
@@ -146,154 +97,148 @@ A route is `(account, device) → {platform, token}`.
 
 ### 3.1 Registration
 
-Device-authenticated, using the same device bearer token as every other
-control-plane route (`rdv-wire.md` §2). Registration is **idempotent**: repeat
-registration of an identical `(device, environment, token)` is a no-op success,
-never a duplicate rejection.
+Registration is authenticated with the same device bearer token as every other
+control-plane route (`rdv-wire.md` §2). Registration is **idempotent**:
+registering an identical `(device, environment, token)` again is a no-op
+success, never a duplicate rejection.
 
-**Idempotent means the row does not change — INCLUDING its timestamp.** That is
-not a free choice, because §4.1a's rule reads `registered_at_ms` to decide
-whether a death notice is stale. If an unchanged re-registration advanced the
-timestamp, a device that merely re-launched would look newer than every death
-notice and its route could never be reclaimed.
+Idempotent means the row does not change, including its timestamp. This is not a
+free choice, because §4.1a reads `registered_at_ms` to decide whether a death
+notice is stale. If an unchanged re-registration advanced the timestamp, a device
+that merely relaunched would look newer than every death notice, and its route
+could never be reclaimed.
 
-The converse constrains the UPDATE path: a registration that genuinely changes
-the row MUST advance the timestamp **strictly**, even when the wall clock has
-not moved or has gone backwards. A same-millisecond rotation that left the value
-equal would be indistinguishable from no registration at all, which is the case
-§4.1a explicitly treats as do-not-delete — safe in that direction, but it would
-also mean the route can never be reclaimed after a genuine death. Take
-`max(now, stored + 1)`.
+The update path has the converse constraint. A registration that changes the
+row MUST advance the timestamp strictly, even when the wall clock has not moved
+or has gone backwards. A rotation within the same millisecond that left the
+value equal would be indistinguishable from no registration at all. §4.1a treats
+that case as do-not-delete, which is safe, but the route could then never be
+reclaimed after a genuine death. Take `max(now, stored + 1)`.
 
-**Registration MUST fire on enrollment completion, not only on app launch.** On a
-fresh install the launch-triggered registration runs *before* the device
-credential exists: it succeeds, it registers nothing, and it reports success —
-an operation that ran, cannot have had an effect, and says so nowhere. The
-resulting state is an enrolled, permitted device that receives nothing until the
-next launch.
+**Registration MUST run when enrollment completes, not only when the app
+launches.** On a fresh install the launch-time registration runs before the
+device credential exists. It succeeds, registers nothing and reports success:
+an operation that ran, could not have had an effect, and says so nowhere. The
+result is an enrolled, permitted device that receives nothing until its next
+launch.
 
-### 3.1a Registration carries a sealing-key fingerprint, and the comparison happens here
+### 3.1a Sealing-key fingerprint at registration
 
-The cloud holds two values for a device, and they have OPPOSITE refresh
-characteristics:
+The cloud holds two values for a device, and they refresh in opposite ways:
 
 | value | written | refreshed |
 | --- | --- | --- |
 | platform push token | route registration | every launch and every foreground, unconditionally |
 | sealing public key | enrollment ceremony | **never** |
 
-So a stale token self-heals on the next launch, and **a stale sealing key never
-does.** The device can regenerate its keypair without re-enrolling — a keychain
-wipe, a reinstall, any path that resets device storage while the enrollment
-record survives — after which the stored key is wrong permanently.
+So a stale token heals itself on the next launch, and **a stale sealing key never
+does.** The device can regenerate its keypair without re-enrolling, for example
+after a keychain wipe, a reinstall or any other reset of device storage that
+leaves the enrollment record in place. The stored key is then wrong permanently.
+Enrollment stores the sealing key; `rdv-wire.md` describes that step.
 
-Sealing to a key the device no longer holds produces a notification that ARRIVES
-AND NEVER OPENS. Nothing errors: the submission succeeds, the platform accepts
-it, the device displays its pre-decrypt placeholder, and the failure is
-indistinguishable at every layer from several unrelated causes.
+A notification sealed to a key the device no longer holds arrives and never
+opens. Nothing reports an error: the submission succeeds, the platform accepts
+it, and the device shows its pre-decrypt placeholder. At every layer the failure
+looks like several unrelated causes.
 
-**Therefore registration MUST carry a fingerprint of the sealing key the device
-currently holds, and a mismatch MUST be refused loudly rather than repaired
+**Registration MUST therefore carry a fingerprint of the sealing key the device
+currently holds, and a mismatch MUST be refused visibly rather than repaired
 silently.**
 
-**Three things must exist before that MUST is implementable, and shipping the
-refusal without them converts a silent failure into a permanent one:**
+Three things must exist before that requirement can be implemented. Shipping the
+refusal without them turns a silent failure into a permanent one:
 
 1. **A server-side read of the stored sealing key.** The authenticated
-   `GET /v1/push/device/:x25519_pubkey_hex` route below returns it only when
+   `GET /v1/push/device/:x25519_pubkey_hex` route (§3.1b) returns it only when
    the target is in the caller's account and has a deliverable route. The
    registration handler reads the column directly, but a composing sender needs
    the read before it can seal anything.
-2. **A distinct, client-actionable refusal** (`key_mismatch`, §4.1a) that names
+2. **A distinct refusal the client can act on** (`key_mismatch`, §4.1a), naming
    re-enrollment as the repair. Without it the device sees a generic failure and
-   retries forever, and a refusal that cannot be acted on is indistinguishable
-   from an outage.
-3. **A resolution for the fact that the push token self-heals ONLY by riding
-   this same call.** If the whole call is refused, the self-healing property
-   dies with it — the failure stops being "loud" and becomes **loud once, then
-   silent forever**.
+   retries forever, and a refusal that cannot be acted on looks like an outage.
+3. **A way to keep the push token's self-healing.** The token refreshes only by
+   riding this same call. If the whole call is refused, the token stops
+   refreshing with it, and the failure is visible once and then silent forever.
 
-   **The resolution is NOT to commit the token first.** That was the obvious
-   escape and it is wrong twice over: it leaves a USABLE route pointing at a
-   device whose stored sealing key is known-stale, so the surface would go on
-   accepting submissions and producing unopenable notifications — the exact
-   outcome §3.1a exists to prevent — and it makes the call partially succeed,
-   which contradicts §4.1a's requirement that outcomes be distinguishable.
+   Committing the token first does not solve this, for two reasons. It would
+   leave a usable route pointing at a device whose stored sealing key is known
+   to be stale, so the surface would keep accepting submissions that produce
+   notifications nobody can open, which is the outcome this section exists to
+   prevent. It would also make the call partly succeed, which contradicts
+   §4.1a's requirement that outcomes be distinguishable.
 
-   **Instead: on mismatch, DISABLE DELIVERY AND RECORD THE REASON, atomically,
-   in the same commit that refuses the registration.** The token may be stored;
-   what must not survive is a route that submit will treat as deliverable.
-   Submit then refuses `key_mismatch` by reading that durable flag (§4.1a), and
-   the flag clears only on re-enrollment. Nothing is half-applied: the call
-   refuses, delivery is off, and both halves land together.
+   Instead, **on a mismatch, registration disables delivery and records the
+   reason atomically, in the same commit that refuses the registration.** The
+   token may be stored. What must not survive is a route that submit treats as
+   deliverable. Submit then refuses with `key_mismatch` by reading that durable
+   flag (§4.1a), and the flag clears only on re-enrollment. Nothing is
+   half-applied: the call is refused, delivery is off, and both land together.
 
-The third precondition is the one that would have been missed, and the first
-repair for it is worse than the problem: refusing the call is the obvious reading
-of "refuse loudly", and the obvious fix for THAT is to save the token anyway —
-which quietly restores the undeliverable path.
+The third precondition is the easiest to miss. Refusing the call is the obvious
+reading of "refuse visibly", and saving the token anyway is the obvious fix for
+the problem that creates. That fix quietly restores the undeliverable path.
 
-**The shipped exit clears the fence and the STALE EVIDENCE together.**
-Re-enrollment writes a new sealing key and, in that same transaction, sets
-`delivery_disabled = 0`, clears `disabled_reason`, and sets the recorded
+**The exit clears the fence and the stale evidence together.** Re-enrollment
+writes a new sealing key and, in the same transaction, sets
+`delivery_disabled = 0`, clears `disabled_reason` and sets the recorded
 fingerprint to `NULL`. The old platform token may remain for a later refresh,
 but it no longer carries evidence that it matches the new sealing key. A route
-cannot be deliverable again until registration supplies a matching fingerprint;
-clearing the flag alone would re-enable delivery against unchecked evidence.
+cannot be deliverable again until registration supplies a matching fingerprint.
+Clearing only the flag would re-enable delivery against unchecked evidence.
 
-**The FIRST verification is better placed at ENROLLMENT, and better performed
-by possession than by comparison.** At enrollment both halves exist at the same
-moment: the device holds its keypair and the server is writing its copy. A
-device that seals a probe payload to its own key and opens it again proves it
-HOLDS the secret, where comparing stored hex proves only that two renderings of
-a value agree — a wrong-but-well-formed key passes the comparison and fails the
-round trip. Possession is the stronger check and it needs no read path at all.
+**The first verification belongs at enrollment, and it is best done by
+possession rather than by comparison.** At enrollment both halves exist at the
+same moment: the device holds its keypair while the server writes its copy. A
+device that seals a probe payload to its own key and opens it again proves that
+it holds the secret. Comparing stored hex proves only that two renderings of a
+value agree; a wrong but well-formed key passes the comparison and fails the
+round trip. Possession is the stronger check, and it needs no read path at all.
 
-That demotes the stored-key read from a prerequisite to a convenience: it is
-needed for PERIODIC re-verification, not for the initial one. Which is worth
-stating because the read path is the expensive part and the initial check is the
-one that matters for a device that never diverges.
+That makes the stored-key read a convenience rather than a prerequisite: it is
+needed for periodic re-verification, not for the initial one. The read path is
+the expensive part, and the initial check is the one that matters for a device
+whose copies never diverge.
 
-**The enrollment check also fails closed in a way a submit-time check cannot,
-and this is the stronger argument for its placement.** At enrollment both halves
-are present in one exchange, so a mismatch is unambiguous AND the device is
-still in the conversation to be told about it. At submit, a mismatch is
-discovered by a service the device is not talking to, and the only available
-action is to not send — which reaches the user as a notification that silently
-never arrives, indistinguishable from every other silent failure on that path.
+The enrollment check also fails closed in a way a submit-time check cannot, and
+this is the stronger argument for placing it there. At enrollment both halves
+are present in one exchange, so a mismatch is unambiguous and the device is
+still in the conversation to be told about it. At submit, a service the device
+is not talking to discovers the mismatch, and its only option is not to send.
+The user then sees a notification that never arrives, which looks like every
+other silent failure on that path. One placement can report; the other can only
+decline.
 
-So the two placements do not merely differ in convenience: one can REPORT and
-the other can only DECLINE.
+Registration-time comparison is still required for the case where the two copies
+diverge later, for two reasons:
 
-Registration-time comparison remains required for the DIVERGENCE case, and two
-reasons it belongs there specifically, neither of them convenience:
-1. **Registration is the only frequent path.** The self-healing operation is the
-   only one that runs often enough to detect the non-self-healing one. Any check
-   placed on the enrollment path runs once, at the moment both copies are
-   trivially in agreement.
-2. **At send time there is nothing to compare against.** The device is not in the
-   conversation, so the only available detector is a failed decrypt on the user's
-   phone — an observation that cannot be attributed to a cause.
+1. **Registration is the only frequent path.** Only the self-healing operation
+   runs often enough to detect drift in the value that does not self-heal. A
+   check on the enrollment path runs once, when both copies trivially agree.
+2. **At send time there is nothing to compare against.** The device is not in
+   the conversation, so the only detector is a failed decrypt on the user's
+   phone, which cannot be attributed to a cause.
 
-**The stored key must be readable before a sender can compose.** The same-account
-read below makes that prerequisite explicit and distinguishes every missing
-piece from the repair that fixes it. A nullable response would merge "no target"
-with "target needs re-enrollment" at the first convenience accessor, turning an
-operator action into an accidental guess.
+**The stored key must be readable before a sender can compose.** The
+same-account lookup in §3.1b makes that prerequisite explicit and tells each
+missing piece apart from the repair that fixes it. A nullable response would
+merge "no target" with "target needs re-enrollment" at the first convenience
+accessor, turning an operator action into a guess.
 
-**These are two tables with two writers and two lifecycles, not one registry.**
-The sealing key rides the enrollment ceremony's device record; the push token
-rides the route table. Referring to them collectively as "the registry" hides
-exactly the property that makes them capable of disagreeing.
+**The sealing key and the push token live in two tables with two writers and two
+lifecycles, not in one registry.** The sealing key rides the enrollment
+ceremony's device record; the push token rides the route table. Calling them
+together "the registry" hides exactly the property that lets them disagree.
 
 ### 3.1b Same-account sender address lookup
 
 `GET /v1/push/device/:x25519_pubkey_hex` is authenticated with a device bearer
-token. The worker derives the AccountDO from that token's account before looking
-up the path's device public key, so the lookup cannot reveal whether a device
-exists in another account. This introduces no additional authorization argument:
-a current device already may submit a push to any device in its account, and the
-read only supplies the addressing material required to compose that permitted
-submission.
+token. The service selects the account's storage from that token's account
+before looking up the device public key in the path, so the lookup cannot reveal
+whether a device exists in another account. No new authorization argument is
+involved: a current device may already submit a push to any device in its
+account, and this read only supplies the addressing material needed to compose
+that permitted submission.
 
 The response is a discriminated union, not a shape with nullable fields:
 
@@ -304,42 +249,46 @@ The response is a discriminated union, not a shape with nullable fields:
 | `{ state: "needs_reenrollment" }` | The target is in the account but has no stored `push_seal_pubkey_hex`, so it enrolled before sealing-key enrollment. Re-enroll with the key. |
 | `{ state: "no_route" }` | The target has a sealing key but no deliverable route. Launch it and register a route. |
 | `{ state: "no_route", reason: "delivery_fenced" }` | The target has routes, but every one is latched disabled (`delivery_disabled != 0`). A latched route survives a matching fingerprint refresh, so re-registering does not clear it; re-enroll the device instead. |
-
-**`no_route` WITH AND WITHOUT A REASON ARE DIFFERENT STATES WITH DIFFERENT
-REPAIRS, and the difference is invisible unless you look for it:**
-
-    delivery_disabled = 1                        -> no_route + delivery_fenced
-                                                    FENCED. Re-registering will not clear it.
-                                                    Repair: re-enroll the device.
-
-    seal_key_fingerprint IS NULL, disabled = 0   -> no_route, NO reason
-                                                    UNPROVEN. Delivery is permitted; nothing
-                                                    has attested the route matches a key.
-                                                    Repair: re-register the route.
-
-The unproven state is where a device lands **immediately after re-enrollment**,
-because completing an enrollment unconditionally clears every stored route's
-`seal_key_fingerprint` — a route must never keep attesting to a key the device
-no longer holds. The fence lifts, the evidence does not survive.
-
-**A client rotating its sealing key can therefore observe its own ceremony
-through this route rather than inferring it:** mid-rotation reads `no_route`
-with no reason, and completion flips it to `ready`. A ceremony that finishes
-without re-registering leaves the device sitting in unproven indefinitely, where
-every notification is sealed to a key nobody can prove is current.
 | `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
+
+**`no_route` with a reason and `no_route` without one are different states with
+different repairs**, and the difference is easy to overlook:
+
+```text
+delivery_disabled = 1                        -> no_route + delivery_fenced
+                                                Fenced. Re-registering does not clear it.
+                                                Repair: re-enroll the device.
+
+seal_key_fingerprint IS NULL, disabled = 0   -> no_route, no reason
+                                                Unproven. Delivery is not fenced, but
+                                                nothing has attested that the route
+                                                matches a key.
+                                                Repair: re-register the route.
+```
+
+A device lands in the unproven state immediately after re-enrollment, because
+completing an enrollment always clears every stored route's
+`seal_key_fingerprint`: a route must never keep attesting to a key the device no
+longer holds. The fence lifts, and the evidence does not survive.
+
+A client that rotates its sealing key can therefore observe its own ceremony
+through this route instead of inferring it. Mid-rotation the lookup reads
+`no_route` with no reason, and completion flips it to `ready`. A ceremony that
+finishes without re-registering leaves the device unproven indefinitely, and
+every notification is then sealed to a key nobody can prove is current.
 
 A route is deliverable only when `delivery_disabled = 0` and its
 `seal_key_fingerprint` is non-null. The lookup returns every deliverable route,
 including both sandbox and production routes, because the sender knows its
 target environment. It reports stored state only: it does not test liveness,
-include a freshness field, or consume a rate-limit bucket.
+include a freshness field or consume a rate-limit bucket.
 
 ### 3.1c The route table
 
-Written here rather than left to implementation, because every column below is
-required by a rule stated elsewhere in this document, and a schema invented at
-the keyboard would omit the ones whose absence is silent.
+The schema is specified here rather than left to the implementation because
+every column below is required by a rule elsewhere in this document. A schema
+invented during implementation would omit exactly the columns whose absence is
+silent.
 
 ```sql
 CREATE TABLE IF NOT EXISTS push_routes (
@@ -357,345 +306,347 @@ CREATE TABLE IF NOT EXISTS push_routes (
 
 | column | required by | what its absence costs |
 | --- | --- | --- |
-| `environment` in the KEY | §4.1a class 3 | a token is only meaningful against its issuing environment; keyed on the token alone, the table cannot represent the case that produces `BadDeviceToken` |
-| `registered_at_ms` | §4.1a's 410 rule | without it the timestamp comparison is unperformable, and every stale death notice deletes a route that is currently correct |
-| `registered_at_ms_int` | this repository's own history | the string is the value of record; the integer is what an index can order. Six prior queries in this worker were rewritten to add exactly this mirror after full-table `CAST` scans showed up in production |
+| `environment` in the key | §4.1a class 3 | a token is only meaningful against its issuing environment; keyed on the token alone, the table cannot represent the case that produces `BadDeviceToken` |
+| `registered_at_ms` | §4.1a's 410 rule | without it the timestamp comparison cannot be performed, and every stale death notice deletes a route that is currently correct |
+| `registered_at_ms_int` | indexed queries | the string is the value of record; the integer is what an index can order. Without the mirror, queries that order or compare by registration time fall back to full-table `CAST` scans |
 | `seal_key_fingerprint` | §3.1a | the comparison at registration has nothing to compare against without a stored previous value; `NULL` marks stale evidence cleared by re-enrollment |
-| `delivery_disabled` + `disabled_reason` | §3.1a precondition 3, §4.1a `key_mismatch` | the mismatch refusal at submit reads this flag; with no persisted state the refusal is unreachable, which reads as coverage while being absent |
+| `delivery_disabled` + `disabled_reason` | §3.1a precondition 3, §4.1a `key_mismatch` | the mismatch refusal at submit reads this flag; with no persisted state the refusal is unreachable, which looks like coverage while being absent |
 
 **One row per (device, environment), not per device.** A device that moves
-between environments — a developer build replaced by a production one — holds a
-different token in each, and both may be momentarily live. Keying on the device
-alone would make each registration silently overwrite the other.
+between environments, such as a developer build replaced by a production one,
+holds a different token in each, and both may be live for a moment. Keying on the
+device alone would make each registration silently overwrite the other.
 
-**`delivery_disabled` is set, never cleared, by this surface.** It clears only
+**This surface sets `delivery_disabled` and never clears it.** It clears only
 when enrollment writes a non-null sealing key, which is the repair §3.1a names. A
 surface that could clear its own fence would let a retry loop clear it.
 
-**Clearing stale evidence is a separate REQUIRED obligation on every
-re-enrollment path, and it is shipped.** Re-enrollment always invalidates every
-route fingerprint, whether it persists a replacement sealing key or none: evidence
-is about the old key, and the new enrollment supersedes that key regardless of what
-replaced it. A non-null replacement also clears the mismatch fence; the following
-matching registration supplies fresh evidence before the route can be deliverable
-again.
+**Every re-enrollment path MUST also clear stale evidence.** Re-enrollment
+always invalidates every route fingerprint, whether it stores a replacement
+sealing key or none: the evidence is about the old key, and the new enrollment
+supersedes that key regardless of what replaced it. A non-null replacement also
+clears the mismatch fence, and the next matching registration supplies fresh
+evidence before the route can be deliverable again.
 
-The ordering remains deliberate: **the fence is safe to ship before its
-clearing, and the clearing is NOT safe to ship before the fence.** A fence with
-no exit costs one device its notifications until the exit lands and is visible
-the moment anyone tries the documented repair; an exit with no fence is a
-clearing path for a condition nothing can set, which is untestable and reads as
-complete. Keep that ordering when evolving the surface.
+When evolving the surface, keep the order in which these two halves can ship:
+**the fence is safe without its clearing, and the clearing is not safe without
+the fence.** A fence with no exit costs one device its notifications until the
+exit exists, and it shows the moment anyone tries the documented repair. An exit
+with no fence clears a condition nothing can set, which cannot be tested and
+looks complete.
 
-**The invalidation and fence-clearing rules, stated precisely because each
-clause is a decision:**
+The invalidation and fence-clearing rules, stated precisely because each clause
+is a decision:
 
 > Every re-enrollment MUST set `seal_key_fingerprint` to `NULL` for every route
-> of that device, in the SAME transaction that writes the device row. Evidence is
-> about a key; a new enrollment supersedes the old key regardless of what replaced
-> it. When that enrollment persists a NON-NULL sealing key, it MUST ALSO clear
-> `delivery_disabled` and `disabled_reason` for those routes.
+> of that device, in the same transaction that writes the device row. Evidence is
+> about a key; a new enrollment supersedes the old key regardless of what
+> replaced it. When that enrollment persists a non-null sealing key, it MUST also
+> clear `delivery_disabled` and `disabled_reason` for those routes.
 
-1. **Fingerprint invalidation is unconditional.** An enrollment that writes NO
+1. **Fingerprint invalidation is unconditional.** An enrollment that writes no
    sealing key leaves the device with nothing to seal to, so an old route
    fingerprint cannot remain evidence of anything. §4.1a treats that absent
    stored key as a mismatch, and `NULL` prevents submit from treating the old
    fingerprint as permission.
-2. **Fence clearing is non-null only and not change-detecting.** A non-null key
-   gives a mismatched route a fresh chance to prove a match. With no key,
-   clearing the flag would announce a repair that did not happen and discard the
-   operator-visible reason; the route remains undeliverable through its `NULL`
-   fingerprint either way. A device re-enrolling with the key it already holds
-   also gets that fresh chance: the fence is about disagreement between the two
-   copies, not key novelty.
+2. **Fence clearing happens only for a non-null key, and does not depend on the
+   key changing.** A non-null key gives a mismatched route a fresh chance to
+   prove a match. With no key, clearing the flag would announce a repair that
+   did not happen and discard the reason an operator would see; the route stays
+   undeliverable through its `NULL` fingerprint either way. A device that
+   re-enrolls with the key it already holds also gets that fresh chance: the
+   fence is about disagreement between the two copies, not about key novelty.
 3. **Every route of the device, across environments.** Routes are keyed
-   `(device, environment)` per §3.1c and the sealing key is per-DEVICE, so one
-   mismatch disables each environment's route independently and one enrollment
-   repairs all of them. Clearing only the row that tripped would leave a device
-   half-repaired, with the surviving disabled row invisible until someone
-   submits against that environment.
+   `(device, environment)` (§3.1c) and the sealing key belongs to the device, so
+   one mismatch disables each environment's route independently and one
+   enrollment repairs all of them. Clearing only the row that tripped would leave
+   a device half-repaired, with the surviving disabled row invisible until
+   someone submits against that environment.
 4. **Same transaction as the key write.** A fence clear that commits separately
-   can land without the replacement key, re-enabling delivery against the old
-   stored key — the undeliverable state the fence exists to prevent, reached by
+   can land without the replacement key and re-enable delivery against the old
+   stored key: the undeliverable state the fence exists to prevent, reached by
    the mechanism meant to repair it.
 
-**The token is NOT part of the primary key.** Re-registration with a fresh token
-is an UPDATE of an existing row, so `registered_at_ms` advances and the 410 rule
-sees it. Keying on the token would make every rotation insert a new row and
-leave the old one behind, which is a route that no device will ever re-register
-and nothing will ever delete.
+**The token is not part of the primary key.** Re-registration with a fresh
+token is an update of an existing row, so `registered_at_ms` advances and the
+410 rule sees it. Keying on the token would make every rotation insert a new row
+and leave the old one behind: a route that no device will ever re-register and
+nothing will ever delete.
 
 ### 3.2 Route death
 
-**A route dies in the same transaction that tombstones the device.** Not
-afterwards, not by a sweep, not by a cross-service call.
+**A route dies in the same transaction that tombstones the device:** not
+afterwards, not by a sweep and not by a cross-service call.
 
-This is the reason the surface lives on the rendezvous worker rather than beside
-the account service: revocation here is already a single durable transaction —
-it consumes the mutation token, fans out the tombstone, marks the device removed,
+This is why the surface lives on the rendezvous service rather than beside the
+account service. Revocation there is already a single durable transaction: it
+consumes the mutation token, fans out the tombstone, marks the device removed
 and deletes its queued messages. Route deletion is one more statement inside a
 transaction that already exists. Anywhere else it would be a cross-service call
 at revocation time, and a call can time out.
 
-> **SHIPPED:** `revokeDevice` deletes `push_routes` with the device public key
-> inside its existing transaction, alongside device removal and queued-message
-> disposal. The key scopes the delete to that device while removing every
-> environment row. A rollback restores the routes with the rest of revocation,
-> and a committed revocation cannot leave a receive-side route behind.
+Revocation (`revokeDevice`) deletes the device's `push_routes` rows, selected by
+the device public key, inside that transaction, alongside device removal and
+queued-message disposal. The key scopes the delete to that device while removing
+every environment's row. A rollback restores the routes with the rest of the
+revocation, and a committed revocation cannot leave a receive-side route behind.
 
-### 3.3 Route restoration is asymmetric with route death
+### 3.3 Route restoration
 
 Death is immediate and unilateral. **Restoration requires the device to
-re-register**, which it does on every launch and every foreground, and which no
-server-side action can trigger — only the device can obtain a platform token.
+re-register**, which it does on every launch and every foreground. No
+server-side action can trigger it, because only the device can obtain a platform
+token.
 
-So a restored grant does not restore delivery until the app next runs. The window
-is bounded by the app running, not by a launch, and is near zero in practice.
+A restored grant therefore does not restore delivery until the app next runs.
+The window is bounded by the app running, not by a launch, and is near zero in
+practice.
 
-**"Every launch and every foreground" must be read to include the platform's own
-token-refresh callback**, which fires without either. Reading the trigger list
-narrowly leaves a device whose token rotated in place — it has a live app, a
-valid grant, and a route pointing at a token the platform has retired, and
-nothing in the launch/foreground wording says to re-register.
+**"Every launch and every foreground" includes the platform's own token-refresh
+callback**, which fires without either. Read narrowly, the trigger list leaves a
+device whose token rotated in place with a live app, a valid grant and a route
+pointing at a token the platform has retired, and nothing in the launch and
+foreground wording says to re-register.
 
-**A prompt to re-register is deliberately NOT specified.** It could only reach a
+**A prompt to re-register is deliberately not specified.** It could only reach a
 device that already has a connection, and such a device re-registers on its own.
-Adding it would make this surface's correctness depend on a message arriving,
-where today the property is unconditional: *the app re-registers whenever it
-runs*. An unconditional weak rule beats a conditional strong one here, because
-the conditional form invites a later reader to make the unconditional half
-depend on the conditional half.
+A prompt would make this surface's correctness depend on a message arriving,
+where today the property is unconditional: the app re-registers whenever it
+runs. An unconditional weak rule is better here than a conditional strong one,
+because the conditional form invites a later reader to make the unconditional
+half depend on it.
 
 ## 4. Submit
 
-Daemon-authenticated, rate-limited, size-capped. The payload is opaque.
-Only iOS delivery (APNs) exists today; Android delivery (FCM) is to come.
+Submit is authenticated with the sending device's token (§5.1), rate-limited and
+size-capped. The payload is opaque. Only iOS delivery through APNs exists today;
+Android delivery through FCM is not yet specified (§8).
 
 ### 4.1 Size
 
-**The sealed blob arrives base64-encoded, and travels onward base64-encoded.**
-The payload document specifies `cks` as base64, so taking it in any other
-encoding would put a conversion at this boundary — a place to corrupt bytes with
-nothing gained, on a value this surface is otherwise forbidden to interpret.
-Stated here because it is the one property of an opaque blob this surface must
-agree on with both ends, and it was got wrong once: an implementation brief said
-hex, which would have produced a re-encoding step nobody asked for.
+**The sealed blob arrives base64-encoded and travels onward base64-encoded.**
+The sealed-payload format specifies `cks` as base64, so accepting any other
+encoding would put a conversion at this boundary: a place to corrupt bytes, with
+nothing gained, on a value this surface is otherwise forbidden to interpret. It
+is the one property of the opaque blob that this surface must agree on with both
+ends.
 
-**The size cap below is measured on the DECODED bytes**, not on the encoded
-string, since base64 inflates by a third and a cap applied to the encoded form is
+**The size cap below is measured on the decoded bytes**, not on the encoded
+string. Base64 inflates by a third, so a cap applied to the encoded form would be
 silently 25% stricter than the one specified.
 
-**The cap must cover the WHOLE emitted payload, not only the sealed blob — and
-now does.** Apple's documented limit is **4096 bytes over the entire uncompressed
-JSON body** of an alert notification: `aps`, custom top-level keys, key names and
-JSON syntax all count, so the sealed blob's own cap cannot bound it. (VoIP pushes
-are allowed 5120; this surface sends alert and background pushes, not VoIP.)
+**The cap must also cover the whole emitted payload, not only the sealed blob,
+and it does.** Apple's documented limit is 4096 bytes over the entire
+uncompressed JSON body of an alert notification. `aps`, custom top-level keys,
+key names and JSON syntax all count, so the sealed blob's own cap cannot bound
+it. VoIP pushes are allowed 5120 bytes; this surface sends alert and background
+pushes, not VoIP.
 
-A maximum-size v2 blob base64s to 2808 bytes, which leaves about 1280 of the
-4096 bytes for the rest of the JSON. The fixed alert title and body use a small,
-constant part of that, and producers cannot add text to it. The whole-body check remains defence in depth for future payload
-versions and envelope changes.
+A maximum-size v2 blob base64-encodes to 2808 bytes, which leaves about 1280 of
+the 4096 bytes for the rest of the JSON. The fixed alert title and body use a
+small, constant part of that, and producers cannot add text to it. The
+whole-body check remains defence in depth for future payload versions and
+envelope changes.
 
-**Two properties of the check are load-bearing:**
-1. **The payload is serialized ONCE, then both measured and sent.** A size
+Two properties of the whole-body check matter:
+
+1. **The payload is serialized once, then both measured and sent.** A size
    computed from a reconstruction can disagree with what actually travels, and
-   the disagreement is invisible until the platform refuses a request this
+   the disagreement stays invisible until the platform refuses a request this
    surface passed.
-2. **Measured in UTF-8 bytes, not string length.** JavaScript string length
-   counts UTF-16 code units and undercounts every non-ASCII character — the
-   permissive direction, which produces a notification that silently never
-   arrives.
+2. **The size is measured in UTF-8 bytes, not string length.** JavaScript string
+   length counts UTF-16 code units and undercounts every non-ASCII character.
+   That error is in the permissive direction, and it produces a notification
+   that silently never arrives.
 
 **The platform's own refusal is classified as well** (413 `PayloadTooLarge` →
 `too_large`), as defence in depth rather than as the primary bound. Reaching it
-means the local cap disagreed with the platform, which is not hypothetical: the
-sealed-blob cap was wrong by 15 bytes once, permissively. That refusal quotes no
-cap, because ours is the number that just proved wrong.
+means the local cap disagreed with the platform. That is not hypothetical: the
+sealed-blob cap was once wrong by 15 bytes, in the permissive direction. That
+refusal quotes no cap, because the local number is the one that just proved
+wrong.
 
-The normative cap is **2048 bytes of plaintext, measured before sealing**, and it
-is specified in the payload document rather than here.
+The normative cap is **2048 bytes of plaintext, measured before sealing**. The
+sealed-payload format defines it, not this document.
 
 **This surface cannot enforce the normative cap.** It sees only sealed bytes, so
-its cap is necessarily a *derived* number.
+its cap is necessarily a derived number.
 
-**Retired version `0x01`: the former derived cap was 2097 bytes.** Overhead is **49 bytes**,
-MEASURED against the shipped sealer at three plaintext sizes (1 → 50, 100 → 149,
-2048 → 2097) rather than computed from the primitives on paper. It is constant
-across sizes because the mode is unauthenticated-sender HPKE with a fixed-length
-encapsulated key: 1 version byte + 32 encapsulated key + 16 AEAD tag = 49, with
-the version byte carried as associated data rather than as additional ciphertext.
+**Version `0x01` is retired; its derived cap was 2097 bytes.** Its overhead is 49
+bytes, measured against the sealer at three plaintext sizes (1 → 50, 100 → 149,
+2048 → 2097) rather than computed from the primitives on paper. The overhead is
+constant across sizes because the mode is unauthenticated-sender HPKE with a
+fixed-length encapsulated key: 1 version byte + 32 bytes of encapsulated key +
+16 bytes of AEAD tag = 49, with the version byte carried as associated data
+rather than as extra ciphertext.
 
-**Version `0x02`: the derived cap is 2105 bytes.** The frame is 1 version byte
+**Version `0x02` has a derived cap of 2105 bytes.** The frame is 1 version byte
 (`0x02`), then an 8-byte sender key id, then the encapsulated key and
-ciphertext. The plaintext cap is unchanged at 2048 bytes; the key id is the only
+ciphertext. The plaintext cap is unchanged at 2048 bytes. The key id is the only
 addition to the frame, so the overhead is 49 + 8 = 57 bytes and the cap is
-2048 + 57 = 2105. A v2 frame shorter than 10 bytes cannot hold the version
-byte, the key id and any encapsulated key, and is refused as too short. How v2 is
-sealed is specified with the sealer in core, not here; this surface checks only
-the layout above and forwards the frame unchanged. A maximum-size v2 frame
-base64s to 2808 bytes.
+2048 + 57 = 2105. A v2 frame shorter than 10 bytes cannot hold the version byte,
+the key id and any encapsulated key, and is refused as too short. How v2 is
+sealed is specified with the sealer, not here; this surface checks only the
+layout above and forwards the frame unchanged. A maximum-size v2 frame
+base64-encodes to 2808 bytes.
 
-**Version `0x01` is refused by `callosum.push_submit` as an unknown version.**
-The local refusal is `fed_bad_request` with message
-`params.sealed_payload_base64 has unknown version`, before any network I/O,
-including at the former 2097-byte cap. The current iOS beta client already
-refuses v1; the rendezvous cutover follows the local refusal.
+**`callosum.push_submit` refuses version `0x01` as an unknown version.** The
+local refusal is `fed_bad_request` with the message
+`params.sealed_payload_base64 has unknown version`. It is returned before any
+network I/O, including for a frame at the former 2097-byte cap. The iOS client
+no longer opens v1 frames, and the hosted surface's own refusal of v1 follows
+the local one.
 
-An earlier revision of this section said 2112 and 64 bytes of overhead. That was
-an estimate written before the format froze, and it was wrong in the permissive
-direction — it would have accepted 15 bytes of plaintext past the normative cap,
-which is exactly the direction that produces a message the platform drops rather
-than one this surface refuses. **The number is only correct because it was
-measured; recompute it the same way at every version bump rather than deriving
-it from a primitive table.**
+**A derived cap is correct only when it is measured.** Recompute it by
+measurement at every version change rather than deriving it from a table of
+primitives; an estimate made on paper was once wrong in the permissive direction
+(see the revision history).
 
-**Therefore this surface's cap MUST be a function of the payload version byte,
-not a frozen constant.** A derived constant ages: if the payload format changes
-its overhead, a frozen number is silently wrong in one direction (refusing valid
+**This surface's cap MUST therefore be a function of the payload version byte,
+not a fixed constant.** A derived constant ages: if the payload format changes
+its overhead, a fixed number is silently wrong in one direction (refusing valid
 messages) or the other (accepting messages the platform will drop). The version
 byte is the only input available here that can carry that change.
 
-Over-size is **rejected, never truncated**, naming the limit and the observed
-size. Truncation is not a degraded delivery: the authentication tag covers the
-whole ciphertext, so a truncated blob fails to open entirely and renders as the
-generic pre-decrypt placeholder — indistinguishable on a lock screen from a phone
-that has not been unlocked since boot.
+Oversize is **rejected, never truncated**, and the refusal names the limit and
+the observed size. Truncation is not a degraded delivery: the authentication tag
+covers the whole ciphertext, so a truncated blob fails to open entirely and
+renders as the generic pre-decrypt placeholder. On a lock screen that looks the
+same as a phone that has not been unlocked since boot.
 
-### 4.1a Submit MUST distinguish its refusals, and MUST NOT report success for
-work it knows cannot happen
+### 4.1a Distinct refusals, and no success for work that cannot happen
 
-Every condition this surface can OBSERVE is a distinct, named refusal. The list
-is closed and each entry names what the caller may do about it:
+Submit MUST distinguish its refusals, and MUST NOT report success for work it
+knows cannot happen. Every condition this surface can observe is a distinct,
+named refusal, and each entry names what the caller may do about it:
 
 | condition | refusal | caller's repair |
 | --- | --- | --- |
-| no route for the device | `no_route` | none at this surface — the device must re-register (§3.3) |
+| no route for the device | `no_route` | none at this surface; the device must re-register (§3.3) |
 | sealed bytes over the derived cap | `too_large`, naming the cap and the observed size | compose a smaller payload |
-| unknown version byte | `unknown_version`, naming the observed value | none — this surface has no measured cap for it |
-| caller not authorised for this device | `not_permitted` — **not reachable on the submit path; see below** | none |
-| delivery FENCED because registration proved a key mismatch, or UNPROVEN because re-enrollment cleared stale evidence | `key_mismatch` | re-enroll when FENCED (§3.1a); re-register after re-enrollment when UNPROVEN |
+| unknown version byte | `unknown_version`, naming the observed value | none; this surface has no measured cap for it |
+| caller not authorised for this device | `not_permitted`; **not reachable on the submit path, see below** | none |
+| delivery fenced because registration proved a key mismatch, or unproven because re-enrollment cleared stale evidence | `key_mismatch` | re-enroll when fenced (§3.1a); re-register after re-enrollment when unproven |
 | submission rate limit reached | `rate_limited`, retryable | retry later |
-
-**FENCED and UNPROVEN deliberately share `key_mismatch`.** Both mean that the
-route has no evidence authorising delivery; the device's local enrollment and
-registration state already identifies whether it must re-enroll or re-register,
-so separate wire codes would add no actionable information.
-
-**Both buckets are debited or neither is.** The source bucket is consumed before
-the target bucket can refuse, so a target-denied attempt would otherwise still
-cost the caller one of its own tokens. Since this refusal is RETRYABLE, a client
-following the documented repair would spend budget on every retry for a delivery
-that never happened, and could lock itself out of targets with plenty of
-headroom — penalising a client for obeying the contract. The partial debit is
-rolled back with the admission transaction.
-
-**A storage failure during admission must NOT be reported as a rate limit.** The
-rollback is implemented by throwing out of the transaction, so the handler has to
-tell its own denial sentinel apart from a real fault. Reporting a fault as
-`rate_limited` sends a well-behaved client into a retry loop against a broken
-surface, which is the same failure shape one level up: a refusal whose documented
-repair cannot work.
-| the platform reports the token inactive for this topic, AND the route has not been re-registered since | `no_route`, AFTER deleting the route in the same commit | the device must re-register |
-| the platform rejects the token WITHOUT proving it dead | `token_rejected`, NOT retryable and NOT deleting | none automatic — see below |
-| the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is NOT deleted |
-| any other platform rejection, including auth and provider-token failures, payload-too-large, and unrecognised statuses | `upstream_rejected`, naming the observed status, NOT retryable and NOT deleting | operator investigation |
+| the platform reports the token inactive for this topic, and the route has not been re-registered since | `no_route`, after deleting the route in the same commit | the device must re-register |
+| the platform rejects the token without proving it dead | `token_rejected`, not retryable and not deleting | none automatic; see below |
+| the platform failed transiently or was unreachable | `upstream_unavailable`, retryable | retry with backoff; the route is not deleted |
+| any other platform rejection, including auth and provider-token failures, payload-too-large and unrecognised statuses | `upstream_rejected`, naming the observed status, not retryable and not deleting | operator investigation |
 | the platform call timed out or the outcome is unknown | `upstream_indeterminate`, retryable | retry; the submission may or may not have been delivered |
 | this surface failed internally | `internal`, retryable, leaking nothing | retry |
 
-**`not_permitted` is unreachable on the submit path, and that is correct
-behaviour with wrong documentation.** A caller naming a device outside its
-account gets `no_route`, because §5.1's scoped lookup cannot see that device at
-all — there is no state in which the surface knows the target exists and refuses
-it. Returning `no_route` is also the better answer: distinguishing "not your
-device" from "no route" would confirm the existence of a device in another
-account to a caller who cannot otherwise learn it. The refusal stays in this
-table because the registration path can still produce it.
+**Fenced and unproven routes deliberately share `key_mismatch`.** Both mean the
+route has no evidence authorising delivery. The device's own enrollment and
+registration state already tells it whether to re-enroll or re-register, so
+separate wire codes would add no actionable information.
 
-**The catch-all row is the load-bearing one and it is deliberately the DEFAULT.**
-An earlier revision called this table closed. It is not closeable: the platform's
-refusal set is the vendor's to change, and any response this surface has not
-enumerated must land somewhere. **The only safe default is refuse-without-
-deleting** — deletion requires positive evidence of death, and an unrecognised
-status is not evidence of anything. A table that silently treats unknowns as
-deletable unsubscribes healthy devices the first time the vendor adds a status
-code.
+**`not_permitted` is unreachable on the submit path, and that is correct.** A
+caller naming a device outside its account gets `no_route`, because the scoped
+lookup in §5.1 cannot see that device at all: there is no state in which the
+surface knows the target exists and refuses it. `no_route` is also the better
+answer. Distinguishing "not your device" from "no route" would confirm the
+existence of a device in another account to a caller who cannot otherwise learn
+it. The refusal stays in the table because the registration path can still
+produce it.
 
-**`upstream_indeterminate` is not a variant of failure.** A timed-out submission
-may have been delivered. Reporting it as failure invites a retry that duplicates
-a notification; reporting it as success claims a delivery nobody observed. It is
-its own outcome and callers must treat a retry as possibly-duplicate.
+**The catch-all row is the most important one, and it is deliberately the
+default.** The table cannot be closed: the platform's refusal set is the
+vendor's to change, and any response this surface has not listed must land
+somewhere. **The only safe default is to refuse without deleting.** Deletion
+requires positive evidence of death, and an unrecognised status is not evidence
+of anything. A table that treats unknown statuses as deletable unsubscribes
+healthy devices the first time the vendor adds a status code.
 
-#### The platform's rejections are THREE classes, not two, and the third is the dangerous one
+**Both rate-limit buckets are debited, or neither is.** The source bucket is
+consumed before the target bucket can refuse, so a target-denied attempt would
+otherwise still cost the caller one of its own tokens. Because this refusal is
+retryable, a client following the documented repair would spend budget on every
+retry for a delivery that never happened, and could lock itself out of targets
+with plenty of headroom. That penalises a client for obeying the contract. The
+partial debit is rolled back with the admission transaction.
 
-An earlier revision of this table had only permanent-delete and transient-retry.
-That is wrong, and wrong in the direction that unsubscribes healthy devices.
-Checked against the vendor's own documentation rather than inferred:
+**A storage failure during admission MUST NOT be reported as a rate limit.** The
+rollback works by throwing out of the transaction, so the handler has to tell
+its own denial sentinel apart from a real fault. Reporting a fault as
+`rate_limited` sends a well-behaved client into a retry loop against a broken
+surface: a refusal whose documented repair cannot work.
 
-1. **DELETE.** Only `410 Unregistered`, and only subject to the timestamp rule
-   below. The documented meaning is "inactive for the specified topic" — not
-   that the device is gone.
-2. **RETRY.** `429` with a delay, and `5xx` after roughly fifteen minutes with
+**`upstream_indeterminate` is not a kind of failure.** A timed-out submission may
+have been delivered. Reporting it as failure invites a retry that duplicates a
+notification; reporting it as success claims a delivery nobody observed. It is
+its own outcome, and callers must treat a retry as possibly duplicate.
+
+#### Three classes of platform rejection
+
+The platform's rejections fall into three classes, not two. Treating them as two
+is wrong in the direction that unsubscribes healthy devices. The classes below
+are checked against the vendor's own documentation rather than inferred:
+
+1. **Delete.** Only `410 Unregistered`, and only subject to the timestamp rule
+   below. The documented meaning is "inactive for the specified topic", not that
+   the device is gone.
+2. **Retry.** `429` with a delay, and `5xx` after roughly fifteen minutes with
    backoff. The route is untouched.
-3. **NEITHER — and this class had no row.** `400 BadDeviceToken` and
-   `400 DeviceTokenNotForTopic` are explicitly not-retryable, and the vendor
-   does NOT say they prove the token is dead. `BadDeviceToken` is what a
-   perfectly healthy token returns **when it is sent to the wrong environment**,
-   and it is also what a malformed or stale token returns — the response cannot
-   distinguish them.
+3. **Neither.** `400 BadDeviceToken` and `400 DeviceTokenNotForTopic` are
+   explicitly not retryable, and the vendor does not say they prove the token is
+   dead. `BadDeviceToken` is what a perfectly healthy token returns when it is
+   sent to the wrong environment, and it is also what a malformed or stale token
+   returns. The response cannot tell them apart.
 
-**Classifying class 3 as DELETE produces a self-sustaining outage that reads as
-churn:** on an environment mismatch every route is deleted, each device
+**Classifying class 3 as delete produces a self-sustaining outage that looks like
+churn.** On an environment mismatch every route is deleted, each device
 re-registers with the identical token, the next submission fails identically,
-and the routes are deleted again. Nothing errors, the loop looks like devices
-flapping, and the actual cause is one configuration value. This is the
-environment hazard from §8.1 arriving through a different door.
+and the routes are deleted again. Nothing reports an error, the loop looks like
+devices flapping, and the actual cause is one configuration value. This is the
+environment hazard from §8 item 1, arriving through a different door.
 
-So class 3 is refused, recorded, and **left alone**. Deletion requires positive
+So class 3 is refused, recorded and **left alone**. Deletion requires positive
 evidence of death; "not retryable" is not that evidence.
 
-#### The 410 timestamp rule, which is a race this design would otherwise lose
+#### The 410 timestamp rule
 
 A `410` carries a timestamp: when the platform confirmed the token was no longer
 valid. **The route MUST NOT be deleted if it was re-registered after that
 moment.** The device may have obtained a fresh token and registered it while the
-submission was in flight; deleting on a stale `410` throws away a route that is
-currently correct, and the device will not re-register again until it next runs.
+submission was in flight. Deleting on a stale `410` throws away a route that is
+currently correct, and the device does not re-register again until it next runs.
 
 **This imposes a schema requirement**: the route table MUST carry the wall-clock
 time of its last registration, and the comparison happens in the same
-transaction as the delete. Equality, an unparsable timestamp, and a missing
+transaction as the delete. Equality, an unparsable timestamp and a missing
 timestamp MUST be treated as "do not delete".
 
-**The timestamp is NOT sufficient on its own, and a timestamp-only rule loses the
-race it was written to win.** Two clocks are involved — the platform's and ours —
-and nothing bounds their relationship, so "detect clock skew and decline" is not
-implementable as an instruction. Worse, a delayed death notice for an OLD token
-can carry a timestamp later than the registration that REPLACED it, and a
+**The timestamp alone is not sufficient, and a timestamp-only rule loses the race
+it was written to win.** Two clocks are involved, the platform's and ours, and
+nothing bounds their relationship, so "detect clock skew and decline" cannot be
+implemented as an instruction. Worse, a delayed death notice for an old token can
+carry a timestamp later than the registration that replaced it, and a
 timestamp-only predicate then deletes the replacement.
 
-**So the delete predicate MUST compare route IDENTITY, not only time.** The
-submission carries the exact route it used; the delete applies only if the stored
-row is still that same route — same environment AND same platform token — with
-the timestamp comparison as a second condition rather than the only one. Identity
-is a local, single-clock fact; time is a cross-clock guess. **Where a local
-comparison and a cross-clock comparison can answer the same question, the local
-one is the predicate and the clock is at most a tiebreak.**
+**So the delete predicate MUST compare route identity, not only time.** The
+submission carries the exact route it used. The delete applies only if the
+stored row is still that same route, with the same environment and the same
+platform token, and the timestamp comparison is a second condition rather than
+the only one. Identity is a local, single-clock fact; time is a cross-clock
+guess. **Where a local comparison and a cross-clock comparison can answer the
+same question, the local one is the predicate and the clock is at most a
+tiebreak.**
 
-With identity in the predicate, the conservative direction genuinely costs one
-undeliverable notification, and the other direction still costs a silent
+With identity in the predicate, the conservative direction costs at most one
+undeliverable notification, while the other direction still costs a silent
 unsubscribe.
 
 **A do-not-delete outcome MUST still return a named refusal** rather than
 success. The submission did not deliver, and reporting it as delivered is the
-silent-success shape this document exists to prevent.
+silent success this document exists to prevent.
 
 **Known residual, stated rather than closed:** a route whose token is genuinely
-dead can persist when the device re-registers the SAME token (an idempotent
-re-registration does not advance the timestamp, by §3.1's rule) or when
-re-enrollment clears the disabled flag without a registration. Nothing then
-reclaims it until a route-changing registration arrives. That is a leak of one
-stale row per departed device, not a delivery defect — submissions against it
-refuse — and closing it needs a reclamation path that does not exist yet.
+dead can persist when the device re-registers the same token (an idempotent
+re-registration does not advance the timestamp, by §3.1) or when re-enrollment
+clears the disabled flag without a registration. Nothing then reclaims it until a
+route-changing registration arrives. That leaks one stale row per departed
+device; it is not a delivery defect, because submissions against it are refused.
+Closing it needs a reclamation path that does not exist yet.
 
 **Route identity therefore includes the environment**, because a token is only
 meaningful against the environment that issued it. A route keyed on the token
@@ -703,53 +654,51 @@ alone cannot represent the case that produces `BadDeviceToken`.
 
 **Registration MUST refuse an environment no gateway recognises** (`400
 bad_environment`), rather than storing whatever string it is given. An
-unrecognised value — `prod` for `production`, or a capitalised spelling — would
-otherwise register successfully and then fail EVERY submission at the gateway
-lookup with `internal`, which is retryable: the client retries forever against a
-route that can never work, spending rate-limit tokens on each attempt, having
-been told at registration that everything was fine. Registration is the only
-point where the caller can still act on it.
+unrecognised value, such as `prod` for `production` or a capitalised spelling,
+would otherwise register successfully and then fail every submission at the
+gateway lookup with `internal`, which is retryable. The client would retry
+forever against a route that can never work, spending rate-limit tokens on each
+attempt, after being told at registration that everything was fine. Registration
+is the only point where the caller can still act on it.
 
-This is the third instance of one shape on this surface, and it is worth naming
-because it will recur: **a refusal whose documented repair cannot possibly
-succeed.** The other two were a retryable rate limit charged for a delivery that
-never happened, and a storage fault reported as a rate limit. Whenever a refusal
-is marked retryable, ask what the client does next and whether that can ever
-work.
+Three refusals on this surface share one shape worth naming, because it will
+recur: **a refusal whose documented repair cannot succeed.** The other two are a
+retryable rate limit charged for a delivery that never happened, and a storage
+fault reported as a rate limit. Whenever a refusal is marked retryable, ask what
+the client does next and whether that can ever work.
 
-**There is deliberately no `route_dead`.** An earlier revision had one, and it
-contradicted §3.2: death is immediate and unilateral, so a dead route is DELETED
-rather than retained in a dead state. A surviving-but-dead route is a state this
-model does not have, and naming a refusal for it would have invited an
-implementer to create it.
+**There is deliberately no `route_dead` refusal.** It would contradict §3.2:
+death is immediate and unilateral, so a dead route is deleted rather than kept in
+a dead state. A surviving but dead route is a state this model does not have,
+and naming a refusal for it would invite an implementer to create it.
 
-**`key_mismatch` at submit reads PERSISTED state, not a comparison.** Submit has
-no device to compare against — that is §3.1a's whole argument for putting the
-comparison at registration. So the flag must be written durably when registration
-detects the mismatch, and submit merely reads it. A submit-time refusal with no
-persisted state behind it is unreachable, which is worse than absent: it reads as
-coverage.
+**`key_mismatch` at submit reads persisted state, not a comparison.** Submit has
+no device to compare against, which is the whole of §3.1a's argument for putting
+the comparison at registration. So registration writes the flag durably when it
+detects the mismatch, and submit only reads it. A submit-time refusal with no
+persisted state behind it is unreachable, which is worse than absent because it
+looks like coverage.
 
 **The two platform outcomes must not collapse into one.** A token the platform
 calls invalid is permanent and deletes the route; an unreachable platform is
-transient and MUST NOT. Treating them alike in either direction is a real defect:
-deleting on a transient failure silently unsubscribes a healthy device, and
-retrying a permanent rejection burns quota forever against a token that will
-never work.
+transient and MUST NOT delete it. Treating them alike in either direction is a
+real defect: deleting on a transient failure silently unsubscribes a healthy
+device, and retrying a permanent rejection burns quota forever against a token
+that will never work.
 
 **A submission that returns success when no route exists is the defect this
-section exists to prevent**, and it is the worst shape available here: the
+section exists to prevent**, and it is the worst shape available here. The
 caller believes a notification is in flight, the device receives nothing, and
-nothing anywhere records a failure. It also MASKS BROKEN REVOCATION — if route
-deletion ever stopped working, a success-shaped no-route submit is exactly what
-would hide it.
+nothing anywhere records a failure. It would also hide broken revocation: if
+route deletion ever stopped working, a success-shaped submit without a route is
+exactly what would conceal it.
 
-**The boundary is what this surface can KNOW.** Delivery is best-effort past this
+**The boundary is what this surface can know.** Delivery is best-effort past this
 point: the platform may drop a silent wake, the device may fail to decrypt, the
-user may never look. Those are non-promises and belong in §4.5 — they must NOT be
-laundered into an API success that means "accepted" when the caller will read it
-as "delivered". **A surface that cannot distinguish its own refusals from the
-platform's drops has no observable behaviour at all.**
+user may never look. Those are non-promises and belong in §4.5. They MUST NOT be
+reported as an API success that means "accepted" when the caller will read it as
+"delivered". A surface that cannot distinguish its own refusals from the
+platform's drops has no observable behaviour at all.
 
 ### 4.2 Ordering
 
@@ -757,31 +706,32 @@ Submissions carry a monotonic per-question sequence, so a retraction cannot be
 overtaken by the notification it retracts.
 
 **The sequence MUST be read from durable state, not from a counter in memory.** A
-counter re-derived at start reintroduces the inversion under a different name and
-passes every test in which nothing restarts.
+counter re-derived at start reintroduces the inversion under a different name
+and passes every test in which nothing restarts.
 
 ### 4.3 Collapse key
 
 A submission carries a collapse key so a retraction can clear a notification
 already delivered to the device.
 
-**The key is per-*asking*, not per-*question*.** Deriving it from the question's
+**The key is per asking, not per question.** Deriving it from the question's
 identity is the obvious implementation and is wrong in both directions:
 
 - reused across askings, a stale retraction kills the notification for a
-  *re-asked* live question;
+  question that was asked again and is live;
 - absent, a retraction cannot clear what is already on the screen. Withdrawal is
   a common outcome rather than an edge case, so this is the ordinary path.
 
-Both failures are silent, and the second is nastier: every component behaves
-correctly, the retraction that does the killing is itself correct, and the result
-is a notification that never appears.
+Both failures are silent. The stale retraction is the worse one: every
+component behaves correctly, the retraction that does the damage is itself
+correct, and the result is a notification that never appears.
 
 ### 4.3a Implemented submit request and APNs payload
 
 `POST /v1/push/submit` requires a device bearer token and exactly these JSON
-keys; unknown or missing keys are bad requests (HTTP 400). There is no legacy
-`title`/`body` compatibility path and producers never send notification text.
+keys; unknown or missing keys are bad requests (HTTP 400). There is no
+compatibility path for the earlier `title` and `body` fields, and producers never
+send notification text.
 
 | Key | Contract |
 | --- | --- |
@@ -792,8 +742,8 @@ keys; unknown or missing keys are bad requests (HTTP 400). There is no legacy
 | `collapse_id` | 1..64 bytes of printable ASCII (space through tilde), sent as `apns-collapse-id`; producers use the ask id allocated for this specific request for a decision. Asking the same question again allocates a new ask id, so stale retractions cannot replace the new notification (see §4.3). |
 | `interruption_level` | `active` or `time-sensitive`; required even for silent kinds, which only accept `active`. |
 
-The hosted worker builds all notification text. For alert kinds, the title is
-the fixed string `Alfonso`. The body is fixed:
+The hosted service builds all notification text. For alert kinds the title is
+the fixed string `Alfonso`, and the body is fixed per kind:
 
 | Kind | Body |
 | --- | --- |
@@ -804,345 +754,336 @@ the fixed string `Alfonso`. The body is fixed:
 | `notice_summary` | `You have new notices` |
 
 `notice` carries one user notice and `notice_summary` the hourly attention
-summary. Their real title and text travel only inside the sealed payload, for the
-phone to show after opening it; the fixed body above is what the phone's push service displays when
-the phone cannot open the payload. Both accept either interruption level.
+summary. Their real title and text travel only inside the sealed payload, for
+the phone to show after opening it. The fixed body above is what the phone's
+push service displays when the phone cannot open the payload. Both kinds accept
+either interruption level.
 
 Alert JSON is `{"aps":{"alert":{"title":"Alfonso","body":"<fixed body>"},...}}`.
 It uses `apns-push-type: alert` and priority 10. Retractions and resolutions use
 `{"aps":{"content-available":1},"cks":"<sealed blob>"}`, with no alert or
 mutable-content, `apns-push-type: background`, and priority 5 as APNs requires.
-Both classes carry the collapse header. The worker measures the exact serialized
-JSON against APNs's 4096-byte cap before sending it.
+Both classes carry the collapse header. The service measures the exact
+serialized JSON against APNs's 4096-byte cap before sending it.
 
-Alert budgets are `push-src:<sender>` and `push-dst:<target>`, each 120/hour.
-Silent budgets are separate `push-src-silent:<sender>` and
-`push-dst-silent:<target>` buckets, each 120/hour, so neither class can starve the
-other. For the selected alert or silent class, its source and destination
-buckets are debited together or neither is.
-Typed refusals retain the HTTP-200 `{ok:false,error,retryable,...}` envelope;
-success is `{ok:true}`, and APNs 410 remains `no_route`.
+Alert budgets are `push-src:<sender>` and `push-dst:<target>`, each 120 per
+hour. Silent budgets are the separate `push-src-silent:<sender>` and
+`push-dst-silent:<target>` buckets, each 120 per hour, so neither class can
+starve the other. For the selected alert or silent class, its source and
+destination buckets are debited together or not at all. Typed refusals use the
+HTTP 200 `{ok:false,error,retryable,...}` envelope; success is `{ok:true}`, and
+APNs 410 remains `no_route`.
 
 ### 4.4 Alerting is required through kind
 
 Every submission explicitly selects an alert or silent kind; there is no default.
 Retractions and resolutions are silent, and requesting `time-sensitive` for
 either is a bad request. The retract wake must be attempted on every retraction,
-not only when the sender guesses the app is backgrounded.
+not only when the sender guesses the app is in the background.
 
 ### 4.5 What this surface promises
 
 **A delivery attempt, not a withdrawal.** Silent wakes are best-effort on iOS and
-may be dropped under low power, so a retraction cannot be guaranteed by push at
-all.
+may be dropped under low power, so push cannot guarantee a retraction at all.
 
-The device's reconciliation on open is the guarantee; push is the fast path. This
-is stated because reading the retract endpoint as authoritative produces exactly
-the UI this feature exists to prevent — a notification for a question that is
-already dead.
+The device's reconciliation on open is the guarantee; push is the fast path.
+Reading the retract endpoint as authoritative produces exactly the interface this
+feature exists to prevent: a notification for a question that is already dead.
 
 ## 5. Gating
 
 **Route existence is the grant.** Registering a route requires the calling
-device's grant; revoking the grant deletes the route in the transaction that
+device's grant, and revoking the grant deletes the route in the transaction that
 already runs (§3.2).
 
-A second permission check at submit time is deliberately *not* specified.
-Permission-to-call and permission-to-receive look identical today and diverge at
-exactly the moment that matters — a grant revoked while a route survives. One
-fact that cannot disagree with itself beats two facts that must be kept in sync.
+A second permission check at submit time is deliberately not specified.
+Permission to call and permission to receive look identical today, and they
+diverge at exactly the moment that matters: a grant revoked while a route
+survives. One fact that cannot disagree with itself is better than two facts
+that must be kept in sync.
 
-**That argument holds ONLY under conditions this section must state, because it
-is a claim about a transaction rather than about a policy.** If any of these
-fail, the design has not eliminated the synchronisation bug — it has renamed it:
+**That argument holds only under the conditions below**, because it is a claim
+about a transaction rather than about a policy. If any of them fails, the design
+has not removed the synchronisation bug; it has renamed it:
 
-1. **Route deletion and grant revocation are ONE durable commit.** Not a delete
-   plus a best-effort call, not a delete plus a sweep, not a background reaper.
-   A reaper reintroduces exactly the window this rule claims to close, and it
-   does so invisibly because the reaper's own logs look healthy.
+1. **Route deletion and grant revocation are one durable commit.** Not a delete
+   plus a best-effort call, not a delete plus a sweep, and not a background
+   reaper. A reaper reintroduces exactly the window this rule claims to close,
+   and it does so invisibly, because the reaper's own logs look healthy.
 2. **Nothing else writes the route table.** A second writer can recreate a route
-   after revocation, at which point route existence is no longer evidence of
-   anything.
-3. **Registration stays grant-gated.** Route existence is only equivalent to a
-   grant if a route cannot be created without one.
-4. **Grant validation and route creation SERIALIZE with revocation.** This is
-   the condition the other three do not imply, and without it the argument
-   fails on its own terms: a registration that validated a live grant, then lost
-   the race to a revocation, will CREATE A ROUTE AFTER the revocation committed.
-   Route existence then means "a grant was live a moment ago", which is not what
-   this section claims it means.
+   after revocation, and route existence is then no longer evidence of anything.
+3. **Registration stays grant-gated.** Route existence is equivalent to a grant
+   only if a route cannot be created without one.
+4. **Grant validation and route creation serialize with revocation.** The other
+   three conditions do not imply this one, and without it the argument fails on
+   its own terms. A registration that validated a live grant and then lost the
+   race to a revocation would create a route after the revocation committed.
+   Route existence would then mean "a grant was live a moment ago", which is not
+   what this section claims.
 
-   The device need not be malicious or even aware — it is simply a device that
-   had not yet learned it was revoked, which is the normal case, since §1 states
-   that a revoked device learning of its revocation is a courtesy rather than a
-   control. **So the racing registration is the EXPECTED behaviour of a
-   well-behaved client, not an edge case.**
+   The device need not be malicious or even aware. It is simply a device that
+   has not yet learned it was revoked, which is the normal case: §1 states that
+   a revoked device learning of its revocation is a courtesy, not a control.
+   **The racing registration is the expected behaviour of a well-behaved client,
+   not an edge case.**
 
-   Conditions 1-3 are necessary and are not sufficient. This one closes the
+   Conditions 1 to 3 are necessary but not sufficient. This one closes the
    window; the first three only ensure there is a single window to close.
 
-**What this rule does NOT cover, stated because the wording invites the wrong
-reading:** it removes the RECEIVE-side check only. It does not authorise an
-unauthenticated or wrongly-scoped SENDER. A caller must still be authorised for
-the account and device it is submitting for (`not_permitted`, §4.1a) — "route
-existence is the grant" is about the recipient's permission to receive, never
-about the sender's permission to send. Reading it as both would let any
-authenticated daemon notify any device with a route.
+**What this rule does not cover:** it removes the receive-side check only. It
+does not authorise an unauthenticated or wrongly scoped sender. A caller must
+still be authorised for the account and device it submits for (`not_permitted`,
+§4.1a). "Route existence is the grant" is about the recipient's permission to
+receive, never about the sender's permission to send. Reading it as both would
+let any authenticated daemon notify any device with a route.
 
-### 5.1 Who may call submit, and why it is not "any authenticated device"
+### 5.1 Who may call submit
 
 The sender presents **its own device token**, the same credential every other
-authenticated route on this worker takes. There is no separate submit
-credential: a second credential is a second thing to rotate, revoke, and get
+authenticated route on this service takes. There is no separate submit
+credential. A second credential is a second thing to rotate, revoke and get
 wrong, and the device token already carries the account binding this check
 needs.
 
-**The rule: a caller may submit only to devices in ITS OWN ACCOUNT.** The
+**The rule: a caller may submit only to devices in its own account.** The
 account is read from the verified token, never from the request body. Anything
 else is `not_permitted`.
 
-**Account scope is the whole boundary, and that is a deliberate choice rather
-than an omission.** Within one account, any device may notify any other. Adding
-a second receive-side grant would reintroduce exactly the synchronisation bug §5
-refuses, so the conclusion stands.
+**Account scope is the whole boundary, by choice.** Within one account any device
+may notify any other. A second receive-side grant would reintroduce exactly the
+synchronisation bug that §5 refuses, so the conclusion stands.
 
-**The argument that reached it does not, and the correction matters more than
-the conclusion.** I justified it by saying a device that can execute a tool on
-your laptop is not meaningfully restrained by being unable to make it buzz.
-That dominates along the DEVICE-TO-DEVICE axis and says nothing about the
-DEVICE-TO-HUMAN one, which tool execution does not reach at all: a notification
-reaches a person, not a machine.
+The reasoning behind it needs care. A device that can run a tool on your computer
+is not meaningfully restrained by being unable to make it buzz. That holds along
+the device-to-device axis and says nothing about the device-to-human axis, which
+tool execution does not reach at all: a notification reaches a person, not a
+machine.
 
-**A device can still put an alert in front of the phone's owner:** any device in
+**A device can still put an alert in front of the phone's owner.** Any device in
 an account can make a sibling's phone show an alert in the operating system's own
-voice, at a moment the reader has no context. The worker no longer names the
-sending device in that alert; the owner chose the fixed title `Alfonso` and no
-subtitle. A compromised device in the same account can therefore send a
-notification the phone owner cannot distinguish from one sent by their own computer.
-The alert text is limited to the fixed body for its kind, but the sealed payload
+voice, at a moment when the reader has no context. The alert does not name the
+sending device: its title is the fixed `Alfonso` and it has no subtitle. A
+compromised device in the same account can therefore send a notification that
+the phone's owner cannot tell apart from one sent by their own computer. The
+alert text is limited to the fixed body for its kind, but the sealed payload
 content is not.
 
-**Attribution is now operator-only.** Each platform submission has a persisted
-audit record naming the verified submitting device and target. Per-submitter and
-per-target hourly rate limits constrain the number of submissions. This answers
-"which device did this" after the fact for an operator; neither the audit record
-nor the limits identify the sender to the person holding the phone.
+**Attribution is available to operators only.** Each platform submission has a
+persisted audit record naming the verified submitting device and the target.
+Per-submitter and per-target hourly rate limits bound the number of submissions.
+This answers "which device did this" for an operator after the fact. Neither the
+audit record nor the limits identify the sender to the person holding the phone.
 
-The alert previously carried the enrolled device name because that title
-survives when the recipient cannot decrypt the sealed payload.
-
-**These three verified properties still hold, though none of them makes the
-sender visible in the alert:**
+These three properties hold, though none of them makes the sender visible in the
+alert:
 
 1. **The enrolled name is bound into the enrollment proof.** `EnrollPopContext`
-   carries `device_name` among its fields and the proof covers their canonical
+   carries `device_name` among its fields, and the proof covers their canonical
    serialization, so a device cannot enroll under a name it did not sign for.
 2. **A compromised device cannot change its enrolled name.** Renaming requires
-   re-enrollment, and both enrollment routes demand an ACCOUNT credential — a
-   device token reaches neither. The name is self-chosen at enrollment, so its
-   integrity is bounded by account-level credential access.
+   re-enrollment, and both enrollment routes demand an account credential, which
+   a device token reaches neither of. The name is chosen by the device at
+   enrollment, so its integrity is bounded by access to the account credential.
 3. **No caller-authored alert text reaches Apple.** The title is fixed and the
-   body comes from the worker's fixed kind table; a device-token holder cannot
-   forge alert text in request fields. The sealed payload remains caller-produced
-   content and is not constrained by those fixed strings.
+   body comes from the service's fixed kind table, so a holder of a device token
+   cannot forge alert text through request fields. The sealed payload remains
+   caller-produced content and is not constrained by those fixed strings.
 
 **What the boundary must stop is the cross-account case**, and it is not
-hypothetical: an account id is a caller-supplied string on this surface, the
-Durable Object materialises storage for ANY id it is handed, and a device key
-can exist in two accounts at once with neither able to see the other. So a
-submit that trusted a body-supplied account would let any enrolled device on the
-platform notify any other — phishing delivered through a channel the recipient
-has every reason to trust, since notifications from this surface are
-indistinguishable at the device from ones their own machines sent.
+hypothetical. An account id is a caller-supplied string on this surface, the
+service creates per-account storage for any id it is handed, and a device key
+can exist in two accounts at once with neither able to see the other. A submit
+that trusted an account named in the body would let any enrolled device on the
+platform notify any other. That is phishing delivered through a channel the
+recipient has every reason to trust, since notifications from this surface look
+the same on the device as ones their own machines sent.
 
-**Therefore the check is: verified token → account → route lookup scoped to that
-account.** The route lookup being account-scoped is what makes it structural: a
-caller cannot name a device outside its account, because the lookup cannot see
-one. **Do NOT implement this as a comparison between a token account and a body
-account** — that is a check someone can later "simplify" by trusting the body,
-whereas a scoped lookup has no body field to trust in the first place.
+**The check is therefore: verified token → account → route lookup scoped to that
+account.** Scoping the route lookup to the account is what makes the check
+structural: a caller cannot name a device outside its account, because the
+lookup cannot see one. **Do not implement this as a comparison between a token
+account and a body account.** Someone can later "simplify" such a check by
+trusting the body, whereas a scoped lookup has no body field to trust in the
+first place.
 
 #### The condition that makes a token-borne account id trustworthy
 
-Everything above reduces to one unstated assumption, and stating it is not
-pedantry: **the account id inside a verified device token was not chosen by its
-holder.** If enrollment let a caller name its own account, the scoped lookup
-would work perfectly and hand that caller another account's devices — the
-boundary would be structurally sound and completely bypassed.
+Everything above rests on one assumption: **the account id inside a verified
+device token was not chosen by its holder.** If enrollment let a caller name its
+own account, the scoped lookup would work perfectly and hand that caller another
+account's devices. The boundary would be structurally sound and completely
+bypassed.
 
-So this is a numbered condition, exactly as §5 numbers its four:
+So this is a numbered condition, like the four in §5:
 
-1. **Enrollment fixes `account_id` from a signed account credential**, never
-   from the enrolling client's request. Verified in this worker: the account JWT
-   is signature-checked against the account service's JWKS with the issuer and
-   audience pinned, and `account_id` is read from that signed payload.
+1. **Enrollment fixes `account_id` from a signed account credential**, never from
+   the enrolling client's request. The rendezvous service checks the account
+   JWT's signature against the account service's JWKS, with the issuer and
+   audience pinned, and reads `account_id` from that signed payload.
 2. **Enrolling into an existing account requires that account's authorisation**,
-   which is the same credential — a caller cannot mint one for an account it
-   does not control.
+   which is the same credential. A caller cannot mint one for an account it does
+   not control.
 
-**Condition 1's enforcement lives in another repository.** The account service
-issues those credentials; this surface only verifies them. That makes it a
-cross-repo invariant rather than a local one, and the kind that breaks silently
-when the other side changes — so it is written here as a dependency rather than
-assumed as a property.
+**Condition 1 is enforced by the account service**, which issues those
+credentials; this surface only verifies them. It is a dependency between
+services, the kind that breaks silently when the other side changes, so it is
+written here as a dependency rather than assumed as a property.
 
 ## 6. Content rules the sender and receiver must keep
 
-Both are unenforceable here (§2). They are recorded because the surface is where
-someone will look for them.
+This surface cannot enforce either rule (§2). They are recorded here because the
+surface is where someone will look for them.
 
 ### 6.1 Question-identifier-only
 
 **The payload may carry only values that are useless without a lookup the device
 performs itself.**
 
-Stated as a rule rather than a field list, because a rule answers "may I add this
-field?" and a list answers with silence.
+This is stated as a rule rather than a field list, because a rule answers "may I
+add this field?" and a list answers with silence.
 
-The reasoning inverts the usual intuition. Nothing stops an attacker crafting a
-notification; the defence is that tapping it loads the *real* question by
-identifier from the user's own machine, so a fabricated identifier dead-ends. But
-a *real* agent-session identifier resolves to a legitimate agent, and the
-fabricated question then renders under its name with every component behaving
-correctly. **A forged payload becomes more convincing the more true information
-it carries.**
+The reasoning inverts the usual intuition. Nothing stops an attacker from
+crafting a notification. The defence is that tapping it loads the real question
+by identifier from the user's own machine, so a fabricated identifier leads
+nowhere. But a real agent-session identifier resolves to a legitimate agent, and
+the fabricated question then renders under that agent's name with every
+component behaving correctly. **A forged payload becomes more convincing the more
+true information it carries.**
 
 Excluded: session identifiers, agent names, project names, workspace paths.
 
 ### 6.2 Version discriminant
 
-The payload carries its own format version, because this surface cannot carry one
-for it. If the format changes, submissions keep succeeding here and the failure
-surfaces on the device at decrypt time.
+The payload carries its own format version, because this surface cannot carry
+one for it. If the format changes, submissions keep succeeding here and the
+failure surfaces on the device at decrypt time.
 
 ## 7. Threat model for this surface
 
 | threat | mitigation | enforced by |
 | --- | --- | --- |
-| forged notification | question-identifier-only payload; tap resolves against the user's own machine | daemon + device (§6.1) |
-| payload read in transit or at rest in the cloud | sealed to the device; opaque here | payload spec |
+| forged notification | question-identifier-only payload; a tap resolves against the user's own machine | daemon and device (§6.1) |
+| payload read in transit or at rest in the cloud | sealed to the device; opaque here | sealed-payload format |
 | revoked device keeps receiving | route dies in the tombstone transaction | this surface (§3.2) |
 | retraction overtaken by its own notification | durable monotonic sequence | this surface (§4.2) |
-| stale notification survives its question | per-asking collapse key + device reconcile on open | both (§4.3, §4.5) |
+| stale notification survives its question | per-asking collapse key, and device reconciliation on open | both (§4.3, §4.5) |
 | oversized payload silently truncated | reject, naming limit and observed size | this surface (§4.1) |
-| forged banner content rendered by the OS | the seal is CONFIDENTIAL BUT NOT AUTHENTICATED at v1 — see §7.1 | device, by refusing to render (§7.1) |
+| forged banner content rendered by the OS | the seal is confidential but does not authenticate the sender at v1 (§7.1) | device, by refusing to render (§7.1) |
 
-### 7.0 Two implementation traps, recorded before anyone hits them again
+### 7.0 Two implementation traps
 
-**A RECIPIENT CONTEXT IS STATEFUL. Construct a fresh one per open attempt.**
-RFC 9180 defines an HPKE context as managing a nonce sequence so a nonce is
-never reused across plaintexts; each open ADVANCES that sequence. The same
-section states a sender context must not be used for decryption, or the reverse.
+**A recipient context is stateful. Construct a fresh one for each open
+attempt.** RFC 9180 defines an HPKE context as managing a nonce sequence so that
+a nonce is never reused across plaintexts, and each open advances that sequence.
+The same section states that a sender context must not be used for decryption,
+or the reverse.
 
-So a second open against a context that has already been used fails **even with
-the correct key**, and the failure is indistinguishable from a wrong key.
+A second open against a context that has already been used therefore fails even
+with the correct key, and the failure looks the same as a wrong key.
 
-This matters wherever a reader tries more than one key — during a recipient-key
-rotation window, for instance. **The natural optimisation is the one that breaks
-it**: build the context once, loop over candidate keys. Nobody reviewing that
-diff would flag it, and the symptom arrives months later as "rotation is
-broken", with diagnosis pointed at the key rather than at the context.
+This matters wherever a reader tries more than one key, for instance during a
+recipient-key rotation window. The natural optimisation is the one that breaks
+it: build the context once and loop over candidate keys. A reviewer would not
+flag that change, and the symptom arrives months later as "rotation is broken",
+with diagnosis pointed at the key rather than at the context. The RFC's
+definition of the context as stateful is the argument to cite against that
+optimisation.
 
-Cited rather than described as experience on purpose: "I was bitten by this"
-loses an argument to a reviewer proposing the obvious optimisation, and "the
-specification defines the context as stateful" does not.
-
-**AN ENVELOPE NAMES WHAT IT WAS SEALED BY, NEVER WHAT IT WAS SEALED TO.**
-The v2 key id is derived from the SENDER's public key. A reader rotating its own
-RECIPIENT key therefore gets no hint of which of its keys sealed a given
+**An envelope names what it was sealed by, never what it was sealed to.** The v2
+key id is derived from the sender's public key. A reader rotating its own
+recipient key therefore gets no hint of which of its keys sealed a given
 payload, and must try both for the duration of the window. A sender rotating its
 key has no such ambiguity, because the id names it.
 
-Every asymmetry between the two directions falls out of that one fact plus a
-second: only a party that must hold a key BEFORE a payload arrives can hold a
-stale one. A sender that reads the recipient's key at send time is current by
-construction and needs no invalidation path at all.
+Every asymmetry between the two directions follows from that fact plus one more:
+only a party that must hold a key before a payload arrives can hold a stale one.
+A sender that reads the recipient's key at send time is current by construction
+and needs no invalidation path at all.
 
-"Rotation must be symmetric" is the intuitive rule and it is wrong in both
-particulars — it was reached for, and corrected, three times during this
-design.
+"Rotation must be symmetric" is the intuitive rule, and it is wrong in both of
+these particulars.
 
-### 7.1 The seal authenticates nothing at v1, and what that costs
+### 7.1 The v1 seal does not authenticate the sender
 
-**Anyone holding a device's PUBLIC sealing key and a route to the phone's push service can mint a
-blob that opens cleanly on that device.** The seal is ephemeral-sender HPKE
-(`OpModeS::Base`), which gives confidentiality and integrity of the ciphertext
-but says NOTHING about who wrote it.
+**Anyone holding a device's public sealing key and a route to the phone's push
+service can mint a blob that opens cleanly on that device.** The v1 seal is
+ephemeral-sender HPKE (`OpModeS::Base`), which gives confidentiality and
+integrity of the ciphertext but says nothing about who wrote it.
 
-That is why the notification body is generic. Rendering decrypted bytes into an
-OS-trusted banner would hand the lock screen to any such author — "Your computer
-needs your password" in a notification the operating system presents as
-trustworthy. **The generic banner is not a placeholder; it is the mitigation.**
-The invariant is therefore NEVER RENDER UNAUTHENTICATED CONTENT, with the
-generic banner as the unauthenticated rendering.
+That is why the notification body is generic. Rendering decrypted bytes into a
+banner the operating system presents as trustworthy would hand the lock screen
+to any such author, for example "Your computer needs your password". **The
+generic banner is not a placeholder; it is the mitigation.** The invariant is to
+never render unauthenticated content, and the generic banner is how
+unauthenticated content is rendered.
 
-**The agreed upgrade** is HPKE `mode_auth`, with each device's existing
-`hpke_notification_key` serving as its HPKE identity in BOTH roles — recipient
-when receiving, sender static when authoring. RFC 9180 §9.2.3 sanctions one KEM
-key pair across modes in parallel, domain-separated by `suite_id`, and notes in
-the same paragraph that parallel-mode use has no formal proof at the time of
-writing. It is spec-sanctioned, not proven, and that distinction is recorded
-here on purpose.
+**The planned upgrade** is HPKE `mode_auth`, with each device's existing
+`hpke_notification_key` serving as its HPKE identity in both roles: recipient
+when receiving, and static sender key when authoring. RFC 9180 §9.2.3 permits one
+KEM key pair across modes in parallel, domain-separated by `suite_id`, and notes
+in the same paragraph that parallel-mode use had no formal proof at the time of
+writing. The approach is permitted by the specification but not proven, and that
+distinction is recorded here on purpose.
 
-**Reusing the Noise IK static as the HPKE anchor was considered and REFUSED**,
-twice proposed and twice withdrawn. The reason is a mechanism rather than
-hygiene: an HPKE recipient can be used as a DDH oracle (eprint 2020/243, which
-states the procedure applies in Auth mode as well), so making a key an HPKE
-participant deliberately exposes it to an oracle that Noise's own security
-argument does not assume. Noise scopes its analysis to keys used only with
-Noise protocols sharing a hash function; JOSE-HPKE states the same restriction
-normatively. Differing KDF labels are NOT a counter-argument — that was weighed
-and rejected. Anyone re-deriving this needs a published joint analysis of Noise
-and HPKE sharing a static, not an argument from domain separation.
+**Reusing the Noise IK static key as the HPKE anchor was considered and
+refused.** The reason is a mechanism rather than hygiene. An HPKE recipient can
+be used as a DDH oracle (eprint 2020/243, which states that the procedure also
+applies in Auth mode), so making a key an HPKE participant exposes it to an
+oracle that Noise's own security argument does not assume. Noise scopes its
+analysis to keys used only with Noise protocols that share a hash function, and
+JOSE-HPKE states the same restriction normatively. Differing KDF labels do not
+answer this. Reopening this question needs
+a published joint analysis of Noise and HPKE sharing a static key, not an
+argument from domain separation.
 
-**Key-compromise impersonation, stated because it is a real property of the
-upgrade and not a defect to be found later.** DHKEM auth mode does not survive
-compromise of the RECIPIENT's private key: an attacker holding the phone's key
-can forge authorship without ever holding the sender's (RFC 9180 §9.1).
+**Key-compromise impersonation is a real property of the upgrade, not a defect
+to be found later.** DHKEM auth mode does not survive compromise of the
+recipient's private key: an attacker holding the phone's key can forge authorship
+without ever holding the sender's (RFC 9180 §9.1).
 
-For this surface that is ACCEPTABLE, and the reason is worth keeping: the phone
-is the sole verifier and the sole relying party, so an attacker who holds its
-private key has already defeated the surface the banner protects. It also buys
-DENIABILITY, which is the better default for a personal notification — only the
-recipient can verify authorship, and nobody can prove it to a third party.
+For this surface that is acceptable. The phone is the sole verifier and the sole
+relying party, so an attacker who holds its private key has already defeated
+what the banner protects. It also provides deniability, which is the better
+default for a personal notification: only the recipient can verify authorship,
+and nobody can prove it to a third party.
 
-**The consequence, which is the part that will matter later:** this seal CANNOT
-serve as evidence of authorship to a third party. If some future surface wants
-that — an audit trail, a dispute, an attestation — KCI is exactly why auth mode
-is insufficient and a SIGNATURE over the plaintext is the shape that works, at
-the cost of a domain-separated purpose tag to keep it out of the enrollment
-proof's message space.
+**The consequence that will matter later:** this seal cannot serve as evidence
+of authorship to a third party. If a future surface needs that, such as an audit
+trail, a dispute or an attestation, key-compromise impersonation is exactly why
+auth mode is insufficient. A signature over the plaintext is the shape that
+works, at the cost of a domain-separated purpose tag that keeps it out of the
+enrollment proof's message space.
 
 ## 8. Open items
 
-1. ~~**The APNs auth key does not exist.**~~ **RESOLVED** — the key exists, is of
-   the right class, and has been exercised against the live platform gateway.
-   Two facts from standing it up are worth keeping, because both were nearly
-   got wrong:
-   - **The signer holds the key bytes, not a capability handle.** The original
-     plan was a vault record with a handle, which fails here: the vault has no
-     inbound network surface, so a worker cannot reach it. **Consequently
-     revoking the handle does nothing** — killing this key means revoking it at
-     the platform AND rotating the worker secret.
-   - **The key carries no environment marker.** A sandbox key against a
-     production build is accepted at submit and silently dropped, with nothing
-     in any log this project owns to distinguish it from a quiet week. The
-     environment was confirmed by exercising both gateways and reading which
-     one refuses by name — it is operator testimony until someone does that.
+1. **The APNs auth key and the environment hazard.** The key exists, is of the
+   right class, and has been exercised against the live platform gateway. Two
+   facts about it matter:
+   - **The signer holds the key bytes, not a capability handle.** A vault record
+     with a handle does not work here: the vault has no inbound network surface,
+     so the hosted service cannot reach it. Revoking the key therefore means
+     revoking it at the platform and rotating the service's secret; there is no
+     handle to revoke.
+   - **The key carries no environment marker.** A sandbox key used against a
+     production build is accepted at submit and silently dropped, with nothing in
+     any log this project owns to tell it apart from a quiet week. The
+     environment in use was confirmed by exercising both gateways and reading
+     which one refuses by name; until someone repeats that test, any other
+     statement of the environment is only an operator's claim.
 
-     **This hazard has a SECOND exit that §4.1a closes**: an environment
+     **This hazard has a second exit, which §4.1a closes.** An environment
      mismatch also makes healthy tokens return `BadDeviceToken`, so a surface
-     that treats that as proof of death deletes every route, watches each device
-     re-register the same token, and deletes them again. The first exit is
-     silence; the second looks like device churn. Same single wrong value,
-     two unrelated-looking symptoms, neither naming the cause.
-2. ~~**The derived size cap** (§4.1) needs its version-to-overhead mapping written
-   down once the payload format is frozen.~~ **RESOLVED** — the format is frozen
-   and the mapping is measured, not derived on paper. See §4.1.
-3. **Android** is unspecified. Nothing here is iOS-specific by intent — the
+     that treated that as proof of death would delete every route, watch each
+     device re-register the same token, and delete them again. The first exit is
+     silence; the second looks like device churn. One wrong value produces two
+     unrelated-looking symptoms, and neither names the cause.
+2. **The derived size cap** is resolved: the payload format is frozen and the
+   version-to-overhead mapping is measured, not derived on paper (§4.1).
+3. **Android** is unspecified. Nothing here is iOS-specific by intent. The
    plaintext cap is derived from observed question sizes rather than from any
-   platform's payload limit, precisely so this surface does not become an
-   Apple-shaped hole. Confirm rather than assume when a second platform lands.
+   platform's payload limit, precisely so this surface does not become shaped
+   around one vendor. Confirm this rather than assume it when a second platform
+   arrives.
 
 ## Local account lookup: `callosum.account_read`
 
@@ -1154,10 +1095,56 @@ empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. The query is local-only and
 is refused to federation peers even if an expose list names it.
 
+## Local identity lookup: `callosum.identity_read`
+
+Any local caller can request `{"method":"callosum.identity_read","params":{}}`
+to read this computer's public identity. The reply is
+`{"x25519_pubkey_hex":"…","ed25519_pubkey_hex":"…","fingerprint_hex":"…"}`:
+the static X25519 public key, the Ed25519 public key this computer signs cloud
+requests with, and the key fingerprint. Before the identity has loaded the
+reply is `fed_not_ready`, and an identity without its Ed25519 key returns
+`fed_internal`. The values are public, but the operation has no
+legitimate remote caller, so it is never federated, even when an expose list
+names it.
+
+## Local enrollment and credential operations
+
+`callosum.enroll`, `callosum.login`, `callosum.device_remove`,
+`callosum.device_removal_cancel` and `callosum.withdraw` let local clients use
+the device key and cloud credential that the daemon holds, so the client never
+holds them. All five are mutations. They accept only the daemon-stamped direct
+caller, checked before params or secrets are read; other callers receive
+`fed_not_authorized`. They are never federated. `params` must be an object
+(`fed_bad_request` otherwise), and a daemon without rendezvous configured, or
+still starting, refuses with `fed_not_ready`. Callosum runs these operations one
+at a time, because enrollment, login and withdrawal share staged state.
+
+- `callosum.enroll` starts an enrollment, or polls the one already pending. It
+  replies `{"state":"active"}` once the credential is stored, or
+  `{"state":"pending","enrollment","code","retry_after_s","poll_errors"}`
+  while approval is outstanding. Starting needs an account token.
+- `callosum.login` takes `{"device_token","account_signing_key"}`, verifies the
+  signing-key pin, publishes both for the daemon, and replies
+  `{"state":"active"}`. An empty device token is refused.
+- `callosum.withdraw` takes `{}`, withdraws a pending enrollment of this
+  computer, and replies `{"state":"withdrawn"}`.
+- `callosum.device_remove` starts, approves or performs a device removal, and
+  `callosum.device_removal_cancel` cancels a pending one. Both take a required
+  `code` with optional `target`, `confirmed`, `removal_id`, `account_token`
+  and `rotate_token` members. The request is checked against the store before any
+  cloud call, and invalid parameters or a refused check return
+  `fed_bad_request`. Except when this computer removes itself, callosum first
+  renews possession of its device credential and refuses with
+  `fed_target_unavailable` if renewal does not succeed.
+
+A failure reported by the cloud or the enrollment client returns
+`fed_operation_failed` with its message. A local failure to complete the
+operation returns `fed_target_unavailable`.
+
 ## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
-These operations require the daemon-stamped **direct caller** and are **never
-federated**, including when a profile exposes callosum management. Desktop and
+These operations require the daemon-stamped direct caller and are never
+federated, including when a profile exposes callosum management. Desktop and
 terminal clients hold no device key or cloud credential and make no cloud calls.
 
 `callosum.device_approvals_read` is a query with `{}`. It fetches the account's
@@ -1171,8 +1158,9 @@ either `activate_after_ms` or `execute_after_ms`. Removal cards also carry
 approving a join must prove they compared against the code shown on the
 joining device itself, and displaying it here would let them copy it without
 comparing, so the retype would prove nothing. This is the same rule as QR
-pairing, where this computer never displays the pairing confirmation words. A client must ask for
-the code shown on the joining device and must never display a code for a join.
+pairing, where this computer never displays the pairing confirmation words. A
+client must ask for the code shown on the joining device and must never display
+a code for a join.
 A lost device has no screen to compare against, so a removal retype only
 confirms the deliberate choice of that device. Cloud times remain decimal
 strings; callosum does not judge expiry with its wall clock. Enrollment cards
@@ -1216,14 +1204,14 @@ local inventory watches are in `test-vectors/local-management-watches-v1/`.
 optional for a join cancel: the joins worth cancelling are the ones the person
 did not start, whose screen they cannot see, and cancel only refuses entry, so
 it is a safe default-deny. If a code is given on a join cancel it is still
-checked, so a mistyped code does not silently pass. It fetches the current pending views without renewing/signing, finds the card,
-recomputes the expected code from the full device keys independently of the
-card fields, and compares the typed code before any prompt, signature or
-network write. Code input
-may include CLI-style hyphens and surrounding whitespace. A missing code where
-one is required, a mistyped code, and a code given on a join cancel that does
-not match are all `fed_bad_request`; nothing is sent. Approval then calls the daemon's `operator.confirm` with kind `enrollment`
-on the original route, with the summary `Let "<name>" (<platform>) join your
+checked, so a mistyped code does not silently pass. The operation fetches the
+current pending views without renewing or signing, finds the card, recomputes
+the expected code from the full device keys independently of the card fields,
+and compares the typed code before any prompt, signature or network write. Code
+input may include CLI-style hyphens and surrounding whitespace. A missing code
+where one is required, a mistyped code, and a code given on a join cancel that
+does not match are all `fed_bad_request`; nothing is sent. Approval then calls
+the daemon's `operator.confirm` with kind `enrollment` on the original route, with the summary `Let "<name>" (<platform>) join your
 account?` for a join and `Remove "<name>" (<platform>) from your account?` for a
 removal; name and platform pass through `display_safe`. On a platform where the
 daemon reports that it has no operator prompt (`operator_presence_unavailable`
@@ -1233,7 +1221,7 @@ cancellation before submission sends nothing.
 Cancellation never prompts. After consent, callosum renews possession if needed
 and submits the signed cloud action (`authorize` for removal approval). It
 reconstructs and checks challenge bytes locally and retries once with a fresh
-challenge on cloud expiry/spend, exactly as the CLI did. Success replies
+challenge when the cloud reports the challenge expired or spent. Success replies
 `{"approval":<card>}`; callers refresh the pending list afterward. Once submission
 starts, route loss cannot guarantee that the cloud did not apply the action.
 
@@ -1248,18 +1236,17 @@ or extra params and bad codes use `fed_bad_request`. Non-direct callers get
 
 `ck callosum devices list`, `approve [join|removal] <id>` and
 `cancel [join|removal] <id>` call these operations through the daemon; the kind
-may be omitted when the id is unambiguous. They no longer accept key, credential
-or control URL flags. For a join approve the CLI prints the card without a code and
+may be omitted when the id is unambiguous. They accept no key, credential or
+control URL flags. For a join approve the CLI prints the card without a code and
 prompts `Type the 12-digit code shown on the joining device: `; for a join
 cancel it asks `Cancel the join request from "<name>" (<platform>)? [y/N] `
-and sends no code. For a removal
-it prints the card including its code and prompts
-`Retype the 12-digit code to remove "<name>": `. Initiating another device's removal still uses the
-existing fresh human sign-in token file flow, and removing this computer is
-unchanged. Published samples are in `test-vectors/device-approval-ops-v1/`.
+and sends no code. For a removal it prints the card including its code and
+prompts `Retype the 12-digit code to remove "<name>": `. Initiating another
+device's removal uses a fresh human sign-in token file (see
+`callosum.device_remove` above). Published samples are in `test-vectors/device-approval-ops-v1/`.
 
 The regular `devices_read` and `devices_watch` remain local-only snapshots with
-no network I/O. `self.pending_approvals` is omitted: approval notices currently
+no network I/O. They carry no `self.pending_approvals` member: approval notices
 store receipt identities, not a locally queryable pending-card list, so no
 reliable pending count exists.
 
@@ -1294,7 +1281,7 @@ Example reply (timestamps and addresses are illustrative):
   }],
   "self": {
     "fingerprint": "fedcba9876543210fedcba9876543210",
-    "account_name": "Studio Mac",
+    "account_name": "Studio",
     "listen_addr": "0.0.0.0:7841",
     "lan_addrs": ["192.168.1.2:7841"],
     "rendezvous": "disabled",
@@ -1311,7 +1298,7 @@ Example reply (timestamps and addresses are illustrative):
 
 Every peer in the runtime's roster cache appears, ordered by fingerprint,
 including pending and unverified entries; the local identity is excluded.
-`device_class` is the roster declaration (`phone|sim|computer|unknown`), not a name
+`device_class` is the roster declaration (`phone|sim|app|computer|unknown`), not a name
 or learned platform. `trust` is `tombstoned` when the durable/transient tombstone
 gate or roster tombstone applies, otherwise `verified` for local Verified or org
 Member, otherwise `suspended` (including Pending, Revoked, Suspended and Dissolved).
@@ -1350,8 +1337,8 @@ pairing date; the roster does not persist a per-peer pairing timestamp, so
 time, and QR-only audit history is not a durable date for every pairing.
 `last_seen_unix_ms` is null until the session driver
 authenticates a nonempty inbound record; it updates even when that record's
-plaintext ends partway through a Fed frame, excludes idle/outbound/empty/rejected
-records, and survives reconnects and tunnel
+plaintext ends partway through a federation frame, excludes idle, outbound,
+empty and rejected records, and survives reconnects and tunnel
 state changes in memory. It is not persisted across process restarts.
 
 `away_since_ms` is a Unix millisecond timestamp for a disconnected paired
@@ -1633,8 +1620,8 @@ file on disk says, and is `null` when the daemon runs without a profile file:
   keeps the last accepted profile and retries at the next check, every 30
   seconds. The exception is a peer whose exposure generation counter is used
   up: the applier closes that peer and stops retrying, and the profile reports
-  `deferred` with `restart_required: true` until callosum restarts. These
-  cases reported `unreadable` before `deferred` existed.
+  `deferred` with `restart_required: true` until callosum restarts. Older builds
+  report these cases as `unreadable`.
 
 `error` explains `unreadable` and `deferred`, and is absent otherwise.
 `restart_required` is true for `drifted`, and for every status once an apply
@@ -1655,7 +1642,7 @@ It never contains token bytes, file paths or raw decoder errors:
 {"rendezvous":"refused","rendezvous_credential_error":"local_device_credential_invalid"}
 ```
 
-The existing `rendezvous` status values and their severity rules are unchanged.
+This field does not change the `rendezvous` status values or their severity rules.
 The diagnostic can appear while the status is still `unreachable`, before a
 repeated local failure reaches `refused`. Missing/legacy credentials and readable
 JSON with a missing or non-string token allow the daemon to run for repair through
@@ -1675,7 +1662,8 @@ The nullable `identity_error` metric carries only two fixed safe strings:
   health are available, but callosum serves no federation or local management
   operations until its identity loads. Health is Degraded during this wait.
 - `vault_upgrade_required`: claustrum answered module-secret calls with
-  `unknown_method`, meaning that vault version doesn't support module secrets. Callosum keeps every legacy secret file, imports
+  `unknown_method`, meaning that vault version doesn't support module secrets.
+  Callosum keeps every legacy secret file, imports
   nothing, and serves with the temporary file backend. A local WARN names the
   requirement: claustrum with module-secret support (client 0.13.0). Upgrade
   claustrum and restart callosum. This diagnostic alone does not change the
@@ -1741,8 +1729,9 @@ the module emits `StreamData` through `RequestCtx::emit`, then returns
 `HandlerOutcome::Streamed` to send `StreamEnd`. Consumers read JSON bodies from
 `Subscription::events()` and observe `SubscriptionEnd::StreamEnd` at completion.
 
-SDK limitation: the original 0.30.1 probe sent no subscription flag, and `RequestCtx` exposes no
-request-kind distinction or way to detect whether a caller consumes events.
+SDK limitation: the handler cannot tell a subscription from a plain call.
+`RequestCtx` exposes no request-kind distinction and no way to detect whether a
+caller consumes events.
 The daemon does not refuse a direct unary call to this watch. The handler
 therefore emits the current state immediately and ends at the window's terminal
 state for every caller; it cannot give a special unary refusal. A plain `call`
@@ -1757,11 +1746,11 @@ Notices are current state followed by changes, not a replay log:
 ```json
 {"state":"open"}
 {"state":"foreign_attempt","source_addr":"192.168.1.9"}
-{"state":"claimed","device_name":"iPhone","source_addr":"192.168.1.8","fingerprint":"0123456789abcdef0123456789abcdef"}
+{"state":"claimed","device_name":"Phone","source_addr":"192.168.1.8","fingerprint":"0123456789abcdef0123456789abcdef"}
 {"state":"granted"}
 ```
 
-`claimed` is emitted only once the store is **pending confirmation**, not during
+`claimed` is emitted only once the store is pending confirmation, not during
 the intermediate handshake claim. `fingerprint` is always the full 32-character
 lowercase hex key fingerprint, never null. `device_name` is the account registry
 name passed through `display_safe`, or JSON `null` when no name is available;
@@ -1800,7 +1789,7 @@ The window must first be pending. Before checking the words, callosum requests
 per-call operator approval via `ModuleHandle::confirm_enrollment` (an
 `operator.confirm` with kind `"enrollment"`, which the daemon always prompts
 for) on the original caller route. The prompt is
-`Pair "iPhone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
+`Pair "Phone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
 device name and operator-chosen profile group pass through
 `fed_core::pairing::display_safe`, and its short key is the first eight
 fingerprint characters. The prompt never includes the words. Set a consumer call
@@ -1821,14 +1810,14 @@ the CLI's failed comparison and grant nothing. Repeating confirmation on a
 terminal window returns `fed_pairing_not_pending`, without prompting again.
 Words are never logged or reflected in errors.
 
-SUBC applies a **30-second operator-prompt backoff** after a person declines,
-keyed by `(module_id, principal)`. A retry from callosum with the same Direct
-principal during that interval is refused without another prompt, even on a new
-route or QR window. Unavailable presence and prompt timeouts do not start this
-backoff. Callosum still leaves the window pending; its confirmation deadline
-continues running. If the person just declined, `ck` should tell them to wait
-30 seconds before trying again, not automatically retry in a tight loop.
-SDK 0.30.5 preserves the daemon's backoff reason as
+The subc daemon applies a 30-second operator-prompt backoff after a person
+declines, keyed by `(module_id, principal)`. A retry from callosum with the same
+Direct principal during that interval is refused without another prompt, even
+on a new route or QR window. Unavailable presence and prompt timeouts do not
+start this backoff. Callosum still leaves the window pending; its confirmation
+deadline continues running. If the person just declined, `ck` should tell them
+to wait 30 seconds before trying again, not automatically retry in a tight loop.
+From SDK 0.30.5 on, the SDK reports the daemon's backoff reason as
 `OperatorConfirmError::Backoff`, distinct from a person decline. Callosum maps
 it to `fed_operator_confirmation_backoff` and still leaves the window pending.
 When the SDK supplies a remaining duration, the error detail contains that exact
@@ -1841,7 +1830,7 @@ unsigned `retry_after_ms` value, including zero:
 Older daemons may supply the backoff reason without a duration. In that case
 `retry_after_ms` is absent, not null or an invented default; the refusal has no
 detail. All other operator declines and unavailable confirmation still use
-`fed_operator_confirmation_refused`. `ck` can now distinguish a policy backoff
+`fed_operator_confirmation_refused`. `ck` can distinguish a policy backoff
 from another refusal and use the supplied remaining duration before retrying.
 
 Other typed refusals: `fed_not_ready` during startup or without a listener,
@@ -1866,8 +1855,8 @@ window pending and consumes no additional provider prompt. It
 also checks terminal-window unary completion, SDK stream termination, no words in notices,
 and exactly one grant. No live operator prompt or rendezvous service is used.
 
-Build the test daemon in the sibling subconscious checkout, then run from
-callosum (both commands on Linux, not on the operator's computer):
+Build the test daemon from a checkout of the subc daemon's source
+(`subconscious`) next to this repository, then run the test from callosum:
 
 ```sh
 cargo build --locked --manifest-path ../subconscious/Cargo.toml -p subc-core --features test-support --bin ck-subc-under-test
@@ -1925,13 +1914,6 @@ storage failure receives
 already removed, and calling unpair again finishes the retirement. Retiring the
 row also drops the peer's registry name until the next registry sync, so the
 computer can be missing from `pairing_candidates_read` until then.
-
-Deferred-call cleanup follows roster retirement in a separate transaction; it
-is not atomic with unpair. The reducer ends queued requests as `target_gone` and
-marks only still-unsettled linked send-log attempts ambiguous. Already-settled
-outcomes remain authoritative. A startup sweep repeats this cleanup if a crash
-lands between roster retirement and reduction. Reversible membership suspension
-does not count as unpair.
 
 ## Local computer pairing ceremony: `callosum.pairing_computer_open`, `pairing_computer_watch`, `pairing_computer_confirm`, `pairing_cancel`
 
@@ -2005,13 +1987,14 @@ Cancelling only narrows access, so it needs no prompt.
 ## Local remote pairing
 
 These operations require a direct caller. They drive the computer roles in
-[fed-wire §3.10](fed-wire.md#310-remote-pairing-r614-remote-pair-v1); they cannot
-start the new device's side of the ceremony.
+fed-wire §3.10 (`fed-wire.md`): C, the computer already paired with the target
+computer T that supplies the second screen, and T itself. They cannot start the
+new device's side of the ceremony.
 
 - `callosum.remote_pairing_candidates_read {}` replies with `{"devices":[…]}`.
   Each signed account device eligible as a phone or desktop app lists
   `fingerprint`, `short_fingerprint`, `name`, `platform` and `class`. The
-  existing computer pairing candidate query is unchanged.
+  computer pairing candidate query is separate and does not list them.
 - `callosum.remote_pairing_open {target, device, class}` takes full lowercase
   32-hex fingerprints and a `phone` or `app` class. It requires the current
   verified computer pairing to T on an ordinary session with `remote-pair-v1`.
@@ -2071,22 +2054,37 @@ Each entry's `push` is the validated hosted reply returned by
 credential), embedded unchanged. A failed lookup instead supplies
 `"error":{"code":"fed_target_unavailable","message":"could not read push device state"}`
 on that entry without failing other targets. Callosum reloads the roster and
-reads the worker on every call, with at most four concurrent lookups and the
+reads the hosted service on every call, with at most four concurrent lookups and the
 same validation and timeout as `callosum.push_device_read`. Nothing is cached.
 
 The transport key only names the target: the payload is sealed to
-`push.push_seal_pubkey`, **not** `target_x25519_pubkey_hex`. Generated discovery
+`push.push_seal_pubkey`, not `target_x25519_pubkey_hex`. Generated discovery
 and refusal vectors live in `test-vectors/push-targets/`.
+
+## Local push device lookup: `callosum.push_device_read`
+
+Prefrontal reads one target's hosted push state with
+`{"method":"callosum.push_device_read","params":{"target_x25519_pubkey_hex":"<64 lowercase hex>"}}`.
+Only the daemon-stamped `reserved:prefrontal` caller is served; every other or
+missing caller receives `fed_not_authorized` before callosum contacts the
+hosted service. A missing or malformed target receives `fed_bad_request`.
+Callosum calls `GET /v1/push/device/{target}` (§3.1b) with this computer's
+device credential and the profile's rendezvous URL, and returns the validated
+reply body unchanged. The body is read with a 64 KiB maximum and refused above
+it. Without a configured rendezvous reader the reply is `fed_target_unavailable`
+with the message `rendezvous push device read is unavailable`; a failed request
+or an invalid reply returns `fed_target_unavailable` with the message
+`could not read push device state`. The operation is never federated.
 
 ### Local management caller policy
 
-These policies use the daemon-stamped route principal, never a principal supplied
-in request JSON. `Direct` means a local client connected directly to callosum;
-the SUBC terminal app uses this for device inventory and QR pairing. Any local
-caller includes local modules: the local management client uses this policy for account
-lookup. Every
-operation in this table is local-only and **never federated**, including when a
-peer exposure list names it.
+These policies use the daemon-stamped route principal, never a principal
+supplied in request JSON. A direct caller is a local client connected directly
+to the subc daemon rather than a module, such as the `ck` terminal app, the
+desktop app or a `ck` command. "Any local caller" also includes local modules;
+the local management client reads the account this way. Every operation in this
+table is local-only and never federated, even when a peer exposure list names
+it.
 
 | Operation | Local callers | Federation |
 | --- | --- | --- |
@@ -2100,26 +2098,26 @@ peer exposure list names it.
 | `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus`, `reserved:claustrum` and `reserved:engram` | Never federated |
 | `callosum.peer_keys_watch` | Any local caller; same filtering as `callosum.peer_keys_read`; params ignored | Never federated |
-| `callosum.device_approvals_read` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.device_approvals_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
-| `callosum.device_approval_answer` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.enroll` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.login` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.device_remove` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.device_removal_cancel` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.withdraw` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.devices_read` | Direct caller (SUBC terminal app) | Never federated |
-| `callosum.devices_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
-| `callosum.sharing_set` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.pairing_qr_open` | Direct caller (SUBC terminal app) | Never federated |
-| `callosum.pairing_qr_watch` | Direct caller (SUBC terminal app) | Never federated |
-| `callosum.pairing_qr_confirm` | Direct caller (SUBC terminal app) | Never federated |
-| `callosum.pairing_candidates_read` | Direct caller (SUBC terminal app, desktop app) | Never federated |
-| `callosum.pairing_candidates_watch` | Direct caller (SUBC terminal app, desktop app) | Never federated |
-| `callosum.unpair` | Direct caller (SUBC terminal app, desktop app) | Never federated |
-| `callosum.pairing_computer_open` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.pairing_computer_watch` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
-| `callosum.pairing_computer_confirm` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.device_approvals_read` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.device_approvals_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
+| `callosum.device_approval_answer` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.enroll` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.login` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
+| `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
+| `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
+| `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
+| `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |
+| `callosum.pairing_candidates_read` | Direct caller (`ck` terminal app, desktop app) | Never federated |
+| `callosum.pairing_candidates_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
+| `callosum.unpair` | Direct caller (`ck` terminal app, desktop app) | Never federated |
+| `callosum.pairing_computer_open` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.pairing_computer_watch` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.remote_pairing_open` | Direct caller | Never federated |
 | `callosum.remote_pairing_watch` | Direct caller | Never federated |
 | `callosum.remote_pairing_confirm` | Direct caller | Never federated |
@@ -2127,7 +2125,7 @@ peer exposure list names it.
 | `callosum.remote_pairing_candidates_read` | Direct caller | Never federated |
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
-| `callosum.pairing_cancel` | Direct caller (SUBC terminal app, desktop app, `ck`) | Never federated |
+| `callosum.pairing_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal` | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal` | Never federated |
 | `callosum.push_submit` | `reserved:prefrontal` | Never federated |
@@ -2159,10 +2157,10 @@ even when a verified computer has been asleep since our restart. Unpairing,
 removal or a class change clears the retained catalog.
 
 `reachable` reports whether a session is up when the snapshot is taken. When
-Callosum marks a computer away, the entry includes `away_since_ms`: the same
+callosum marks a computer away, the entry includes `away_since_ms`: the same
 timestamp as in `fed_peer_away`, as a decimal string in Unix milliseconds.
 For a session drop, this is the disconnect time, shown only after the
-reconnect grace period expires. If Callosum restores an offline computer from
+reconnect grace period expires. If callosum restores an offline computer from
 a saved catalog without a recorded disconnect time, it uses the restore time.
 The field is absent after the computer reconnects and whenever the computer
 has not been marked away.
@@ -2177,6 +2175,12 @@ decimal-string change marker shared by reads and watches within the process,
 not a count of writes or a durable clock. Intermediate changes may coalesce.
 Samples generated by the production builder are in
 `test-vectors/remote-providers-v1/`.
+
+Operations that have been removed answer like any unknown method:
+`fed_bad_request` with the message `unknown management method '<name>'`. This
+applies to the waiting-call tools (`federation_call_when_online`,
+`federation_call_status` and `federation_call_cancel`) and to the tool-provider
+operations `role.describe` and `tool.catalog`.
 
 Two operations are the reverse: they are served only to peers and to no local
 caller. A local call to either answers `fed_bad_request`, as an unknown method does.
@@ -2500,8 +2504,8 @@ must deduplicate because broker deduplication has a bounded window.
 
 ## Local producer operation: `callosum.push_submit`
 
-The producer path is **prefrontal → `callosum.push_submit` → hosted
-`POST /v1/push/submit` → APNs**. Prefrontal seals the payload using the key returned
+The producer path is prefrontal → `callosum.push_submit` → hosted
+`POST /v1/push/submit` → APNs. Prefrontal seals the payload using the key returned
 by `callosum.push_device_read`; callosum performs no sealing and holds no APNs
 key. It reuses the profile rendezvous URL, device credential and 10-second
 HTTP client used for the device read.
@@ -2509,9 +2513,9 @@ HTTP client used for the device read.
 The local request is `{"method":"callosum.push_submit","params":{...}}`.
 Params are exactly `target_x25519_pubkey_hex` (64 lowercase hex), `environment`
 (`sandbox` or `production`), `sealed_payload_base64` (nonempty standard base64,
-optional padding; decoded, version 2 only,
-at least 10 and at most 2,105 bytes — the version byte, an 8-byte sender key
-id, then the encapsulated key and ciphertext; see §4.1), `kind` (`delivery`,
+optional padding; decoded, version 2 only, at least 10 and at most 2,105 bytes:
+the version byte, an 8-byte sender key id, then the encapsulated key and
+ciphertext; see §4.1), `kind` (`delivery`,
 `thread_update`, `room_mention`, `notice`, `notice_summary`, `retraction`,
 `resolved`), `collapse_id` (1–64 printable ASCII
 bytes), and `interruption_level` (`active` or `time-sensitive`). Silent kinds
@@ -2527,64 +2531,76 @@ regardless of its length. The HTTP JSON
 contains exactly those six fields, with the target renamed `x25519_pubkey_hex`;
 there are no `title` or `body` fields.
 
-This local management operation is a **mutate**, not a query. Callosum retains
-the SDK's daemon-stamped `RouteBindRequest.principal` by channel and epoch and
-uses `RequestCtx.route_handle()` to find it. Only `reserved:prefrontal` may
-submit; all other or missing principals return `fed_not_authorized` naming the
-caller before HTTP. Route teardown removes the retained principal. The
-operation is never federated, even if included in an expose list.
+This local management operation is a mutation, not a query. Callosum keeps the
+daemon-stamped `RouteBindRequest.principal` that the SDK delivers, indexed by
+channel and epoch, and uses `RequestCtx.route_handle()` to find it. Only
+`reserved:prefrontal` may submit; every other or missing principal receives
+`fed_not_authorized`, naming the caller, before any HTTP request. Route teardown
+removes the retained principal. The operation is never federated, even if an
+expose list includes it.
 
-HTTP 200 response bytes are read through an explicit **64 KiB cap** and returned
+HTTP 200 response bytes are read through an explicit 64 KiB cap and returned
 unchanged up to and including that limit, preserving key order and spacing.
-The cap applies to streamed bodies even without `Content-Length`. An oversized
-reply produces `{"ok":false,"error":"rendezvous_indeterminate","retryable":true}`
-because the push may already have gone out. Known connection establishment or
-request construction failures produce
-`{"ok":false,"error":"rendezvous_unavailable","retryable":true}`. Ambiguous
-send failures, post-send timeouts/resets and response-read failures produce
-`{"ok":false,"error":"rendezvous_indeterminate","retryable":true}`: delivery
-may have occurred. HTTP **400 and 401** return
-`{"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":N}`:
-the worker refuses these before any platform call. **Every 5xx** returns
-`{"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":N}`:
-a Cloudflare 502/504 or a worker exception can follow the APNs call, so the
-status does not prove non-delivery. **Every other non-200**, including 429 and
-other 4xx, uses the same indeterminate, retryable mapping; the worker defines
-no such reply today, so no delivery outcome can be inferred. Non-200 response
-bodies are ignored.
-Missing rendezvous or credential returns `fed_target_unavailable`, as with
-push-device reads. Each validated submission logs kind, outcome code and the
-first eight hex characters of the target fingerprint, never payload or token.
+The cap applies to streamed bodies even without `Content-Length`. The other
+outcomes map as follows:
+
+| outcome | reply |
+| --- | --- |
+| HTTP 200 body over 64 KiB | `{"ok":false,"error":"rendezvous_indeterminate","retryable":true}`, because the push may already have gone out |
+| known connection-establishment or request-construction failure | `{"ok":false,"error":"rendezvous_unavailable","retryable":true}` |
+| ambiguous send failure, timeout or reset after sending, or response-read failure | `{"ok":false,"error":"rendezvous_indeterminate","retryable":true}`; delivery may have occurred |
+| HTTP 400 or 401 | `{"ok":false,"error":"rendezvous_refused","retryable":false,"observed_status":N}`; the hosted service refuses these before any platform call |
+| any 5xx | `{"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":N}`; a Cloudflare 502 or 504, or an exception in the hosted service, can follow the APNs call, so the status does not prove non-delivery |
+| any other non-200, including 429 and other 4xx | the same indeterminate, retryable reply with `observed_status`; the hosted service defines no such reply, so no delivery outcome can be inferred |
+
+Non-200 response bodies are ignored. A missing rendezvous configuration or
+credential returns `fed_target_unavailable`, as for push-device reads. Each
+validated submission logs its kind, the outcome code and the first eight hex
+characters of the target fingerprint, never the payload or a token.
 
 Local-operation vectors live in `test-vectors/push-submit/`.
-`worker-replies.json` vendors the exact route replies produced in cortexkit-cloud;
-the generated `responses.json` holds only callosum-produced outcomes, and
-`sealed-versions.json` holds retired version 1 refusals and the version 2 size
-boundaries. This contract is to be published as `push-submit-vectors-v3.0`
-after review and dependency confirmation; generation does not create the tag.
-
-## Changelog
-
-- **`computer-pairing-ops-v1.1`:** adds `callosum.devices_watch`, a
-  direct-caller watch of the device inventory, and `self.fingerprint` and
-  `self.account_name` to the `callosum.devices_read` reply (and so to every
-  watch notice). `callosum.unpair` for a
-  well-formed fingerprint that names no paired device now returns
-  `fed_not_paired` instead of `fed_bad_request`; malformed input is still
-  `fed_bad_request`.
-- **`push-submit-vectors-v3.0`:** `callosum.push_submit` now refuses sealed-push
-  envelope v1 as `fed_bad_request` / `params.sealed_payload_base64 has unknown version`
-  before network I/O. The current iOS beta client no longer opens v1, so accepting
-  it locally would forward a push the receiver cannot use. Accepted requests and
-  non-version validation cases now use v2; the 2048-byte plaintext limit and v2
-  framing boundaries are unchanged. Authentic cloud `worker-replies.json` bytes
-  are unchanged pending regeneration from the live rendezvous route by the
-  cortexkit-cloud maintainers.
+`worker-replies.json` vendors the exact route replies produced by the hosted
+service; the generated `responses.json` holds only callosum-produced outcomes,
+and `sealed-versions.json` holds the refusals of retired version 1 and the
+version 2 size boundaries. The contract is published under the
+`push-submit-vectors-v3.x` tags: v3.0 retires version 1, v3.1 adds the
+`room_mention` kind, and v3.2 adds the `notice` and `notice_summary` kinds.
+`worker-replies.json` keeps its earlier bytes until it is regenerated from the
+live hosted route.
 
 ## Retired waiting calls
 
-Waiting calls and their result notices are retired. Callosum no longer accepts
-submissions or sends notices for queued calls, and upgrading the store deletes
-the queue and its receipts and outbox. Runners choose a machine per tool using
-`tool_routes`; a call to an away provider is refused, not queued. An older peer
-may still offer `deferred-v1`, but callosum does not negotiate it.
+Waiting calls (calls queued for an offline provider, with their result notices)
+were removed in the change listed as "Waiting calls retired" in the revision
+history: callosum no longer accepts or queues them or sends their notices, a
+store upgrade (schema 78) deletes the queue with its receipts and outbox, a call to an away
+provider is refused with `fed_peer_away` rather than queued, and callosum does
+not negotiate `deferred-v1` even when an older peer offers it.
+
+## Appendix: Revision history
+
+Revisions r1 to r16 cover the hosted push surface (§1 to §8) and the local
+operations added alongside it. Later changes to the local operations are listed
+by the test-vector set that publishes them.
+
+| Revision | Change |
+| --- | --- |
+| r1 | First specification of the push surface: routes (§3), submit (§4), gating (§5), content rules (§6) and the threat model (§7); a later r1 edit replaced an estimated sealed-blob cap of 2112 bytes (64 bytes of overhead, 15 bytes too permissive) with the measured 2097 (§4.1). |
+| r2 | Added the version-byte exception and the refusal of unknown versions (§2), the distinct submit refusals (§4.1a) and the three preconditions for the fingerprint refusal (§3.1a). |
+| r3 | Added the operational outcomes to the refusal table, removed the `route_dead` refusal, made `key_mismatch` read a durable flag and made a mismatch disable delivery in the refusing commit (§3.1a, §4.1a), and added the fourth gating condition (§5). |
+| r4 | Split platform rejections into three classes and added the 410 timestamp rule (§4.1a). |
+| r5 | Specified the route table schema (§3.1c, then numbered §3.1b). |
+| r6 | Defined idempotent registration as leaving the timestamp unchanged and required a strict advance on change (§3.1), and recorded that the fence needs an exit (§3.1c). |
+| r7 | Specified the fence-clearing rules (§3.1c). |
+| r8 | Required route deletion inside the revocation transaction (§3.2) and the clearing of the recorded fingerprint with the fence (§3.1a), added the catch-all refusal row and `upstream_indeterminate`, and added route identity to the 410 rule (§4.1a). |
+| r9 | Recorded route deletion in the revocation transaction and the nullable fingerprint cleared by re-enrollment as implemented (§3.1a, §3.1c, §3.2). |
+| r10 | Stated the condition that a token's account id is not chosen by its holder (§5.1), and named attribution and rate limiting as needed for the device-to-human risk. |
+| r11 | Extended the size check to the whole emitted APNs payload (§4.1). |
+| r12 | Rolled back a partial rate-limit debit and kept storage faults out of `rate_limited` (§4.1a). |
+| r13 | Added the `bad_environment` refusal at registration (§4.1a). |
+| r14 | Prefixed the alert title with the submitting device's enrolled name (§5.1); r16 later replaced this. |
+| r15 | Described how a sender obtains the sealing key, first by operator configuration (§2); added the same-account lookup (§3.1b, moving the route table to §3.1c), the fenced and unproven route states, the implementation traps (§7.0) and the analysis of the unauthenticated seal (§7.1); and added the local management operations, including `callosum.push_submit`. |
+| r16 | Replaced the submit request with kinds, fixed alert text, silent pushes, a collapse id, an interruption level and separate 120-per-hour alert and silent budgets (§4.3a, §4.4); later r16 edits made the alert title the fixed `Alfonso` instead of the enrolled device name, which had been chosen because it survives when the payload cannot be decrypted (§5.1), added payload version `0x02` and retired `0x01` (§4.1), and added the `room_mention`, `notice` and `notice_summary` kinds (§4.3a). |
+| `computer-pairing-ops-v1.1` | Added `callosum.devices_watch` and the `self.fingerprint` and `self.account_name` members of `callosum.devices_read`, and made `callosum.unpair` return `fed_not_paired` instead of `fed_bad_request` for a well-formed fingerprint that names no paired device. |
+| `push-submit-vectors-v3.0` | Made `callosum.push_submit` refuse payload version `0x01` as an unknown version before network I/O, because the iOS client no longer opens it, and moved the accepted and validation samples to version `0x02`. |
+| Waiting calls retired | Removed waiting calls, their result notices and the `deferred-v1` feature, and removed callosum's tool-provider operations (`role.describe`, `tool.catalog`) and the `federation_call_*` tools. |
