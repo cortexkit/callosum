@@ -50,20 +50,16 @@ async fn opening_change(change: impl FnOnce(&Fixture), reason: &'static str) {
         PEER_MAX_BODY_BYTES,
     );
     let admitted = fixture.relay.admit(MODULE, WATCH, BODY).unwrap();
-    fixture.relay.entries().insert(
-        1,
-        Entry::Pending {
-            module: MODULE.to_string(),
-            op: WATCH.to_string(),
-        },
-    );
-    let dispatch = tokio::spawn(Arc::clone(&fixture.relay).dispatch(
-        1,
-        MODULE.to_string(),
-        WATCH.to_string(),
-        admitted,
-        crate::subc::PeerDispatchTimings::new(),
-    ));
+    let dispatch = fixture
+        .relay
+        .start_dispatch(
+            1,
+            MODULE,
+            WATCH,
+            admitted,
+            crate::subc::PeerDispatchTimings::new(),
+        )
+        .unwrap();
     entered.acquire().await.unwrap().forget();
     assert!(matches!(
         fixture.relay.entries().get(&1),
@@ -141,20 +137,16 @@ async fn accepting_watch_keeps_its_bound_device_class() {
     let mut fixture = Fixture::new(4);
     let gate = fixture.routes.hold();
     let admitted = fixture.relay.admit(MODULE, WATCH, BODY).unwrap();
-    fixture.relay.entries().insert(
-        1,
-        Entry::Pending {
-            module: MODULE.to_string(),
-            op: WATCH.to_string(),
-        },
-    );
-    let dispatch = tokio::spawn(Arc::clone(&fixture.relay).dispatch(
-        1,
-        MODULE.to_string(),
-        WATCH.to_string(),
-        admitted,
-        crate::subc::PeerDispatchTimings::new(),
-    ));
+    let dispatch = fixture
+        .relay
+        .start_dispatch(
+            1,
+            MODULE,
+            WATCH,
+            admitted,
+            crate::subc::PeerDispatchTimings::new(),
+        )
+        .unwrap();
     fixture.routes.wait_requests(1).await;
     *fixture.authority.device_class.lock().unwrap() = Some("computer");
     gate.add_permits(1);
@@ -219,6 +211,42 @@ async fn idle_watch_route_closes_every_bound_identity_once() {
         dispatch.route_endings(),
         2,
         "closed routes must not be closed again"
+    );
+}
+
+#[tokio::test]
+async fn idle_watch_route_closes_the_bound_route_from_an_earlier_session() {
+    let (dispatch, _daemon) =
+        crate::subc::scripted_daemon::start("watch-idle-across-sessions").await;
+    let limits = SubscriptionLimits::new();
+    let peer = peer(&[], 2).public_key;
+    let fp = peer.fingerprint();
+    let routes = |class| -> Arc<dyn WatchRoutes> {
+        let identity = BindIdentity::new(format!("fed-{class}:{fp}"), "s:watch");
+        Arc::new(
+            PeerWatchRoutes::new(Arc::clone(&dispatch), Arc::new(move || identity.clone()))
+                .with_federated_peer(peer)
+                .with_shared_memo(&limits),
+        )
+    };
+    let bound = routes("phone");
+    let unbound = routes("computer");
+    let first = limits.reserve(&fp, MODULE, 2, 2, &bound).unwrap();
+    let (mut watch, _) = bound
+        .subscribe(MODULE, WATCH, BODY.to_vec(), None)
+        .await
+        .unwrap();
+    let last = limits.reserve(&fp, MODULE, 2, 2, &unbound).unwrap();
+    watch.unsubscribe();
+    drop(watch);
+    drop(first);
+    assert_eq!(dispatch.route_endings(), 0, "another slot still counts");
+    drop(last);
+    eventually(|| !limits.route_open(&fp, MODULE)).await;
+    assert_eq!(
+        dispatch.route_endings(),
+        1,
+        "the bound route must close when the last slot drops"
     );
 }
 

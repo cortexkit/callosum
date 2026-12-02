@@ -1301,6 +1301,7 @@ pub struct SessionDriver<S> {
     share_bytes: usize,
     share_credits: Arc<Semaphore>,
     share_ready_sent: bool,
+    share_ready_receipt: Option<tokio::sync::oneshot::Sender<Instant>>,
     /// Whether any frame has arrived since `hello`. Only the first one may
     /// carry the session assertion (fed-wire §3.6.1).
     inbound_frame_seen: bool,
@@ -1350,7 +1351,8 @@ impl RekeyTrigger {
 /// Channel capacities: outbound commands and inbound events. Bounded so a
 /// stalled composition layer applies backpressure instead of growing queues.
 const CHANNEL_DEPTH: usize = 256;
-const NOTICE_LANE_DEPTH: usize = 8;
+/// Maximum notices queued in a session's notice lane.
+pub const NOTICE_LANE_DEPTH: usize = 8;
 const FRAME_SEGMENT_COUNT: usize = 4;
 
 #[derive(Clone, Copy)]
@@ -1516,6 +1518,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_bytes: 0,
                 share_credits: Arc::new(Semaphore::new(crate::share::SHARE_PEER_BYTES_MAX)),
                 share_ready_sent: false,
+                share_ready_receipt: None,
                 inbound_frame_seen: false,
                 rekey_request: Arc::new(Notify::new()),
                 on_retiring: None,
@@ -1542,6 +1545,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// All sessions of a phone key must use the same reservation pool.
     pub fn with_share_credits(mut self, credits: Arc<Semaphore>) -> Self {
         self.share_credits = credits;
+        self
+    }
+
+    /// Report when the last byte of `share_ready` is written, so the serving
+    /// layer can start the lifetime budget there instead of at queue admission.
+    pub fn with_share_ready_receipt(
+        mut self,
+        receipt: tokio::sync::oneshot::Sender<Instant>,
+    ) -> Self {
+        self.share_ready_receipt = Some(receipt);
         self
     }
 
@@ -2175,7 +2188,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             return;
         }
         match crate::frame::parse_header(header) {
-            Ok(FedHeader::ShareReady) => self.share_ready_sent = true,
+            Ok(FedHeader::ShareReady) => {
+                self.share_ready_sent = true;
+                if let Some(receipt) = self.share_ready_receipt.take() {
+                    let _ = receipt.send(Instant::now());
+                }
+            }
             Ok(FedHeader::ShareResult { .. }) => self.share_outstanding = false,
             _ => {}
         }

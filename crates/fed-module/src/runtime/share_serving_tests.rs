@@ -1,5 +1,11 @@
 use super::*;
 use fed_core::share::*;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{ready, Context as TaskContext, Poll},
+};
 
 fn operation(method: &str) -> ExposeEntry {
     ExposeEntry::Operation {
@@ -98,6 +104,21 @@ impl Phone {
         context: &SessionPreparation, phone: &DeviceKeypair, relay: bool, kind: Option<&str>,
         claims: &HelloAnnouncement, features: &[&str],
     ) -> Self {
+        Self::open_with_stream(context, phone, relay, kind, claims, features, |stream, _| {
+            Box::new(stream)
+        })
+        .await
+    }
+
+    async fn open_with_stream(
+        context: &SessionPreparation,
+        phone: &DeviceKeypair,
+        relay: bool,
+        kind: Option<&str>,
+        claims: &HelloAnnouncement,
+        features: &[&str],
+        wrap: impl FnOnce(DuplexStream, &mut HelloParams) -> BoxedSessionStream,
+    ) -> Self {
         let (mut stream, mut server) = tokio::io::duplex(1 << 20);
         let pinned = [phone.public()];
         let (noise, server_noise) = tokio::join!(
@@ -105,7 +126,8 @@ impl Phone {
             respond(&mut server, context.shared.keypair.clone(), &pinned),
         );
         let mut noise = noise.unwrap();
-        let ours = params("fed-computer:impostor", INC_B, features, 1000);
+        let mut ours = params("fed-computer:impostor", INC_B, features, 1000);
+        let server = wrap(server, &mut ours);
         let mut hello: serde_json::Value = serde_json::from_slice(
             &fed_core::session::encode_hello(&ours, claims),
         )
@@ -115,7 +137,7 @@ impl Phone {
         }
         hello["max_in_flight"] = serde_json::json!(1);
         let raw = RawConnection {
-            stream: Box::new(server),
+            stream: server,
             noise: server_noise.unwrap(),
             local_attempt_id: None,
             source: CandidateSource::StaticProfile,
@@ -864,6 +886,47 @@ async fn share_lifetime_expires_without_closing_the_app_and_epoch_change_closes_
     )
     .unwrap();
     assert!(matches!(phone.next().await.header, FedHeader::Bye { .. }));
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
+async fn share_replacement_does_not_wait_for_a_stalled_epoch_read() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+
+    let (entered, reading) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut entered = Some(entered);
+    h.store
+        .observe_sql_for_test(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "fed_identity",
+                    column_name: "ledger_epoch",
+                }
+            ) {
+                if let Some(entered) = entered.take() {
+                    let _ = entered.send(());
+                    let _ = held.recv();
+                }
+            }
+            Authorization::Allow
+        })
+        .unwrap();
+    timeout(Duration::from_secs(30), reading)
+        .await
+        .expect("the periodic epoch read must reach the store")
+        .unwrap();
+
+    context.share_slot.close(BYE_SHARE_REPLACED);
+    assert!(matches!(phone.next().await.header, FedHeader::Bye { code, .. } if code == BYE_SHARE_REPLACED));
+    release.send(()).unwrap();
     drop(session);
     h.cleanup();
 }
@@ -2101,6 +2164,124 @@ async fn share_v2_lifetime_is_300_seconds() {
     assert!(started.elapsed() >= SHARE_V2_LIFETIME - Duration::from_secs(1));
     tokio::time::resume();
     drop(session); h.cleanup();
+}
+
+// Let hello flush normally, then block the next write before any share_ready
+// bytes are handed to the stream.
+struct HeldShareReady {
+    stream: DuplexStream,
+    hello_flushed: bool,
+    attempted: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Receiver<()>>,
+}
+
+impl AsyncRead for HeldShareReady {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HeldShareReady {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.hello_flushed {
+            if let Some(attempted) = self.attempted.take() {
+                let _ = attempted.send(());
+            }
+            if let Some(release) = &mut self.release {
+                ready!(Pin::new(release).poll(cx)).map_err(io::Error::other)?;
+                self.release = None;
+            }
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        ready!(Pin::new(&mut self.stream).poll_flush(cx))?;
+        self.hello_flushed = true;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn share_lifetime_starts_after_the_ready_write() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _) = context(&mut h);
+    let (attempted, writing) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    let mut phone = Phone::open_with_stream(
+        &context,
+        &h.phone_keypair,
+        false,
+        Some("share"),
+        &HelloAnnouncement::default(),
+        &[FEATURE_MGMT_V1],
+        move |stream, hello| {
+            // The deliberate write stall is shorter than the driver's
+            // negotiated three-heartbeat write and read deadlines.
+            hello.keepalive_interval_ms = 10_000;
+            Box::new(HeldShareReady {
+                stream,
+                hello_flushed: false,
+                attempted: Some(attempted),
+                release: Some(held),
+            })
+        },
+    )
+    .await;
+    assert!(matches!(phone.next().await.header, FedHeader::Hello(_)));
+    timeout(Duration::from_secs(30), writing)
+        .await
+        .expect("the ready write must reach the transport")
+        .unwrap();
+
+    tokio::time::pause();
+    for _ in 0..20 {
+        phone.send(&fed_core::session::keepalive_header(None), &[]).await;
+        send_peer_wire_frame(&mut h, fed_core::session::keepalive_header(None), &[]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    release.send(()).unwrap();
+    assert_eq!(phone.next().await.header, FedHeader::ShareReady);
+    let ready_at = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            result = phone.next() => {
+                assert!(matches!(result.header, FedHeader::Bye { code, .. } if code == BYE_SHARE_EXPIRED));
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                assert!(ready_at.elapsed() < SHARE_LIFETIME + Duration::from_secs(10));
+                phone.send(&fed_core::session::keepalive_header(None), &[]).await;
+                send_peer_wire_frame(&mut h, fed_core::session::keepalive_header(None), &[]).await;
+            }
+        }
+    }
+    assert!(
+        ready_at.elapsed() >= SHARE_LIFETIME - Duration::from_secs(1),
+        "only {:?} of the lifetime remained after the ready write",
+        ready_at.elapsed()
+    );
+    tokio::time::resume();
+    drop(session);
+    h.cleanup();
 }
 
 async fn share_v2_precedence(pair: u8) {

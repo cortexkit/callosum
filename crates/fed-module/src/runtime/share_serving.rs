@@ -194,8 +194,10 @@ pub(super) async fn prepare(
     let v2 = fed_core::session::share_v2_negotiated(&ours.features, &negotiated.peer_features);
     let (driver, handle, events) =
         SessionDriver::new(raw.stream, raw.noise, negotiated, ours.clone());
+    let (ready_written, ready) = oneshot::channel();
     let driver = driver
         .serving_shares()
+        .with_share_ready_receipt(ready_written)
         .with_share_credits(Arc::clone(&context.share_slot.credits));
     let shared = Arc::clone(&context.shared);
     let peer = Arc::clone(&context.peer);
@@ -221,6 +223,7 @@ pub(super) async fn prepare(
                 handle.clone(),
                 events,
                 replaced,
+                ready,
                 remote,
             )
             .await;
@@ -248,6 +251,7 @@ async fn serve(
     handle: SessionHandle,
     events: mpsc::Receiver<SessionEvent>,
     replaced: watch::Receiver<&'static str>,
+    ready: oneshot::Receiver<Instant>,
     remote: RemoteEndpoint,
 ) {
     // The open line mirrors the ordinary session's hello line: the same peer
@@ -282,6 +286,7 @@ async fn serve(
         handle,
         events,
         replaced,
+        ready,
         &mut served,
     )
     .await;
@@ -310,20 +315,23 @@ async fn serve_until_close(
     handle: SessionHandle,
     mut events: mpsc::Receiver<SessionEvent>,
     mut replaced: watch::Receiver<&'static str>,
+    ready: oneshot::Receiver<Instant>,
     served: &mut u64,
 ) -> String {
-    let lifetime = Instant::now()
-        + if v2 {
-            SHARE_V2_LIFETIME
-        } else {
-            SHARE_LIFETIME
-        };
+    let lifetime_budget = if v2 {
+        SHARE_V2_LIFETIME
+    } else {
+        SHARE_LIFETIME
+    };
+    let mut lifetime = None;
+    let mut ready = Some(ready);
     let mut pending: Option<tokio::task::JoinHandle<Result<ShareReply, ()>>> = None;
     let mut pending_id = String::new();
     let mut expired = false;
     let membership = admission.membership_token();
     let tombstone = admission.tombstone_token();
     let mut epoch_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut epoch_check: Option<tokio_util::task::AbortOnDropHandle<Result<(), String>>> = None;
     loop {
         tokio::select! {
             biased;
@@ -348,7 +356,13 @@ async fn serve_until_close(
                 let _ = handle.bye(code).await;
                 return format!("revoked ({code})");
             }
-            () = tokio::time::sleep_until(lifetime), if !expired => {
+            written = async { ready.as_mut().unwrap().await }, if ready.is_some() => {
+                ready = None;
+                if let Ok(written) = written {
+                    lifetime = Some(written + lifetime_budget);
+                }
+            }
+            () = async { tokio::time::sleep_until(lifetime.unwrap()).await }, if lifetime.is_some() && !expired => {
                 expired = true;
                 if pending.is_none() { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
             }
@@ -364,7 +378,7 @@ async fn serve_until_close(
                     return format!("share reply send failed: {error}");
                 }
                 *served += 1;
-                if expired || Instant::now() >= lifetime {
+                if expired || lifetime.is_some_and(|deadline| Instant::now() >= deadline) {
                     let _ = handle.bye(BYE_SHARE_EXPIRED).await;
                     return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})");
                 }
@@ -372,7 +386,7 @@ async fn serve_until_close(
             event = events.recv() => match event {
                 Some(SessionEvent::ShareFrame { frame, ownership }) => {
                     let FedHeader::ShareCall { share_id, module, framed } = frame.header else { return "unexpected frame on share session".to_string(); };
-                    if expired || Instant::now() >= lifetime { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
+                    if expired || lifetime.is_some_and(|deadline| Instant::now() >= deadline) { let _ = handle.bye(BYE_SHARE_EXPIRED).await; return format!("lifetime exhausted ({BYE_SHARE_EXPIRED})"); }
                     if pending.is_some() { let _ = handle.bye("fed_protocol_violation").await; return "protocol violation (overlapping share call)".to_string(); }
                     pending_id = share_id.clone();
                     let shared = Arc::clone(&shared);
@@ -406,18 +420,30 @@ async fn serve_until_close(
                 None => return "event channel closed".to_string(),
                 _ => {}
             },
-            _ = epoch_tick.tick() => {
+            result = async { epoch_check.as_mut().unwrap().await }, if epoch_check.is_some() => {
+                epoch_check = None;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(reason)) => return reason,
+                    Err(join) => return format!("epoch check task failed: {join}"),
+                }
+            }
+            _ = epoch_tick.tick(), if epoch_check.is_none() => {
                 let store = Arc::clone(&shared.store);
                 let expected = epoch.clone();
-                let valid = run_blocking("share epoch check", move || store.share_epoch_matches(&expected)).await;
-                if !matches!(valid, Ok(Ok(true))) {
-                    return match valid {
-                        Ok(Ok(false)) => "revoked (ledger epoch changed)".to_string(),
-                        // A store or timeout failure is not an epoch change:
-                        // report the check failure instead of claiming one.
-                        other => format!("epoch check failed: {other:?}"),
-                    };
-                }
+                // The store connection can be held by a writer. Keep polling
+                // the session while waiting for the read or its timeout.
+                epoch_check = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                    let valid = tokio::time::timeout(
+                        SHARE_STORE_BOUND,
+                        run_blocking("share epoch check", move || store.share_epoch_matches(&expected)),
+                    ).await;
+                    match valid {
+                        Ok(Ok(Ok(true))) => Ok(()),
+                        Ok(Ok(Ok(false))) => Err("revoked (ledger epoch changed)".to_string()),
+                        other => Err(format!("epoch check failed: {other:?}")),
+                    }
+                })));
             }
         }
     }

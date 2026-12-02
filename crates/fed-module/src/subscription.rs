@@ -59,15 +59,16 @@ use fed_core::{
     profile::Peer,
     session::{
         NoticeSendError, OutboundFrame, SessionHandle, SessionSendError, SubscriptionNoticeLane,
+        NOTICE_LANE_DEPTH,
     },
 };
-use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use subc_protocol::BindIdentity;
 use tokio::{
     sync::{oneshot, watch, Notify, RwLock},
     time::Instant,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     forwarder::{
@@ -295,6 +296,7 @@ struct WatchRouteState {
 #[derive(Default)]
 pub(crate) struct SubscriptionLimits {
     peers: StdMutex<HashMap<String, PeerLimits>>,
+    opened_routes: Arc<OpenedWatchRoutes>,
 }
 
 impl SubscriptionLimits {
@@ -520,10 +522,14 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
         request: Vec<u8>,
         device_class: Option<&'static str>,
         fence: Option<&crate::runtime::DeclarationFence>,
+        cancelled: &CancellationToken,
         _timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         if fence.is_some() {
             return Err(FED_TARGET_UNAVAILABLE.to_string());
+        }
+        if cancelled.is_cancelled() {
+            return Err(FED_CANCELLED.to_string());
         }
         self.subscribe(module, op, request, device_class).await
     }
@@ -537,10 +543,12 @@ pub(crate) struct PeerWatchRoutes {
     federated_peer: Option<fed_core::identity::PublicKey>,
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
-    /// All identity/scope pairs used for each module, so an idle close releases
-    /// the exact routes opened before and after peer scope or class changes.
-    opened: StdMutex<HashMap<String, Vec<OpenedWatchRoute>>>,
+    opened: Arc<OpenedWatchRoutes>,
 }
+
+/// Bind keys outlive the session that used them: any session of the same peer
+/// can own the last slot and have to close all routes for that module.
+type OpenedWatchRoutes = StdMutex<HashMap<(Option<PublicKey>, String), Vec<OpenedWatchRoute>>>;
 
 struct BudgetedWatch {
     inner: Box<dyn ModuleWatch>,
@@ -577,7 +585,7 @@ impl PeerWatchRoutes {
             federated_peer: None,
             dispatch,
             identity,
-            opened: StdMutex::new(HashMap::new()),
+            opened: Arc::default(),
         }
     }
 
@@ -586,12 +594,20 @@ impl PeerWatchRoutes {
         self
     }
 
+    pub(crate) fn with_shared_memo(mut self, limits: &SubscriptionLimits) -> Self {
+        debug_assert!(self.federated_peer.is_some());
+        self.opened = Arc::clone(&limits.opened_routes);
+        self
+    }
+
     fn remember_route(&self, module: &str, route: OpenedWatchRoute) {
         let mut opened = self
             .opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let routes = opened.entry(module.to_string()).or_default();
+        let routes = opened
+            .entry((self.federated_peer, module.to_string()))
+            .or_default();
         if !routes.contains(&route) {
             routes.push(route);
         }
@@ -604,7 +620,7 @@ impl PeerWatchRoutes {
         self.opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(module)
+            .get(&(self.federated_peer, module.to_string()))
             .map(|routes| routes.iter().map(|route| route.identity.clone()).collect())
             .unwrap_or_default()
     }
@@ -624,7 +640,15 @@ impl WatchRoutes for PeerWatchRoutes {
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let mut timings = crate::subc::PeerDispatchTimings::new();
         let outcome = self
-            .subscribe_timed(module, op, request, _device_class, None, &mut timings)
+            .subscribe_timed(
+                module,
+                op,
+                request,
+                _device_class,
+                None,
+                &CancellationToken::new(),
+                &mut timings,
+            )
             .await;
         timings.log(
             "watch open",
@@ -642,6 +666,7 @@ impl WatchRoutes for PeerWatchRoutes {
         request: Vec<u8>,
         _device_class: Option<&'static str>,
         fence: Option<&crate::runtime::DeclarationFence>,
+        cancelled: &CancellationToken,
         timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
@@ -656,9 +681,10 @@ impl WatchRoutes for PeerWatchRoutes {
             _ => None,
         };
         let prepared = match (self.federated_peer, self.dispatch.federated_scopes.get()) {
-            (Some(peer), Some(scopes)) => scopes
-                .prepare_watch(peer, module, identity.clone(), timings)
+            (Some(peer), Some(scopes)) => cancelled
+                .run_until_cancelled(scopes.prepare_watch(peer, module, identity.clone(), timings))
                 .await
+                .ok_or(FED_CANCELLED)?
                 .map_err(str::to_owned)?,
             _ => crate::forwarder::PreparedDispatch::default(),
         };
@@ -670,9 +696,12 @@ impl WatchRoutes for PeerWatchRoutes {
                 scope: scope.clone(),
             },
         );
+        if cancelled.is_cancelled() {
+            return Err(FED_CANCELLED.to_string());
+        }
         let watch = self
             .dispatch
-            .subscribe_management(module, identity, request, scope, fence, timings)
+            .subscribe_management(module, identity, request, scope, fence, cancelled, timings)
             .await?;
         Ok((
             Box::new(BudgetedWatch {
@@ -688,7 +717,7 @@ impl WatchRoutes for PeerWatchRoutes {
             .opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(module)
+            .remove(&(self.federated_peer, module.to_string()))
             .unwrap_or_default();
         for route in routes {
             let closed = self
@@ -1053,10 +1082,13 @@ fn spawn_watcher(
 }
 
 enum Entry {
-    /// Admitted and sent to the module; waiting for it to accept.
+    /// Admitted, but not yet handed to the opening path. Removing the entry
+    /// returns its limits even if dispatch is still waiting for the route.
     Pending {
         module: String,
         op: String,
+        _cancel_on_drop: DropGuard,
+        slot: SubscriptionSlot,
     },
     /// Accepted and rechecked; `open` is being recorded and sent. `ending` is
     /// the first end trigger that arrived meanwhile; the opening task ends the
@@ -1090,6 +1122,13 @@ struct Admitted {
     request: Vec<u8>,
     slot: SubscriptionSlot,
     snapshot: DispatchAuthoritySnapshot,
+}
+
+struct PendingDispatch {
+    request: Vec<u8>,
+    route_lock: Arc<RwLock<()>>,
+    snapshot: DispatchAuthoritySnapshot,
+    cancelled: CancellationToken,
 }
 
 /// Open subscriptions with notices waiting for a lane slot, in the order the
@@ -1193,16 +1232,51 @@ impl SubscriptionRelay {
         match self.admit(&module, &op, &body) {
             Err(code) => self.refuse(id, &module, &op, code).await,
             Ok(admitted) => {
-                self.entries().insert(
-                    id,
-                    Entry::Pending {
-                        module: module.clone(),
-                        op: op.clone(),
-                    },
-                );
-                tokio::spawn(Arc::clone(self).dispatch(id, module, op, admitted, timings));
+                if self
+                    .start_dispatch(id, &module, &op, admitted, timings)
+                    .is_none()
+                {
+                    self.refuse(id, &module, &op, FED_TARGET_UNAVAILABLE).await;
+                }
             }
         }
+    }
+
+    fn start_dispatch(
+        self: &Arc<Self>,
+        id: u64,
+        module: &str,
+        op: &str,
+        admitted: Admitted,
+        timings: crate::subc::PeerDispatchTimings,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut entries = self.entries();
+        if self.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        let cancelled = CancellationToken::new();
+        let dispatch = PendingDispatch {
+            request: admitted.request,
+            route_lock: Arc::clone(&admitted.slot.route_lock),
+            snapshot: admitted.snapshot,
+            cancelled: cancelled.clone(),
+        };
+        entries.insert(
+            id,
+            Entry::Pending {
+                module: module.to_owned(),
+                op: op.to_owned(),
+                _cancel_on_drop: cancelled.drop_guard(),
+                slot: admitted.slot,
+            },
+        );
+        Some(tokio::spawn(Arc::clone(self).dispatch(
+            id,
+            module.to_owned(),
+            op.to_owned(),
+            dispatch,
+            timings,
+        )))
     }
 
     /// The admission checks, in order; the first failure answers:
@@ -1360,7 +1434,7 @@ impl SubscriptionRelay {
         id: u64,
         module: String,
         op: String,
-        admitted: Admitted,
+        pending: PendingDispatch,
         mut timings: crate::subc::PeerDispatchTimings,
     ) {
         macro_rules! finish_open {
@@ -1375,11 +1449,12 @@ impl SubscriptionRelay {
                 return;
             }};
         }
-        let Admitted {
+        let PendingDispatch {
             request,
-            slot,
+            route_lock,
             snapshot,
-        } = admitted;
+            cancelled,
+        } = pending;
         let declaration_fence = snapshot.declaration_only_fence(
             &self.peer,
             &module,
@@ -1387,12 +1462,18 @@ impl SubscriptionRelay {
             &op,
         );
         let subscribed = {
-            let _opening = timings
+            let opening = timings
                 .measure(
                     crate::subc::PeerDispatchStage::RelayRouteLock,
-                    slot.route_lock.read(),
+                    cancelled.run_until_cancelled(route_lock.read()),
                 )
                 .await;
+            let Some(_opening) = opening else {
+                finish_open!();
+            };
+            if !self.is_pending(id) {
+                finish_open!();
+            }
             let device_class = self.authority.device_class();
             if declaration_fence.is_some()
                 && self
@@ -1409,6 +1490,7 @@ impl SubscriptionRelay {
                         request,
                         device_class,
                         declaration_fence,
+                        &cancelled,
                         &mut timings,
                     )
                     .await
@@ -1417,7 +1499,6 @@ impl SubscriptionRelay {
         let (mut watch, device_class) = match subscribed {
             Ok(subscribed) => subscribed,
             Err(error) => {
-                drop(slot);
                 // The module's own refusal is not relayed, only that the
                 // target could not take the subscription.
                 if self.take_pending(id) {
@@ -1447,7 +1528,6 @@ impl SubscriptionRelay {
         {
             watch.unsubscribe();
             drop(watch);
-            drop(slot);
             if self.take_pending(id) {
                 timings
                     .measure(
@@ -1458,10 +1538,9 @@ impl SubscriptionRelay {
             }
             finish_open!();
         }
-        if !self.begin_opening(id) {
+        let Some(slot) = self.begin_opening(id) else {
             watch.unsubscribe();
             drop(watch);
-            drop(slot);
             // Still pending means every subscription of the session was ended
             // while the module decided, so this one is refused, not opened.
             // Otherwise it was cancelled and already answered.
@@ -1474,7 +1553,7 @@ impl SubscriptionRelay {
                     .await;
             }
             finish_open!();
-        }
+        };
         timings
             .measure(
                 crate::subc::PeerDispatchStage::RelayAudit,
@@ -1562,7 +1641,7 @@ impl SubscriptionRelay {
         let action = {
             let mut entries = self.entries();
             match entries.remove(&id) {
-                Some(Entry::Pending { module, op }) => Action::Cancel { module, op },
+                Some(Entry::Pending { module, op, .. }) => Action::Cancel { module, op },
                 Some(Entry::Opening { ending }) => {
                     // `open` is already on its way; the opening task ends the
                     // subscription right after it, with the first reason that
@@ -1785,7 +1864,7 @@ impl SubscriptionRelay {
                     ending.get_or_insert(reason);
                     true
                 }
-                Entry::Pending { .. } => true,
+                Entry::Pending { .. } => reason != END_SESSION_CLOSED,
             });
             open
         };
@@ -1932,7 +2011,17 @@ impl SubscriptionRelay {
     /// turn, until the lane is full or nothing is queued. True when the lane
     /// was full. Each laned notice's receipt is added to `written`.
     fn fill_lane(self: &Arc<Self>, written: &mut LanedNotices) -> bool {
+        // The driver can write a whole batch between pump turns. Retire every
+        // completed receipt before refilling, not just the one that woke us.
+        while let Some(Some(served)) = written.next().now_or_never() {
+            served.left_lane();
+        }
         loop {
+            // A driver slot frees at dequeue, before its write receipt is
+            // ready. Count that in-progress write against the same budget.
+            if written.len() >= NOTICE_LANE_DEPTH {
+                return true;
+            }
             let Some(served) = self.lane_state().ready.pop_front() else {
                 return false;
             };
@@ -2022,18 +2111,20 @@ impl SubscriptionRelay {
         matches!(self.entries().get(&id), Some(Entry::Pending { .. }))
     }
 
-    fn begin_opening(&self, id: u64) -> bool {
+    fn begin_opening(&self, id: u64) -> Option<SubscriptionSlot> {
         let mut entries = self.entries();
         if self.closing.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
-        match entries.get_mut(&id) {
-            Some(entry @ Entry::Pending { .. }) => {
-                *entry = Entry::Opening { ending: None };
-                true
-            }
-            _ => false,
+        let entry = entries.get_mut(&id)?;
+        if !matches!(entry, Entry::Pending { .. }) {
+            return None;
         }
+        let Entry::Pending { slot, .. } = std::mem::replace(entry, Entry::Opening { ending: None })
+        else {
+            unreachable!("pending entry was checked while locked");
+        };
+        Some(slot)
     }
 
     /// Write the refusal row, then send the refusal.
@@ -3771,6 +3862,7 @@ mod tests {
         fixture.routes.wait_requests(1).await;
         fixture.relay.on_unsubscribe(1).await;
         fixture.expect_refused(1, FED_CANCELLED).await;
+        assert_eq!(fixture.limits.live(&fixture.fp()), 0);
         accept.add_permits(1);
         eventually(|| fixture.routes.watch_count() == 1).await;
         eventually(|| fixture.limits.live(&fixture.fp()) == 0).await;
@@ -3778,6 +3870,40 @@ mod tests {
         fixture.relay.on_unsubscribe(1).await;
         fixture.nothing_sent();
         fixture.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pending_watch_stops_before_dispatch_on_cancel_or_session_close() {
+        for close_session in [false, true] {
+            let mut fixture = Fixture::new(1);
+            let fp = fixture.fp();
+            let initial = fixture.relay.admit(MODULE, WATCH, BODY).unwrap();
+            let lock = Arc::clone(&initial.slot.route_lock);
+            let closing_route = lock.write().await;
+            drop(initial);
+            fixture.subscribe(1).await;
+            tokio::task::yield_now().await;
+            assert_eq!(fixture.limits.live(&fp), 1);
+            assert!(fixture.routes.requests().is_empty());
+
+            if close_session {
+                fixture.relay.close_session().await;
+            } else {
+                fixture.relay.on_unsubscribe(1).await;
+                fixture.expect_refused(1, FED_CANCELLED).await;
+            }
+            assert_eq!(
+                fixture.limits.live(&fp),
+                0,
+                "pending slot must return before route unlock (close_session={close_session})"
+            );
+            drop(closing_route);
+            eventually(|| !fixture.limits.route_open(&fp, MODULE)).await;
+            let _after_dispatch = lock.write().await;
+            assert!(fixture.routes.requests().is_empty());
+            fixture.nothing_sent();
+            fixture.cleanup();
+        }
     }
 
     #[tokio::test]

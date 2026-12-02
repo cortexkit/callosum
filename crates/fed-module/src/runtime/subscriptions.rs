@@ -91,7 +91,8 @@ pub(super) fn session_subscription_relay(
             Arc::clone(&shared.dispatch),
             watch_bind_identity(peer, Arc::clone(admission), Arc::clone(release_build)),
         )
-        .with_federated_peer(peer.public_key),
+        .with_federated_peer(peer.public_key)
+        .with_shared_memo(shared.health.serving_subscriptions()),
     );
     session_subscription_relay_with_routes(
         shared,
