@@ -78,6 +78,9 @@ impl Signals {
         self.approvals
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
+    pub(crate) fn has_approvals_listener(&self) -> bool {
+        self.approvals.receiver_count() != 0
+    }
     pub(crate) fn device_removed_changed(&self) {
         self.device_removed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
