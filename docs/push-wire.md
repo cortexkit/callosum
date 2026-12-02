@@ -2348,7 +2348,7 @@ A refused or failed bridge is a typed error and leaves no port listening:
 | `fed_not_hub` | the fingerprint is not this computer's current `peer` hub (`hub_read`) |
 | `fed_bridge_unsupported` | the ordinary session with the hub is down or did not negotiate `leaf-bridge-v1` |
 | `fed_bridge_unavailable` | the hub refused, every dial failed, or `bridge_ready` did not arrive |
-| `fed_busy` | the hub already carries two bridges for this computer |
+| `fed_busy` | the hub already has two serving bridges or two pending reverse relay admissions for this computer |
 
 Callosum tries the hub's direct candidates first, then a relay pipe: it opens the
 pipe itself when its key is the lower one, and otherwise asks the hub computer,
