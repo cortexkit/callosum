@@ -11,6 +11,7 @@ struct FakeState {
     puts: Vec<(String, Option<u64>, bool)>,
     deletes: Vec<(String, u64)>,
     lost_put_reply: bool,
+    lost_delete_reply: bool,
     crash_after_put: bool,
     fail_get: bool,
 }
@@ -93,6 +94,9 @@ impl Vault for FakeVault {
         }
         state.deletes.push((name.into(), expected));
         state.items.remove(name);
+        if std::mem::take(&mut state.lost_delete_reply) {
+            return Err(VaultError::Unavailable);
+        }
         Ok(())
     }
 }
@@ -150,6 +154,55 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn lost_pending_delete_reply_recovers_on_the_next_read() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let source = h.start().unwrap();
+    source.write_pending(b"pending").unwrap();
+    h.vault.state.lock().unwrap().lost_delete_reply = true;
+    assert!(source.delete_pending().is_err());
+    assert_eq!(source.read_pending().unwrap(), None);
+    assert_eq!(h.vault.state.lock().unwrap().deletes.len(), 1);
+}
+
+#[test]
+fn lost_pending_put_reply_recovers_on_the_next_read() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let source = h.start().unwrap();
+    {
+        let mut state = h.vault.state.lock().unwrap();
+        state.lost_put_reply = true;
+        state.crash_after_put = true;
+    }
+    assert!(source.write_pending(b"pending").is_err());
+    assert_eq!(
+        source.read_pending().unwrap().as_deref(),
+        Some(&b"pending"[..])
+    );
+}
+
+#[test]
+fn lost_pending_put_reply_does_not_adopt_a_competing_write() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let source = h.start().unwrap();
+    {
+        let mut state = h.vault.state.lock().unwrap();
+        state.lost_put_reply = true;
+        state.crash_after_put = true;
+    }
+    assert!(source.write_pending(b"pending").is_err());
+    h.vault.insert(vault::PENDING, b"other".to_vec(), false);
+    assert!(source.read_pending().is_err());
+    assert!(source.write_pending(b"other").is_err());
+    assert_eq!(h.vault.get(vault::PENDING).unwrap().bytes, b"other");
 }
 
 #[test]
