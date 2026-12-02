@@ -348,6 +348,7 @@ fn view(device: &DeviceKeypair, state: &str) -> EnrollmentView {
 
 fn pending(server: &Server, device: &DeviceKeypair) -> PendingEnrollment {
     PendingEnrollment {
+        enrollment_token_issued_at_ms: None,
         enrollment: view(device, "pending"),
         enrollment_token: "enrollment-secret".into(),
         control_url: server.url.clone(),

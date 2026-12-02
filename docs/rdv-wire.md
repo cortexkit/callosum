@@ -506,13 +506,13 @@ accepted at `/v1/ws`.
   backs off repeated transport failures up to 300 s, and honors the
   `Retry-After` floor. Ctrl-C leaves custody intact, and a later
   `ck callosum enroll --resume` resumes without a human login.
-- Refresh proactively before seven days of uninterrupted waiting, or after the
-  service refuses an expired status bearer. Only refresh-challenge and refresh
-  tolerate expiry. Refresh may use the challenge's newer canonical enrollment
-  version after checking the exact account, id, roster, full keys and
-  fingerprint; it authorizes no decision. Fetch status immediately after
-  refresh and replace the cached view. Collect and withdraw still require the
-  current view version.
+- Record when the current bearer was received and refresh after six days of
+  uninterrupted waiting, or after the service refuses an expired status
+  bearer. Only refresh-challenge and refresh tolerate expiry. Refresh may use
+  the challenge's newer canonical enrollment version after checking the exact
+  account, id, roster, full keys and fingerprint; it authorizes no decision.
+  Fetch status immediately after refresh and replace the cached view. Collect
+  and withdraw still require the current view version.
 - On approval, collect with a target-key possession signature, use the normal
   credential and key installation journal, and delete the enrollment token
   **only after successful installation**.

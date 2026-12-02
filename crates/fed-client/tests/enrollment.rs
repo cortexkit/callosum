@@ -927,12 +927,76 @@ async fn poll_refreshes_on_auth_failed() {
     .unwrap();
 }
 
+#[cfg(feature = "test-probes")]
+#[tokio::test]
+async fn pending_bearer_refreshes_at_six_days_without_an_expiry_refusal() {
+    use cortexkit_fed_client::enrollment::test_probes::with_clock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    timeout(Duration::from_secs(30), async {
+        const SIX_DAYS: u64 = 6 * 86_400_000;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, store, enrollment) = pending_poll_fixture(&listener);
+        let mut pending =
+            PendingEnrollment::decode(&store.read_pending().unwrap().unwrap(), false).unwrap();
+        pending.enrollment_token_issued_at_ms = Some(NOW);
+        store
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
+        let clock = Arc::new(AtomicU64::new(NOW + SIX_DAYS - 1));
+        let clock_for_client = clock.clone();
+        let client = with_clock(client, move || clock_for_client.load(Ordering::SeqCst));
+        let peer = tokio::spawn(async move {
+            let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+            let get = format!("GET {path} HTTP/1.1");
+            let status = EnrollmentStatus {
+                enrollment: enrollment.clone(),
+                retry_after_s: 1,
+            };
+            exchange(&listener, &get, "staged", &status).await;
+            exchange(
+                &listener,
+                &format!("POST {path}/proof/challenge HTTP/1.1"),
+                "staged",
+                possession_challenge(&enrollment, "refresh"),
+            )
+            .await;
+            exchange(
+                &listener,
+                &format!("POST {path}/refresh HTTP/1.1"),
+                "staged",
+                json!({"enrollment_token":"refreshed", "expires_at_ms":EXPIRY.to_string()}),
+            )
+            .await;
+            exchange(&listener, &get, "refreshed", &status).await;
+        });
+        assert!(matches!(
+            client.poll(None, 0).await.unwrap(),
+            Some(EnrollmentOutcome::Pending { poll_errors: 0, .. })
+        ));
+        clock.store(NOW + SIX_DAYS, Ordering::SeqCst);
+        let result = client.poll(None, 0).await;
+        peer.await.unwrap();
+        assert!(matches!(
+            result.unwrap(),
+            Some(EnrollmentOutcome::Pending { poll_errors: 0, .. })
+        ));
+        let saved =
+            PendingEnrollment::decode(&store.read_pending().unwrap().unwrap(), false).unwrap();
+        assert_eq!(saved.enrollment_token, "refreshed");
+        assert_eq!(saved.enrollment_token_issued_at_ms, Some(NOW + SIX_DAYS));
+    })
+    .await
+    .unwrap();
+}
+
 fn pending_poll_fixture(listener: &TcpListener) -> (EnrollmentClient, Arc<Memory>, EnrollmentView) {
     let device = Arc::new(DeviceKeypair::generate().unwrap());
     let enrollment = view(&device, false);
     let pending = PendingEnrollment {
         enrollment: enrollment.clone(),
         enrollment_token: "staged".into(),
+        enrollment_token_issued_at_ms: None,
         control_url: format!("http://{}", listener.local_addr().unwrap()),
         push_seal_pubkey_hex: None,
     };
@@ -963,6 +1027,7 @@ async fn assert_pending_preserved_on_transient_refusal(stale_challenges: bool) {
         let saved = serde_json::to_vec(&PendingEnrollment {
             enrollment: view(&device, false),
             enrollment_token: "staged".into(),
+            enrollment_token_issued_at_ms: None,
             control_url: url,
             push_seal_pubkey_hex: None,
         })

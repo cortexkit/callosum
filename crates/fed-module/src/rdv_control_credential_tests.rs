@@ -109,6 +109,7 @@ fn approval_pending(device: &DeviceKeypair) -> crate::rdv_pending::PendingEnroll
     crate::rdv_pending::PendingEnrollment {
         enrollment: *enrollment,
         enrollment_token: "pending-secret".into(),
+        enrollment_token_issued_at_ms: None,
         control_url: "https://rdv.example/".into(),
         push_seal_pubkey_hex: Some(x),
     }

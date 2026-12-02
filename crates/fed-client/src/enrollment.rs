@@ -125,6 +125,9 @@ pub struct PendingEnrollment {
     pub enrollment: EnrollmentView,
     /// Bearer scoped to the pending enrollment.
     pub enrollment_token: String,
+    /// Local time when the current bearer was received, used only to schedule refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_token_issued_at_ms: Option<u64>,
     /// Control base bound to the enrollment attempt.
     pub control_url: String,
     /// Public identifier of the staged key, absent for pushless enrollment.
@@ -291,6 +294,7 @@ pub struct EnrollmentClient {
     identity: Arc<dyn IdentityProvider>,
     signer: Arc<dyn CloudSigner>,
     allow_insecure_http: bool,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     writer: Arc<tokio::sync::Mutex<()>>,
     work: Arc<Work>,
 }
@@ -318,6 +322,7 @@ impl EnrollmentClient {
             identity,
             signer,
             allow_insecure_http: false,
+            clock: Arc::new(fed_core::time::now_ms),
             writer: Default::default(),
             work: Arc::new(Work::default()),
         }
@@ -472,6 +477,7 @@ impl EnrollmentClient {
                 let pending = PendingEnrollment {
                     enrollment: *enrollment,
                     enrollment_token,
+                    enrollment_token_issued_at_ms: Some((self.clock)()),
                     control_url: params.control_url,
                     push_seal_pubkey_hex: push_key,
                 };
@@ -639,6 +645,14 @@ pub mod test_probes {
 
     pub use super::poll_step::Poll;
 
+    pub fn with_clock(
+        mut client: EnrollmentClient,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> EnrollmentClient {
+        client.clock = Arc::new(clock);
+        client
+    }
+
     pub async fn poll_once(
         client: &EnrollmentClient,
         pending: &mut PendingEnrollment,
@@ -743,6 +757,7 @@ impl EnrollmentClient {
             return Err(invalid("refresh returned an empty enrollment token"));
         }
         pending.enrollment_token = refreshed.enrollment_token;
+        pending.enrollment_token_issued_at_ms = Some((self.clock)());
         self.save_pending(pending).await
     }
 
@@ -752,6 +767,13 @@ impl EnrollmentClient {
         pending: &mut PendingEnrollment,
         changed: &'static str,
     ) -> Result<u64, EnrollmentError> {
+        const REFRESH_AGE_MS: u64 = 6 * 86_400_000;
+        let refresh_due = pending
+            .enrollment_token_issued_at_ms
+            .is_some_and(|issued| (self.clock)().saturating_sub(issued) >= REFRESH_AGE_MS);
+        if refresh_due {
+            self.refresh(http, pending).await?;
+        }
         let path = format!("v1/device/enrollments/{}", pending.enrollment.enrollment_id);
         let reply: http::Reply<EnrollmentStatus> =
             match http.request(&path, &pending.enrollment_token, None).await {
@@ -759,7 +781,7 @@ impl EnrollmentClient {
                     status: 401,
                     ref code,
                     ..
-                }) if code == "auth_failed" => {
+                }) if code == "auth_failed" && !refresh_due => {
                     self.refresh(http, pending).await?;
                     http.request(&path, &pending.enrollment_token, None).await?
                 }
