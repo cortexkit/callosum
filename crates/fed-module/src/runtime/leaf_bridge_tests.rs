@@ -906,6 +906,40 @@ async fn unpairing_the_hub_closes_its_bridges() {
 }
 
 #[tokio::test]
+async fn hub_unpair_between_admission_and_stop_registration_prevents_leaf_connect() {
+    let mut pair = pair("hub-unpair-before-stop", true, true).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *crate::lock_poison::lock(&pair.hub.shared.leaf_bridges.test_before_hub_stop) =
+        Some(Arc::clone(&barrier));
+    let port = pair.open().await.expect("the hub admitted the bridge");
+    let mut ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    ckbus.write_all(GREETING).await.unwrap();
+
+    let peer = pair.bridging.key();
+    let revoked = pair
+        .hub
+        .shared
+        .store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Revoked, 0))
+        .unwrap();
+    let admission = pair.hub.admission(peer);
+    admission.publish_roster_downgrade(revoked);
+    assert!(!admission.new_session_allowed());
+    pair.hub.shared.leaf_bridges.close_peer(peer);
+    tokio::time::timeout(WAIT, barrier.wait())
+        .await
+        .expect("the admitted bridge reaches the stop registration barrier");
+
+    tokio::select! {
+        biased;
+        Some(_) = pair.leaf.recv() => panic!("the hub connected the leaf port after unpair"),
+        () = closes(&mut ckbus) => {}
+    }
+}
+
+#[tokio::test]
 async fn an_unused_bridge_port_closes_after_the_accept_window() {
     let mut pair = pair("accept-window", true, true).await;
     let port = pair.open().await.expect("the bridge opens");

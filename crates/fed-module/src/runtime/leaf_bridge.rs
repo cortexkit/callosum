@@ -127,6 +127,8 @@ pub struct LeafBridges {
     state: StdMutex<BridgeState>,
     #[cfg(test)]
     test_relay_dial: StdMutex<Option<TestRelayDial>>,
+    #[cfg(test)]
+    test_before_hub_stop: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 /// One of a peer's [`BRIDGES_PER_PEER_MAX`] slots on the hub computer,
@@ -330,6 +332,14 @@ async fn stored_hub(shared: &Shared) -> Option<fed_core::frame::HubAnnouncement>
     }
 }
 
+fn paired_bridge_peer(admission: &PeerAdmission) -> bool {
+    admission
+        .roster_entry()
+        .is_some_and(|entry| entry.device_class == Some(DeviceClass::Computer))
+        && admission.new_session_allowed()
+        && admission.effective_verified()
+}
+
 /// Whether this computer may carry a bridge for `peer` as the hub computer,
 /// and its leaf port if so: the peer is a verified, currently paired computer
 /// admitted for sessions, this computer (`own`) is the hub its stored hub
@@ -339,10 +349,7 @@ fn hub_admission(
     own: &str,
     hub: Option<&fed_core::frame::HubAnnouncement>,
 ) -> Result<u16, &'static str> {
-    let computer = admission
-        .roster_entry()
-        .is_some_and(|entry| entry.device_class == Some(DeviceClass::Computer));
-    if !computer || !admission.new_session_allowed() || !admission.effective_verified() {
+    if !paired_bridge_peer(admission) {
         return Err(BYE_BRIDGE_UNAVAILABLE);
     }
     match hub {
@@ -491,9 +498,22 @@ async fn serve_hub_bridge(
     {
         return;
     }
+    #[cfg(test)]
+    {
+        let barrier = crate::lock_poison::lock(&shared.leaf_bridges.test_before_hub_stop).clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+    }
     let stop = bridge_stop(&shared, &admission, peer);
+    // Unpairing may have closed the old stop token before we registered.
+    // Check the roster now; later unpairing will cancel the registered token.
+    if !paired_bridge_peer(&admission) {
+        return;
+    }
     tokio::pin!(stop);
     let first = tokio::select! {
+        biased;
         () = &mut stop => false,
         first = tokio::time::timeout(
             BRIDGE_FIRST_BYTES_WAIT,
@@ -507,12 +527,15 @@ async fn serve_hub_bridge(
         );
         return;
     };
-    let leaf = match tokio::time::timeout(
-        BRIDGE_LEAF_CONNECT,
-        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
-    )
-    .await
-    {
+    let connected = tokio::select! {
+        biased;
+        () = &mut stop => return,
+        connected = tokio::time::timeout(
+            BRIDGE_LEAF_CONNECT,
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
+        ) => connected,
+    };
+    let leaf = match connected {
         Ok(Ok(leaf)) => {
             let _ = leaf.set_nodelay(true);
             Some(leaf)
