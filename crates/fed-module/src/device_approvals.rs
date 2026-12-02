@@ -108,28 +108,51 @@ impl Pending {
 }
 
 pub(crate) trait Backend {
-    async fn renew(&self) -> Result<(), HandlerOutcome>;
-    async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome>;
+    async fn renew(&self, rejected: &str) -> Result<(), HandlerOutcome>;
+    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure>;
     fn validate_answer(&self, _pending: &Pending, _approve: bool) -> Result<(), HandlerOutcome> {
         Ok(())
     }
     async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome>;
 }
 
-fn token_expired(outcome: &HandlerOutcome) -> bool {
-    matches!(outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. }
-        if code == "fed_device_approval_refused"
-            && detail["http_status"] == 401
-            && detail["cloud_code"] == "device_token_expired")
+pub(crate) struct RequestFailure {
+    outcome: HandlerOutcome,
+    rejected: Option<String>,
+}
+
+impl RequestFailure {
+    pub(crate) fn for_bearer(outcome: HandlerOutcome, bearer: &str) -> Self {
+        let expired = matches!(&outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+            if code == "fed_device_approval_refused"
+                && detail["http_status"] == 401
+                && detail["cloud_code"] == "device_token_expired");
+        Self {
+            outcome,
+            rejected: expired.then(|| bearer.to_owned()),
+        }
+    }
+}
+
+impl From<HandlerOutcome> for RequestFailure {
+    fn from(outcome: HandlerOutcome) -> Self {
+        Self {
+            outcome,
+            rejected: None,
+        }
+    }
 }
 
 async fn pending_with_renewal<B: Backend>(backend: &B) -> Result<Vec<Pending>, HandlerOutcome> {
     match backend.pending().await {
-        Err(e) if token_expired(&e) => {
-            backend.renew().await?;
-            backend.pending().await
+        Err(RequestFailure {
+            rejected: Some(rejected),
+            ..
+        }) => {
+            backend.renew(&rejected).await?;
+            backend.pending().await.map_err(|error| error.outcome)
         }
-        result => result,
+        result => result.map_err(|error| error.outcome),
     }
 }
 

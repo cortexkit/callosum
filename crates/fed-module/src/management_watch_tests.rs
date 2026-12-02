@@ -1,5 +1,5 @@
 use super::*;
-use crate::device_approvals::{Backend, Pending};
+use crate::device_approvals::{Backend, Pending, RequestFailure};
 use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{identity::PublicKey, rdv::approval_wire::EnrollmentView};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -23,21 +23,25 @@ fn pending() -> Pending {
     Pending::Join(row)
 }
 impl Backend for CloudFixture {
-    async fn renew(&self) -> Result<(), HandlerOutcome> {
+    async fn renew(&self, rejected: &str) -> Result<(), HandlerOutcome> {
+        assert_eq!(rejected, "test-bearer");
         self.renewals.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
+    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.expired.swap(false, Ordering::SeqCst) {
-            return Err(HandlerOutcome::ErrorWithDetail {
-                code: "fed_device_approval_refused".into(),
-                message: "expired".into(),
-                detail: json!({"http_status":401,"cloud_code":"device_token_expired"}),
-            });
+            return Err(RequestFailure::for_bearer(
+                HandlerOutcome::ErrorWithDetail {
+                    code: "fed_device_approval_refused".into(),
+                    message: "expired".into(),
+                    detail: json!({"http_status":401,"cloud_code":"device_token_expired"}),
+                },
+                "test-bearer",
+            ));
         }
         if self.fail.load(Ordering::SeqCst) {
-            return Err(error("fed_target_unavailable", "offline"));
+            return Err(error("fed_target_unavailable", "offline").into());
         }
         Ok(if self.empty.load(Ordering::SeqCst) {
             vec![]

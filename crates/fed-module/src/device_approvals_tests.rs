@@ -49,21 +49,25 @@ struct Fixture {
     refusal_code: Option<&'static str>,
 }
 impl Backend for Fixture {
-    async fn renew(&self) -> Result<(), HandlerOutcome> {
+    async fn renew(&self, rejected: &str) -> Result<(), HandlerOutcome> {
+        assert_eq!(rejected, "test-bearer");
         self.renewals.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
+    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure> {
         let read = self.reads.fetch_add(1, Ordering::SeqCst);
         if read < self.token_refusals.load(Ordering::SeqCst) {
-            return Err(HandlerOutcome::ErrorWithDetail {
-                code: "fed_device_approval_refused".into(),
-                message: "cloud refused device approval request".into(),
-                detail: json!({"cloud_code":self.refusal_code.unwrap_or("device_token_expired"),"http_status":401,"retry_after_s":null}),
-            });
+            return Err(RequestFailure::for_bearer(
+                HandlerOutcome::ErrorWithDetail {
+                    code: "fed_device_approval_refused".into(),
+                    message: "cloud refused device approval request".into(),
+                    detail: json!({"cloud_code":self.refusal_code.unwrap_or("device_token_expired"),"http_status":401,"retry_after_s":null}),
+                },
+                "test-bearer",
+            ));
         }
         if self.fail {
-            Err(error("fed_target_unavailable", "cloud unavailable"))
+            Err(error("fed_target_unavailable", "cloud unavailable").into())
         } else {
             Ok(rows())
         }
