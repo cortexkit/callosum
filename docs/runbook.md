@@ -513,6 +513,24 @@ accepted. The operator confirmation for enabling a switch shows both the
 display-safe peer name and its full fingerprint. Pairing enables only the vault
 switch, and disabling a switch needs no operator prompt.
 
+### Manage which declared operations a phone can use
+
+A paired phone that proves a release build on its current connection gains the
+app operations declared by local modules. No edit to `fed-profile.json` is
+needed. A simulator, an app, a computer, or a phone without that proof gets no
+access from those declarations. Their configured profiles and sharing switches
+keep working as before.
+
+In **Connected Devices**, look for the phone's declared operations. Turn off
+an optional operation to withdraw its automatic grant for that phone only. If
+the row also says it is granted by the expose profile, the operation remains
+reachable until you remove it from that profile. You cannot turn off a required
+operation, but if you turned it off while it was optional, it stays off until
+you turn it back on. Trust backups preserve off switches; unpairing or pairing
+the phone again starts without the old switches. See the [declaration and switch wire
+contract](push-wire.md#declared-operations-for-release-proven-phones) for the
+current SUBC limits on unary management calls.
+
 ### Backfill a legacy peer's device class
 
 Only a peer with no recorded class can be backfilled. Changing an existing

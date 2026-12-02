@@ -1249,6 +1249,8 @@ struct RestartedReservations {
 }
 
 struct AdmissionSession {
+    /// Admission observes the proof; only the transport session owns it.
+    release_build: Weak<AtomicBool>,
     remote_pairing_ended: Option<CancellationToken>,
     handle: SessionHandle,
     generation: u64,
@@ -1312,6 +1314,7 @@ pub(crate) struct DispatchAuthoritySnapshot {
     /// known yet (see `SharingRegistry`). Their operations are never
     /// dispatched; refusals for them say "try again", not "not shared".
     pub unavailable_modules: Arc<BTreeSet<String>>,
+    pub declared_grants: Option<Arc<DeclarationGrants>>,
 }
 
 impl DispatchAuthoritySnapshot {
@@ -1343,6 +1346,7 @@ struct PeerAdmissionState {
     org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     static_expose: Arc<[ExposeEntry]>,
     named_shares: Vec<crate::sharing::Grant>,
+    declared_grants: Arc<DeclarationGrants>,
     /// Published with `named_shares`; see
     /// [`DispatchAuthoritySnapshot::unavailable_modules`].
     unavailable_modules: Arc<BTreeSet<String>>,
@@ -2365,6 +2369,7 @@ mod authority;
 mod away;
 
 mod catalog;
+mod declared_operations;
 pub(crate) mod federated;
 mod sharing;
 pub use catalog::new_catalog_credit_pool;
@@ -2374,6 +2379,8 @@ pub use catalog::new_startup_buffer_budget;
 pub use catalog::seed_catalog_hub;
 pub use catalog::spawn_catalog_hub;
 use catalog::*;
+pub use declared_operations::{handle_declared_operation_set, DECLARED_OPERATION_SET};
+pub(crate) use declared_operations::{DeclarationFence, DeclarationGrants};
 pub use sharing::SharingRegistry;
 
 mod compaction;
@@ -2469,6 +2476,7 @@ source_files!(
         "runtime/catalog.rs",
         "runtime/federated.rs",
         "runtime/sharing.rs",
+        "runtime/declared_operations.rs",
         "runtime/compaction.rs",
         "runtime/cpair_dial.rs",
         "runtime/dial.rs",

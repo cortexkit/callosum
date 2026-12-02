@@ -859,6 +859,20 @@ pub(super) fn roster_cli_compare_and_grant_tx(
                     StoreError::Backend(format!("clear re-paired sharing switches: {error}"))
                 })?;
         }
+        if table_exists(transaction, "declared_operation_off").map_err(|error| {
+            StoreError::Backend(format!("inspect declared operation off switches: {error}"))
+        })? {
+            transaction
+                .execute(
+                    "DELETE FROM declared_operation_off WHERE peer_pubkey_hex = ?1",
+                    [peer_pubkey_hex],
+                )
+                .map_err(|error| {
+                    StoreError::Backend(format!(
+                        "clear re-paired declared operation off switches: {error}"
+                    ))
+                })?;
+        }
         // Older daemon stores have no proof columns to clear. Where they exist,
         // erase the previous enrollment's proof in the roster grant transaction.
         if table_has_column(transaction, "roster", "attest_public_key")? {

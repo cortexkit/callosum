@@ -103,47 +103,20 @@ pub(super) async fn publish_catalog_if_changed(
             Some(Ok(current)) if current.phone_declarations == local.phone_declarations
         );
     if changed {
-        {
-            let current = shared.catalog_tx.borrow();
-            let previous = current.as_ref().and_then(|current| current.as_ref().ok());
-            for (module, declaration) in local.phone_declarations.iter() {
-                let before = previous.and_then(|catalog| catalog.phone_declarations.get(module));
-                if before != Some(declaration)
-                    && (before.is_some_and(|before| !before.operations.is_empty())
-                        || !declaration.operations.is_empty())
-                {
-                    tracing::info!(target: "runtime",
-                        "declared phone operations module={module} first_party={} count={} (not granted)",
-                        declaration.first_party, declaration.operations.len());
-                }
-            }
-            if let Some(previous) = previous {
-                for (module, declaration) in previous.phone_declarations.iter() {
-                    if !declaration.operations.is_empty()
-                        && !local.phone_declarations.contains_key(module)
-                    {
-                        tracing::info!(target: "runtime",
-                            "declared phone operations module={module} first_party={} count=0 (not granted)",
-                            declaration.first_party);
-                    }
-                }
-            }
-        }
-        if !reinstall {
-            // A retry can finish a declaration read without a new daemon
-            // generation. Its sharing projection is already installed.
-            shared.catalog_tx.send_replace(Some(Ok(Arc::new(local))));
-            return Ok(());
-        }
         let sharing = shared.sharing.clone();
         let store = Arc::clone(&shared.store);
         let catalog_tx = shared.catalog_tx.clone();
         crate::blocking::run_blocking("sharing catalog publication", move || {
-            if let Err(error) = sharing.catalog(&store, &local.sharing) {
-                tracing::error!(target: "runtime", "sharing declarations could not be installed: {error}");
+            // A filtered-read retry can complete without a new generation.
+            // In that case only the phone declaration projection is new.
+            if reinstall {
+                if let Err(error) = sharing.catalog(&store, &local.sharing) {
+                    tracing::error!(target: "runtime", "sharing declarations could not be installed: {error}");
+                }
             }
             // The sharing projection, including a fail-closed empty projection
             // on store error, must be installed before any peer sees this catalog.
+            sharing.catalog_declared_operations(Arc::clone(&local.phone_declarations));
             catalog_tx.send_replace(Some(Ok(Arc::new(local))));
         })
         .await
@@ -329,6 +302,7 @@ pub(super) async fn run_catalog_hub_loop(
                     next_poll = next_poll.min(tokio::time::Instant::now() + cadence);
                 }
             }
+            () = shared.dispatch.catalog_refresh_requested.notified() => pending = true,
             () = tokio::time::sleep_until(next_poll) => {
                 next_poll = tokio::time::Instant::now() + cadence;
                 pending = true;
@@ -342,7 +316,12 @@ pub(super) async fn run_catalog_hub_loop(
                 read = None;
                 match result {
                     Ok(publication) => {
-                        list_backoff = policy.initial;
+                        if shared.catalog.phone_declarations_incomplete() {
+                            next_poll = next_poll.min(tokio::time::Instant::now() + policy.delay(list_backoff));
+                            list_backoff = (list_backoff * 2).min(policy.cap);
+                        } else {
+                            list_backoff = policy.initial;
+                        }
                         if let Err(error) = publication {
                             tracing::error!(target: "runtime", "catalog publication task failed; stopping: {error}");
                             shared.shutdown.cancel();

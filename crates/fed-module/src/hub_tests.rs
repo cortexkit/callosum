@@ -1139,10 +1139,10 @@ async fn hub_missing_self_pin_retries_at_sixty_seconds_and_on_ckbus_restart() {
         "ckbus".into(),
         crate::subc::ModulePhoneDeclaration {
             operations: Default::default(),
-            first_party: true,
+            module_name: "ckbus".into(),
             incarnation: Some("daemon".into()),
             spawn: Some(2),
-            approved_digest: None,
+            effective_digest: None,
         },
     );
     let restart = tokio::time::Instant::now();

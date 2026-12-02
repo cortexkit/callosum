@@ -3,6 +3,54 @@ use super::*;
 const CLAUSTRUM_DECLARED: &str = "peer_sharing_claustrum_declared_v1";
 
 impl FedStore {
+    pub(crate) fn declared_operations_off(
+        &self,
+        peer: PublicKey,
+    ) -> Result<BTreeSet<(String, String, String)>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut rows = conn.prepare_cached(
+                "SELECT module, surface, name FROM declared_operation_off WHERE peer_pubkey_hex = ?1",
+            )?;
+            let rows = rows.query_map([peer.to_hex()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
+    pub(crate) fn declared_operation_set(
+        &self,
+        peer: PublicKey,
+        roster: &RosterEntry,
+        operation: (&str, &str, &str),
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let peer_hex = peer.to_hex();
+            // A write from a stale inventory cannot recreate an override for a
+            // device that was unpaired or re-paired in the meantime.
+            if roster::roster_entry_conn(&tx, &peer_hex)?.as_ref() != Some(roster) {
+                return Ok(false);
+            }
+            let (module, surface, name) = operation;
+            let params = rusqlite::params![peer_hex, module, surface, name];
+            if enabled {
+                tx.execute(
+                    "DELETE FROM declared_operation_off WHERE peer_pubkey_hex = ?1
+                     AND module = ?2 AND surface = ?3 AND name = ?4",
+                    params,
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO declared_operation_off (peer_pubkey_hex, module, surface, name)
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                    params,
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     /// The built-in must never return after a module upgrade or downgrade.
     /// Migration markers travel with trust exports and are not cleared on import.
     pub fn sharing_retire_builtin(&self) -> Result<(), StoreError> {

@@ -976,6 +976,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval management operations v1.2)",
         "source_path": "crates/fed-module/src/device_approvals_tests.rs",
     },
+    "test-vectors/declared-operations-v1/cases.json": {
+        "sha256": "c71afaa924f388eb5ad9c05b6c297f5852b389df4f4e689ce435eec0b96d9369",
+        "source_repo": "callosum (production-generated declared operation switches v1)",
+        "source_path": "crates/fed-module/src/runtime/declared_operations.rs",
+    },
     "test-vectors/local-management-watches-v1/cases.json": {
         "sha256": "9d599c359a0110f1ca2d8b062e7a138967a8b1e9cc7df8c4e4125bcd7061f5c3",
         "source_repo": "callosum (production-generated local management watch sequences v1)",
@@ -1379,6 +1384,8 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/framed-body-v1/manifest-unknown-operation.json": {"upload"},
     "test-vectors/framed-body-v1/manifest-watch-payload.json": {"upload"},
     "test-vectors/framed-body-v1/manifest-zero-payload-limit.json": {"upload"},
+    # The inventory harness's fixed phone profile exposes the synthetic module `remote`.
+    "test-vectors/declared-operations-v1/cases.json": {"remote"},
 }
 
 

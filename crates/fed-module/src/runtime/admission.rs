@@ -215,6 +215,7 @@ impl PeerAdmission {
                 org_grant_exposure: None,
                 static_expose: Arc::from([]),
                 named_shares: Vec::new(),
+                declared_grants: Arc::default(),
                 unavailable_modules: Arc::default(),
                 share_operations: Arc::from([]),
                 share_generation: 0,
@@ -556,7 +557,40 @@ impl PeerAdmission {
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
+            declared_grants: Self::release_phone_locked(&state)
+                .then(|| Arc::clone(&state.declared_grants)),
         }
+    }
+
+    fn release_phone_locked(state: &PeerAdmissionState) -> bool {
+        state
+            .roster_entry
+            .as_ref()
+            .and_then(|entry| entry.device_class)
+            == Some(DeviceClass::Phone)
+            && state.session.as_ref().is_some_and(|session| {
+                !session.fence.is_cancelled()
+                    && session
+                        .release_build
+                        .upgrade()
+                        .is_some_and(|release| release.load(Ordering::Acquire))
+            })
+    }
+
+    pub(super) fn session_release_build(&self, generation: u64) -> Arc<AtomicBool> {
+        let mut state = self.lock_state();
+        let Some(session) = state
+            .session
+            .as_mut()
+            .filter(|session| session.generation == generation)
+        else {
+            return Arc::new(AtomicBool::new(false));
+        };
+        session.release_build.upgrade().unwrap_or_else(|| {
+            let release = Arc::new(AtomicBool::new(false));
+            session.release_build = Arc::downgrade(&release);
+            release
+        })
     }
 
     #[cfg(test)]
@@ -1347,6 +1381,7 @@ impl PeerAdmission {
         let fence = CancellationToken::new();
         let authority = self.session_authority_snapshot(&state, generation);
         state.session = Some(AdmissionSession {
+            release_build: Weak::new(),
             remote_pairing_ended: None,
             handle,
             generation,
@@ -1767,7 +1802,15 @@ impl PeerAdmission {
                 ),
             }
         };
-        if !exposed {
+        let declaration_only = snapshot
+            .declaration_only_fence(peer, module, surface, name)
+            .is_some()
+            && Self::release_phone_locked(&state)
+            && state
+                .declared_grants
+                .get(module)
+                .is_some_and(|grant| grant.permits(surface, name));
+        if !exposed && !declaration_only {
             return Err("fed_admission_fenced");
         }
         if check_rename && state.scope_rename_pending {
@@ -2690,6 +2733,7 @@ impl PeerAdmission {
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
+            declared_grants: None,
         };
         Self::session_admission_open_locked(&state, &local, &snapshot).then(|| {
             InboundAdmissionPermit {

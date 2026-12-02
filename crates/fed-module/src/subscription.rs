@@ -519,8 +519,12 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
         op: &str,
         request: Vec<u8>,
         device_class: Option<&'static str>,
+        fence: Option<&crate::runtime::DeclarationFence>,
         _timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
+        if fence.is_some() {
+            return Err(FED_TARGET_UNAVAILABLE.to_string());
+        }
         self.subscribe(module, op, request, device_class).await
     }
     /// Close the peer's watch route to this module; its last subscription ended.
@@ -620,7 +624,7 @@ impl WatchRoutes for PeerWatchRoutes {
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let mut timings = crate::subc::PeerDispatchTimings::new();
         let outcome = self
-            .subscribe_timed(module, op, request, _device_class, &mut timings)
+            .subscribe_timed(module, op, request, _device_class, None, &mut timings)
             .await;
         timings.log(
             "watch open",
@@ -637,6 +641,7 @@ impl WatchRoutes for PeerWatchRoutes {
         _op: &str,
         request: Vec<u8>,
         _device_class: Option<&'static str>,
+        fence: Option<&crate::runtime::DeclarationFence>,
         timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
@@ -667,7 +672,7 @@ impl WatchRoutes for PeerWatchRoutes {
         );
         let watch = self
             .dispatch
-            .subscribe_management(module, identity, request, scope, timings)
+            .subscribe_management(module, identity, request, scope, fence, timings)
             .await?;
         Ok((
             Box::new(BudgetedWatch {
@@ -788,6 +793,7 @@ pub(crate) struct ServedSubscription {
     /// The peer's device class when the subscription opened. A later change
     /// means the module would now apply different device-class rules.
     device_class: Option<&'static str>,
+    declaration_fence: Option<crate::runtime::DeclarationFence>,
     opened_at: Instant,
     held: StdMutex<Option<HeldSubscription>>,
     lane: Arc<dyn NoticeLane>,
@@ -867,11 +873,13 @@ struct HeldSubscription {
 type StopRequest = oneshot::Receiver<oneshot::Sender<()>>;
 
 impl ServedSubscription {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
         module: String,
         op: String,
         device_class: Option<&'static str>,
+        declaration_fence: Option<crate::runtime::DeclarationFence>,
         slot: SubscriptionSlot,
         lane: Arc<dyn NoticeLane>,
         live_count: LiveCount,
@@ -882,6 +890,7 @@ impl ServedSubscription {
             module,
             op,
             device_class,
+            declaration_fence,
             opened_at: Instant::now(),
             held: StdMutex::new(Some(HeldSubscription { stop, _slot: slot })),
             lane,
@@ -1262,12 +1271,16 @@ impl SubscriptionRelay {
         }
         let static_expose = &snapshot.static_expose;
         let org_grant = snapshot.org_grant_exposure.as_deref();
+        let declared = snapshot
+            .declaration_fence(module, crate::forwarder::CallSurfaceKind::Management, op)
+            .is_some();
         // A module named by either the static profile or the org grant is
         // configured. An org grant of `Some([])` therefore leaves a statically
         // exposed module configured, and the exposure check refuses it.
-        if !self
-            .peer
-            .configured_module(module, static_expose, org_grant)
+        if !declared
+            && !self
+                .peer
+                .configured_module(module, static_expose, org_grant)
             && !self.peer.configured_module(module, static_expose, None)
         {
             return Err(FED_UNKNOWN_MODULE);
@@ -1277,6 +1290,17 @@ impl SubscriptionRelay {
             let Some(Ok(catalog)) = catalog.as_ref() else {
                 return Err(FED_TARGET_UNAVAILABLE);
             };
+            if snapshot
+                .declaration_only_fence(
+                    &self.peer,
+                    module,
+                    crate::forwarder::CallSurfaceKind::Management,
+                    op,
+                )
+                .is_some_and(|fence| !fence.matches_catalog(catalog, module))
+            {
+                return Err(FED_TARGET_UNAVAILABLE);
+            }
             let Some(local) = catalog
                 .modules
                 .iter()
@@ -1290,13 +1314,14 @@ impl SubscriptionRelay {
             return Err(FED_TARGET_UNAVAILABLE);
         }
         if NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
-            || !self.peer.exposes_operation(
-                module,
-                op,
-                snapshot.effective_verified,
-                static_expose,
-                org_grant,
-            )
+            || (!declared
+                && !self.peer.exposes_operation(
+                    module,
+                    op,
+                    snapshot.effective_verified,
+                    static_expose,
+                    org_grant,
+                ))
         {
             return Err(FED_NOT_EXPOSED);
         }
@@ -1355,6 +1380,12 @@ impl SubscriptionRelay {
             slot,
             snapshot,
         } = admitted;
+        let declaration_fence = snapshot.declaration_only_fence(
+            &self.peer,
+            &module,
+            crate::forwarder::CallSurfaceKind::Management,
+            &op,
+        );
         let subscribed = {
             let _opening = timings
                 .measure(
@@ -1363,9 +1394,25 @@ impl SubscriptionRelay {
                 )
                 .await;
             let device_class = self.authority.device_class();
-            self.routes
-                .subscribe_timed(&module, &op, request, device_class, &mut timings)
-                .await
+            if declaration_fence.is_some()
+                && self
+                    .authority
+                    .still_exposed(&self.peer, &module, &op, &snapshot)
+                    .is_err()
+            {
+                Err(FED_NOT_EXPOSED.to_string())
+            } else {
+                self.routes
+                    .subscribe_timed(
+                        &module,
+                        &op,
+                        request,
+                        device_class,
+                        declaration_fence,
+                        &mut timings,
+                    )
+                    .await
+            }
         };
         let (mut watch, device_class) = match subscribed {
             Ok(subscribed) => subscribed,
@@ -1456,8 +1503,16 @@ impl SubscriptionRelay {
             Some(self.peer.public_key),
         );
         let lane = self.wire.notice_lane(id);
-        let (served, stop) =
-            ServedSubscription::new(id, module, op, device_class, slot, lane, live_count);
+        let (served, stop) = ServedSubscription::new(
+            id,
+            module,
+            op,
+            device_class,
+            declaration_fence.cloned(),
+            slot,
+            lane,
+            live_count,
+        );
         let ending = {
             let mut entries = self.entries();
             match entries.remove(&id) {
@@ -1798,15 +1853,27 @@ impl SubscriptionRelay {
                             .is_none_or(|local| local.is_watch_operation(&served.op)),
                         _ => true,
                     };
+                    let profile_grants = self.peer.exposes_operation(
+                        &served.module,
+                        &served.op,
+                        true,
+                        &snapshot.static_expose,
+                        snapshot.org_grant_exposure.as_deref(),
+                    );
+                    // A watch that loses profile authority cannot silently
+                    // switch to an unverified declaration route. A declared
+                    // watch can stay open only under the fence it opened with.
+                    let declaration_grants =
+                        served.declaration_fence.as_ref().is_some_and(|fence| {
+                            snapshot.declaration_fence(
+                                &served.module,
+                                crate::forwarder::CallSurfaceKind::Management,
+                                &served.op,
+                            ) == Some(fence)
+                        });
                     let exposed = !snapshot.exposure_indeterminate
                         && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&served.op.as_str())
-                        && self.peer.exposes_operation(
-                            &served.module,
-                            &served.op,
-                            true,
-                            &snapshot.static_expose,
-                            snapshot.org_grant_exposure.as_deref(),
-                        );
+                        && (profile_grants || declaration_grants);
                     // A module that is merely not back yet is not a withdrawal:
                     // the origin may reopen the watch once it returns.
                     let reason = if snapshot.module_unavailable(&served.module) {
@@ -2372,6 +2439,7 @@ pub(crate) mod test_support {
                     exposure_provenance: crate::store::ExposureProvenance::Local,
                     exposure_generation: 0,
                     unavailable_modules: Default::default(),
+                    declared_grants: None,
                 }),
                 gate_open: AtomicBool::new(true),
                 membership_refused: AtomicBool::new(false),

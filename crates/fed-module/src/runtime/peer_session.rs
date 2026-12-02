@@ -682,7 +682,7 @@ pub(crate) fn device_class_identity(
 
 /// The deduplication key of the last catalog snapshot a session sent; see
 /// `PeerSession::sent_catalog_key`.
-pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool);
+pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool);
 
 pub(super) fn peer_bind_identity(
     peer: &Peer,
@@ -1698,7 +1698,7 @@ impl PeerSession {
         #[cfg(test)]
         self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
         let class = authority.device_class;
-        let static_expose: Vec<_> = authority
+        let mut static_expose: Vec<_> = authority
             .static_expose
             .iter()
             .filter(|entry| match entry {
@@ -1716,12 +1716,30 @@ impl PeerSession {
             })
             .cloned()
             .collect();
+        // The pinned SDK can serve tools and watches, but does not preserve
+        // unary reply flags. Do not advertise new unary management access.
+        let declared = authority
+            .declaration_entries(local)
+            .filter(|entry| match entry {
+                ExposeEntry::Tool { .. } => true,
+                ExposeEntry::Operation { module, operation } => local
+                    .modules
+                    .iter()
+                    .find(|local| local.module_id == *module)
+                    .is_some_and(|local| local.is_watch_operation(operation)),
+            });
+        let mut org_grant = authority.org_grant_exposure.as_deref().map(<[_]>::to_vec);
+        if let Some(org_grant) = &mut org_grant {
+            org_grant.extend(declared);
+        } else {
+            static_expose.extend(declared);
+        }
         let body_value = build_snapshot_with_exposure(
             &local.modules,
             self.peer(),
             authority.effective_verified && !authority.exposure_indeterminate,
             &static_expose,
-            authority.org_grant_exposure.as_deref(),
+            org_grant.as_deref(),
             self.negotiated.peer_supports_mgmt(),
             self.negotiated.peer_supports_subscriptions(),
             self.negotiated.peer_supports_framed_calls(),
@@ -1866,6 +1884,7 @@ impl PeerSession {
                 && self.release_build.load(Ordering::Acquire)
                 && self.negotiated.peer_supports_mgmt(),
             held,
+            authority.declared_grants.is_some(),
         )
     }
 
@@ -2836,9 +2855,8 @@ impl PeerSession {
             SessionAssertionOutcome::Verified(_) => {
                 self.release_build.store(true, Ordering::Release);
                 self.log_release_build("release build verified");
-                // The verified session is now offered the phone consent-key
-                // operations; wake the session loop to send a snapshot
-                // listing them.
+                // A verified session can now see consent-key and declared
+                // operations. Wake the session loop to publish them.
                 self.link
                     .admission
                     .catalog_authority_changed

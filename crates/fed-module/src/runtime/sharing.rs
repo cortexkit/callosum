@@ -1,5 +1,7 @@
+use super::declared_operations::{self, DeclarationCatalog, OperationOverrides};
 use super::*;
 use crate::sharing::{Approval, Declarations, Grant, Share};
+use crate::subc::PhoneOperationSurface;
 
 type Approvals = BTreeMap<(String, String), Approval>;
 
@@ -7,6 +9,8 @@ type Approvals = BTreeMap<(String, String), Approval>;
 struct RegistryState {
     declarations: BTreeMap<(String, String), Share>,
     peers: HashMap<PublicKey, (Weak<PeerAdmission>, Approvals)>,
+    phone_declarations: DeclarationCatalog,
+    phone_overrides: HashMap<PublicKey, OperationOverrides>,
     builtin_retired: Option<bool>,
     builtin_retirement_seen: bool,
     /// Modules listed by the last successfully installed catalog; `None`
@@ -75,6 +79,130 @@ fn projection(state: &RegistryState, approvals: &Approvals) -> (Vec<Grant>, BTre
 }
 
 impl SharingRegistry {
+    pub(super) fn catalog_declared_operations(&self, catalog: DeclarationCatalog) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.phone_declarations == catalog {
+            return;
+        }
+        let before = std::mem::replace(&mut state.phone_declarations, catalog);
+        let mut counts = BTreeMap::<String, (BTreeSet<_>, usize)>::new();
+        for (key, (admission, _)) in &state.peers {
+            let Some(admission) = admission.upgrade() else {
+                continue;
+            };
+            admission.set_declared_grants(declared_operations::project_grants(
+                &state.phone_declarations,
+                state.phone_overrides.get(key),
+            ));
+            let snapshot = admission.authority_snapshot();
+            if let Some(grants) = snapshot
+                .declared_grants
+                .filter(|_| snapshot.effective_verified && !snapshot.exposure_indeterminate)
+            {
+                for (module, grant) in grants.iter() {
+                    // Counts name only operations actually granted, after switches.
+                    let (operations, devices) = counts.entry(module.clone()).or_default();
+                    operations.extend(grant.operations().iter().cloned());
+                    *devices += 1;
+                }
+            }
+        }
+        for module in before
+            .keys()
+            .chain(state.phone_declarations.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let previous = before.get(module);
+            let current = state.phone_declarations.get(module);
+            if previous != current
+                && [previous, current]
+                    .into_iter()
+                    .flatten()
+                    .any(|d| !d.operations.is_empty())
+            {
+                let (operations, devices) = counts
+                    .get(module.as_str())
+                    .map_or((0, 0), |(ops, count)| (ops.len(), *count));
+                tracing::info!(target: "runtime", module, operations, devices, "updated declared phone operation grants");
+            }
+        }
+    }
+
+    pub(super) fn declared_operations_for_device(
+        &self,
+        store: &FedStore,
+        key: PublicKey,
+        profile_expose: &[ExposeEntry],
+    ) -> Result<Vec<serde_json::Value>, StoreError> {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let off = store.declared_operations_off(key)?;
+        Ok(declared_operations::available_operations(
+            &state.phone_declarations,
+            &off,
+            profile_expose,
+        ))
+    }
+
+    pub(super) fn set_declared_operation(
+        &self,
+        store: &FedStore,
+        peer: PublicKey,
+        roster: &RosterEntry,
+        operation: (String, PhoneOperationSurface, String),
+        enabled: bool,
+    ) -> Result<(), subc_client_rs::HandlerOutcome> {
+        use crate::sharing::error;
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let (module, surface, name) = operation;
+        let required = declared_operations::declared_operation(
+            &state.phone_declarations,
+            &module,
+            surface,
+            &name,
+        )
+        .ok_or_else(|| error("fed_bad_request", "operation is not declared for phones"))?;
+        if required && !enabled {
+            return Err(error(
+                "fed_bad_request",
+                "required operations cannot be disabled",
+            ));
+        }
+        let saved = store
+            .declared_operation_set(peer, roster, (&module, surface.as_str(), &name), enabled)
+            .map_err(|_| {
+                error(
+                    "fed_target_unavailable",
+                    "could not save declared operation switch",
+                )
+            })?;
+        if !saved {
+            return Err(error("fed_not_paired", "device is no longer paired"));
+        }
+        if let Some(admission) = state
+            .peers
+            .get(&peer)
+            .and_then(|(admission, _)| admission.upgrade())
+        {
+            // Read back under the same registry lock so a concurrent catalog
+            // install and a switch write cannot publish in the wrong order.
+            let result = store.declared_operations_off(peer);
+            match result {
+                Ok(off) => {
+                    state.phone_overrides.insert(peer, off);
+                }
+                Err(error) => {
+                    state.phone_overrides.remove(&peer);
+                    tracing::warn!(target: "runtime", %error, "could not reload declared operation switches");
+                }
+            }
+            admission.set_declared_grants(declared_operations::project_grants(
+                &state.phone_declarations,
+                state.phone_overrides.get(&peer),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn catalog(
         &self,
         store: &FedStore,
@@ -174,15 +302,28 @@ impl SharingRegistry {
         self.run_work_hook("register");
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let approvals = store.sharing_approvals(peer);
+        let op_overrides = store.declared_operations_off(peer);
         // A re-pair may have replaced every switch. A failed reload must not
         // retain authority from the previous pairing while trust is published.
         let loaded = approvals.as_ref().cloned().unwrap_or_default();
         let (grants, unavailable) = projection(&state, &loaded);
         admission.set_named_shares(grants, unavailable);
+        match op_overrides.as_ref() {
+            Ok(off) => {
+                state.phone_overrides.insert(peer, off.clone());
+            }
+            Err(_) => {
+                state.phone_overrides.remove(&peer);
+            }
+        }
+        admission.set_declared_grants(declared_operations::project_grants(
+            &state.phone_declarations,
+            state.phone_overrides.get(&peer),
+        ));
         state
             .peers
             .insert(peer, (Arc::downgrade(admission), loaded));
-        approvals.map(|_| ())
+        approvals.and(op_overrides).map(|_| ())
     }
 
     #[cfg(test)]
@@ -280,6 +421,23 @@ impl SharingRegistry {
 }
 
 impl PeerAdmission {
+    fn set_declared_grants(&self, grants: DeclarationGrants) {
+        let mut state = self.lock_state();
+        if *state.declared_grants == grants {
+            return;
+        }
+        state.declared_grants = Arc::new(grants);
+        if let Some(next) =
+            Self::checked_generation_increment(state.capability_generation, "capability_generation")
+        {
+            state.capability_generation = next;
+        } else {
+            Self::close_locked(&mut state, "capability generation exhausted");
+        }
+        drop(state);
+        self.publish_authority_change();
+    }
+
     /// Publish a peer's grants together with its unavailable modules, under
     /// one capability generation, so every check that reads one reads the
     /// other from the same publication.

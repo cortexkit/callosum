@@ -150,6 +150,7 @@ pub struct CatalogClient {
     probe_scope_capabilities: std::sync::atomic::AtomicBool,
     daemon_version: std::sync::RwLock<Option<String>>,
     phone_declarations: Mutex<PhoneDeclarationCache>,
+    phone_declarations_incomplete: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -177,9 +178,7 @@ pub struct LocalCatalog {
     pub generation: u64,
     pub modules: Vec<LocalModule>,
     pub sharing: crate::sharing::Declarations,
-    /// Observations only, each carrying the registration it was checked against.
-    /// A failed refresh can retain an older observation beside a newer catalog.
-    /// No exposure or admission path consumes these declarations yet.
+    /// Effective declarations paired with the registration they authorize.
     pub phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
 }
 
@@ -187,6 +186,7 @@ pub struct LocalCatalog {
 pub enum PhoneAudience {
     Phone,
     Simulator,
+    App,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,15 +195,38 @@ pub enum PhoneOperationSurface {
     Tool,
 }
 
-pub type PhoneOperations = BTreeMap<(PhoneOperationSurface, String), BTreeSet<PhoneAudience>>;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PhoneOperation {
+    pub audiences: BTreeSet<PhoneAudience>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+}
+
+pub type PhoneOperations = BTreeMap<(PhoneOperationSurface, String), PhoneOperation>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModulePhoneDeclaration {
     pub operations: PhoneOperations,
-    pub first_party: bool,
+    pub module_name: String,
     pub incarnation: Option<String>,
     pub spawn: Option<u64>,
-    pub approved_digest: Option<String>,
+    pub effective_digest: Option<String>,
+}
+
+impl ModulePhoneDeclaration {
+    fn for_entry(entry: &CatalogEntry, operations: PhoneOperations) -> Self {
+        Self {
+            operations,
+            module_name: entry
+                .display_name
+                .clone()
+                .unwrap_or_else(|| entry.module_id.clone()),
+            incarnation: entry.incarnation.clone(),
+            spawn: entry.spawn,
+            effective_digest: entry.effective_declarations_digest.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -289,6 +312,7 @@ fn parse_phone_operations(
             .filter_map(|audience| match audience.as_str() {
                 Some("phone") => Some(PhoneAudience::Phone),
                 Some("simulator") => Some(PhoneAudience::Simulator),
+                Some("app") => Some(PhoneAudience::App),
                 Some(audience) => {
                     tracing::debug!(target: "subc", module = %entry.module_id, %audience,
                         "ignoring unknown phone operation audience");
@@ -301,10 +325,26 @@ fn parse_phone_operations(
             })
             .collect();
         if !audiences.is_empty() {
-            operations
-                .entry((surface, name.to_owned()))
-                .or_default()
-                .extend(audiences);
+            let parsed = operations.entry((surface, name.to_owned())).or_default();
+            // Metadata for a phone must come from an entry intended for phones.
+            if audiences.contains(&PhoneAudience::Phone) {
+                let display = |field, limit| {
+                    let text = operation.get(field)?.as_str()?;
+                    let safe = fed_core::pairing::display_safe(text);
+                    (safe == text && !safe.trim().is_empty() && safe.chars().count() <= limit)
+                        .then_some(safe)
+                };
+                parsed.title = parsed.title.take().or_else(|| display("title", 60));
+                parsed.description = parsed
+                    .description
+                    .take()
+                    .or_else(|| display("description", 120));
+                parsed.required |= operation
+                    .get("required")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
+            }
+            parsed.audiences.extend(audiences);
         }
     }
     (
@@ -324,6 +364,7 @@ impl CatalogClient {
             probe_scope_capabilities: Default::default(),
             daemon_version: Default::default(),
             phone_declarations: Default::default(),
+            phone_declarations_incomplete: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -340,6 +381,7 @@ impl CatalogClient {
             probe_scope_capabilities: Default::default(),
             daemon_version: Default::default(),
             phone_declarations: Default::default(),
+            phone_declarations_incomplete: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -462,6 +504,7 @@ impl CatalogClient {
             }
         };
         let mut warnings = Vec::new();
+        let mut incomplete = false;
         next.modules
             .retain(|id, _| modules.iter().any(|entry| &entry.module_id == id));
         for entry in &modules {
@@ -470,9 +513,9 @@ impl CatalogClient {
             }
             let previous = next.modules.get(&entry.module_id);
             let changed_digest = previous.is_none_or(|previous| {
-                previous.parsed.approved_digest != entry.approved_declarations_digest
+                previous.parsed.effective_digest != entry.effective_declarations_digest
             });
-            let raw = if entry.approved_declarations_digest.is_none() {
+            let raw = if entry.effective_declarations_digest.is_none() {
                 None
             } else if changed_digest {
                 let Some(remaining) = deadline
@@ -481,6 +524,7 @@ impl CatalogClient {
                 else {
                     tracing::debug!(target: "subc", module = %entry.module_id,
                         "declaration read budget exhausted; retrying next poll");
+                    incomplete = true;
                     continue;
                 };
                 let filtered = match self.catalog_read(Some(&entry.module_id), remaining).await {
@@ -488,6 +532,7 @@ impl CatalogClient {
                     Err(error) => {
                         tracing::debug!(target: "subc", module = %entry.module_id, %error,
                             "declaration read failed; retrying next poll");
+                        incomplete = true;
                         continue;
                     }
                 };
@@ -495,15 +540,16 @@ impl CatalogClient {
                     .into_iter()
                     .find(|filtered| filtered.module_id == entry.module_id);
                 let Some(filtered) = filtered.filter(|filtered| {
-                    filtered.approved_declarations_digest == entry.approved_declarations_digest
+                    filtered.effective_declarations_digest == entry.effective_declarations_digest
                         && filtered.incarnation == entry.incarnation
                         && filtered.spawn == entry.spawn
                 }) else {
                     tracing::debug!(target: "subc", module = %entry.module_id, "catalog changed during declaration read; retrying next poll");
+                    incomplete = true;
                     continue;
                 };
                 filtered
-                    .approved_declarations
+                    .effective_declarations
                     .and_then(|mut declarations| declarations.remove(provider))
             } else {
                 previous.and_then(|previous| previous.raw.clone())
@@ -515,29 +561,37 @@ impl CatalogClient {
             {
                 warnings.push((&entry.module_id, warning));
             }
-            let parsed = ModulePhoneDeclaration {
-                operations,
-                first_party: entry.first_party.unwrap_or(false),
-                incarnation: entry.incarnation.clone(),
-                spawn: entry.spawn,
-                approved_digest: entry.approved_declarations_digest.clone(),
-            };
+            let parsed = ModulePhoneDeclaration::for_entry(entry, operations);
             next.modules.insert(
                 entry.module_id.clone(),
                 CachedPhoneDeclaration { raw, parsed },
             );
         }
-        let phone_declarations = next
-            .modules
+        let phone_declarations = modules
             .iter()
-            .map(|(id, cached)| (id.clone(), cached.parsed.clone()))
+            .filter(|entry| fed_core::profile::valid_identifier(&entry.module_id))
+            .map(|entry| {
+                let parsed = next
+                    .modules
+                    .get(&entry.module_id)
+                    .filter(|cached| {
+                        cached.parsed.effective_digest == entry.effective_declarations_digest
+                    })
+                    .map_or_else(
+                        || ModulePhoneDeclaration::for_entry(entry, PhoneOperations::new()),
+                        |cached| cached.parsed.clone(),
+                    );
+                (entry.module_id.clone(), parsed)
+            })
             .collect::<BTreeMap<_, _>>()
             .into();
         next.generation = Some(generation);
-        // Failed or raced reads left their old entries untouched. Plain catalog
-        // publication must continue, and the cached approved digest must not
-        // change until a matching declaration read succeeds.
+        // Keep the last successful read for retry bookkeeping, but publish no
+        // grants for an unread digest. Registration tracking still uses the
+        // current unfiltered catalog entry, even without any declarations.
         *cache = next;
+        self.phone_declarations_incomplete
+            .store(incomplete, std::sync::atomic::Ordering::Release);
         for (module, warning) in warnings {
             tracing::warn!(target: "subc", %module, "{warning}");
         }
@@ -555,6 +609,11 @@ impl CatalogClient {
             sharing,
             phone_declarations,
         })
+    }
+
+    pub(crate) fn phone_declarations_incomplete(&self) -> bool {
+        self.phone_declarations_incomplete
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     async fn catalog_read(
@@ -1261,6 +1320,7 @@ pub struct PeerDispatch {
 
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
+    pub(crate) catalog_refresh_requested: tokio::sync::Notify,
     pub(crate) remote_provider_registrations: crate::runtime::remote_providers::Registrations,
     pub(crate) federated_scopes:
         std::sync::OnceLock<Arc<crate::runtime::federated::FederatedScopes>>,
@@ -1980,6 +2040,7 @@ impl ConsumerDispatchShared {
         let consumer =
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
+            catalog_refresh_requested: tokio::sync::Notify::new(),
             consumer: Some(Arc::new(consumer)),
             remote_provider_registrations: Default::default(),
             #[cfg(test)]
@@ -2076,6 +2137,7 @@ impl DispatchTestHooks {
 impl ConsumerDispatchShared {
     pub(crate) fn disconnected() -> Arc<Self> {
         Arc::new(Self {
+            catalog_refresh_requested: tokio::sync::Notify::new(),
             consumer: None,
             remote_provider_registrations: Default::default(),
             test_hooks: DispatchTestHooks::default(),
@@ -2354,6 +2416,38 @@ fn module_watch_end(closed: Result<(), CallError>) -> crate::subscription::Modul
 }
 
 impl ConsumerDispatchShared {
+    async fn open_declared_route(
+        &self,
+        consumer: &SubcConsumer,
+        target: RouteTarget,
+        identity: BindIdentity,
+        mut opts: CallOptions,
+        fence: &crate::runtime::DeclarationFence,
+    ) -> Result<RouteHandle, String> {
+        if !identity.harness.starts_with("fed-phone:")
+            || identity.build_class.as_deref() != Some(subc_protocol::BUILD_CLASS_PRODUCTION)
+        {
+            return Err("the phone session has not proved a release build".into());
+        }
+        let opened = match opts.scope.take() {
+            Some(scope) => {
+                consumer
+                    .open_route_scoped(target, identity, scope, opts)
+                    .await
+            }
+            None => consumer.open_route(target, identity, opts).await,
+        }
+        .map_err(|error| error.to_string())?;
+        if !consumer
+            .route_target(&opened)
+            .is_some_and(|target| fence.matches(&target))
+        {
+            self.catalog_refresh_requested.notify_one();
+            return Err("declared operation target changed; refreshing the catalog".into());
+        }
+        Ok(opened)
+    }
+
     /// Open a held subscription on a module's management surface for a
     /// peer's watch route. `request` is the complete `{method, params}` body.
     pub(crate) async fn subscribe_management(
@@ -2362,6 +2456,7 @@ impl ConsumerDispatchShared {
         identity: BindIdentity,
         request: Vec<u8>,
         scope: Option<subc_protocol::scope::ScopeSelector>,
+        fence: Option<&crate::runtime::DeclarationFence>,
         timings: &mut PeerDispatchTimings,
     ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
         let target = RouteTarget::ManagementSurface {
@@ -2379,21 +2474,38 @@ impl ConsumerDispatchShared {
             return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
         let subscription = timings
-            .measure(
-                PeerDispatchStage::Call,
-                consumer.subscribe(
-                    target,
-                    identity,
-                    request,
-                    subc_client_rs::SubscribeOptions {
-                        scope,
-                        event_buffer: crate::subscription::MODULE_EVENT_BUFFER,
-                        ..subc_client_rs::SubscribeOptions::default()
-                    },
-                ),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+            .measure(PeerDispatchStage::Call, async {
+                let mut opts = subc_client_rs::SubscribeOptions {
+                    scope,
+                    event_buffer: crate::subscription::MODULE_EVENT_BUFFER,
+                    ..subc_client_rs::SubscribeOptions::default()
+                };
+                if let Some(fence) = fence {
+                    let route = self
+                        .open_declared_route(
+                            consumer,
+                            target,
+                            identity,
+                            CallOptions {
+                                scope: opts.scope.take(),
+                                timeout: opts.route_open_timeout,
+                                ..CallOptions::default()
+                            },
+                            fence,
+                        )
+                        .await?;
+                    consumer
+                        .subscribe_route(&route, request, opts)
+                        .await
+                        .map_err(|error| error.to_string())
+                } else {
+                    consumer
+                        .subscribe(target, identity, request, opts)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            })
+            .await?;
         Ok(Box::new(subscription))
     }
 
@@ -3043,6 +3155,16 @@ impl LocalDispatch for PeerDispatch {
         if crate::consent_key::is_phone_consent_key_call(module, surface, &name) {
             finish!(self.serve_consent_key_call(&body, framed).await);
         }
+        let declaration_fence = prepared.declaration_fence.take();
+        if declaration_fence.is_some() && (framed || surface == CallSurfaceKind::Management) {
+            // The SDK's pinned unary API can neither send a framed body nor
+            // preserve the reply's binary flag. A managed call could reopen on
+            // a different registration, so it cannot substitute for that API.
+            finish!(DispatchOutcome::NotDispatched(
+                "the local SDK cannot fence a unary management call".into(),
+                None,
+            ));
+        }
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -3206,6 +3328,36 @@ impl LocalDispatch for PeerDispatch {
         // The handle stays findable for exactly as long as this call can still
         // be cancelled: the SDK sends nothing for a call whose reply future is
         // gone.
+        if let Some(fence) = declaration_fence {
+            let outcome = timings
+                .measure(PeerDispatchStage::Call, async {
+                    let mut request_options = opts.clone();
+                    request_options.scope = None;
+                    let route = match self
+                        .inner
+                        .open_declared_route(consumer, target, identity, opts, &fence)
+                        .await
+                    {
+                        Ok(route) => route,
+                        Err(reason) => return DispatchOutcome::NotDispatched(reason, None),
+                    };
+                    // Tools have JSON replies by contract. Send on the checked
+                    // handle rather than letting a managed call reopen elsewhere.
+                    let (cancel, reply) =
+                        consumer.request_cancellable(&route, body, request_options);
+                    let _pending = self.pending_cancels.register(effect, cancel);
+                    match reply.await {
+                        Ok(body) => DispatchOutcome::Response {
+                            body,
+                            binary: false,
+                        },
+                        Err(error) => classify_call_error(error),
+                    }
+                })
+                .await;
+            finish!(outcome);
+        }
+
         let reply = if framed {
             // The forwarder built `body` with the same codec, so it decodes;
             // failing here is a local bug, caught before anything is sent.
@@ -3316,6 +3468,193 @@ fn peer_route_permits_call(
 mod consumed_route_tests {
     use super::*;
     use crate::subscription::{PeerWatchRoutes, WatchRoutes};
+
+    async fn declared_tool_against_target(target: serde_json::Value, should_send: bool) {
+        let (inner, mut daemon) =
+            scripted_daemon::start_with_manual_route_opens("declared-tool").await;
+        let mut identity = BindIdentity::new("fed-phone:test", "test");
+        identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+        let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
+        let mut call = tokio::spawn(async move {
+            dispatch
+                .call_prepared(
+                    &fed_core::frame::EffectRef {
+                        incarnation: "test".into(),
+                        seq: 1,
+                    },
+                    "quota",
+                    "read",
+                    CallSurfaceKind::Tool,
+                    br#"{"name":"read","arguments":{}}"#.to_vec(),
+                    false,
+                    crate::forwarder::PreparedDispatch {
+                        declaration_fence: Some(crate::runtime::DeclarationFence::scripted()),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+        let open = daemon.next_of(FrameType::Request).await;
+        assert_eq!(open.header.channel, 0);
+        use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+        daemon.send(scripted_daemon::reply(
+            FrameType::Response,
+            0,
+            0,
+            open.header.corr,
+            serde_json::to_vec(
+                &serde_json::json!({"op":"route.open","route_channel":FIRST_ROUTE_CHANNEL,
+                "route_epoch":ROUTE_EPOCH,"target":target}),
+            )
+            .unwrap(),
+        ));
+        let result = tokio::select! {
+            result = &mut call => result.unwrap(),
+            request = daemon.next_of(FrameType::Request) => {
+                assert!(should_send, "a declaration mismatch sent a module request");
+                assert_eq!((request.header.channel, request.header.epoch), (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH));
+                daemon.send(scripted_daemon::reply(FrameType::Response, request.header.channel,
+                    request.header.epoch, request.header.corr, b"{}".to_vec()));
+                timeout(Duration::from_secs(30), call).await.unwrap().unwrap()
+            }
+        };
+        if should_send {
+            assert!(
+                matches!(result, DispatchOutcome::Response { binary: false, .. }),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, DispatchOutcome::NotDispatched(_, None)),
+                "{result:?}"
+            );
+            timeout(
+                Duration::from_secs(30),
+                inner.catalog_refresh_requested.notified(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_operation_digest_mismatch_is_never_sent() {
+        declared_tool_against_target(
+            serde_json::json!({"kind":"spawn","spawn":7,"incarnation":"daemon",
+            "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
+            "effective_declarations_digest":"a".repeat(64)}),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn declared_operation_prefix_child_is_never_sent() {
+        declared_tool_against_target(
+            serde_json::json!({"kind":"prefix","incarnation":"daemon","first_party":false}),
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn declared_operation_matched_target_dispatches() {
+        declared_tool_against_target(
+            serde_json::json!({"kind":"spawn","spawn":7,"incarnation":"daemon",
+            "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
+            "effective_declarations_digest":"b".repeat(64)}),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn declared_operation_watch_sends_only_on_the_checked_route() {
+        for matches in [true, false] {
+            let (inner, mut daemon) =
+                scripted_daemon::start_with_manual_route_opens("declared-watch").await;
+            let mut identity = BindIdentity::new("fed-phone:test", "test:watch");
+            identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+            let dispatch = Arc::clone(&inner);
+            let mut watch = tokio::spawn(async move {
+                dispatch
+                    .subscribe_management(
+                        "quota",
+                        identity,
+                        b"{}".to_vec(),
+                        None,
+                        Some(&crate::runtime::DeclarationFence::scripted()),
+                        &mut PeerDispatchTimings::new(),
+                    )
+                    .await
+            });
+            let open = daemon.next_of(FrameType::Request).await;
+            assert_eq!(open.header.channel, 0);
+            use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+            let digest = if matches { "b" } else { "a" }.repeat(64);
+            daemon.send(scripted_daemon::reply(
+                FrameType::Response, 0, 0, open.header.corr,
+                serde_json::to_vec(&serde_json::json!({"op":"route.open","route_channel":FIRST_ROUTE_CHANNEL,
+                    "route_epoch":ROUTE_EPOCH,"target":{"kind":"spawn","spawn":7,"incarnation":"daemon",
+                    "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
+                    "effective_declarations_digest":digest}})).unwrap(),
+            ));
+            if matches {
+                let active = timeout(Duration::from_secs(30), watch)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expect("the matched target opens a watch");
+                let request = daemon.next_of(FrameType::Request).await;
+                assert_eq!(
+                    (request.header.channel, request.header.epoch),
+                    (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH)
+                );
+                drop(active);
+            } else {
+                tokio::select! {
+                    result = &mut watch => assert!(result.unwrap().is_err()),
+                    _ = daemon.next_of(FrameType::Request) => panic!("a mismatch sent a module watch request"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_operation_unary_management_and_framed_calls_are_never_sent() {
+        let inner = ConsumerDispatchShared::disconnected();
+        inner.set_scripted_outcome(DispatchOutcome::Response {
+            body: vec![],
+            binary: false,
+        });
+        let mut identity = BindIdentity::new("fed-phone:test", "test");
+        identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+        let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
+        for framed in [false, true] {
+            let result = dispatch
+                .call_prepared(
+                    &fed_core::frame::EffectRef {
+                        incarnation: "test".into(),
+                        seq: 1,
+                    },
+                    "quota",
+                    "usage.get",
+                    CallSurfaceKind::Management,
+                    vec![],
+                    framed,
+                    crate::forwarder::PreparedDispatch {
+                        declaration_fence: Some(crate::runtime::DeclarationFence::scripted()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            assert!(
+                matches!(result, DispatchOutcome::NotDispatched(_, None)),
+                "{result:?}"
+            );
+        }
+        assert_eq!(inner.dispatched_calls(), 0);
+    }
 
     #[tokio::test]
     async fn slow_peer_watch_open_includes_sdk_route_open_and_keeps_fast_opens_quiet() {
@@ -4201,6 +4540,7 @@ pub(crate) mod tests {
                 own_key_bind_identity(),
                 b"{}".to_vec(),
                 None,
+                None,
                 &mut PeerDispatchTimings::new(),
             ),
         )
@@ -4825,6 +5165,13 @@ pub(crate) mod tests {
         value.as_object().unwrap().clone()
     }
 
+    fn operation_for(audiences: impl IntoIterator<Item = PhoneAudience>) -> PhoneOperation {
+        PhoneOperation {
+            audiences: audiences.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn phone_declaration_valid_v1() {
         let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
@@ -4839,11 +5186,11 @@ pub(crate) mod tests {
             BTreeMap::from([
                 (
                     (PhoneOperationSurface::Tool, "read".into()),
-                    BTreeSet::from([PhoneAudience::Phone])
+                    operation_for([PhoneAudience::Phone])
                 ),
                 (
                     (PhoneOperationSurface::Management, "usage.get".into()),
-                    BTreeSet::from([PhoneAudience::Simulator])
+                    operation_for([PhoneAudience::Simulator])
                 ),
             ])
         );
@@ -4878,7 +5225,7 @@ pub(crate) mod tests {
             operations,
             BTreeMap::from([(
                 (PhoneOperationSurface::Tool, "read".into()),
-                BTreeSet::from([PhoneAudience::Phone])
+                operation_for([PhoneAudience::Phone])
             ),])
         );
     }
@@ -4896,7 +5243,7 @@ pub(crate) mod tests {
             operations,
             BTreeMap::from([(
                 (PhoneOperationSurface::Tool, "read".into()),
-                BTreeSet::from([PhoneAudience::Phone, PhoneAudience::Simulator])
+                operation_for([PhoneAudience::Phone, PhoneAudience::Simulator])
             ),])
         );
     }
@@ -5030,7 +5377,7 @@ pub(crate) mod tests {
         entry.first_party = Some(true);
         entry.incarnation = Some("daemon-incarnation".into());
         entry.spawn = Some(7);
-        entry.approved_declarations_digest = Some(digest.into());
+        entry.effective_declarations_digest = Some(digest.into());
         entry
     }
 
@@ -5041,7 +5388,7 @@ pub(crate) mod tests {
                 "version": 1, "phone_operations": [{"surface": "management", "name": "usage.reset", "audience": ["phone"]}]
             })),
         )]));
-        entry.approved_declarations = Some(BTreeMap::from([
+        entry.effective_declarations = Some(BTreeMap::from([
             (
                 "custom-callosum".into(),
                 phone_declaration(json!({"version": 1, "phone_operations": [
@@ -5054,7 +5401,47 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn phone_declaration_digest_fetches_once_then_reuses_approved_own_key() {
+    async fn phone_declaration_uses_effective_set_not_first_party_or_requested_set() {
+        let mut third_party = phone_catalog_entry("empty-approved");
+        third_party.approved_declarations_digest = Some("empty-approved".into());
+        third_party.first_party = Some(false);
+        third_party.hosts_third_party_code = Some(true);
+        third_party.effective_declarations_digest = Some("empty".into());
+        let mut filtered_third_party = third_party.clone();
+        filtered_third_party.requested_declarations = Some(BTreeMap::from([(
+            "callosum".into(),
+            phone_declaration(json!({"version": 1, "phone_operations": [
+                {"surface": "tool", "name": "read", "audience": ["phone"]}
+            ]})),
+        )]));
+        filtered_third_party.effective_declarations = Some(BTreeMap::new());
+
+        let mut trusted_spawn = third_party.clone();
+        trusted_spawn.hosts_third_party_code = Some(false);
+        trusted_spawn.effective_declarations_digest = Some("effective".into());
+        let mut filtered_trusted_spawn = trusted_spawn.clone();
+        filtered_trusted_spawn.effective_declarations =
+            filtered_third_party.requested_declarations.clone();
+
+        let (client, server, reads) = phone_catalog_script(vec![
+            (None, 1, third_party),
+            (Some("quota"), 1, filtered_third_party),
+            (None, 2, trusted_spawn),
+            (Some("quota"), 2, filtered_trusted_spawn),
+        ])
+        .await;
+        let blocked = client.list_for_provider("callosum").await.unwrap();
+        assert!(blocked.phone_declarations["quota"].operations.is_empty());
+        let granted = client.list_for_provider("callosum").await.unwrap();
+        assert!(granted.phone_declarations["quota"]
+            .operations
+            .contains_key(&(PhoneOperationSurface::Tool, "read".into())));
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_declaration_digest_fetches_once_then_reuses_effective_own_key() {
         let first = phone_catalog_entry("first");
         let second = phone_catalog_entry("second");
         let (client, server, reads) = phone_catalog_script(vec![
@@ -5076,10 +5463,9 @@ pub(crate) mod tests {
             );
             let declaration = &catalog.phone_declarations["quota"];
             assert_eq!(
-                declaration.approved_digest.as_deref(),
+                declaration.effective_digest.as_deref(),
                 Some(expected_digest)
             );
-            assert!(declaration.first_party);
             assert_eq!(
                 declaration.incarnation.as_deref(),
                 Some("daemon-incarnation")
@@ -5089,7 +5475,7 @@ pub(crate) mod tests {
                 declaration.operations,
                 BTreeMap::from([(
                     (PhoneOperationSurface::Tool, "read".into()),
-                    BTreeSet::from([PhoneAudience::Phone])
+                    operation_for([PhoneAudience::Phone])
                 ),])
             );
         }
@@ -5103,7 +5489,7 @@ pub(crate) mod tests {
             let second = phone_catalog_entry("second");
             let mut raced = phone_catalog_filtered(second.clone());
             match race {
-                "digest" => raced.approved_declarations_digest = Some("raced".into()),
+                "digest" => raced.effective_declarations_digest = Some("raced".into()),
                 "incarnation" => raced.incarnation = Some("raced".into()),
                 "spawn" => raced.spawn = Some(8),
                 _ => {}
@@ -5124,8 +5510,8 @@ pub(crate) mod tests {
             let raced = client.list_for_provider("custom-callosum").await.unwrap();
             assert_eq!(raced.generation, 2);
             assert_eq!(raced.modules.len(), 1);
-            assert_eq!(
-                raced.phone_declarations, initial.phone_declarations,
+            assert!(
+                raced.phone_declarations["quota"].operations.is_empty(),
                 "{race}"
             );
             assert_eq!(
@@ -5139,7 +5525,7 @@ pub(crate) mod tests {
             let retried = client.list_for_provider("custom-callosum").await.unwrap();
             assert_eq!(
                 retried.phone_declarations["quota"]
-                    .approved_digest
+                    .effective_digest
                     .as_deref(),
                 Some("second")
             );
@@ -5151,7 +5537,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn phone_declaration_none_digest_never_reads_and_clears_previous() {
         let mut absent = phone_catalog_entry("unused");
-        absent.approved_declarations_digest = None;
+        absent.effective_declarations_digest = None;
         absent.requested_declarations_digest = Some("requested-only".into());
         let present = phone_catalog_entry("approved");
         let (client, server, reads) = phone_catalog_script(vec![
@@ -5164,7 +5550,7 @@ pub(crate) mod tests {
         let empty = client.list_for_provider("custom-callosum").await.unwrap();
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(empty.phone_declarations["quota"].operations.is_empty());
-        assert_eq!(empty.phone_declarations["quota"].approved_digest, None);
+        assert_eq!(empty.phone_declarations["quota"].effective_digest, None);
         assert_eq!(empty.phone_declarations["quota"].spawn, Some(7));
         let declared = client.list_for_provider("custom-callosum").await.unwrap();
         assert!(!declared.phone_declarations["quota"].operations.is_empty());
@@ -5197,7 +5583,7 @@ pub(crate) mod tests {
             .collect();
         let mut changed = initial.clone();
         for entry in &mut changed[1..] {
-            entry.approved_declarations_digest = Some("new".into());
+            entry.effective_declarations_digest = Some("new".into());
             entry.spawn = Some(9);
         }
         let mut new = phone_catalog_entry("new");
@@ -5254,8 +5640,13 @@ pub(crate) mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(50));
         assert_eq!(after.generation, 2);
         assert_eq!(after.modules.len(), 4);
-        assert_eq!(after.phone_declarations, before.phone_declarations);
-        assert!(!after.phone_declarations.contains_key("new-module"));
+        assert_eq!(
+            after.phone_declarations["first"],
+            before.phone_declarations["first"]
+        );
+        for id in ["slow", "later", "new-module"] {
+            assert!(after.phone_declarations[id].operations.is_empty());
+        }
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 4);
         assert_eq!(
             client
@@ -5698,6 +6089,7 @@ mod scoped_route_tests {
                         identity.clone(),
                         b"{}".to_vec(),
                         scope,
+                        None,
                         &mut PeerDispatchTimings::new(),
                     )
                     .await

@@ -158,6 +158,7 @@ impl PeerAdmission {
             // Share-session admission reads static exposure only, never the
             // named sharing switches, so it carries no switch verdict either.
             unavailable_modules: Default::default(),
+            declared_grants: None,
         };
         Ok((snapshot, share_generation))
     }

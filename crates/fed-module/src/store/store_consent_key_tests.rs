@@ -135,3 +135,76 @@ fn trust_export_never_carries_keys_and_import_clears_them() {
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(target).unwrap();
 }
+
+fn turn_off_declared_operation(store: &FedStore, phone: PublicKey) {
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO declared_operation_off (peer_pubkey_hex, module, surface, name)
+             VALUES (?1, 'quota', 'management', 'usage.get')",
+                [phone.to_hex()],
+            )
+        })
+        .unwrap();
+}
+
+fn declared_operation_off_count(store: &FedStore) -> i64 {
+    store
+        .store
+        .with_conn(|conn| {
+            conn.query_row("SELECT count(*) FROM declared_operation_off", [], |row| {
+                row.get(0)
+            })
+        })
+        .unwrap()
+}
+
+#[test]
+fn declared_operation_off_is_removed_on_repair_and_unpair() {
+    let dir = temp_dir("declared-operation-off-reset");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    turn_off_declared_operation(&store, phone);
+    drop(store);
+
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(declared_operation_off_count(&store), 0);
+    turn_off_declared_operation(&store, phone);
+    let version = store.roster_entry(phone).unwrap().unwrap().roster_version;
+    drop(store);
+
+    assert_eq!(
+        rdv_cli_retire_roster_entry(&path, &phone.to_hex(), version, false).unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(declared_operation_off_count(&store), 0);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn declared_operation_off_survives_trust_restore() {
+    let source = temp_dir("declared-operation-off-export");
+    drop(FedStore::open(&descriptor(&source)).unwrap());
+    let path = source.join("store.db");
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    turn_off_declared_operation(&store, phone);
+    drop(store);
+
+    let artifact = export_trust_document(&path).unwrap();
+    let target = temp_dir("declared-operation-off-import");
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(declared_operation_off_count(&restored), 1);
+    drop(restored);
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(target).unwrap();
+}

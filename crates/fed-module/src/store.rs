@@ -100,6 +100,7 @@ const DEVICE_CLASS_COMPUTER_SCHEMA: u32 = 49;
 /// and its per-device prune floor (`share_prune_boundary`).
 const SHARE_SESSIONS_SCHEMA: u32 = 50;
 const HUB_JOINED_SCHEMA: u32 = 76;
+const DECLARED_OPERATION_OFF_SCHEMA: u32 = 79;
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
@@ -354,6 +355,13 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         name: "ledger_incarnation_generation",
         columns: &["peer_fp", "incarnation", "attested_generation"],
         order_by: "peer_fp, incarnation",
+    },
+    TrustTableSpec {
+        // An off switch only narrows authority. Restoring it avoids quietly
+        // re-enabling an operation the person turned off in this pairing.
+        name: "declared_operation_off",
+        columns: &["peer_pubkey_hex", "module", "surface", "name"],
+        order_by: "peer_pubkey_hex, module, surface, name",
     },
     TrustTableSpec {
         name: "remote_pair_permissions",

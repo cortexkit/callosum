@@ -1612,6 +1612,37 @@ impl RendezvousRuntime {
                     && self.shared.health.release_build_verified(key),
                 "shares": self.shared.sharing.available(&self.shared.store, key, entry.device_class)?,
             });
+            if trust == "verified" && device["release_build"] == true {
+                let admission = self
+                    .peers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&key)
+                    .map(|peer| Arc::clone(&peer.admission));
+                let snapshot = admission.map(|admission| admission.authority_snapshot());
+                let profile_expose = snapshot.as_ref().map_or_else(
+                    || {
+                        self.shared
+                            .profile
+                            .peer_by_key(&key)
+                            .map_or(&[][..], |peer| peer.expose.as_slice())
+                    },
+                    |snapshot| {
+                        if snapshot.exposure_indeterminate {
+                            &[][..]
+                        } else {
+                            snapshot
+                                .org_grant_exposure
+                                .as_deref()
+                                .unwrap_or(&snapshot.static_expose)
+                        }
+                    },
+                );
+                device["declared_operations"] = serde_json::json!(self
+                    .shared
+                    .sharing
+                    .declared_operations_for_device(&self.shared.store, key, profile_expose)?);
+            }
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
             }

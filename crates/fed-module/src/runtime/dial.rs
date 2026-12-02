@@ -2253,7 +2253,10 @@ impl ConnectionManager {
         // A new session starts unverified and replaces the previous session's
         // mark at once, so a release build is never shown for a session that
         // has not proved it.
-        let release_build = Arc::new(AtomicBool::new(false));
+        let release_build = self
+            .link
+            .admission
+            .session_release_build(admission_generation);
         self.runtime
             .shared
             .health

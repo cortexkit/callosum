@@ -1609,4 +1609,16 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE ledger_peer_usage DROP COLUMN deferred_settled_bytes;
         ",
     },
+    Migration {
+        version: DECLARED_OPERATION_OFF_SCHEMA,
+        statements: "
+            CREATE TABLE declared_operation_off (
+                peer_pubkey_hex TEXT NOT NULL,
+                module TEXT NOT NULL,
+                surface TEXT NOT NULL CHECK (surface IN ('management', 'tool')),
+                name TEXT NOT NULL,
+                PRIMARY KEY (peer_pubkey_hex, module, surface, name)
+            ) WITHOUT ROWID;
+        ",
+    },
 ];

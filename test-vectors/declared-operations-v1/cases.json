@@ -1,0 +1,145 @@
+{
+  "cases": [
+    {
+      "declared_operations": [
+        {
+          "also_granted": true,
+          "description": "Read a note on this computer.",
+          "enabled": true,
+          "module": "remote",
+          "module_name": "Notes",
+          "name": "read",
+          "required": false,
+          "surface": "tool",
+          "title": "Read notes"
+        },
+        {
+          "also_granted": false,
+          "enabled": true,
+          "module": "remote",
+          "module_name": "Notes",
+          "name": "search",
+          "required": false,
+          "surface": "tool"
+        },
+        {
+          "also_granted": true,
+          "enabled": true,
+          "module": "remote",
+          "module_name": "Notes",
+          "name": "write",
+          "required": true,
+          "surface": "tool"
+        }
+      ],
+      "name": "inventory_default"
+    },
+    {
+      "declared_operations": [
+        {
+          "also_granted": true,
+          "description": "Read a note on this computer.",
+          "enabled": false,
+          "module": "remote",
+          "module_name": "Notes",
+          "name": "read",
+          "required": false,
+          "surface": "tool",
+          "title": "Read notes"
+        },
+        {
+          "also_granted": false,
+          "enabled": false,
+          "module": "remote",
+          "module_name": "Notes",
+          "name": "search",
+          "required": false,
+          "surface": "tool"
+        },
+        {
+          "also_granted": true,
+          "enabled": true,
+          "module": "remote",
+          "module_name": "Notes",
+          "name": "write",
+          "required": true,
+          "surface": "tool"
+        }
+      ],
+      "name": "inventory_switched_off"
+    },
+    {
+      "name": "switch_off",
+      "reply": {
+        "result": {}
+      },
+      "request": {
+        "method": "callosum.declared_operation_set",
+        "params": {
+          "enabled": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "module": "remote",
+          "name": "search",
+          "surface": "tool"
+        }
+      }
+    },
+    {
+      "name": "required_refusal",
+      "reply": {
+        "error": {
+          "code": "fed_bad_request",
+          "message": "required operations cannot be disabled"
+        }
+      },
+      "request": {
+        "method": "callosum.declared_operation_set",
+        "params": {
+          "enabled": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "module": "remote",
+          "name": "write",
+          "surface": "tool"
+        }
+      }
+    },
+    {
+      "name": "unpaired_refusal",
+      "reply": {
+        "error": {
+          "code": "fed_not_paired",
+          "message": "device is not paired"
+        }
+      },
+      "request": {
+        "method": "callosum.declared_operation_set",
+        "params": {
+          "enabled": false,
+          "fingerprint": "23d80081d9366bf46cc350aae99f6aa1",
+          "module": "remote",
+          "name": "read",
+          "surface": "tool"
+        }
+      }
+    },
+    {
+      "name": "caller_refusal",
+      "reply": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "declared operation switches require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.declared_operation_set",
+        "params": {
+          "enabled": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "module": "remote",
+          "name": "search",
+          "surface": "tool"
+        }
+      }
+    }
+  ]
+}

@@ -79,6 +79,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
+        ("callosum.declared_operation_set", "direct caller"),
         ("callosum.pairing_qr_open", "direct caller"),
         ("callosum.pairing_qr_watch", "direct caller"),
         ("callosum.pairing_qr_confirm", "direct caller"),
@@ -161,6 +162,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("devices_watch::handle_value(")
                 || body.contains("management_watch::handle_value(")
                 || body.contains("sharing::handle(")
+                || body.contains("runtime::handle_declared_operation_set(")
                 || body.contains("hub::read(")
                 || body.contains("hub::watch(")
                 || body.contains("hub::set(")
@@ -216,6 +218,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",
                 "SHARING_SET_OPERATION" => "callosum.sharing_set",
+                "DECLARED_OPERATION_SET" => "callosum.declared_operation_set",
                 "PAIRING_QR_OPEN_OPERATION" => "callosum.pairing_qr_open",
                 "PAIRING_QR_WATCH_OPERATION" => "callosum.pairing_qr_watch",
                 "PAIRING_QR_CONFIRM_OPERATION" => "callosum.pairing_qr_confirm",

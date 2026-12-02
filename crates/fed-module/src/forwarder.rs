@@ -81,6 +81,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::HUB_SET_OPERATION,
     crate::LEAF_BRIDGE_OPEN_OPERATION,
     crate::SHARING_SET_OPERATION,
+    crate::runtime::DECLARED_OPERATION_SET,
     "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,
     crate::ACCOUNT_READ_OPERATION,
@@ -491,6 +492,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
 #[derive(Default, Clone)]
 pub struct PreparedDispatch {
     pub(crate) timings: Option<crate::subc::PeerDispatchTimings>,
+    pub(crate) declaration_fence: Option<crate::runtime::DeclarationFence>,
     pub(crate) selector: Option<subc_protocol::scope::ScopeSelector>,
     pub(crate) _lease: Option<Arc<dyn Send + Sync>>,
     pub(crate) _scope_guard: Option<Arc<InboundDispatchGuard>>,
@@ -1793,21 +1795,12 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
-    fn current_surface_requires_ledger(
-        &self,
+    fn surface_requires_ledger(
+        module: Option<&fed_core::catalog::LocalModule>,
         surface: CallSurfaceKind,
-        module_id: &str,
         name: &str,
     ) -> bool {
-        let retained = self.local_catalog_rx.borrow();
-        let Some(Ok(catalog)) = retained.as_ref() else {
-            return false;
-        };
-        let Some(module) = catalog
-            .modules
-            .iter()
-            .find(|module| module.module_id == module_id)
-        else {
+        let Some(module) = module else {
             return false;
         };
 
@@ -2127,6 +2120,10 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
         prepared._scope_guard = scope_guard;
+        prepared.declaration_fence = call
+            .authority_snapshot
+            .declaration_only_fence(peer, &call.module, surface_kind, &canonical.name)
+            .cloned();
 
         #[cfg(test)]
         if let Some(authority) = &self.authority {
@@ -2281,7 +2278,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                 MODULE_NOT_READY_MESSAGE,
             ));
         }
+        let declared = call
+            .authority_snapshot
+            .declaration_fence(&call.module, surface_kind, &canonical.name)
+            .is_some();
         if !consent_key_call
+            && !declared
             && !peer.configured_module(
                 &call.module,
                 &call.authority_snapshot.static_expose,
@@ -2308,6 +2310,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             ));
         }
         if !consent_key_call
+            && !declared
             && !surface.exposed(
                 peer,
                 &call.module,
@@ -2329,19 +2332,36 @@ impl<D: LocalDispatch> Forwarder<D> {
             ));
         }
 
+        let retained = self.local_catalog_rx.borrow();
+        let catalog = retained
+            .as_ref()
+            .and_then(|retained| retained.as_ref().ok());
+        let local = catalog.and_then(|catalog| {
+            catalog
+                .modules
+                .iter()
+                .find(|module| module.module_id == call.module)
+        });
+        if let Some(fence) = call.authority_snapshot.declaration_only_fence(
+            peer,
+            &call.module,
+            surface_kind,
+            &canonical.name,
+        ) {
+            // Use operation properties from the same publication that supplied
+            // the grant, not the old catalog while a new grant is being installed.
+            if local.is_none()
+                || !catalog.is_some_and(|catalog| fence.matches_catalog(catalog, &call.module))
+            {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_NOT_READY,
+                    MODULE_NOT_READY_MESSAGE,
+                ));
+            }
+        }
         let is_watch = matches!(surface_kind, CallSurfaceKind::Management)
-            && self
-                .local_catalog_rx
-                .borrow()
-                .as_ref()
-                .is_some_and(|retained| {
-                    retained.as_ref().is_ok_and(|catalog| {
-                        catalog.modules.iter().any(|module| {
-                            module.module_id == call.module
-                                && module.is_watch_operation(&canonical.name)
-                        })
-                    })
-                });
+            && local.is_some_and(|module| module.is_watch_operation(&canonical.name));
         if is_watch {
             // A watch is never a unary call, whatever this session negotiated:
             // it is held open only as a subscription (fed-wire §8.1, §8.9).
@@ -2357,18 +2377,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             // takes payloads only for operations it may call. Without a local
             // catalog (during startup) no declaration is known, and the call
             // is refused rather than forwarded unchecked.
-            let max_bytes = self
-                .local_catalog_rx
-                .borrow()
-                .as_ref()
-                .and_then(|retained| {
-                    let catalog = retained.as_ref().ok()?;
-                    catalog
-                        .modules
-                        .iter()
-                        .find(|module| module.module_id == call.module)?
-                        .payload_max_bytes(&canonical.name)
-                });
+            let max_bytes = local.and_then(|module| module.payload_max_bytes(&canonical.name));
             let Some(max_bytes) = max_bytes else {
                 return Err(PreAdmissionRefusal::new(
                     &canonical.name,
@@ -2397,7 +2406,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         let requires_ledger = if consent_key_call {
             crate::consent_key::is_mutating(&canonical.name)
         } else {
-            self.current_surface_requires_ledger(surface_kind, &call.module, &canonical.name)
+            Self::surface_requires_ledger(local, surface_kind, &canonical.name)
         };
         if declared_pure && requires_ledger {
             return Err(PreAdmissionRefusal::new(
@@ -5915,6 +5924,7 @@ mod tests {
             exposure_provenance: crate::store::ExposureProvenance::Local,
             exposure_generation: 0,
             unavailable_modules: Default::default(),
+            declared_grants: None,
         }
     }
 

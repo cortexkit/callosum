@@ -1550,6 +1550,69 @@ window records release-build proof
 for an already paired phone without granting a new pairing; it keeps the pairing
 identity and its switches.
 
+### Declared operations for release-proven phones
+
+A local module may declare its own app-facing operations in its SUBC manifest:
+
+```json
+{"provider_declarations":{"callosum":{"version":1,"phone_operations":[
+  {"surface":"tool","name":"search","audience":["phone"],"title":"Search notes","description":"Search notes on this computer.","required":false}
+]}}}
+```
+
+Only version 1 is understood. `surface` is `management` or `tool`, and `name`
+must name a live operation on that surface of the declaring module. `phone`
+applies only to a currently paired phone session that proved a release build.
+`simulator`, `app`, and unknown audiences do not grant any access. Consumed
+services and never-federate management operations cannot be declared. Callosum
+uses the daemon's effective declaration set, not the module's requested set or
+its `first_party` marker. The daemon uses requested declarations for a verified
+spawn that declares it does not host third-party code; otherwise it uses the
+approved set. Duplicate entries combine their audiences.
+
+The declaration adds to the phone's configured expose profile; it cannot remove
+profile access. A declaration-only request must reach the same spawn,
+incarnation and effective declaration digest that granted it. A mismatch fails
+as retryable, never sent, and triggers a catalog reread. Prefix children have no
+such digest. Changes take effect through the live permission update without
+disconnecting the phone. The current SUBC client can pin a route for tools and
+watches, but cannot preserve a unary management reply's binary flag or send a
+framed request on that pinned route. Declaration-only unary management calls
+are therefore refused before sending; profile-granted management calls are
+unaffected.
+
+Each release-proven phone row in `devices_read` and `devices_watch` includes
+`declared_operations`, ordered by `(module, surface, name)`. Other devices omit
+it. Each row has `module`, `module_name` (the catalog display name, otherwise the
+module id), `surface`, `name`, `required`, `also_granted` and `enabled`. Optional
+`title` is a short verb phrase of up to 60 characters; optional `description` is
+one sentence of up to 120 characters. Unsafe or overlong text is omitted, not
+truncated or replaced with the catalog's agent-facing descriptions. `required`
+defaults to `false`; a required row cannot be switched off. If the operation
+was turned off while optional and later becomes required, the row shows
+`required: true, enabled: false`. The existing off switch still wins unless
+the operator explicitly re-enables it. `also_granted` means the live expose
+profile already grants the same operation. In that case an
+`enabled: false` row withdraws only the declaration, not the actual access.
+Changes to the profile update `also_granted` on the next inventory snapshot.
+
+The direct caller may change an optional operation's local switch without a
+prompt:
+
+```json
+{"method":"callosum.declared_operation_set","params":{"fingerprint":"<peer fingerprint>","module":"notes","surface":"tool","name":"search","enabled":false}}
+```
+
+The successful reply is `{}`. A non-direct caller gets `fed_not_authorized`.
+An unknown pairing gets `fed_not_paired`. Invalid params, an unavailable
+operation or a request to disable a required operation get `fed_bad_request`
+and do not change the store. Off switches are per pairing: unpair and re-pair
+clear them, and trust export and restore preserve them so that an operation
+stays off after recovery.
+
+See [`declared-operations-v1`](../test-vectors/declared-operations-v1) for
+generated inventory members and switch replies.
+
 ### Watching the inventory: `callosum.devices_watch`
 
 The desktop app and the `ck` terminal can follow device status instead of
@@ -2106,6 +2169,7 @@ it.
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.declared_operation_set` | Direct caller, no prompt | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |

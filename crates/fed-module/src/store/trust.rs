@@ -280,6 +280,9 @@ fn export_table_rows(
         if spec.name == "hub_joined" && source_schema < HUB_JOINED_SCHEMA {
             return Ok(Vec::new());
         }
+        if spec.name == "declared_operation_off" && source_schema < DECLARED_OPERATION_OFF_SCHEMA {
+            return Ok(Vec::new());
+        }
         return Err(trust_error(format!(
             "source store is missing trust table '{}'",
             spec.name
@@ -439,6 +442,11 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
                 continue;
             }
             if spec.name == "hub_joined" && document.schema_version < HUB_JOINED_SCHEMA {
+                continue;
+            }
+            if spec.name == "declared_operation_off"
+                && document.schema_version < DECLARED_OPERATION_OFF_SCHEMA
+            {
                 continue;
             }
             return Err(trust_error(format!(
@@ -1271,6 +1279,7 @@ fn verify_trust_import(
                 | "rdv_supersession"
                 | "fed_exposure"
                 | "peer_sharing"
+                | "declared_operation_off"
                 | "remote_pair_permissions"
                 | "remote_pair_grants"
                 | "hub_joined"

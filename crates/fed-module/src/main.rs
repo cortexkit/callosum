@@ -36,6 +36,7 @@ use fed_module::rdv_control::{
 use fed_module::rdv_relay::relay_control_channel;
 #[cfg(test)]
 use fed_module::runtime::PeerKeys;
+use fed_module::runtime::DECLARED_OPERATION_SET;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
     spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, RendezvousHealth,
@@ -396,6 +397,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: SHARING_SET_OPERATION.to_string(),
                     description: Some("Sets a named sharing switch for one paired device after operator approval; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: DECLARED_OPERATION_SET.to_string(),
+                    description: Some("Turns an optional declared operation on or off for one paired phone; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -1691,6 +1697,20 @@ impl ModuleHandler for FedModuleHandler {
                 };
                 fed_module::sharing::handle(runtime, caller.as_ref(), &request.value, handle, &ctx)
                     .await
+            }
+            DECLARED_OPERATION_SET => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                fed_module::runtime::handle_declared_operation_set(
+                    runtime,
+                    caller.as_ref(),
+                    &request.value,
+                )
+                .await
             }
             "fed.effect_status" => local_effect_status(store, request.value).await,
             IDENTITY_READ_OPERATION => {
@@ -3141,6 +3161,19 @@ mod tests {
                 .unwrap()["kind"],
             "mutate"
         );
+    }
+
+    #[test]
+    fn declared_operation_set_manifest_is_mutate() {
+        let method = "callosum.declared_operation_set";
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operation = wire["provides"][0]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|operation| operation["name"] == method)
+            .expect("the local switch is advertised");
+        assert_eq!(operation["kind"], "mutate");
     }
 
     #[test]

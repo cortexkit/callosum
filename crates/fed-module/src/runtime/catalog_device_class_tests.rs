@@ -78,15 +78,15 @@ async fn phone_declaration_race_publishes_plain_catalog_and_updates_other_module
     let mut other = quota.clone();
     other.module_id = "other".into();
     let mut quota_next = quota.clone();
-    quota_next.approved_declarations_digest = Some("new".into());
+    quota_next.effective_declarations_digest = Some("new".into());
     quota_next.spawn = Some(9);
     quota_next.first_party = Some(false);
     let mut other_next = other.clone();
-    other_next.approved_declarations_digest = Some("new".into());
+    other_next.effective_declarations_digest = Some("new".into());
     let mut new = quota_next.clone();
     new.module_id = "new-module".into();
     let mut raced_quota = phone_catalog_filtered(quota_next.clone());
-    raced_quota.approved_declarations_digest = Some("raced".into());
+    raced_quota.effective_declarations_digest = Some("raced".into());
     let mut raced_new = phone_catalog_filtered(new.clone());
     raced_new.spawn = Some(10);
     let (catalog, server, filtered_reads, plain_reads) = phone_catalog_script_modules(vec![
@@ -158,15 +158,15 @@ async fn phone_declaration_race_publishes_plain_catalog_and_updates_other_module
         .clone();
     assert_eq!(raced.generation, 2);
     assert_eq!(raced.modules.len(), 3);
+    assert!(!before.phone_declarations["quota"].operations.is_empty());
+    assert!(raced.phone_declarations["quota"].operations.is_empty());
     assert_eq!(
-        raced.phone_declarations["quota"],
-        before.phone_declarations["quota"]
-    );
-    assert_eq!(
-        raced.phone_declarations["other"].approved_digest.as_deref(),
+        raced.phone_declarations["other"]
+            .effective_digest
+            .as_deref(),
         Some("new")
     );
-    assert!(!raced.phone_declarations.contains_key("new-module"));
+    assert!(raced.phone_declarations["new-module"].operations.is_empty());
     seed_catalog_hub(&shared).await.unwrap();
     let retried = shared
         .catalog_tx
@@ -179,13 +179,14 @@ async fn phone_declaration_race_publishes_plain_catalog_and_updates_other_module
     assert_eq!(retried.generation, 2);
     assert_eq!(
         retried.phone_declarations["quota"]
-            .approved_digest
+            .effective_digest
             .as_deref(),
         Some("new")
     );
     assert_eq!(retried.phone_declarations["quota"].spawn, Some(9));
-    assert!(!retried.phone_declarations["quota"].first_party);
-    assert!(retried.phone_declarations.contains_key("new-module"));
+    assert!(!retried.phone_declarations["new-module"]
+        .operations
+        .is_empty());
     assert_eq!(plain_reads.load(Ordering::Relaxed), 3);
     assert_eq!(filtered_reads.load(Ordering::Relaxed), 7);
     server.await.unwrap();
@@ -194,19 +195,29 @@ async fn phone_declaration_race_publishes_plain_catalog_and_updates_other_module
 }
 
 #[tokio::test]
-async fn phone_declaration_does_not_grant_exposure_or_change_peer_catalog() {
-    use crate::subc::{ModulePhoneDeclaration, PhoneAudience, PhoneOperationSurface};
+async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
+    use crate::subc::{
+        ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
+    };
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let exposure = [ExposeEntry::Operation {
         module: "quota".into(),
         operation: "usage.get".into(),
     }];
     let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
-    let (session, _events, _dispatch, _link) =
+    let (mut session, _events, _dispatch, _link) =
         harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+    session.release_build = harness
+        .admission
+        .session_release_build(session.admission_generation);
     let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
     roster.device_class = Some(DeviceClass::Phone);
     assert!(harness.admission.publish_roster_entry(roster));
+    session
+        .shared
+        .sharing
+        .register(&harness.store, harness.peer_public, &harness.admission)
+        .unwrap();
     let before_exposure =
         serde_json::to_vec(&*harness.admission.authority_snapshot().static_expose).unwrap();
     let mut local = sender_local_catalog(
@@ -220,7 +231,8 @@ async fn phone_declaration_does_not_grant_exposure_or_change_peer_catalog() {
     publish_catalog_if_changed(&session.shared, local.clone())
         .await
         .unwrap();
-    session.send_snapshot(&local, &mut None).await;
+    let mut last_sent = None;
+    session.send_snapshot(&local, &mut last_sent).await;
     let before_body = harness.next_peer_catalog_frame().await.body;
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&before_body).unwrap()["modules"][0]
@@ -228,17 +240,22 @@ async fn phone_declaration_does_not_grant_exposure_or_change_peer_catalog() {
         serde_json::json!([{"name": "usage.get", "kind": "query"}])
     );
     local.generation = 2;
+    local.modules[0].tools = sender_local_module("quota".into(), vec!["read".into()], vec![]).tools;
+    local.modules[0].concurrency = Some(fed_core::catalog::WireConcurrency::Serial);
     Arc::make_mut(&mut local.phone_declarations).insert(
         "quota".into(),
         ModulePhoneDeclaration {
             operations: std::collections::BTreeMap::from([(
-                (PhoneOperationSurface::Management, "usage.reset".into()),
-                std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                (PhoneOperationSurface::Tool, "read".into()),
+                PhoneOperation {
+                    audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                    ..Default::default()
+                },
             )]),
-            first_party: true,
+            module_name: "Quota".into(),
             incarnation: Some("daemon".into()),
             spawn: Some(7),
-            approved_digest: Some("approved".into()),
+            effective_digest: Some("effective".into()),
         },
     );
     publish_catalog_if_changed(&session.shared, local.clone())
@@ -254,16 +271,90 @@ async fn phone_declaration_does_not_grant_exposure_or_change_peer_catalog() {
         .unwrap()
         .clone();
     assert_eq!(published.phone_declarations, local.phone_declarations);
-    session.send_snapshot(&published, &mut None).await;
+    session.send_snapshot(&published, &mut last_sent).await;
     let after_body = harness.next_peer_catalog_frame().await.body;
     assert_eq!(
         before_body, after_body,
-        "declarations are observations, not grants"
+        "an unproven phone still sees just its expose profile"
     );
     assert_eq!(
         before_exposure,
         serde_json::to_vec(&*harness.admission.authority_snapshot().static_expose).unwrap()
     );
+
+    let admission = Arc::clone(&harness.admission);
+    let verify_class = |class, version| {
+        let mut roster = RosterEntry::local(LocalTrust::Verified, version);
+        roster.device_class = Some(class);
+        assert!(admission.publish_roster_entry(roster));
+    };
+    session.release_build.store(true, Ordering::Release);
+    for (class, version) in [(DeviceClass::Sim, 2), (DeviceClass::Computer, 3)] {
+        verify_class(class, version);
+        session.send_snapshot(&published, &mut last_sent).await;
+        let (_, catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+        assert!(
+            catalog["modules"][0]
+                .get("tools")
+                .is_none_or(|tools| tools.as_array().unwrap().is_empty()),
+            "no declaration for {class:?}"
+        );
+    }
+    verify_class(DeviceClass::Phone, 4);
+    session.send_snapshot(&published, &mut last_sent).await;
+    let (_, catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+    assert_eq!(catalog["modules"][0]["tools"][0]["name"], "read");
+    assert_eq!(
+        catalog["modules"][0]["management"]["operations"][0]["name"],
+        "usage.get"
+    );
+
+    let before = harness.admission.authority_snapshot();
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Tool,
+            "quota",
+            "read",
+            &before
+        )
+        .is_some());
+    local.generation = 3;
+    Arc::make_mut(&mut local.phone_declarations).clear();
+    publish_catalog_if_changed(&session.shared, local.clone())
+        .await
+        .unwrap();
+    session.send_snapshot(&local, &mut last_sent).await;
+    let (_, catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+    assert!(catalog["modules"][0]
+        .get("tools")
+        .is_none_or(|tools| tools.as_array().unwrap().is_empty()));
+    let after = harness.admission.authority_snapshot();
+    assert!(after.capability_generation > before.capability_generation);
+    assert_eq!(before.session_generation, after.session_generation);
+    for snapshot in [&before, &after] {
+        assert!(harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Tool,
+                "quota",
+                "read",
+                snapshot
+            )
+            .is_none());
+    }
+    assert!(harness
+        .admission
+        .final_start(
+            session.peer(),
+            CallSurfaceKind::Management,
+            "quota",
+            "usage.get",
+            &after
+        )
+        .is_some());
     harness.cleanup();
 }
 
