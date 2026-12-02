@@ -92,6 +92,8 @@ pub struct SecretSource {
     token: Mutex<TokenState>,
     backend: Option<Arc<vault::Backend>>,
     boot_waiting_for_approval: Result<bool, String>,
+    boot_transition_present: bool,
+    boot_recovered_key_id: Mutex<Option<String>>,
 }
 
 impl IdentityProvider for SecretSource {
@@ -137,6 +139,8 @@ impl SecretSource {
             }),
             backend: None,
             boot_waiting_for_approval: Ok(false),
+            boot_transition_present: false,
+            boot_recovered_key_id: Mutex::default(),
         }
     }
 
@@ -147,6 +151,20 @@ impl SecretSource {
     /// Resolve the pending state used for initial daemon health.
     pub fn boot_waiting_for_approval(&self) -> Result<bool, String> {
         self.boot_waiting_for_approval.clone()
+    }
+
+    pub(crate) fn boot_recovered_key_id(&self) -> Option<String> {
+        self.boot_recovered_key_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn clear_boot_recovery(&self) {
+        *self
+            .boot_recovered_key_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     pub fn credential_path(&self) -> Option<PathBuf> {
@@ -673,7 +691,7 @@ impl cortexkit_fed_client::enrollment::PushSealProvider for PushSealVault {
             .ok_or_else(|| client_store_error("staged enrollment key missing".into()))?;
         self.secrets
             .save_push_key(&self.device_key_path, &staged, true)
-            .map_err(|error| client_store_error(format!("publish enrollment key: {error}")))
+            .map_err(client_store_error)
     }
 
     fn prune(

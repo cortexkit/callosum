@@ -192,6 +192,92 @@ async fn boot_health_reuses_the_successful_pending_read() {
     assert!(!crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).unwrap());
 }
 
+#[tokio::test]
+async fn boot_replays_active_enrollment_and_resume_reports_success() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+    use subc_client_rs::HandlerOutcome;
+
+    let h = Harness::new();
+    let staged = fed_core::identity::PushSealKeypair::generate();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("recovered", [8; 32]).pin();
+    let token = {
+        let source = h.start().unwrap();
+        let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+        source.save_push_key(&h.key, &staged, false).unwrap();
+        source
+            .write_transition(
+                &serde_json::to_vec(&json!({
+                    "credential":{"device_token":token,"account_signing_key":pin,
+                        "device_joined":[],"acked_device_fingerprints":[],"tombstones":[]},
+                    "push_seal_pubkey_hex":staged.public().to_hex(),
+                    "previous_push_seal_pubkey_hex":null,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        token
+    };
+    let source = wait_for_identity(
+        h.key.clone(),
+        Some(h.token.clone()),
+        h.store.clone(),
+        h.vault.clone(),
+        Arc::new(crate::runtime::HealthState::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(source.token().as_deref(), Ok(token.as_str()));
+    assert_eq!(source.credential().unwrap().account_signing_key, pin);
+    assert_eq!(
+        source.push_key(&h.key, None).unwrap().unwrap().public(),
+        staged.public()
+    );
+    assert_eq!(source.read_transition().unwrap(), None);
+    assert_eq!(source.read_pending().unwrap(), None);
+
+    let renewal = Arc::new(crate::rdv_renew::production(
+        source.clone(),
+        "https://rdv.example/",
+    ));
+    let context = Arc::new(
+        crate::secret_ops::Context::new(
+            source,
+            h.key.clone(),
+            "https://rdv.example/",
+            false,
+            h.root.join("store.db"),
+            renewal,
+        )
+        .unwrap(),
+    );
+    let result = crate::secret_ops::handle(
+        Some(context.clone()),
+        crate::secret_ops::ENROLL,
+        Some(&subc_protocol::Principal::Direct),
+        json!({"params":{"resume":true}}),
+    )
+    .await;
+    assert!(matches!(result, HandlerOutcome::Response(bytes) if bytes == br#"{"state":"active"}"#));
+    let login = crate::secret_ops::handle(
+        Some(context.clone()),
+        crate::secret_ops::LOGIN,
+        Some(&subc_protocol::Principal::Direct),
+        json!({"params":{"device_token":token,"account_signing_key":pin}}),
+    )
+    .await;
+    assert!(matches!(login, HandlerOutcome::Response(_)));
+    let result = crate::secret_ops::handle(
+        Some(context),
+        crate::secret_ops::ENROLL,
+        Some(&subc_protocol::Principal::Direct),
+        json!({"params":{"resume":true}}),
+    )
+    .await;
+    assert!(
+        matches!(result, HandlerOutcome::Error { message, .. } if message == "no pending enrollment to resume")
+    );
+}
+
 #[test]
 fn lost_pending_put_reply_recovers_on_the_next_read() {
     use cortexkit_fed_client::enrollment::EnrollmentStore;

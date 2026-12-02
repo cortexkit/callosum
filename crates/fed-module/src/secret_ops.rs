@@ -233,6 +233,7 @@ impl Context {
                 }
                 self.secrets
                     .publish_sign_in(params.device_token, params.account_signing_key)?;
+                self.secrets.clear_boot_recovery();
                 Ok(json!({"state":"active"}))
             }
             REMOVE | REMOVAL_CANCEL => {

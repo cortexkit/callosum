@@ -667,6 +667,8 @@ A pending enrollment shows its verification code at once and polls through the
 daemon. If enrollment is interrupted, delete the temporary sign-in files as
 above. `ck callosum enroll --resume` resumes the saved pending enrollment
 without them, and `ck callosum withdraw` withdraws it through the daemon.
+If the daemon stopped during a credential installation, it completes the
+saved installation at startup and `enroll --resume` reports success.
 
 `ck callosum login` repairs or imports a device token that was already issued;
 it is not a human sign-in. It sends `--token-file <temporary-owner-only-file>`

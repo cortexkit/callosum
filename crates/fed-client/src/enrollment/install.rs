@@ -62,6 +62,11 @@ impl EnrollmentClient {
     /// Complete an interrupted transition before starting or resuming a local
     /// enrollment. A computer's journal must name an available staged key.
     pub async fn recover(&self) -> Result<(), EnrollmentError> {
+        self.recover_key_id().await.map(drop)
+    }
+
+    /// Complete an interrupted install and return its account signing key ID.
+    pub async fn recover_key_id(&self) -> Result<Option<String>, EnrollmentError> {
         let writer = self.reserve_writer().await;
         self.recover_unlocked(&writer).await
     }
@@ -69,7 +74,7 @@ impl EnrollmentClient {
     pub(super) async fn recover_unlocked(
         &self,
         writer: &WriterReservation,
-    ) -> Result<(), EnrollmentError> {
+    ) -> Result<Option<String>, EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
         let push = self.push.clone();
@@ -176,16 +181,16 @@ fn install(
     store
         .write_transition(&bytes)
         .map_err(EnrollmentError::Store)?;
-    recover(store.as_ref(), credentials.as_ref(), push.as_deref())
+    recover(store.as_ref(), credentials.as_ref(), push.as_deref()).map(drop)
 }
 
 fn recover(
     store: &dyn EnrollmentStore,
     credentials: &dyn CredentialStore,
     push: Option<&dyn PushSealProvider>,
-) -> Result<(), EnrollmentError> {
+) -> Result<Option<String>, EnrollmentError> {
     let Some(raw) = store.read_transition().map_err(EnrollmentError::Store)? else {
-        return Ok(());
+        return Ok(None);
     };
     let transition: Value = serde_json::from_slice(&raw)
         .map_err(|error| invalid(format!("parse enrollment transition: {error}")))?;
@@ -213,6 +218,7 @@ fn recover(
     }
     let credential: Credential = serde_json::from_value(transition["credential"].clone())
         .map_err(|error| invalid(format!("enrollment transition credential: {error}")))?;
+    let key_id = credential.account_signing_key.key_id.clone();
     check_pin(credentials, &credential)?;
     if let Some((push, _)) = sealing {
         push.demote_active().map_err(EnrollmentError::Store)?;
@@ -227,5 +233,6 @@ fn recover(
         push.prune(public, transition["previous_push_seal_pubkey_hex"].as_str())
             .map_err(EnrollmentError::Store)?;
     }
-    store.delete_transition().map_err(EnrollmentError::Store)
+    store.delete_transition().map_err(EnrollmentError::Store)?;
+    Ok(Some(key_id))
 }

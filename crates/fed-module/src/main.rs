@@ -804,10 +804,10 @@ async fn run_module(
     let vault = dispatch
         .secret_vault()
         .ok_or("module consumer unavailable")?;
-    let secrets = Arc::new(tokio::select! {
+    let secrets = tokio::select! {
         result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), token_import, store.clone(), vault, health.clone()) => result?,
         _ = &mut connection_end => return Ok(Stop::Closed),
-    });
+    };
     let keypair = secrets.keypair();
     let profile_raw =
         if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
