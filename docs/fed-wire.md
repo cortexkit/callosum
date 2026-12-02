@@ -1469,7 +1469,7 @@ A `subscription_refused` becomes a local Error with its code unchanged. Callosum
 - **Watch route cap.** Watches use a dedicated loopback route per (peer, module), never the route that peer's forwarded calls use (§8.4), so held watches can't take the route credits calls need. It carries the same `fed-<class>:<fingerprint>` harness stamp, and its bind-identity session is the peer's configured session with `#fed-watch` appended. Every held subscription takes one credit of the module's flow-control window: 1 for `serial`, 32 for `module_managed` and 1024 for `stateless_parallel`, by the module's management-surface concurrency (absent counts as `serial`). A route holds at most min(`max_subscriptions`, window − 4) live subscriptions, and at most 24 for a `module_managed` module, the watch lane the local daemon client keeps on such a route. So a `module_managed` module tops out at 24 at the largest `max_subscriptions`, and a `stateless_parallel` one at simply `max_subscriptions`. A subscription over the cap is refused `fed_subscription_limit` before anything is sent to the module. The route opens with the first admitted subscription and closes when its last one ends.
 
 **Cancel.** `unsubscribe` closes a subscription:
-- before its `open`, it is answered `subscription_refused {code:"fed_cancelled"}`: no `open`, no `end`;
+- before its `open`, it is answered `subscription_refused {code:"fed_cancelled"}`: no `open`, no `end`. Its pending slot is freed immediately. If the module request has not started, it is not sent;
 - after `open`, the serving side unsubscribes the module and sends `end {reason:"unsubscribed"}`;
 - for an id that already ended, was refused or never existed, it is ignored without a frame, because it can race the serving side's `end`.
 
@@ -1496,7 +1496,7 @@ Notices the serving side wrote before it read the `unsubscribe` may still arrive
 | `rotating` | session key rotation (§3.5): every subscription ends before the rotation drain starts |
 | `draining` | the serving side's daemon announced a drain |
 
-- **Session gone.** When the session itself ends, its subscriptions end without any frame. A session ends on transport close, staleness (§9), a §12 violation, a bye, the peer's tombstone or a hard membership fence, peer removal, or a key change (§13). The serving side still unsubscribes every module side. Nothing persists across sessions: the origin resubscribes on its next session, sending its cursor again.
+- **Session gone.** When the session itself ends, its subscriptions end without any frame. A session ends on transport close, staleness (§9), a §12 violation, a bye, the peer's tombstone or a hard membership fence, peer removal, or a key change (§13). Pending slots are freed immediately and no further module request starts. The serving side still unsubscribes every module side it started. Nothing persists across sessions: the origin resubscribes on its next session, sending its cursor again.
 - **Origin guidance (non-normative).** After `lagged`, `module_restarted` or a session loss, an origin SHOULD do one full read of the data before it resubscribes, rather than subscribing twice in a row.
 - Subscriptions don't count as busy work: they hold no §8.7 permit, and they never hold a daemon drain or a rotation drain open.
 

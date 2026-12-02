@@ -50,20 +50,16 @@ async fn opening_change(change: impl FnOnce(&Fixture), reason: &'static str) {
         PEER_MAX_BODY_BYTES,
     );
     let admitted = fixture.relay.admit(MODULE, WATCH, BODY).unwrap();
-    fixture.relay.entries().insert(
-        1,
-        Entry::Pending {
-            module: MODULE.to_string(),
-            op: WATCH.to_string(),
-        },
-    );
-    let dispatch = tokio::spawn(Arc::clone(&fixture.relay).dispatch(
-        1,
-        MODULE.to_string(),
-        WATCH.to_string(),
-        admitted,
-        crate::subc::PeerDispatchTimings::new(),
-    ));
+    let dispatch = fixture
+        .relay
+        .start_dispatch(
+            1,
+            MODULE,
+            WATCH,
+            admitted,
+            crate::subc::PeerDispatchTimings::new(),
+        )
+        .unwrap();
     entered.acquire().await.unwrap().forget();
     assert!(matches!(
         fixture.relay.entries().get(&1),
@@ -141,20 +137,16 @@ async fn accepting_watch_keeps_its_bound_device_class() {
     let mut fixture = Fixture::new(4);
     let gate = fixture.routes.hold();
     let admitted = fixture.relay.admit(MODULE, WATCH, BODY).unwrap();
-    fixture.relay.entries().insert(
-        1,
-        Entry::Pending {
-            module: MODULE.to_string(),
-            op: WATCH.to_string(),
-        },
-    );
-    let dispatch = tokio::spawn(Arc::clone(&fixture.relay).dispatch(
-        1,
-        MODULE.to_string(),
-        WATCH.to_string(),
-        admitted,
-        crate::subc::PeerDispatchTimings::new(),
-    ));
+    let dispatch = fixture
+        .relay
+        .start_dispatch(
+            1,
+            MODULE,
+            WATCH,
+            admitted,
+            crate::subc::PeerDispatchTimings::new(),
+        )
+        .unwrap();
     fixture.routes.wait_requests(1).await;
     *fixture.authority.device_class.lock().unwrap() = Some("computer");
     gate.add_permits(1);

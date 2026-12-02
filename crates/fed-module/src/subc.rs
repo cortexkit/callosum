@@ -2362,6 +2362,7 @@ impl ConsumerDispatchShared {
         identity: BindIdentity,
         request: Vec<u8>,
         scope: Option<subc_protocol::scope::ScopeSelector>,
+        cancelled: &tokio_util::sync::CancellationToken,
         timings: &mut PeerDispatchTimings,
     ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
         let target = RouteTarget::ManagementSurface {
@@ -2369,15 +2370,20 @@ impl ConsumerDispatchShared {
         };
         // Like a forwarded call, a new watch must not travel on a route
         // bound under the other class.
-        timings
-            .measure(
+        let rebound = cancelled
+            .run_until_cancelled(timings.measure(
                 PeerDispatchStage::Rebind,
                 self.rebind_route_for_build_class(&target, &identity, scope.as_ref()),
-            )
+            ))
             .await;
+        if rebound.is_none() || cancelled.is_cancelled() {
+            return Err(crate::subscription::FED_CANCELLED.to_string());
+        }
         let Some(consumer) = self.consumer() else {
             return Err(CONSUMER_NOT_CONNECTED.to_string());
         };
+        // Once the SDK has the request, collect the watch even on cancellation
+        // so the relay can unsubscribe it rather than lose the handle.
         let subscription = timings
             .measure(
                 PeerDispatchStage::Call,
@@ -4194,6 +4200,7 @@ pub(crate) mod tests {
                 own_key_bind_identity(),
                 b"{}".to_vec(),
                 None,
+                &tokio_util::sync::CancellationToken::new(),
                 &mut PeerDispatchTimings::new(),
             ),
         )
@@ -5684,6 +5691,7 @@ mod scoped_route_tests {
                         identity.clone(),
                         b"{}".to_vec(),
                         scope,
+                        &tokio_util::sync::CancellationToken::new(),
                         &mut PeerDispatchTimings::new(),
                     )
                     .await
