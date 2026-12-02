@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 180
     defaults:
       run:
-        working-directory: subc-federation
+        working-directory: callosum
     steps:
       # The hosted image leaves about 20 GB free, and building the workspace
       # tests plus the sibling ck-subc for the two-daemon end-to-end tests fills it. Remove
@@ -65,10 +65,10 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
 
-      - name: Checkout subc-federation
+      - name: Checkout callosum
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          path: subc-federation
+          path: callosum
           # No later step talks to the remote, so the token is not left in
           # .git/config for the build and test code to read.
           persist-credentials: false
@@ -127,12 +127,12 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
             ~/.cargo/registry/index
-            subc-federation/target
+            callosum/target
             subconscious/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
-            ${{ runner.os }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+            ${{ runner.os }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
+            ${{ runner.os }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       # `cargo fmt --all` follows path dependencies out of the workspace, so a
       # future path dependency would get checked (and by hand, rewritten) and
@@ -240,12 +240,12 @@ jobs:
     defaults:
       run:
         shell: bash
-        working-directory: subc-federation
+        working-directory: callosum
     steps:
-      - name: Checkout subc-federation
+      - name: Checkout callosum
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          path: subc-federation
+          path: callosum
           persist-credentials: false
 
       # The same assertion as the Linux job; it matters most here, because
@@ -291,11 +291,11 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
             ~/.cargo/registry/index
-            subc-federation/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
+            callosum/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
-            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings

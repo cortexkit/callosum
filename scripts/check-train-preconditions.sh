@@ -158,7 +158,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: target
-          key: ${{ runner.os }}-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+          key: ${{ runner.os }}-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
       - run: true
 """
 # This YAML fragment is the valid cache step in the accepted sample above. The
@@ -167,7 +167,7 @@ CARGO_CACHE_STEP = """      - name: Cargo cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: target
-          key: ${{ runner.os }}-${{ hashFiles('subc-federation/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
+          key: ${{ runner.os }}-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 """
 CLEAN_WINDOWS = CLEAN.replace("  test:\n", "  windows-test:\n")
 PLANTED = {
