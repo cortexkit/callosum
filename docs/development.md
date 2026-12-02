@@ -53,23 +53,42 @@ Before a release or after a producer reports a corpus change:
 
 ## Landing and deploying
 
-Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
-tests, formatting, workspace Clippy and scans on the Linux build server. Quick
-check snapshots the working tree and resolves the base before submitting the
-job. Session, call-path, store/schema and test-harness changes also select the
-daemon end-to-end suites. The protected paths are in `scripts/lib/quick_check.py`.
+The gate scripts below submit their work as a job to a remote Linux build
+service through `ck motor run`, and the local machine only submits and streams
+logs. If you don't have access to that service, set `CALLOSUM_LOCAL=1` to run
+`scripts/quick-check.sh` or `scripts/local-gates.sh` on your own machine. Their
+daemon end-to-end lanes still submit through `scripts/e2e-remote.sh`; on Linux,
+run `scripts/e2e-gates.sh` directly instead.
 
-To deploy on macOS, commit and fast-forward local `master`, then run
-`scripts/deploy-local.sh` from the clean branch. The script builds the release
-binary locally and uses `codesign`; there is no Linux or Windows deploy script.
-Watch `ck module status callosum` and `ck --json provenance callosum` and exercise
-the phone call path. The script checks signing, debugger refusal and daemon health.
-It can roll back only when the backup binary supports the current store schema.
+Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
+tests, formatting, workspace Clippy and scans. Quick check snapshots the
+working tree and resolves the base before submitting the job. Session,
+call-path, store/schema and test-harness changes also select the daemon
+end-to-end suites. The protected paths are in `scripts/lib/quick_check.py`.
+
+To deploy on macOS, commit on local `master`, then run
+`scripts/deploy-local.sh` from a clean tree on that branch. Unpushed commits
+are allowed, so you can observe a change before the full gates; the script
+warns when the deployed commit is not pushed yet. The script builds the release
+binary locally and places a copy, not a symlink into `target/`, in
+`~/.local/share/cortexkit/bin`. It signs the copy with an Apple Development
+identity, hardened runtime and no entitlements. Hardened runtime stops another
+process of the same user from attaching a debugger and reading the launch nonce
+out of callosum's memory. The team identity keeps macOS privacy grants, such as
+Local Network access for router discovery and mDNS, across rebuilds. Set
+`CK_CALLOSUM_SIGN_IDENTITY` to choose the identity; otherwise the script uses
+the keychain's Apple Development identity and refuses if there is none or more
+than one. The script checks the signing flags on the placed file, restarts the
+module, and then checks the running process: it is healthy, reports `HEAD` as
+its build, runs the placed file, and refuses a debugger attach. There is no
+Linux or Windows deploy script. Watch `ck module status callosum` and
+`ck --json provenance callosum`, and exercise the phone call path. The script
+can roll back only when the backup binary supports the current store schema.
 
 After verifying the deployment, run `scripts/remote-gate.sh HEAD` for the
 exact-commit Linux gate and `scripts/e2e-remote.sh` for the daemon end-to-end
 suites, then push. To check the working tree, `scripts/local-gates.sh [--e2e]`
-also submits to the Linux build server. The `--e2e` and quick-check end-to-end
+also submits to the Linux build service. The `--e2e` and quick-check end-to-end
 lanes run `scripts/e2e-gates.sh` directly in that job. Do not set
 `CALLOSUM_IN_JOB=1` on the submitting machine; the wrappers set it inside the
 remote job to prevent nested submissions.
@@ -85,7 +104,7 @@ The wrappers stream suite logs and return the suites' exit code. They retry
 refused submissions (`ck motor run` exit 200) and reattach to the same job after
 connection loss (exit 201); they never restart a job that ran and failed or fall
 back to a local build. `scripts/remote-gate.sh` uses a clean checkout outside the
-repository; set `CALLOSUM_GATE_DIR` to override its location. The build server
+repository; set `CALLOSUM_GATE_DIR` to choose its location. The build service
 rejects nested workspaces. `scripts/e2e-gates.sh` is the standalone Linux entry
 point for the daemon suites. Full gates print timings and log paths and fail if
 any stage fails.
@@ -102,8 +121,11 @@ triggers as `Test (ubuntu)`, including pushes to `train/**` and `master`:
 `Test (windows-x64)` on `windows-latest`, `Test (windows-arm64)` on
 `windows-11-arm`, `Test (linux-arm64)` on `ubuntu-24.04-arm` and
 `Test (darwin-arm64)` on `macos-latest`. Each job first checks that the runner's
-architecture and Rust host match its target, so nothing is cross-compiled. The
-Windows jobs run `cargo clippy --locked --workspace --all-targets -- -D warnings`
+architecture and Rust host match its target, so nothing is cross-compiled.
+`Test (ubuntu)` also runs formatting, the path-dependency and internal-file
+checks, Clippy in the dev and release profiles, the vendored vector scan, and
+the two-daemon loopback suite (`two_daemon_e2e::`). The macOS and Linux ARM64
+jobs run `cargo test --locked --workspace --all-targets`. The Windows jobs run `cargo clippy --locked --workspace --all-targets -- -D warnings`
 and `cargo test --locked --workspace` with native Windows Rust, not WSL. Every
 job has a 180-minute timeout, and the Windows Cargo cache is SHA-pinned and keyed
 by runner OS, architecture, lockfile and compiler version. The Release workflow
@@ -113,14 +135,17 @@ builds assets only for a commit whose push CI passed all five (see
 `scripts/train-push.sh` delegates the landing verdict to `scripts/watch-ci.sh`,
 which checks the whole workflow, so failures on Windows block landing too. Run
 both scripts with `WATCH_CI_WORKFLOW=ci.yml` in this repository; their default is
-`tests.yml`. The train precondition checker enforces the Windows cache rules and
+`tests.yml`. The train precondition checker
+(`scripts/check-train-preconditions.sh`) enforces the Windows cache rules and
 the shared trigger, condition, concurrency and timeout rules. It accepts a
 `github.event_name` condition only on the Release workflow's tag-only publish job.
 
-The normal test command does not run `#[ignore]` daemon end-to-end suites. Those
-need a sibling `ck-subc` build and POSIX process-group teardown. Run them on the
-Linux build server with `scripts/local-gates.sh --e2e`. Windows CI tests the
-non-ignored suite, not Windows daemon installation, router discovery or WAN probes.
+The normal test command does not run the `#[ignore]` daemon end-to-end suites.
+They need a `ck-subc` build from a sibling `subconscious` checkout and POSIX
+process-group teardown. Run them on Linux with `scripts/local-gates.sh --e2e`
+or `scripts/e2e-gates.sh`. CI runs only the two-daemon loopback suite, on
+`Test (ubuntu)`. Windows CI tests the non-ignored suite, not Windows daemon
+installation, router discovery or WAN probes.
 
 Windows directory synchronization is a no-op: file bytes are synced before
 publication and NTFS rename is atomic, but a newly created directory entry may
@@ -130,6 +155,6 @@ pairing confirmation reads through the locked handle because Windows byte-range
 locks deny reads from a second handle.
 
 `.gitattributes` preserves committed fixture bytes and Rust source LF line
-endings, so structural checks can match exact source lines. Both test jobs print
-`git ls-files --eol` for the pinned files and compare checked-out fixture bytes
-against the index.
+endings, so structural checks can match exact source lines. The Ubuntu and
+Windows test jobs print `git ls-files --eol` for the pinned files and compare
+checked-out fixture bytes against the index.

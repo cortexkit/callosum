@@ -27,6 +27,7 @@ notifications work across all of them.
 - [Concurrency limits](docs/concurrency-limits.md)
 - [Operator runbook](docs/runbook.md)
 - [Development procedures](docs/development.md)
+- [Cutting a release](docs/release.md)
 
 Shared test vectors for other implementations are in `test-vectors/`.
 

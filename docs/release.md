@@ -1,12 +1,14 @@
 # Cutting a Callosum release
 
 1. Set `CALLOSUM_REQUIRES_CORE` in the Release workflow to the oldest supported
-   public core daemon version (`MAJOR.MINOR.PATCH`).
+   public core daemon version (`MAJOR.MINOR.PATCH`). A tagged build refuses to
+   run while it is empty.
 2. Land the release commit on `master` and wait for its push CI to pass the
    native tests on all five targets, including the Linux x64 two-daemon loopback
-   tests. Tagged builds and manual rehearsals both require these test results
-   for the exact commit before building release assets. A rehearsal uploads
-   workflow artifacts but does not create a GitHub release.
+   tests. Tagged builds and manual rehearsals (a `workflow_dispatch` run) both
+   require that commit to be on `origin/master` with these test results before
+   they build release assets. A rehearsal uploads workflow artifacts but does
+   not create a GitHub release.
 3. Tag that commit `v<version>`, matching the `fed-module` crate version (for
    example, `v0.1.0`), and push the tag. If a draft is left after verification
    fails, investigate the failure before rerunning; do not publish it by hand.
