@@ -406,7 +406,7 @@ async fn serve_until_close(
                         CloseReason::PeerBye { code } => format!("peer closed ({code})"),
                         CloseReason::Transport { what } => format!("transport error: {what}"),
                         CloseReason::TransportClosed { code } => format!("transport closed ({code:?})"),
-                        // The driver closes the session with this exact
+                        // The session driver (fed_core::session) closes with this exact
                         // violation when a share declaration exceeds the
                         // per-session call or byte budget (or overlaps the
                         // in-flight call). Any other driver verdict keeps its

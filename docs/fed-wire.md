@@ -1504,7 +1504,7 @@ Notices the serving side wrote before it read the `unsubscribe` may still arrive
 | `rotating` | session key rotation (§3.5): every subscription ends before the rotation drain starts |
 | `draining` | the serving side's daemon announced a drain |
 
-- **Session gone.** When the session itself ends, its subscriptions end without any frame. A session ends on transport close, staleness (§9), a §12 violation, a bye, the peer's tombstone or a hard membership fence, peer removal, or a key change (§13). Pending slots are freed immediately and no further module request starts. The serving side still unsubscribes every module side it started. Nothing persists across sessions: the origin resubscribes on its next session, sending its cursor again.
+- **Session gone.** When the session itself ends, its subscriptions end without any frame. A session ends on transport close, staleness (§9), a §12 violation, a bye, the peer's removal from the account (a tombstone) or a hard membership fence (its organization membership revoked outright), peer removal, or a key change (§13). Pending slots are freed immediately and no further module request starts. The serving side still unsubscribes every module side it started. Nothing persists across sessions: the origin resubscribes on its next session, sending its cursor again.
 - **Origin guidance (non-normative).** After `lagged`, `module_restarted` or a session loss, an origin SHOULD do one full read of the data before it resubscribes, rather than subscribing twice in a row.
 - Subscriptions don't count as busy work: they hold no §8.7 permit, and they never hold a daemon drain or a rotation drain open.
 

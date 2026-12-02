@@ -845,7 +845,7 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         0
     };
     if changed == 1 {
-        // A new ceremony must agree on a hub again, even if it updated an
+        // A new pairing ceremony must agree on a hub again, even if it updated an
         // existing roster row instead of deleting it and firing its trigger.
         if row_present
             && table_exists(transaction, "hub_joined")

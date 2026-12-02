@@ -180,7 +180,8 @@ impl Backend {
         Ok(item)
     }
 
-    /// Only the result of our own last attempt may supersede a pinned version.
+    /// Only the result of our own last attempt may supersede the item version
+    /// this process last observed.
     fn observe(observation: &mut Observation, item: Option<&Item>) -> Result<bool, String> {
         let version = item.map(|i| i.version);
         let applied = observation

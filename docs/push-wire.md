@@ -2382,8 +2382,9 @@ While this computer is hub, callosum queries the local ckbus module's management
 operation `ckbus.hub_identity_read {}` at start, on ckbus catalog changes and
 every 60 seconds while its pin is missing. If Callosum cannot read its stored
 hub state, it retries that read after 60 seconds or sooner on a catalog change
-or hub update. The ckbus operation returns `{spki_sha256, leaf_port}`
-or `{"hub":null}`. An absent module or operation means no pin yet, not a health
+or hub update. The ckbus operation returns `{spki_sha256, leaf_port}`, the SHA-256 of the
+hub's TLS public key (its SubjectPublicKeyInfo) and the local port ckbus
+listens on for leaf links, or `{"hub":null}`. An absent module or operation means no pin yet, not a health
 failure. A failed read retains the last known pin, if any; only an explicit
 `{"hub":null}` withdraws it. The hub announces its pin in its authenticated hello
 (§6 of fed-wire), and only its own session can withdraw the pin held by a peer.
