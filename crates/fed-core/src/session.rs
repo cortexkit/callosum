@@ -1350,7 +1350,8 @@ impl RekeyTrigger {
 /// Channel capacities: outbound commands and inbound events. Bounded so a
 /// stalled composition layer applies backpressure instead of growing queues.
 const CHANNEL_DEPTH: usize = 256;
-const NOTICE_LANE_DEPTH: usize = 8;
+/// Maximum notices queued in a session's notice lane.
+pub const NOTICE_LANE_DEPTH: usize = 8;
 const FRAME_SEGMENT_COUNT: usize = 4;
 
 #[derive(Clone, Copy)]

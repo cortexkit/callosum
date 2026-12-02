@@ -161,6 +161,42 @@ async fn open_with_held_notices(
     probe
 }
 
+#[tokio::test]
+async fn notice_receipts_stay_bounded_when_the_writer_drains_whole_batches() {
+    const LANE_DEPTH: usize = 8;
+    let (mut fixture, lane) = held_lane_fixture();
+    fixture.open(1).await;
+    let served = match fixture.relay.entries().get(&1) {
+        Some(Entry::Open(served)) => Arc::clone(served),
+        _ => panic!("the subscription was not opened"),
+    };
+    // Drive each refill synchronously so the writer finishes the whole batch
+    // before the next refill and only one receipt wakes the pump between turns.
+    let mut written = LanedNotices::new();
+    for batch in 0..4 {
+        for notice in 0..LANE_DEPTH {
+            assert!(fixture
+                .relay
+                .push_notice(&served, vec![(batch * LANE_DEPTH + notice) as u8]));
+        }
+        fixture.relay.fill_lane(&mut written);
+        assert_eq!(lane.held(), LANE_DEPTH, "refill all available slots");
+        assert_eq!(
+            written.len(),
+            LANE_DEPTH,
+            "receipt count after refill {batch}"
+        );
+        for _ in 0..LANE_DEPTH {
+            lane.write_one();
+        }
+        written.next().await.unwrap().left_lane();
+    }
+    fixture.relay.fill_lane(&mut written);
+    assert!(written.is_empty());
+    assert_eq!(served.queue().in_lane, 0);
+    fixture.cleanup();
+}
+
 // A `completed` or `module_error` end waits for the module's last notices,
 // but not forever: when none of them is written for the stall limit while
 // the session stays up, they are discarded and the subscription ends

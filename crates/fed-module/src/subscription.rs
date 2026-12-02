@@ -59,9 +59,10 @@ use fed_core::{
     profile::Peer,
     session::{
         NoticeSendError, OutboundFrame, SessionHandle, SessionSendError, SubscriptionNoticeLane,
+        NOTICE_LANE_DEPTH,
     },
 };
-use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use subc_protocol::BindIdentity;
 use tokio::{
     sync::{oneshot, watch, Notify, RwLock},
@@ -1948,7 +1949,17 @@ impl SubscriptionRelay {
     /// turn, until the lane is full or nothing is queued. True when the lane
     /// was full. Each laned notice's receipt is added to `written`.
     fn fill_lane(self: &Arc<Self>, written: &mut LanedNotices) -> bool {
+        // The driver can write a whole batch between pump turns. Retire every
+        // completed receipt before refilling, not just the one that woke us.
+        while let Some(Some(served)) = written.next().now_or_never() {
+            served.left_lane();
+        }
         loop {
+            // A driver slot frees at dequeue, before its write receipt is
+            // ready. Count that in-progress write against the same budget.
+            if written.len() >= NOTICE_LANE_DEPTH {
+                return true;
+            }
             let Some(served) = self.lane_state().ready.pop_front() else {
                 return false;
             };
