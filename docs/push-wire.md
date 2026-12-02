@@ -968,7 +968,7 @@ failure surfaces on the device at decrypt time.
 | retraction overtaken by its own notification | durable monotonic sequence | this surface (§4.2) |
 | stale notification survives its question | per-asking collapse key, and device reconciliation on open | both (§4.3, §4.5) |
 | oversized payload silently truncated | reject, naming limit and observed size | this surface (§4.1) |
-| forged banner content rendered by the OS | the seal is confidential but does not authenticate the sender at v1 (§7.1) | device, by refusing to render (§7.1) |
+| forged banner content rendered by the OS | the service's alert text comes only from the closed `kind`, and payload text is shown only after a v2 seal, which authenticates the sender, opens (§7.1) | sealed-payload format and this surface (§4.3a, §7.1) |
 
 ### 7.0 Two implementation traps
 
@@ -1003,27 +1003,24 @@ and needs no invalidation path at all.
 "Rotation must be symmetric" is the intuitive rule, and it is wrong in both of
 these particulars.
 
-### 7.1 The v1 seal does not authenticate the sender
+### 7.1 Sender authentication
 
-**Anyone holding a device's public sealing key and a route to the phone's push
-service can mint a blob that opens cleanly on that device.** The v1 seal is
-ephemeral-sender HPKE (`OpModeS::Base`), which gives confidentiality and
-integrity of the ciphertext but says nothing about who wrote it.
+**Payload v1 (retired) did not authenticate the sender.** It was sealed with
+ephemeral-sender HPKE (`OpModeS::Base`), which protects the ciphertext but says
+nothing about who wrote it: anyone holding a device's public sealing key and a
+route to its push service could mint a blob that opened cleanly on that device.
 
-That is why the notification body is generic. Rendering decrypted bytes into a
-banner the operating system presents as trustworthy would hand the lock screen
-to any such author, for example "Your computer needs your password". **The
-generic banner is not a placeholder; it is the mitigation.** The invariant is to
-never render unauthenticated content, and the generic banner is how
-unauthenticated content is rendered.
+**Payload v2 does.** It is sealed in HPKE Auth mode with the sender's static key.
+For prefrontal, the only producer, that key is `kem:mac-push`, held in the vault.
+The envelope is `0x02 || key_id || enc || ciphertext`. The 8-byte `key_id` names
+the sender key that sealed it. The phone learns the sender's public keys through
+`push.sender_keys` and opens the payload with its own key plus the named sender
+key, so a payload that opens proves the sender wrote it.
 
-**The planned upgrade** is HPKE `mode_auth`, with each device's existing
-`hpke_notification_key` serving as its HPKE identity in both roles: recipient
-when receiving, and static sender key when authoring. RFC 9180 §9.2.3 permits one
-KEM key pair across modes in parallel, domain-separated by `suite_id`, and notes
-in the same paragraph that parallel-mode use had no formal proof at the time of
-writing. The approach is permitted by the specification but not proven, and that
-distinction is recorded here on purpose.
+The rendezvous service builds the alert text it sends from the notification's
+closed `kind` (§4.3a), never from producer text. Text from inside a payload
+reaches the screen only after the phone opens it, and v2 authenticates that
+payload.
 
 **Reusing the Noise IK static key as the HPKE anchor was considered and
 refused.** The reason is a mechanism rather than hygiene. An HPKE recipient can
@@ -1036,7 +1033,7 @@ answer this. Reopening this question needs
 a published joint analysis of Noise and HPKE sharing a static key, not an
 argument from domain separation.
 
-**Key-compromise impersonation is a real property of the upgrade, not a defect
+**Key-compromise impersonation is a real property of Auth mode, not a defect
 to be found later.** DHKEM auth mode does not survive compromise of the
 recipient's private key: an attacker holding the phone's key can forge authorship
 without ever holding the sender's (RFC 9180 §9.1).
