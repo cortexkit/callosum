@@ -109,7 +109,7 @@ to import. `identity_error` in
 [health.check](push-wire.md#identity-health-in-healthcheck) tells this
 compatibility mode apart from an unreachable vault.
 
-## 3. Profiles + manual verification
+## 3. Profiles and manual verification
 
 `ck callosum` edits plain JSON profiles on disk. Before it replaces a file, it
 parses the result with the real profile loader to validate it.
