@@ -63,6 +63,7 @@ pub(crate) use remote_pair::{
 
 #[path = "store/sharing.rs"]
 mod sharing;
+pub(crate) use sharing::{SharingApprovals, SharingWrite};
 
 #[path = "store/hub.rs"]
 mod hub;
@@ -1537,7 +1538,7 @@ pub(crate) struct PairedDeviceState {
 }
 
 pub(crate) struct PairedDevicesSnapshot {
-    pub devices: Vec<PairedDeviceState>,
+    pub devices: Vec<(PairedDeviceState, SharingApprovals)>,
     pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
 }
 
@@ -1859,6 +1860,9 @@ pub struct FaultHooks {
     repeated: Mutex<std::collections::HashMap<FaultPoint, usize>>,
     callbacks: Mutex<std::collections::HashMap<FaultPoint, Box<dyn FnOnce() + Send + 'static>>>,
 }
+
+#[cfg(test)]
+pub(crate) use tests::prepared_actions;
 
 #[cfg(test)]
 mod tests {

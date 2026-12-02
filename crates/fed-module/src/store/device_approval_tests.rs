@@ -32,6 +32,52 @@ fn stored_keys(f: &Fixture) -> i64 {
 }
 
 #[test]
+fn registry_row_write_skips_card_projection_without_an_approval_listener() {
+    use rusqlite::hooks::AuthAction;
+
+    let f = Fixture::new();
+    let binding = binding(&f);
+    snapshot(&f, Some(&binding));
+    let scans = prepared_actions(
+        &f.store,
+        |action| {
+            matches!(
+                action,
+                AuthAction::Read {
+                    table_name: "rdv_own_registry_name",
+                    column_name: "name",
+                    ..
+                }
+            )
+        },
+        || {
+            f.store
+                .rdv_apply_authoritative_registry_row_bound(
+                    (f.phone, &[], None, None, false),
+                    3,
+                    Some("linux"),
+                    Some("Renamed computer"),
+                    Some(&binding),
+                    Some(ED),
+                    None,
+                )
+                .unwrap();
+        },
+    );
+    assert_eq!(
+        scans, 0,
+        "an idle write should not read the account-wide own-name projection"
+    );
+    assert_eq!(
+        rdv_cli_registry_removal_card(&f.path, f.phone, &binding)
+            .unwrap()
+            .unwrap()
+            .name,
+        "Renamed computer"
+    );
+}
+
+#[test]
 fn snapshot_fills_legacy_keyless_row_and_bound_delta_updates_the_card() {
     let f = Fixture::new();
     let binding = binding(&f);

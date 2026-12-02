@@ -352,14 +352,28 @@ impl FedStore {
         })
     }
 
-    /// Read account removals alongside pairing eligibility so a concurrent
-    /// tombstone commit cannot make the two parts of the vault snapshot disagree.
+    /// Keep removals, pairing eligibility, ceremony counters and approvals on
+    /// one store snapshot. A re-pair resets the approvals with the counter.
     pub(crate) fn paired_devices_account_snapshot(
         &self,
+        include_approvals: bool,
     ) -> Result<PairedDevicesSnapshot, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let devices = paired_devices_snapshot_conn(&tx)?;
+            let devices = paired_devices_snapshot_conn(&tx)?
+                .into_iter()
+                .map(|device| {
+                    let approvals = if include_approvals
+                        && device.entry.effective_verified()
+                        && !device.tombstoned
+                    {
+                        sharing::sharing_approvals_conn(&tx, device.key)?
+                    } else {
+                        SharingApprovals::new()
+                    };
+                    Ok((device, approvals))
+                })
+                .collect::<rusqlite::Result<_>>()?;
             let tombstones = rendezvous::current_account_tombstones_conn(&tx)?;
             tx.commit()?;
             Ok(PairedDevicesSnapshot {
@@ -422,6 +436,45 @@ impl FedStore {
                 row_verified: entry.effective_verified(),
                 row_tombstoned,
             }))
+        })
+    }
+
+    /// Sample durable eligibility and machine bindings for the whole inventory
+    /// together. A poll does not need the peer's learned name policy or keys.
+    pub(crate) fn remote_provider_computers(
+        &self,
+        candidates: &[PublicKey],
+    ) -> Result<Vec<(PublicKey, Option<String>)>, StoreError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut computers = Vec::new();
+            {
+                let mut statement = tx.prepare(
+                    "SELECT provenance, device_class, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
+                )?;
+                for &key in candidates {
+                    let peer_hex = key.to_hex();
+                    let Some((verified, class, machine_id)) = statement.query_row([&peer_hex], |row| {
+                        let provenance = decode_provenance(&row.get::<_, String>(0)?)
+                            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                        let verified = RosterEntry {
+                            provenance,
+                            ..RosterEntry::local(LocalTrust::Pending, 0)
+                        }.effective_verified();
+                        Ok((verified, row.get::<_, Option<DeviceClass>>(1)?, row.get(2)?))
+                    }).optional()? else {
+                        continue;
+                    };
+                    if verified && class == Some(DeviceClass::Computer) && !rdv_is_tombstoned_conn(&tx, &peer_hex)? {
+                        computers.push((key, machine_id));
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(computers)
         })
     }
 

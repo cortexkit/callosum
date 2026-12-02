@@ -1,8 +1,10 @@
 use super::{push_submit, read_push_device, HandlerOutcome, PushDeviceReader, Value};
+use fed_core::identity::PublicKey;
 use fed_module::blocking::run_blocking;
 use fed_module::runtime::{PushTarget, RendezvousRuntime};
 use fed_module::PUSH_TARGETS_READ_OPERATION;
 use futures_util::{stream, StreamExt};
+use std::future::Future;
 use subc_protocol::Principal;
 
 const LOOKUP_CONCURRENCY: usize = 4;
@@ -67,18 +69,35 @@ async fn lookup_targets(
     reader: Option<&PushDeviceReader>,
     targets: Vec<PushTarget>,
 ) -> HandlerOutcome {
-    let replies = stream::iter(targets)
-        .map(|target| async move {
-            let reply = read_push_device(reader, &target.public_key.to_hex()).await;
-            (target, reply)
-        })
-        .buffered(LOOKUP_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    build_reply(replies)
+    lookup_targets_with(targets, |key| async move {
+        read_push_device(reader, &key.to_hex()).await
+    })
+    .await
 }
 
-fn build_reply(replies: Vec<(PushTarget, Result<Vec<u8>, HandlerOutcome>)>) -> HandlerOutcome {
+async fn lookup_targets_with<F>(
+    targets: Vec<PushTarget>,
+    read: impl Fn(PublicKey) -> F,
+) -> HandlerOutcome
+where
+    F: Future<Output = Result<Vec<u8>, HandlerOutcome>>,
+{
+    let mut replies = stream::iter(targets.into_iter().enumerate())
+        .map(|(index, target)| {
+            let reply = read(target.public_key);
+            async move { (index, (target, reply.await)) }
+        })
+        .buffer_unordered(LOOKUP_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    // Replies follow roster order, but a completed lookup frees its slot immediately.
+    replies.sort_unstable_by_key(|(index, _)| *index);
+    build_reply(replies.into_iter().map(|(_, reply)| reply))
+}
+
+fn build_reply(
+    replies: impl IntoIterator<Item = (PushTarget, Result<Vec<u8>, HandlerOutcome>)>,
+) -> HandlerOutcome {
     let mut body = b"{\"targets\":[".to_vec();
     for (index, (target, reply)) in replies.into_iter().enumerate() {
         if index != 0 {
@@ -115,7 +134,6 @@ fn build_reply(replies: Vec<(PushTarget, Result<Vec<u8>, HandlerOutcome>)>) -> H
 mod tests {
     use super::*;
     use crate::tests::{response_value, temp_dir, test_push_device_reader};
-    use fed_core::identity::PublicKey;
     use serde_json::json;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -261,6 +279,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_hosted_push_device_reply_is_a_target_item_error() {
+        let root = temp_dir("push-targets-invalid-ready");
+        let phone = target(0x21, "handset");
+        let (url, _events, _, task) = worker(
+            vec![(phone.clone(), "200 OK", br#"{"state":"ready"}"#.to_vec())],
+            None,
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        let value = response_value(lookup_targets(Some(&reader), vec![phone]).await);
+        assert_eq!(
+            value["targets"][0]["error"],
+            json!({
+                "code":"fed_target_unavailable", "message":"could not read push device state"
+            })
+        );
+        assert!(value["targets"][0].get("push").is_none());
+        task.await.unwrap();
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn push_targets_worker_failure_is_isolated_and_success_is_verbatim() {
         let root = temp_dir("push-targets-isolation");
         let failed = target(0x21, "offline handset");
@@ -302,6 +343,44 @@ mod tests {
         task.await.unwrap();
         drop(reader);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_reuse_a_free_slot_while_the_first_lookup_is_blocked() {
+        let mut targets: Vec<_> = (1..=5).map(|n| target(n, &format!("phone-{n}"))).collect();
+        targets.sort_by_key(|target| target.public_key.fingerprint());
+        let keys: Vec<_> = targets.iter().map(|target| target.public_key).collect();
+        let first = keys[0];
+        let started = std::cell::RefCell::new(Vec::new());
+        let release_first = tokio::sync::Notify::new();
+        let lookup = lookup_targets_with(targets, |key| {
+            let started = &started;
+            let release_first = &release_first;
+            async move {
+                started.borrow_mut().push(key);
+                if key == first {
+                    release_first.notified().await;
+                }
+                Ok(br#"{"state":"no_route"}"#.to_vec())
+            }
+        });
+        tokio::pin!(lookup);
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        assert!(
+            started.borrow().contains(&keys[4]),
+            "the fifth lookup must start before the first finishes"
+        );
+        release_first.notify_one();
+        let reply = response_value(lookup.await);
+        assert_eq!(
+            reply["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|target| target["fingerprint"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            keys.iter().map(PublicKey::fingerprint).collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

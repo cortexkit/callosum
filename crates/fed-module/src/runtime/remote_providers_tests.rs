@@ -240,6 +240,64 @@ async fn remote_providers_runtime_away_watch_emits_away_and_back_but_not_a_short
 }
 
 #[tokio::test]
+async fn remote_provider_poll_reads_only_inventory_facts_in_one_transaction() {
+    use rusqlite::hooks::AuthAction;
+
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let computer = away_test_computer(&harness);
+    let (session, _, _, _) = harness.peer_session(None, None);
+    session.shared.roster.publish(harness.peer_public, computer);
+    let second = PublicKey::from_hex(&"37".repeat(32)).unwrap();
+    let entry = harness
+        .store
+        .roster_commit(second, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    crate::store::roster_cli_set_class(
+        &harness.root.join("store.db"),
+        second,
+        entry.roster_version,
+        None,
+        "computer",
+    )
+    .unwrap();
+    session
+        .shared
+        .roster
+        .publish(second, harness.store.roster_entry(second).unwrap().unwrap());
+    let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    let poll = || {
+        let reply = runtime.remote_providers_read().unwrap();
+        assert_eq!(reply["computers"].as_array().unwrap().len(), 2);
+    };
+    poll();
+    assert_eq!(
+        crate::store::prepared_actions(
+            &harness.store,
+            |action| matches!(action, AuthAction::Transaction { .. }),
+            poll
+        ),
+        2,
+        "one unchanged poll should prepare one BEGIN and one COMMIT for both computers"
+    );
+    assert_eq!(
+        crate::store::prepared_actions(
+            &harness.store,
+            |action| matches!(
+                action,
+                AuthAction::Read {
+                    table_name: "peer_keys" | "peer_facts",
+                    ..
+                }
+            ),
+            poll
+        ),
+        0,
+        "the inventory doesn't use peer keys or learned-name policy"
+    );
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn remote_providers_runtime_filters_classes_trust_and_bound_id() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let computer = away_test_computer(&harness);

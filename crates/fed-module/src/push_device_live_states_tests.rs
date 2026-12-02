@@ -7,6 +7,27 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[test]
+fn malformed_hosted_push_device_reply_bodies_are_rejected() {
+    let key = "e1".repeat(32);
+    let cases = [
+        serde_json::json!({"state":"ready", "push_seal_pubkey":"ab", "routes":[{"environment":"production", "platform_token":"token"}]}),
+        serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[]}),
+        serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[{"environment":"unknown", "platform_token":"token"}]}),
+        serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[{"environment":"sandbox"}]}),
+        serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[{"environment":"sandbox", "platform_token":""}]}),
+        serde_json::json!({"state":"no_device", "reason":"delivery_fenced"}),
+        serde_json::json!({"state":"no_route", "reason":null}),
+        serde_json::json!({"state":"needs_reenrollment", "routes":null}),
+    ];
+    for body in cases {
+        assert!(
+            validate_push_device_reply(&serde_json::to_vec(&body).unwrap()).is_err(),
+            "accepted malformed reply: {body}"
+        );
+    }
+}
+
+#[test]
 fn every_captured_push_device_reply_is_an_accepted_state() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/push-device-read/live-states.jsonl");

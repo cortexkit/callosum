@@ -305,6 +305,58 @@ fn start_candidates(
 }
 
 #[tokio::test]
+async fn candidate_watch_backstop_skips_a_signalled_change_but_finds_an_external_write() {
+    use std::{cell::Cell, future::ready};
+
+    tokio::time::pause();
+    let (signal, changes) = watch::channel(0);
+    let (snapshots, _notices) = watch::channel(None);
+    let revision = Cell::new(1);
+    let snapshots_read = Cell::new(0);
+    let revisions_read = Cell::new(0);
+    let updates = candidate_updates(
+        changes,
+        &snapshots,
+        revision.get(),
+        || {
+            snapshots_read.set(snapshots_read.get() + 1);
+            ready(HandlerOutcome::Response(b"{}".to_vec()))
+        },
+        || {
+            revisions_read.set(revisions_read.get() + 1);
+            ready(Some(revision.get()))
+        },
+    );
+    tokio::pin!(updates);
+    assert!(futures_util::poll!(&mut updates).is_pending());
+    assert_eq!(snapshots_read.get(), 1);
+
+    revision.set(2);
+    signal.send_replace(1);
+    assert!(futures_util::poll!(&mut updates).is_pending());
+    assert_eq!(snapshots_read.get(), 2);
+
+    let revision_reads_before_backstop = revisions_read.get();
+    tokio::time::advance(LOCAL_BACKSTOP + Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(&mut updates).is_pending());
+    assert!(revisions_read.get() > revision_reads_before_backstop);
+    assert_eq!(
+        snapshots_read.get(),
+        2,
+        "backstop reread an already handled change"
+    );
+
+    revision.set(3);
+    tokio::time::advance(LOCAL_BACKSTOP + Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(&mut updates).is_pending());
+    assert_eq!(
+        snapshots_read.get(),
+        3,
+        "backstop missed an unsignalled write"
+    );
+}
+
+#[tokio::test]
 async fn candidates_follow_registry_roster_and_external_connection_changes() {
     let f = Fixture::new();
     let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();

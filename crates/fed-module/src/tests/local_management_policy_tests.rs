@@ -24,7 +24,7 @@ async fn push_device_reply_rejects_body_over_64_kib_and_accepts_the_limit() {
     let target = "ab".repeat(32);
 
     let root = temp_dir("push-device-reply-cap");
-    let mut oversized = br#"{"state":"ready"}"#.to_vec();
+    let mut oversized = br#"{"state":"no_route"}"#.to_vec();
     oversized.resize(REPLY_LIMIT + 1, b' ');
     let (url, task) = push_device_stub("200 OK", oversized).await;
     let reader = test_push_device_reader(&url, &root);
@@ -38,7 +38,7 @@ async fn push_device_reply_rejects_body_over_64_kib_and_accepts_the_limit() {
     std::fs::remove_dir_all(&root).unwrap();
 
     let root = temp_dir("push-device-reply-cap-boundary");
-    let mut at_limit = br#"{"state":"ready"}"#.to_vec();
+    let mut at_limit = br#"{"state":"no_route"}"#.to_vec();
     at_limit.resize(REPLY_LIMIT, b' ');
     let (url, task) = push_device_stub("200 OK", at_limit.clone()).await;
     let reader = test_push_device_reader(&url, &root);

@@ -436,6 +436,50 @@ fn approve(fixture: &Fixture, peer: PublicKey, module: &str, share: &str, operat
 }
 
 #[tokio::test]
+async fn paired_snapshot_keeps_switches_with_their_own_pairing_id() {
+    let fixture = Fixture::new();
+    let peer = key(20);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    fixture
+        .store
+        .sharing_set(peer, "claustrum", "vault", None)
+        .unwrap();
+    let sharing = vault_registry(&fixture);
+    let read = || {
+        serde_json::to_value(
+            read_devices(&fixture.store, &sharing, "claustrum", |_| false)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let old = read();
+    assert_eq!(
+        old["devices"][0]["shares"][2],
+        json!({"share":"vault", "enabled":false})
+    );
+    // The eligibility callback runs after the account snapshot but before the
+    // reader projects the switches for this peer.
+    let during = read_devices(&fixture.store, &sharing, "claustrum", |key| {
+        assert_eq!(key, peer);
+        fixture.pair(peer, Some(DeviceClass::Computer));
+        false
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(serde_json::to_value(during).unwrap(), old);
+    let new = read();
+    assert_ne!(
+        new["devices"][0]["pairing_id"],
+        old["devices"][0]["pairing_id"]
+    );
+    assert_eq!(
+        new["devices"][0]["shares"][2],
+        json!({"share":"vault", "enabled":true})
+    );
+}
+
+#[tokio::test]
 async fn shares_are_caller_scoped_class_filtered_sorted_and_effective() {
     let fixture = Fixture::new();
     let peer = key(20);

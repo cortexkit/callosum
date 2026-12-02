@@ -475,6 +475,11 @@ pub(super) fn with_registry_write_transaction<T>(
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
     let (result, cards_changed) = with_write_transaction(store, |tx| {
+        // The hub keeps its receiver during reconnect grace so cached cards
+        // still invalidate on relevant writes. A cold hub reads fresh cards.
+        if !store.management_signals.has_approvals_listener() {
+            return f(tx).map(|result| (result, false));
+        }
         let before = registry_card_facts(tx);
         let result = f(tx)?;
         let after = registry_card_facts(tx);

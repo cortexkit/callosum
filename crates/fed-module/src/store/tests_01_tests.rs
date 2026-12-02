@@ -26,7 +26,7 @@
             .count()
     }
     #[cfg(test)]
-    fn prepared_actions(
+    pub(crate) fn prepared_actions(
         store: &FedStore,
         predicate: fn(rusqlite::hooks::AuthAction<'_>) -> bool,
         operation: impl FnOnce(),

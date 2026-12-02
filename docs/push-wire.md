@@ -1428,7 +1428,9 @@ nothing and returns
 by the daemon. Disabling needs no prompt. An unknown peer returns
 `fed_not_paired`; an unknown switch or incompatible current roster class returns
 `fed_bad_request`. A declaration or pairing that changes during the prompt must
-be selected and approved again. Non-Direct callers receive `fed_not_authorized`.
+be selected and approved again. The switch write checks the durable pairing in
+its transaction, so a CLI re-pair refuses the old confirmation even before the
+daemon refreshes its roster. Non-Direct callers receive `fed_not_authorized`.
 Federation always refuses the operation, even if a profile or switch names it.
 
 `ck callosum share <fingerprint> <module>/<share> on|off` resolves the
@@ -2116,7 +2118,8 @@ credential), embedded unchanged. A failed lookup instead supplies
 `"error":{"code":"fed_target_unavailable","message":"could not read push device state"}`
 on that entry without failing other targets. Callosum reloads the roster and
 reads the hosted service on every call, with at most four concurrent lookups and the
-same validation and timeout as `callosum.push_device_read`. Nothing is cached.
+same validation and timeout as `callosum.push_device_read`. A completed lookup frees
+a slot immediately; the reply remains ordered by fingerprint. Nothing is cached.
 
 The transport key only names the target: the payload is sealed to
 `push.push_seal_pubkey`, not `target_x25519_pubkey_hex`. Generated discovery
@@ -2131,10 +2134,15 @@ missing caller receives `fed_not_authorized` before callosum contacts the
 hosted service. A missing or malformed target receives `fed_bad_request`.
 Callosum calls `GET /v1/push/device/{target}` (§3.1b) with this computer's
 device credential and the profile's rendezvous URL, and returns the validated
-reply body unchanged. The body is read with a 64 KiB maximum and refused above
-it. Without a configured rendezvous reader the reply is `fed_target_unavailable`
-with the message `rendezvous push device read is unavailable`; a failed request
-or an invalid reply returns `fed_target_unavailable` with the message
+reply body unchanged, including any unrecognized fields. A `ready` body must
+have a usable 32-byte X25519 sealing key in hex and at least one route, each
+with a `sandbox` or `production` environment and a non-empty `platform_token`.
+The other states carry neither a sealing key nor routes, and only the optional
+reasons listed in §3.1b are allowed. The body is read with a 64 KiB maximum
+and refused above it. Without a configured rendezvous reader the reply is
+`fed_target_unavailable` with the message
+`rendezvous push device read is unavailable`. A failed request or an invalid
+reply returns `fed_target_unavailable` with the message
 `could not read push device state`. The operation is never federated.
 
 ### Local management caller policy
@@ -2462,8 +2470,9 @@ store's admission predicate currently considers tombstoned. A key drops out
 once a rendezvous-signed re-enrollment (`docs/rdv-wire.md`) raises the key's
 supersession watermark above the highest supersession generation among its
 tombstones; a key with a tombstone that has no supersession generation never
-drops out. Roster eligibility
-and account tombstones are read from the same fresh store snapshot.
+drops out. Roster eligibility, account tombstones, ceremony counters and sharing
+approvals are read from the same fresh store snapshot. A re-pair cannot mix the
+old `pairing_id` with the newly reset switches.
 
 `removal_id` is built only from immutable tombstone payload fields:
 `<issued_at_ms>:<supersession_generation>:<generation>`, where the last field

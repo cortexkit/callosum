@@ -362,29 +362,32 @@ impl SharingRegistry {
     /// the vault would revoke the grants it built from them.
     pub(crate) fn module_switches(
         &self,
-        store: &FedStore,
-        peer: PublicKey,
+        approvals: &crate::store::SharingApprovals,
         class: Option<DeviceClass>,
         caller_module: &str,
-    ) -> Result<Option<Vec<crate::paired_devices_read::PairedShare>>, StoreError> {
+    ) -> Option<Vec<crate::paired_devices_read::PairedShare>> {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if !state
             .catalog_modules
             .as_ref()
             .is_some_and(|modules| modules.contains(caller_module))
         {
-            return Ok(None);
+            return None;
         }
-        Self::project(&state, store, peer, class, |module, id, share, approved| {
-            (module == caller_module).then(|| crate::paired_devices_read::PairedShare {
-                share: id.to_string(),
-                // The vault reconciles authority, not the operator's approval
-                // indicator: use the same effective operations as dispatch grants.
-                enabled: approved
-                    .is_some_and(|approval| !approval.effective_operations(share).is_empty()),
-            })
-        })
-        .map(Some)
+        Some(Self::project(
+            &state,
+            approvals,
+            class,
+            |module, id, share, approved| {
+                (module == caller_module).then(|| crate::paired_devices_read::PairedShare {
+                    share: id.to_string(),
+                    // The vault reconciles authority, not the operator's approval
+                    // indicator: use the same effective operations as dispatch grants.
+                    enabled: approved
+                        .is_some_and(|approval| !approval.effective_operations(share).is_empty()),
+                })
+            },
+        ))
     }
 
     fn available_with<T>(
@@ -395,18 +398,17 @@ impl SharingRegistry {
         project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
     ) -> Result<Vec<T>, StoreError> {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        Self::project(&state, store, peer, class, project)
+        let approvals = store.sharing_approvals(peer)?;
+        Ok(Self::project(&state, &approvals, class, project))
     }
 
     fn project<T>(
         state: &RegistryState,
-        store: &FedStore,
-        peer: PublicKey,
+        approvals: &crate::store::SharingApprovals,
         class: Option<DeviceClass>,
         mut project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
-    ) -> Result<Vec<T>, StoreError> {
-        let approvals = store.sharing_approvals(peer)?;
-        Ok(state
+    ) -> Vec<T> {
+        state
             .declarations
             .iter()
             .filter(|((module, _), share)| {
@@ -416,7 +418,7 @@ impl SharingRegistry {
                 let approved = approvals.get(&(module.clone(), id.clone()));
                 project(module, id, share, approved)
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -496,6 +498,11 @@ pub(crate) struct SharingTarget {
     pub module: String,
     pub share: Share,
     roster: RosterEntry,
+    ceremony_counter: i64,
+}
+
+fn pairing_changed() -> subc_client_rs::HandlerOutcome {
+    crate::sharing::error("fed_not_paired", "pairing changed during confirmation")
 }
 
 impl RendezvousRuntime {
@@ -515,6 +522,15 @@ impl RendezvousRuntime {
             .find(|(key, _)| key.fingerprint() == fingerprint)
             .filter(|(key, _)| *key != self.shared.keypair.public())
             .ok_or_else(|| crate::sharing::error("fed_not_paired", "device is not paired"))?;
+        let (_, ceremony_counter) = self
+            .shared
+            .store
+            .sharing_pairing_coordinates(peer)
+            .map_err(|_| {
+                crate::sharing::error("fed_target_unavailable", "could not read sharing switch")
+            })?
+            .filter(|(version, _)| *version == roster.roster_version)
+            .ok_or_else(pairing_changed)?;
         let state = self
             .shared
             .sharing
@@ -558,6 +574,7 @@ impl RendezvousRuntime {
             module: module.into(),
             share,
             roster,
+            ceremony_counter,
         })
     }
 
@@ -587,10 +604,7 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if self.shared.roster.entry(target.peer).as_ref() != Some(&target.roster) {
-            return Err(crate::sharing::error(
-                "fed_not_paired",
-                "pairing changed during confirmation",
-            ));
+            return Err(pairing_changed());
         }
         if state
             .declarations
@@ -605,8 +619,9 @@ impl RendezvousRuntime {
         let saved = self
             .shared
             .store
-            .sharing_set(
+            .sharing_set_if_current(
                 target.peer,
+                (target.roster.roster_version, target.ceremony_counter),
                 &target.module,
                 &target.share.id,
                 enabled.then_some(&target.share.operations),
@@ -614,11 +629,15 @@ impl RendezvousRuntime {
             .map_err(|_| {
                 crate::sharing::error("fed_target_unavailable", "could not save sharing switch")
             })?;
-        if !saved {
-            return Err(crate::sharing::error(
-                "fed_not_paired",
-                "device is no longer paired",
-            ));
+        match saved {
+            crate::store::SharingWrite::Saved => {}
+            crate::store::SharingWrite::PairingChanged => return Err(pairing_changed()),
+            crate::store::SharingWrite::NoPeer => {
+                return Err(crate::sharing::error(
+                    "fed_not_paired",
+                    "device is no longer paired",
+                ))
+            }
         }
         // Mutate cached approval only after the durable write succeeds.
         if let Some((admission, approvals)) = state.peers.get_mut(&target.peer) {

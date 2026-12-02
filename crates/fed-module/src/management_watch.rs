@@ -78,6 +78,9 @@ impl Signals {
         self.approvals
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
+    pub(crate) fn has_approvals_listener(&self) -> bool {
+        self.approvals.receiver_count() != 0
+    }
     pub(crate) fn device_removed_changed(&self) {
         self.device_removed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -216,7 +219,7 @@ where
 
 async fn candidates<E, EF>(
     pairing: &Arc<computer_pairing::LocalPairing>,
-    mut changes: watch::Receiver<u64>,
+    changes: watch::Receiver<u64>,
     emit: E,
     ended: impl Future<Output = ()>,
 ) -> HandlerOutcome
@@ -236,7 +239,7 @@ where
         Ok::<_, rusqlite::Error>((conn, version))
     })
     .await;
-    let Ok(Ok((connection, mut version))) = connection else {
+    let Ok(Ok((connection, version))) = connection else {
         return error(
             "fed_target_unavailable",
             "could not read pairing candidates",
@@ -244,34 +247,67 @@ where
     };
     let connection = Arc::new(Mutex::new(connection));
     let (snapshots_tx, snapshots_rx) = watch::channel(None);
-    let refresh = async {
-        loop {
-            changes.borrow_and_update();
-            let reply = computer_pairing::candidates(Some(pairing), &json!({"params":{}})).await;
-            match reply {
-                HandlerOutcome::Response(body) => {
-                    snapshots_tx
-                        .send_replace(Some(serde_json::from_slice(&body).expect("candidate JSON")));
-                }
-                refusal => return refusal,
+    let refresh = candidate_updates(
+        changes,
+        &snapshots_tx,
+        version,
+        || async { computer_pairing::candidates(Some(pairing), &json!({"params":{}})).await },
+        || {
+            let conn = Arc::clone(&connection);
+            async move {
+                crate::blocking::run_blocking("candidate revision", move || {
+                    conn.lock()
+                        .unwrap()
+                        .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                })
+                .await
+                .ok()?
+                .ok()
             }
-            loop {
-                tokio::select! {
-                    result = changes.changed() => { if result.is_err() { return HandlerOutcome::Streamed; } break; }
-                    () = tokio::time::sleep(LOCAL_BACKSTOP) => {
-                        let conn = Arc::clone(&connection);
-                        let current = crate::blocking::run_blocking("candidate revision", move || conn.lock().unwrap().query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))).await;
-                        if let Ok(Ok(current)) = current {
-                            if current != version { version = current; break; }
-                        }
+        },
+    );
+    tokio::select! {
+        outcome = refresh => outcome,
+        outcome = snapshots(snapshots_rx, emit, ended) => outcome,
+    }
+}
+
+async fn candidate_updates<Snapshot, Revision>(
+    mut changes: watch::Receiver<u64>,
+    snapshots: &watch::Sender<Option<Value>>,
+    mut version: i64,
+    read_snapshot: impl Fn() -> Snapshot,
+    read_revision: impl Fn() -> Revision,
+) -> HandlerOutcome
+where
+    Snapshot: Future<Output = HandlerOutcome>,
+    Revision: Future<Output = Option<i64>>,
+{
+    loop {
+        changes.borrow_and_update();
+        match read_snapshot().await {
+            HandlerOutcome::Response(body) => {
+                snapshots
+                    .send_replace(Some(serde_json::from_slice(&body).expect("candidate JSON")));
+            }
+            refusal => return refusal,
+        }
+        loop {
+            tokio::select! {
+                result = changes.changed() => {
+                    if result.is_err() { return HandlerOutcome::Streamed; }
+                    // Sample before rereading. A CLI write that arrives during
+                    // the snapshot must still be visible to the backstop.
+                    if let Some(current) = read_revision().await { version = current; }
+                    break;
+                }
+                () = tokio::time::sleep(LOCAL_BACKSTOP) => {
+                    if let Some(current) = read_revision().await {
+                        if current != version { version = current; break; }
                     }
                 }
             }
         }
-    };
-    tokio::select! {
-        outcome = refresh => outcome,
-        outcome = snapshots(snapshots_rx, emit, ended) => outcome,
     }
 }
 
