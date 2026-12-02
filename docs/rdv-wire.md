@@ -182,7 +182,8 @@ lockout:
   cuts both ways);
 - it surfaces the condition loudly;
 - it leaves the lockout only through a fresh interactive login plus an
-  explicit local `ck callosum account reset --confirm`.
+  explicit local reset of the pinned account key. Callosum has no command for
+  that reset yet, and enrollment never resets the pin.
 
 The cloud can therefore force a device offline from discovery, which was always
 within its power as denial of service. It can never use a key swap to steer a

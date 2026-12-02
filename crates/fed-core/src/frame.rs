@@ -444,11 +444,11 @@ pub struct HelloHeader {
 
 /// At most this many kinds in a `key_record` or a `key_record_seen` (fed-wire
 /// §6 r6.6).
-/// Callosum's readers accept eight kinds. Its vault-backed hello still sends
-/// only four: `msgsig_ed25519`,
-/// `vault_transfer_x25519`, `fleet_epoch_wrap_x25519` and `fleet_record_ed25519`.
-/// Senders must not send more than four kinds to a computer whose callosum
-/// predates this reader-bound increase.
+/// Callosum's readers accept eight kinds. Its vault-backed hello sends five:
+/// `msgsig_ed25519`, `vault_transfer_x25519`, `fleet_epoch_wrap_x25519`,
+/// `fleet_record_ed25519` and `bus_seal_x25519`. Senders must not send more
+/// than four kinds to a computer whose callosum predates this reader-bound
+/// increase.
 pub const KEY_RECORD_MAX_KINDS: usize = 8;
 /// A `key_record` kind name is 1 to this many bytes of `[a-z0-9_]`.
 pub const KEY_RECORD_MAX_KIND_BYTES: usize = 32;
