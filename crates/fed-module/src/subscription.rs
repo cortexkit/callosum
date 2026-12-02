@@ -295,6 +295,7 @@ struct WatchRouteState {
 #[derive(Default)]
 pub(crate) struct SubscriptionLimits {
     peers: StdMutex<HashMap<String, PeerLimits>>,
+    opened_routes: Arc<OpenedWatchRoutes>,
 }
 
 impl SubscriptionLimits {
@@ -537,10 +538,12 @@ pub(crate) struct PeerWatchRoutes {
     federated_peer: Option<fed_core::identity::PublicKey>,
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
-    /// All identity/scope pairs used for each module, so an idle close releases
-    /// the exact routes opened before and after peer scope or class changes.
-    opened: StdMutex<HashMap<String, Vec<OpenedWatchRoute>>>,
+    opened: Arc<OpenedWatchRoutes>,
 }
+
+/// Bind keys outlive the session that used them: any session of the same peer
+/// can own the last slot and have to close all routes for that module.
+type OpenedWatchRoutes = StdMutex<HashMap<(Option<PublicKey>, String), Vec<OpenedWatchRoute>>>;
 
 struct BudgetedWatch {
     inner: Box<dyn ModuleWatch>,
@@ -577,7 +580,7 @@ impl PeerWatchRoutes {
             federated_peer: None,
             dispatch,
             identity,
-            opened: StdMutex::new(HashMap::new()),
+            opened: Arc::default(),
         }
     }
 
@@ -586,12 +589,20 @@ impl PeerWatchRoutes {
         self
     }
 
+    pub(crate) fn with_shared_memo(mut self, limits: &SubscriptionLimits) -> Self {
+        debug_assert!(self.federated_peer.is_some());
+        self.opened = Arc::clone(&limits.opened_routes);
+        self
+    }
+
     fn remember_route(&self, module: &str, route: OpenedWatchRoute) {
         let mut opened = self
             .opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let routes = opened.entry(module.to_string()).or_default();
+        let routes = opened
+            .entry((self.federated_peer, module.to_string()))
+            .or_default();
         if !routes.contains(&route) {
             routes.push(route);
         }
@@ -604,7 +615,7 @@ impl PeerWatchRoutes {
         self.opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(module)
+            .get(&(self.federated_peer, module.to_string()))
             .map(|routes| routes.iter().map(|route| route.identity.clone()).collect())
             .unwrap_or_default()
     }
@@ -699,7 +710,7 @@ impl WatchRoutes for PeerWatchRoutes {
             .opened
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(module)
+            .remove(&(self.federated_peer, module.to_string()))
             .unwrap_or_default();
         for route in routes {
             let closed = self

@@ -215,6 +215,42 @@ async fn idle_watch_route_closes_every_bound_identity_once() {
 }
 
 #[tokio::test]
+async fn idle_watch_route_closes_the_bound_route_from_an_earlier_session() {
+    let (dispatch, _daemon) =
+        crate::subc::scripted_daemon::start("watch-idle-across-sessions").await;
+    let limits = SubscriptionLimits::new();
+    let peer = peer(&[], 2).public_key;
+    let fp = peer.fingerprint();
+    let routes = |class| -> Arc<dyn WatchRoutes> {
+        let identity = BindIdentity::new(format!("fed-{class}:{fp}"), "s:watch");
+        Arc::new(
+            PeerWatchRoutes::new(Arc::clone(&dispatch), Arc::new(move || identity.clone()))
+                .with_federated_peer(peer)
+                .with_shared_memo(&limits),
+        )
+    };
+    let bound = routes("phone");
+    let unbound = routes("computer");
+    let first = limits.reserve(&fp, MODULE, 2, 2, &bound).unwrap();
+    let (mut watch, _) = bound
+        .subscribe(MODULE, WATCH, BODY.to_vec(), None)
+        .await
+        .unwrap();
+    let last = limits.reserve(&fp, MODULE, 2, 2, &unbound).unwrap();
+    watch.unsubscribe();
+    drop(watch);
+    drop(first);
+    assert_eq!(dispatch.route_endings(), 0, "another slot still counts");
+    drop(last);
+    eventually(|| !limits.route_open(&fp, MODULE)).await;
+    assert_eq!(
+        dispatch.route_endings(),
+        1,
+        "the bound route must close when the last slot drops"
+    );
+}
+
+#[tokio::test]
 async fn idle_watch_route_retains_each_scope_epoch_for_the_same_identity() {
     use subc_protocol::scope::ScopeSelector;
     let dispatch = ConsumerDispatchShared::disconnected();
