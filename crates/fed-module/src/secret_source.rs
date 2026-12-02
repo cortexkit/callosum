@@ -625,6 +625,30 @@ impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
         self.delete_secret(vault::TRANSITION, &self.transition_path()?)
             .map_err(client_store_error)
     }
+
+    fn mark_enrollment_submission(
+        &self,
+        public_hex: &str,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.store
+            .mark_enrollment_submission(public_hex)
+            .map_err(|error| client_store_error(error.to_string()))
+    }
+
+    fn clear_enrollment_submission(
+        &self,
+        public_hex: &str,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.store
+            .clear_enrollment_submission(public_hex)
+            .map_err(|error| client_store_error(error.to_string()))
+    }
+
+    fn uncertain_enrollment_keys(&self) -> Result<Vec<String>, cortexkit_fed_client::StoreError> {
+        self.store
+            .uncertain_enrollment_keys()
+            .map_err(|error| client_store_error(error.to_string()))
+    }
 }
 
 impl SecretSource {
@@ -694,13 +718,50 @@ impl cortexkit_fed_client::enrollment::PushSealProvider for PushSealVault {
             .map_err(client_store_error)
     }
 
+    fn discard_staged(&self, public_hex: &str) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.secrets
+            .discard_push_key(&self.device_key_path, public_hex)
+            .map_err(client_store_error)
+    }
+
+    fn prune_abandoned(
+        &self,
+        uncertain: &[String],
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        let active = self.active()?;
+        let previous = self
+            .secrets
+            .store
+            .previous_enrollment_seal()
+            .map_err(|error| client_store_error(error.to_string()))?;
+        // Older installations kept a previous key without recording which one.
+        // Keep that set intact until an install can safely classify it.
+        if active.is_some() && previous.is_none() {
+            return Ok(());
+        }
+        let mut keep = uncertain.to_vec();
+        keep.extend(active.map(|public| public.to_hex()));
+        keep.extend(previous.flatten());
+        self.secrets
+            .prune_push_keys(&self.device_key_path, &keep)
+            .map_err(client_store_error)
+    }
+
     fn prune(
         &self,
         public_hex: &str,
         previous_hex: Option<&str>,
+        uncertain: &[String],
     ) -> Result<(), cortexkit_fed_client::StoreError> {
+        let mut keep = uncertain.to_vec();
+        keep.push(public_hex.to_owned());
+        keep.extend(previous_hex.map(str::to_owned));
         self.secrets
-            .prune_push_keys(&self.device_key_path, public_hex, previous_hex)
-            .map_err(client_store_error)
+            .prune_push_keys(&self.device_key_path, &keep)
+            .map_err(client_store_error)?;
+        self.secrets
+            .store
+            .record_previous_enrollment_seal(previous_hex)
+            .map_err(|error| client_store_error(error.to_string()))
     }
 }

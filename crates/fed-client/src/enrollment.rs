@@ -40,6 +40,12 @@ pub trait EnrollmentStore: Send + Sync + 'static {
     fn write_transition(&self, bytes: &[u8]) -> Result<(), StoreError>;
     /// Durably remove the completed transition; absence is success.
     fn delete_transition(&self) -> Result<(), StoreError>;
+    /// Record the staged key before its enrollment submission can reach the service.
+    fn mark_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError>;
+    /// Remove an intent after a durable pending or transition record takes custody.
+    fn clear_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError>;
+    /// Read all staged keys whose submissions might have reached the service.
+    fn uncertain_enrollment_keys(&self) -> Result<Vec<String>, StoreError>;
 }
 
 /// Caller-owned push-seal key custody. These methods may block; they never
@@ -55,8 +61,18 @@ pub trait PushSealProvider: Send + Sync + 'static {
     fn demote_active(&self) -> Result<(), StoreError>;
     /// Durably make the named staged key active.
     fn activate(&self, public_hex: &str) -> Result<(), StoreError>;
-    /// Durably prune staged keys other than the new and previous keys.
-    fn prune(&self, public_hex: &str, previous_hex: Option<&str>) -> Result<(), StoreError>;
+    /// Remove a staged key whose enrollment ended before installation.
+    fn discard_staged(&self, public_hex: &str) -> Result<(), StoreError>;
+    /// Before staging a fresh key, prune abandoned attempts without removing
+    /// keys that still open notifications or are held by uncertain submissions.
+    fn prune_abandoned(&self, uncertain: &[String]) -> Result<(), StoreError>;
+    /// Durably prune staged keys other than the new, previous and uncertain keys.
+    fn prune(
+        &self,
+        public_hex: &str,
+        previous_hex: Option<&str>,
+        uncertain: &[String],
+    ) -> Result<(), StoreError>;
 }
 
 /// Inputs to the human-authorized enrollment exchange. The caller is
@@ -333,12 +349,22 @@ impl EnrollmentClient {
             .map(hex::encode)
             .map_err(EnrollmentError::Provider)?;
         let push_key = match self.push.clone() {
-            // Retain the key across an uncertain HTTP outcome: the service may
-            // already have recorded it. Only install changes the active key.
             Some(push) => Some(
-                self.storage(move || push.stage().map_err(EnrollmentError::Store))
-                    .await?
-                    .to_hex(),
+                self.storage({
+                    let store = self.store.clone();
+                    let writer = Arc::clone(&writer);
+                    move || {
+                        let _writer = writer;
+                        let uncertain = store
+                            .uncertain_enrollment_keys()
+                            .map_err(EnrollmentError::Store)?;
+                        push.prune_abandoned(&uncertain)
+                            .map_err(EnrollmentError::Store)?;
+                        push.stage().map_err(EnrollmentError::Store)
+                    }
+                })
+                .await?
+                .to_hex(),
             ),
             None => None,
         };
@@ -351,39 +377,75 @@ impl EnrollmentClient {
             capabilities: params.capabilities.clone(),
             signin_context: params.signin_context,
         };
-        let (challenge, _) = http
-            .start_request(
-                "v1/device/enroll/challenge",
-                &params.account_token,
-                params.dev_operator_secret.as_deref(),
-                &request,
-                parse_challenge_body,
-                "challenge",
+        let prepared = async {
+            let (challenge, _) = http
+                .start_request(
+                    "v1/device/enroll/challenge",
+                    &params.account_token,
+                    params.dev_operator_secret.as_deref(),
+                    &request,
+                    parse_challenge_body,
+                    "challenge",
+                )
+                .await?;
+            let context = EnrollPopContext::new(
+                self.identity.as_ref(),
+                self.signer.as_ref(),
+                params.account_id.clone(),
+                &challenge,
+                params.device_name,
+                params.platform,
+                push_key.clone(),
             )
+            .map_err(proof_error)?
+            .with_capabilities(params.capabilities);
+            let pop = prove_enroll_context(self.identity.as_ref(), self.signer.as_ref(), &context)
+                .map_err(proof_error)?;
+            Ok(EnrollRequest {
+                challenge_id: challenge.challenge_id,
+                ed25519_sig_hex: pop.ed25519_sig_hex,
+                x25519_proof_hex: pop.x25519_proof_hex,
+                rotation_sig_hex: None,
+            })
+        }
+        .await;
+        let submit = match prepared {
+            Ok(submit) => submit,
+            Err(error) => {
+                if let (Some(push), Some(public)) = (self.push.clone(), push_key.clone()) {
+                    let writer = Arc::clone(&writer);
+                    if self
+                        .storage(move || {
+                            let _writer = writer;
+                            push.discard_staged(&public).map_err(EnrollmentError::Store)
+                        })
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("could not discard the staged sealing key after a failed enrollment challenge");
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let Some(public) = push_key.clone() {
+            let store = self.store.clone();
+            let writer = Arc::clone(&writer);
+            // A lost POST reply does not show whether the service saved the
+            // key. Preserve its intent until a durable record takes custody.
+            self.storage(move || {
+                let _writer = writer;
+                store
+                    .mark_enrollment_submission(&public)
+                    .map_err(EnrollmentError::Store)
+            })
             .await?;
-        let context = EnrollPopContext::new(
-            self.identity.as_ref(),
-            self.signer.as_ref(),
-            params.account_id.clone(),
-            &challenge,
-            params.device_name,
-            params.platform,
-            push_key.clone(),
-        )
-        .map_err(proof_error)?
-        .with_capabilities(params.capabilities);
-        let pop = prove_enroll_context(self.identity.as_ref(), self.signer.as_ref(), &context)
-            .map_err(proof_error)?;
+        }
         let (response, retry) = http
             .enroll(
                 &params.account_token,
                 params.dev_operator_secret.as_deref(),
-                &EnrollRequest {
-                    challenge_id: challenge.challenge_id,
-                    ed25519_sig_hex: pop.ed25519_sig_hex,
-                    x25519_proof_hex: pop.x25519_proof_hex,
-                    rotation_sig_hex: None,
-                },
+                &submit,
             )
             .await?;
         match response {
@@ -471,7 +533,7 @@ impl EnrollmentClient {
         )
         .await?;
         if pending.enrollment.state == "cancelled" {
-            self.delete_pending().await?;
+            self.discard_pending(&pending).await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::AlreadyCancelled,
                 message: "enrollment is already cancelled; this computer was not enrolled".into(),
@@ -490,7 +552,7 @@ impl EnrollmentClient {
                 "withdrawal did not return this enrollment as cancelled",
             ));
         }
-        self.delete_pending().await
+        self.discard_pending(&pending).await
     }
 
     /// Fence new store work and drain blocking calls already started.
@@ -524,8 +586,43 @@ impl EnrollmentClient {
     async fn save_pending(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let bytes = serde_json::to_vec(pending).map_err(invalid)?;
-        self.storage(move || store.write_pending(&bytes).map_err(EnrollmentError::Store))
-            .await
+        let public = pending.push_seal_pubkey_hex.clone();
+        self.storage(move || {
+            store
+                .write_pending(&bytes)
+                .map_err(EnrollmentError::Store)?;
+            if let Some(public) = public {
+                store
+                    .clear_enrollment_submission(&public)
+                    .map_err(EnrollmentError::Store)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn discard_pending(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
+        if let (Some(push), Some(public)) =
+            (self.push.clone(), pending.push_seal_pubkey_hex.clone())
+        {
+            let store = self.store.clone();
+            self.storage(move || {
+                // A partially applied installation still owns its staged key.
+                if store
+                    .read_transition()
+                    .map_err(EnrollmentError::Store)?
+                    .is_none()
+                {
+                    push.discard_staged(&public)
+                        .map_err(EnrollmentError::Store)?;
+                }
+                store
+                    .clear_enrollment_submission(&public)
+                    .map_err(EnrollmentError::Store)
+            })
+            .await?;
+        }
+        self.delete_pending().await
     }
 
     async fn delete_pending(&self) -> Result<(), EnrollmentError> {

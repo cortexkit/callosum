@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -48,6 +49,7 @@ struct State {
     active: Option<(String, AccountSigningKeyPin)>,
     pending: Option<Vec<u8>>,
     transition: Option<Vec<u8>>,
+    uncertain: BTreeSet<String>,
     staged_key: Option<PublicKey>,
     active_key: Option<PublicKey>,
     failed_replacement: Option<String>,
@@ -151,6 +153,24 @@ impl EnrollmentStore for Memory {
         state.transition = None;
         Ok(())
     }
+
+    fn mark_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError> {
+        self.0
+            .lock()
+            .unwrap()
+            .uncertain
+            .insert(public_hex.to_owned());
+        Ok(())
+    }
+
+    fn clear_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError> {
+        self.0.lock().unwrap().uncertain.remove(public_hex);
+        Ok(())
+    }
+
+    fn uncertain_enrollment_keys(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self.0.lock().unwrap().uncertain.iter().cloned().collect())
+    }
 }
 
 impl PushSealProvider for Memory {
@@ -176,7 +196,13 @@ impl PushSealProvider for Memory {
         state.active_key = state.staged_key;
         Ok(())
     }
-    fn prune(&self, new: &str, previous: Option<&str>) -> Result<(), StoreError> {
+    fn discard_staged(&self, _: &str) -> Result<(), StoreError> {
+        unreachable!()
+    }
+    fn prune_abandoned(&self, _: &[String]) -> Result<(), StoreError> {
+        unreachable!()
+    }
+    fn prune(&self, new: &str, previous: Option<&str>, _: &[String]) -> Result<(), StoreError> {
         let mut state = self.0.lock().unwrap();
         state.events.push("prune to new and previous");
         assert_eq!(state.active_key.unwrap().to_hex(), new);
@@ -411,6 +437,194 @@ fn start_params(control_url: String, account_id: &str) -> StartEnrollment {
         signin_context: Some("current-signin-context".into()),
         dev_operator_secret: Some("operator".into()),
     }
+}
+
+struct LimitedPush {
+    keys: Mutex<Vec<PublicKey>>,
+    limit: usize,
+}
+
+impl LimitedPush {
+    fn new(limit: usize) -> Self {
+        Self {
+            keys: Mutex::default(),
+            limit,
+        }
+    }
+}
+
+impl PushSealProvider for LimitedPush {
+    fn stage(&self) -> Result<PublicKey, StoreError> {
+        let mut keys = self.keys.lock().unwrap();
+        if keys.len() == self.limit {
+            return Err(store_failure());
+        }
+        let key = DeviceKeypair::generate().unwrap().public();
+        keys.push(key);
+        Ok(key)
+    }
+
+    fn find_staged(&self, hex: &str) -> Result<Option<PublicKey>, StoreError> {
+        Ok(self
+            .keys
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .find(|key| key.to_hex() == hex))
+    }
+
+    fn active(&self) -> Result<Option<PublicKey>, StoreError> {
+        Ok(None)
+    }
+    fn demote_active(&self) -> Result<(), StoreError> {
+        unreachable!()
+    }
+    fn activate(&self, _: &str) -> Result<(), StoreError> {
+        unreachable!()
+    }
+    fn discard_staged(&self, public: &str) -> Result<(), StoreError> {
+        self.keys
+            .lock()
+            .unwrap()
+            .retain(|key| key.to_hex() != public);
+        Ok(())
+    }
+    fn prune_abandoned(&self, uncertain: &[String]) -> Result<(), StoreError> {
+        self.keys
+            .lock()
+            .unwrap()
+            .retain(|key| uncertain.contains(&key.to_hex()));
+        Ok(())
+    }
+    fn prune(&self, _: &str, _: Option<&str>, _: &[String]) -> Result<(), StoreError> {
+        unreachable!()
+    }
+}
+
+fn staged_enrollment_client(
+    store: Arc<Memory>,
+    device: Arc<DeviceKeypair>,
+    push: Arc<LimitedPush>,
+) -> EnrollmentClient {
+    EnrollmentClient::new(store.clone(), store, device.clone(), device, Some(push))
+        .with_insecure_http(true)
+}
+
+async fn reply_to_start(listener: &TcpListener, reply: impl serde::Serialize) -> PublicKey {
+    let (_, request) = exchange(
+        listener,
+        "POST /v1/device/enroll/challenge HTTP/1.1",
+        "human",
+        ChallengeBody {
+            challenge_id: CHALLENGE.into(),
+            nonce: NONCE.into(),
+            server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+            expires_at_ms: DecimalString::from(EXPIRY),
+        },
+    )
+    .await;
+    exchange(listener, "POST /v1/device/enroll HTTP/1.1", "human", reply).await;
+    PublicKey::from_hex(request["push_seal_pubkey_hex"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn challenge_refusals_do_not_exhaust_staged_key_quota() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let enrollment = view(&device, false);
+        let push = Arc::new(LimitedPush::new(1));
+        let client = staged_enrollment_client(Arc::new(Memory::default()), device, push.clone());
+        let peer = tokio::spawn(async move {
+            for _ in 0..3 {
+                exchange_status(
+                    &listener,
+                    "POST /v1/device/enroll/challenge HTTP/1.1",
+                    "human",
+                    "401 Unauthorized",
+                    json!({"error":"auth_failed"}),
+                )
+                .await;
+            }
+            reply_to_start(
+                &listener,
+                EnrollmentSuccess::Pending {
+                    enrollment: Box::new(enrollment),
+                    enrollment_token: "pending".into(),
+                    retry_after_s: 60,
+                },
+            )
+            .await
+        });
+        for _ in 0..3 {
+            assert!(matches!(
+                client.start(start_params(base.clone(), ACCOUNT)).await,
+                Err(EnrollmentError::StartRefusal {
+                    stage: "challenge",
+                    status: 401,
+                    ..
+                })
+            ));
+        }
+        assert!(matches!(
+            client.start(start_params(base, ACCOUNT)).await,
+            Ok(EnrollmentOutcome::Pending { .. })
+        ));
+        let pending_key = peer.await.unwrap();
+        assert_eq!(*push.keys.lock().unwrap(), vec![pending_key]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn new_start_prunes_orphans_but_keeps_uncertain_and_pending_keys() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let enrollment = view(&device, false);
+        let store = Arc::new(Memory::default());
+        let push = Arc::new(LimitedPush::new(2));
+        let orphan = push.stage().unwrap();
+        let peer = tokio::spawn(async move {
+            let uncertain =
+                reply_to_start(&listener, json!({"unreadable":"successful response"})).await;
+            let pending = reply_to_start(
+                &listener,
+                EnrollmentSuccess::Pending {
+                    enrollment: Box::new(enrollment),
+                    enrollment_token: "pending".into(),
+                    retry_after_s: 60,
+                },
+            )
+            .await;
+            (uncertain, pending)
+        });
+        let first = staged_enrollment_client(store.clone(), device.clone(), push.clone());
+        assert!(first
+            .start(start_params(base.clone(), ACCOUNT))
+            .await
+            .is_err());
+        first.shutdown().await;
+        assert!(!push.keys.lock().unwrap().contains(&orphan));
+        let reopened = staged_enrollment_client(store.clone(), device, push.clone());
+        assert!(matches!(
+            reopened.start(start_params(base.clone(), ACCOUNT)).await,
+            Ok(EnrollmentOutcome::Pending { .. })
+        ));
+        assert!(reopened.start(start_params(base, ACCOUNT)).await.is_err());
+        let (uncertain, pending) = peer.await.unwrap();
+        assert_eq!(*push.keys.lock().unwrap(), vec![uncertain, pending]);
+        assert_eq!(
+            store.uncertain_enrollment_keys().unwrap(),
+            vec![uncertain.to_hex()]
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

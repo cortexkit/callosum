@@ -1312,8 +1312,14 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
         )
         .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
     ]);
-    rdv_pending::save(&dir.credential(), &pending(&server, &device)).unwrap();
     let source = dir.source_with(Arc::new(DeviceKeypair::load(&key).unwrap()));
+    let staged = fed_core::identity::PushSealKeypair::generate();
+    source.save_push_key(&key, &staged, false).unwrap();
+    let mut pending = pending(&server, &device);
+    pending.push_seal_pubkey_hex = Some(staged.public().to_hex());
+    rdv_pending::save(&dir.credential(), &pending).unwrap();
+    let staged_path = enrollment_key_path(&key, &staged.public().to_hex());
+    assert!(staged_path.exists());
     let context = crate::secret_ops::Context::new(
         source.clone(),
         key,
@@ -1325,6 +1331,7 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
     .unwrap();
     test_runtime().block_on(daemon_withdraw(&context)).unwrap();
     assert!(!rdv_pending::pending_path(&dir.credential()).exists());
+    assert!(!staged_path.exists());
     assert!(!dir.credential().exists());
     assert_eq!(server.finish(), 3);
 }

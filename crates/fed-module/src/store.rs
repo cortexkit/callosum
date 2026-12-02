@@ -416,6 +416,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "rdv_pairing_ceremonies",
     "rdv_relay_attempts",
     "wan_reachability_verdicts",
+    // These local key IDs describe vault contents, not exported trust.
+    "fed_enrollment_seal_intent",
+    "fed_enrollment_previous_seal",
     // A phone's config-approval key belongs to one pairing on this store.
     // An import replaces the pairings, so phones register their keys again.
     "consent_keys",

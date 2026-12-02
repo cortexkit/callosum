@@ -279,6 +279,56 @@ async fn boot_replays_active_enrollment_and_resume_reports_success() {
 }
 
 #[test]
+fn staged_key_pruning_preserves_uncertain_and_previous_keys() {
+    use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+    let h = Harness::new();
+    let staged = {
+        let source = Arc::new(h.start().unwrap());
+        let push = PushSealVault {
+            secrets: source.clone(),
+            device_key_path: h.key.clone(),
+        };
+        let previous = push.stage().unwrap().to_hex();
+        let uncertain = push.stage().unwrap().to_hex();
+        let orphan = push.stage().unwrap().to_hex();
+        let current = push.stage().unwrap().to_hex();
+        push.activate(&current).unwrap();
+        source.mark_enrollment_submission(&uncertain).unwrap();
+        (previous, uncertain, orphan, current)
+    };
+    let (previous, uncertain, orphan, current) = staged;
+    let source = Arc::new(h.start().unwrap());
+    let push = PushSealVault {
+        secrets: source.clone(),
+        device_key_path: h.key.clone(),
+    };
+    let protected = source.uncertain_enrollment_keys().unwrap();
+    assert_eq!(protected, vec![uncertain.clone()]);
+    push.prune_abandoned(&protected).unwrap();
+    assert!(
+        push.find_staged(&previous).unwrap().is_some(),
+        "a legacy previous key may still open delayed notifications"
+    );
+    assert!(
+        push.find_staged(&orphan).unwrap().is_some(),
+        "legacy staged keys have not yet been classified"
+    );
+    push.prune(&current, Some(&previous), &protected).unwrap();
+    assert!(push.find_staged(&orphan).unwrap().is_none());
+    let later_orphan = push.stage().unwrap().to_hex();
+    push.prune_abandoned(&protected).unwrap();
+    assert!(push.find_staged(&later_orphan).unwrap().is_none());
+    for keep in [&current, &previous, &uncertain] {
+        assert!(push.find_staged(keep).unwrap().is_some());
+    }
+    assert_eq!(
+        h.store.previous_enrollment_seal().unwrap(),
+        Some(Some(previous))
+    );
+}
+
+#[test]
 fn lost_pending_put_reply_recovers_on_the_next_read() {
     use cortexkit_fed_client::enrollment::EnrollmentStore;
 

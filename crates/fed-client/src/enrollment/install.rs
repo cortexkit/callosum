@@ -220,7 +220,10 @@ fn recover(
         .map_err(|error| invalid(format!("enrollment transition credential: {error}")))?;
     let key_id = credential.account_signing_key.key_id.clone();
     check_pin(credentials, &credential)?;
-    if let Some((push, _)) = sealing {
+    if let Some((push, public)) = sealing {
+        store
+            .clear_enrollment_submission(public)
+            .map_err(EnrollmentError::Store)?;
         push.demote_active().map_err(EnrollmentError::Store)?;
     }
     credentials
@@ -230,8 +233,15 @@ fn recover(
     // journal until activation and prune have both durably finished.
     if let Some((push, public)) = sealing {
         push.activate(public).map_err(EnrollmentError::Store)?;
-        push.prune(public, transition["previous_push_seal_pubkey_hex"].as_str())
+        let uncertain = store
+            .uncertain_enrollment_keys()
             .map_err(EnrollmentError::Store)?;
+        push.prune(
+            public,
+            transition["previous_push_seal_pubkey_hex"].as_str(),
+            &uncertain,
+        )
+        .map_err(EnrollmentError::Store)?;
     }
     store.delete_transition().map_err(EnrollmentError::Store)?;
     Ok(Some(key_id))

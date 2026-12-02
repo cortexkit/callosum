@@ -1609,4 +1609,16 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE ledger_peer_usage DROP COLUMN deferred_settled_bytes;
         ",
     },
+    Migration {
+        version: 79,
+        statements: "
+            CREATE TABLE fed_enrollment_seal_intent (
+                public_key_hex TEXT PRIMARY KEY NOT NULL
+            );
+            CREATE TABLE fed_enrollment_previous_seal (
+                id INTEGER PRIMARY KEY CHECK (id = 0),
+                public_key_hex TEXT
+            );
+        ",
+    },
 ];
