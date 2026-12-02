@@ -3,7 +3,7 @@ use cortexkit_claustrum_client::{
     ClaustrumCredentialResolver, CredentialErrorClass, ModuleSecretError, Secret,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex},
 };
 
@@ -127,12 +127,36 @@ impl Vault for LiveVault {
 /// a writer finally runs. A conflict must never turn into an unconditional put.
 pub struct Backend {
     pub vault: Arc<dyn Vault>,
-    versions: Mutex<BTreeMap<String, Option<u64>>>,
-    uncertain: Mutex<BTreeSet<String>>,
+    observations: Mutex<BTreeMap<String, Observation>>,
 }
+
+struct Observation {
+    version: Option<u64>,
+    uncertain: Option<Mutation>,
+}
+
+enum Mutation {
+    Put {
+        bytes: Secret<Vec<u8>>,
+        protected: bool,
+    },
+    Delete,
+}
+
+impl Mutation {
+    fn matches(&self, item: Option<&Item>) -> bool {
+        match self {
+            Self::Put { bytes, protected } => item.is_some_and(|item| {
+                &item.bytes == bytes.expose() && (!protected || item.protected)
+            }),
+            Self::Delete => item.is_none(),
+        }
+    }
+}
+
 impl Backend {
     pub fn has_read(&self, name: &str) -> bool {
-        self.versions
+        self.observations
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(name)
@@ -140,11 +164,11 @@ impl Backend {
     pub fn new(vault: Arc<dyn Vault>) -> Self {
         Self {
             vault,
-            versions: Mutex::new(BTreeMap::new()),
-            uncertain: Mutex::new(BTreeSet::new()),
+            observations: Mutex::new(BTreeMap::new()),
         }
     }
-    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+
+    fn read_item(&self, name: &str) -> Result<Option<Item>, String> {
         let item = match self.vault.get(name) {
             Ok(item) => Some(item),
             Err(VaultError::Absent) => None,
@@ -153,51 +177,69 @@ impl Backend {
         if name == IDENTITY && item.as_ref().is_some_and(|i| !i.protected) {
             return Err("vault identity must be protected; operator repair required".into());
         }
-        let version = item.as_ref().map(|i| i.version);
-        let mut versions = self.versions.lock().unwrap_or_else(|p| p.into_inner());
-        if versions.get(name).is_some_and(|known| *known != version) {
+        Ok(item)
+    }
+
+    /// Only the result of our own last attempt may supersede a pinned version.
+    fn observe(observation: &mut Observation, item: Option<&Item>) -> Result<bool, String> {
+        let version = item.map(|i| i.version);
+        let applied = observation
+            .uncertain
+            .as_ref()
+            .is_some_and(|change| change.matches(item));
+        if observation.version != version && !applied {
             return Err(VaultError::Conflict.to_string());
         }
-        versions.insert(name.into(), version);
+        observation.version = version;
+        observation.uncertain = None;
+        Ok(applied)
+    }
+
+    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let mut observations = self.observations.lock().unwrap_or_else(|p| p.into_inner());
+        let item = self.read_item(name)?;
+        if let Some(observation) = observations.get_mut(name) {
+            Self::observe(observation, item.as_ref())?;
+        } else {
+            observations.insert(
+                name.into(),
+                Observation {
+                    version: item.as_ref().map(|i| i.version),
+                    uncertain: None,
+                },
+            );
+        }
         Ok(item.map(|i| i.bytes))
     }
+
     pub fn write(&self, name: &str, bytes: &[u8], protected: bool) -> Result<(), String> {
-        let mut versions = self.versions.lock().unwrap_or_else(|p| p.into_inner());
-        let expected = *versions
-            .get(name)
+        let mut observations = self.observations.lock().unwrap_or_else(|p| p.into_inner());
+        let observation = observations
+            .get_mut(name)
             .ok_or("secret must be read before writing")?;
-        let mut uncertain = self.uncertain.lock().unwrap_or_else(|p| p.into_inner());
-        if uncertain.contains(name) {
-            match self.vault.get(name) {
-                Ok(item) if item.bytes == bytes && (!protected || item.protected) => {
-                    versions.insert(name.into(), Some(item.version));
-                    uncertain.remove(name);
-                    return Ok(());
-                }
-                Ok(item) if Some(item.version) == expected => {
-                    uncertain.remove(name);
-                }
-                Err(VaultError::Absent) if expected.is_none() => {
-                    uncertain.remove(name);
-                }
-                Ok(_) | Err(VaultError::Absent) => return Err(VaultError::Conflict.to_string()),
-                Err(error) => return Err(error.to_string()),
+        if observation.uncertain.is_some() {
+            let item = self.read_item(name)?;
+            if Self::observe(observation, item.as_ref())?
+                && item.is_some_and(|item| item.bytes == bytes && (!protected || item.protected))
+            {
+                return Ok(());
             }
         }
-        match self.vault.put(name, bytes, expected, protected) {
+        match self.vault.put(name, bytes, observation.version, protected) {
             Ok(version) => {
-                versions.insert(name.into(), Some(version));
+                observation.version = Some(version);
                 Ok(())
             }
             Err(error) => {
                 // A failed reply may follow a committed put. Read, never retry
                 // blindly; only identical bytes prove this write durable.
                 if matches!(error, VaultError::Unavailable | VaultError::TooOld) {
-                    uncertain.insert(name.into());
-                    if let Ok(item) = self.vault.get(name) {
-                        if item.bytes == bytes && (!protected || item.protected) {
-                            versions.insert(name.into(), Some(item.version));
-                            uncertain.remove(name);
+                    observation.uncertain = Some(Mutation::Put {
+                        bytes: Secret::new(bytes.to_vec()),
+                        protected,
+                    });
+                    if let Ok(item) = self.read_item(name) {
+                        if Self::observe(observation, item.as_ref()).unwrap_or(false) {
                             return Ok(());
                         }
                     }
@@ -207,16 +249,23 @@ impl Backend {
         }
     }
     pub fn delete(&self, name: &str) -> Result<(), String> {
-        let mut versions = self.versions.lock().unwrap_or_else(|p| p.into_inner());
-        let expected = versions
-            .get(name)
+        let mut observations = self.observations.lock().unwrap_or_else(|p| p.into_inner());
+        let observation = observations
+            .get_mut(name)
             .ok_or("secret must be read before deleting")?;
-        if let Some(expected) = expected {
-            self.vault
-                .delete(name, *expected)
-                .map_err(|e| e.to_string())?;
+        if observation.uncertain.is_some() {
+            let item = self.read_item(name)?;
+            Self::observe(observation, item.as_ref())?;
         }
-        versions.insert(name.into(), None);
+        if let Some(expected) = observation.version {
+            if let Err(error) = self.vault.delete(name, expected) {
+                if matches!(error, VaultError::Unavailable | VaultError::TooOld) {
+                    observation.uncertain = Some(Mutation::Delete);
+                }
+                return Err(error.to_string());
+            }
+        }
+        observation.version = None;
         Ok(())
     }
 }

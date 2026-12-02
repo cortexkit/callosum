@@ -348,6 +348,7 @@ fn view(device: &DeviceKeypair, state: &str) -> EnrollmentView {
 
 fn pending(server: &Server, device: &DeviceKeypair) -> PendingEnrollment {
     PendingEnrollment {
+        enrollment_token_issued_at_ms: None,
         enrollment: view(device, "pending"),
         enrollment_token: "enrollment-secret".into(),
         control_url: server.url.clone(),
@@ -1312,8 +1313,14 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
         )
         .check(signature_check(&device, &c.transcript, "ed25519_sig_hex")),
     ]);
-    rdv_pending::save(&dir.credential(), &pending(&server, &device)).unwrap();
     let source = dir.source_with(Arc::new(DeviceKeypair::load(&key).unwrap()));
+    let staged = fed_core::identity::PushSealKeypair::generate();
+    source.save_push_key(&key, &staged, false).unwrap();
+    let mut pending = pending(&server, &device);
+    pending.push_seal_pubkey_hex = Some(staged.public().to_hex());
+    rdv_pending::save(&dir.credential(), &pending).unwrap();
+    let staged_path = enrollment_key_path(&key, &staged.public().to_hex());
+    assert!(staged_path.exists());
     let context = crate::secret_ops::Context::new(
         source.clone(),
         key,
@@ -1325,6 +1332,7 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
     .unwrap();
     test_runtime().block_on(daemon_withdraw(&context)).unwrap();
     assert!(!rdv_pending::pending_path(&dir.credential()).exists());
+    assert!(!staged_path.exists());
     assert!(!dir.credential().exists());
     assert_eq!(server.finish(), 3);
 }
@@ -1907,6 +1915,71 @@ async fn daemon_read_after_timer_renewal_reuses_token() {
             2,
             "reuse the timer's renewal, even in forced recovery"
         );
+    }
+}
+
+#[tokio::test]
+async fn daemon_approval_replaces_the_timer_token_if_it_is_rejected() {
+    use crate::device_approvals::{Backend, Pending};
+    use crate::rdv_renew::tests::{reply, token, Harness};
+
+    for action in [false, true] {
+        let h = Harness::new(-1);
+        let rejected: &'static str = Box::leak(h.success().into_boxed_str());
+        assert_eq!(
+            h.renewal.check(false).await,
+            crate::rdv_renew::CheckOutcome::Usable
+        );
+        let expiry = 1_900_000_000_000;
+        let replacement: &'static str = Box::leak(token(&h.keypair, expiry).into_boxed_str());
+        h.http.push(Ok(reply(
+            200,
+            json!({"challenge_id":CHALLENGE,"nonce":NONCE,"expires_at_ms":"2000000000000"}),
+        )));
+        h.http.push(Ok(reply(
+            200,
+            json!({"device_token":replacement,"token_expires_at_ms":expiry.to_string()}),
+        )));
+        let target = DeviceKeypair::generate().unwrap();
+        let enrollment = view(&target, "pending");
+        let challenge_path = format!("/v1/device/approvals/{ID}/challenge");
+        let mut steps = vec![if action {
+            Step::post(&challenge_path, Value::Null)
+        } else {
+            Step::get("/v1/device/approvals", Value::Null)
+        }
+        .bearer(Some(rejected))
+        .refusal(401, "device_token_expired")];
+        if action {
+            let challenge = a_challenge(&enrollment, &h.keypair, "approve");
+            steps.push(Step::post(&challenge_path, challenge).bearer(Some(replacement)));
+            steps.push(
+                Step::post(
+                    &format!("/v1/device/approvals/{ID}/approve"),
+                    json!({"enrollment":view(&target, "active")}),
+                )
+                .bearer(Some(replacement)),
+            );
+        } else {
+            steps.extend(empty_approval_lists(replacement));
+        }
+        let server = Server::new(steps);
+        let cloud = daemon_cloud(&h, &server);
+        if action {
+            assert!(cloud.submit(Pending::Join(enrollment), true).await.is_ok());
+        } else {
+            assert!(matches!(
+                daemon_read(&cloud).await,
+                subc_client_rs::HandlerOutcome::Response(_)
+            ));
+        }
+        assert_eq!(server.finish(), 3);
+        assert_eq!(
+            h.http.count(),
+            4,
+            "the rejected replacement must itself renew"
+        );
+        assert_eq!(h.secrets.token().unwrap(), replacement);
     }
 }
 

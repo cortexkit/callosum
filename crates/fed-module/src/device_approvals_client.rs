@@ -68,7 +68,7 @@ impl Cloud {
     }
 }
 impl Backend for Cloud {
-    async fn renew(&self) -> Result<(), HandlerOutcome> {
+    async fn renew(&self, rejected: &str) -> Result<(), HandlerOutcome> {
         // Validate ownership before possession renewal can sign anything.
         let this = self.clone();
         crate::blocking::run_blocking("device approval session", move || {
@@ -76,7 +76,7 @@ impl Backend for Cloud {
         })
         .await
         .map_err(failure)??;
-        self.renewal.check_for_approval().await.map_err(|refusal| {
+        self.renewal.check_for_approval_after_rejection(rejected).await.map_err(|refusal| {
             HandlerOutcome::ErrorWithDetail {
                 code: "fed_device_approval_refused".into(),
                 message: "cloud refused device approval request".into(),
@@ -84,28 +84,31 @@ impl Backend for Cloud {
             }
         })
     }
-    async fn pending(&self) -> Result<Vec<Pending>, HandlerOutcome> {
+    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure> {
         let this = self.clone();
         crate::blocking::run_blocking("device approval read", move || {
             let (http, token, account) = this.session()?;
             let approvals: Approvals = http
                 .request("v1/device/approvals", Some(&token), None)
-                .map_err(cloud_failure)?
+                .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))?
                 .value;
             if approvals.cursor.is_some() {
                 return Err(error(
                     "fed_target_unavailable",
                     "approvals returned a non-null cursor",
-                ));
+                )
+                .into());
             }
-            let removals = removal_list(&http, &token).map_err(cloud_failure)?;
+            let removals = removal_list(&http, &token)
+                .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))?;
             let mut rows = Vec::new();
             for v in approvals.enrollments {
                 if v.account != account {
                     return Err(error(
                         "fed_target_unavailable",
                         "approval belongs to another account",
-                    ));
+                    )
+                    .into());
                 }
                 v.validate().map_err(failure)?;
                 if v.state == "pending" {
@@ -117,7 +120,8 @@ impl Backend for Cloud {
                     return Err(error(
                         "fed_target_unavailable",
                         "removal belongs to another account",
-                    ));
+                    )
+                    .into());
                 }
                 if v.state == "pending" {
                     rows.push(Pending::Removal(v));
@@ -147,11 +151,16 @@ impl Backend for Cloud {
         // Action signatures follow validation and consent. Possession renewal is
         // independent, and runs only if the service refuses an expired token.
         match self.submit_once(pending.clone(), approve).await {
-            Err(e) if token_expired(&e) => {
-                self.renew().await?;
-                self.submit_once(pending, approve).await
+            Err(RequestFailure {
+                rejected: Some(rejected),
+                ..
+            }) => {
+                self.renew(&rejected).await?;
+                self.submit_once(pending, approve)
+                    .await
+                    .map_err(|error| error.outcome)
             }
-            result => result,
+            result => result.map_err(|error| error.outcome),
         }
     }
 }
@@ -161,7 +170,7 @@ impl Cloud {
         &self,
         pending: Pending,
         approve: bool,
-    ) -> Result<Pending, HandlerOutcome> {
+    ) -> Result<Pending, RequestFailure> {
         let this = self.clone();
         crate::blocking::run_blocking("device approval action", move || {
             let (http, token, _) = this.session()?;
@@ -183,7 +192,7 @@ impl Cloud {
                 )
                 .map(Pending::Removal),
             }
-            .map_err(cloud_failure)
+            .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))
         })
         .await
         .map_err(failure)?

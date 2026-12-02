@@ -778,8 +778,20 @@ impl Renewal {
 
     /// Force a check and translate a failure into a service-facing refusal.
     pub async fn check_for_approval(&self) -> Result<(), ApprovalRenewalRefusal> {
+        self.check_approval(None).await
+    }
+
+    /// Renew the bearer refused by an approval request, or reuse a newer bearer.
+    pub async fn check_for_approval_after_rejection(
+        &self,
+        rejected: &str,
+    ) -> Result<(), ApprovalRenewalRefusal> {
+        self.check_approval(Some(rejected)).await
+    }
+
+    async fn check_approval(&self, rejected: Option<&str>) -> Result<(), ApprovalRenewalRefusal> {
         let mut state = self.state.lock().await;
-        let outcome = self.check_locked(true, None, &mut state).await;
+        let outcome = self.check_locked(true, rejected, &mut state).await;
         if outcome == CheckOutcome::Usable {
             return Ok(());
         }

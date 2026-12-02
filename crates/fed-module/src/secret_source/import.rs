@@ -207,16 +207,19 @@ impl SecretSource {
             }
             state.backend = Some(backend.clone());
             drop(state);
-            import_bytes(
+            let pending = import_bytes(
                 &backend,
                 PENDING,
                 &path.with_extension("pending-enrollment.json"),
             )?;
-            import_bytes(
+            source.boot_waiting_for_approval =
+                crate::rdv_pending::check_waiting(pending, path, &source.keypair);
+            source.boot_transition_present = import_bytes(
                 &backend,
                 TRANSITION,
                 &path.with_extension("enroll-transition.json"),
-            )?;
+            )?
+            .is_some();
         }
         import_bytes(
             &backend,
@@ -281,9 +284,14 @@ impl SecretSource {
         store
             .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
             .map_err(|e| e.to_string())?;
-        let source = Self::from_keypair(Arc::new(keypair), store);
+        let mut source = Self::from_keypair(Arc::new(keypair), store);
         if let Some(token) = token {
             source.initialize_credential_file(token, false)?;
+            source.boot_waiting_for_approval =
+                crate::rdv_pending::waiting_for_approval(&source, &source.keypair);
+            source.boot_transition_present = source
+                .read_secret(TRANSITION, &enrollment_transition_path(token))?
+                .is_some();
         }
         Ok(source)
     }
@@ -341,11 +349,10 @@ fn compare_or_create(
     }
     Ok(())
 }
-fn import_bytes(backend: &Backend, name: &str, path: &Path) -> Result<(), String> {
+fn import_bytes(backend: &Backend, name: &str, path: &Path) -> Result<Option<Vec<u8>>, String> {
     let copies = import_copies(path)?;
     if copies.is_empty() {
-        backend.read(name)?;
-        return Ok(());
+        return backend.read(name);
     }
     let mut bytes = None;
     for copy in &copies {
@@ -365,8 +372,10 @@ fn import_bytes(backend: &Backend, name: &str, path: &Path) -> Result<(), String
         }
         bytes = Some(current);
     }
-    compare_or_create(backend, name, &bytes.expect("nonempty copies"), false)?;
-    remove_compared_copies(path, &copies)
+    let bytes = bytes.expect("nonempty copies");
+    compare_or_create(backend, name, &bytes, false)?;
+    remove_compared_copies(path, &copies)?;
+    Ok(Some(bytes))
 }
 /// The file backend serialized token writes with an empty `<token file>.lock`
 /// beside the token. Once the vault holds the token nothing takes that lock,
@@ -449,7 +458,7 @@ pub async fn wait_for_identity(
     store: Arc<FedStore>,
     vault: Arc<dyn Vault>,
     health: Arc<crate::runtime::HealthState>,
-) -> Result<SecretSource, String> {
+) -> Result<Arc<SecretSource>, String> {
     health.set_identity_unavailable();
     loop {
         let (attempt_key, attempt_token, attempt_store, attempt_vault) =
@@ -464,25 +473,74 @@ pub async fn wait_for_identity(
         })
         .await
         .map_err(|_| "identity startup worker failed")?;
-        match result {
-            Ok(source) => {
-                health.clear_identity_error();
-                return Ok(source);
-            }
+        let (source, legacy) = match result {
+            Ok(source) => (source, false),
             Err(StartupError::Unavailable) => {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
             }
             Err(StartupError::TooOld) => {
                 tracing::warn!(target: "secret-source", "vault requires claustrum module secrets (client 0.13.0); keeping legacy secret files until the vault is upgraded");
-                let source = crate::blocking::run_blocking("legacy identity startup", move || {
-                    SecretSource::load_legacy(&key, token.as_deref(), store)
+                let source = crate::blocking::run_blocking("legacy identity startup", {
+                    let key = key.clone();
+                    move || SecretSource::load_legacy(&key, token.as_deref(), store)
                 })
                 .await
                 .map_err(|_| "legacy identity startup worker failed")??;
-                health.set_vault_upgrade_required();
-                return Ok(source);
+                (source, true)
             }
             Err(StartupError::Invalid(error)) => return Err(error),
+        };
+        let source = Arc::new(source);
+        recover_boot_install(&source, &key).await?;
+        if legacy {
+            health.set_vault_upgrade_required();
+        } else {
+            health.clear_identity_error();
+        }
+        return Ok(source);
+    }
+}
+
+async fn recover_boot_install(source: &Arc<SecretSource>, key: &Path) -> Result<(), String> {
+    use cortexkit_fed_client::enrollment::EnrollmentError;
+
+    if !source.boot_transition_present {
+        return Ok(());
+    }
+    let client = crate::cli::enrollment::client(source.clone(), key);
+    let mut retrying = false;
+    loop {
+        match client.recover_key_id().await {
+            Ok(key_id) => {
+                // A lost delete reply can leave no journal on the retry even
+                // though its credential and key were installed successfully.
+                let key_id = if key_id.is_none() && retrying {
+                    let source = source.clone();
+                    crate::blocking::run_blocking("recovered enrollment pin", move || {
+                        source
+                            .credential()
+                            .map(|value| value.account_signing_key.key_id)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())??
+                    .into()
+                } else {
+                    key_id
+                };
+                *source
+                    .boot_recovered_key_id
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = key_id;
+                return Ok(());
+            }
+            Err(EnrollmentError::Store(error))
+                if error.to_string() == VaultError::Unavailable.to_string() =>
+            {
+                retrying = true;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(error) => return Err(error.to_string()),
         }
     }
 }

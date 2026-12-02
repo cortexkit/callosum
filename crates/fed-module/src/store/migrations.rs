@@ -1621,4 +1621,16 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ) WITHOUT ROWID;
         ",
     },
+    Migration {
+        version: 80,
+        statements: "
+            CREATE TABLE fed_enrollment_seal_intent (
+                public_key_hex TEXT PRIMARY KEY NOT NULL
+            );
+            CREATE TABLE fed_enrollment_previous_seal (
+                id INTEGER PRIMARY KEY CHECK (id = 0),
+                public_key_hex TEXT
+            );
+        ",
+    },
 ];

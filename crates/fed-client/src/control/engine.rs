@@ -22,9 +22,10 @@ pub trait ControlCredentials: Send + Sync + 'static {
         self.credential().map(|credential| credential.device_token)
     }
 
-    /// Whether pending approval should defer connection attempts.
-    fn waiting_for_approval(&self) -> bool {
-        false
+    /// Whether pending approval should defer connection attempts. A read error
+    /// leaves the gate unknown and must not permit dialing with an old bearer.
+    fn waiting_for_approval(&self) -> Result<bool, ControlError> {
+        Ok(false)
     }
 }
 
@@ -220,27 +221,31 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     return;
                 }
                 let credentials = Arc::clone(&self.credentials);
-                if matches!(
-                    blocking_control_unit(move || credentials.waiting_for_approval()).await,
-                    Ok(true)
-                ) {
-                    self.host.status(ControlStatus::WaitingForApproval);
-                    deterministic_refusal.reset();
-                    tokio::select! {
-                        () = sleep(ACK_OUTBOX_POLL_INTERVAL) => continue,
-                        () = self.shutdown.cancelled() => return,
-                    }
-                }
+                let waiting = blocking_control_unit(move || credentials.waiting_for_approval())
+                    .await
+                    .and_then(std::convert::identity);
                 let mut healthy_since = None;
                 let mut rejected_bearer = None;
-                let outcome = self
-                    .run_session(
-                        relay_requests,
-                        candidates.as_deref_mut(),
-                        &mut healthy_since,
-                        &mut rejected_bearer,
-                    )
-                    .await;
+                let outcome = match waiting {
+                    Ok(true) => {
+                        self.host.status(ControlStatus::WaitingForApproval);
+                        deterministic_refusal.reset();
+                        tokio::select! {
+                            () = sleep(ACK_OUTBOX_POLL_INTERVAL) => continue,
+                            () = self.shutdown.cancelled() => return,
+                        }
+                    }
+                    Ok(false) => {
+                        self.run_session(
+                            relay_requests,
+                            candidates.as_deref_mut(),
+                            &mut healthy_since,
+                            &mut rejected_bearer,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
                 backoff = backoff_after_session(
                     backoff,
                     outcome.is_ok(),

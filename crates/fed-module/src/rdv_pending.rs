@@ -30,7 +30,7 @@ pub fn waiting_for_approval(
     )
 }
 
-fn check_waiting(
+pub(crate) fn check_waiting(
     bytes: Option<Vec<u8>>,
     location: &Path,
     device: &DeviceKeypair,

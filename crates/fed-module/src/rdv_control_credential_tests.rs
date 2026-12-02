@@ -109,9 +109,62 @@ fn approval_pending(device: &DeviceKeypair) -> crate::rdv_pending::PendingEnroll
     crate::rdv_pending::PendingEnrollment {
         enrollment: *enrollment,
         enrollment_token: "pending-secret".into(),
+        enrollment_token_issued_at_ms: None,
         control_url: "https://rdv.example/".into(),
         push_seal_pubkey_hex: Some(x),
     }
+}
+
+#[tokio::test]
+async fn control_waits_for_an_unreadable_pending_journal_before_dialing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (root, shared, runtime) = test_runtime_with_control("pending-read-error", addr);
+    let key = AccountSigningKeyPair::from_seed("account-test", [18; 32]);
+    let config = control_test_config(&root, &shared, &key, addr);
+    write_token(
+        &shared,
+        crate::rdv_renew::tests::token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
+    );
+    let pending_path = crate::rdv_pending::pending_path(&config.device_token_path);
+    std::fs::create_dir(&pending_path).unwrap();
+    assert!(
+        crate::rdv_pending::waiting_for_approval(&shared.secrets().unwrap(), &shared.keypair)
+            .is_err()
+    );
+    let renewal = Arc::new(crate::rdv_renew::with_transport(
+        shared.secrets().unwrap(),
+        &config.control_url,
+        Arc::new(crate::rdv_renew::tests::FakeHttp::new()),
+        Arc::new(RealClock),
+    ));
+    let (_relay, relay_requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, updates) = watch::channel(CandidateSet::empty());
+    let task = spawn_control_client_with_renewal(
+        Arc::clone(&shared),
+        runtime,
+        relay_requests,
+        updates,
+        renewal,
+    )
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "control must not dial when it cannot read the pending journal"
+    );
+    std::fs::remove_dir(&pending_path).unwrap();
+    drop(
+        timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    shared.shutdown.cancel();
+    task.await.unwrap();
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

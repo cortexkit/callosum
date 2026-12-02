@@ -8,7 +8,7 @@ use cortexkit_fed_client::enrollment::{
 use super::*;
 use crate::secret_source::{PushSealVault, SecretSource};
 
-pub(super) fn client(secrets: Arc<SecretSource>, key_path: &Path) -> EnrollmentClient {
+pub(crate) fn client(secrets: Arc<SecretSource>, key_path: &Path) -> EnrollmentClient {
     let push = Arc::new(PushSealVault {
         secrets: secrets.clone(),
         device_key_path: key_path.to_owned(),
@@ -35,10 +35,11 @@ pub(crate) async fn start_or_poll(
     {
         Some(outcome) => outcome,
         None if params.resume => {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                "no pending enrollment to resume",
-            ))
+            let key_id = context
+                .secrets
+                .boot_recovered_key_id()
+                .ok_or_else(|| CliError::new(EXIT_FAILURE, "no pending enrollment to resume"))?;
+            EnrollmentOutcome::Active { key_id }
         }
         None => {
             let account = params
@@ -53,6 +54,7 @@ pub(crate) async fn start_or_poll(
                 }
             };
             let auth = enrollment_auth(&account, params.fake_verifier)?;
+            context.secrets.clear_boot_recovery();
             client
                 .start(StartEnrollment {
                     control_url: params

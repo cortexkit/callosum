@@ -55,6 +55,17 @@ pub(crate) struct RemovalParams {
 #[serde(deny_unknown_fields)]
 struct EmptyParams {}
 
+enum OperationError {
+    Failed(String),
+    DeviceTokenKeyMismatch,
+}
+
+impl From<String> for OperationError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
 pub struct Context {
     pub(crate) secrets: Arc<SecretSource>,
     pub(crate) device_key_path: PathBuf,
@@ -154,7 +165,10 @@ impl Context {
         let context = Arc::clone(self);
         let operation = operation.to_owned();
         let result = match operation.as_str() {
-            ENROLL | WITHDRAW => Ok(context.run_enrollment_operation(&operation, params).await),
+            ENROLL | WITHDRAW => Ok(context
+                .run_enrollment_operation(&operation, params)
+                .await
+                .map_err(OperationError::from)),
             _ => {
                 crate::blocking::run_blocking("local secret operation", move || {
                     context.execute(&operation, params)
@@ -166,7 +180,11 @@ impl Context {
             Ok(Ok(value)) => {
                 HandlerOutcome::Response(serde_json::to_vec(&value).expect("local operation reply"))
             }
-            Ok(Err(message)) => error("fed_operation_failed", &message),
+            Ok(Err(OperationError::Failed(message))) => error("fed_operation_failed", &message),
+            Ok(Err(OperationError::DeviceTokenKeyMismatch)) => error(
+                "fed_device_token_key_mismatch",
+                "device token does not belong to this computer",
+            ),
             Err(_) => error(
                 "fed_target_unavailable",
                 "local operation could not complete",
@@ -191,21 +209,31 @@ impl Context {
         result.map_err(|error| error.to_string())
     }
 
-    fn execute(&self, operation: &str, params: Value) -> Result<Value, String> {
+    fn execute(&self, operation: &str, params: Value) -> Result<Value, OperationError> {
         let decode =
             |error: serde_json::Error| format!("invalid local operation parameters: {error}");
         match operation {
             LOGIN => {
                 let params: LoginParams = serde_json::from_value(params).map_err(decode)?;
                 if params.device_token.trim().is_empty() {
-                    return Err("device token is empty".into());
+                    return Err(OperationError::Failed("device token is empty".into()));
                 }
                 params
                     .account_signing_key
                     .verifying_key()
                     .map_err(|error| error.to_string())?;
+                #[derive(Deserialize)]
+                struct Binding {
+                    x25519_pubkey_hex: String,
+                }
+                let binding: Binding = crate::rdv_renew::decode_token_claims(&params.device_token)
+                    .map_err(|error| error.to_string())?;
+                if binding.x25519_pubkey_hex != self.secrets.keypair().public().to_hex() {
+                    return Err(OperationError::DeviceTokenKeyMismatch);
+                }
                 self.secrets
                     .publish_sign_in(params.device_token, params.account_signing_key)?;
+                self.secrets.clear_boot_recovery();
                 Ok(json!({"state":"active"}))
             }
             REMOVE | REMOVAL_CANCEL => {
@@ -215,9 +243,11 @@ impl Context {
                     params,
                     operation == REMOVAL_CANCEL,
                 )
-                .map_err(|error| error.to_string())
+                .map_err(|error| OperationError::Failed(error.to_string()))
             }
-            _ => Err("unknown local secret operation".into()),
+            _ => Err(OperationError::Failed(
+                "unknown local secret operation".into(),
+            )),
         }
     }
 }
@@ -284,6 +314,43 @@ mod tests {
 #[cfg(test)]
 mod login_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn daemon_login_rejects_another_devices_token_without_writing() {
+        let h = crate::rdv_renew::tests::Harness::new(1);
+        let original = h.secrets.credential().unwrap();
+        let original_file = std::fs::read(&h.path).unwrap();
+        let context = Arc::new(
+            Context::new(
+                h.secrets.clone(),
+                h.path.with_extension("identity"),
+                "https://rdv.example/",
+                false,
+                h.path.with_extension("store"),
+                h.renewal.clone(),
+            )
+            .unwrap(),
+        );
+        let other = fed_core::identity::DeviceKeypair::generate().unwrap();
+        let token = crate::rdv_renew::tests::token(&other, 1_900_000_000_000);
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("other-pin", [8; 32]).pin();
+        let result = handle(
+            Some(context),
+            LOGIN,
+            Some(&Principal::Direct),
+            json!({"params":{"device_token":token,"account_signing_key":pin}}),
+        )
+        .await;
+        assert!(
+            matches!(result, HandlerOutcome::Error { ref code, .. } if code == "fed_device_token_key_mismatch"),
+            "login must refuse a token bound to another device"
+        );
+        let current = h.secrets.credential().unwrap();
+        assert_eq!(current.device_token, original.device_token);
+        assert_eq!(current.account_signing_key, original.account_signing_key);
+        assert_eq!(current.tombstones, original.tombstones);
+        assert_eq!(std::fs::read(&h.path).unwrap(), original_file);
+    }
 
     #[tokio::test]
     async fn daemon_login_publishes_token_and_pin_without_replacing_revocations() {

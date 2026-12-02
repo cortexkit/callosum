@@ -146,6 +146,37 @@ fn secret_source_first_start_replays_extra_tombstone_beside_existing_history() {
 }
 
 #[test]
+fn enrollment_sealing_key_ids_are_not_exported_as_trust() {
+    let source = temp_dir("enrollment-key-intents-trust");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let uncertain = "23".repeat(32);
+    let previous = "42".repeat(32);
+    store.mark_enrollment_submission(&uncertain).unwrap();
+    store
+        .record_previous_enrollment_seal(Some(&previous))
+        .unwrap();
+    drop(store);
+
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    assert_eq!(
+        store.uncertain_enrollment_keys().unwrap(),
+        vec![uncertain.clone()]
+    );
+    assert_eq!(
+        store.previous_enrollment_seal().unwrap(),
+        Some(Some(previous.clone()))
+    );
+    drop(store);
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let exported = std::str::from_utf8(&artifact.bytes).unwrap();
+    assert!(!exported.contains(&uncertain));
+    assert!(!exported.contains(&previous));
+    assert!(!exported.contains("fed_enrollment_seal_intent"));
+    assert!(!exported.contains("fed_enrollment_previous_seal"));
+    fs::remove_dir_all(source).unwrap();
+}
+
+#[test]
 fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
     let source = temp_dir("enrollment-trust-source");
     let store = FedStore::open(&descriptor(&source)).unwrap();

@@ -84,20 +84,24 @@ impl SecretSource {
         }
         self.write_secret(&name, &path, &key.secret_bytes())
     }
-    pub(crate) fn prune_push_keys(
-        &self,
-        key_path: &Path,
-        current: &str,
-        previous: Option<&str>,
-    ) -> Result<(), String> {
+    pub(crate) fn discard_push_key(&self, key_path: &Path, public: &str) -> Result<(), String> {
+        if self.push_key(key_path, Some(public))?.is_none() {
+            return Ok(());
+        }
+        let (name, path) = push_location(key_path, Some(public))?;
+        self.delete_secret(&name, &path)
+    }
+
+    pub(crate) fn prune_push_keys(&self, key_path: &Path, keep: &[String]) -> Result<(), String> {
         if let Some(backend) = &self.backend {
-            let current = vault::push_name(current)?;
-            let previous = previous.map(vault::push_name).transpose()?;
+            let keep = keep
+                .iter()
+                .map(|public| vault::push_name(public))
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
             for name in backend.vault.list().map_err(|e| e.to_string())? {
                 if name.starts_with(vault::PUSH_PREFIX)
                     && name != vault::PUSH_CURRENT
-                    && name != current
-                    && Some(&name) != previous.as_ref()
+                    && !keep.contains(&name)
                 {
                     backend.read(&name)?;
                     backend.delete(&name)?;
@@ -122,8 +126,7 @@ impl SecretSource {
                 .and_then(|s| s.strip_suffix(".key"))
             {
                 if fed_core::identity::PublicKey::from_hex(public).is_ok()
-                    && public != current
-                    && Some(public) != previous
+                    && !keep.iter().any(|key| key == public)
                 {
                     fs::remove_file(entry.path()).map_err(|_| "prune legacy sealing key")?;
                 }

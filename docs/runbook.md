@@ -685,11 +685,14 @@ A pending enrollment shows its verification code at once and polls through the
 daemon. If enrollment is interrupted, delete the temporary sign-in files as
 above. `ck callosum enroll --resume` resumes the saved pending enrollment
 without them, and `ck callosum withdraw` withdraws it through the daemon.
+If the daemon stopped during a credential installation, it completes the
+saved installation at startup and `enroll --resume` reports success.
 
 `ck callosum login` repairs or imports a device token that was already issued;
 it is not a human sign-in. It sends `--token-file <temporary-owner-only-file>`
-with `--account-key-id` and `--account-key-pubkey` to the local daemon. Delete
-that temporary input after a successful import. If the import fails, keep the
+with `--account-key-id` and `--account-key-pubkey` to the local daemon. The
+daemon refuses a token for another device without replacing its credential.
+Delete that temporary input after a successful import. If the import fails, keep the
 file owner-only for a retry until the daemon confirms storage: it may be the
 only durable copy of the issued device token. Neither `login` nor `enroll`
 accepts `--key`. Identity provisioning and the legacy companion upgrade happen

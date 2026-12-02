@@ -2,6 +2,61 @@
 use super::*;
 
 impl FedStore {
+    pub(crate) fn mark_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO fed_enrollment_seal_intent (public_key_hex) VALUES (?1)
+                 ON CONFLICT (public_key_hex) DO NOTHING",
+                [public_hex],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn clear_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM fed_enrollment_seal_intent WHERE public_key_hex = ?1",
+                [public_hex],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn uncertain_enrollment_keys(&self) -> Result<Vec<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut rows = conn.prepare("SELECT public_key_hex FROM fed_enrollment_seal_intent")?;
+            let keys = rows.query_map([], |row| row.get(0))?;
+            keys.collect()
+        })
+    }
+
+    /// No row means the staged set has not been classified by an install.
+    pub(crate) fn previous_enrollment_seal(&self) -> Result<Option<Option<String>>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT public_key_hex FROM fed_enrollment_previous_seal WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+
+    pub(crate) fn record_previous_enrollment_seal(
+        &self,
+        public_hex: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO fed_enrollment_previous_seal (id, public_key_hex) VALUES (0, ?1)
+                 ON CONFLICT (id) DO UPDATE SET public_key_hex = excluded.public_key_hex",
+                [public_hex],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn recorded_public_identity(&self) -> Result<Option<String>, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(

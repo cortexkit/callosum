@@ -55,7 +55,7 @@ this document.
   fresh server-issued challenge, answered with device key material over a
   **purpose-tagged context** (§2.3) that binds the account, the challenge and
   the surface. Tokens name a device; they never authenticate one, so a stolen
-  token file is inert. The narrow HTTP enrollment-status exception in §3.6
+  device token is inert. The narrow HTTP enrollment-status exception in §3.6
   accepts only an enrollment bearer for a read. Collect, refresh and withdrawal
   still require the target-key possession signature defined in §3.6.
 - **R5: state is asserted by the server and signed on the way out.** Account
@@ -346,10 +346,11 @@ without `alg`. RegistryRow remains closed and has no pending state.
 **Device-token internals are owned by the server.** Server-side the token names
 `{account_id, x25519_pubkey, token_id, token_version, expires_at_ms}`, and how
 that is sealed or stored is an implementation choice. Pipe tokens are the
-opposite: §7.1 is a normative wire contract. Custody: the token is written with
-mode 0600 at the profile's `device_token_path`. The renewal contract below lets
-the client decode the claims it needs for its proof and schedule; decoding a
-token is not verification or authorization.
+opposite: §7.1 is a normative wire contract. The daemon keeps the device token
+in its configured credential store. In file compatibility mode only, the
+credential is written with mode 0600 at the profile's `device_token_path`.
+The renewal contract below lets the client decode the claims it needs for its
+proof and schedule; decoding a token is not verification or authorization.
 
 #### Device-token renewal (client behaviour)
 
@@ -375,7 +376,7 @@ renewal contract:
   the token ID and the account, device and version binding. Its expiry must be
   later than the current token's expiry; both are service times, and neither is
   compared with the device clock. Its body expiry must equal the reply expiry.
-  On a mismatch the client keeps the existing file.
+  On a mismatch the client keeps the existing credential.
 
 **Schedule and retries.** One single-flight task checks at startup and every
 six hours. It renews when 30 days or fewer remain, and immediately on expiry.
@@ -394,19 +395,21 @@ Local time is only a scheduling hint; the service accepts or refuses the proof.
   `account_not_active` (403), and the challenge-step bearer errors
   `auth_failed` and `revoked` (401) stop automatic renewal for that credential
   and log the code once at ERROR.
-- Unknown, network and malformed failures back off without modifying the file.
+- Unknown, network and malformed failures back off without modifying the
+  credential.
 - A lost success reply is recovered by renewing again with the token still
   held: the service reissues the token.
 
-**Writing the credential.** Renewal re-reads the credential under the stable
-sidecar writer lock that operator writes also take, and replaces only
-`device_token` through the atomic credential writer. Metadata updates use the
-same locked read-modify-write operation, so a stale session projection cannot
-restore the old token. Join receipts and tombstones in current daemon sessions
-are persisted to the managed store; older metadata in the credential is left
-unchanged by renewal. An operator replacement made during the HTTP exchange is
-never overwritten. Success logs only the new UTC expiry and does not reconnect
-an open control socket; push submission already reads the file per request.
+**Writing the credential.** After the exchange, renewal checks the current
+credential and replaces only `device_token` if the bearer still matches the
+one used for the exchange.
+The write is serialized with operator and metadata updates to prevent an older
+token from being restored. In file compatibility mode, writers use the same
+stable sidecar lock and atomic file replacement. Join receipts and tombstones
+in current daemon sessions are persisted to the managed store; older metadata
+in the credential is left unchanged by renewal. Success logs only the new UTC
+expiry and does not reconnect an open control socket; push submission obtains
+the current credential for each request.
 
 **Expired credential.** HTTP 401 `device_token_expired` on the control upgrade,
 and control close `4003 device_token_expired`, enter credential-expired
@@ -494,21 +497,22 @@ acknowledged. An overdue pending enrollment remains pending.
 credential valid for seven days. It is never a device bearer and is never
 accepted at `/v1/ws`.
 
-- Save it and the enrollment id beside the credential file, owner-only, using
-  a unique temporary file in the same directory, then sync and rename. Do not
-  write a device credential while pending.
+- Save it and the enrollment id durably, separately from the active credential.
+  In file compatibility mode, the daemon writes an owner-only journal beside
+  the credential, using a unique temporary file in the same directory, then
+  sync and rename. Do not write a device credential while pending.
 - Foreground `ck callosum enroll` prints the locally derived code and asks the
   person to approve on another device. It polls every 60 s with ±20% jitter,
   backs off repeated transport failures up to 300 s, and honors the
   `Retry-After` floor. Ctrl-C leaves custody intact, and a later
   `ck callosum enroll --resume` resumes without a human login.
-- Refresh proactively before seven days of uninterrupted waiting, or after the
-  service refuses an expired status bearer. Only refresh-challenge and refresh
-  tolerate expiry. Refresh may use the challenge's newer canonical enrollment
-  version after checking the exact account, id, roster, full keys and
-  fingerprint; it authorizes no decision. Fetch status immediately after
-  refresh and replace the cached view. Collect and withdraw still require the
-  current view version.
+- Record when the current bearer was received and refresh after six days of
+  uninterrupted waiting, or after the service refuses an expired status
+  bearer. Only refresh-challenge and refresh tolerate expiry. Refresh may use
+  the challenge's newer canonical enrollment version after checking the exact
+  account, id, roster, full keys and fingerprint; it authorizes no decision.
+  Fetch status immediately after refresh and replace the cached view. Collect
+  and withdraw still require the current view version.
 - On approval, collect with a target-key possession signature, use the normal
   credential and key installation journal, and delete the enrollment token
   **only after successful installation**.
@@ -516,10 +520,11 @@ accepted at `/v1/ws`.
   stored token. Never infer activation.
 - Daemon health is `waiting_for_approval`, not broken. No control socket is
   attempted for an enrollment that matches both configured keys, even if an
-  old credential file exists, and neither the socket nor possession renewal
-  may use that old credential. A stale sidecar for other keys is ignored with
+  old credential exists, and neither the socket nor possession renewal may
+  use that old credential. If the journal cannot be read, control backs off and
+  retries the read before dialing. A stale journal for other keys is ignored with
   one mismatch warning and cannot disable the active computer. Successful
-  installation replaces the credential and deletes the matching sidecar, so
+  installation replaces the credential and deletes the matching journal, so
   the ordinary control path resumes.
 
 **Scalars.** All objects below are closed (no unknown or duplicate members),
@@ -1918,7 +1923,7 @@ tells them apart.
 | enroll | stolen JWT and the attacker's own keys | a visible rogue device (signed `device_joined`, which cannot be dismissed); the pairing ceremony gates routability (R1) |
 | enroll | proof splicing across accounts, challenges or surfaces | context binding: domain, account_id and challenge_id are inside both proofs (§2.3) |
 | enroll race | concurrent double enroll | atomic upsert in the DO (§3.2) |
-| token file theft | token replay | PoP at every use (R4), so the token is inert |
+| device token theft | token replay | PoP at every use (R4), so the token is inert |
 | control WS | seq replay, authority spoofing | §4 seq rules and the §8.2 authority table, close 4008 |
 | registry | candidate poisoning (own row only) | public candidate address validation, LAN syntax validation, coalescing, R5 |
 | offers | fake, stale or replayed offers | signed offers, single-use nonce, server-enforced expiry at delivery and at accept |

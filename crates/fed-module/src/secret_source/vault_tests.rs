@@ -11,8 +11,10 @@ struct FakeState {
     puts: Vec<(String, Option<u64>, bool)>,
     deletes: Vec<(String, u64)>,
     lost_put_reply: bool,
+    lost_delete_reply: bool,
     crash_after_put: bool,
     fail_get: bool,
+    fail_pending_read: bool,
 }
 #[derive(Default)]
 struct FakeVault {
@@ -43,7 +45,9 @@ impl Vault for FakeVault {
     }
     fn get(&self, name: &str) -> Result<Item, VaultError> {
         let mut state = self.state.lock().unwrap();
-        if std::mem::take(&mut state.fail_get) {
+        if std::mem::take(&mut state.fail_get)
+            || (name == vault::PENDING && std::mem::take(&mut state.fail_pending_read))
+        {
             return Err(VaultError::Unavailable);
         }
         state
@@ -93,6 +97,9 @@ impl Vault for FakeVault {
         }
         state.deletes.push((name.into(), expected));
         state.items.remove(name);
+        if std::mem::take(&mut state.lost_delete_reply) {
+            return Err(VaultError::Unavailable);
+        }
         Ok(())
     }
 }
@@ -150,6 +157,211 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn lost_pending_delete_reply_recovers_on_the_next_read() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let source = h.start().unwrap();
+    source.write_pending(b"pending").unwrap();
+    h.vault.state.lock().unwrap().lost_delete_reply = true;
+    assert!(source.delete_pending().is_err());
+    assert_eq!(source.read_pending().unwrap(), None);
+    assert_eq!(h.vault.state.lock().unwrap().deletes.len(), 1);
+}
+
+#[tokio::test]
+async fn boot_health_reuses_the_successful_pending_read() {
+    let h = Harness::new();
+    let health = Arc::new(crate::runtime::HealthState::default());
+    let source = wait_for_identity(
+        h.key.clone(),
+        Some(h.token.clone()),
+        h.store.clone(),
+        h.vault.clone(),
+        health.clone(),
+    )
+    .await
+    .unwrap();
+    h.vault.state.lock().unwrap().fail_pending_read = true;
+    assert!(!source.boot_waiting_for_approval().unwrap());
+    assert!(health.snapshot()["identity_error"].is_null());
+    assert!(crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).is_err());
+    assert!(!crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).unwrap());
+}
+
+#[tokio::test]
+async fn boot_replays_active_enrollment_and_resume_reports_success() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+    use subc_client_rs::HandlerOutcome;
+
+    let h = Harness::new();
+    let staged = fed_core::identity::PushSealKeypair::generate();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("recovered", [8; 32]).pin();
+    let token = {
+        let source = h.start().unwrap();
+        let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+        source.save_push_key(&h.key, &staged, false).unwrap();
+        source
+            .write_transition(
+                &serde_json::to_vec(&json!({
+                    "credential":{"device_token":token,"account_signing_key":pin,
+                        "device_joined":[],"acked_device_fingerprints":[],"tombstones":[]},
+                    "push_seal_pubkey_hex":staged.public().to_hex(),
+                    "previous_push_seal_pubkey_hex":null,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        token
+    };
+    let source = wait_for_identity(
+        h.key.clone(),
+        Some(h.token.clone()),
+        h.store.clone(),
+        h.vault.clone(),
+        Arc::new(crate::runtime::HealthState::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(source.token().as_deref(), Ok(token.as_str()));
+    assert_eq!(source.credential().unwrap().account_signing_key, pin);
+    assert_eq!(
+        source.push_key(&h.key, None).unwrap().unwrap().public(),
+        staged.public()
+    );
+    assert_eq!(source.read_transition().unwrap(), None);
+    assert_eq!(source.read_pending().unwrap(), None);
+
+    let renewal = Arc::new(crate::rdv_renew::production(
+        source.clone(),
+        "https://rdv.example/",
+    ));
+    let context = Arc::new(
+        crate::secret_ops::Context::new(
+            source,
+            h.key.clone(),
+            "https://rdv.example/",
+            false,
+            h.root.join("store.db"),
+            renewal,
+        )
+        .unwrap(),
+    );
+    let result = crate::secret_ops::handle(
+        Some(context.clone()),
+        crate::secret_ops::ENROLL,
+        Some(&subc_protocol::Principal::Direct),
+        json!({"params":{"resume":true}}),
+    )
+    .await;
+    assert!(matches!(result, HandlerOutcome::Response(bytes) if bytes == br#"{"state":"active"}"#));
+    let login = crate::secret_ops::handle(
+        Some(context.clone()),
+        crate::secret_ops::LOGIN,
+        Some(&subc_protocol::Principal::Direct),
+        json!({"params":{"device_token":token,"account_signing_key":pin}}),
+    )
+    .await;
+    assert!(matches!(login, HandlerOutcome::Response(_)));
+    let result = crate::secret_ops::handle(
+        Some(context),
+        crate::secret_ops::ENROLL,
+        Some(&subc_protocol::Principal::Direct),
+        json!({"params":{"resume":true}}),
+    )
+    .await;
+    assert!(
+        matches!(result, HandlerOutcome::Error { message, .. } if message == "no pending enrollment to resume")
+    );
+}
+
+#[test]
+fn staged_key_pruning_preserves_uncertain_and_previous_keys() {
+    use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+    let h = Harness::new();
+    let staged = {
+        let source = Arc::new(h.start().unwrap());
+        let push = PushSealVault {
+            secrets: source.clone(),
+            device_key_path: h.key.clone(),
+        };
+        let previous = push.stage().unwrap().to_hex();
+        let uncertain = push.stage().unwrap().to_hex();
+        let orphan = push.stage().unwrap().to_hex();
+        let current = push.stage().unwrap().to_hex();
+        push.activate(&current).unwrap();
+        source.mark_enrollment_submission(&uncertain).unwrap();
+        (previous, uncertain, orphan, current)
+    };
+    let (previous, uncertain, orphan, current) = staged;
+    let source = Arc::new(h.start().unwrap());
+    let push = PushSealVault {
+        secrets: source.clone(),
+        device_key_path: h.key.clone(),
+    };
+    let protected = source.uncertain_enrollment_keys().unwrap();
+    assert_eq!(protected, vec![uncertain.clone()]);
+    push.prune_abandoned(&protected).unwrap();
+    assert!(
+        push.find_staged(&previous).unwrap().is_some(),
+        "a legacy previous key may still open delayed notifications"
+    );
+    assert!(
+        push.find_staged(&orphan).unwrap().is_some(),
+        "legacy staged keys have not yet been classified"
+    );
+    push.prune(&current, Some(&previous), &protected).unwrap();
+    assert!(push.find_staged(&orphan).unwrap().is_none());
+    let later_orphan = push.stage().unwrap().to_hex();
+    push.prune_abandoned(&protected).unwrap();
+    assert!(push.find_staged(&later_orphan).unwrap().is_none());
+    for keep in [&current, &previous, &uncertain] {
+        assert!(push.find_staged(keep).unwrap().is_some());
+    }
+    assert_eq!(
+        h.store.previous_enrollment_seal().unwrap(),
+        Some(Some(previous))
+    );
+}
+
+#[test]
+fn lost_pending_put_reply_recovers_on_the_next_read() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let source = h.start().unwrap();
+    {
+        let mut state = h.vault.state.lock().unwrap();
+        state.lost_put_reply = true;
+        state.crash_after_put = true;
+    }
+    assert!(source.write_pending(b"pending").is_err());
+    assert_eq!(
+        source.read_pending().unwrap().as_deref(),
+        Some(&b"pending"[..])
+    );
+}
+
+#[test]
+fn lost_pending_put_reply_does_not_adopt_a_competing_write() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let source = h.start().unwrap();
+    {
+        let mut state = h.vault.state.lock().unwrap();
+        state.lost_put_reply = true;
+        state.crash_after_put = true;
+    }
+    assert!(source.write_pending(b"pending").is_err());
+    h.vault.insert(vault::PENDING, b"other".to_vec(), false);
+    assert!(source.read_pending().is_err());
+    assert!(source.write_pending(b"other").is_err());
+    assert_eq!(h.vault.get(vault::PENDING).unwrap().bytes, b"other");
 }
 
 #[test]
