@@ -439,6 +439,45 @@ impl FedStore {
         })
     }
 
+    /// Sample durable eligibility and machine bindings for the whole inventory
+    /// together. A poll does not need the peer's learned name policy or keys.
+    pub(crate) fn remote_provider_computers(
+        &self,
+        candidates: &[PublicKey],
+    ) -> Result<Vec<(PublicKey, Option<String>)>, StoreError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut computers = Vec::new();
+            {
+                let mut statement = tx.prepare(
+                    "SELECT provenance, device_class, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
+                )?;
+                for &key in candidates {
+                    let peer_hex = key.to_hex();
+                    let Some((verified, class, machine_id)) = statement.query_row([&peer_hex], |row| {
+                        let provenance = decode_provenance(&row.get::<_, String>(0)?)
+                            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                        let verified = RosterEntry {
+                            provenance,
+                            ..RosterEntry::local(LocalTrust::Pending, 0)
+                        }.effective_verified();
+                        Ok((verified, row.get::<_, Option<DeviceClass>>(1)?, row.get(2)?))
+                    }).optional()? else {
+                        continue;
+                    };
+                    if verified && class == Some(DeviceClass::Computer) && !rdv_is_tombstoned_conn(&tx, &peer_hex)? {
+                        computers.push((key, machine_id));
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(computers)
+        })
+    }
+
     /// The session writer: record what a peer's hello announced, in one
     /// `BEGIN IMMEDIATE` transaction that re-reads the roster row and writes
     /// nothing unless the row is present, verified, not tombstoned, and still

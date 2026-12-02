@@ -69,24 +69,21 @@ impl RendezvousRuntime {
             .iter()
             .map(|(key, peer)| (*key, Arc::clone(&peer.admission)))
             .collect();
+        let candidates = self
+            .shared
+            .roster
+            .entries()
+            .into_iter()
+            .filter_map(|(key, entry)| {
+                (key != self.shared.keypair.public()
+                    && entry.effective_verified()
+                    && entry.device_class == Some(DeviceClass::Computer)
+                    && !self.router.transiently_tombstoned(key))
+                .then_some(key)
+            })
+            .collect::<Vec<_>>();
         let mut computers = Vec::new();
-        for (key, entry) in self.shared.roster.entries() {
-            if key == self.shared.keypair.public()
-                || !entry.effective_verified()
-                || entry.device_class != Some(DeviceClass::Computer)
-                || self.router.transiently_tombstoned(key)
-            {
-                continue;
-            }
-            let Some(facts) = self.shared.store.learned_facts_read(key)? else {
-                continue;
-            };
-            if !facts.row_verified
-                || facts.row_tombstoned
-                || facts.device_class != Some(DeviceClass::Computer)
-            {
-                continue;
-            }
+        for (key, box_id) in self.shared.store.remote_provider_computers(&candidates)? {
             let fingerprint = key.fingerprint();
             let admission = admissions.get(&key);
             let name = admission
@@ -110,7 +107,7 @@ impl RendezvousRuntime {
             computers.push(crate::remote_providers::Computer {
                 modules: modules.get(&fingerprint).cloned().unwrap_or_default(),
                 fingerprint,
-                box_id: facts.bound_machine_id,
+                box_id,
                 name,
                 reachable,
                 away_since_ms,

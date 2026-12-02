@@ -1854,6 +1854,9 @@ pub struct FaultHooks {
 }
 
 #[cfg(test)]
+pub(crate) use tests::prepared_actions;
+
+#[cfg(test)]
 mod tests {
     include!("store/tests_01_tests.rs");
     include!("store/tests_02_tests.rs");
