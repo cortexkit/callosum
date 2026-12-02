@@ -869,6 +869,47 @@ async fn share_lifetime_expires_without_closing_the_app_and_epoch_change_closes_
 }
 
 #[tokio::test]
+async fn share_replacement_does_not_wait_for_a_stalled_epoch_read() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _) = context(&mut h);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+
+    let (entered, reading) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let mut entered = Some(entered);
+    h.store
+        .observe_sql_for_test(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Read {
+                    table_name: "fed_identity",
+                    column_name: "ledger_epoch",
+                }
+            ) {
+                if let Some(entered) = entered.take() {
+                    let _ = entered.send(());
+                    let _ = held.recv();
+                }
+            }
+            Authorization::Allow
+        })
+        .unwrap();
+    timeout(Duration::from_secs(30), reading)
+        .await
+        .expect("the periodic epoch read must reach the store")
+        .unwrap();
+
+    context.share_slot.close(BYE_SHARE_REPLACED);
+    assert!(matches!(phone.next().await.header, FedHeader::Bye { code, .. } if code == BYE_SHARE_REPLACED));
+    release.send(()).unwrap();
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
 async fn share_route_refusal_readmits_without_duplicate_and_bad_call_never_proves_nonexecution() {
     let mut h = Harness::new(&[]).await;
     h.admission.publish_roster_entry(RosterEntry::local(LocalTrust::Verified, 1));

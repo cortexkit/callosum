@@ -323,6 +323,7 @@ async fn serve_until_close(
     let membership = admission.membership_token();
     let tombstone = admission.tombstone_token();
     let mut epoch_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut epoch_check: Option<tokio_util::task::AbortOnDropHandle<Result<(), String>>> = None;
     loop {
         tokio::select! {
             biased;
@@ -405,18 +406,30 @@ async fn serve_until_close(
                 None => return "event channel closed".to_string(),
                 _ => {}
             },
-            _ = epoch_tick.tick() => {
+            result = async { epoch_check.as_mut().unwrap().await }, if epoch_check.is_some() => {
+                epoch_check = None;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(reason)) => return reason,
+                    Err(join) => return format!("epoch check task failed: {join}"),
+                }
+            }
+            _ = epoch_tick.tick(), if epoch_check.is_none() => {
                 let store = Arc::clone(&shared.store);
                 let expected = epoch.clone();
-                let valid = run_blocking("share epoch check", move || store.share_epoch_matches(&expected)).await;
-                if !matches!(valid, Ok(Ok(true))) {
-                    return match valid {
-                        Ok(Ok(false)) => "revoked (ledger epoch changed)".to_string(),
-                        // A store or timeout failure is not an epoch change:
-                        // report the check failure instead of claiming one.
-                        other => format!("epoch check failed: {other:?}"),
-                    };
-                }
+                // The store connection can be held by a writer. Keep polling
+                // the session while waiting for the read or its timeout.
+                epoch_check = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                    let valid = tokio::time::timeout(
+                        SHARE_STORE_BOUND,
+                        run_blocking("share epoch check", move || store.share_epoch_matches(&expected)),
+                    ).await;
+                    match valid {
+                        Ok(Ok(Ok(true))) => Ok(()),
+                        Ok(Ok(Ok(false))) => Err("revoked (ledger epoch changed)".to_string()),
+                        other => Err(format!("epoch check failed: {other:?}")),
+                    }
+                })));
             }
         }
     }
