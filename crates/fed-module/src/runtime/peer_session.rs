@@ -2415,7 +2415,8 @@ impl PeerSession {
                     },
                     bridge_id,
                     self.handle.clone(),
-                );
+                )
+                .await;
             }
             FedHeader::BridgeRefused { bridge_id, code } => {
                 self.shared

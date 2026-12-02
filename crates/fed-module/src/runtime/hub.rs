@@ -3,6 +3,8 @@ use crate::hub::UnconfirmedSelfChoice;
 use fed_core::frame::{HubAnnouncement, HubPin};
 use serde_json::{json, Value};
 
+const HUB_PIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
 pub(crate) struct HubTarget {
     pub fingerprint: Option<String>,
     pub name: String,
@@ -60,7 +62,7 @@ pub(crate) async fn refresh_hub_identity(
 }
 
 /// Store commits wake the refresh when a local choice or a peer's hello changes
-/// the hub. Computers without a missing self-hub pin need no periodic work.
+/// the hub. Retry if the state read fails or a self-hub pin is missing.
 pub fn spawn_hub_pin_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let client: Arc<dyn crate::subc::LocalManagementCall> = shared.dispatch.clone();
     tokio::spawn(run_hub_pin_refresh(shared, client))
@@ -94,9 +96,12 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
         let store = Arc::clone(&shared.store);
         let hub =
             crate::blocking::run_blocking("local hub pin state", move || store.hub_read()).await;
-        let hub = match hub {
-            Ok(Ok(hub)) => hub,
-            _ => None,
+        let (hub, state_retry_at) = match hub {
+            Ok(Ok(hub)) => (hub, None),
+            _ => (
+                None,
+                Some(tokio::time::Instant::now() + HUB_PIN_RETRY_INTERVAL),
+            ),
         };
         let choice = hub.as_ref().map(|hub| hub.choice.clone());
         let is_self = choice
@@ -125,10 +130,13 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
                 }
                 _ => {}
             }
-            next_read = tokio::time::Instant::now() + Duration::from_secs(60);
+            next_read = tokio::time::Instant::now() + HUB_PIN_RETRY_INTERVAL;
         }
-        previous_choice = choice;
-        catalog_changed = false;
+        // A failed state read cannot consume a pending catalog or choice change.
+        if state_retry_at.is_none() {
+            previous_choice = choice;
+            catalog_changed = false;
+        }
         before_wait();
         tokio::select! {
             () = shared.shutdown.cancelled() => return,
@@ -142,7 +150,8 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
             changed = hub_updates.changed() => {
                 if changed.is_err() { return; }
             }
-            () = tokio::time::sleep_until(next_read), if is_self && missing => {}
+            () = tokio::time::sleep_until(state_retry_at.unwrap_or(next_read)),
+                if state_retry_at.is_some() || (is_self && missing) => {}
         }
     }
 }

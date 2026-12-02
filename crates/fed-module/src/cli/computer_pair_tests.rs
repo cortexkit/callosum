@@ -133,6 +133,39 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
     assert!(lines[3].ends_with(&format!("ck callosum hub set {}", "11".repeat(16))));
 }
 
+#[test]
+fn hub_cli_does_not_offer_to_switch_to_an_unpaired_other_hub() {
+    let ours = "11".repeat(16);
+    let theirs = "33".repeat(16);
+    for (name, label) in [(Some("Workshop"), "Workshop"), (None, theirs.as_str())] {
+        let mut conflict = serde_json::json!({"their_hub_fingerprint": theirs});
+        if let Some(name) = name {
+            conflict["their_hub_name"] = serde_json::json!(name);
+        }
+        let inventory = serde_json::json!({
+            "hub": {"fingerprint": ours, "source": "self"},
+            "devices": [
+                {"name": "Teammate", "fingerprint": "22".repeat(16), "hub_conflict": conflict},
+                {"name": theirs, "fingerprint": "44".repeat(16)},
+            ],
+        });
+        let (json, lines) = hub_show(&inventory);
+        assert_eq!(json, serde_json::json!({"hub": inventory["hub"]}));
+        assert_eq!(
+            lines[1],
+            format!("To switch this computer, pair with {label} first.")
+        );
+        assert_eq!(
+            lines[0],
+            format!("Hub conflict: Teammate chose {label} ({theirs}).")
+        );
+        assert_eq!(
+            lines[2],
+            format!("To keep this computer's hub, run on Teammate: ck callosum hub set {ours}")
+        );
+    }
+}
+
 #[tokio::test]
 async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outcome() {
     let ops = FakeOps::new(vec![

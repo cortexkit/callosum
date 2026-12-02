@@ -2380,7 +2380,9 @@ later choices propagate normally.
 
 While this computer is hub, callosum queries the local ckbus module's management
 operation `ckbus.hub_identity_read {}` at start, on ckbus catalog changes and
-every 60 seconds while its pin is missing. It expects `{spki_sha256, leaf_port}`
+every 60 seconds while its pin is missing. If Callosum cannot read its stored
+hub state, it retries that read after 60 seconds or sooner on a catalog change
+or hub update. The ckbus operation returns `{spki_sha256, leaf_port}`
 or `{"hub":null}`. An absent module or operation means no pin yet, not a health
 failure. A failed read retains the last known pin, if any; only an explicit
 `{"hub":null}` withdraws it. The hub announces its pin in its authenticated hello
@@ -2402,8 +2404,9 @@ Callosum opens a leaf bridge to that computer (fed-wire §3.9) and answers
 {"port":49152}
 ```
 
-only after the hub computer has connected its leaf port and sent `bridge_ready`.
-ck-bus dials its leaf link at `127.0.0.1:<port>`; the hub's TLS runs end to end
+only after the hub computer has sent `bridge_ready`. ck-bus dials its leaf link
+at `127.0.0.1:<port>` and sends its first bytes. The hub connects its leaf port
+only after receiving those bytes through the bridge. The hub's TLS runs end to end
 inside, so ck-bus's pin of the hub's TLS public key still holds. The listener binds `127.0.0.1` only, accepts
 exactly one connection within 10 s and then closes, so no other local program can
 reuse the port; with no connection in 10 s the bridge closes. When the bridge
@@ -2420,7 +2423,7 @@ A refused or failed bridge is a typed error and leaves no port listening:
 | `fed_not_hub` | the fingerprint is not this computer's current `peer` hub (`hub_read`) |
 | `fed_bridge_unsupported` | the ordinary session with the hub is down or did not negotiate `leaf-bridge-v1` |
 | `fed_bridge_unavailable` | the hub refused, every dial failed, or `bridge_ready` did not arrive |
-| `fed_busy` | the hub already carries two bridges for this computer |
+| `fed_busy` | the hub already has two serving bridges or two pending reverse relay admissions for this computer |
 
 Callosum tries the hub's direct candidates first, then a relay pipe: it opens the
 pipe itself when its key is the lower one, and otherwise asks the hub computer,

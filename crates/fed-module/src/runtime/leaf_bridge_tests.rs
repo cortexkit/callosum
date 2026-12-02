@@ -7,6 +7,7 @@ use crate::roster::{LocalTrust, RosterEntry};
 use fed_core::bridge::{BYE_BRIDGE_UNAVAILABLE, BYE_BUSY, FEATURE_LEAF_BRIDGE_V1};
 use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 use fed_core::session::{exchange_hello, SessionDriver};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// A hang guard for waits on something that should happen.
@@ -360,7 +361,8 @@ async fn ordinary_session(bridging: &Computer, hub: &Computer) {
                         },
                         bridge_id,
                         handle_b.clone(),
-                    );
+                    )
+                    .await;
                 }
             }
         }
@@ -501,6 +503,53 @@ fn bridge_audit_rows(computer: &Computer) -> Vec<crate::store::AuditEvent> {
 }
 
 #[tokio::test]
+async fn bridge_pump_and_slot_release_do_not_wait_for_audit() {
+    let mut pair = pair("audit-stalled", true, true).await;
+    let audit = Arc::new(tokio::sync::Barrier::new(2));
+    *crate::lock_poison::lock(&pair.hub.shared.leaf_bridges.test_before_audit_append) =
+        Some(Arc::clone(&audit));
+    let port = pair.open().await.expect("the bridge opens");
+    let mut ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    ckbus.write_all(GREETING).await.unwrap();
+    let mut leaf = tokio::time::timeout(WAIT, pair.leaf.recv())
+        .await
+        .expect("the hub connects its leaf port")
+        .unwrap();
+    tokio::time::timeout(WAIT, audit.wait())
+        .await
+        .expect("the opened audit write is held at the barrier");
+    let mut greeting = vec![0; GREETING.len()];
+    tokio::time::timeout(WAIT, leaf.read_exact(&mut greeting))
+        .await
+        .expect("the first bytes must cross before the audit append can finish")
+        .unwrap();
+    assert_eq!(greeting, GREETING);
+
+    drop(ckbus);
+    closes(&mut leaf).await;
+    wait_until(|| {
+        pair.hub
+            .shared
+            .leaf_bridges
+            .serving_count(pair.bridging.key())
+            == 0
+    })
+    .await;
+    assert!(bridge_audit_rows(&pair.hub).is_empty());
+
+    tokio::time::timeout(WAIT, audit.wait())
+        .await
+        .expect("release the audit append");
+    wait_until(|| bridge_audit_rows(&pair.hub).len() == 2).await;
+    let rows = bridge_audit_rows(&pair.hub);
+    assert_eq!(rows[0].decision, "bridge_opened");
+    assert_eq!(rows[1].decision, "bridge_closed");
+    assert_eq!(rows[0].incarnation, rows[1].incarnation);
+}
+
+#[tokio::test]
 async fn direct_bridge_carries_bytes_both_ways_and_closes_with_ckbus() {
     let mut pair = pair("direct", true, true).await;
     let (port, mut ckbus, mut leaf) = pair.connected().await;
@@ -529,6 +578,12 @@ async fn direct_bridge_carries_bytes_both_ways_and_closes_with_ckbus() {
     })
     .await;
     for computer in [&pair.bridging, &pair.hub] {
+        wait_until(|| {
+            bridge_audit_rows(computer)
+                .iter()
+                .any(|row| row.decision == "bridge_closed")
+        })
+        .await;
         let rows = bridge_audit_rows(computer);
         let closed = rows
             .iter()
@@ -790,6 +845,97 @@ async fn hub_admission_refusals_answer_typed_byes() {
     );
 }
 
+/// Report each read and park its blocking worker until the test releases it.
+fn park_hub_reads(
+    store: &Arc<FedStore>,
+    reads: Arc<AtomicUsize>,
+    entered: mpsc::UnboundedSender<std::sync::mpsc::Sender<()>>,
+) {
+    let weak = Arc::downgrade(store);
+    store
+        .fault_hooks()
+        .arm_callback(crate::store::FaultPoint::HubRead, move || {
+            if let Some(store) = weak.upgrade() {
+                park_hub_reads(&store, Arc::clone(&reads), entered.clone());
+            }
+            reads.fetch_add(1, Ordering::Relaxed);
+            let (release, blocked) = std::sync::mpsc::channel();
+            if entered.send(release).is_ok() {
+                let _ = blocked.recv_timeout(WAIT);
+            }
+        });
+}
+
+async fn assert_reverse_busy_without_a_read(
+    pair: &Pair,
+    entered: &mut mpsc::UnboundedReceiver<std::sync::mpsc::Sender<()>>,
+) {
+    tokio::select! {
+        biased;
+        Some(_) = entered.recv() => panic!("a reverse request scheduled a hub read at capacity"),
+        verdict = pair.open() => assert_eq!(verdict, Err(LeafBridgeRefusal::Busy)),
+    }
+}
+
+#[tokio::test]
+async fn reverse_relay_admission_skips_the_store_at_serving_capacity() {
+    let pair = pair("reverse-full", false, false).await;
+    let bridges = &pair.hub.shared.leaf_bridges;
+    bridges.set_test_relay_dial(Arc::new(|_| Box::pin(async { None })));
+    let _slots: Vec<_> = (0..BRIDGES_PER_PEER_MAX)
+        .map(|_| bridges.serving_slot(pair.bridging.key()).unwrap())
+        .collect();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (send, mut entered) = mpsc::unbounded_channel();
+    park_hub_reads(&pair.hub.shared.store, Arc::clone(&reads), send);
+
+    assert_reverse_busy_without_a_read(&pair, &mut entered).await;
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(bridges.test_reverse_admissions.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn reverse_relay_admission_stays_bounded_until_blocking_reads_finish() {
+    let pair = pair("reverse-pending", false, false).await;
+    let bridges = &pair.hub.shared.leaf_bridges;
+    bridges.set_test_relay_dial(Arc::new(|_| Box::pin(async { None })));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (send, mut entered) = mpsc::unbounded_channel();
+    park_hub_reads(&pair.hub.shared.store, Arc::clone(&reads), send);
+
+    let mut pending = Vec::new();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let runtime = pair.bridging.runtime.clone();
+        let fingerprint = pair.hub.key().fingerprint();
+        pending.push(tokio::spawn(async move {
+            runtime.leaf_bridge_open(&fingerprint).await
+        }));
+        held.push(
+            tokio::time::timeout(WAIT, entered.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(bridges.serving_count(pair.bridging.key()), 0);
+    assert_reverse_busy_without_a_read(&pair, &mut entered).await;
+
+    // The requests have timed out, but the blocking closures still own both
+    // preparation slots. They must not leave space for another queued read.
+    tokio::time::pause();
+    tokio::time::advance(HUB_ROW_READ_BOUND).await;
+    tokio::time::resume();
+    for request in pending {
+        let verdict = tokio::time::timeout(WAIT, request).await.unwrap().unwrap();
+        assert_eq!(verdict, Err(LeafBridgeRefusal::Unavailable));
+    }
+    assert_reverse_busy_without_a_read(&pair, &mut entered).await;
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(bridges.test_reverse_admissions.load(Ordering::Relaxed), 2);
+    drop(held);
+}
+
 /// Make every hub-row read on `store` take `delay` while `slow` is set,
 /// counting the reads in `reads`. The hook re-arms itself, because each
 /// armed callback fires once.
@@ -903,6 +1049,40 @@ async fn unpairing_the_hub_closes_its_bridges() {
     pair.bridging.shared.leaf_bridges.close_peer(pair.hub.key());
     closes(&mut ckbus).await;
     closes(&mut leaf).await;
+}
+
+#[tokio::test]
+async fn hub_unpair_between_admission_and_stop_registration_prevents_leaf_connect() {
+    let mut pair = pair("hub-unpair-before-stop", true, true).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *crate::lock_poison::lock(&pair.hub.shared.leaf_bridges.test_before_hub_stop) =
+        Some(Arc::clone(&barrier));
+    let port = pair.open().await.expect("the hub admitted the bridge");
+    let mut ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    ckbus.write_all(GREETING).await.unwrap();
+
+    let peer = pair.bridging.key();
+    let revoked = pair
+        .hub
+        .shared
+        .store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Revoked, 0))
+        .unwrap();
+    let admission = pair.hub.admission(peer);
+    admission.publish_roster_downgrade(revoked);
+    assert!(!admission.new_session_allowed());
+    pair.hub.shared.leaf_bridges.close_peer(peer);
+    tokio::time::timeout(WAIT, barrier.wait())
+        .await
+        .expect("the admitted bridge reaches the stop registration barrier");
+
+    tokio::select! {
+        biased;
+        Some(_) = pair.leaf.recv() => panic!("the hub connected the leaf port after unpair"),
+        () = closes(&mut ckbus) => {}
+    }
 }
 
 #[tokio::test]

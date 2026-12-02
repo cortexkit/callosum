@@ -282,6 +282,51 @@ fn hub_conflict_unpair_drops_the_joined_row_and_forgets_the_latest_choice() {
 }
 
 #[test]
+fn hub_conflict_hold_starts_over_after_in_place_repair() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let store = &f.shared.store;
+    let path = f.store_root.as_ref().unwrap().join("store.db");
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let agreed = store.hub_read().unwrap().unwrap();
+    receive(&f, peer, agreed.clone());
+    assert!(joined(&f, peer));
+
+    let repair = || {
+        let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
+        let ceremony = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        assert!(
+            crate::store::roster_cli_compare_and_grant(&path, &peer.to_hex(), None, version)
+                .unwrap()
+        );
+        assert!(store.roster_ceremony_counter(peer).unwrap().unwrap() > ceremony);
+    };
+    repair();
+    let theirs = peer.fingerprint();
+    receive(
+        &f,
+        peer,
+        announcement(&theirs, agreed.choice.generation + 1, &theirs),
+    );
+    assert_eq!(
+        store.hub_read().unwrap(),
+        Some(agreed),
+        "the new pairing must hold a different hub choice"
+    );
+    assert!(!joined(&f, peer));
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"]["their_hub_fingerprint"],
+        theirs
+    );
+
+    repair();
+    assert!(f.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_none());
+}
+
+#[test]
 fn hub_generation_tie_break_and_late_lower_generation_converge() {
     let peer = peer();
     let f = crate::sharing::tests::setup(peer);
@@ -1103,6 +1148,41 @@ async fn hub_peer_hello_assignment_wakes_identity_refresh_without_polling() {
         "a learned self assignment must not wait for a polling timer"
     );
     next_hub_event(&mut waits).await;
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_refresh_retries_failed_store_read_without_a_new_revision() {
+    let f = crate::sharing::tests::setup(peer());
+    let store = &f.shared.store;
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+
+    // Hide the row from the reader without changing its choice or publishing
+    // a hub revision when the store becomes readable again.
+    let conn = rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db")).unwrap();
+    conn.execute_batch("ALTER TABLE hub RENAME TO hub_unavailable")
+        .unwrap();
+    assert!(store.hub_read().is_err());
+    let (task, mut reads, mut waits) = start_hub_refresh(&f, pin().to_wire());
+    next_hub_event(&mut waits).await;
+    assert!(reads.try_recv().is_err());
+    conn.execute_batch("ALTER TABLE hub_unavailable RENAME TO hub")
+        .unwrap();
+    assert!(store.hub_read().unwrap().unwrap().pin.is_none());
+
+    let failed_at = tokio::time::Instant::now();
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    assert!(reads.try_recv().is_err());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        next_hub_event(&mut reads).await,
+        failed_at + std::time::Duration::from_secs(60),
+        "retry without needing a new hub revision"
+    );
+    next_hub_event(&mut waits).await;
+    assert_eq!(store.hub_read().unwrap().unwrap().pin, Some(pin()));
     f.shared.shutdown.cancel();
     task.await.unwrap();
 }

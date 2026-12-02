@@ -111,6 +111,8 @@ pub(super) type TestRelayDial = Arc<
 struct BridgeState {
     /// Bridges this hub computer carries, per peer.
     serving: HashMap<PublicKey, usize>,
+    /// Reverse requests still in admission, including timed-out reads.
+    reverse_preparing: HashMap<PublicKey, usize>,
     /// This computer's outstanding `bridge_request`s, by `bridge_id`.
     pending: HashMap<String, PendingRequest>,
     /// The ordinary session to each peer whose hellos negotiated
@@ -127,6 +129,12 @@ pub struct LeafBridges {
     state: StdMutex<BridgeState>,
     #[cfg(test)]
     test_relay_dial: StdMutex<Option<TestRelayDial>>,
+    #[cfg(test)]
+    test_before_hub_stop: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    test_before_audit_append: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    test_reverse_admissions: std::sync::atomic::AtomicUsize,
 }
 
 /// One of a peer's [`BRIDGES_PER_PEER_MAX`] slots on the hub computer,
@@ -143,6 +151,25 @@ impl Drop for ServingSlot {
             *count -= 1;
             if *count == 0 {
                 state.serving.remove(&self.peer);
+            }
+        }
+    }
+}
+
+const REVERSE_PREPARATIONS_PER_PEER_MAX: usize = 2;
+
+struct ReversePreparation {
+    bridges: Arc<LeafBridges>,
+    peer: PublicKey,
+}
+
+impl Drop for ReversePreparation {
+    fn drop(&mut self) {
+        let mut state = self.bridges.lock();
+        if let Some(count) = state.reverse_preparing.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                state.reverse_preparing.remove(&self.peer);
             }
         }
     }
@@ -190,6 +217,22 @@ impl LeafBridges {
             bridges: Arc::clone(self),
             peer,
         })
+    }
+
+    fn reverse_preparation(self: &Arc<Self>, peer: PublicKey) -> Option<Arc<ReversePreparation>> {
+        let mut state = self.lock();
+        if state.serving.get(&peer).copied().unwrap_or(0) >= BRIDGES_PER_PEER_MAX {
+            return None;
+        }
+        let count = state.reverse_preparing.entry(peer).or_insert(0);
+        if *count >= REVERSE_PREPARATIONS_PER_PEER_MAX {
+            return None;
+        }
+        *count += 1;
+        Some(Arc::new(ReversePreparation {
+            bridges: Arc::clone(self),
+            peer,
+        }))
     }
 
     #[cfg(test)]
@@ -321,13 +364,28 @@ const HUB_ROW_READ_BOUND: Duration = Duration::from_secs(5);
 /// The stored hub choice, read on the blocking pool so a slow store never
 /// holds an async worker. A read that fails, or takes longer than
 /// [`HUB_ROW_READ_BOUND`], counts as no hub, which refuses the bridge.
-async fn stored_hub(shared: &Shared) -> Option<fed_core::frame::HubAnnouncement> {
+async fn stored_hub(
+    shared: &Shared,
+    preparation: Option<Arc<ReversePreparation>>,
+) -> Option<fed_core::frame::HubAnnouncement> {
     let store = Arc::clone(&shared.store);
-    let read = run_blocking("leaf bridge hub row", move || store.hub_read());
+    let read = run_blocking("leaf bridge hub row", move || {
+        // Timing out the await does not cancel queued or running store work.
+        let _preparation = preparation;
+        store.hub_read()
+    });
     match tokio::time::timeout(HUB_ROW_READ_BOUND, read).await {
         Ok(Ok(Ok(hub))) => hub,
         _ => None,
     }
+}
+
+fn paired_bridge_peer(admission: &PeerAdmission) -> bool {
+    admission
+        .roster_entry()
+        .is_some_and(|entry| entry.device_class == Some(DeviceClass::Computer))
+        && admission.new_session_allowed()
+        && admission.effective_verified()
 }
 
 /// Whether this computer may carry a bridge for `peer` as the hub computer,
@@ -339,10 +397,7 @@ fn hub_admission(
     own: &str,
     hub: Option<&fed_core::frame::HubAnnouncement>,
 ) -> Result<u16, &'static str> {
-    let computer = admission
-        .roster_entry()
-        .is_some_and(|entry| entry.device_class == Some(DeviceClass::Computer));
-    if !computer || !admission.new_session_allowed() || !admission.effective_verified() {
+    if !paired_bridge_peer(admission) {
         return Err(BYE_BRIDGE_UNAVAILABLE);
     }
     match hub {
@@ -388,7 +443,7 @@ pub(super) async fn prepare(
         .iter()
         .any(|feature| feature == FEATURE_LEAF_BRIDGE_V1);
     let hub = if offered {
-        stored_hub(&shared).await
+        stored_hub(&shared, None).await
     } else {
         None
     };
@@ -491,9 +546,22 @@ async fn serve_hub_bridge(
     {
         return;
     }
+    #[cfg(test)]
+    {
+        let barrier = crate::lock_poison::lock(&shared.leaf_bridges.test_before_hub_stop).clone();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+        }
+    }
     let stop = bridge_stop(&shared, &admission, peer);
+    // Unpairing may have closed the old stop token before we registered.
+    // Check the roster now; later unpairing will cancel the registered token.
+    if !paired_bridge_peer(&admission) {
+        return;
+    }
     tokio::pin!(stop);
     let first = tokio::select! {
+        biased;
         () = &mut stop => false,
         first = tokio::time::timeout(
             BRIDGE_FIRST_BYTES_WAIT,
@@ -507,12 +575,15 @@ async fn serve_hub_bridge(
         );
         return;
     };
-    let leaf = match tokio::time::timeout(
-        BRIDGE_LEAF_CONNECT,
-        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
-    )
-    .await
-    {
+    let connected = tokio::select! {
+        biased;
+        () = &mut stop => return,
+        connected = tokio::time::timeout(
+            BRIDGE_LEAF_CONNECT,
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
+        ) => connected,
+    };
+    let leaf = match connected {
         Ok(Ok(leaf)) => {
             let _ = leaf.set_nodelay(true);
             Some(leaf)
@@ -534,10 +605,10 @@ async fn serve_hub_bridge(
         noise,
         reader,
         leaf,
+        Some(slot),
         stop,
     )
     .await;
-    drop(slot);
 }
 
 /// Record the bridge as opened, carry bytes until it ends, then record it as
@@ -554,21 +625,29 @@ async fn run_bridge(
     noise: NoiseSession,
     reader: RecordReader,
     leaf: Option<TcpStream>,
+    slot: Option<ServingSlot>,
     stop: impl Future<Output = ()>,
 ) -> BridgeClosed {
     let opened_at = tokio::time::Instant::now();
-    append_bridge_audit(shared, bridge_audit(peer, role, bridge_id, None)).await;
-    let closed = match leaf {
-        Some(leaf) => pump_bridge(stream, noise, reader, leaf, stop).await,
-        None => {
-            drop(stream);
-            BridgeClosed {
-                traffic: Default::default(),
-                end: BridgeEnd::LeafClosed,
+    let opened = append_bridge_audit(shared, bridge_audit(peer, role, bridge_id, None));
+    let pump = async move {
+        let closed = match leaf {
+            Some(leaf) => pump_bridge(stream, noise, reader, leaf, stop).await,
+            None => {
+                drop(stream);
+                BridgeClosed {
+                    traffic: Default::default(),
+                    end: BridgeEnd::LeafClosed,
+                }
             }
-        }
+        };
+        drop(slot);
+        let duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (closed, duration_ms)
     };
-    let duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The hub's TLS handshake timer is already running. A slow audit writer
+    // must not delay the first bytes or keep a slot after the sockets close.
+    let ((), (closed, duration_ms)) = tokio::join!(opened, pump);
     tracing::info!(target: "runtime",
         "leaf bridge with {} closed ({}): {} bytes to the leaf, {} from it",
         peer.fingerprint(),
@@ -625,8 +704,17 @@ fn bridge_audit(
     }
 }
 
-/// Audit appends are bounded so a slow store never holds a bridge task.
+/// Bound the wait for each audit write independently of the bridge lifetime.
 async fn append_bridge_audit(shared: &Arc<Shared>, event: crate::store::AuditEvent) {
+    #[cfg(test)]
+    {
+        let barrier =
+            crate::lock_poison::lock(&shared.leaf_bridges.test_before_audit_append).take();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
     let store = Arc::clone(&shared.store);
     let _ = tokio::time::timeout(
         Duration::from_secs(10),
@@ -640,7 +728,7 @@ async fn append_bridge_audit(shared: &Arc<Shared>, event: crate::store::AuditEve
 /// the request's `bridge_id`; otherwise it answers `bridge_refused`. Only
 /// the lower-key computer may open a relay pipe, so a hub computer whose key
 /// is the higher one refuses.
-pub(super) fn on_request(
+pub(super) async fn on_request(
     shared: Arc<Shared>,
     admission: Arc<PeerAdmission>,
     peer: BridgePeer,
@@ -648,23 +736,33 @@ pub(super) fn on_request(
     session: SessionHandle,
 ) {
     let own = shared.keypair.public();
-    let may_open_relay =
-        lower_pubkey_initiates(own, peer.public_key) && relay_dial_possible(&shared);
+    if !lower_pubkey_initiates(own, peer.public_key) || !relay_dial_possible(&shared) {
+        send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
+        return;
+    }
+    let Some(preparation) = shared.leaf_bridges.reverse_preparation(peer.public_key) else {
+        // Use the ordinary session's bounded queue instead of spawning a
+        // waiter for every request that arrived while at capacity.
+        send_refused(&session, &bridge_id, BYE_BUSY).await;
+        return;
+    };
+    #[cfg(test)]
+    shared
+        .leaf_bridges
+        .test_reverse_admissions
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     tokio::spawn(async move {
         // Admission reads the hub row, so it runs here, off the session's
         // frame loop, and the read itself goes to the blocking pool.
-        let admitted = if may_open_relay {
-            let hub = stored_hub(&shared).await;
+        let hub = stored_hub(&shared, Some(Arc::clone(&preparation))).await;
+        let admitted =
             hub_admission(&admission, &own.fingerprint(), hub.as_ref()).and_then(|port| {
                 shared
                     .leaf_bridges
                     .serving_slot(peer.public_key)
                     .map(|slot| (port, slot))
                     .ok_or(BYE_BUSY)
-            })
-        } else {
-            Err(BYE_BRIDGE_UNAVAILABLE)
-        };
+            });
         let (port, slot) = match admitted {
             Ok(admitted) => admitted,
             Err(code) => {
@@ -672,6 +770,7 @@ pub(super) fn on_request(
                 return;
             }
         };
+        drop(preparation);
         let dialed = dial_relay(&shared, Arc::clone(&admission), &peer).await;
         let Some(mut raw) = dialed.filter(|raw| raw.noise.is_initiator()) else {
             send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
@@ -812,6 +911,7 @@ impl RendezvousRuntime {
                 noise,
                 reader,
                 leaf,
+                None,
                 stop,
             )
             .await;

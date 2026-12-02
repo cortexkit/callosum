@@ -359,6 +359,10 @@ Two roles take part, and they are separate from the Noise roles. The **bridging 
 - **On the hub computer, for a bridge hello without `bridge_id`, and for a `bridge_request`:** the peer is a verified, currently paired computer admitted for new sessions; this computer is the hub its own stored hub choice names; and it knows its leaf port. Otherwise `bye {code:"fed_bridge_unavailable"}` (or `bridge_refused` with that code) and close. The hub holds at most `BRIDGES_PER_PEER_MAX` bridges per peer, counting a requested bridge from admission until it ends, so a reconnecting leaf can overlap the bridge it replaces; one more gets `bye {code:"fed_busy"}` (or `bridge_refused` with that code).
 - **On the bridging computer, for a bridge hello with `bridge_id`:** the sender is the current peer hub, and `bridge_id` names a pending `bridge_request` this computer sent to that sender, used at most once and no later than `BRIDGE_REQUEST_TTL` after it was sent. Anything else, including a replayed or expired id, or an id sent to a different peer, gets `bye {code:"fed_bridge_unavailable"}`.
 
+For `bridge_request` on the lower-key side, the hub also holds at most two
+pending admissions per peer, counted separately from serving bridges. If either
+limit is full, it sends `fed_busy` without reading the stored hub choice.
+
 **Ready.** After both hellos, and after admission, the hub computer sends one `bridge_ready`. It then waits up to `BRIDGE_FIRST_BYTES_WAIT` for the first record that carries leaf bytes, and only then connects TCP to `127.0.0.1:<leaf_port>`, within `BRIDGE_LEAF_CONNECT`, writing those bytes first. A leaf port that refuses, or a leaf that sends nothing in time, closes the bridge. So the leaf link must speak first: ck-bus runs its leaf links TLS-first (`handshake_first` on the hub listener and the leaf remotes), so the leaf's ClientHello is the first byte, and nothing in plaintext crosses the bridge. The hub connects late because its leaf listener expects the leaf's TLS ClientHello within a short handshake timeout of the TCP connect, and the bridging computer's leaf may dial its loopback port several seconds after `bridge_ready`. Both dial paths are identical from here on, and a bridge's direction never changes.
 
 **The switch to raw bytes.** Once either side has switched, no frame can be told apart from leaf bytes, so the switch is fenced on both sides:
@@ -387,6 +391,7 @@ Headers (all three have no body):
 The headers are closed: `bridge_ready` is exactly `type`; `bridge_request` is `type` and `bridge_id`; `bridge_refused` is `type`, `bridge_id` and `code`. A missing or extra member, a `bridge_id` other than 32 lowercase hex characters, or a `code` other than `fed_bridge_unavailable` or `fed_busy` is a header-schema violation (§12). Bridge vocabulary grows by a new feature.
 
 **Lifetime and limits.** A bridge is not an established session for the two-per-key cap, is never arbitrated (§2.1), and is exempt from rotation (§3.5). It counts toward no call, ledger, catalog or subscription limit, and touches none of that state. Opening one is limited by the §3.4 per-source bucket, the per-peer preparation limit and `BRIDGES_PER_PEER_MAX`. Revocation, unpairing, tombstoning, peer removal and shutdown close every bridge to that peer. A relay pipe's own closes (its byte budget, its token re-check, its idle limit) end the bridge like any transport close, and ck-bus opens a new one. Each side records one audit row when bytes start to flow and one when the bridge closes, with the cause and the bytes carried each way.
+Neither carrying bytes nor releasing a serving slot waits for those writes.
 
 The `leaf-bridge-v1` vectors (`test-vectors/leaf-bridge-v1/`) are normative for the bridge hello rules, the three headers, the pre-ready rules, and the `leaf_bridge_open` reply and refusal bodies.
 
@@ -709,7 +714,8 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   establish agreement; an explicit local clear is not the same as having no
   recorded choice. When two named hubs differ, neither choice nor pin is taken
   from the new peer. This holds only the hub information; the session, calls,
-  watches and sharing still work.
+  watches and sharing still work. Unpairing or completing a new pairing
+  ceremony with the same key forgets that peer's agreement and pending choice.
 
   Once agreed, highest generation wins; on a tie, the lower `set_by`
   fingerprint wins. Equal generation and setter do not replace a choice.
