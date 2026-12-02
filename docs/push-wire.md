@@ -2054,7 +2054,8 @@ credential), embedded unchanged. A failed lookup instead supplies
 `"error":{"code":"fed_target_unavailable","message":"could not read push device state"}`
 on that entry without failing other targets. Callosum reloads the roster and
 reads the hosted service on every call, with at most four concurrent lookups and the
-same validation and timeout as `callosum.push_device_read`. Nothing is cached.
+same validation and timeout as `callosum.push_device_read`. A completed lookup frees
+a slot immediately; the reply remains ordered by fingerprint. Nothing is cached.
 
 The transport key only names the target: the payload is sealed to
 `push.push_seal_pubkey`, not `target_x25519_pubkey_hex`. Generated discovery
