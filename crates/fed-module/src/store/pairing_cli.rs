@@ -845,6 +845,23 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         0
     };
     if changed == 1 {
+        // A new ceremony must agree on a hub again, even if it updated an
+        // existing roster row instead of deleting it and firing its trigger.
+        if row_present
+            && table_exists(transaction, "hub_joined")
+                .map_err(|error| StoreError::Backend(format!("inspect hub tables: {error}")))?
+        {
+            for delete in [
+                "DELETE FROM hub_joined WHERE peer_key_hex = ?1",
+                "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
+            ] {
+                transaction
+                    .execute(delete, [peer_pubkey_hex])
+                    .map_err(|error| {
+                        StoreError::Backend(format!("clear re-paired hub agreement: {error}"))
+                    })?;
+            }
+        }
         // Clear the previous pairing's switches. Computer pairing enables the
         // automatic shares after recording the confirmed class, in this transaction.
         if table_exists(transaction, "peer_sharing")

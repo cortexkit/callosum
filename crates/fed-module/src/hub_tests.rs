@@ -282,6 +282,51 @@ fn hub_conflict_unpair_drops_the_joined_row_and_forgets_the_latest_choice() {
 }
 
 #[test]
+fn hub_conflict_hold_starts_over_after_in_place_repair() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let store = &f.shared.store;
+    let path = f.store_root.as_ref().unwrap().join("store.db");
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let agreed = store.hub_read().unwrap().unwrap();
+    receive(&f, peer, agreed.clone());
+    assert!(joined(&f, peer));
+
+    let repair = || {
+        let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
+        let ceremony = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        assert!(
+            crate::store::roster_cli_compare_and_grant(&path, &peer.to_hex(), None, version)
+                .unwrap()
+        );
+        assert!(store.roster_ceremony_counter(peer).unwrap().unwrap() > ceremony);
+    };
+    repair();
+    let theirs = peer.fingerprint();
+    receive(
+        &f,
+        peer,
+        announcement(&theirs, agreed.choice.generation + 1, &theirs),
+    );
+    assert_eq!(
+        store.hub_read().unwrap(),
+        Some(agreed),
+        "the new pairing must hold a different hub choice"
+    );
+    assert!(!joined(&f, peer));
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"]["their_hub_fingerprint"],
+        theirs
+    );
+
+    repair();
+    assert!(f.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_none());
+}
+
+#[test]
 fn hub_generation_tie_break_and_late_lower_generation_converge() {
     let peer = peer();
     let f = crate::sharing::tests::setup(peer);

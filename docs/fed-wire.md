@@ -709,7 +709,8 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   establish agreement; an explicit local clear is not the same as having no
   recorded choice. When two named hubs differ, neither choice nor pin is taken
   from the new peer. This holds only the hub information; the session, calls,
-  watches and sharing still work.
+  watches and sharing still work. Unpairing or completing a new pairing
+  ceremony with the same key forgets that peer's agreement and pending choice.
 
   Once agreed, highest generation wins; on a tie, the lower `set_by`
   fingerprint wins. Equal generation and setter do not replace a choice.

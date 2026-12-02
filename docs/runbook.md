@@ -695,7 +695,8 @@ again to confirm; the unconfirmed request changes nothing. Use
 `ck callosum hub show` to see the current choice and any conflict.
 
 If two computers already run different hubs when they pair, neither switches
-automatically. Pairing and sharing still work. Choose which hub to keep, then
+automatically. This also applies when pairing the same computers again.
+Pairing and sharing still work. Choose which hub to keep, then
 run and confirm `ck callosum hub set <name or fingerprint>` on the computer
 that must switch. That computer must already be paired with the chosen hub.
 Moving an existing group's hub to the joining computer is a hub move: use
