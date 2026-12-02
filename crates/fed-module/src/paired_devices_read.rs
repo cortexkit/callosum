@@ -321,9 +321,10 @@ pub(crate) fn read_devices(
     module_id: &str,
     transiently_tombstoned: impl Fn(PublicKey) -> bool,
 ) -> Result<Option<PairedDevices>, StoreError> {
-    let snapshot = store.paired_devices_account_snapshot()?;
+    let include_sharing = module_id != "ckbus";
+    let snapshot = store.paired_devices_account_snapshot(include_sharing)?;
     let mut devices = Vec::new();
-    for state in snapshot.devices {
+    for (state, approvals) in snapshot.devices {
         if !state.entry.effective_verified()
             || state.tombstoned
             || transiently_tombstoned(state.key)
@@ -335,22 +336,17 @@ pub(crate) fn read_devices(
         devices.push(PairedDevice {
             fingerprint,
             class,
-            pairing_id: (module_id != "ckbus")
+            pairing_id: include_sharing
                 .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
-            shares: if module_id == "ckbus" {
-                None
+            shares: if include_sharing {
+                let Some(shares) =
+                    sharing.module_switches(&approvals, state.entry.device_class, module_id)
+                else {
+                    return Ok(None);
+                };
+                Some(shares)
             } else {
-                Some(
-                    match sharing.module_switches(
-                        store,
-                        state.key,
-                        state.entry.device_class,
-                        module_id,
-                    )? {
-                        Some(shares) => shares,
-                        None => return Ok(None),
-                    },
-                )
+                None
             },
         });
     }

@@ -352,14 +352,28 @@ impl FedStore {
         })
     }
 
-    /// Read account removals alongside pairing eligibility so a concurrent
-    /// tombstone commit cannot make the two parts of the vault snapshot disagree.
+    /// Keep removals, pairing eligibility, ceremony counters and approvals on
+    /// one store snapshot. A re-pair resets the approvals with the counter.
     pub(crate) fn paired_devices_account_snapshot(
         &self,
+        include_approvals: bool,
     ) -> Result<PairedDevicesSnapshot, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let devices = paired_devices_snapshot_conn(&tx)?;
+            let devices = paired_devices_snapshot_conn(&tx)?
+                .into_iter()
+                .map(|device| {
+                    let approvals = if include_approvals
+                        && device.entry.effective_verified()
+                        && !device.tombstoned
+                    {
+                        sharing::sharing_approvals_conn(&tx, device.key)?
+                    } else {
+                        SharingApprovals::new()
+                    };
+                    Ok((device, approvals))
+                })
+                .collect::<rusqlite::Result<_>>()?;
             let tombstones = rendezvous::current_account_tombstones_conn(&tx)?;
             tx.commit()?;
             Ok(PairedDevicesSnapshot {

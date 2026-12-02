@@ -2399,8 +2399,9 @@ store's admission predicate currently considers tombstoned. A key drops out
 once a rendezvous-signed re-enrollment (`docs/rdv-wire.md`) raises the key's
 supersession watermark above the highest supersession generation among its
 tombstones; a key with a tombstone that has no supersession generation never
-drops out. Roster eligibility
-and account tombstones are read from the same fresh store snapshot.
+drops out. Roster eligibility, account tombstones, ceremony counters and sharing
+approvals are read from the same fresh store snapshot. A re-pair cannot mix the
+old `pairing_id` with the newly reset switches.
 
 `removal_id` is built only from immutable tombstone payload fields:
 `<issued_at_ms>:<supersession_generation>:<generation>`, where the last field

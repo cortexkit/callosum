@@ -2,6 +2,8 @@ use super::*;
 
 const CLAUSTRUM_DECLARED: &str = "peer_sharing_claustrum_declared_v1";
 
+pub(crate) type SharingApprovals = BTreeMap<(String, String), crate::sharing::Approval>;
+
 pub(crate) enum SharingWrite {
     Saved,
     NoPeer,
@@ -43,31 +45,9 @@ impl FedStore {
         })
     }
 
-    pub fn sharing_approvals(
-        &self,
-        peer: PublicKey,
-    ) -> Result<BTreeMap<(String, String), crate::sharing::Approval>, StoreError> {
-        self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT module, share, approved_operations, approved_digest, approval_kind FROM peer_sharing WHERE peer_pubkey_hex = ?1")?;
-            let rows = stmt.query_map([peer.to_hex()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)))?;
-            let mut approvals = BTreeMap::new();
-            for row in rows {
-                let (module, share, json, digest, kind) = row?;
-                let approval = match kind.as_str() {
-                    "off" => Some(crate::sharing::Approval::Off),
-                    "all_declared" if crate::sharing::automatic_share(&module, &share).is_some_and(crate::sharing::AutomaticShare::follows_declaration) => Some(crate::sharing::Approval::AllDeclared),
-                    // A corrupt or inconsistent snapshot never grants authority.
-                    "snapshot" => serde_json::from_str::<BTreeSet<String>>(&json).ok()
-                        .filter(|ops| crate::sharing::operation_digest(ops) == digest)
-                        .map(|ops| crate::sharing::Approval::snapshot(&module, &share, ops)),
-                    _ => None,
-                };
-                if let Some(approval) = approval {
-                    approvals.insert((module, share), approval);
-                }
-            }
-            Ok(approvals)
-        })
+    pub fn sharing_approvals(&self, peer: PublicKey) -> Result<SharingApprovals, StoreError> {
+        self.store
+            .with_conn(|conn| sharing_approvals_conn(conn, peer))
     }
 
     pub(crate) fn sharing_pairing_coordinates(
@@ -126,6 +106,45 @@ impl FedStore {
             Ok(SharingWrite::Saved)
         })
     }
+}
+
+pub(super) fn sharing_approvals_conn(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<SharingApprovals> {
+    let mut stmt = conn.prepare("SELECT module, share, approved_operations, approved_digest, approval_kind FROM peer_sharing WHERE peer_pubkey_hex = ?1")?;
+    let rows = stmt.query_map([peer.to_hex()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut approvals = BTreeMap::new();
+    for row in rows {
+        let (module, share, json, digest, kind) = row?;
+        let approval = match kind.as_str() {
+            "off" => Some(crate::sharing::Approval::Off),
+            "all_declared"
+                if crate::sharing::automatic_share(&module, &share)
+                    .is_some_and(crate::sharing::AutomaticShare::follows_declaration) =>
+            {
+                Some(crate::sharing::Approval::AllDeclared)
+            }
+            // A corrupt or inconsistent snapshot never grants authority.
+            "snapshot" => serde_json::from_str::<BTreeSet<String>>(&json)
+                .ok()
+                .filter(|ops| crate::sharing::operation_digest(ops) == digest)
+                .map(|ops| crate::sharing::Approval::snapshot(&module, &share, ops)),
+            _ => None,
+        };
+        if let Some(approval) = approval {
+            approvals.insert((module, share), approval);
+        }
+    }
+    Ok(approvals)
 }
 
 /// Pairing approves automatic shares even before their modules are installed.
