@@ -501,6 +501,53 @@ fn bridge_audit_rows(computer: &Computer) -> Vec<crate::store::AuditEvent> {
 }
 
 #[tokio::test]
+async fn bridge_pump_and_slot_release_do_not_wait_for_audit() {
+    let mut pair = pair("audit-stalled", true, true).await;
+    let audit = Arc::new(tokio::sync::Barrier::new(2));
+    *crate::lock_poison::lock(&pair.hub.shared.leaf_bridges.test_before_audit_append) =
+        Some(Arc::clone(&audit));
+    let port = pair.open().await.expect("the bridge opens");
+    let mut ckbus = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    ckbus.write_all(GREETING).await.unwrap();
+    let mut leaf = tokio::time::timeout(WAIT, pair.leaf.recv())
+        .await
+        .expect("the hub connects its leaf port")
+        .unwrap();
+    tokio::time::timeout(WAIT, audit.wait())
+        .await
+        .expect("the opened audit write is held at the barrier");
+    let mut greeting = vec![0; GREETING.len()];
+    tokio::time::timeout(WAIT, leaf.read_exact(&mut greeting))
+        .await
+        .expect("the first bytes must cross before the audit append can finish")
+        .unwrap();
+    assert_eq!(greeting, GREETING);
+
+    drop(ckbus);
+    closes(&mut leaf).await;
+    wait_until(|| {
+        pair.hub
+            .shared
+            .leaf_bridges
+            .serving_count(pair.bridging.key())
+            == 0
+    })
+    .await;
+    assert!(bridge_audit_rows(&pair.hub).is_empty());
+
+    tokio::time::timeout(WAIT, audit.wait())
+        .await
+        .expect("release the audit append");
+    wait_until(|| bridge_audit_rows(&pair.hub).len() == 2).await;
+    let rows = bridge_audit_rows(&pair.hub);
+    assert_eq!(rows[0].decision, "bridge_opened");
+    assert_eq!(rows[1].decision, "bridge_closed");
+    assert_eq!(rows[0].incarnation, rows[1].incarnation);
+}
+
+#[tokio::test]
 async fn direct_bridge_carries_bytes_both_ways_and_closes_with_ckbus() {
     let mut pair = pair("direct", true, true).await;
     let (port, mut ckbus, mut leaf) = pair.connected().await;
@@ -529,6 +576,12 @@ async fn direct_bridge_carries_bytes_both_ways_and_closes_with_ckbus() {
     })
     .await;
     for computer in [&pair.bridging, &pair.hub] {
+        wait_until(|| {
+            bridge_audit_rows(computer)
+                .iter()
+                .any(|row| row.decision == "bridge_closed")
+        })
+        .await;
         let rows = bridge_audit_rows(computer);
         let closed = rows
             .iter()

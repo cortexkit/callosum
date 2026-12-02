@@ -387,6 +387,7 @@ Headers (all three have no body):
 The headers are closed: `bridge_ready` is exactly `type`; `bridge_request` is `type` and `bridge_id`; `bridge_refused` is `type`, `bridge_id` and `code`. A missing or extra member, a `bridge_id` other than 32 lowercase hex characters, or a `code` other than `fed_bridge_unavailable` or `fed_busy` is a header-schema violation (§12). Bridge vocabulary grows by a new feature.
 
 **Lifetime and limits.** A bridge is not an established session for the two-per-key cap, is never arbitrated (§2.1), and is exempt from rotation (§3.5). It counts toward no call, ledger, catalog or subscription limit, and touches none of that state. Opening one is limited by the §3.4 per-source bucket, the per-peer preparation limit and `BRIDGES_PER_PEER_MAX`. Revocation, unpairing, tombstoning, peer removal and shutdown close every bridge to that peer. A relay pipe's own closes (its byte budget, its token re-check, its idle limit) end the bridge like any transport close, and ck-bus opens a new one. Each side records one audit row when bytes start to flow and one when the bridge closes, with the cause and the bytes carried each way.
+Neither carrying bytes nor releasing a serving slot waits for those writes.
 
 The `leaf-bridge-v1` vectors (`test-vectors/leaf-bridge-v1/`) are normative for the bridge hello rules, the three headers, the pre-ready rules, and the `leaf_bridge_open` reply and refusal bodies.
 

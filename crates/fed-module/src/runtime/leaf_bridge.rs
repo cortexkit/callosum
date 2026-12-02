@@ -129,6 +129,8 @@ pub struct LeafBridges {
     test_relay_dial: StdMutex<Option<TestRelayDial>>,
     #[cfg(test)]
     test_before_hub_stop: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    test_before_audit_append: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 /// One of a peer's [`BRIDGES_PER_PEER_MAX`] slots on the hub computer,
@@ -557,10 +559,10 @@ async fn serve_hub_bridge(
         noise,
         reader,
         leaf,
+        Some(slot),
         stop,
     )
     .await;
-    drop(slot);
 }
 
 /// Record the bridge as opened, carry bytes until it ends, then record it as
@@ -577,21 +579,29 @@ async fn run_bridge(
     noise: NoiseSession,
     reader: RecordReader,
     leaf: Option<TcpStream>,
+    slot: Option<ServingSlot>,
     stop: impl Future<Output = ()>,
 ) -> BridgeClosed {
     let opened_at = tokio::time::Instant::now();
-    append_bridge_audit(shared, bridge_audit(peer, role, bridge_id, None)).await;
-    let closed = match leaf {
-        Some(leaf) => pump_bridge(stream, noise, reader, leaf, stop).await,
-        None => {
-            drop(stream);
-            BridgeClosed {
-                traffic: Default::default(),
-                end: BridgeEnd::LeafClosed,
+    let opened = append_bridge_audit(shared, bridge_audit(peer, role, bridge_id, None));
+    let pump = async move {
+        let closed = match leaf {
+            Some(leaf) => pump_bridge(stream, noise, reader, leaf, stop).await,
+            None => {
+                drop(stream);
+                BridgeClosed {
+                    traffic: Default::default(),
+                    end: BridgeEnd::LeafClosed,
+                }
             }
-        }
+        };
+        drop(slot);
+        let duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (closed, duration_ms)
     };
-    let duration_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // The hub's TLS handshake timer is already running. A slow audit writer
+    // must not delay the first bytes or keep a slot after the sockets close.
+    let ((), (closed, duration_ms)) = tokio::join!(opened, pump);
     tracing::info!(target: "runtime",
         "leaf bridge with {} closed ({}): {} bytes to the leaf, {} from it",
         peer.fingerprint(),
@@ -648,8 +658,17 @@ fn bridge_audit(
     }
 }
 
-/// Audit appends are bounded so a slow store never holds a bridge task.
+/// Bound the wait for each audit write independently of the bridge lifetime.
 async fn append_bridge_audit(shared: &Arc<Shared>, event: crate::store::AuditEvent) {
+    #[cfg(test)]
+    {
+        let barrier =
+            crate::lock_poison::lock(&shared.leaf_bridges.test_before_audit_append).take();
+        if let Some(barrier) = barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
     let store = Arc::clone(&shared.store);
     let _ = tokio::time::timeout(
         Duration::from_secs(10),
@@ -835,6 +854,7 @@ impl RendezvousRuntime {
                 noise,
                 reader,
                 leaf,
+                None,
                 stop,
             )
             .await;
