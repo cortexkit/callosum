@@ -207,11 +207,13 @@ impl SecretSource {
             }
             state.backend = Some(backend.clone());
             drop(state);
-            import_bytes(
+            let pending = import_bytes(
                 &backend,
                 PENDING,
                 &path.with_extension("pending-enrollment.json"),
             )?;
+            source.boot_waiting_for_approval =
+                crate::rdv_pending::check_waiting(pending, path, &source.keypair);
             import_bytes(
                 &backend,
                 TRANSITION,
@@ -281,9 +283,11 @@ impl SecretSource {
         store
             .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
             .map_err(|e| e.to_string())?;
-        let source = Self::from_keypair(Arc::new(keypair), store);
+        let mut source = Self::from_keypair(Arc::new(keypair), store);
         if let Some(token) = token {
             source.initialize_credential_file(token, false)?;
+            source.boot_waiting_for_approval =
+                crate::rdv_pending::waiting_for_approval(&source, &source.keypair);
         }
         Ok(source)
     }
@@ -341,11 +345,10 @@ fn compare_or_create(
     }
     Ok(())
 }
-fn import_bytes(backend: &Backend, name: &str, path: &Path) -> Result<(), String> {
+fn import_bytes(backend: &Backend, name: &str, path: &Path) -> Result<Option<Vec<u8>>, String> {
     let copies = import_copies(path)?;
     if copies.is_empty() {
-        backend.read(name)?;
-        return Ok(());
+        return backend.read(name);
     }
     let mut bytes = None;
     for copy in &copies {
@@ -365,8 +368,10 @@ fn import_bytes(backend: &Backend, name: &str, path: &Path) -> Result<(), String
         }
         bytes = Some(current);
     }
-    compare_or_create(backend, name, &bytes.expect("nonempty copies"), false)?;
-    remove_compared_copies(path, &copies)
+    let bytes = bytes.expect("nonempty copies");
+    compare_or_create(backend, name, &bytes, false)?;
+    remove_compared_copies(path, &copies)?;
+    Ok(Some(bytes))
 }
 /// The file backend serialized token writes with an empty `<token file>.lock`
 /// beside the token. Once the vault holds the token nothing takes that lock,

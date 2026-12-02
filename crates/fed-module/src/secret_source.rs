@@ -91,6 +91,7 @@ pub struct SecretSource {
     store: Arc<FedStore>,
     token: Mutex<TokenState>,
     backend: Option<Arc<vault::Backend>>,
+    boot_waiting_for_approval: Result<bool, String>,
 }
 
 impl IdentityProvider for SecretSource {
@@ -135,11 +136,17 @@ impl SecretSource {
                 legacy_unimportable: Vec::new(),
             }),
             backend: None,
+            boot_waiting_for_approval: Ok(false),
         }
     }
 
     pub fn keypair(&self) -> Arc<DeviceKeypair> {
         Arc::clone(&self.keypair)
+    }
+
+    /// Resolve the pending state used for initial daemon health.
+    pub fn boot_waiting_for_approval(&self) -> Result<bool, String> {
+        self.boot_waiting_for_approval.clone()
     }
 
     pub fn credential_path(&self) -> Option<PathBuf> {

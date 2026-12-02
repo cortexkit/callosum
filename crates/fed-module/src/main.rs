@@ -857,12 +857,7 @@ async fn run_module(
         keypair.public(),
         roster_class,
     );
-    let source = secrets.clone();
-    let waiting_for_approval = run_blocking("pending enrollment startup", move || {
-        fed_module::rdv_pending::waiting_for_approval(source.as_ref(), &source.keypair())
-    })
-    .await
-    .map_err(|_| "pending enrollment startup worker failed")??;
+    let waiting_for_approval = secrets.boot_waiting_for_approval()?;
     health.set_rendezvous(if waiting_for_approval {
         RendezvousHealth::WaitingForApproval
     } else if profile.rendezvous.is_some() {

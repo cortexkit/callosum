@@ -14,6 +14,7 @@ struct FakeState {
     lost_delete_reply: bool,
     crash_after_put: bool,
     fail_get: bool,
+    fail_pending_read: bool,
 }
 #[derive(Default)]
 struct FakeVault {
@@ -44,7 +45,9 @@ impl Vault for FakeVault {
     }
     fn get(&self, name: &str) -> Result<Item, VaultError> {
         let mut state = self.state.lock().unwrap();
-        if std::mem::take(&mut state.fail_get) {
+        if std::mem::take(&mut state.fail_get)
+            || (name == vault::PENDING && std::mem::take(&mut state.fail_pending_read))
+        {
             return Err(VaultError::Unavailable);
         }
         state
@@ -167,6 +170,26 @@ fn lost_pending_delete_reply_recovers_on_the_next_read() {
     assert!(source.delete_pending().is_err());
     assert_eq!(source.read_pending().unwrap(), None);
     assert_eq!(h.vault.state.lock().unwrap().deletes.len(), 1);
+}
+
+#[tokio::test]
+async fn boot_health_reuses_the_successful_pending_read() {
+    let h = Harness::new();
+    let health = Arc::new(crate::runtime::HealthState::default());
+    let source = wait_for_identity(
+        h.key.clone(),
+        Some(h.token.clone()),
+        h.store.clone(),
+        h.vault.clone(),
+        health.clone(),
+    )
+    .await
+    .unwrap();
+    h.vault.state.lock().unwrap().fail_pending_read = true;
+    assert!(!source.boot_waiting_for_approval().unwrap());
+    assert!(health.snapshot()["identity_error"].is_null());
+    assert!(crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).is_err());
+    assert!(!crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).unwrap());
 }
 
 #[test]
