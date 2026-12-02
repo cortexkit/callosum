@@ -1,4 +1,5 @@
-//! Client-side federation for devices that dial peers without serving requests.
+//! Client side of callosum's peer protocol, for devices that dial peers without
+//! serving requests.
 //!
 //! `daemon-host` is for trusted hosts only; it exposes raw relay setup and
 //! registry transactions that skip the leaf client's checks on which peers are

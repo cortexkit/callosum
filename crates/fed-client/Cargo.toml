@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 publish = true
-description = "Client side of the CortexKit federation protocol, for phones and desktop apps that dial a user's computers without serving requests."
+description = "Client side of callosum's peer protocol, for phones and desktop apps that dial a user's computers without serving requests."
 # Tests read fixtures from the repository's test-vectors folder, which is not
 # part of the published package, so they ship only in the repository.
 exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
