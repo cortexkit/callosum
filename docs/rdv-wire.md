@@ -990,9 +990,10 @@ online, plus `ed25519_pubkey_hex`, `reenrolled_after_tombstone` and
   service supports them. Absence remains valid throughout the rollout.
   Callosum announces `fed-serve` at enrollment and reconciles it on each
   control-WS connect.
-- The `public` candidate is server-stamped from the control WS's observed
-  source IP and the device's advertised listen port (§5.6). A device-supplied
-  `public` is overwritten unconditionally.
+- Public candidates come only from the device itself: the service stores each
+  entry of the device's `public_candidates` as `self_reported`, after address
+  validation and normalization, and never overwrites one (§5.6). The only
+  candidate the service creates is the `relay` candidate, marked `observed`.
 - A device's writes touch only its own row (R6). The updating device receives
   its canonical self-row immediately. Fan-out to peers is coalesced to at most
   one `registry_delta` per device per 10 s window: later updates replace the
@@ -1921,7 +1922,7 @@ tells them apart.
 | enroll race | concurrent double enroll | atomic upsert in the DO (§3.2) |
 | token file theft | token replay | PoP at every use (R4), so the token is inert |
 | control WS | seq replay, authority spoofing | §4 seq rules and the §8.2 authority table, close 4008 |
-| registry | candidate poisoning (own row only) | server-stamped public candidate, LAN syntax validation, coalescing, R5 |
+| registry | candidate poisoning (own row only) | public candidate address validation, LAN syntax validation, coalescing, R5 |
 | offers | fake, stale or replayed offers | signed offers, single-use nonce, server-enforced expiry at delivery and at accept |
 | offers | spam to unverified devices | pairing window and rate limits |
 | relay | token theft, replay or splicing | fixed binary layout, single use per side, PoP before consume with a 5 s deadline, pending caps |
@@ -2137,12 +2138,14 @@ escapes.
 
 **Registry.**
 
-- A device-supplied `public` candidate is overwritten.
+- A device-supplied `public` candidate is stored as `self_reported`, never
+  overwritten.
 - A public-range LAN candidate is rejected.
 - A write to a foreign row closes `4008`.
 - The coalescing window holds.
 - `generation` is monotonic.
-- The sender learns its own public candidate through its own delta.
+- The sender receives its own canonical row, candidates included, through its
+  own delta.
 
 **Signaling.**
 
