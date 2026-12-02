@@ -2520,18 +2520,67 @@ mod peer_keys_vectors_tests;
 fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|error| format!("push device response was not JSON: {error}"))?;
-    let state = value
+    let object = value
         .as_object()
-        .and_then(|object| object.get("state"))
+        .ok_or_else(|| "push device response must be an object".to_string())?;
+    let state = object
+        .get("state")
         .and_then(Value::as_str)
         .ok_or_else(|| "push device response must carry a string 'state'".to_string())?;
-    if !matches!(
-        state,
-        "no_device" | "needs_reenrollment" | "no_route" | "ready"
-    ) {
-        return Err(format!(
-            "push device response carried unknown state '{state}'"
-        ));
+    let reason = object.get("reason");
+    match state {
+        "no_device" | "needs_reenrollment" | "no_route" => {
+            let valid_reason = match (state, reason) {
+                (_, None) => true,
+                ("no_device", Some(value)) => value.as_str() == Some("wrong_key_field"),
+                ("no_route", Some(value)) => value.as_str() == Some("delivery_fenced"),
+                _ => false,
+            };
+            if !valid_reason
+                || object.contains_key("push_seal_pubkey")
+                || object.contains_key("routes")
+            {
+                return Err(format!(
+                    "push device response carried an invalid '{state}' body"
+                ));
+            }
+        }
+        "ready" => {
+            if reason.is_some()
+                || !object
+                    .get("push_seal_pubkey")
+                    .and_then(Value::as_str)
+                    .is_some_and(|key| fed_core::identity::PublicKey::from_hex(key).is_ok())
+            {
+                return Err(
+                    "push device ready response must carry a usable sealing key and no reason"
+                        .into(),
+                );
+            }
+            if object
+                .get("routes")
+                .and_then(Value::as_array)
+                .is_none_or(|routes| {
+                    routes.is_empty()
+                        || routes.iter().any(|route| {
+                            !matches!(
+                                route.get("environment").and_then(Value::as_str),
+                                Some("sandbox" | "production")
+                            ) || route
+                                .get("platform_token")
+                                .and_then(Value::as_str)
+                                .is_none_or(str::is_empty)
+                        })
+                })
+            {
+                return Err("push device ready response must carry deliverable routes".into());
+            }
+        }
+        _ => {
+            return Err(format!(
+                "push device response carried unknown state '{state}'"
+            ))
+        }
     }
     Ok(())
 }
@@ -4713,9 +4762,11 @@ mod tests {
         let target = "ab".repeat(32);
         let replies = [
             br#"{ "state": "no_device" }"#.to_vec(),
+            br#"{ "state": "no_device", "reason": "wrong_key_field" }"#.to_vec(),
             br#"{ "state": "needs_reenrollment" }"#.to_vec(),
             br#"{ "state": "no_route" }"#.to_vec(),
-            br#"{ "state": "ready", "push_seal_pubkey": "cd", "routes": [] }"#.to_vec(),
+            br#"{ "state": "no_route", "reason": "delivery_fenced" }"#.to_vec(),
+            format!(r#"{{ "state": "ready", "push_seal_pubkey": "{}", "routes": [{{ "environment": "production", "platform_token": "token" }}], "future_field": true }}"#, "cd".repeat(32)).into_bytes(),
         ];
 
         for (index, reply) in replies.into_iter().enumerate() {
@@ -4734,6 +4785,23 @@ mod tests {
             drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_hosted_push_device_reply_is_a_typed_refusal() {
+        let target = "ab".repeat(32);
+        let root = temp_dir("push-device-invalid-ready");
+        let (control_url, request) = push_device_stub(
+            "200 OK",
+            br#"{"state":"ready","routes":[{"environment":"production","platform_token":"token"}]}"#.to_vec(),
+        ).await;
+        let reader = test_push_device_reader(&control_url, &root);
+        assert_push_device_read_error(
+            handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
+        );
+        request.await.unwrap();
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

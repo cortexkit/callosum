@@ -261,6 +261,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_hosted_push_device_reply_is_a_target_item_error() {
+        let root = temp_dir("push-targets-invalid-ready");
+        let phone = target(0x21, "handset");
+        let (url, _events, _, task) = worker(
+            vec![(phone.clone(), "200 OK", br#"{"state":"ready"}"#.to_vec())],
+            None,
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        let value = response_value(lookup_targets(Some(&reader), vec![phone]).await);
+        assert_eq!(
+            value["targets"][0]["error"],
+            json!({
+                "code":"fed_target_unavailable", "message":"could not read push device state"
+            })
+        );
+        assert!(value["targets"][0].get("push").is_none());
+        task.await.unwrap();
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn push_targets_worker_failure_is_isolated_and_success_is_verbatim() {
         let root = temp_dir("push-targets-isolation");
         let failed = target(0x21, "offline handset");
