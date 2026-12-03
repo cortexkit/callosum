@@ -1645,7 +1645,7 @@ fn split_ws_url(value: &str) -> Option<(&str, &str, &str)> {
 /// and then fail every connect with a bare 404 that named neither end. A bare
 /// origin is now normalized; a path that is present but wrong is a load error,
 /// because that is a typo rather than a convention.
-fn normalize_control_url(value: &str) -> Result<String, ProfileError> {
+pub fn normalize_control_url(value: &str) -> Result<String, ProfileError> {
     let reject = |expected: &'static str| ProfileError::RendezvousField {
         field: "rendezvous.control_url",
         value: value.to_string(),
@@ -1691,7 +1691,7 @@ fn normalize_control_url(value: &str) -> Result<String, ProfileError> {
 /// Mirrors the relay dialer's own rule exactly (`wss`, or `ws` only when
 /// `allow_insecure_relay` is set) so the two cannot drift; the dialer keeps its
 /// check as defence in depth for grants that arrive at runtime.
-fn validate_relay_base_url(value: &str, allow_insecure: bool) -> Result<(), ProfileError> {
+pub fn validate_relay_base_url(value: &str, allow_insecure: bool) -> Result<(), ProfileError> {
     let reject = |expected: &'static str| ProfileError::RendezvousField {
         field: "rendezvous.relay_base_url",
         value: value.to_string(),

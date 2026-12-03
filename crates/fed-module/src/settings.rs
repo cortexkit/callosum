@@ -1,0 +1,532 @@
+//! Callosum's daemon-managed, user-only connection and retention settings.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+use fed_core::profile::{
+    derived_ledger_dispatch_max_ms, normalize_control_url, validate_relay_base_url,
+    DEFAULT_KEEPALIVE_MS,
+};
+use serde_json::{json, Value};
+use subc_client_rs::config::{
+    ApplyKind, ConfigAvailability, ConfigDeclareRequest, ConfigReviewRefusal, ConfigReviewReply,
+    ConfigReviewRequest, ConfigState, ConfigView, FieldChange, Layer, LayerValue, RecordedValue,
+    Schema, ValidationContext,
+};
+use tokio::sync::watch;
+
+pub const SERVICE_URL: &str = "wss://rdv.cortexkit.io/v1/ws";
+pub const RELAY_URL: &str = "wss://rdv.cortexkit.io";
+const MODULE: &str = "callosum";
+const MB: u64 = 1024 * 1024;
+const SECOND: u64 = 1_000;
+const MINUTE: u64 = 60 * SECOND;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+
+fn leaf(mut shape: Value, title: &str, description: &str, apply: &str) -> Value {
+    shape["title"] = json!(title);
+    shape["description"] = json!(description);
+    shape["x-ck-layers"] = json!(["user"]);
+    shape["x-ck-apply"] = json!(apply);
+    shape
+}
+
+fn integer(title: &str, description: &str, default: u64, min: u64, max: u64, apply: &str) -> Value {
+    leaf(
+        json!({"type":"integer", "default":default, "minimum":min, "maximum":max}),
+        title,
+        description,
+        apply,
+    )
+}
+
+fn group(title: &str, properties: Value) -> Value {
+    json!({"type":"object", "title":title, "unevaluatedProperties":false, "properties":properties})
+}
+
+pub fn document() -> Value {
+    let mut root = group(
+        "Connected Devices",
+        json!({
+            "network": group("Network", json!({
+                "listen_address": leaf(json!({"type":"string", "default":""}), "Listen address", "Address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
+                "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), "Announce on the local network", "Let other devices on this network discover this device. The announcement is visible to anyone on the local network.", "module_restart"),
+                "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), "Router port mapping", "Ask the router to map a port for incoming device connections.", "live"),
+            })),
+            "cloud": group("Cloud", json!({
+                "service_url": leaf(json!({"type":"string", "default":SERVICE_URL}), "Service URL", "WebSocket URL of the cloud service that coordinates device connections.", "module_restart"),
+                "relay_url": leaf(json!({"type":"string", "default":RELAY_URL}), "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"),
+            })),
+            "audit": group("Audit", json!({
+                "keep_days": integer("Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, i64::MAX as u64 / DAY, "live"),
+                "max_records": integer("Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, i64::MAX as u64, "live"),
+            })),
+            "devices": group("Devices", json!({
+                "calls_at_once": integer("Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"),
+                "live_watches": integer("Live watches", "Maximum live watches per device connection.", 16, 1, 64, "new_sessions"),
+                "max_message_mb": integer("Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"),
+                "call_time_limit_minutes": integer("Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"),
+                "reconnect_grace_seconds": integer("Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"),
+                "change_records_keep_hours": integer("Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, i64::MAX as u64 / HOUR, "live"),
+                "change_records_max": integer("Maximum change records", "Maximum number of change records retained per device.", 4096, 1, i64::MAX as u64, "live"),
+                "change_records_max_mb": integer("Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, i64::MAX as u64 / MB, "live"),
+            })),
+        }),
+    );
+    root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    root
+}
+
+fn schema() -> &'static Schema {
+    static SCHEMA: OnceLock<Schema> = OnceLock::new();
+    SCHEMA.get_or_init(|| Schema::new(document()).expect("Callosum settings schema must be valid"))
+}
+
+pub fn user_file() -> Result<PathBuf, String> {
+    let home = PathBuf::from(cortexkit_store_types::resolve_config_home());
+    if !home.is_absolute() {
+        return Err("Connected Devices settings require an absolute config home".into());
+    }
+    Ok(home.join("cortexkit/callosum.jsonc"))
+}
+
+pub fn declaration(path: &Path) -> ConfigDeclareRequest {
+    ConfigDeclareRequest::new(document(), path.to_string_lossy(), vec![])
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeveloperFlags {
+    pub insecure_enrollment: bool,
+    pub insecure_relay: bool,
+}
+
+impl DeveloperFlags {
+    pub fn from_env() -> Self {
+        fn enabled(name: &str) -> bool {
+            let enabled = std::env::var(name).is_ok_and(|value| value == "1");
+            if enabled {
+                tracing::warn!(target: "callosum", "insecure development option enabled: {name}");
+            }
+            enabled
+        }
+        Self {
+            insecure_enrollment: enabled("CALLOSUM_ALLOW_INSECURE_ENROLLMENT"),
+            insecure_relay: enabled("CALLOSUM_ALLOW_INSECURE_RELAY"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartSettings {
+    pub listen_addr: Option<String>,
+    pub mdns_advertise: bool,
+    pub control_url: String,
+    pub relay_url: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkLimits {
+    pub max_in_flight: u64,
+    pub max_subscriptions: u64,
+    pub max_body_bytes: u64,
+    pub default_deadline_ms: u64,
+    pub reconnect_grace_ms: u64,
+}
+
+impl LinkLimits {
+    pub fn keepalive_interval_ms(self) -> u64 {
+        DEFAULT_KEEPALIVE_MS
+    }
+
+    pub fn ledger_dispatch_max_ms(self) -> u64 {
+        derived_ledger_dispatch_max_ms(self.default_deadline_ms)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveSettings {
+    pub wan_port_mapping: bool,
+    pub audit_retention_ms: u64,
+    pub audit_max_rows: u64,
+    pub ledger_retention_grace_ms: u64,
+    pub max_ledger_rows_per_peer: u64,
+    pub max_ledger_bytes_per_peer: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub restart: RestartSettings,
+    pub links: LinkLimits,
+    pub live: LiveSettings,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::validate(MODULE, None, DeveloperFlags::default()).expect("valid settings defaults")
+    }
+}
+
+impl Settings {
+    /// Validate the complete candidate before making it visible to any reader.
+    pub fn validate(
+        module: &str,
+        value: Option<Value>,
+        flags: DeveloperFlags,
+    ) -> Result<Self, String> {
+        let layers = value
+            .into_iter()
+            .map(|value| LayerValue::new(Layer::User, value))
+            .collect::<Vec<_>>();
+        let effective = schema()
+            .review_tuple(&layers, &ValidationContext::new(module, None))
+            .map_err(|error| format!("invalid settings at {}: {:?}", error.path, error.code))?
+            .effective;
+        Self::from_effective(&effective, flags)
+    }
+
+    fn from_effective(effective: &Value, flags: DeveloperFlags) -> Result<Self, String> {
+        let string =
+            |group: &str, key: &str| effective[group][key].as_str().expect("validated string");
+        let number =
+            |group: &str, key: &str| effective[group][key].as_u64().expect("validated integer");
+        let boolean =
+            |group: &str, key: &str| effective[group][key].as_bool().expect("validated boolean");
+        let listen = string("network", "listen_address");
+        if !listen.is_empty() {
+            let valid = listen.parse::<std::net::SocketAddr>().is_ok()
+                || listen.split_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty()
+                        && host
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+                        && port.parse::<u16>().is_ok()
+                });
+            if !valid {
+                return Err(
+                    "/network/listen_address must be an address with a port, or empty".into(),
+                );
+            }
+        }
+        let control = string("cloud", "service_url");
+        let control_url = normalize_control_url(control).map_err(|_| {
+            "/cloud/service_url must be a secure WebSocket URL with path /v1/ws (ws is allowed only on loopback)".to_owned()
+        })?;
+        reqwest::Url::parse(&control_url).map_err(|_| "/cloud/service_url is not a valid URL")?;
+        let relay_url = string("cloud", "relay_url");
+        validate_relay_base_url(relay_url, flags.insecure_relay).map_err(|_| {
+            "/cloud/relay_url must be a secure WebSocket URL without a query or fragment"
+        })?;
+        reqwest::Url::parse(relay_url).map_err(|_| "/cloud/relay_url is not a valid URL")?;
+        Ok(Self {
+            restart: RestartSettings {
+                listen_addr: (!listen.is_empty()).then(|| listen.into()),
+                mdns_advertise: boolean("network", "announce_on_local_network"),
+                control_url,
+                relay_url: relay_url.trim_end_matches('/').into(),
+            },
+            links: LinkLimits {
+                max_in_flight: number("devices", "calls_at_once"),
+                max_subscriptions: number("devices", "live_watches"),
+                max_body_bytes: number("devices", "max_message_mb") * MB,
+                default_deadline_ms: number("devices", "call_time_limit_minutes") * MINUTE,
+                reconnect_grace_ms: number("devices", "reconnect_grace_seconds") * SECOND,
+            },
+            live: LiveSettings {
+                wan_port_mapping: boolean("network", "router_port_mapping"),
+                audit_retention_ms: number("audit", "keep_days") * DAY,
+                audit_max_rows: number("audit", "max_records"),
+                ledger_retention_grace_ms: number("devices", "change_records_keep_hours") * HOUR,
+                max_ledger_rows_per_peer: number("devices", "change_records_max"),
+                max_ledger_bytes_per_peer: number("devices", "change_records_max_mb") * MB,
+            },
+        })
+    }
+}
+
+fn parse_jsonc(bytes: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    let json = subc_jsonc::jsonc_to_json(text).map_err(|error| error.to_string())?;
+    fed_core::strict_json::parse(json.as_bytes()).map_err(|error| error.to_string())
+}
+
+fn review_fields(
+    module: &str,
+    request: &ConfigReviewRequest,
+    flags: DeveloperFlags,
+) -> Result<Vec<FieldChange>, String> {
+    let mut layers = Vec::new();
+    for snapshot in &request.layers {
+        if snapshot.layer.known_layer() != Some(Layer::User) || snapshot.project_id.is_some() {
+            return Err("Connected Devices settings accept only the user layer".into());
+        }
+        if let Some(bytes) = &snapshot.bytes {
+            layers.push(LayerValue::new(Layer::User, parse_jsonc(bytes)?));
+        }
+    }
+    let tuple = schema()
+        .review_tuple(&layers, &ValidationContext::new(module, None))
+        .map_err(|error| format!("invalid settings at {}: {:?}", error.path, error.code))?;
+    Settings::from_effective(&tuple.effective, flags)?;
+    let doc = document();
+    let mut fields = Vec::new();
+    for (group, node) in doc["properties"].as_object().expect("groups") {
+        for (key, leaf) in node["properties"].as_object().expect("leaves") {
+            let path = format!("/{group}/{key}");
+            let old = request
+                .base
+                .as_ref()
+                .and_then(|base| base.effective.pointer(&path));
+            let new = tuple.effective.pointer(&path);
+            let old_source = request
+                .base
+                .as_ref()
+                .and_then(|base| base.sources.get(&path))
+                .copied()
+                .unwrap_or(Layer::Default);
+            let new_source = tuple.sources.get(&path).copied().unwrap_or(Layer::Default);
+            if old == new && old_source == new_source {
+                continue;
+            }
+            let apply = match leaf["x-ck-apply"].as_str() {
+                Some("live") => ApplyKind::Live,
+                Some("new_sessions") => ApplyKind::NewSessions,
+                Some("module_restart") => ApplyKind::ModuleRestart,
+                _ => unreachable!("unknown Callosum apply kind"),
+            };
+            let mut field = FieldChange::new(
+                module,
+                path,
+                RecordedValue::new(old.cloned().unwrap_or(Value::Null)),
+                RecordedValue::new(new.cloned().unwrap_or(Value::Null)),
+                apply,
+            );
+            field.old_source = old_source;
+            field.new_source = new_source;
+            fields.push(field);
+        }
+    }
+    Ok(fields)
+}
+
+pub fn review(
+    module: &str,
+    request: &ConfigReviewRequest,
+    flags: DeveloperFlags,
+) -> ConfigReviewReply {
+    match review_fields(module, request, flags) {
+        Ok(fields) => ConfigReviewReply::new(fields, vec![]),
+        Err(reason) => ConfigReviewReply::new(
+            vec![],
+            vec![ConfigReviewRefusal::new(
+                "value_invalid",
+                vec![],
+                vec![reason],
+            )],
+        ),
+    }
+}
+
+/// A single snapshot is shared by the independent runtime consumers. Validation
+/// never changes it, and observers cannot see a mix of old and new values.
+pub struct ActiveSettings {
+    active: watch::Sender<Option<Settings>>,
+    delivery: watch::Sender<Option<Delivery>>,
+    flags: DeveloperFlags,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Files,
+    Unstamped,
+    Managed,
+    Gated,
+    Failed(String),
+}
+
+impl ActiveSettings {
+    pub fn new(flags: DeveloperFlags) -> Self {
+        Self {
+            active: watch::Sender::new(None),
+            delivery: watch::Sender::new(None),
+            flags,
+        }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Option<Settings>> {
+        self.active.subscribe()
+    }
+
+    pub fn delivery(&self) -> watch::Receiver<Option<Delivery>> {
+        self.delivery.subscribe()
+    }
+
+    pub fn daemon_state(&self, state: ConfigState) {
+        let delivery = match state {
+            ConfigState::Unstamped(_) => Delivery::Unstamped,
+            ConfigState::Active(_) | ConfigState::Pending(_) => Delivery::Managed,
+            ConfigState::ConfigGated {
+                view: ConfigAvailability::NoApprovedConfig,
+                ..
+            }
+            | ConfigState::NotDeliveryTarget {
+                view: ConfigAvailability::NoApprovedConfig,
+                ..
+            }
+            | ConfigState::AnchorPending {
+                view: ConfigAvailability::NoApprovedConfig,
+                ..
+            } => Delivery::Gated,
+            ConfigState::Failed { reasons, .. } => Delivery::Failed(reasons.join("; ")),
+            _ => Delivery::Failed(state.as_str().into()),
+        };
+        self.delivery.send_replace(Some(delivery));
+    }
+
+    pub fn delivery_error(&self, error: String) {
+        self.delivery.send_replace(Some(Delivery::Failed(error)));
+    }
+
+    pub async fn fallback(&self, module: &str, path: &Path) {
+        match self.files(module, path).await {
+            Ok(()) => {
+                self.delivery.send_replace(Some(Delivery::Files));
+            }
+            Err(error) => self.delivery_error(error),
+        }
+    }
+
+    pub fn startup_snapshot(&self) -> Settings {
+        self.active.borrow().clone().unwrap_or_default()
+    }
+
+    pub fn apply(&self, module: &str, view: ConfigView) -> Result<(), Vec<String>> {
+        if view.project_id.is_some() {
+            return Err(vec![
+                "Connected Devices settings are not project-scoped".into()
+            ]);
+        }
+        self.publish(module, Some(view.effective))
+            .map_err(|reason| vec![reason])
+    }
+
+    pub async fn files(&self, module: &str, path: &Path) -> Result<(), String> {
+        let value = match tokio::fs::read(path).await {
+            Ok(bytes) => Some(parse_jsonc(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+        };
+        self.publish(module, value)
+    }
+
+    fn publish(&self, module: &str, value: Option<Value>) -> Result<(), String> {
+        let candidate = Settings::validate(module, value, self.flags)?;
+        self.active.send_replace(Some(candidate));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot, ConfigStatus};
+
+    #[test]
+    fn settings_schema_and_defaults_follow_daemon_rules() {
+        let schema = Schema::new(document()).expect("daemon accepts declaration");
+        let defaults = schema
+            .review_tuple(&[], &ValidationContext::new(MODULE, None))
+            .unwrap();
+        assert_eq!(
+            defaults.effective,
+            json!({
+                "network":{"listen_address":"","announce_on_local_network":true,"router_port_mapping":true},
+                "cloud":{"service_url":"wss://rdv.cortexkit.io/v1/ws","relay_url":"wss://rdv.cortexkit.io"},
+                "audit":{"keep_days":30,"max_records":500000},
+                "devices":{"calls_at_once":64,"live_watches":16,"max_message_mb":16,"call_time_limit_minutes":5,
+                    "reconnect_grace_seconds":90,"change_records_keep_hours":24,"change_records_max":4096,"change_records_max_mb":256}
+            })
+        );
+        assert!(Settings::validate(
+            MODULE,
+            Some(json!({"network":{"device_key_path":"key"}})),
+            DeveloperFlags::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn settings_reference_headings_match_schema_leaves() {
+        use std::collections::BTreeSet;
+
+        let schema = document();
+        let mut leaves = BTreeSet::new();
+        for (group, node) in schema["properties"].as_object().unwrap() {
+            for key in node["properties"].as_object().unwrap().keys() {
+                leaves.insert(format!("/{group}/{key}"));
+            }
+        }
+        let docs = include_str!("../../../docs/module/callosum.md");
+        let (_, settings) = docs
+            .split_once("\n## Settings\n")
+            .expect("Settings section");
+        let settings = settings.split("\n## ").next().unwrap();
+        let mut headings = BTreeSet::new();
+        for heading in settings
+            .lines()
+            .filter_map(|line| line.strip_prefix("#### "))
+        {
+            let key = heading
+                .strip_prefix('`')
+                .and_then(|key| key.strip_suffix('`'))
+                .expect("literal settings pointer");
+            assert!(headings.insert(key.to_owned()), "duplicate heading {key}");
+        }
+        assert_eq!(headings, leaves);
+    }
+
+    fn view(effective: Value) -> ConfigView {
+        ConfigView::new(
+            1,
+            effective,
+            Default::default(),
+            vec![],
+            ConfigStatus::Active,
+        )
+    }
+
+    #[test]
+    fn settings_review_and_apply_refuse_candidate_without_replacing_active_view() {
+        let active = ActiveSettings::new(DeveloperFlags::default());
+        active
+            .apply(
+                MODULE,
+                view(json!({"network":{"router_port_mapping":false}})),
+            )
+            .unwrap();
+        let request = ConfigReviewRequest::new(1, vec![ConfigLayerSnapshot::file(
+            MODULE, ConfigLayer::User, "/not/a/readable/callosum.jsonc",
+            Some(br#"{"cloud":{"service_url":"ws://example.test/"},"network":{"router_port_mapping":true}}"#.to_vec()),
+        )], None);
+        assert!(!review(MODULE, &request, DeveloperFlags::default())
+            .refusals
+            .is_empty());
+        assert!(active.apply(MODULE, view(json!({"cloud":{"service_url":"ws://example.test/"},"network":{"router_port_mapping":true}}))).is_err());
+        assert!(!active.startup_snapshot().live.wan_port_mapping);
+        assert_eq!(active.startup_snapshot().restart.control_url, SERVICE_URL);
+    }
+
+    #[test]
+    fn settings_gated_without_view_uses_defaults_not_the_user_file() {
+        let active = ActiveSettings::new(DeveloperFlags::default());
+        active.daemon_state(ConfigState::ConfigGated {
+            view: ConfigAvailability::NoApprovedConfig,
+            refusal: subc_protocol::ErrorBody::new("config_gated", "no approval"),
+        });
+        assert_eq!(*active.delivery().borrow(), Some(Delivery::Gated));
+        assert!(active.subscribe().borrow().is_none());
+        assert_eq!(active.startup_snapshot(), Settings::default());
+    }
+}

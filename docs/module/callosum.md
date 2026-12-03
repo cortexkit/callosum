@@ -316,7 +316,7 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   switches, removal history, and a record of each device's calls. That record
   never includes call contents. Successful reads are counted per minute rather
   than recorded one by one.
-- **Device settings** live in `fed-profile.json` (see "Settings").
+- **Device settings** are changed in desktop Settings (see "Settings").
 
 ### What it asks your approval for
 
@@ -366,191 +366,100 @@ prompt.
 
 ## Settings
 
-Connected Devices reads its settings from `fed-profile.json`, a plain JSON
-file. The daemon passes its path in the `FED_PROFILE` variable. Commands that
-read it use `FED_PROFILE` too, or `~/.config/cortexkit/fed-profile.json` when it
-isn't set. Each key below is the field's JSON pointer in that file, without the parts you
-choose: `/peers/expose_profile` is the `expose_profile` field of every entry
-in the `/peers` list, and `/expose_profiles/share_operations` is that field of
-every permission group. Connected Devices doesn't declare its settings to the
-desktop app yet, so they're changed in `fed-profile.json`.
+Open the desktop **Settings** page and choose **Connected Devices** to change
+these settings. The daemon manages `<config home>/cortexkit/callosum.jsonc`.
+On an install with a configuration stamp, changes go through settings review.
+Leave a field out to use its default; `null` is not a setting value.
 
-Connected Devices checks the file every 30 seconds. It applies these changes without a
-restart: adding or removing a device, changing permission groups, and changing
-a device's `expose_profile`. Renaming a device usually applies too. Other
-changes take effect after you restart Connected Devices
-(`ck module restart callosum`).
-For a number field, leave the field out to get its default: `null` is refused.
+Paired devices and permission groups are not settings. Connected Devices keeps
+them in its store; change them through pairing, the device-access screen, or
+the commands below. A trust backup carries them with the rest of the pairing
+records.
 
-### `/listen_addr`
+### Network
 
-Default: not set, so the computer only dials out and accepts no connections.
-The address and port the computer listens on for connections from your
-devices, for example `0.0.0.0:7841`. `ck callosum add-peer` writes
-`0.0.0.0:7841` when it creates a new file without `--address`. Allow inbound
-TCP on this port in your firewall. It's the only inbound port Connected Devices
-needs.
+#### `/network/listen_address`
 
-### `/mdns_advertise`
+Default: empty (dial out only). To accept connections, enter an address and
+port, for example `0.0.0.0:7841`, and allow inbound TCP on that port. Applies
+after Connected Devices restarts.
 
-Default: `true`. Announces this computer on the local network as
-`_cortexkit._tcp`, so nearby devices can find it. Set it to `false` on a shared
-network where you don't want others to see that this computer uses CortexKit.
+#### `/network/announce_on_local_network`
 
-### `/wan_port_mapping`
+Default: `true`. Announces this computer as `_cortexkit._tcp` so nearby devices
+can find it. Turn it off on a shared network if you don't want others there to
+see that the computer uses CortexKit. Applies after restart.
 
-Default: `true`. Asks your router, through UPnP, to forward the listening port
-to this computer, and shares the public address once the cloud confirms it's
-reachable. It works only when `/listen_addr` and `/rendezvous` are set. Set it
-to `false` to leave your router alone.
+#### `/network/router_port_mapping`
 
-### `/rendezvous`
+Default: `true`. Asks your router to forward the listening port using UPnP.
+The public address is shared only after the cloud confirms it's reachable.
+Turn it off to leave the router alone. Applies without restarting.
 
-Default: not set. Connects this computer to the CortexKit cloud for your
-account's device list, address sharing, the relay and push notifications.
-Without it, there's no cloud discovery, relay or enrollment, and only the
-devices listed in `/peers` can connect.
+### Cloud
 
-### `/rendezvous/account`
+#### `/cloud/service_url`
 
-Default: `false`. Must be `true` whenever `/rendezvous` is present.
+Default: `wss://rdv.cortexkit.io/v1/ws`. Coordinates device discovery and
+connections. Applies after restart.
 
-### `/rendezvous/control_url`
+#### `/cloud/relay_url`
 
-No default; required in `/rendezvous`. The address of the CortexKit cloud
-service, for example `https://rdv.cortexkit.io`.
+Default: `wss://rdv.cortexkit.io`. Relays connections when devices cannot
+reach each other directly. Applies after restart.
 
-### `/rendezvous/relay_base_url`
+### Audit
 
-No default; required in `/rendezvous`. The address of the CortexKit cloud
-relay.
+#### `/audit/keep_days`
 
-### `/rendezvous/device_token_path`
+Default: `30`. How many days to keep records of device calls before pruning.
+Applies without restarting.
 
-No default; required in `/rendezvous`. An older file location for the account
-device token. Connected Devices imports a token found there into Credential
-Vault and then deletes the file. New tokens go straight to the vault.
+#### `/audit/max_records`
 
-### `/rendezvous/allow_insecure_relay`
+Default: `500000`; minimum: `1000`. The number of call records at which old
+entries start being pruned. Applies without restarting.
 
-Default: `false`. Allows a relay address without TLS. Use it only with a
-private test service.
+### Devices
 
-### `/rendezvous/allow_insecure_enrollment`
+The same limits apply to every device. Connection limits apply only to new
+connections. Change-record retention and capacity apply without restarting.
 
-Default: `false`. Allows enrollment over plain HTTP. Use it only with a private
-test service. Connected Devices logs a warning at startup when it's on.
+#### `/devices/calls_at_once`
 
-### `/device_key_path`
+Default: `64`. The maximum number of simultaneous calls per device connection.
 
-No default; required. An older file location for this computer's identity key.
-Connected Devices imports a key found there into the vault and then deletes the
-file. Keep the setting as it is; no new key is ever written there.
+#### `/devices/live_watches`
 
-### `/audit_retention_ms`
+Default: `16`. The maximum number of live watches per device connection.
 
-Default: `2592000000` (30 days). Minimum: `3600000` (one hour). How long the
-record of device calls is kept before old entries are removed.
+#### `/devices/max_message_mb`
 
-### `/audit_max_rows`
+Default: `16`. The maximum call or reply size in megabytes (1,048,576 bytes each).
 
-Default: `500000`. Minimum: `1000`. The number of call records at which old
-entries start being removed.
+#### `/devices/call_time_limit_minutes`
 
-### `/expose_profiles`
+Default: `5`. The time limit in minutes for a call without a shorter deadline.
 
-Default: no groups. Your permission groups. Each group has an `expose` list of
-entries, and each entry names a `module` and either a `tool` or an `operation`.
-A device can call only what its group lists. Example:
-`{"app": {"expose": [{"module": "occipital", "operation": "session.details"}]}}`.
+#### `/devices/reconnect_grace_seconds`
 
-### `/expose_profiles/share_operations`
+Default: `90`. Seconds a device has to resume its connection before waiting
+calls fail.
 
-Default: empty. Extra operations, each with a `module` and an `operation`,
-that devices in this group may call during short-lived share sessions. Vault
-operations aren't allowed here.
+#### `/devices/change_records_keep_hours`
 
-### `/remote_pairing/profiles/phone`
+Default: `24`. Hours to keep records of finished changes after the device
+confirms their results. These records prevent retries from running a change
+twice.
 
-Default: not set. The permission group given to phones added to this computer
-through `ck callosum remote-pair`. It must name a group in `/expose_profiles`.
+#### `/devices/change_records_max`
 
-### `/remote_pairing/profiles/app`
+Default: `4096`. The maximum number of change records retained per device.
 
-Default: not set. The permission group given to desktop apps added to this
-computer through `ck callosum remote-pair`. It must name a group in
-`/expose_profiles`.
+#### `/devices/change_records_max_mb`
 
-### `/peers`
-
-Default: empty. Your paired devices. Pairing commands and the apps add and
-remove entries for you. Each entry has a display `name`, the device's
-`public_key_hex` and a `bind_identity` with a `session` name. The name is for
-display only and never identifies the device.
-
-### `/peers/expose_profile`
-
-Default: not set, which allows the device nothing. The permission group from
-`/expose_profiles` that this device gets.
-
-### `/peers/address`
-
-Default: not set, which means the device dials this computer. A fixed
-`host:port` this computer dials to reach the device.
-
-### `/peers/max_body_bytes`
-
-Default: `16777216` (16 MiB). Range: `4096` to `4294967295`. The largest call
-or reply body accepted on this device's link.
-
-### `/peers/max_in_flight`
-
-Default: `64`. Range: `1` to `4096`. How many of this device's calls can run at
-once.
-
-### `/peers/max_subscriptions`
-
-Default: `16`. Range: `1` to `64`. How many live watches this device can hold
-open at once.
-
-### `/peers/keepalive_interval_ms`
-
-Default: `15000` (15 seconds). Range: `1000` to `60000`. How often the link
-checks that the device is still there. A silent drop is noticed within three
-intervals.
-
-### `/peers/default_deadline_ms`
-
-Default: `300000` (5 minutes). Range: `1` to `3600000`. The time limit put on
-each call this computer sends to the device. It's also how long a call waits
-for the link to come back.
-
-### `/peers/reconnect_grace_ms`
-
-Default: `90000` (90 seconds). Range: `1000` to `300000`. How long waiting calls
-are held after the link pauses before they fail.
-
-### `/peers/ledger_retention_grace_ms`
-
-Default: `86400000` (24 hours). How long records of finished changes are kept
-after the device confirms it has their results. These records make sure a
-retried change never runs twice.
-
-### `/peers/max_ledger_rows_per_peer`
-
-Default: `4096`. Minimum: `1`. The most change records kept for this device.
-
-### `/peers/max_ledger_bytes_per_peer`
-
-Default: `268435456` (256 MiB). Minimum: `4096`. The most space change records
-for this device may use.
-
-### `/peers/ledger_dispatch_max_ms`
-
-Default: twice `default_deadline_ms`, at most `7200000` (2 hours); `600000`
-(10 minutes) with the default deadline. Range: `default_deadline_ms` to
-`7200000`. The longest a change from this device may keep running on this
-computer.
+Default: `256`. The maximum storage for change records per device, in
+megabytes (1,048,576 bytes each).
 
 ## Commands
 

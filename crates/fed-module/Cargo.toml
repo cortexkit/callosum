@@ -45,6 +45,7 @@ subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
 subc-client-rs = { workspace = true }
 subc-control = { workspace = true }
+subc-jsonc = "=0.1.5"
 rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }

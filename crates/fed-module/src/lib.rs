@@ -107,6 +107,7 @@ pub mod roster;
 pub mod runtime;
 pub mod secret_ops;
 pub mod secret_source;
+pub mod settings;
 pub mod store;
 pub mod subc;
 mod subscription;
