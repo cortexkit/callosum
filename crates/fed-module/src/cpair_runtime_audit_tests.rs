@@ -808,23 +808,52 @@ async fn publishing_a_window_end_reads_the_store_off_the_async_worker() {
     );
 }
 
-// ---- a grant the profile refuses ends the window for good ----
+// ---- a grant the store refuses ends the window for good ----
 
-/// Replace B's profile file with a directory, so the grant's profile entry
-/// cannot be added, as an unwritable or concurrently edited profile would.
-fn break_profile(computer: &Computer) {
-    std::fs::remove_file(&computer.profile).unwrap();
-    std::fs::create_dir(&computer.profile).unwrap();
+fn refuse_paired_device_write(
+    computer: &Computer,
+    refuse_window_failure: bool,
+) -> (
+    Arc<std::sync::atomic::AtomicBool>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
+    let device_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let window_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let device = Arc::clone(&device_refused);
+    let window = Arc::clone(&window_refused);
+    computer
+        .store
+        .observe_sql_for_test(move |context| match context.action {
+            AuthAction::Insert {
+                table_name: "paired_devices",
+            } => {
+                device.store(true, Ordering::SeqCst);
+                Authorization::Deny
+            }
+            // The grant has already rolled back; fail its separate window-end write.
+            AuthAction::Update {
+                table_name: "cpair_windows",
+                ..
+            } if refuse_window_failure
+                && device.load(Ordering::SeqCst)
+                && !window.swap(true, Ordering::SeqCst) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        })
+        .unwrap();
+    (device_refused, window_refused)
 }
 
-/// The remote device is fine when only this computer's profile refused the
-/// entry, so the window must not say the device changed: that would point the
-/// operator at re-enrolling a healthy device.
+/// A local store refusal must not report that the remote device changed.
 #[tokio::test]
-async fn a_profile_entry_that_cannot_be_added_fails_the_grant_as_interrupted() {
+async fn a_paired_device_write_refusal_fails_the_grant_as_interrupted() {
     let (a, b) = pair().await;
     let (id_a, id_b) = to_code(&a, &b).await;
-    break_profile(&b);
+    let (device_refused, _) = refuse_paired_device_write(&b, false);
     confirm(&a, id_a, true).await;
     confirm(&b, id_b, true).await;
     assert_eq!(
@@ -832,38 +861,22 @@ async fn a_profile_entry_that_cannot_be_added_fails_the_grant_as_interrupted() {
         failed("interrupted")
     );
     assert_eq!(b.window(id_b).state, CpairState::Failed);
+    assert!(device_refused.load(Ordering::SeqCst));
+    assert!(b.paired_devices().is_empty());
+    assert_eq!(b.roster(a.key()), None);
 }
 
 /// When the store cannot record that refusal either, the attempt still owns
 /// its window, and an owned window never goes back to waiting: its watchers
 /// see the attempt fail.
 #[tokio::test]
-async fn an_unrecorded_profile_refusal_still_ends_the_watch() {
+async fn an_unrecorded_device_write_refusal_still_ends_the_watch() {
     let (a, b) = pair().await;
     let (id_a, id_b) = to_code(&a, &b).await;
-    break_profile(&b);
     // B answers first, so its grant starts only once A's answer arrives.
     confirm(&b, id_b, true).await;
     let mut watcher = b.hub.watch(id_b).unwrap().unwrap();
-    // Refuse the next write to the window table once: the refusal's end write.
-    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let deny = Arc::clone(&armed);
-    b.store
-        .observe_sql_for_test(move |context| {
-            if matches!(
-                context.action,
-                rusqlite::hooks::AuthAction::Update {
-                    table_name: "cpair_windows",
-                    ..
-                }
-            ) && deny.swap(false, Ordering::SeqCst)
-            {
-                rusqlite::hooks::Authorization::Deny
-            } else {
-                rusqlite::hooks::Authorization::Allow
-            }
-        })
-        .unwrap();
+    let (device_refused, window_refused) = refuse_paired_device_write(&b, true);
     confirm(&a, id_a, true).await;
     let ended = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -879,5 +892,14 @@ async fn an_unrecorded_profile_refusal_still_ends_the_watch() {
     .await
     .unwrap_or_else(|_| panic!("watcher stuck at {:?}", watcher.borrow().clone()));
     assert_eq!(ended, failed("interrupted"));
-    assert!(!armed.load(Ordering::SeqCst), "the end write was refused");
+    assert!(
+        device_refused.load(Ordering::SeqCst),
+        "the device write was refused"
+    );
+    assert!(
+        window_refused.load(Ordering::SeqCst),
+        "the end write was refused"
+    );
+    assert!(b.paired_devices().is_empty());
+    assert_eq!(b.roster(a.key()), None);
 }
