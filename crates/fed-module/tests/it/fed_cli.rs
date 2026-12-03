@@ -770,6 +770,28 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         .unwrap();
     let computer = PublicKey::from_hex(&"33".repeat(32)).unwrap();
     source
+        .edit_device_configuration(|state| {
+            state.groups.insert(
+                "reader".into(),
+                fed_module::store::PermissionGroup {
+                    expose: vec![serde_json::json!({"module":"notes","operation":"read"})],
+                    share_operations: Vec::new(),
+                },
+            );
+            state.devices.push(fed_module::store::PairedDevice {
+                public_key: computer,
+                name: "My computer".into(),
+                address: Some("localhost:7841".into()),
+                bind_session: "personal".into(),
+                permission_group: Some("reader".into()),
+            });
+            state
+                .remote_pair_groups
+                .insert("phone".into(), "reader".into());
+            Ok(())
+        })
+        .unwrap();
+    source
         .record_session_facts(
             computer,
             TRUST_CONFIRMER_GENERATION,
@@ -809,6 +831,9 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "peer_sharing",
         "device_access_choices",
         "device_access_revisions",
+        "permission_groups",
+        "paired_devices",
+        "remote_pair_groups",
         "peer_epoch_poison",
         "ledger_incarnation_generation",
         "remote_pair_permissions",
@@ -3494,7 +3519,11 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
         &store_path,
     );
     assert_eq!(still_configured.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&still_configured.stderr).contains("still configured"));
+    let message = String::from_utf8_lossy(&still_configured.stderr);
+    assert!(
+        message.contains("still a configured device") && message.contains("unpair"),
+        "{message}"
+    );
 
     let retired_version = retired.roster_version.to_string();
     let retired_result = run_with_store(
