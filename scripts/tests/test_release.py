@@ -40,6 +40,9 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.source = self.root / "source"
         self.source.mkdir()
         self.built = self.root / "built"
+        self.module_page = self.root / "docs/module/callosum.md"
+        self.module_page.parent.mkdir(parents=True)
+        self.module_page.write_bytes(b"# Connected Devices\n")
 
     def archive(self, target):
         return self.built / f"ck-callosum-{target}.zip"
@@ -97,10 +100,38 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
 
     def assemble(self, name, *, floor="1.2.3", dry_run=False):
         output = self.root / name
-        with patch.dict(os.environ, {"CALLOSUM_REQUIRES_CORE": floor}):
+        with patch.object(assets, "SCRIPTS", self.root / "scripts"), \
+             patch.dict(os.environ, {"CALLOSUM_REQUIRES_CORE": floor}):
             assets.assemble(argparse.Namespace(directory=self.built, output=output, revision=REVISION,
                                                 dry_run=dry_run))
         return output
+
+    def test_module_page_and_checksum_are_release_assets(self):
+        self.make_inventory()
+        content = "# Connected Devices\r\n\r\nCafé\r\n".encode("utf-8")
+        self.module_page.write_bytes(content)
+
+        output = self.assemble("public")
+
+        self.assertEqual((output / "module-callosum.md").read_bytes(), content)
+        digest = hashlib.sha256(content).hexdigest()
+        self.assertEqual((output / "module-callosum.md.sha256").read_bytes(),
+                         f"{digest}  module-callosum.md\n".encode("ascii"))
+
+    def test_missing_module_page_prevents_assembly(self):
+        self.make_inventory()
+        self.module_page.unlink()
+        with self.assertRaises(FileNotFoundError) as missing:
+            self.assemble("missing-page")
+        self.assertEqual(missing.exception.filename, str(self.module_page))
+        self.assertFalse((self.root / "missing-page").exists())
+
+    def test_empty_module_page_prevents_assembly(self):
+        self.make_inventory()
+        self.module_page.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, r"callosum\.md: module page is empty"):
+            self.assemble("empty-page")
+        self.assertFalse((self.root / "empty-page").exists())
 
     def test_core_floor_and_manifest_include_both_windows_targets(self):
         self.make_inventory()
@@ -115,8 +146,9 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
         self.assertEqual(json.loads((public / "release-manifest.json").read_bytes()),
                          {**manifest, "requires_core": "1.2.3"})
         expected = {f"ck-callosum-{target}.zip{suffix}" for target in TARGETS for suffix in ("", ".sha256")}
+        expected.update({"module-callosum.md", "module-callosum.md.sha256", "release-manifest.json"})
         for output in (dry, public):
-            self.assertEqual({path.name for path in output.iterdir()}, expected | {"release-manifest.json"})
+            self.assertEqual({path.name for path in output.iterdir()}, expected)
 
     def test_missing_corrupt_or_unexpected_assets_prevent_assembly(self):
         self.make_inventory()

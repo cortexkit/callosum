@@ -36,12 +36,12 @@ def pack(args):
         archive.write(args.source / name, arcname=name)
 
 
-def checksum(archive):
+def checksum(path):
     digest = hashlib.sha256()
-    with archive.open("rb") as source:
+    with path.open("rb") as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
-    return f"{digest.hexdigest()}  {archive.name}\n".encode("ascii")
+    return f"{digest.hexdigest()}  {path.name}\n".encode("ascii")
 
 
 def archive_member(archive, target):
@@ -160,14 +160,22 @@ def assemble(args):
             if archive.testzip() is not None:
                 raise ValueError(f"{path}: ZIP integrity check failed")
 
+    source = SCRIPTS.parent / "docs/module/callosum.md"
+    content = source.read_bytes()
+    if not content:
+        raise ValueError(f"{source}: module page is empty")
+
     args.output.mkdir(parents=True)
     for name in sorted(files):
         shutil.copyfile(args.directory / name, args.output / name)
+    page = args.output / "module-callosum.md"
+    page.write_bytes(content)
+    page.with_suffix(".md.sha256").write_bytes(checksum(page))
     manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(files) + 1} files in {args.output}")
+    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(files) + 3} files in {args.output}")
 
 
 def main():
