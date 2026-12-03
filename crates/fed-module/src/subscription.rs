@@ -1427,13 +1427,7 @@ impl SubscriptionRelay {
         if NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
             || (!own_watch
                 && !declared
-                && !self.peer.exposes_operation(
-                    module,
-                    op,
-                    snapshot.effective_verified,
-                    static_expose,
-                    org_grant,
-                ))
+                && !snapshot.profile_grants(&self.peer, CallSurfaceKind::Management, module, op))
         {
             return Err(FED_NOT_EXPOSED);
         }
@@ -1998,12 +1992,11 @@ impl SubscriptionRelay {
                             .is_none_or(|local| local.is_watch_operation(&served.op)),
                         _ => true,
                     };
-                    let profile_grants = self.peer.exposes_operation(
+                    let profile_grants = snapshot.profile_grants(
+                        &self.peer,
+                        CallSurfaceKind::Management,
                         &served.module,
                         &served.op,
-                        true,
-                        &snapshot.static_expose,
-                        snapshot.org_grant_exposure.as_deref(),
                     );
                     // A watch that loses profile authority cannot silently
                     // switch to an unverified declaration route. A declared
@@ -2597,6 +2590,7 @@ pub(crate) mod test_support {
                     exposure_generation: 0,
                     unavailable_modules: Default::default(),
                     declared_grants: None,
+                    device_enabled: None,
                 }),
                 gate_open: AtomicBool::new(true),
                 membership_refused: AtomicBool::new(false),

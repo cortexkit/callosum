@@ -116,7 +116,7 @@ pub(super) async fn publish_catalog_if_changed(
             }
             // The sharing projection, including a fail-closed empty projection
             // on store error, must be installed before any peer sees this catalog.
-            sharing.catalog_declared_operations(Arc::clone(&local.phone_declarations));
+            sharing.install_access_catalog(&local);
             catalog_tx.send_replace(Some(Ok(Arc::new(local))));
         })
         .await

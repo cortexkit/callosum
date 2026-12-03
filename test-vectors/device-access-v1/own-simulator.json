@@ -1,0 +1,29 @@
+{
+  "cases": [
+    {
+      "body": {
+        "modules": []
+      },
+      "kind": "response",
+      "request": {
+        "method": "callosum.own_declared_operations_read",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "type": "open"
+      },
+      "request": {
+        "op": "callosum.own_declared_operations_watch",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "modules": []
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    }
+  ]
+}

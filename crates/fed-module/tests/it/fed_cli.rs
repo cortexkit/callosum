@@ -536,11 +536,14 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
         .unwrap();
     transaction
         .execute(
-            "INSERT INTO declared_operation_off (peer_pubkey_hex, module, surface, name)
-             VALUES (?1, 'alpha', 'tool', 'beta')",
+            "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice)
+             SELECT ?1, i.incarnation || ':' || r.ceremony_counter, 1,
+                    '{\"change\":{\"module\":\"alpha\",\"surface\":\"tool\",\"name\":\"beta\",\"enabled\":false}}'
+               FROM roster r CROSS JOIN fed_identity i WHERE r.peer_pubkey_hex = ?1 AND i.id = 0",
             [&third_peer],
         )
         .unwrap();
+    transaction.execute("INSERT INTO device_access_revisions (peer_pubkey_hex, revision) SELECT peer_pubkey_hex, 7 FROM roster", []).unwrap();
     transaction
         .execute(
             "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
@@ -804,7 +807,8 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "legacy_unattributed_fence",
         "fed_exposure",
         "peer_sharing",
-        "declared_operation_off",
+        "device_access_choices",
+        "device_access_revisions",
         "peer_epoch_poison",
         "ledger_incarnation_generation",
         "remote_pair_permissions",
@@ -873,6 +877,13 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
             (0, 0),
             "{table} must stay bound to the restored pairing"
         );
+    }
+    let restored_incarnation = target_document["source_incarnation"].as_str().unwrap();
+    expected["device_access_choices"][0]["pairing_id"]["value"] =
+        Value::from(format!("{restored_incarnation}:0"));
+    for row in expected["device_access_revisions"].as_array_mut().unwrap() {
+        assert_eq!(row["revision"]["value"], 7);
+        row["revision"]["value"] = Value::from(8);
     }
     assert_eq!(expected, normalized_trust_tables(&target_document));
     assert_eq!(

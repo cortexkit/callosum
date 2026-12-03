@@ -34,9 +34,9 @@ use fed_module::rdv_control::{
     ListenerFamilies,
 };
 use fed_module::rdv_relay::relay_control_channel;
+use fed_module::runtime::device_access;
 #[cfg(test)]
 use fed_module::runtime::PeerKeys;
-use fed_module::runtime::DECLARED_OPERATION_SET;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
     spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, RendezvousHealth,
@@ -400,8 +400,28 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
-                    name: DECLARED_OPERATION_SET.to_string(),
-                    description: Some("Turns an optional declared operation on or off for one paired phone; direct operator only.".into()),
+                    name: device_access::READ.into(),
+                    description: Some("Read a paired phone or app's operation access.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: device_access::WATCH.into(),
+                    description: Some("Watch a paired phone or app's operation access.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: device_access::PREVIEW.into(),
+                    description: Some("Preview related operation changes before saving.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: device_access::SAVE.into(),
+                    description: Some("Save changes to a paired phone or app's operation access.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: device_access::RESET.into(),
+                    description: Some("Restore a paired phone or app's default operation access.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -617,6 +637,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         DEVICES_WATCH_OPERATION,
         PAIRING_CANDIDATES_WATCH_OPERATION,
         device_approvals::WATCH,
+        device_access::WATCH,
         PAIRED_DEVICES_WATCH_OPERATION,
         PEER_KEYS_WATCH_OPERATION,
         REMOTE_PROVIDERS_WATCH_OPERATION,
@@ -1693,19 +1714,27 @@ impl ModuleHandler for FedModuleHandler {
                 fed_module::sharing::handle(runtime, caller.as_ref(), &request.value, handle, &ctx)
                     .await
             }
-            DECLARED_OPERATION_SET => {
+            device_access::READ
+            | device_access::PREVIEW
+            | device_access::SAVE
+            | device_access::RESET => {
                 let runtime = self
                     .state
                     .peer_keys
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                fed_module::runtime::handle_declared_operation_set(
-                    runtime,
-                    caller.as_ref(),
-                    &request.value,
-                )
-                .await
+                device_access::handle_value(runtime.as_ref(), caller.as_ref(), &request.value).await
+            }
+            device_access::WATCH => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                device_access::handle_watch(runtime.as_ref(), caller.as_ref(), &request.value, &ctx)
+                    .await
             }
             "fed.effect_status" => local_effect_status(store, request.value).await,
             IDENTITY_READ_OPERATION => {

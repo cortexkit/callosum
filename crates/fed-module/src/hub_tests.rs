@@ -1218,6 +1218,7 @@ async fn hub_missing_self_pin_retries_at_sixty_seconds_and_on_ckbus_restart() {
     Arc::make_mut(&mut catalog.phone_declarations).insert(
         "ckbus".into(),
         crate::subc::ModulePhoneDeclaration {
+            management_descriptions: Default::default(),
             operations: Default::default(),
             module_name: "ckbus".into(),
             incarnation: Some("daemon".into()),

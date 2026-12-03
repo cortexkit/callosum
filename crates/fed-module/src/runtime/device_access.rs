@@ -1,0 +1,679 @@
+use super::*;
+use crate::device_access::{
+    self as model, Facts, Kind, Member, ModuleFacts, Operation, Reason, Source, Surface,
+};
+use crate::sharing::error;
+use crate::store::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite};
+use crate::subc::{PhoneAudience, PhoneOperationSurface};
+use fed_core::catalog::{WireExecutionMode, WireOpKind};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use subc_client_rs::{HandlerOutcome, RequestCtx};
+use subc_protocol::Principal;
+
+#[cfg(test)]
+#[path = "device_access_tests.rs"]
+mod tests;
+
+pub const READ: &str = "callosum.device_access_read";
+pub const WATCH: &str = "callosum.device_access_watch";
+pub const PREVIEW: &str = "callosum.device_access_preview";
+pub const SAVE: &str = "callosum.device_access_save";
+pub const RESET: &str = "callosum.device_access_reset";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct AccessCatalog {
+    pub facts: Arc<model::Catalog>,
+    pub declarations: declared_operations::DeclarationCatalog,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct AccessInput {
+    pub catalog: Arc<AccessCatalog>,
+    pub choices: Vec<model::Choice>,
+}
+
+pub(super) fn layered(class: Option<DeviceClass>) -> bool {
+    matches!(class, Some(DeviceClass::Phone | DeviceClass::App))
+}
+
+/// Adapt the facts from catalog.list at the boundary. The installed control
+/// SDK does not yet carry operation groups, titles or requirements.
+pub(super) fn catalog_facts(local: &LocalCatalog) -> model::Catalog {
+    let mut facts = model::Catalog::new();
+    for (module, declaration) in local.phone_declarations.iter() {
+        facts.insert(
+            module.clone(),
+            ModuleFacts {
+                display_name: declaration.module_name.clone(),
+                ..ModuleFacts::default()
+            },
+        );
+    }
+    for module in &local.modules {
+        let entry = facts
+            .entry(module.module_id.clone())
+            .or_insert_with(|| ModuleFacts {
+                display_name: module.module_id.clone(),
+                ..ModuleFacts::default()
+            });
+        let declaration = local.phone_declarations.get(&module.module_id);
+        for tool in &module.tools {
+            entry.operations.insert(
+                (Surface::Tool, tool.name.clone()),
+                Facts {
+                    kind: Some(if tool.execution_mode == WireExecutionMode::Pure {
+                        Kind::Read
+                    } else {
+                        Kind::Change
+                    }),
+                    description: tool.description.clone().or_else(|| {
+                        declaration?
+                            .operations
+                            .get(&(PhoneOperationSurface::Tool, tool.name.clone()))?
+                            .description
+                            .clone()
+                    }),
+                    ..Facts::default()
+                },
+            );
+        }
+        for operation in module
+            .management
+            .iter()
+            .flat_map(|surface| &surface.operations)
+        {
+            let description = declaration.and_then(|declaration| {
+                declaration
+                    .management_descriptions
+                    .get(&operation.name)
+                    .cloned()
+                    .or_else(|| {
+                        declaration
+                            .operations
+                            .get(&(PhoneOperationSurface::Management, operation.name.clone()))?
+                            .description
+                            .clone()
+                    })
+            });
+            entry.operations.insert(
+                (Surface::Management, operation.name.clone()),
+                Facts {
+                    kind: Some(if operation.kind == WireOpKind::Query {
+                        Kind::Read
+                    } else {
+                        Kind::Change
+                    }),
+                    description,
+                    ..Facts::default()
+                },
+            );
+        }
+    }
+    facts
+}
+
+impl Operation {
+    pub(crate) fn for_call(surface: CallSurfaceKind, module: &str, name: &str) -> Self {
+        Self {
+            module: module.to_owned(),
+            surface: PhoneOperationSurface::from(surface).into(),
+            name: name.to_owned(),
+        }
+    }
+
+    fn for_exposure(entry: &ExposeEntry) -> Self {
+        match entry {
+            ExposeEntry::Tool { module, tool } => {
+                Self::for_call(CallSurfaceKind::Tool, module, tool)
+            }
+            ExposeEntry::Operation { module, operation } => {
+                Self::for_call(CallSurfaceKind::Management, module, operation)
+            }
+        }
+    }
+}
+
+impl From<PhoneOperationSurface> for Surface {
+    fn from(surface: PhoneOperationSurface) -> Self {
+        match surface {
+            PhoneOperationSurface::Tool => Self::Tool,
+            PhoneOperationSurface::Management => Self::Management,
+        }
+    }
+}
+
+impl AccessCatalog {
+    pub(super) fn universe(
+        &self,
+        class: DeviceClass,
+        release_phone: bool,
+        profile: &[ExposeEntry],
+    ) -> model::Universe {
+        let mut members = BTreeMap::new();
+        for entry in profile {
+            let operation = Operation::for_exposure(entry);
+            if !inside_hard_limits(&operation, class) {
+                continue;
+            }
+            let (facts, unavailable) = match self.facts.get(&operation.module) {
+                Some(module) => match module
+                    .operations
+                    .get(&(operation.surface, operation.name.clone()))
+                {
+                    Some(facts) => (facts.clone(), None),
+                    None => continue,
+                },
+                None => (Facts::default(), Some(Reason::ModuleNotRunning)),
+            };
+            members.insert(
+                operation,
+                Member {
+                    source: Source::Profile,
+                    facts,
+                    unavailable,
+                },
+            );
+        }
+        let audience = if class == DeviceClass::Phone {
+            PhoneAudience::Phone
+        } else {
+            PhoneAudience::App
+        };
+        for (module, declaration) in self.declarations.iter() {
+            if declared_operations::fence(declaration).is_none() {
+                continue;
+            }
+            for ((surface, name), declared) in &declaration.operations {
+                if !declared.audiences.contains(&audience) {
+                    continue;
+                }
+                let operation = Operation {
+                    module: module.clone(),
+                    surface: (*surface).into(),
+                    name: name.clone(),
+                };
+                if !inside_hard_limits(&operation, class)
+                    || fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
+                {
+                    continue;
+                }
+                let Some(facts) = self
+                    .facts
+                    .get(module)
+                    .and_then(|module| module.operations.get(&(operation.surface, name.clone())))
+                else {
+                    continue;
+                };
+                members
+                    .entry(operation)
+                    .and_modify(|member| member.source = Source::Both)
+                    .or_insert_with(|| Member {
+                        source: Source::Declared,
+                        facts: facts.clone(),
+                        unavailable: (class == DeviceClass::Phone && !release_phone)
+                            .then_some(Reason::ReleaseBuildRequired),
+                    });
+            }
+        }
+        model::Universe {
+            members,
+            catalog: Arc::clone(&self.facts),
+        }
+    }
+}
+
+fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
+    let module = operation.module.as_str();
+    let name = operation.name.as_str();
+    let phone_vault = operation.surface == Surface::Management
+        && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name);
+    (operation.surface != Surface::Management
+        || (!crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name)
+            && !crate::consent_key::is_phone_consent_key_call(
+                module,
+                CallSurfaceKind::Management,
+                name,
+            )
+            && !matches!(
+                name,
+                declared_operations::OWN_READ | declared_operations::OWN_WATCH
+            )))
+        && (!phone_vault || class == DeviceClass::Phone)
+        && (!fed_core::profile::CONSUMED_SERVICES.contains(&module) || phone_vault)
+}
+
+pub(super) fn filtered_profile(
+    entries: &[ExposeEntry],
+    enabled: &BTreeSet<Operation>,
+) -> Vec<ExposeEntry> {
+    entries
+        .iter()
+        .filter(|entry| enabled.contains(&Operation::for_exposure(entry)))
+        .cloned()
+        .collect()
+}
+
+struct Target {
+    fingerprint: String,
+    name: String,
+    class: DeviceClass,
+    profile: Option<String>,
+    exposure: Vec<ExposeEntry>,
+    release_phone: bool,
+    saved: DeviceAccessChoices,
+}
+
+impl Target {
+    fn universe(&self, catalog: &AccessCatalog) -> model::Universe {
+        catalog.universe(self.class, self.release_phone, &self.exposure)
+    }
+
+    fn access(
+        &self,
+        universe: &model::Universe,
+        revision: u64,
+        choices: &[model::Choice],
+    ) -> Value {
+        let access = model::evaluate(universe, choices);
+        json!({
+            "fingerprint": self.fingerprint,
+            "name": self.name,
+            "class": self.class.as_str(),
+            "profile": self.profile,
+            "customized": !choices.is_empty(),
+            "revision": revision,
+            "modules": access.modules(),
+        })
+    }
+}
+
+impl RendezvousRuntime {
+    fn device_access_key(&self, fingerprint: &str) -> Option<PublicKey> {
+        self.shared
+            .roster
+            .entries()
+            .into_iter()
+            .map(|(key, _)| key)
+            .find(|key| *key != self.shared.keypair.public() && key.fingerprint() == fingerprint)
+    }
+
+    fn device_access_admission(&self, key: PublicKey) -> Option<Arc<PeerAdmission>> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .map(|peer| Arc::clone(&peer.admission))
+    }
+
+    fn device_access_target(&self, key: PublicKey) -> Result<Target, HandlerOutcome> {
+        let fingerprint = key.fingerprint();
+        let store = &self.shared.store;
+        let roster = store
+            .roster_entry(key)
+            .map_err(|_| unavailable())?
+            .filter(|entry| entry.effective_verified())
+            .ok_or_else(not_paired)?;
+        if self.router.transiently_tombstoned(key)
+            || store.rdv_is_tombstoned(key).map_err(|_| unavailable())?
+        {
+            return Err(not_paired());
+        }
+        let class = roster
+            .device_class
+            .filter(|class| layered(Some(*class)))
+            .ok_or_else(|| {
+                error(
+                    "fed_bad_request",
+                    "device access applies only to paired phones and apps",
+                )
+            })?;
+        let admission = self.device_access_admission(key);
+        let authority = admission
+            .as_ref()
+            .map(|admission| admission.authority_snapshot());
+        let (name, profile) = self
+            .shared
+            .sharing
+            .access_profile(key, &self.shared.profile)
+            .unwrap_or_else(|| {
+                let name = admission
+                    .as_ref()
+                    .and_then(|admission| admission.health.as_ref())
+                    .map_or_else(|| fingerprint.clone(), |(_, _, name)| name.clone());
+                (name, None)
+            });
+        let exposure = match &authority {
+            Some(snapshot) if snapshot.exposure_indeterminate => Vec::new(),
+            Some(snapshot) => fed_core::profile::effective_expose(
+                snapshot.org_grant_exposure.as_deref(),
+                &snapshot.static_expose,
+            )
+            .to_vec(),
+            None => self
+                .shared
+                .profile
+                .peer_by_key(&key)
+                .map_or_else(Vec::new, |peer| peer.expose.clone()),
+        };
+        let release_phone =
+            class == DeviceClass::Phone && self.shared.health.release_build_verified(key);
+        let saved = store
+            .device_access_choices(key)
+            .map_err(|_| unavailable())?
+            .ok_or_else(not_paired)?;
+        Ok(Target {
+            fingerprint,
+            name,
+            class,
+            profile,
+            exposure,
+            release_phone,
+            saved,
+        })
+    }
+
+    fn read_device_access(&self, fingerprint: &str) -> Result<Value, HandlerOutcome> {
+        let key = self.device_access_key(fingerprint).ok_or_else(not_paired)?;
+        let target = self.device_access_target(key)?;
+        let universe = target.universe(&self.shared.sharing.access_catalog());
+        Ok(target.access(&universe, target.saved.revision, &target.saved.choices))
+    }
+
+    fn preview_device_access(&self, params: PreviewParams) -> Result<Value, HandlerOutcome> {
+        let key = self
+            .device_access_key(&params.fingerprint)
+            .ok_or_else(not_paired)?;
+        let target = self.device_access_target(key)?;
+        if target.saved.revision != params.revision {
+            return Err(conflict());
+        }
+        let universe = target.universe(&self.shared.sharing.access_catalog());
+        Ok(json!(model::preview(
+            &universe,
+            &target.saved.choices,
+            &params.changes
+        )))
+    }
+
+    fn write_device_access(
+        &self,
+        key: PublicKey,
+        revision: u64,
+        request_id: &str,
+        changes: Option<&[model::Change]>,
+    ) -> Result<Vec<u8>, HandlerOutcome> {
+        let mut target = self.device_access_target(key)?;
+        target.saved.revision = revision;
+        let result = self
+            .shared
+            .sharing
+            .edit_device_access(
+                &self.shared.store,
+                key,
+                &target.saved,
+                request_id,
+                |catalog, previous| {
+                    let universe = target.universe(catalog);
+                    let (edit, access, refused) = if let Some(changes) = changes {
+                        let preview = model::preview(&universe, previous, changes);
+                        let mut next = previous.to_vec();
+                        next.extend_from_slice(&preview.choices);
+                        let changed = !preview.choices.is_empty();
+                        let access = target.access(&universe, revision + u64::from(changed), &next);
+                        let edit = if changed {
+                            DeviceAccessEdit::Append(preview.choices)
+                        } else {
+                            DeviceAccessEdit::Unchanged
+                        };
+                        (edit, access, preview.refused)
+                    } else {
+                        (
+                            DeviceAccessEdit::Reset,
+                            target.access(&universe, revision + 1, &[]),
+                            Vec::new(),
+                        )
+                    };
+                    (edit, bytes(&json!({"access": access, "refused": refused})))
+                },
+            )
+            .map_err(|_| unavailable())?;
+        match result {
+            DeviceAccessWrite::NoPairing => Err(not_paired()),
+            DeviceAccessWrite::Conflict => Err(conflict()),
+            DeviceAccessWrite::Replay(body) | DeviceAccessWrite::Saved { body, .. } => Ok(body),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadParams {
+    fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewParams {
+    fingerprint: String,
+    revision: u64,
+    changes: Vec<model::Change>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveParams {
+    fingerprint: String,
+    revision: u64,
+    request_id: String,
+    changes: Vec<model::Change>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetParams {
+    fingerprint: String,
+    revision: u64,
+    request_id: String,
+}
+
+fn validate_caller(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
+    if matches!(caller, Some(Principal::Direct)) {
+        Ok(())
+    } else {
+        Err(error(
+            "fed_not_authorized",
+            "device access requires a direct caller",
+        ))
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, HandlerOutcome> {
+    serde_json::from_value(value["params"].clone()).map_err(|_| bad_request())
+}
+
+fn bad_request() -> HandlerOutcome {
+    error("fed_bad_request", "invalid device access params")
+}
+fn not_paired() -> HandlerOutcome {
+    error("fed_not_paired", "device is not paired")
+}
+fn unavailable() -> HandlerOutcome {
+    error(
+        "fed_target_unavailable",
+        "could not load or update device access",
+    )
+}
+fn not_ready() -> HandlerOutcome {
+    error("fed_not_ready", "device access is not ready")
+}
+fn conflict() -> HandlerOutcome {
+    error(
+        "fed_conflict",
+        "this device's access changed; read it again",
+    )
+}
+fn bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("JSON values serialize")
+}
+
+pub async fn handle_value(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    match unary(runtime, caller, value).await {
+        Ok(body) => HandlerOutcome::Response(body),
+        Err(error) => error,
+    }
+}
+
+async fn unary(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> Result<Vec<u8>, HandlerOutcome> {
+    validate_caller(caller)?;
+    let runtime = runtime.cloned().ok_or_else(not_ready)?;
+    let (fingerprint, revision, request_id, changes) = match value["method"].as_str() {
+        Some(READ) => {
+            let params: ReadParams = parse(value)?;
+            return read_reply(runtime, params.fingerprint).await;
+        }
+        Some(PREVIEW) => {
+            let params: PreviewParams = parse(value)?;
+            if !params.changes.iter().all(model::Change::valid) {
+                return Err(bad_request());
+            }
+            return run_blocking("device access preview", move || {
+                runtime
+                    .preview_device_access(params)
+                    .map(|reply| bytes(&reply))
+            })
+            .await
+            .map_err(|_| unavailable())?;
+        }
+        Some(SAVE) => {
+            let params: SaveParams = parse(value)?;
+            if !params.changes.iter().all(model::Change::valid) {
+                return Err(bad_request());
+            }
+            (
+                params.fingerprint,
+                params.revision,
+                params.request_id,
+                Some(params.changes),
+            )
+        }
+        Some(RESET) => {
+            let params: ResetParams = parse(value)?;
+            (params.fingerprint, params.revision, params.request_id, None)
+        }
+        _ => return Err(bad_request()),
+    };
+    if request_id.is_empty() || request_id.len() > 128 {
+        return Err(bad_request());
+    }
+    let key = runtime
+        .device_access_key(&fingerprint)
+        .ok_or_else(not_paired)?;
+    runtime
+        .run_peer_publication(key, "device access edit", {
+            let runtime = Arc::clone(&runtime);
+            move || runtime.write_device_access(key, revision, &request_id, changes.as_deref())
+        })
+        .await
+        .map_err(|_| unavailable())?
+}
+
+async fn read_reply(
+    runtime: Arc<RendezvousRuntime>,
+    fingerprint: String,
+) -> Result<Vec<u8>, HandlerOutcome> {
+    run_blocking("device access read", move || {
+        runtime
+            .read_device_access(&fingerprint)
+            .map(|reply| bytes(&reply))
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+pub async fn handle_watch(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    watch(
+        runtime,
+        caller,
+        value,
+        |body| async move { ctx.emit(body).await.is_ok() },
+        crate::devices_watch::until_ended(runtime, ctx),
+    )
+    .await
+}
+
+async fn watch<E, F>(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    mut emit: E,
+    ended: impl std::future::Future<Output = ()>,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> F,
+    F: std::future::Future<Output = bool>,
+{
+    if let Err(refusal) = validate_caller(caller) {
+        return refusal;
+    }
+    let params: ReadParams = match parse(value) {
+        Ok(params) => params,
+        Err(refusal) => return refusal,
+    };
+    let Some(runtime) = runtime else {
+        return not_ready();
+    };
+    let mut changes = runtime.shared.sharing.subscribe_declared_operations();
+    let mut pairing = runtime.management_signals().subscribe_pairing();
+    let unarmed = Notify::new();
+    let mut last = None;
+    tokio::pin!(ended);
+    loop {
+        drop(changes.borrow_and_update());
+        drop(pairing.borrow_and_update());
+        let admission = runtime
+            .device_access_key(&params.fingerprint)
+            .and_then(|key| runtime.device_access_admission(key));
+        let authority = admission
+            .as_ref()
+            .map_or(&unarmed, |admission| &admission.catalog_authority_changed);
+        let changed = authority.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let reply = tokio::select! {
+            () = &mut ended => return HandlerOutcome::Streamed,
+            result = read_reply(Arc::clone(runtime), params.fingerprint.clone()) => result,
+        };
+        match reply {
+            Ok(body) if last.as_ref() != Some(&body) => {
+                last = Some(body.clone());
+                let sent = tokio::select! { () = &mut ended => false, sent = emit(body) => sent };
+                if !sent {
+                    return HandlerOutcome::Streamed;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => return error,
+        }
+        tokio::select! {
+            () = &mut ended => return HandlerOutcome::Streamed,
+            () = changed => {},
+            _ = changes.changed() => {},
+            _ = pairing.changed() => {},
+            () = tokio::time::sleep(crate::management_watch::LOCAL_BACKSTOP) => {},
+        }
+    }
+}

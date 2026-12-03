@@ -1404,14 +1404,16 @@ pub(super) fn delete_peer_projections_conn(
     for table in [
         "fed_exposure",
         "peer_sharing",
-        "declared_operation_off",
         "cpair_peer_evidence",
         "rdv_registry_platform",
         "rdv_registry_approval_keys",
         // A phone's config-approval key goes with the pairing it was
         // registered under.
         "consent_keys",
-    ] {
+    ]
+    .into_iter()
+    .chain(super::device_access::PAIRING_TABLES.iter().copied())
+    {
         if table_exists(conn, table)? {
             conn.execute(
                 &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),

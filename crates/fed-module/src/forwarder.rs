@@ -84,7 +84,11 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::HUB_SET_OPERATION,
     crate::LEAF_BRIDGE_OPEN_OPERATION,
     crate::SHARING_SET_OPERATION,
-    crate::runtime::DECLARED_OPERATION_SET,
+    crate::runtime::device_access::READ,
+    crate::runtime::device_access::WATCH,
+    crate::runtime::device_access::PREVIEW,
+    crate::runtime::device_access::SAVE,
+    crate::runtime::device_access::RESET,
     "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,
     crate::ACCOUNT_READ_OPERATION,
@@ -2352,6 +2356,18 @@ impl<D: LocalDispatch> Forwarder<D> {
                     canonical.name,
                     call.module
                 ),
+            ));
+        }
+        if !consent_key_call
+            && !own_declared_operation_call
+            && !call
+                .authority_snapshot
+                .device_selects(surface_kind, &call.module, &canonical.name)
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                "fed_not_exposed",
+                "operation is off or unavailable for this device",
             ));
         }
 
@@ -5952,6 +5968,7 @@ mod tests {
             exposure_generation: 0,
             unavailable_modules: Default::default(),
             declared_grants: None,
+            device_enabled: None,
         }
     }
 

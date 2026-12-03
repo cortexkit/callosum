@@ -350,6 +350,26 @@ fn export_table_rows(
     Ok(rows)
 }
 
+const LEGACY_OFF_TABLE: TrustTableSpec = TrustTableSpec {
+    name: "declared_operation_off",
+    columns: &["peer_pubkey_hex", "module", "surface", "name"],
+    order_by: "peer_pubkey_hex, module, surface, name",
+};
+
+fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
+    TRUST_TABLES
+        .iter()
+        .copied()
+        .filter(move |spec| {
+            schema >= DEVICE_ACCESS_SCHEMA
+                || !matches!(
+                    spec.name,
+                    "device_access_choices" | "device_access_revisions"
+                )
+        })
+        .chain((schema < DEVICE_ACCESS_SCHEMA).then_some(LEGACY_OFF_TABLE))
+}
+
 /// Export the complete Trust and Peer-memory axes from one read transaction.
 ///
 /// The document records the machine id stored in the exported store's
@@ -375,10 +395,10 @@ pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, S
         .map_err(|error| trust_error(format!("read source incarnation: {error}")))?;
     let machine_id = recorded_machine_id_conn(&transaction)?;
     let mut tables = BTreeMap::new();
-    for spec in TRUST_TABLES {
+    for spec in trust_tables_at(schema_version) {
         tables.insert(
             spec.name.to_string(),
-            export_table_rows(&transaction, *spec, schema_version)?,
+            export_table_rows(&transaction, spec, schema_version)?,
         );
     }
     transaction
@@ -430,7 +450,7 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             )));
         }
     }
-    for spec in TRUST_TABLES {
+    for spec in trust_tables_at(document.schema_version) {
         let Some(rows) = document.tables.get(spec.name) else {
             if spec.name == "peer_sharing" && document.schema_version < 58 {
                 continue;
@@ -499,11 +519,9 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             }
         }
     }
-    if let Some(unknown) = document
-        .tables
-        .keys()
-        .find(|name| !TRUST_TABLES.iter().any(|spec| spec.name == name.as_str()))
-    {
+    if let Some(unknown) = document.tables.keys().find(|name| {
+        !trust_tables_at(document.schema_version).any(|spec| spec.name == name.as_str())
+    }) {
         return Err(trust_error(format!(
             "document contains unsupported table '{unknown}'"
         )));
@@ -540,6 +558,63 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
             )));
         }
     }
+    Ok(())
+}
+
+fn upgrade_legacy_device_access(document: &mut TrustDocument) -> Result<(), StoreError> {
+    let Some(legacy) = document.tables.remove(LEGACY_OFF_TABLE.name) else {
+        return Ok(());
+    };
+    let peers: BTreeSet<_> = document.tables["roster"]
+        .iter()
+        .filter_map(|row| match &row["peer_pubkey_hex"] {
+            TrustSqlValue::Text(peer) => Some(peer),
+            _ => None,
+        })
+        .collect();
+    let mut positions = BTreeMap::<String, i64>::new();
+    let mut choices = Vec::new();
+    for row in legacy {
+        let text = |column: &str| match &row[column] {
+            TrustSqlValue::Text(value) => Ok(value),
+            _ => Err(trust_error(format!(
+                "legacy operation switch has a non-text {column}"
+            ))),
+        };
+        let peer = text("peer_pubkey_hex")?;
+        if !peers.contains(peer) {
+            continue;
+        }
+        let position = positions.entry(peer.clone()).or_default();
+        *position += 1;
+        let choice = serde_json::json!({"change": {
+            "module": text("module")?, "surface": text("surface")?, "name": text("name")?, "enabled": false
+        }}).to_string();
+        choices.push(BTreeMap::from([
+            ("peer_pubkey_hex".into(), TrustSqlValue::Text(peer.clone())),
+            (
+                "pairing_id".into(),
+                TrustSqlValue::Text(format!("{}:0", document.source_incarnation)),
+            ),
+            ("position".into(), TrustSqlValue::Integer(*position)),
+            ("choice".into(), TrustSqlValue::Text(choice)),
+        ]));
+    }
+    let revisions = positions
+        .into_keys()
+        .map(|peer| {
+            BTreeMap::from([
+                ("peer_pubkey_hex".into(), TrustSqlValue::Text(peer)),
+                ("revision".into(), TrustSqlValue::Integer(1)),
+            ])
+        })
+        .collect();
+    document
+        .tables
+        .insert("device_access_choices".into(), choices);
+    document
+        .tables
+        .insert("device_access_revisions".into(), revisions);
     Ok(())
 }
 
@@ -1279,7 +1354,7 @@ fn verify_trust_import(
                 | "rdv_supersession"
                 | "fed_exposure"
                 | "peer_sharing"
-                | "declared_operation_off"
+                | "device_access_choices"
                 | "remote_pair_permissions"
                 | "remote_pair_grants"
                 | "hub_joined"
@@ -1300,6 +1375,23 @@ fn verify_trust_import(
                     }
                 })
                 .count()
+        } else if spec.name == "device_access_revisions" {
+            // Legacy or untouched devices may not yet have a revision row.
+            let peers = ["device_access_revisions", "roster"]
+                .into_iter()
+                .flat_map(|table| {
+                    document
+                        .tables
+                        .get(table)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| match row.get("peer_pubkey_hex") {
+                            Some(TrustSqlValue::Text(peer)) => Some(peer),
+                            _ => None,
+                        })
+                })
+                .collect::<BTreeSet<_>>();
+            peers.len()
         } else {
             document.tables.get(spec.name).map_or(0, Vec::len)
         };
@@ -1522,6 +1614,7 @@ pub(super) fn import_trust_document_with_clock(
     validate_trust_document(&document)?;
     check_trust_document_machine(document.machine_id.as_ref(), local_machine_id)?;
     upgrade_legacy_trust(&mut document);
+    upgrade_legacy_device_access(&mut document)?;
     let prepared = prepared_trust_rows(&document)?;
     fs::create_dir_all(store_directory).map_err(|error| {
         trust_error(format!(
@@ -1566,6 +1659,19 @@ pub(super) fn import_trust_document_with_clock(
         run_trust_import_after_empty_check_hook(store_directory);
         delete_ephemeral_tables(&transaction)?;
         insert_trust_tables(&transaction, &prepared)?;
+        let incarnation = uuid::Uuid::new_v4().to_string();
+        transaction.execute(
+            "UPDATE device_access_choices SET pairing_id = ?1 || ':' || (
+                 SELECT ceremony_counter FROM roster WHERE roster.peer_pubkey_hex = device_access_choices.peer_pubkey_hex
+             )",
+            [&incarnation],
+        )?;
+        transaction.execute("UPDATE device_access_revisions SET revision = revision + 1", [])?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO device_access_revisions (peer_pubkey_hex, revision)
+             SELECT peer_pubkey_hex, 1 FROM roster",
+            [],
+        )?;
 
         // Fold journal entries in order to the per-key last decision.
         let mut last_decisions = BTreeMap::new();
@@ -1607,7 +1713,6 @@ pub(super) fn import_trust_document_with_clock(
         rebuild_rdv_tombstone_summaries_conn(&transaction)?;
         // Imported trust history is not a verified live account snapshot.
         transaction.execute("DELETE FROM rdv_registry_approval_keys", [])?;
-        let incarnation = uuid::Uuid::new_v4().to_string();
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
         // The identity is fresh, including its machine id: the document's id
         // named the exporting machine and is only compared, never copied, and

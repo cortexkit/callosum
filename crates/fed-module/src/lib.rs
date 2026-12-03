@@ -76,6 +76,7 @@ pub mod config_consent;
 pub mod consent_key;
 pub mod consent_statement;
 pub mod cpair_runtime;
+mod device_access;
 pub mod device_approvals;
 pub mod devices_read;
 #[path = "runtime/remote_pair.rs"]

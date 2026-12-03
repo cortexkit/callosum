@@ -215,7 +215,7 @@ impl PeerAdmission {
                 org_grant_exposure: None,
                 static_expose: Arc::from([]),
                 named_shares: Vec::new(),
-                declared_grants: Arc::default(),
+                device_access: None,
                 unavailable_modules: Arc::default(),
                 share_operations: Arc::from([]),
                 share_generation: 0,
@@ -538,12 +538,33 @@ impl PeerAdmission {
         let local = self.local_membership.gate();
         let state = self.lock_state();
         let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
+        let device_class = state
+            .roster_entry
+            .as_ref()
+            .and_then(|entry| entry.device_class);
+        let release_phone = Self::release_phone_locked(&state);
+        let device_enabled = Self::device_enabled_locked(&state, release_phone);
+        let declared_grants = state
+            .device_access
+            .as_ref()
+            .zip(device_enabled.as_ref())
+            .and_then(|(input, enabled)| {
+                let audience = if release_phone {
+                    crate::subc::PhoneAudience::Phone
+                } else if device_class == Some(DeviceClass::App) {
+                    crate::subc::PhoneAudience::App
+                } else {
+                    return None;
+                };
+                Some(Arc::new(declared_operations::project_grants(
+                    &input.catalog.declarations,
+                    audience,
+                    enabled,
+                )))
+            });
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
-            device_class: state
-                .roster_entry
-                .as_ref()
-                .and_then(|entry| entry.device_class),
+            device_class,
             org_grant_exposure,
             static_expose,
             exposure_indeterminate: state.exposure_indeterminate,
@@ -557,9 +578,35 @@ impl PeerAdmission {
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
-            declared_grants: Self::release_phone_locked(&state)
-                .then(|| Arc::clone(&state.declared_grants)),
+            declared_grants,
+            device_enabled,
         }
+    }
+
+    pub(super) fn device_enabled_locked(
+        state: &PeerAdmissionState,
+        release_phone: bool,
+    ) -> Option<Arc<BTreeSet<crate::device_access::Operation>>> {
+        let class = state
+            .roster_entry
+            .as_ref()
+            .and_then(|entry| entry.device_class)
+            .filter(|class| device_access::layered(Some(*class)))?;
+        let Some(input) = state
+            .device_access
+            .as_ref()
+            .filter(|_| !state.exposure_indeterminate)
+        else {
+            return Some(Arc::default());
+        };
+        let profile = fed_core::profile::effective_expose(
+            state.org_grant_exposure.as_deref(),
+            &state.static_expose,
+        );
+        let universe = input.catalog.universe(class, release_phone, profile);
+        Some(Arc::new(
+            crate::device_access::evaluate(&universe, &input.choices).enabled,
+        ))
     }
 
     fn release_phone_locked(state: &PeerAdmissionState) -> bool {
@@ -1790,31 +1837,29 @@ impl PeerAdmission {
                 .and_then(|entry| entry.device_class);
             declared_operations::class_admits_read(class)
         } else {
-            match surface {
-                CallSurfaceKind::Tool => peer.exposes_tool(
-                    module,
-                    name,
-                    true,
-                    &static_expose,
-                    org_grant_exposure.as_deref(),
-                ),
-                CallSurfaceKind::Management => peer.exposes_operation(
-                    module,
-                    name,
-                    true,
-                    &static_expose,
-                    org_grant_exposure.as_deref(),
-                ),
-            }
+            snapshot.device_selects(surface, module, name)
+                && match surface {
+                    CallSurfaceKind::Tool => peer.exposes_tool(
+                        module,
+                        name,
+                        true,
+                        &static_expose,
+                        org_grant_exposure.as_deref(),
+                    ),
+                    CallSurfaceKind::Management => peer.exposes_operation(
+                        module,
+                        name,
+                        true,
+                        &static_expose,
+                        org_grant_exposure.as_deref(),
+                    ),
+                }
         };
         let declaration_only = snapshot
             .declaration_only_fence(peer, module, surface, name)
             .is_some()
-            && Self::release_phone_locked(&state)
-            && state
-                .declared_grants
-                .get(module)
-                .is_some_and(|grant| grant.permits(surface, name));
+            && (snapshot.device_class == Some(DeviceClass::App)
+                || Self::release_phone_locked(&state));
         if !exposed && !declaration_only {
             return Err("fed_admission_fenced");
         }
@@ -2739,6 +2784,7 @@ impl PeerAdmission {
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
             declared_grants: None,
+            device_enabled: None,
         };
         Self::session_admission_open_locked(&state, &local, &snapshot).then(|| {
             InboundAdmissionPermit {

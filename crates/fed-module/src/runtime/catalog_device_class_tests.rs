@@ -212,6 +212,10 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
         .session_release_build(session.admission_generation);
     let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
     roster.device_class = Some(DeviceClass::Phone);
+    harness
+        .store
+        .roster_commit(harness.peer_public, roster.clone())
+        .unwrap();
     assert!(harness.admission.publish_roster_entry(roster));
     session
         .shared
@@ -245,6 +249,7 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     Arc::make_mut(&mut local.phone_declarations).insert(
         "quota".into(),
         ModulePhoneDeclaration {
+            management_descriptions: Default::default(),
             operations: std::collections::BTreeMap::from([
                 (
                     (PhoneOperationSurface::Tool, "read".into()),

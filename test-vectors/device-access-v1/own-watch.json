@@ -1,0 +1,315 @@
+{
+  "cases": [
+    {
+      "reply": {
+        "type": "open"
+      },
+      "request": {
+        "op": "callosum.own_declared_operations_watch",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "modules": [
+          {
+            "display_name": "Notes",
+            "groups": [
+              {
+                "description": "Make changes to notes on this computer.",
+                "id": "writing",
+                "operations": [
+                  {
+                    "kind": "change",
+                    "name": "write",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "search",
+                        "surface": "tool"
+                      }
+                    ],
+                    "source": "both",
+                    "state": "on",
+                    "surface": "tool"
+                  }
+                ],
+                "state": "on",
+                "title": "Write notes"
+              }
+            ],
+            "module": "remote",
+            "operations": [
+              {
+                "description": "Search the notes on this computer.",
+                "kind": "read",
+                "name": "search",
+                "requires": [],
+                "source": "declared",
+                "state": "on",
+                "surface": "tool",
+                "title": "Search notes"
+              }
+            ],
+            "state": "on",
+            "view_only": false
+          }
+        ]
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    },
+    {
+      "body": {
+        "modules": [
+          {
+            "display_name": "Notes",
+            "groups": [
+              {
+                "description": "Make changes to notes on this computer.",
+                "id": "writing",
+                "operations": [
+                  {
+                    "kind": "change",
+                    "name": "write",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "search",
+                        "surface": "tool"
+                      }
+                    ],
+                    "source": "both",
+                    "state": "on",
+                    "surface": "tool"
+                  }
+                ],
+                "state": "on",
+                "title": "Write notes"
+              }
+            ],
+            "module": "remote",
+            "operations": [
+              {
+                "description": "Search the notes on this computer.",
+                "kind": "read",
+                "name": "search",
+                "requires": [],
+                "source": "declared",
+                "state": "on",
+                "surface": "tool",
+                "title": "Search notes"
+              }
+            ],
+            "state": "on",
+            "view_only": false
+          }
+        ]
+      },
+      "kind": "response",
+      "request": {
+        "method": "callosum.own_declared_operations_read",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "modules": [
+          {
+            "display_name": "Notes",
+            "groups": [
+              {
+                "description": "Make changes to notes on this computer.",
+                "id": "writing",
+                "operations": [
+                  {
+                    "kind": "change",
+                    "name": "write",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "search",
+                        "surface": "tool"
+                      }
+                    ],
+                    "source": "both",
+                    "state": "off",
+                    "surface": "tool"
+                  }
+                ],
+                "state": "off",
+                "title": "Write notes"
+              }
+            ],
+            "module": "remote",
+            "operations": [
+              {
+                "description": "Search the notes on this computer.",
+                "kind": "read",
+                "name": "search",
+                "requires": [],
+                "source": "declared",
+                "state": "off",
+                "surface": "tool",
+                "title": "Search notes"
+              }
+            ],
+            "state": "off",
+            "view_only": false
+          }
+        ]
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    },
+    {
+      "body": {
+        "modules": [
+          {
+            "display_name": "Notes",
+            "groups": [
+              {
+                "description": "Make changes to notes on this computer.",
+                "id": "writing",
+                "operations": [
+                  {
+                    "kind": "change",
+                    "name": "write",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "search",
+                        "surface": "tool"
+                      }
+                    ],
+                    "source": "both",
+                    "state": "off",
+                    "surface": "tool"
+                  }
+                ],
+                "state": "off",
+                "title": "Write notes"
+              }
+            ],
+            "module": "remote",
+            "operations": [
+              {
+                "description": "Search the notes on this computer.",
+                "kind": "read",
+                "name": "search",
+                "requires": [],
+                "source": "declared",
+                "state": "off",
+                "surface": "tool",
+                "title": "Search notes"
+              }
+            ],
+            "state": "off",
+            "view_only": false
+          }
+        ]
+      },
+      "kind": "response",
+      "request": {
+        "method": "callosum.own_declared_operations_read",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "modules": [
+          {
+            "display_name": "Notes",
+            "groups": [
+              {
+                "description": "Make changes to notes on this computer.",
+                "id": "writing",
+                "operations": [
+                  {
+                    "kind": "change",
+                    "name": "write",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "search",
+                        "surface": "tool"
+                      }
+                    ],
+                    "source": "both",
+                    "state": "off",
+                    "surface": "tool"
+                  }
+                ],
+                "state": "off",
+                "title": "Write notes"
+              }
+            ],
+            "module": "remote",
+            "operations": [
+              {
+                "description": "Search the notes on this computer.",
+                "kind": "read",
+                "name": "search",
+                "requires": [],
+                "source": "declared",
+                "state": "on",
+                "surface": "tool",
+                "title": "Search notes"
+              }
+            ],
+            "state": "mixed",
+            "view_only": true
+          }
+        ]
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    },
+    {
+      "body": {
+        "modules": [
+          {
+            "display_name": "Notes",
+            "groups": [
+              {
+                "description": "Make changes to notes on this computer.",
+                "id": "writing",
+                "operations": [
+                  {
+                    "kind": "change",
+                    "name": "write",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "search",
+                        "surface": "tool"
+                      }
+                    ],
+                    "source": "both",
+                    "state": "on",
+                    "surface": "tool"
+                  }
+                ],
+                "state": "on",
+                "title": "Write notes"
+              }
+            ],
+            "module": "remote",
+            "operations": [
+              {
+                "description": "Search the notes on this computer.",
+                "kind": "read",
+                "name": "search",
+                "requires": [],
+                "source": "declared",
+                "state": "on",
+                "surface": "tool",
+                "title": "Search notes"
+              }
+            ],
+            "state": "on",
+            "view_only": false
+          }
+        ]
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    }
+  ]
+}

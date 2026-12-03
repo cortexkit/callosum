@@ -1552,28 +1552,30 @@ window records release-build proof
 for an already paired phone without granting a new pairing; it keeps the pairing
 identity and its switches.
 
-### Declared operations for release-proven phones
+### Device access for paired phones and apps
 
 A local module may declare its own app-facing operations in its SUBC manifest:
 
 ```json
 {"provider_declarations":{"callosum":{"version":1,"phone_operations":[
-  {"surface":"tool","name":"search","audience":["phone"],"title":"Search notes","description":"Search notes on this computer.","required":false}
+  {"surface":"tool","name":"search","audience":["phone","app"]}
 ]}}}
 ```
 
 Only version 1 is understood. `surface` is `management` or `tool`, and `name`
 must name a live operation on that surface of the declaring module. `phone`
-applies only to a currently paired phone session that proved a release build.
-`simulator`, `app`, and unknown audiences do not grant any access. Consumed
-services and never-federate management operations cannot be declared. Callosum
+applies only to a currently paired phone session that proved a release build;
+`app` applies to paired apps. `simulator` and unknown audiences do not grant
+any access. Services Callosum consumes, such as the vault, cannot use these
+declarations to offer operations. Management operations on the never-federate
+list cannot be declared either. Callosum
 uses the daemon's effective declaration set, not the module's requested set or
 its `first_party` marker. The daemon uses requested declarations for a verified
 spawn that declares it does not host third-party code; otherwise it uses the
 approved set. Duplicate entries combine their audiences.
 
-The declaration adds to the phone's configured expose profile; it cannot remove
-profile access. A declaration-only request must reach the same spawn,
+The device's profile and eligible declarations are the ceiling for access.
+Saved switches can narrow either source. A declaration-only request must reach the same spawn,
 incarnation and effective declaration digest that granted it. A mismatch fails
 as retryable, never sent, and triggers a catalog reread. A route served by a
 child process that a module starts under its own id prefix carries no such
@@ -1585,38 +1587,65 @@ keeps its binary flag exactly as on a profile-granted call. A declaration-only
 mutation is ledgered like any other: if the route fails after the request was
 sent, its outcome is unknown, never "not sent".
 
-Each release-proven phone row in `devices_read` and `devices_watch` includes
-`declared_operations`, ordered by `(module, surface, name)`. Other devices omit
-it. Each row has `module`, `module_name` (the catalog display name, otherwise the
-module id), `surface`, `name`, `required`, `also_granted` and `enabled`. Optional
-`title` is a short verb phrase of up to 60 characters; optional `description` is
-one sentence of up to 120 characters. Unsafe or overlong text is omitted, not
-truncated or replaced with the catalog's agent-facing descriptions. `required`
-defaults to `false`; a required row cannot be switched off. If the operation
-was turned off while optional and later becomes required, the row shows
-`required: true, enabled: false`. The existing off switch still wins unless
-the operator explicitly re-enables it. `also_granted` means the live expose
-profile already grants the same operation. In that case an
-`enabled: false` row withdraws only the declaration, not the actual access.
-Changes to the profile update `also_granted` on the next inventory snapshot.
+#### Managing device access on the computer
 
-Only the computer (through the desktop app or `ck`), never the device the
-switch limits, can change a declared-operation switch. The direct caller may
-change an optional operation's switch without a prompt:
+Only clients connected directly to the local daemon, such as the desktop app
+and `ck`, can use these operations. The daemon identifies the caller from the
+connection, not the request body. These operations never federate. Computers
+continue to use named sharing switches.
 
-```json
-{"method":"callosum.declared_operation_set","params":{"fingerprint":"<peer fingerprint>","module":"notes","surface":"tool","name":"search","enabled":false}}
-```
+- `callosum.device_access_read {fingerprint}` returns `{fingerprint, name,
+  class, profile, customized, revision, modules}`.
+- `callosum.device_access_watch {fingerprint}` sends the read body as its first
+  notice, then a full body whenever it changes.
+- `callosum.device_access_preview {fingerprint, revision, changes}` returns
+  `{also_on, also_off, refused}` without writing anything.
+- `callosum.device_access_save {fingerprint, revision, request_id, changes}`
+  returns `{access: <read body>, refused}`.
+- `callosum.device_access_reset {fingerprint, revision, request_id}` returns
+  `{access: <read body>, refused: []}`.
 
-The successful reply is `{}`. A non-direct caller gets `fed_not_authorized`.
-An unknown pairing gets `fed_not_paired`. Invalid params, an unavailable
-operation or a request to disable a required operation get `fed_bad_request`
-and do not change the store. Off switches are per pairing: unpair and re-pair
-clear them, and trust export and restore preserve them so that an operation
-stays off after recovery.
+Modules have `{module, display_name, state, view_only, groups, operations}`.
+A group has `{id, title, description?, state, operations}`. Ungrouped
+operations sit directly under the module. Each operation has `{surface, name,
+title?, description?, kind, source, state, reason?, requires}`. `kind` is `read`
+or `change`; `source` is `profile`, `declared` or `both`. An unavailable row has
+one of these reasons: `requires_unavailable`, `release_build_required`, or
+`module_not_running`. A module that is not running has null operation title,
+description and kind. Stale entries for missing operations in running modules
+are omitted. Module and group state is `on`, `off` or `mixed`, ignoring
+unavailable operations.
 
-See [`declared-operations-v1`](../test-vectors/declared-operations-v1) for
-generated inventory members and switch replies.
+Each change specifies `{module}`, `{module, group}`, `{module, view_only: true}`
+or `{module, surface, name}`, plus `enabled`. Off withdraws profile grants as
+well as declared grants, including for profile operations allowed on share
+connections. Enabling an operation also enables its requirements;
+disabling an operation disables its dependents. Operations in a dependency
+cycle move together. An operation that requires something outside the device's
+universe or unavailable cannot be enabled. A new requirement that is off does
+not turn on automatically; its dependent turns off. View-only disables changes
+in the module, not reads; turning view-only off enables changes under the same
+dependency rules. `view_only` is true in a read body when at least one read is
+on and every available change is off.
+
+`requires`, `also_on`, `also_off` and `refused[].target` reference operations as
+`{module, surface, name}`. An unresolved requirement has `surface: null`.
+`refused` entries also have a `reason`. Save applies accepted changes and
+returns the refused ones; an entirely refused save does not advance revision.
+Save and reset do not prompt. After a successful write, reusing a request ID
+returns the first response unchanged, even if the request revision is now
+stale. Replay records are kept for 24 hours, at most 64 per device. A stale
+revision on preview or a non-replayed write returns `fed_conflict` with the
+message `this device's access changed; read it again`. Use a watched revision
+or read again; the error has no revision field.
+
+Catalog, profile, pairing and choice changes wake the watch; intermediate
+updates can coalesce. Unpair and re-pair clear choices and replay, but an old
+revision cannot be used for a new pairing. Restoring paired device records
+from a trust export preserves choices, advances the revision, and does not
+restore request IDs. Non-direct callers
+get `fed_not_authorized`; missing pairs get `fed_not_paired` and invalid
+params get `fed_bad_request`.
 
 #### A phone's declared-operation switches on a paired computer
 
@@ -1625,8 +1654,8 @@ entry. The target is the calling device from the authenticated peer session,
 never a fingerprint supplied by the caller.
 
 - `callosum.own_declared_operations_read {}` is a query returning
-  `{"operations":[...]}`. Rows have exactly the shape and order of that
-  device's `declared_operations` in `devices_read`.
+  `{"modules":[...]}`. The module rows have the same shape as
+  `device_access_read`; the phone does not receive the desktop read's envelope.
 - `callosum.own_declared_operations_watch {}` is a query with watch delivery.
   Send `subscribe` with empty object params, not `call`. The first notice is
   the read body; subsequent notices send the full body only when it changes.
@@ -1634,15 +1663,15 @@ never a fingerprint supplied by the caller.
   intermediate changes may coalesce.
 
 Only a phone whose current session has a verified release-build proof gets
-rows. Unproven phones and simulators can read and watch `{"operations":[]}`.
+rows. Unproven phones and simulators can read and watch `{"modules":[]}`.
 Computers and apps cannot use either operation. The federated catalog
 advertises them only to release-proven phones, and lists the watch only on a
 session that negotiated subscriptions. A caller outside the operation's
 policy gets `fed_not_exposed`. For an admitted caller, a `fingerprint` or
 other extra param gets `fed_bad_request`.
 
-See [`declared-operations-v3`](../test-vectors/declared-operations-v3) for
-generated phone replies, watch notices and refusals.
+See [`device-access-v1`](../test-vectors/device-access-v1) for generated
+desktop and phone replies, watch notices and refusals.
 
 ### Watching the inventory: `callosum.devices_watch`
 
@@ -2206,7 +2235,11 @@ it.
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
-| `callosum.declared_operation_set` | Direct caller, no prompt | Never federated |
+| `callosum.device_access_read` | Direct caller | Never federated |
+| `callosum.device_access_watch` | Direct caller | Never federated |
+| `callosum.device_access_preview` | Direct caller | Never federated |
+| `callosum.device_access_save` | Direct caller, no prompt | Never federated |
+| `callosum.device_access_reset` | Direct caller, no prompt | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |

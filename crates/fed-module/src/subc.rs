@@ -200,7 +200,6 @@ pub struct PhoneOperation {
     pub audiences: BTreeSet<PhoneAudience>,
     pub title: Option<String>,
     pub description: Option<String>,
-    pub required: bool,
 }
 
 pub type PhoneOperations = BTreeMap<(PhoneOperationSurface, String), PhoneOperation>;
@@ -209,6 +208,7 @@ pub type PhoneOperations = BTreeMap<(PhoneOperationSurface, String), PhoneOperat
 pub struct ModulePhoneDeclaration {
     pub operations: PhoneOperations,
     pub module_name: String,
+    pub(crate) management_descriptions: BTreeMap<String, String>,
     pub incarnation: Option<String>,
     pub spawn: Option<u64>,
     pub effective_digest: Option<String>,
@@ -222,6 +222,21 @@ impl ModulePhoneDeclaration {
                 .display_name
                 .clone()
                 .unwrap_or_else(|| entry.module_id.clone()),
+            management_descriptions: entry
+                .roles
+                .iter()
+                .filter_map(|role| match role {
+                    ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|operation| {
+                    operation
+                        .description
+                        .as_ref()
+                        .map(|description| (operation.name.clone(), description.clone()))
+                })
+                .collect(),
             incarnation: entry.incarnation.clone(),
             spawn: entry.spawn,
             effective_digest: entry.effective_declarations_digest.clone(),
@@ -339,10 +354,6 @@ fn parse_phone_operations(
                     .description
                     .take()
                     .or_else(|| display("description", 120));
-                parsed.required |= operation
-                    .get("required")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true);
             }
             parsed.audiences.extend(audiences);
         }

@@ -65,6 +65,10 @@ pub(crate) use remote_pair::{
 mod sharing;
 pub(crate) use sharing::{SharingApprovals, SharingWrite};
 
+#[path = "store/device_access.rs"]
+mod device_access;
+pub(crate) use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite};
+
 #[path = "store/hub.rs"]
 mod hub;
 
@@ -102,6 +106,7 @@ const DEVICE_CLASS_COMPUTER_SCHEMA: u32 = 49;
 const SHARE_SESSIONS_SCHEMA: u32 = 50;
 const HUB_JOINED_SCHEMA: u32 = 76;
 const DECLARED_OPERATION_OFF_SCHEMA: u32 = 79;
+const DEVICE_ACCESS_SCHEMA: u32 = 81;
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
@@ -358,11 +363,14 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         order_by: "peer_fp, incarnation",
     },
     TrustTableSpec {
-        // An off switch only narrows authority. Restoring it avoids quietly
-        // re-enabling an operation the person turned off in this pairing.
-        name: "declared_operation_off",
-        columns: &["peer_pubkey_hex", "module", "surface", "name"],
-        order_by: "peer_pubkey_hex, module, surface, name",
+        name: "device_access_choices",
+        columns: &["peer_pubkey_hex", "pairing_id", "position", "choice"],
+        order_by: "peer_pubkey_hex, pairing_id, position",
+    },
+    TrustTableSpec {
+        name: "device_access_revisions",
+        columns: &["peer_pubkey_hex", "revision"],
+        order_by: "peer_pubkey_hex",
     },
     TrustTableSpec {
         name: "remote_pair_permissions",
@@ -431,6 +439,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // A phone's config-approval key belongs to one pairing on this store.
     // An import replaces the pairings, so phones register their keys again.
     "consent_keys",
+    "device_access_replays",
 ];
 const AUTHORITY_TABLES: &[&str] = &[
     "account_standing",
@@ -2182,6 +2191,7 @@ source_files!(
         "store/store_device_class_tests.rs",
         "store/store_app_attest_tests.rs",
         "store/store_consent_key_tests.rs",
+        "store/device_access.rs",
         "store/store_import_gate_tests.rs",
         "store/store_ledger_read_tests.rs",
         "store/store_registry_cleanup_tests.rs",

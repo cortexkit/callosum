@@ -1725,6 +1725,20 @@ impl PeerSession {
             .collect();
         let declared = authority.declaration_entries(local);
         let mut org_grant = authority.org_grant_exposure.as_deref().map(<[_]>::to_vec);
+        if let Some(enabled) = &authority.device_enabled {
+            static_expose = device_access::filtered_profile(&static_expose, enabled);
+            if let Some(org_grant) = &mut org_grant {
+                *org_grant = device_access::filtered_profile(org_grant, enabled);
+                // Pending pairing approval can hold back vault access even
+                // when the operator's saved choices allow it.
+                if catalog_key.2 {
+                    org_grant.retain(|entry| {
+                        !matches!(entry, ExposeEntry::Operation { operation, .. }
+                        if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()))
+                    });
+                }
+            }
+        }
         if let Some(org_grant) = &mut org_grant {
             org_grant.extend(declared);
         } else {

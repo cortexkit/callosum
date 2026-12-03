@@ -633,6 +633,7 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
     Arc::make_mut(&mut catalog.phone_declarations).insert(
         "quota".into(),
         ModulePhoneDeclaration {
+            management_descriptions: Default::default(),
             operations: std::collections::BTreeMap::from([(
                 (PhoneOperationSurface::Management, "usage.set".into()),
                 PhoneOperation {

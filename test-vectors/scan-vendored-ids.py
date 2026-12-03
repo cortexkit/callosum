@@ -1431,6 +1431,11 @@ SCOPED_SCENARIO_IDS = {
     },
     "test-vectors/declared-operations-v3/release-phone.json": {"remote"},
     "test-vectors/declared-operations-v3/watch.json": {"remote"},
+    # The access fixtures use a notes module and an unresolved dependency, not fleet ids.
+    "test-vectors/device-access-v1/operations.json": {"remote", "missing"},
+    "test-vectors/device-access-v1/watch.json": {"remote", "missing"},
+    "test-vectors/device-access-v1/own-release-phone.json": {"remote"},
+    "test-vectors/device-access-v1/own-watch.json": {"remote"},
 }
 
 

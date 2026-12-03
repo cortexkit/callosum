@@ -5,7 +5,7 @@ use subc_client_rs::HandlerOutcome;
 
 const READ: &str = "callosum.own_declared_operations_read";
 const WATCH: &str = "callosum.own_declared_operations_watch";
-const SET: &str = "callosum.own_declared_operation_set";
+const SAVE: &str = "callosum.device_access_save";
 
 struct SwitchPeer {
     harness: Harness,
@@ -65,6 +65,10 @@ impl SwitchPeer {
             harness.peer_session_with_catalog_and_exposure(None, None, &expose, catalog);
         let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
         runtime.publish_roster_entry_startup(harness.peer_public, entry);
+        let release_proof = harness
+            .admission
+            .session_release_build(session.admission_generation);
+        release_proof.store(release, Ordering::Release);
         session.release_build.store(release, Ordering::Release);
         session
             .shared
@@ -74,13 +78,19 @@ impl SwitchPeer {
             1,
             vec![sender_local_module(
                 "remote".into(),
-                vec!["search".into(), "write".into()],
+                vec![
+                    "search".into(),
+                    "write".into(),
+                    "outside".into(),
+                    "app_status".into(),
+                ],
                 vec![],
             )],
         );
         catalog.phone_declarations = Arc::new(BTreeMap::from([(
             "remote".into(),
             ModulePhoneDeclaration {
+                management_descriptions: Default::default(),
                 module_name: "Notes".into(),
                 incarnation: Some("daemon".into()),
                 spawn: Some(7),
@@ -92,14 +102,19 @@ impl SwitchPeer {
                             audiences: BTreeSet::from([PhoneAudience::Phone]),
                             title: Some("Search notes".into()),
                             description: Some("Search the notes on this computer.".into()),
-                            required: false,
                         },
                     ),
                     (
                         (PhoneOperationSurface::Tool, "write".into()),
                         PhoneOperation {
                             audiences: BTreeSet::from([PhoneAudience::Phone]),
-                            required: true,
+                            ..PhoneOperation::default()
+                        },
+                    ),
+                    (
+                        (PhoneOperationSurface::Tool, "app_status".into()),
+                        PhoneOperation {
+                            audiences: BTreeSet::from([PhoneAudience::App]),
                             ..PhoneOperation::default()
                         },
                     ),
@@ -109,6 +124,54 @@ impl SwitchPeer {
         super::super::catalog::publish_catalog_if_changed(&session.shared, catalog)
             .await
             .unwrap();
+        let local = session
+            .shared
+            .catalog_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mut facts = device_access::catalog_facts(&local);
+        let notes = facts.get_mut("remote").unwrap();
+        notes
+            .operations
+            .get_mut(&(crate::device_access::Surface::Tool, "search".into()))
+            .unwrap()
+            .title = Some("Search notes".into());
+        notes.groups.insert(
+            "writing".into(),
+            crate::device_access::GroupFacts {
+                title: "Write notes".into(),
+                description: Some("Make changes to notes on this computer.".into()),
+            },
+        );
+        let writing = notes
+            .operations
+            .get_mut(&(crate::device_access::Surface::Tool, "write".into()))
+            .unwrap();
+        writing.group = Some("writing".into());
+        writing.kind = Some(crate::device_access::Kind::Change);
+        if release {
+            writing.requires.push(crate::device_access::Requirement {
+                module: "remote".into(),
+                surface: Some(crate::device_access::Surface::Tool),
+                name: "search".into(),
+            });
+        }
+        session
+            .shared
+            .sharing
+            .install_access_catalog_with_facts(&local, facts);
+        session
+            .shared
+            .sharing
+            .register(&harness.store, harness.peer_public, &harness.admission)
+            .unwrap();
+        // Keep the session's admission proof live for the lifetime of the test.
+        let mut session = session;
+        session.release_build = release_proof;
         let session_task = harness.spawn_production_session(session, events);
         Self {
             harness,
@@ -146,7 +209,7 @@ impl SwitchPeer {
         self.seq += 1;
         let request = json!({"method":method, "params":params});
         self.send(json!({"type":"call", "effect":{"incarnation": INC_B, "seq": self.seq},
-            "module":"callosum", "surface":"management", "mutating":method == SET, "deadline_ms":30_000}), &request).await;
+             "module":"callosum", "surface":"management", "mutating":method == SAVE, "deadline_ms":30_000}), &request).await;
         loop {
             let frame = self.next().await;
             let FedHeader::CallFrame { effect, kind, .. } = frame.header else {
@@ -200,38 +263,40 @@ impl SwitchPeer {
     }
 
     async fn inventory(&self) -> Value {
-        let result = crate::devices_read::handle_value(
+        let result = device_access::handle_value(
             Some(&self.runtime),
             Some(&subc_protocol::Principal::Direct),
-            &json!({"method":"callosum.devices_read", "params":{}}),
-            None,
-            Some(vec![]),
+            &json!({"method":device_access::READ, "params":{"fingerprint":self.harness.peer_public.fingerprint()}}),
         )
         .await;
         let HandlerOutcome::Response(bytes) = result else {
             panic!("inventory failed: {result:?}")
         };
-        serde_json::from_slice::<Value>(&bytes).unwrap()["devices"][0]["declared_operations"]
-            .clone()
+        serde_json::from_slice::<Value>(&bytes).unwrap()["modules"].clone()
     }
 
-    fn off(&self) -> BTreeSet<(String, String, String)> {
+    fn choices(&self) -> crate::store::DeviceAccessChoices {
         self.harness
             .store
-            .declared_operations_off(self.harness.peer_public)
+            .device_access_choices(self.harness.peer_public)
+            .unwrap()
             .unwrap()
     }
 
     async fn local_set(&self, enabled: bool) {
-        let mut params = switch(enabled);
-        params["fingerprint"] = json!(PublicKey::fingerprint(&self.harness.peer_public));
-        let result = handle_declared_operation_set(
-            Some(Arc::clone(&self.runtime)),
+        self.set_tool("search", enabled).await;
+    }
+
+    async fn set_tool(&self, name: &str, enabled: bool) {
+        let revision = self.choices().revision;
+        let result = device_access::handle_value(
+            Some(&self.runtime),
             Some(&subc_protocol::Principal::Direct),
-            &json!({"params":params}),
+            &json!({"method":SAVE, "params":{"fingerprint":self.harness.peer_public.fingerprint(),
+                "revision":revision,"request_id":format!("request-{revision}"),"changes":[{"module":"remote", "surface":"tool", "name":name, "enabled":enabled}]}}),
         )
         .await;
-        assert!(matches!(result, HandlerOutcome::Response(body) if body == b"{}"));
+        assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
     }
 
     async fn close(self) -> Vec<Value> {
@@ -251,9 +316,9 @@ impl SwitchPeer {
 
     async fn finish(self, file: &str) {
         let cases = self.close().await;
-        let path = format!("../../test-vectors/declared-operations-v3/{file}.json");
+        let path = format!("../../test-vectors/device-access-v1/own-{file}.json");
         let bytes = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
-        if std::env::var_os("WRITE_OWN_DECLARED_OPERATIONS_VECTORS").is_some() {
+        if std::env::var_os("WRITE_DEVICE_ACCESS_VECTORS").is_some() {
             std::fs::write(path, bytes).unwrap();
         } else {
             assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
@@ -261,27 +326,175 @@ impl SwitchPeer {
     }
 }
 
-fn switch(enabled: bool) -> Value {
-    json!({"module":"remote", "surface":"tool", "name":"search", "enabled":enabled})
-}
-
 #[tokio::test]
 async fn own_declared_operations_release_phone_cannot_reenable_local_switch() {
     let mut p = SwitchPeer::new(DeviceClass::Phone, true).await;
     p.local_set(false).await;
-    let off = p.off();
-    assert_eq!(
-        off,
-        BTreeSet::from([("remote".into(), "tool".into(), "search".into())])
-    );
+    let off = p.choices();
+    assert_eq!(off.choices.len(), 1);
 
-    let (kind, body) = p.call(SET, switch(true)).await;
+    let (kind, body) = p.call(SAVE, json!({"fingerprint":p.harness.peer_public.fingerprint(),"revision":off.revision,
+        "request_id":"peer-save","changes":[{"module":"remote", "surface":"tool", "name":"search", "enabled":true}]})).await;
     assert_eq!(kind, "error", "{body}");
     assert_eq!(
         (kind, body),
         p.call("callosum.unknown_operation", json!({})).await
     );
-    assert_eq!(p.off(), off);
+    assert_eq!(p.choices().choices, off.choices);
+    p.close().await;
+}
+
+#[tokio::test]
+async fn device_access_switch_withdraws_phone_profile_grant_before_dispatch() {
+    let mut p = SwitchPeer::new(DeviceClass::Phone, false).await;
+    let peer = p
+        .runtime
+        .shared
+        .profile
+        .peer_by_key(&p.harness.peer_public)
+        .unwrap();
+    let before = p.harness.admission.authority_snapshot();
+    assert!(p
+        .harness
+        .admission
+        .final_start(peer, CallSurfaceKind::Tool, "remote", "write", &before)
+        .is_some());
+    p.set_tool("write", false).await;
+    let after = p.harness.admission.authority_snapshot();
+    assert!(
+        peer.exposes_tool("remote", "write", true, &after.static_expose, None),
+        "the profile didn't remove its grant"
+    );
+    assert!(p
+        .harness
+        .admission
+        .final_start(peer, CallSurfaceKind::Tool, "remote", "write", &after)
+        .is_none());
+    p.send(json!({"type":"call", "effect":{"incarnation":INC_B,"seq":1}, "module":"remote", "surface":"tool", "mutating":false,"deadline_ms":30_000}),
+        &serde_json::from_slice(&call_body("write")).unwrap()).await;
+    let frame = p.next().await;
+    assert!(
+        matches!(
+            frame.header,
+            FedHeader::CallFrame {
+                kind: fed_core::frame::CallFrameKind::Error,
+                ..
+            }
+        ),
+        "{:?}",
+        frame.header
+    );
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], "fed_not_exposed", "{body}");
+    p.close().await;
+}
+
+#[tokio::test]
+async fn device_access_switch_cannot_grant_a_live_operation_outside_the_universe() {
+    let p = SwitchPeer::new(DeviceClass::Phone, true).await;
+    let revision = p.choices().revision;
+    p.set_tool("outside", true).await;
+    assert_eq!(p.choices().revision, revision);
+    let scope = p.harness.admission.authority_snapshot();
+    let peer = p
+        .runtime
+        .shared
+        .profile
+        .peer_by_key(&p.harness.peer_public)
+        .unwrap();
+    assert!(p
+        .harness
+        .admission
+        .final_start(peer, CallSurfaceKind::Tool, "remote", "outside", &scope)
+        .is_none());
+    assert!(p
+        .harness
+        .admission
+        .final_start(peer, CallSurfaceKind::Tool, "remote", "write", &scope)
+        .is_some());
+    p.close().await;
+}
+
+#[tokio::test]
+async fn device_access_app_choices_also_withdraw_profile_and_declared_access() {
+    let p = SwitchPeer::new(DeviceClass::App, false).await;
+    let peer = p
+        .runtime
+        .shared
+        .profile
+        .peer_by_key(&p.harness.peer_public)
+        .unwrap();
+    for name in ["write", "app_status"] {
+        let before = p.harness.admission.authority_snapshot();
+        assert!(p
+            .harness
+            .admission
+            .final_start(peer, CallSurfaceKind::Tool, "remote", name, &before)
+            .is_some());
+        p.set_tool(name, false).await;
+        let after = p.harness.admission.authority_snapshot();
+        assert!(p
+            .harness
+            .admission
+            .final_start(peer, CallSurfaceKind::Tool, "remote", name, &after)
+            .is_none());
+    }
+    p.close().await;
+}
+
+#[tokio::test]
+async fn device_access_switch_also_withdraws_profile_share_connection_access() {
+    let p = SwitchPeer::new(DeviceClass::App, false).await;
+    let entry = ExposeEntry::Operation {
+        module: "remote".into(),
+        operation: "usage.get".into(),
+    };
+    {
+        let mut state = p.harness.admission.lock_state();
+        state.static_expose = vec![entry.clone()].into();
+        state.share_operations = vec![entry.clone()].into();
+    }
+    {
+        let peers = p.runtime.peers.lock().unwrap();
+        peers[&p.harness.peer_public]
+            .admission
+            .lock_state()
+            .static_expose = vec![entry].into();
+    }
+    let local = sender_local_catalog(
+        2,
+        vec![sender_local_module(
+            "remote".into(),
+            vec![],
+            vec!["usage.get".into()],
+        )],
+    );
+    p.runtime.shared.sharing.install_access_catalog(&local);
+    let peer = p
+        .runtime
+        .shared
+        .profile
+        .peer_by_key(&p.harness.peer_public)
+        .unwrap();
+    assert!(p
+        .harness
+        .admission
+        .share_authorize(peer, "remote", "usage.get", None)
+        .is_ok());
+
+    let revision = p.choices().revision;
+    let result = device_access::handle_value(Some(&p.runtime), Some(&subc_protocol::Principal::Direct), &json!({"method":SAVE,
+        "params":{"fingerprint":p.harness.peer_public.fingerprint(),"revision":revision,"request_id":"share-off",
+            "changes":[{"module":"remote","surface":"management","name":"usage.get","enabled":false}]}
+    })).await;
+    assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+    assert_eq!(
+        p.harness
+            .admission
+            .share_authorize(peer, "remote", "usage.get", None)
+            .unwrap_err(),
+        "fed_not_exposed"
+    );
     p.close().await;
 }
 
@@ -290,21 +503,32 @@ async fn own_declared_operations_release_phone_reads_without_exposure() {
     let mut p = SwitchPeer::new(DeviceClass::Phone, true).await;
     let (kind, before) = p.call(READ, json!({})).await;
     assert_eq!(kind, "response", "{before}");
-    assert_eq!(before["operations"], p.inventory().await);
-    assert_eq!(before["operations"].as_array().unwrap().len(), 2);
-    assert_eq!(before["operations"][0]["name"], "search");
-    assert_eq!(before["operations"][0]["enabled"], true);
-    p.local_set(false).await;
+    assert_eq!(before["modules"], p.inventory().await);
     assert_eq!(
-        p.off(),
-        BTreeSet::from([("remote".into(), "tool".into(), "search".into())])
+        before["modules"][0]["operations"].as_array().unwrap().len(),
+        1
     );
+    assert_eq!(
+        before["modules"][0]["groups"][0]["operations"][0]["name"],
+        "write"
+    );
+    assert_eq!(before["modules"][0]["operations"][0]["name"], "search");
+    assert_eq!(before["modules"][0]["operations"][0]["state"], "on");
+    p.local_set(false).await;
+    assert_eq!(p.choices().choices.len(), 1);
     let (kind, after) = p.call(READ, json!({})).await;
     assert_eq!(kind, "response", "{after}");
-    assert_eq!(after["operations"], p.inventory().await);
-    assert_eq!(after["operations"][0]["enabled"], false);
+    assert_eq!(after["modules"], p.inventory().await);
+    assert_eq!(after["modules"][0]["operations"][0]["state"], "off");
     p.local_set(true).await;
-    assert!(p.off().is_empty());
+    assert_eq!(p.choices().choices.len(), 2);
+    let read = p.call(READ, json!({})).await.1;
+    assert_eq!(read["modules"][0]["operations"][0]["state"], "on");
+    assert_eq!(
+        read["modules"][0]["groups"][0]["operations"][0]["state"],
+        "off"
+    );
+    p.set_tool("write", true).await;
     assert_eq!(p.call(READ, json!({})).await.1, before);
     p.finish("release-phone").await;
 }
@@ -317,7 +541,7 @@ async fn own_declared_operations_watch_matches_read_after_local_changes_and_dedu
     assert_eq!(p.call(READ, json!({})).await.1, initial);
     p.local_set(false).await;
     let off = p.notice().await;
-    assert_eq!(off["operations"][0]["enabled"], false);
+    assert_eq!(off["modules"][0]["operations"][0]["state"], "off");
     assert_eq!(p.call(READ, json!({})).await.1, off);
     p.local_set(false).await;
     assert!(
@@ -325,6 +549,9 @@ async fn own_declared_operations_watch_matches_read_after_local_changes_and_dedu
         "unchanged rows emitted a notice"
     );
     p.local_set(true).await;
+    let only_read = p.notice().await;
+    assert_eq!(only_read["modules"][0]["view_only"], true);
+    p.set_tool("write", true).await;
     assert_eq!(p.notice().await, initial);
     p.finish("watch").await;
 }
@@ -348,7 +575,7 @@ async fn own_declared_operations_rejects_fingerprint_params() {
 
 async fn empty_operations(class: DeviceClass, release: bool, file: &str) {
     let mut p = SwitchPeer::new(class, release).await;
-    let empty = json!({"operations":[]});
+    let empty = json!({"modules":[]});
     assert_eq!(
         p.call(READ, json!({})).await,
         ("response".into(), empty.clone())

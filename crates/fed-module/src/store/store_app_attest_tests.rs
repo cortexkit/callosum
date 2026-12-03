@@ -64,7 +64,9 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              ALTER TABLE fed_identity DROP COLUMN public_key_hex;
              ALTER TABLE fed_identity DROP COLUMN ed25519_public_key_hex;
              DROP TABLE fed_enrollment_state;
-             DROP TABLE declared_operation_off;
+              DROP TABLE device_access_choices;
+              DROP TABLE device_access_revisions;
+              DROP TABLE device_access_replays;
              DROP TABLE fed_enrollment_seal_intent;
              DROP TABLE fed_enrollment_previous_seal;
              DELETE FROM fed_migration_markers WHERE name = 'peer_sharing_hub_move_default_v1';

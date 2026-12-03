@@ -83,7 +83,7 @@ impl PeerAdmission {
     }
 
     /// Unlike ordinary dispatch, this fence has no dependency on the app's session generation.
-    fn share_authorize(
+    pub(super) fn share_authorize(
         &self,
         peer: &Peer,
         module: &str,
@@ -123,7 +123,17 @@ impl PeerAdmission {
         ) {
             return Err("fed_unknown_module");
         }
+        // A share connection does not attest a release build. Limit its
+        // existing profile allowlist without adding declaration authority.
+        let device_enabled = Self::device_enabled_locked(&state, false);
         if crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&method)
+            || device_enabled.as_ref().is_some_and(|enabled| {
+                !enabled.contains(&crate::device_access::Operation::for_call(
+                    CallSurfaceKind::Management,
+                    module,
+                    method,
+                ))
+            })
             || !state.share_operations.iter().any(|entry| {
                 matches!(entry,
                 ExposeEntry::Operation { module: m, operation: op } if m == module && op == method)
@@ -155,10 +165,10 @@ impl PeerAdmission {
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
-            // Share-session admission reads static exposure only, never the
-            // named sharing switches, so it carries no switch verdict either.
+            // Share connections do not use named sharing switches.
             unavailable_modules: Default::default(),
             declared_grants: None,
+            device_enabled,
         };
         Ok((snapshot, share_generation))
     }

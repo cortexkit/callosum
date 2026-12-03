@@ -949,6 +949,7 @@ impl ExposureApplier for RendezvousRuntime {
                 .block_on(self.refresh_federated_scopes(Some(profile)))
                 .map_err(|error| (vec![error], true))?;
         }
+        self.shared.sharing.publish_access_profiles(profile);
         Ok(())
     }
 }
@@ -1368,6 +1369,7 @@ impl RendezvousRuntime {
                 self.router.publish_roster_refusal(pubkey);
             }
         }
+        self.shared.sharing.notify_device_access_change();
     }
 
     fn publish_local_membership_to_peers(&self, hard_fence: bool) {
@@ -1612,28 +1614,6 @@ impl RendezvousRuntime {
                     && self.shared.health.release_build_verified(key),
                 "shares": self.shared.sharing.available(&self.shared.store, key, entry.device_class)?,
             });
-            if trust == "verified" && device["release_build"] == true {
-                let admission = self
-                    .peers
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&key)
-                    .map(|peer| Arc::clone(&peer.admission));
-                let snapshot = admission.map(|admission| admission.authority_snapshot());
-                let profile_expose = snapshot.as_ref().map_or_else(
-                    || {
-                        self.shared
-                            .profile
-                            .peer_by_key(&key)
-                            .map_or(&[][..], |peer| peer.expose.as_slice())
-                    },
-                    DispatchAuthoritySnapshot::declared_operation_profile_expose,
-                );
-                device["declared_operations"] = serde_json::json!(self
-                    .shared
-                    .sharing
-                    .declared_operations_for_device(&self.shared.store, key, profile_expose)?);
-            }
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
             }

@@ -1,0 +1,2196 @@
+{
+  "cases": [
+    {
+      "case": "module_not_running",
+      "reply": {
+        "body": {
+          "class": "phone",
+          "customized": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "modules": [
+            {
+              "display_name": "remote",
+              "groups": [],
+              "module": "remote",
+              "operations": [
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "read",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                },
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "write",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                }
+              ],
+              "state": "off",
+              "view_only": false
+            }
+          ],
+          "name": "phone",
+          "profile": "mobile",
+          "revision": 1
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        }
+      }
+    },
+    {
+      "case": "release_unproven_phone",
+      "reply": {
+        "body": {
+          "class": "phone",
+          "customized": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "modules": [
+            {
+              "display_name": "Notes",
+              "groups": [
+                {
+                  "description": "Make changes to notes on this computer.",
+                  "id": "editing",
+                  "operations": [
+                    {
+                      "kind": "change",
+                      "name": "publish",
+                      "reason": "release_build_required",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "write",
+                          "surface": "tool"
+                        }
+                      ],
+                      "source": "declared",
+                      "state": "unavailable",
+                      "surface": "tool",
+                      "title": "Publish notes"
+                    },
+                    {
+                      "kind": "change",
+                      "name": "write",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "read",
+                          "surface": "tool"
+                        }
+                      ],
+                      "source": "profile",
+                      "state": "on",
+                      "surface": "tool",
+                      "title": "Write notes"
+                    }
+                  ],
+                  "state": "on",
+                  "title": "Edit notes"
+                }
+              ],
+              "module": "remote",
+              "operations": [
+                {
+                  "kind": "read",
+                  "name": "future",
+                  "reason": "release_build_required",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": "Read drafts"
+                },
+                {
+                  "kind": "read",
+                  "name": "read",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "on",
+                  "surface": "tool",
+                  "title": "Read notes"
+                },
+                {
+                  "kind": "change",
+                  "name": "unavailable",
+                  "reason": "release_build_required",
+                  "requires": [
+                    {
+                      "module": "remote",
+                      "name": "outside",
+                      "surface": "tool"
+                    },
+                    {
+                      "module": "missing",
+                      "name": "search",
+                      "surface": null
+                    }
+                  ],
+                  "source": "declared",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": "Move notes"
+                }
+              ],
+              "state": "on",
+              "view_only": false
+            }
+          ],
+          "name": "phone",
+          "profile": "mobile",
+          "revision": 1
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        }
+      }
+    },
+    {
+      "case": "default_profile_all_on_proven_phone",
+      "reply": {
+        "body": {
+          "class": "phone",
+          "customized": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "modules": [
+            {
+              "display_name": "Notes",
+              "groups": [
+                {
+                  "description": "Make changes to notes on this computer.",
+                  "id": "editing",
+                  "operations": [
+                    {
+                      "kind": "change",
+                      "name": "publish",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "write",
+                          "surface": "tool"
+                        }
+                      ],
+                      "source": "declared",
+                      "state": "on",
+                      "surface": "tool",
+                      "title": "Publish notes"
+                    },
+                    {
+                      "kind": "change",
+                      "name": "write",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "read",
+                          "surface": "tool"
+                        }
+                      ],
+                      "source": "profile",
+                      "state": "on",
+                      "surface": "tool",
+                      "title": "Write notes"
+                    }
+                  ],
+                  "state": "on",
+                  "title": "Edit notes"
+                }
+              ],
+              "module": "remote",
+              "operations": [
+                {
+                  "kind": "read",
+                  "name": "future",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "tool",
+                  "title": "Read drafts"
+                },
+                {
+                  "kind": "read",
+                  "name": "read",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "on",
+                  "surface": "tool",
+                  "title": "Read notes"
+                },
+                {
+                  "kind": "change",
+                  "name": "unavailable",
+                  "reason": "requires_unavailable",
+                  "requires": [
+                    {
+                      "module": "remote",
+                      "name": "outside",
+                      "surface": "tool"
+                    },
+                    {
+                      "module": "missing",
+                      "name": "search",
+                      "surface": null
+                    }
+                  ],
+                  "source": "declared",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": "Move notes"
+                }
+              ],
+              "state": "on",
+              "view_only": false
+            }
+          ],
+          "name": "phone",
+          "profile": "mobile",
+          "revision": 1
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        }
+      }
+    },
+    {
+      "case": "module_off",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "off",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "off",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "off",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "off",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 2
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": false,
+              "module": "remote"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "module_off",
+          "revision": 1
+        }
+      }
+    },
+    {
+      "case": "module_reset",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": false,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 3
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_reset",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "module_reset",
+          "revision": 2
+        }
+      }
+    },
+    {
+      "case": "view_only",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "off",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "mixed",
+                "view_only": true
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 4
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "view_only": true
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "view_only",
+          "revision": 3
+        }
+      }
+    },
+    {
+      "case": "view_reset",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": false,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 5
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_reset",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "view_reset",
+          "revision": 4
+        }
+      }
+    },
+    {
+      "case": "group_off",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "off",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "mixed",
+                "view_only": true
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 6
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": false,
+              "group": "editing",
+              "module": "remote"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "group_off",
+          "revision": 5
+        }
+      }
+    },
+    {
+      "case": "group_reset",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": false,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 7
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_reset",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "group_reset",
+          "revision": 6
+        }
+      }
+    },
+    {
+      "case": "preview_dependents_off",
+      "reply": {
+        "body": {
+          "also_off": [
+            {
+              "module": "remote",
+              "name": "publish",
+              "surface": "tool"
+            },
+            {
+              "module": "remote",
+              "name": "write",
+              "surface": "tool"
+            }
+          ],
+          "also_on": [],
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_preview",
+        "params": {
+          "changes": [
+            {
+              "enabled": false,
+              "module": "remote",
+              "name": "read",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "revision": 7
+        }
+      }
+    },
+    {
+      "case": "operation_off",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "off",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "off",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "mixed",
+                "view_only": true
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 8
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": false,
+              "module": "remote",
+              "name": "read",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "operation_off",
+          "revision": 7
+        }
+      }
+    },
+    {
+      "case": "conflict",
+      "reply": {
+        "error": {
+          "code": "fed_conflict",
+          "message": "this device's access changed; read it again"
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "read",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "conflict",
+          "revision": 7
+        }
+      }
+    },
+    {
+      "case": "preview_requirements_on",
+      "reply": {
+        "body": {
+          "also_off": [],
+          "also_on": [
+            {
+              "module": "remote",
+              "name": "read",
+              "surface": "tool"
+            },
+            {
+              "module": "remote",
+              "name": "write",
+              "surface": "tool"
+            }
+          ],
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_preview",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "publish",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "revision": 8
+        }
+      }
+    },
+    {
+      "case": "operation_on",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 9
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "publish",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "operation_on",
+          "revision": 8
+        }
+      }
+    },
+    {
+      "case": "replay_original_body",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "off",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "off",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "off",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "mixed",
+                "view_only": true
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 8
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "write",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "operation_off",
+          "revision": 7
+        }
+      }
+    },
+    {
+      "case": "preview_refused_enable",
+      "reply": {
+        "body": {
+          "also_off": [],
+          "also_on": [],
+          "refused": [
+            {
+              "reason": "requires_unavailable",
+              "target": {
+                "module": "remote",
+                "name": "unavailable",
+                "surface": "tool"
+              }
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_preview",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "unavailable",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "revision": 9
+        }
+      }
+    },
+    {
+      "case": "refused_enable",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 9
+          },
+          "refused": [
+            {
+              "reason": "requires_unavailable",
+              "target": {
+                "module": "remote",
+                "name": "unavailable",
+                "surface": "tool"
+              }
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "unavailable",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "refused_enable",
+          "revision": 9
+        }
+      }
+    },
+    {
+      "case": "enable_outside_universe",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 9
+          },
+          "refused": [
+            {
+              "reason": "requires_unavailable",
+              "target": {
+                "module": "remote",
+                "name": "outside",
+                "surface": "tool"
+              }
+            }
+          ]
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "outside",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "enable_outside_universe",
+          "revision": 9
+        }
+      }
+    },
+    {
+      "case": "new_requirement_off",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": true,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "off",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "mixed",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 10
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": false,
+              "module": "remote",
+              "name": "future",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "new_requirement_off",
+          "revision": 9
+        }
+      }
+    },
+    {
+      "case": "new_requirement_fails_closed",
+      "reply": {
+        "body": {
+          "class": "phone",
+          "customized": true,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "modules": [
+            {
+              "display_name": "Notes",
+              "groups": [
+                {
+                  "description": "Make changes to notes on this computer.",
+                  "id": "editing",
+                  "operations": [
+                    {
+                      "kind": "change",
+                      "name": "publish",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "write",
+                          "surface": "tool"
+                        }
+                      ],
+                      "source": "declared",
+                      "state": "off",
+                      "surface": "tool",
+                      "title": "Publish notes"
+                    },
+                    {
+                      "kind": "change",
+                      "name": "write",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "read",
+                          "surface": "tool"
+                        },
+                        {
+                          "module": "remote",
+                          "name": "future",
+                          "surface": "tool"
+                        }
+                      ],
+                      "source": "profile",
+                      "state": "off",
+                      "surface": "tool",
+                      "title": "Write notes"
+                    }
+                  ],
+                  "state": "off",
+                  "title": "Edit notes"
+                }
+              ],
+              "module": "remote",
+              "operations": [
+                {
+                  "kind": "read",
+                  "name": "future",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "off",
+                  "surface": "tool",
+                  "title": "Read drafts"
+                },
+                {
+                  "kind": "read",
+                  "name": "read",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "on",
+                  "surface": "tool",
+                  "title": "Read notes"
+                },
+                {
+                  "kind": "change",
+                  "name": "unavailable",
+                  "reason": "requires_unavailable",
+                  "requires": [
+                    {
+                      "module": "remote",
+                      "name": "outside",
+                      "surface": "tool"
+                    },
+                    {
+                      "module": "missing",
+                      "name": "search",
+                      "surface": null
+                    }
+                  ],
+                  "source": "declared",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": "Move notes"
+                }
+              ],
+              "state": "mixed",
+              "view_only": true
+            }
+          ],
+          "name": "phone",
+          "profile": "mobile",
+          "revision": 10
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        }
+      }
+    },
+    {
+      "case": "reset",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": false,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          },
+                          {
+                            "module": "remote",
+                            "name": "future",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 11
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_reset",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "reset",
+          "revision": 10
+        }
+      }
+    },
+    {
+      "case": "reset_replay",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "phone",
+            "customized": false,
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "modules": [
+              {
+                "display_name": "Notes",
+                "groups": [
+                  {
+                    "description": "Make changes to notes on this computer.",
+                    "id": "editing",
+                    "operations": [
+                      {
+                        "kind": "change",
+                        "name": "publish",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "write",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "declared",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Publish notes"
+                      },
+                      {
+                        "kind": "change",
+                        "name": "write",
+                        "requires": [
+                          {
+                            "module": "remote",
+                            "name": "read",
+                            "surface": "tool"
+                          },
+                          {
+                            "module": "remote",
+                            "name": "future",
+                            "surface": "tool"
+                          }
+                        ],
+                        "source": "profile",
+                        "state": "on",
+                        "surface": "tool",
+                        "title": "Write notes"
+                      }
+                    ],
+                    "state": "on",
+                    "title": "Edit notes"
+                  }
+                ],
+                "module": "remote",
+                "operations": [
+                  {
+                    "kind": "read",
+                    "name": "future",
+                    "requires": [],
+                    "source": "declared",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read drafts"
+                  },
+                  {
+                    "kind": "read",
+                    "name": "read",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "on",
+                    "surface": "tool",
+                    "title": "Read notes"
+                  },
+                  {
+                    "kind": "change",
+                    "name": "unavailable",
+                    "reason": "requires_unavailable",
+                    "requires": [
+                      {
+                        "module": "remote",
+                        "name": "outside",
+                        "surface": "tool"
+                      },
+                      {
+                        "module": "missing",
+                        "name": "search",
+                        "surface": null
+                      }
+                    ],
+                    "source": "declared",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": "Move notes"
+                  }
+                ],
+                "state": "on",
+                "view_only": false
+              }
+            ],
+            "name": "phone",
+            "profile": "mobile",
+            "revision": 11
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_reset",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "reset",
+          "revision": 10
+        }
+      }
+    }
+  ]
+}

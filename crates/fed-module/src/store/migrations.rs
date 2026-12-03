@@ -1633,4 +1633,41 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: DEVICE_ACCESS_SCHEMA,
+        statements: "
+            CREATE TABLE device_access_revisions (
+                peer_pubkey_hex TEXT PRIMARY KEY NOT NULL,
+                revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 0)
+            ) WITHOUT ROWID;
+            CREATE TABLE device_access_choices (
+                peer_pubkey_hex TEXT NOT NULL,
+                pairing_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position > 0),
+                choice TEXT NOT NULL CHECK (json_valid(choice)),
+                PRIMARY KEY (peer_pubkey_hex, pairing_id, position)
+            ) WITHOUT ROWID;
+            CREATE TABLE device_access_replays (
+                peer_pubkey_hex TEXT NOT NULL,
+                pairing_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position > 0),
+                saved_ms INTEGER NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY (peer_pubkey_hex, pairing_id, request_id),
+                UNIQUE (peer_pubkey_hex, pairing_id, position)
+            ) WITHOUT ROWID;
+            INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice)
+            SELECT d.peer_pubkey_hex, i.incarnation || ':' || r.ceremony_counter,
+                   ROW_NUMBER() OVER (PARTITION BY d.peer_pubkey_hex ORDER BY d.module, d.surface, d.name),
+                   json_object('change', json_object('module', d.module, 'surface', d.surface,
+                                                    'name', d.name, 'enabled', json('false')))
+              FROM declared_operation_off d
+              JOIN roster r ON r.peer_pubkey_hex = d.peer_pubkey_hex
+              JOIN fed_identity i ON i.id = 0;
+            INSERT INTO device_access_revisions (peer_pubkey_hex, revision)
+            SELECT DISTINCT peer_pubkey_hex, 1 FROM device_access_choices;
+            DROP TABLE declared_operation_off;
+        ",
+    },
 ];

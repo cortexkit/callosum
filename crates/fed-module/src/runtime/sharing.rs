@@ -1,16 +1,19 @@
-use super::declared_operations::{self, DeclarationCatalog, OperationOverrides};
+use super::device_access::{self, AccessCatalog, AccessInput};
 use super::*;
+use crate::device_access::{self as model, Choice};
 use crate::sharing::{Approval, Declarations, Grant, Share};
-use crate::subc::PhoneOperationSurface;
+use crate::store::{DeviceAccessEdit, DeviceAccessWrite};
 
 type Approvals = BTreeMap<(String, String), Approval>;
+type AccessProfiles = HashMap<PublicKey, (String, Option<String>)>;
 
 #[derive(Default)]
 struct RegistryState {
     declarations: BTreeMap<(String, String), Share>,
     peers: HashMap<PublicKey, (Weak<PeerAdmission>, Approvals)>,
-    phone_declarations: DeclarationCatalog,
-    phone_overrides: HashMap<PublicKey, OperationOverrides>,
+    access_catalog: Arc<AccessCatalog>,
+    device_choices: HashMap<PublicKey, Vec<Choice>>,
+    access_profiles: Option<AccessProfiles>,
     builtin_retired: Option<bool>,
     builtin_retirement_seen: bool,
     /// Modules listed by the last successfully installed catalog; `None`
@@ -89,130 +92,127 @@ impl SharingRegistry {
         self.1.subscribe()
     }
 
-    pub(super) fn catalog_declared_operations(&self, catalog: DeclarationCatalog) {
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if state.phone_declarations == catalog {
-            return;
-        }
-        let before = std::mem::replace(&mut state.phone_declarations, catalog);
-        let mut counts = BTreeMap::<String, (BTreeSet<_>, usize)>::new();
-        for (key, (admission, _)) in &state.peers {
-            let Some(admission) = admission.upgrade() else {
-                continue;
-            };
-            admission.set_declared_grants(declared_operations::project_grants(
-                &state.phone_declarations,
-                state.phone_overrides.get(key),
-            ));
-            let snapshot = admission.authority_snapshot();
-            if let Some(grants) = snapshot
-                .declared_grants
-                .filter(|_| snapshot.effective_verified && !snapshot.exposure_indeterminate)
-            {
-                for (module, grant) in grants.iter() {
-                    // Counts name only operations actually granted, after switches.
-                    let (operations, devices) = counts.entry(module.clone()).or_default();
-                    operations.extend(grant.operations().iter().cloned());
-                    *devices += 1;
-                }
-            }
-        }
-        for module in before
-            .keys()
-            .chain(state.phone_declarations.keys())
-            .collect::<BTreeSet<_>>()
-        {
-            let previous = before.get(module);
-            let current = state.phone_declarations.get(module);
-            if previous != current
-                && [previous, current]
-                    .into_iter()
-                    .flatten()
-                    .any(|d| !d.operations.is_empty())
-            {
-                let (operations, devices) = counts
-                    .get(module.as_str())
-                    .map_or((0, 0), |(ops, count)| (ops.len(), *count));
-                tracing::info!(target: "runtime", module, operations, devices, "updated declared phone operation grants");
-            }
-        }
+    pub(super) fn notify_device_access_change(&self) {
         self.1.send_replace(());
     }
 
-    pub(super) fn declared_operations_for_device(
-        &self,
-        store: &FedStore,
-        key: PublicKey,
-        profile_expose: &[ExposeEntry],
-    ) -> Result<Vec<serde_json::Value>, StoreError> {
-        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let off = store.declared_operations_off(key)?;
-        Ok(declared_operations::available_operations(
-            &state.phone_declarations,
-            &off,
-            profile_expose,
-        ))
+    pub(super) fn install_access_catalog(&self, local: &LocalCatalog) {
+        self.install_access_catalog_with_facts(local, device_access::catalog_facts(local));
     }
 
-    pub(super) fn set_declared_operation(
+    pub(super) fn install_access_catalog_with_facts(
+        &self,
+        local: &LocalCatalog,
+        facts: model::Catalog,
+    ) {
+        let next = AccessCatalog {
+            facts: Arc::new(facts),
+            declarations: Arc::clone(&local.phone_declarations),
+        };
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if *state.access_catalog == next {
+            return;
+        }
+        state.access_catalog = Arc::new(next);
+        for (key, (admission, _)) in &state.peers {
+            if let Some(admission) = admission.upgrade() {
+                admission.set_access_input(state.access_input(*key));
+            }
+        }
+        self.notify_device_access_change();
+    }
+
+    pub(super) fn access_catalog(&self) -> Arc<AccessCatalog> {
+        Arc::clone(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .access_catalog,
+        )
+    }
+
+    pub(super) fn publish_access_profiles(&self, profile: &Profile) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .access_profiles = Some(
+            profile
+                .peers
+                .iter()
+                .map(|peer| {
+                    (
+                        peer.public_key,
+                        (peer.name.clone(), peer.expose_profile.clone()),
+                    )
+                })
+                .collect(),
+        );
+        self.notify_device_access_change();
+    }
+
+    pub(super) fn access_profile(
+        &self,
+        peer: PublicKey,
+        startup: &Profile,
+    ) -> Option<(String, Option<String>)> {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        match &state.access_profiles {
+            Some(profiles) => profiles.get(&peer).cloned(),
+            None => startup
+                .peer_by_key(&peer)
+                .map(|peer| (peer.name.clone(), peer.expose_profile.clone())),
+        }
+    }
+
+    pub(super) fn device_access_modules(
         &self,
         store: &FedStore,
         peer: PublicKey,
-        roster: &RosterEntry,
-        operation: (String, PhoneOperationSurface, String),
-        enabled: bool,
-    ) -> Result<(), subc_client_rs::HandlerOutcome> {
-        use crate::sharing::error;
+        class: DeviceClass,
+        release_phone: bool,
+        profile: &[ExposeEntry],
+    ) -> Result<Vec<model::ModuleRow>, StoreError> {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(choices) = store.device_access_choices(peer)? else {
+            return Ok(Vec::new());
+        };
+        let universe = state.access_catalog.universe(class, release_phone, profile);
+        Ok(model::evaluate(&universe, &choices.choices).modules())
+    }
+
+    pub(super) fn edit_device_access(
+        &self,
+        store: &FedStore,
+        peer: PublicKey,
+        choices: &crate::store::DeviceAccessChoices,
+        request_id: &str,
+        prepare: impl FnOnce(&AccessCatalog, &[Choice]) -> (DeviceAccessEdit, Vec<u8>),
+    ) -> Result<DeviceAccessWrite, StoreError> {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let (module, surface, name) = operation;
-        let required = declared_operations::declared_operation(
-            &state.phone_declarations,
-            &module,
-            surface,
-            &name,
-        )
-        .ok_or_else(|| error("fed_bad_request", "operation is not declared for phones"))?;
-        if required && !enabled {
-            return Err(error(
-                "fed_bad_request",
-                "required operations cannot be disabled",
-            ));
-        }
-        let saved = store
-            .declared_operation_set(peer, roster, (&module, surface.as_str(), &name), enabled)
-            .map_err(|_| {
-                error(
-                    "fed_target_unavailable",
-                    "could not save declared operation switch",
-                )
-            })?;
-        if !saved {
-            return Err(error("fed_not_paired", "device is no longer paired"));
-        }
-        if let Some(admission) = state
-            .peers
-            .get(&peer)
-            .and_then(|(admission, _)| admission.upgrade())
+        let result = store.device_access_edit(
+            peer,
+            &choices.pairing_id,
+            choices.revision,
+            request_id,
+            unix_now_ms(),
+            |previous| prepare(&state.access_catalog, previous),
+        )?;
+        if let DeviceAccessWrite::Saved {
+            choices: updated, ..
+        } = &result
         {
-            // Read back under the same registry lock so a concurrent catalog
-            // install and a switch write cannot publish in the wrong order.
-            let result = store.declared_operations_off(peer);
-            match result {
-                Ok(off) => {
-                    state.phone_overrides.insert(peer, off);
-                }
-                Err(error) => {
-                    state.phone_overrides.remove(&peer);
-                    tracing::warn!(target: "runtime", %error, "could not reload declared operation switches");
-                }
+            state.device_choices.insert(peer, updated.choices.clone());
+            if let Some(admission) = state
+                .peers
+                .get(&peer)
+                .and_then(|(admission, _)| admission.upgrade())
+            {
+                admission.set_access_input(state.access_input(peer));
             }
-            admission.set_declared_grants(declared_operations::project_grants(
-                &state.phone_declarations,
-                state.phone_overrides.get(&peer),
-            ));
+            self.notify_device_access_change();
         }
-        self.1.send_replace(());
-        Ok(())
+        Ok(result)
     }
 
     pub(crate) fn catalog(
@@ -314,28 +314,26 @@ impl SharingRegistry {
         self.run_work_hook("register");
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let approvals = store.sharing_approvals(peer);
-        let op_overrides = store.declared_operations_off(peer);
+        let choices = store.device_access_choices(peer);
         // A re-pair may have replaced every switch. A failed reload must not
         // retain authority from the previous pairing while trust is published.
         let loaded = approvals.as_ref().cloned().unwrap_or_default();
         let (grants, unavailable) = projection(&state, &loaded);
         admission.set_named_shares(grants, unavailable);
-        match op_overrides.as_ref() {
-            Ok(off) => {
-                state.phone_overrides.insert(peer, off.clone());
+        match choices.as_ref() {
+            Ok(Some(choices)) => {
+                state.device_choices.insert(peer, choices.choices.clone());
             }
-            Err(_) => {
-                state.phone_overrides.remove(&peer);
+            _ => {
+                state.device_choices.remove(&peer);
             }
         }
-        admission.set_declared_grants(declared_operations::project_grants(
-            &state.phone_declarations,
-            state.phone_overrides.get(&peer),
-        ));
+        admission.set_access_input(state.access_input(peer));
         state
             .peers
             .insert(peer, (Arc::downgrade(admission), loaded));
-        approvals.and(op_overrides).map(|_| ())
+        self.notify_device_access_change();
+        approvals.and(choices).map(|_| ())
     }
 
     #[cfg(test)]
@@ -434,13 +432,22 @@ impl SharingRegistry {
     }
 }
 
+impl RegistryState {
+    fn access_input(&self, key: PublicKey) -> Option<AccessInput> {
+        Some(AccessInput {
+            catalog: Arc::clone(&self.access_catalog),
+            choices: self.device_choices.get(&key)?.clone(),
+        })
+    }
+}
+
 impl PeerAdmission {
-    fn set_declared_grants(&self, grants: DeclarationGrants) {
+    fn set_access_input(&self, input: Option<AccessInput>) {
         let mut state = self.lock_state();
-        if *state.declared_grants == grants {
+        if state.device_access == input {
             return;
         }
-        state.declared_grants = Arc::new(grants);
+        state.device_access = input;
         if let Some(next) =
             Self::checked_generation_increment(state.capability_generation, "capability_generation")
         {
@@ -480,7 +487,11 @@ impl PeerAdmission {
             .roster_entry
             .as_ref()
             .and_then(|entry| entry.device_class);
-        let added = crate::sharing::exposure(&state.named_shares, class);
+        let added = if device_access::layered(class) {
+            Vec::new()
+        } else {
+            crate::sharing::exposure(&state.named_shares, class)
+        };
         if added.is_empty() {
             return (
                 state.static_expose.clone(),

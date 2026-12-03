@@ -1,0 +1,201 @@
+use super::*;
+use crate::device_access::Choice;
+
+const REPLAY_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const REPLAY_LIMIT: i64 = 64;
+
+pub(super) const PAIRING_TABLES: &[&str] = &[
+    // The pairing CLI can still encounter a store not yet opened by the daemon.
+    "declared_operation_off",
+    "device_access_choices",
+    "device_access_replays",
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceAccessChoices {
+    pub pairing_id: String,
+    pub revision: u64,
+    pub choices: Vec<Choice>,
+}
+
+pub(crate) enum DeviceAccessEdit {
+    Append(Vec<Choice>),
+    Reset,
+    Unchanged,
+}
+
+pub(crate) enum DeviceAccessWrite {
+    NoPairing,
+    Conflict,
+    Replay(Vec<u8>),
+    Saved {
+        body: Vec<u8>,
+        choices: DeviceAccessChoices,
+    },
+}
+
+pub(super) fn bump_revision_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO device_access_revisions (peer_pubkey_hex, revision) VALUES (?1, 1)
+         ON CONFLICT (peer_pubkey_hex) DO UPDATE SET revision = revision + 1",
+        [peer_hex],
+    )?;
+    Ok(())
+}
+
+pub(super) fn clear_on_repair_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<()> {
+    for table in PAIRING_TABLES {
+        if table_exists(conn, table)? {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
+                [peer_hex],
+            )?;
+        }
+    }
+    if table_exists(conn, "device_access_revisions")? {
+        bump_revision_conn(conn, peer_hex)?;
+    }
+    Ok(())
+}
+
+fn load_choices(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    incarnation: &str,
+) -> rusqlite::Result<Option<DeviceAccessChoices>> {
+    let Some((counter, revision)) = conn
+        .query_row(
+            "SELECT roster.ceremony_counter, COALESCE(revision, 0)
+               FROM roster LEFT JOIN device_access_revisions USING (peer_pubkey_hex)
+              WHERE roster.peer_pubkey_hex = ?1",
+            [peer_hex],
+            |row| {
+                Ok((
+                    nonnegative_i64(row.get(0)?, "ceremony_counter")?,
+                    nonnegative_i64(row.get(1)?, "device_access_revision")?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let pairing_id = consent_key::pairing_id(incarnation, counter);
+    let mut statement = conn.prepare_cached(
+        "SELECT choice FROM device_access_choices WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2
+         ORDER BY position",
+    )?;
+    let choices = statement
+        .query_map(rusqlite::params![peer_hex, pairing_id], |row| {
+            let json: String = row.get(0)?;
+            serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(DeviceAccessChoices {
+        pairing_id,
+        revision,
+        choices,
+    }))
+}
+
+impl FedStore {
+    pub(crate) fn device_access_choices(
+        &self,
+        peer: PublicKey,
+    ) -> Result<Option<DeviceAccessChoices>, StoreError> {
+        self.store
+            .with_conn(|conn| load_choices(conn, &peer.to_hex(), self.incarnation()))
+    }
+
+    pub(crate) fn device_access_edit(
+        &self,
+        peer: PublicKey,
+        pairing_id: &str,
+        revision: u64,
+        request_id: &str,
+        now_ms: u64,
+        prepare: impl FnOnce(&[Choice]) -> (DeviceAccessEdit, Vec<u8>),
+    ) -> Result<DeviceAccessWrite, StoreError> {
+        let peer_hex = peer.to_hex();
+        self.store.with_conn(|conn| {
+            let expires_at = sql_seq(now_ms.saturating_sub(REPLAY_TTL_MS), "device access expiration")?;
+            let now_ms = sql_seq(now_ms, "device access write time")?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let Some(mut loaded) = load_choices(&tx, &peer_hex, self.incarnation())? else {
+                return Ok(DeviceAccessWrite::NoPairing);
+            };
+            if loaded.pairing_id != pairing_id {
+                return Ok(DeviceAccessWrite::Conflict);
+            }
+            let replay = tx.query_row(
+                "SELECT body FROM device_access_replays
+                 WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 AND request_id = ?3 AND saved_ms >= ?4",
+                rusqlite::params![peer_hex, pairing_id, request_id, expires_at],
+                |row| row.get(0),
+            ).optional()?;
+            if let Some(body) = replay {
+                return Ok(DeviceAccessWrite::Replay(body));
+            }
+            if loaded.revision != revision {
+                return Ok(DeviceAccessWrite::Conflict);
+            }
+            let (edit, body) = prepare(&loaded.choices);
+            if !matches!(edit, DeviceAccessEdit::Unchanged) {
+                bump_revision_conn(&tx, &peer_hex)?;
+                loaded.revision += 1;
+            }
+            match edit {
+                DeviceAccessEdit::Append(choices) => {
+                    for (position, choice) in ((loaded.choices.len() + 1)..).zip(&choices) {
+                        let position = sql_seq(position as u64, "device access choice position")?;
+                        let json = serde_json::to_string(choice).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                        tx.execute(
+                            "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            rusqlite::params![peer_hex, pairing_id, position, json],
+                        )?;
+                    }
+                    loaded.choices.extend(choices);
+                }
+                DeviceAccessEdit::Reset => {
+                    tx.execute(
+                        "DELETE FROM device_access_choices WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+                        rusqlite::params![peer_hex, pairing_id],
+                    )?;
+                    loaded.choices.clear();
+                }
+                DeviceAccessEdit::Unchanged => {}
+            }
+            tx.execute(
+                "DELETE FROM device_access_replays WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 AND saved_ms < ?3",
+                rusqlite::params![peer_hex, pairing_id, expires_at],
+            )?;
+            tx.execute(
+                "INSERT INTO device_access_replays (peer_pubkey_hex, pairing_id, request_id, position, saved_ms, body)
+                 SELECT ?1, ?2, ?3, COALESCE(MAX(position), 0) + 1, ?4, ?5
+                   FROM device_access_replays WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+                rusqlite::params![peer_hex, pairing_id, request_id, now_ms, body],
+            )?;
+            tx.execute(
+                "DELETE FROM device_access_replays WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2
+                       AND position <= (SELECT MAX(position) - ?3 FROM device_access_replays
+                                         WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2)",
+                rusqlite::params![peer_hex, pairing_id, REPLAY_LIMIT],
+            )?;
+            tx.commit()?;
+            Ok(DeviceAccessWrite::Saved { body, choices: loaded })
+        })
+    }
+}

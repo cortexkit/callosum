@@ -136,45 +136,51 @@ fn trust_export_never_carries_keys_and_import_clears_them() {
     std::fs::remove_dir_all(target).unwrap();
 }
 
-fn turn_off_declared_operation(store: &FedStore, phone: PublicKey) {
-    store
-        .store
-        .with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO declared_operation_off (peer_pubkey_hex, module, surface, name)
-             VALUES (?1, 'quota', 'management', 'usage.get')",
-                [phone.to_hex()],
-            )
-        })
-        .unwrap();
-}
-
-fn declared_operation_off_count(store: &FedStore) -> i64 {
-    store
-        .store
-        .with_conn(|conn| {
-            conn.query_row("SELECT count(*) FROM declared_operation_off", [], |row| {
-                row.get(0)
-            })
+fn turn_off_operation(store: &FedStore, phone: PublicKey) -> DeviceAccessChoices {
+    let before = store.device_access_choices(phone).unwrap().unwrap();
+    let choice = serde_json::from_value(serde_json::json!({"change":{
+        "module":"quota", "surface":"management", "name":"usage.get", "enabled":false
+    }}))
+    .unwrap();
+    let DeviceAccessWrite::Saved { choices, .. } = store
+        .device_access_edit(phone, &before.pairing_id, before.revision, "off", 1, |_| {
+            (DeviceAccessEdit::Append(vec![choice]), b"{}".to_vec())
         })
         .unwrap()
+    else {
+        panic!("expected a choice write")
+    };
+    choices
 }
 
 #[test]
-fn declared_operation_off_is_removed_on_repair_and_unpair() {
+fn device_access_choices_are_cleared_on_repair_and_unpair_but_revision_does_not_alias() {
     let dir = temp_dir("declared-operation-off-reset");
     drop(FedStore::open(&descriptor(&dir)).unwrap());
     let path = dir.join("store.db");
     let phone = DeviceKeypair::generate().unwrap().public();
     pair_phone(&path, phone);
     let store = FedStore::open(&descriptor(&dir)).unwrap();
-    turn_off_declared_operation(&store, phone);
+    let before_repair = turn_off_operation(&store, phone);
     drop(store);
 
     pair_phone(&path, phone);
     let store = FedStore::open(&descriptor(&dir)).unwrap();
-    assert_eq!(declared_operation_off_count(&store), 0);
-    turn_off_declared_operation(&store, phone);
+    let after_repair = store.device_access_choices(phone).unwrap().unwrap();
+    assert!(after_repair.choices.is_empty());
+    assert!(after_repair.revision > before_repair.revision);
+    assert!(matches!(
+        store.device_access_edit(
+            phone,
+            &after_repair.pairing_id,
+            before_repair.revision,
+            "stale",
+            2,
+            |_| panic!("a stale revision after re-pair must not run")
+        ),
+        Ok(DeviceAccessWrite::Conflict)
+    ));
+    let before_unpair = turn_off_operation(&store, phone);
     let version = store.roster_entry(phone).unwrap().unwrap().roster_version;
     drop(store);
 
@@ -183,28 +189,150 @@ fn declared_operation_off_is_removed_on_repair_and_unpair() {
         RosterRetirementOutcome::Retired
     );
     let store = FedStore::open(&descriptor(&dir)).unwrap();
-    assert_eq!(declared_operation_off_count(&store), 0);
+    assert!(store.device_access_choices(phone).unwrap().is_none());
+    store
+        .store
+        .with_conn(|conn| {
+            for table in ["device_access_choices", "device_access_replays"] {
+                let count: i64 =
+                    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })?;
+                assert_eq!(count, 0, "{table}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert!(
+        store
+            .device_access_choices(phone)
+            .unwrap()
+            .unwrap()
+            .revision
+            > before_unpair.revision
+    );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn declared_operation_off_survives_trust_restore() {
+fn device_access_choices_survive_trust_restore_but_request_replays_do_not() {
     let source = temp_dir("declared-operation-off-export");
     drop(FedStore::open(&descriptor(&source)).unwrap());
     let path = source.join("store.db");
     let phone = DeviceKeypair::generate().unwrap().public();
     pair_phone(&path, phone);
     let store = FedStore::open(&descriptor(&source)).unwrap();
-    turn_off_declared_operation(&store, phone);
+    let saved = turn_off_operation(&store, phone);
     drop(store);
 
     let artifact = export_trust_document(&path).unwrap();
     let target = temp_dir("declared-operation-off-import");
     import_trust_document(&artifact.bytes, &target, None).unwrap();
     let restored = FedStore::open(&descriptor(&target)).unwrap();
-    assert_eq!(declared_operation_off_count(&restored), 1);
+    let loaded = restored.device_access_choices(phone).unwrap().unwrap();
+    assert_eq!(loaded.choices, saved.choices);
+    assert_ne!(loaded.pairing_id, saved.pairing_id);
+    assert!(loaded.revision > saved.revision);
+    assert!(matches!(
+        restored.device_access_edit(
+            phone,
+            &loaded.pairing_id,
+            saved.revision,
+            "off",
+            2,
+            |_| panic!("a restored reply must not cross trust import")
+        ),
+        Ok(DeviceAccessWrite::Conflict)
+    ));
     drop(restored);
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
+fn device_access_migrates_old_off_rows_and_imports_old_trust_documents() {
+    let source = temp_dir("device-access-legacy");
+    drop(FedStore::open(&descriptor(&source)).unwrap());
+    let phone = DeviceKeypair::generate().unwrap().public();
+    let path = source.join("store.db");
+    pair_phone(&path, phone);
+    let legacy = open_sqlite(&descriptor(&source)).unwrap();
+    legacy.with_conn(|conn| {
+        conn.execute_batch("DROP TABLE device_access_choices; DROP TABLE device_access_revisions;
+            DROP TABLE device_access_replays;
+            DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 80;")?;
+        conn.execute_batch(MIGRATIONS.iter().find(|migration| migration.version == DECLARED_OPERATION_OFF_SCHEMA).unwrap().statements)?;
+        conn.execute("INSERT INTO declared_operation_off VALUES (?1, 'quota', 'management', 'usage.get')", [phone.to_hex()])?;
+        Ok(())
+    }).unwrap();
+    drop(legacy);
+    let artifact = export_trust_document(&path).unwrap();
+    let upgraded = FedStore::open(&descriptor(&source)).unwrap();
+    let migrated = upgraded.device_access_choices(phone).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(&migrated.choices).unwrap(),
+        serde_json::json!([{"change":{
+            "module":"quota", "surface":"management", "name":"usage.get", "enabled":false
+        }}])
+    );
+    assert!(!upgraded
+        .store
+        .with_conn(|conn| table_exists(conn, "declared_operation_off"))
+        .unwrap());
+    drop(upgraded);
+    let target = temp_dir("device-access-legacy-import");
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(
+        restored
+            .device_access_choices(phone)
+            .unwrap()
+            .unwrap()
+            .choices,
+        migrated.choices
+    );
+    drop(restored);
+    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
+fn device_access_replays_expire_and_keep_only_the_last_64() {
+    let dir = temp_dir("device-access-replay-bounds");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let key = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&dir.join("store.db"), key);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let choices = store.device_access_choices(key).unwrap().unwrap();
+    let write = |request_id: &str, now, body: &[u8]| {
+        store
+            .device_access_edit(
+                key,
+                &choices.pairing_id,
+                choices.revision,
+                request_id,
+                now,
+                |_| (DeviceAccessEdit::Unchanged, body.to_vec()),
+            )
+            .unwrap()
+    };
+    for position in 0..65 {
+        assert!(matches!(
+            write(&position.to_string(), 1, b"old"),
+            DeviceAccessWrite::Saved { .. }
+        ));
+    }
+    assert!(matches!(write("1", 1, b"new"), DeviceAccessWrite::Replay(body) if body == b"old"));
+    assert!(
+        matches!(write("0", 1, b"new"), DeviceAccessWrite::Saved { body, .. } if body == b"new")
+    );
+    assert!(
+        matches!(write("64", 24 * 60 * 60 * 1_000 + 2, b"new"), DeviceAccessWrite::Saved { body, .. } if body == b"new")
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
