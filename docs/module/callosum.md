@@ -4,10 +4,10 @@
 
 Connected Devices (module id `callosum`) links your computers, phones and the
 CortexKit desktop app. It pairs each device with the others you own and
-connects them over end-to-end encrypted links. Your agents, approvals, vault
-and notifications then work across all of them. You run it on every computer
-under the CortexKit daemon, and you manage it with `ck callosum` commands, the
-desktop app and the phone app.
+connects them over end-to-end encrypted links. Your agents, approvals,
+Credential Vault and notifications then work across all of them. You run it
+on every computer under the CortexKit daemon, and you manage it with
+`ck callosum` commands, the desktop app and the phone app.
 
 ## What it does
 
@@ -31,7 +31,7 @@ desktop app and the phone app.
   vault"). A switch gives one paired computer access to that set of
   operations. You turn switches on and off per computer.
 - **Chooses your message hub.** One of your computers is the hub that your
-  other computers' message bus connects to. You choose which one.
+  other computers' Message Bus connects to. You choose which one.
 - **Delivers push notifications to your phones.** Notifications go through the
   CortexKit cloud. They are sealed to the phone before they leave your
   computer, so the cloud never sees their contents. It sees only routing
@@ -39,18 +39,18 @@ desktop app and the phone app.
 
 These modules use Connected Devices:
 
-- the vault (`claustrum`): phones reach the vault for approvals and sealed
-  secrets, and paired computers use each other's vaults through the
-  `claustrum/vault` switch;
-- the message bus (`ckbus`): it reaches the hub computer through Connected
-  Devices and uses the `ckbus/hub` switch;
-- hub moves (`entorhinal`): the `entorhinal/hub-move` switch;
-- agents (`prefrontal`): it sends push notifications and agent notices, and
-  sees which paired computers offer which modules;
-- approval cards (`cingulate`): settings changes that need your approval can
-  be approved on a paired phone;
-- the desktop app's sessions (`occipital`): the desktop app calls them through
-  its permission group.
+- Credential Vault: phones reach the vault for approvals and sealed secrets,
+  and paired computers use each other's vaults through the `claustrum/vault`
+  switch;
+- Message Bus: it reaches the hub computer through Connected Devices and uses
+  the `ckbus/hub` switch;
+- Agents and Projects: hub moves use the `entorhinal/hub-move` switch;
+- Agent Coordination: it sends push notifications and agent notices, and sees
+  which paired computers offer which modules;
+- Approvals: settings changes that need your approval can be approved on a
+  paired phone;
+- Chat Views: the desktop app calls its operations through the app's
+  permission group.
 
 ## How to use it
 
@@ -141,8 +141,8 @@ the one in front of you. The two computers must already be paired.
    `ck callosum remote-pair add <target computer> <device>`.
 3. When it prints `Ready`, start pairing with the target on the phone or app.
 4. Compare the six-digit code on both screens. Type `yes` only if they match.
-5. For a phone, vault access stays on hold until you approve it on the target:
-   run `ck callosum vault-hold clear <phone>` there.
+5. For a phone, Credential Vault access stays on hold until you approve it on
+   the target: run `ck callosum vault-hold clear <phone>` there.
 
 ### List your devices
 
@@ -295,21 +295,21 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   mapping, and it announces itself on the local network with mDNS.
 - **Your modules, for paired devices.** A paired device can call only the
   tools and operations in its permission group, plus the operations of
-  sharing switches that are on for it. Everything else is refused. Of the
-  vault's operations, only a fixed set of approval and sealed-secret operations
-  can be given to a device, and only a device paired as a `phone` may call
-  them.
+  sharing switches that are on for it. Everything else is refused. Of
+  Credential Vault's operations, only a fixed set of approval and
+  sealed-secret operations can be given to a device, and only a device paired
+  as a `phone` may call them.
 - **Its own local operations.** Most of its local operations accept only you,
   through the `ck` command or the desktop app. A few accept only one specific
-  module, such as the message bus or the agents module.
+  module, such as Message Bus or Agent Coordination.
 
 ### What it stores and where
 
-- **Device keys and account credentials live in the vault**, in a space only
-  Connected Devices can read: this computer's identity key, its account device
-  token, its push notification sealing keys, and any enrollment in progress.
-  The identity key never leaves the computer and is never copied to another
-  one.
+- **Device keys and account credentials live in Credential Vault**, in a space
+  only Connected Devices can read: this computer's identity key, its account
+  device token, its push notification sealing keys, and any enrollment in
+  progress. The identity key never leaves the computer and is never copied to
+  another one.
 - **The store** is a database at `cortexkit/callosum/store.db` in the CortexKit
   data directory. On Linux and macOS, that's `$XDG_DATA_HOME`, or
   `~/.local/share` when it isn't set. Windows uses its own data folder.
@@ -372,7 +372,8 @@ file. The daemon passes its path in the `FED_PROFILE` variable. Commands that
 read it use `FED_PROFILE` too, or `~/.config/cortexkit/fed-profile.json` when it
 isn't set. Each key below is the JSON pointer of the field in that file.
 `<group>` stands for a permission group name and `<n>` for a device's position
-in the `/peers` list.
+in the `/peers` list. Connected Devices doesn't declare its settings to the
+desktop app yet, so they're changed in `fed-profile.json`.
 
 The daemon checks the file every 30 seconds. It applies these changes without a
 restart: adding or removing a device, changing permission groups, and changing
@@ -426,8 +427,8 @@ relay.
 ### `/rendezvous/device_token_path`
 
 No default; required in `/rendezvous`. An older file location for the account
-device token. Connected Devices imports a token found there into the vault and
-then deletes the file. New tokens go straight to the vault.
+device token. Connected Devices imports a token found there into Credential
+Vault and then deletes the file. New tokens go straight to the vault.
 
 ### `/rendezvous/allow_insecure_relay`
 
@@ -599,7 +600,7 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
 - `ck callosum vault-hold clear <phone>`: lets a phone added through remote
-  pairing use this computer's vault.
+  pairing use this computer's Credential Vault.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum hub show`: shows the message hub and any conflict.
@@ -642,7 +643,7 @@ reasons, separated by `;`. The reasons are:
 
 - **Waiting for the vault to load this computer's identity.** The vault isn't
   reachable yet, so Connected Devices can't load its key. Only health is
-  served until it does. Check that the vault module is running.
+  served until it does. Check that Credential Vault is running.
 - **No paired device can be reached** (failing). No device is connected and
   at least one paired device is down. Check this computer's network, then see
   the problems below.
@@ -660,8 +661,8 @@ reasons, separated by `;`. The reasons are:
   means the computer was restored from an older backup. Until it's resolved,
   this computer doesn't send the older key to that device.
 - **Message bus unreachable for N minutes.** Connected Devices couldn't publish
-  device removals to the message bus for at least a minute. Check that the
-  message bus is running. The reason clears after the next successful publish.
+  device removals to Message Bus for at least a minute. Check that Message Bus
+  is running. The reason clears after the next successful publish.
 - **Could not read or apply saved device sharing settings.** `fed-profile.json`
   can't be read, or it changed in a way that needs a restart, or a change
   hasn't been applied yet. Fix the JSON if it's broken, or restart the daemon.
