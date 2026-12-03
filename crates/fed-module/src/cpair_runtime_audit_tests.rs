@@ -212,7 +212,7 @@ async fn a_journal_lock_failure_at_the_grant_fails_the_window() {
     ));
     assert_eq!(b.window(id_b).state, CpairState::Failed);
     assert_eq!(b.roster(a.key()), None);
-    assert!(b.profile_peers().is_empty());
+    assert!(b.paired_devices().is_empty());
 }
 
 #[tokio::test]
@@ -240,12 +240,16 @@ async fn a_consume_failure_after_ownership_fails_the_window() {
 
 // ---- 4. the 120 s confirmation limit covers the grant ----
 
-/// Both operators answer, but each side's grant waits on its profile lock
-/// until past the confirmation deadline: neither side grants, in either
-/// role.
+/// The legacy grant fixture lets both confirmations reach a held writer lock.
+/// Neither side may grant after its confirmation deadline.
 #[tokio::test]
 async fn a_grant_waiting_past_the_deadline_grants_nothing_in_either_role() {
-    let (a, b) = pair().await;
+    let (a, b) = ordered_keys();
+    let (key_a, key_b) = (a.public(), b.public());
+    let a =
+        Computer::with_grant_fixture(a, &[(key_b, "Computer B")], 0xaa, None, false, true).await;
+    let b =
+        Computer::with_grant_fixture(b, &[(key_a, "Computer A")], 0xbb, None, false, true).await;
     let (id_a, id_b) = to_code(&a, &b).await;
     let lock_a = Arc::clone(&a.profile_lock).lock_owned().await;
     let lock_b = Arc::clone(&b.profile_lock).lock_owned().await;
@@ -262,7 +266,11 @@ async fn a_grant_waiting_past_the_deadline_grants_nothing_in_either_role() {
         let state = computer.wait_status(id, WatchState::is_terminal).await;
         assert_eq!(state, WatchState::Expired { by: "here".into() });
         assert_eq!(computer.roster(peer), None);
-        assert!(computer.profile_peers().is_empty());
+        assert_eq!(
+            std::fs::read(&computer.profile).unwrap(),
+            br#"{"peers":[]}"#
+        );
+        assert!(computer.paired_devices().is_empty());
     }
 }
 
@@ -509,7 +517,7 @@ async fn a_second_confirmation_in_the_same_record_grants_nothing() {
     assert_eq!(dialer.recv().await, Some(CpairFrame::Bye(ByeCode::Failed)));
     assert_eq!(b.status(id), failed("protocol"));
     assert_eq!(b.roster(a.key()), None);
-    assert!(b.profile_peers().is_empty());
+    assert!(b.paired_devices().is_empty());
 }
 
 // ---- 8. an oversized header is refused before it is buffered ----

@@ -1,20 +1,9 @@
-use super::*;
+use super::{
+    device_configuration::{StoredPolicyReport, StoredPolicyStatus},
+    *,
+};
 use std::borrow::Cow;
 use subc_protocol::session::HealthStatus;
-
-impl ExposureApplier for std::sync::Weak<RendezvousRuntime> {
-    fn supports_live_peer_names(&self) -> bool {
-        self.upgrade()
-            .is_some_and(|runtime| runtime.supports_live_peer_names())
-    }
-
-    fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
-        let runtime = self
-            .upgrade()
-            .ok_or_else(|| (vec!["peer runtime unavailable".into()], false))?;
-        runtime.apply(profile)
-    }
-}
 
 impl Default for HealthState {
     fn default() -> Self {
@@ -22,7 +11,6 @@ impl Default for HealthState {
             peers: std::sync::Mutex::new(HashMap::new()),
             audit_chain_broken: std::sync::Mutex::new(None),
             audit_oldest_retained_ms: std::sync::Mutex::new(None),
-            profile: std::sync::Mutex::new(None),
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
@@ -46,7 +34,7 @@ impl Default for HealthState {
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
             #[cfg(test)]
-            before_profile_snapshot: StdMutex::new(None),
+            before_policy_snapshot: StdMutex::new(None),
         }
     }
 }
@@ -685,98 +673,24 @@ impl HealthState {
             .sum()
     }
 
-    pub fn set_profile(&self, path: PathBuf, boot_bytes: &[u8], own_public_key: PublicKey) {
-        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(
-            ProfileHealthGauge::new(path, boot_bytes, own_public_key),
-        ));
-    }
-
-    pub fn set_profile_with_roster_classes(
-        &self,
-        path: PathBuf,
-        boot_bytes: &[u8],
-        own_public_key: PublicKey,
-        roster_class: Arc<dyn Fn(PublicKey) -> fed_core::profile::PeerExposureClass + Send + Sync>,
-    ) {
-        *self.profile.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(Arc::new(ProfileHealthGauge::new_with_roster_classes(
-                path,
-                boot_bytes,
-                own_public_key,
-                roster_class,
-            )));
-    }
-
-    pub fn install_exposure_applier(&self, applier: Arc<RendezvousRuntime>) {
-        if let Some(gauge) = self
-            .profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            // Shared owns health and the runtime owns Shared. Retaining the
-            // runtime here would keep both the store and profile worker alive.
-            gauge.install_applier(Arc::new(Arc::downgrade(&applier)));
-        }
-    }
-
     pub(super) fn expose_profiles(&self) -> Option<Vec<(String, usize, usize)>> {
-        if let Some(expose) = crate::lock_poison::lock(&self.stored_policy)
+        crate::lock_poison::lock(&self.stored_policy)
             .expose_profiles
             .clone()
-        {
-            return Some(expose);
-        }
-        let gauge = self
-            .profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .cloned()?;
-        Some(gauge.expose_profiles())
     }
 
-    pub(super) fn request_profile_reconcile(&self) {
-        if let Some(gauge) = self
-            .profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            gauge.request_reconcile();
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn reconcile_profile_now_for_test(&self) {
-        let gauge = self
-            .profile
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(gauge) = gauge {
-            gauge.reconcile_now();
-        }
-    }
-
-    fn profile_snapshot(&self) -> Option<crate::profile_health::ProfileHealthReport> {
-        if let Some(report) = crate::lock_poison::lock(&self.stored_policy).report.clone() {
-            return Some(report);
-        }
+    fn device_policy_report(&self) -> Option<StoredPolicyReport> {
         #[cfg(test)]
-        if let Some(hook) = self.before_profile_snapshot.lock().unwrap().take() {
+        if let Some(hook) = self.before_policy_snapshot.lock().unwrap().take() {
             hook();
         }
-        crate::lock_poison::lock(&self.profile)
-            .as_ref()
-            .map(|gauge| gauge.check())
+        crate::lock_poison::lock(&self.stored_policy).report.clone()
     }
 
     pub async fn report_async(
         self: &Arc<Self>,
     ) -> (HealthStatus, Option<String>, serde_json::Value) {
-        // Health reads no longer wait for a profile apply, but the snapshot
-        // still takes several std mutexes, so keep it off the async workers.
+        // The snapshot takes several std mutexes; keep it off async workers.
         let health = Arc::clone(self);
         let (issues, metrics) = run_blocking("health snapshot", move || {
             (health.issues(), health.snapshot())
@@ -1149,7 +1063,7 @@ impl HealthState {
 
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
-        let profile = self.profile_snapshot();
+        let profile = self.device_policy_report();
         let mut audit = self
             .audit_chain_broken
             .lock()
@@ -1236,9 +1150,9 @@ impl HealthState {
     }
 
     fn issues(&self) -> HealthIssues {
-        let profile_down = self
-            .profile_snapshot()
-            .is_some_and(|profile| profile.status.degrades_health());
+        let policy_down = self
+            .device_policy_report()
+            .is_some_and(|report| report.status != StoredPolicyStatus::Current);
         let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
         let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
         let candidate_publication = *self
@@ -1332,7 +1246,7 @@ impl HealthState {
                 bus_unreachable,
                 (rendezvous_down && !rendezvous_failure)
                     .then_some(Cow::Borrowed(RENDEZVOUS_REFUSED)),
-                profile_down.then_some(Cow::Borrowed(
+                policy_down.then_some(Cow::Borrowed(
                     "could not read or apply saved device sharing settings",
                 )),
                 devices_unavailable,

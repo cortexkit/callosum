@@ -112,48 +112,6 @@
     }
     #[cfg(test)]
     #[test]
-    fn profile_drift_is_degraded_not_failing() {
-        let root =
-            std::env::temp_dir().join(format!("fed-profile-health-runtime-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("profile.json");
-        let original = br#"{"device_key_path":"key","peers":[]}"#;
-        std::fs::write(&path, original).unwrap();
-
-        let health = HealthState::default();
-        health.set_rendezvous(RendezvousHealth::Connected);
-        health.set_profile(
-            path.clone(),
-            original,
-            DeviceKeypair::generate().unwrap().public(),
-        );
-        std::fs::write(
-            &path,
-            br#"{"device_key_path":"key","listen_addr":"127.0.0.1:3000","peers":[]}"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            health.status(),
-            (false, false),
-            "health reads return the cached state before reconciliation"
-        );
-        health
-            .profile
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .reconcile_now();
-        let (failing, degraded) = health.status();
-        assert!(!failing);
-        assert!(degraded);
-        assert_eq!(health.snapshot()["profile"]["status"], "drifted");
-
-        std::fs::remove_dir_all(root).unwrap();
-    }
-    #[cfg(test)]
-    #[test]
     fn dormant_health_is_degraded_not_failing() {
         let health = HealthState::default();
         health.set_dormant("peer-a", Instant::now() + Duration::from_secs(30));
@@ -1059,22 +1017,19 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn profile_reload_health_does_not_keep_runtime_and_store_alive() {
-        let (root, shared) = catalog_test_shared("profile-reload-ownership", vec![]);
-        let boot = br#"{"device_key_path":"key","peers":[]}"#;
-        let path = root.join("profile.json");
-        std::fs::write(&path, boot).unwrap();
+    async fn device_policy_health_does_not_keep_runtime_and_store_alive() {
+        let (root, shared) = catalog_test_shared("device-policy-ownership", vec![]);
         let health = Arc::clone(&shared.health);
-        health.set_profile(path, boot, shared.keypair.public());
         let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
         let runtime_lifetime = Arc::downgrade(&runtime);
         let store_lifetime = Arc::downgrade(&shared.store);
-        health.install_exposure_applier(Arc::clone(&runtime));
+        let worker = runtime.spawn_device_configuration_changes(0);
         shared.shutdown.cancel();
+        worker.await.unwrap();
         drop((runtime, shared));
         assert!(
             runtime_lifetime.upgrade().is_none(),
-            "the health profile worker must not retain its owning runtime"
+            "health must not retain its owning runtime"
         );
         assert!(
             store_lifetime.upgrade().is_none(),
@@ -1085,7 +1040,7 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn devices_read_profiles_follow_successful_live_reload_without_restart() {
+    async fn devices_read_groups_follow_committed_device_policy() {
         let (root, _store, manager, _prepared, _wire, health) =
             first_clean_activation_fixture().await;
         let shared = Arc::clone(&manager.runtime.shared);
@@ -1105,14 +1060,17 @@
             }]
         })
         .to_string();
-        let profile_path = root.join("profile.json");
-        std::fs::write(&profile_path, &boot).unwrap();
-        health.set_profile(
-            profile_path.clone(),
-            boot.as_bytes(),
-            shared.keypair.public(),
-        );
-        health.install_exposure_applier(Arc::clone(&inventory));
+        let worker = inventory.watch_device_configuration(0, Duration::from_secs(3600));
+        let boot = Profile::parse(&boot, shared.keypair.public()).unwrap();
+        shared.store.edit_device_configuration(|state| {
+            *state = crate::store::DeviceConfiguration::from_profile(&boot);
+            Ok(())
+        }).unwrap();
+        timeout(Duration::from_secs(30), async {
+            while health.expose_profiles() != Some(vec![("test".into(), 1, 1)]) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("initial permission group not applied");
         assert_eq!(
             inventory.devices_read().unwrap()["self"]["expose_profiles"],
             serde_json::json!([
@@ -1120,15 +1078,21 @@
             ])
         );
 
-        let mut reloaded: serde_json::Value = serde_json::from_str(&boot).unwrap();
-        reloaded["expose_profiles"]["reloaded"] = serde_json::json!({
-            "expose": [
-                {"module": "remote", "tool": "read"},
-                {"module": "remote", "tool": "write"}
-            ]
-        });
-        std::fs::write(&profile_path, reloaded.to_string()).unwrap();
-        health.reconcile_profile_now_for_test();
+        shared.store.edit_device_configuration(|state| {
+            state.groups.insert("reloaded".into(), crate::store::PermissionGroup {
+                expose: vec![
+                    serde_json::json!({"module":"remote","tool":"read"}),
+                    serde_json::json!({"module":"remote","tool":"write"}),
+                ],
+                share_operations: Vec::new(),
+            });
+            Ok(())
+        }).unwrap();
+        timeout(Duration::from_secs(30), async {
+            while health.expose_profiles() != Some(vec![("reloaded".into(), 2, 0), ("test".into(), 1, 1)]) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("new permission group not applied");
 
         assert_eq!(
             inventory.devices_read().unwrap()["self"]["expose_profiles"],
@@ -1136,9 +1100,10 @@
                 {"name":"reloaded","operation_count":2,"peers_using":0},
                 {"name":"test","operation_count":1,"peers_using":1}
             ]),
-            "the same runtime reports the profile accepted by live reload"
+            "the same runtime reports the permission groups accepted from the store"
         );
         shared.shutdown.cancel();
+        worker.await.unwrap();
         drop(inventory);
         drop(health);
         drop(manager);

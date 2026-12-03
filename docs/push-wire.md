@@ -1723,7 +1723,7 @@ metrics payload. It says whether the running daemon has applied the paired-devic
 configuration in its store, and is `null` until that configuration loads:
 
 ```json
-{"status":"deferred","restart_required":false,"error":"device sharing changes not yet applied: phone"}
+{"status":"deferred","error":"device sharing changes not yet applied: phone"}
 ```
 
 `status` is one of:
@@ -1733,8 +1733,6 @@ configuration in its store, and is `null` until that configuration loads:
 - `deferred`: the saved device policy could not yet be applied. Changes wake the
   runtime after daemon commits; a 10-second backstop also notices separate CLI
   commits and retries deferred work.
-- `drifted`: emitted by older releases when file-based settings required a
-  restart. It is not emitted for current store-backed configuration.
 
 `error` explains `unreadable` and `deferred`, and is absent otherwise.
 `restart_required` is true for `drifted`, and for every status once an apply

@@ -1,15 +1,67 @@
 use super::*;
-use crate::{
-    management_watch::LOCAL_BACKSTOP,
-    profile_health::{expose_profile_summaries, ProfileHealthReport},
-};
+use crate::management_watch::LOCAL_BACKSTOP;
 
 type GroupSummary = (String, usize, usize);
 
 #[derive(Default)]
 pub(super) struct StoredPolicyHealth {
     pub(super) expose_profiles: Option<Vec<GroupSummary>>,
-    pub(super) report: Option<ProfileHealthReport>,
+    pub(super) report: Option<StoredPolicyReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum StoredPolicyStatus {
+    Current,
+    Unreadable,
+    Deferred,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct StoredPolicyReport {
+    pub(super) status: StoredPolicyStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl StoredPolicyReport {
+    fn current() -> Self {
+        Self {
+            status: StoredPolicyStatus::Current,
+            error: None,
+        }
+    }
+
+    pub(super) fn unreadable(error: String) -> Self {
+        Self {
+            status: StoredPolicyStatus::Unreadable,
+            error: Some(error),
+        }
+    }
+
+    fn deferred(error: String) -> Self {
+        Self {
+            status: StoredPolicyStatus::Deferred,
+            error: Some(error),
+        }
+    }
+}
+
+/// Each permission group as (name, entry count, devices using it). The
+/// BTreeMap iteration orders the inventory by group name.
+pub(super) fn expose_profile_summaries(profile: &Profile) -> Vec<GroupSummary> {
+    profile
+        .expose_profiles
+        .iter()
+        .map(|(name, expose)| {
+            let peers_using = profile
+                .peers
+                .iter()
+                .filter(|peer| peer.expose_profile.as_deref() == Some(name.as_str()))
+                .count();
+            (name.clone(), expose.len(), peers_using)
+        })
+        .collect()
 }
 
 impl RendezvousRuntime {
@@ -34,7 +86,7 @@ impl RendezvousRuntime {
         {
             let mut health = crate::lock_poison::lock(&shared.health.stored_policy);
             health.expose_profiles = Some(expose_profile_summaries(&shared.profile));
-            health.report = Some(ProfileHealthReport::current());
+            health.report = Some(StoredPolicyReport::current());
         }
         tokio::spawn(async move {
             let mut backstop = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
@@ -57,14 +109,14 @@ impl RendezvousRuntime {
                     Ok(Ok(Some((next_revision, expose)))) => {
                         revision = next_revision;
                         health.expose_profiles = Some(expose);
-                        health.report = Some(ProfileHealthReport::current());
+                        health.report = Some(StoredPolicyReport::current());
                     }
                     Ok(Ok(None)) => {
-                        health.report = Some(ProfileHealthReport::current());
+                        health.report = Some(StoredPolicyReport::current());
                     }
                     Ok(Err(report)) => health.report = Some(report),
                     Err(error) => {
-                        health.report = Some(ProfileHealthReport::deferred(error.to_string()))
+                        health.report = Some(StoredPolicyReport::deferred(error.to_string()))
                     }
                 }
             }
@@ -74,11 +126,11 @@ impl RendezvousRuntime {
     /// External writers use their own SQLite connection. The backstop checks
     /// just the revision, so idle ticks never decode policy or change which
     /// device requests are admitted.
-    fn reload_device_configuration(
+    pub(super) fn reload_device_configuration(
         &self,
         last: u64,
-    ) -> Result<Option<(u64, Vec<GroupSummary>)>, ProfileHealthReport> {
-        let unreadable = |error: StoreError| ProfileHealthReport::unreadable(error.to_string());
+    ) -> Result<Option<(u64, Vec<GroupSummary>)>, StoredPolicyReport> {
+        let unreadable = |error: StoreError| StoredPolicyReport::unreadable(error.to_string());
         if self
             .shared
             .store
@@ -104,9 +156,9 @@ impl RendezvousRuntime {
                     .map(DeviceClass::exposure_class)
                     .unwrap_or_default()
             })
-            .map_err(ProfileHealthReport::unreadable)?;
+            .map_err(StoredPolicyReport::unreadable)?;
         self.apply(&profile).map_err(|(blocked, _)| {
-            ProfileHealthReport::deferred(format!(
+            StoredPolicyReport::deferred(format!(
                 "device sharing changes not yet applied: {}",
                 blocked.join(", ")
             ))

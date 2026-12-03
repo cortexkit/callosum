@@ -28,21 +28,17 @@ impl GrantPublisher {
         let runtime = self.0.get().and_then(std::sync::Weak::upgrade);
         let published = if let Some(runtime) = runtime.as_ref() {
             let runtime = Arc::clone(runtime);
+            runtime.management_signals().notify_device_configuration();
             tokio::time::timeout(PUBLICATION_LIMIT, async move {
-                let mut wake_profile = true;
                 let mut refreshing = false;
                 loop {
                     let check = Arc::clone(&runtime);
                     let (exists, ready) =
                         crate::blocking::run_blocking("pairing admission readiness", move || {
-                            if wake_profile {
-                                check.shared.health.request_profile_reconcile();
-                            }
                             check.granted_peer_readiness(peer)
                         })
                         .await
                         .unwrap_or_default();
-                    wake_profile = false;
                     if exists && !refreshing {
                         refreshing = true;
                         let runtime = Arc::clone(&runtime);
@@ -92,8 +88,8 @@ impl GrantPublisher {
 impl RendezvousRuntime {
     /// Whether a runtime already exists, and whether this grant can use it.
     fn granted_peer_readiness(&self, peer: PublicKey) -> (bool, bool) {
-        // A discovered runtime can already be verified, but adding the peer to
-        // the profile replaces its sender. Wait for the configured runtime.
+        // A discovered runtime can already be verified, but adding a paired
+        // device replaces its sender. Wait for the configured runtime.
         let (admission, registered) = {
             let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             let Some(entry) = peers.get(&peer) else {

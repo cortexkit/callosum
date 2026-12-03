@@ -156,17 +156,10 @@ async fn health_summary_names_newer_keys_seen_by_a_peer() {
 }
 
 #[tokio::test]
-async fn health_summary_names_inactive_saved_settings() {
+async fn health_summary_names_unreadable_device_policy() {
     let health = Arc::new(HealthState::default());
-    let path = std::env::temp_dir()
-        .join(format!("fed-health-summary-{}", std::process::id()))
-        .join("missing-profile.json");
-    health.set_profile(
-        path,
-        br#"{"device_key_path":"key","peers":[]}"#,
-        DeviceKeypair::generate().unwrap().public(),
-    );
-    health.reconcile_profile_now_for_test();
+    health.stored_policy.lock().unwrap().report =
+        Some(StoredPolicyReport::unreadable("store unavailable".into()));
     assert_health_summary(
         health.report_async().await,
         HealthStatus::Degraded,

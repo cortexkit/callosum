@@ -98,7 +98,6 @@ use crate::{
         OutboundCallFrame, PureDedupTracker, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
-    profile_health::ProfileHealthGauge,
     rdv_relay::{RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole},
     reachability::{PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES},
     reexport::{
@@ -386,10 +385,9 @@ pub struct HealthState {
     peers: std::sync::Mutex<HashMap<PublicKey, PeerHealthEntry>>,
     audit_chain_broken: std::sync::Mutex<Option<i64>>,
     audit_oldest_retained_ms: std::sync::Mutex<Option<u64>>,
-    profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
     stored_policy: StdMutex<device_configuration::StoredPolicyHealth>,
     #[cfg(test)]
-    before_profile_snapshot: StdMutex<Option<OneShotTestHook>>,
+    before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     rendezvous_credential_error: AtomicBool,
     identity_error: std::sync::Mutex<Option<&'static str>>,
@@ -894,16 +892,6 @@ struct AcceptRouterInner {
     local_membership: Option<Arc<LocalMembershipAuthority>>,
     #[cfg(test)]
     before_route_store: StdMutex<Option<OneShotTestHook>>,
-}
-
-pub(crate) trait ExposureApplier: Send + Sync {
-    /// Whether peer display names can be refreshed without replacing sessions.
-    fn supports_live_peer_names(&self) -> bool {
-        false
-    }
-
-    /// A failed transaction must leave every peer's static set unchanged.
-    fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)>;
 }
 
 pub(crate) enum ListenerHandshakeError {
@@ -2563,7 +2551,6 @@ source_files!(
         "runtime/peer_reload_tests.rs",
         "runtime/peer_supervision_tests.rs",
         "runtime/poisoned_admission_tests.rs",
-        "runtime/profile_deferred_health_tests.rs",
         "runtime/profile_reload_withdraw_tests.rs",
         "runtime/project_root_tests.rs",
         "runtime/pure_call_force_cancel_tests.rs",

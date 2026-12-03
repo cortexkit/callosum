@@ -1620,26 +1620,36 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
             },
         )
         .unwrap();
-    let profile = serde_json::json!({"device_key_path":"test.key", "peers":[],
-        "remote_pairing":{"profiles":{"app":"desktop"}}, "expose_profiles":{"desktop":{"expose":[]}}}).to_string();
-    std::fs::write(&rig.profile, &profile).unwrap();
+    rig.fixture
+        .store
+        .edit_device_configuration(|state| {
+            state
+                .groups
+                .insert("desktop".into(), crate::store::PermissionGroup::default());
+            state
+                .remote_pair_groups
+                .insert("app".into(), "desktop".into());
+            Ok(())
+        })
+        .unwrap();
+    let boot_revision = rig.fixture.store.device_configuration_revision().unwrap();
     let own = rig.fixture.local.clone();
     let shared = Arc::new(Shared::for_test(
         own.clone(),
-        Profile::parse(&profile, own.public()).unwrap(),
+        Profile::parse("{}", own.public()).unwrap(),
         rig.fixture.store.clone(),
         &rig.fixture.dir,
     ));
-    shared
-        .health
-        .set_profile(rig.profile.clone(), profile.as_bytes(), own.public());
     let (_, router, runtime) = build_runtimes_with_control(shared.clone());
-    shared.health.install_exposure_applier(runtime.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = Arc::new(router);
     let serving = router.remote_pairing();
-    serving.configure(rig.config());
+    let config = || CpairConfig {
+        profile: None,
+        ..rig.config()
+    };
+    serving.configure(config());
     let listener = tokio::spawn(run_listener(
         listener,
         own.clone(),
@@ -1652,9 +1662,15 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
 
     // The status variant seeds a settled receipt through a store-backed hub
     // with no live runtime, so the status responder alone must publish it.
-    if !recover_status {
+    let mut policy_watch = if recover_status {
+        let detached = RemotePairHub::new(Arc::clone(&rig.fixture.store));
+        detached.configure(config());
+        rig.hub = detached;
+        None
+    } else {
         rig.hub = serving;
-    }
+        Some(runtime.spawn_device_configuration_changes(boot_revision))
+    };
     let mut link = rig.control().await;
     let mut device = rig.opened(&mut link).await;
     let attempt = rig.confirm(&mut link, &mut device).await;
@@ -1666,6 +1682,7 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
     assert_eq!(device.next().await, granted);
     if recover_status {
         assert!(!router.pinned_keys().contains(&rig.device.public()));
+        policy_watch = Some(runtime.spawn_device_configuration_changes(boot_revision));
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let mut noise = initiate_remote_pairing(
             &mut stream,
@@ -1712,6 +1729,7 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
         .await
         .expect("accepted app must finish ordinary hello");
     shared.shutdown.cancel();
+    policy_watch.unwrap().await.unwrap();
     listener.await.unwrap();
 }
 

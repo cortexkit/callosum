@@ -35,7 +35,7 @@ pub(crate) struct Computer {
     pub(crate) addr: SocketAddr,
     pub(crate) profile: PathBuf,
     pub(crate) mid: MachineId,
-    /// The profile writer lock the grant takes.
+    /// The writer lock used only by the legacy-grant deadline fixture.
     pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
     shutdown: CancellationToken,
     runtime: Arc<RendezvousRuntime>,
@@ -86,30 +86,35 @@ impl Computer {
         mid: u8,
         relay_control: Option<crate::rdv_relay::RelayControlHandle>,
     ) -> Self {
-        Self::with_profile_applier(keypair, peers, mid, relay_control, true).await
+        Self::with_policy_watch(keypair, peers, mid, relay_control, true).await
     }
 
-    async fn with_profile_applier(
+    async fn with_policy_watch(
         keypair: DeviceKeypair,
         peers: &[(PublicKey, &str)],
         mid: u8,
         relay_control: Option<crate::rdv_relay::RelayControlHandle>,
-        apply_profile: bool,
+        watch_policy: bool,
+    ) -> Self {
+        Self::with_grant_fixture(keypair, peers, mid, relay_control, watch_policy, false).await
+    }
+
+    async fn with_grant_fixture(
+        keypair: DeviceKeypair,
+        peers: &[(PublicKey, &str)],
+        mid: u8,
+        relay_control: Option<crate::rdv_relay::RelayControlHandle>,
+        watch_policy: bool,
+        legacy_grant: bool,
     ) -> Self {
         let dir = std::env::temp_dir().join(format!("cpair-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let key_path = dir.join("key.json");
         keypair.save(&key_path).unwrap();
         let profile = dir.join("profile.json");
-        std::fs::write(
-            &profile,
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "device_key_path": key_path,
-                "peers": [],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        if legacy_grant {
+            std::fs::write(&profile, br#"{"peers":[]}"#).unwrap();
+        }
         let store_path = dir.join("store.db");
         let store = store_at(&store_path);
         let credential = dir.join("credential.json");
@@ -152,19 +157,15 @@ impl Computer {
         let mid = MachineId::from_bytes([mid; 16]);
         store.record_machine_id(&mid).unwrap();
         let shutdown = CancellationToken::new();
-        let boot = std::fs::read_to_string(&profile).unwrap();
-        let parsed = fed_core::profile::Profile::parse(&boot, own).unwrap();
+        let parsed = fed_core::profile::Profile::parse("{}", own).unwrap();
         let shared = Arc::new(Shared {
             settings: None,
             shutdown: shutdown.clone(),
             ..Shared::for_test(Arc::clone(&keypair), parsed, Arc::clone(&store), &dir)
         });
-        shared
-            .health
-            .set_profile(profile.clone(), boot.as_bytes(), own);
         let (_, router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
-        if apply_profile {
-            shared.health.install_exposure_applier(Arc::clone(&runtime));
+        if watch_policy {
+            drop(runtime.spawn_device_configuration_changes(0));
         }
         let hub = router.cpair();
         hub.test_hooks.no_dial.store(true, Ordering::SeqCst);
@@ -172,7 +173,7 @@ impl Computer {
         hub.configure(CpairConfig {
             keypair: Arc::clone(&keypair),
             relay_control,
-            profile: Some(CpairProfile {
+            profile: legacy_grant.then(|| CpairProfile {
                 path: profile.clone(),
                 store_path: store_path.clone(),
                 lock: Arc::clone(&profile_lock),
@@ -260,10 +261,8 @@ impl Computer {
         .unwrap()
     }
 
-    fn profile_peers(&self) -> Vec<serde_json::Value> {
-        let document: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&self.profile).unwrap()).unwrap();
-        document["peers"].as_array().unwrap().clone()
+    fn paired_devices(&self) -> Vec<crate::store::PairedDevice> {
+        self.store.device_configuration().unwrap().devices
     }
 
     /// A process restart, as far as the window is concerned: the startup
@@ -1146,8 +1145,7 @@ fn cpair_grant_publication_timeout_sends_granted_and_warns_once() {
                 let (a, b) = ordered_keys();
                 let key = a.public();
                 let computer =
-                    Computer::with_profile_applier(b, &[(key, "Computer A")], 0xbb, None, false)
-                        .await;
+                    Computer::with_policy_watch(b, &[(key, "Computer A")], 0xbb, None, false).await;
                 let (id, mut peer) = scripted_dialer_with_code(&computer, &a).await;
                 let started = tokio::time::Instant::now();
                 confirm_scripted(&computer, id, &mut peer).await;
@@ -1159,7 +1157,7 @@ fn cpair_grant_publication_timeout_sends_granted_and_warns_once() {
                 assert_eq!(
                     computer.runtime.peer_count(),
                     0,
-                    "worker never applied the profile"
+                    "the stored device policy was not applied"
                 );
                 assert_eq!(computer.roster(key).unwrap().0, "local_verified");
                 let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
@@ -1180,8 +1178,7 @@ fn cpair_grant_publication_timeout_sends_granted_and_warns_once() {
 async fn cpair_grant_publication_does_not_report_withdrawn_grant() {
     let (a, b) = ordered_keys();
     let key = a.public();
-    let computer =
-        Computer::with_profile_applier(b, &[(key, "Computer A")], 0xbb, None, false).await;
+    let computer = Computer::with_policy_watch(b, &[(key, "Computer A")], 0xbb, None, false).await;
     let (id, mut peer) = scripted_dialer_with_code(&computer, &a).await;
     confirm_scripted(&computer, id, &mut peer).await;
     computer
@@ -1196,21 +1193,21 @@ async fn cpair_grant_publication_does_not_report_withdrawn_grant() {
 
 /// Both computers, through their real listeners and the dial loop, reach
 /// the same code; both operators confirm; each rosters the other as a
-/// verified computer with the transcript's machine id, and adds a profile
-/// entry that grants nothing.
+/// verified computer with the transcript's machine id, and stores the device
+/// without assigning a permission group.
 #[tokio::test]
 async fn two_computers_pair_end_to_end_over_loopback() {
     let (a, b) = pair().await;
     *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
     a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
-    let pairing_a = crate::computer_pairing::LocalPairing::new(
-        a.profile.clone(),
+    let pairing_a = crate::computer_pairing::LocalPairing::from_store(
         a.store_path.clone(),
+        Arc::clone(&a.store),
         a.key(),
     );
-    let pairing_b = crate::computer_pairing::LocalPairing::new(
-        b.profile.clone(),
+    let pairing_b = crate::computer_pairing::LocalPairing::from_store(
         b.store_path.clone(),
+        Arc::clone(&b.store),
         b.key(),
     );
     let id_b = open_via_op(&pairing_b, &b.hub, a.key()).await;
@@ -1267,15 +1264,11 @@ async fn two_computers_pair_end_to_end_over_loopback() {
         ))
     );
     for (computer, peer, name) in [(&a, b.key(), "Computer B"), (&b, a.key(), "Computer A")] {
-        let peers = computer.profile_peers();
+        let peers = computer.paired_devices();
         assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0]["public_key_hex"], peer.to_hex());
-        assert_eq!(peers[0]["name"], name);
-        assert!(
-            peers[0].get("expose_profile").is_none(),
-            "no permission group"
-        );
-        assert!(peers[0].get("computer_pairing").is_none(), "marker removed");
+        assert_eq!(peers[0].public_key, peer);
+        assert_eq!(peers[0].name, name);
+        assert!(peers[0].permission_group.is_none(), "no permission group");
     }
     assert_eq!(a.window(id_a).end_detail.as_deref(), Some("prompt"));
 }
@@ -1363,8 +1356,8 @@ async fn mismatching_codes_grant_nothing_on_either_side() {
     );
     assert_eq!(a.roster(b.key()), None);
     assert_eq!(b.roster(a.key()), None);
-    assert!(a.profile_peers().is_empty());
-    assert!(b.profile_peers().is_empty());
+    assert!(a.paired_devices().is_empty());
+    assert!(b.paired_devices().is_empty());
 }
 
 /// The grant compares the coordinates pinned at opening: a roster change
@@ -1394,7 +1387,7 @@ async fn grant_is_refused_when_the_pinned_coordinates_change() {
         "B granted nothing"
     );
     assert!(
-        b.profile_peers().is_empty(),
+        b.paired_devices().is_empty(),
         "the pending entry was removed"
     );
 }

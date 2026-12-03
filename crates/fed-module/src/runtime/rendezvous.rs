@@ -823,23 +823,19 @@ impl AcceptRouter {
     }
 }
 
-impl ExposureApplier for RendezvousRuntime {
-    fn supports_live_peer_names(&self) -> bool {
-        self.shared.dispatch.federated_scopes.get().is_some()
-    }
-
-    fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+impl RendezvousRuntime {
+    /// Apply stored device policy without partially updating peer exposure sets.
+    pub(super) fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
         if self.profile_peers_changed(profile) {
-            // ProfileHealthGauge calls this on its dedicated blocking thread.
-            // Wait for old session teardown before a replacement runtime can
-            // admit the same public key.
+            // The store watcher calls this on the blocking pool. Wait for old
+            // session teardown before a replacement admits the same key.
             let Some(executor) = &self.executor else {
                 return Err((vec!["peer lifecycle executor unavailable".into()], false));
             };
             executor.block_on(self.reconcile_profile_peers(profile))?;
         }
         // Copy admission handles before locking any admission; concurrent peer-map
-        // updates must never wait for the gauge's authority locks.
+        // updates must never wait for admission's authority locks.
         let peers = {
             let map = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             profile
@@ -1709,9 +1705,9 @@ impl RendezvousRuntime {
             .shared
             .health
             .expose_profiles()
-            // Before a profile gauge is installed, report the boot profile.
+            // Before the watcher starts, report the boot policy.
             .unwrap_or_else(|| {
-                crate::profile_health::expose_profile_summaries(&self.shared.profile)
+                super::device_configuration::expose_profile_summaries(&self.shared.profile)
             });
         own["expose_profiles"] = serde_json::json!(expose_profiles
             .into_iter()

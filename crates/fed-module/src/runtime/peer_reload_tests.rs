@@ -1,30 +1,52 @@
 use super::*;
-use crate::profile_health::{ProfileHealthGauge, ProfileHealthStatus};
+use crate::store::{PairedDevice, PermissionGroup};
 
-const BOOT: &str = r#"{"device_key_path":"/tmp/fed-catalog-hub-test.key","peers":[]}"#;
-
-fn paired_profile(key: PublicKey) -> String {
-    serde_json::json!({
-        "device_key_path": "/tmp/fed-catalog-hub-test.key",
-        "expose_profiles": {"sim": {"expose": [{"module": "remote", "tool": "read"}]}},
-        "peers": [{
-            "name": "iPhone", "public_key_hex": key.to_hex(), "expose_profile": "sim",
-            "bind_identity": {"project_root": "/paired-project", "session": "paired-phone"}
-        }]
-    })
-    .to_string()
+fn commit_test_policy(store: &FedStore, key: Option<PublicKey>, widened: bool) {
+    store
+        .edit_device_configuration(|state| {
+            state.groups.clear();
+            state.devices.clear();
+            if let Some(key) = key {
+                let mut expose = vec![serde_json::json!({"module":"remote","tool":"read"})];
+                if widened {
+                    expose.push(serde_json::json!({"module":"remote","tool":"hidden"}));
+                }
+                state.groups.insert(
+                    "sim".into(),
+                    PermissionGroup {
+                        expose,
+                        share_operations: Vec::new(),
+                    },
+                );
+                state.devices.push(PairedDevice {
+                    name: "iPhone".into(),
+                    public_key: key,
+                    address: None,
+                    bind_session: "paired-phone".into(),
+                    permission_group: Some("sim".into()),
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
-async fn reload(gauge: Arc<ProfileHealthGauge>, path: PathBuf, raw: String) {
-    let report = tokio::task::spawn_blocking(move || {
-        std::fs::write(path, raw).unwrap();
-        gauge.reconcile_now();
-        gauge.check()
+async fn reload(runtime: &Arc<RendezvousRuntime>, key: Option<PublicKey>, widened: bool) {
+    let runtime = Arc::clone(runtime);
+    tokio::task::spawn_blocking(move || {
+        let revision = runtime
+            .shared
+            .store
+            .device_configuration_revision()
+            .unwrap();
+        commit_test_policy(&runtime.shared.store, key, widened);
+        assert!(runtime
+            .reload_device_configuration(revision)
+            .unwrap()
+            .is_some());
     })
     .await
     .unwrap();
-    assert_eq!(report.status, ProfileHealthStatus::Current, "{report:?}");
-    assert!(!report.restart_required, "{report:?}");
 }
 
 async fn connect_peer(runtime: &RendezvousRuntime, phone: &DeviceKeypair) -> ActivationPeer {
@@ -137,34 +159,13 @@ async fn stop_peers(runtime: &RendezvousRuntime) {
 
 #[tokio::test]
 async fn committed_device_configuration_wakes_peer_admission() {
-    use crate::store::{PairedDevice, PermissionGroup};
-
     let (root, shared) = catalog_test_shared("store-configuration-wake", Vec::new());
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
     // The local commit must reach admission even with the external-writer
     // backstop kept out of the way for the full duration of this test.
     let worker = runtime.watch_device_configuration(0, Duration::from_secs(3600));
     let key = DeviceKeypair::generate().unwrap().public();
-    shared
-        .store
-        .edit_device_configuration(|state| {
-            state.groups.insert(
-                "sim".into(),
-                PermissionGroup {
-                    expose: vec![serde_json::json!({"module":"remote","tool":"read"})],
-                    share_operations: Vec::new(),
-                },
-            );
-            state.devices.push(PairedDevice {
-                name: "iPhone".into(),
-                public_key: key,
-                address: None,
-                bind_session: "paired-phone".into(),
-                permission_group: Some("sim".into()),
-            });
-            Ok(())
-        })
-        .unwrap();
+    commit_test_policy(&shared.store, Some(key), false);
     timeout(Duration::from_secs(30), async {
         while !runtime.peers.lock().unwrap().contains_key(&key) {
             tokio::task::yield_now().await;
@@ -207,15 +208,70 @@ async fn committed_device_configuration_wakes_peer_admission() {
 }
 
 #[tokio::test]
+async fn deferred_device_policy_reports_health_until_the_store_update_applies() {
+    let (root, shared) = catalog_test_shared("deferred-device-policy", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let worker = runtime.watch_device_configuration(0, Duration::from_secs(3600));
+    let key = DeviceKeypair::generate().unwrap().public();
+    commit_test_policy(&shared.store, Some(key), false);
+    timeout(Duration::from_secs(30), async {
+        while shared.health.expose_profiles() != Some(vec![("sim".into(), 1, 1)]) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial permission group not applied");
+    let admission = assert_configured(&runtime, key);
+    let guard = admission.reconcile_lock.lock().await;
+    commit_test_policy(&shared.store, Some(key), true);
+    timeout(Duration::from_secs(30), async {
+        while shared.health.snapshot()["profile"]["status"] != "deferred" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blocked policy did not report deferred health");
+    assert_eq!(
+        shared.health.snapshot()["profile"],
+        serde_json::json!({
+            "status":"deferred", "error":"device sharing changes not yet applied: iPhone",
+        })
+    );
+    // Keep an unrelated transport failure from masking the policy's severity.
+    shared.health.set_for_peer(key, "iPhone", "established");
+    assert_eq!(shared.health.status(), (false, true));
+    assert_eq!(
+        admission.authority_snapshot().static_expose.as_ref(),
+        &[exposure_entry("remote", "read")]
+    );
+
+    drop(guard);
+    shared
+        .store
+        .management_signals
+        .notify_device_configuration();
+    timeout(Duration::from_secs(30), async {
+        while shared.health.expose_profiles() != Some(vec![("sim".into(), 2, 1)]) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pending permission group did not apply on retry");
+    assert_eq!(
+        shared.health.snapshot()["profile"],
+        serde_json::json!({"status":"current"})
+    );
+    assert_eq!(admission.authority_snapshot().static_expose.len(), 2);
+    shared.shutdown.cancel();
+    worker.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn grant_publication_waits_for_configured_replacement_of_discovered_peer() {
     let (root, shared) = catalog_test_shared("grant-publication-promotion", Vec::new());
     let (_, router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
-    let path = root.join("profile.json");
-    std::fs::write(&path, BOOT).unwrap();
-    shared
-        .health
-        .set_profile(path.clone(), BOOT.as_bytes(), shared.keypair.public());
-    shared.health.install_exposure_applier(Arc::clone(&runtime));
+    let worker = runtime.watch_device_configuration(0, Duration::from_secs(3600));
 
     let key = DeviceKeypair::generate().unwrap().public();
     discover(&runtime, key).await;
@@ -226,16 +282,16 @@ async fn grant_publication_waits_for_configured_replacement_of_discovered_peer()
         .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
         .unwrap();
     let lifecycle = runtime.peer_lifecycle.lock().await;
-    std::fs::write(&path, paired_profile(key)).unwrap();
+    commit_test_policy(&shared.store, Some(key), false);
     let publish = router
         .inner
         .grant_publisher
         .publish_granted_peer(&shared.store, key);
     tokio::pin!(publish);
-    // Refreshing this peer verifies the old runtime while profile promotion
+    // Refreshing this peer verifies the old runtime while policy reconciliation
     // is blocked. A verified admission plus the old sender is not sufficient.
     tokio::select! {
-        result = &mut publish => panic!("reported grant before profile promotion: {result:?}"),
+        result = &mut publish => panic!("reported grant before applying stored policy: {result:?}"),
         _ = timeout(Duration::from_secs(30), async {
             while !discovered.effective_verified() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -258,6 +314,8 @@ async fn grant_publication_waits_for_configured_replacement_of_discovered_peer()
     let configured = assert_configured(&runtime, key);
     assert!(!Arc::ptr_eq(&discovered, &configured));
     stop_peers(&runtime).await;
+    shared.shutdown.cancel();
+    worker.await.unwrap();
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -265,14 +323,6 @@ async fn grant_publication_waits_for_configured_replacement_of_discovered_peer()
 async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identity() {
     let (root, shared) = catalog_test_shared("discovered-profile-reload", Vec::new());
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
-    let path = root.join("profile.json");
-    std::fs::write(&path, BOOT).unwrap();
-    let gauge = Arc::new(ProfileHealthGauge::new(
-        path.clone(),
-        BOOT.as_bytes(),
-        shared.keypair.public(),
-    ));
-    gauge.install_applier(runtime.clone());
     let phone = DeviceKeypair::generate().unwrap();
     let key = phone.public();
     discover(&runtime, key).await;
@@ -283,7 +333,7 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
     );
     assert!(discovered.authority_snapshot().static_expose.is_empty());
     // Verification alone leaves the discovered peer unconfigured; the later
-    // file reload must also replace its identity and exposure.
+    // stored policy must also replace its identity and exposure.
     assert!(
         runtime
             .apply_roster_change(key, RosterEntry::local(LocalTrust::Verified, 1))
@@ -303,7 +353,7 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
     let (_, empty) = catalog_frame(next_frame(&mut old_wire).await);
     assert!(empty["modules"].as_array().unwrap().is_empty());
 
-    reload(gauge.clone(), path.clone(), paired_profile(key)).await;
+    reload(&runtime, Some(key), false).await;
     let configured = assert_configured(&runtime, key);
     assert!(!Arc::ptr_eq(&discovered, &configured));
     assert!(
@@ -354,12 +404,7 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
         .is_none());
     assert_eq!(identities[0].session, "paired-phone");
 
-    let mut widened: serde_json::Value = serde_json::from_str(&paired_profile(key)).unwrap();
-    widened["expose_profiles"]["sim"]["expose"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"module": "remote", "tool": "hidden"}));
-    reload(gauge.clone(), path.clone(), widened.to_string()).await;
+    reload(&runtime, Some(key), true).await;
     let (_, widened_catalog) = catalog_frame(next_frame(&mut wire).await);
     assert_eq!(
         widened_catalog["modules"][0]["tools"]
@@ -374,7 +419,7 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
     ));
 
     let trust = shared.store.roster_entry(key).unwrap();
-    reload(gauge, path, BOOT.into()).await;
+    reload(&runtime, None, false).await;
     assert!(
         matches!(next_frame(&mut wire).await.header, FedHeader::Bye { code, .. } if code == SNAPSHOT_ABSENT_BYE)
     );
@@ -400,16 +445,8 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
 async fn configured_peer_reload_before_discovery_keeps_owner_and_removes_without_revoking() {
     let (root, shared) = catalog_test_shared("configured-profile-reload", Vec::new());
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
-    let path = root.join("profile.json");
-    std::fs::write(&path, BOOT).unwrap();
-    let gauge = Arc::new(ProfileHealthGauge::new(
-        path.clone(),
-        BOOT.as_bytes(),
-        shared.keypair.public(),
-    ));
-    gauge.install_applier(runtime.clone());
     let key = DeviceKeypair::generate().unwrap().public();
-    reload(gauge.clone(), path.clone(), paired_profile(key)).await;
+    reload(&runtime, Some(key), false).await;
     let configured = assert_configured(&runtime, key);
     assert!(
         runtime
@@ -421,7 +458,7 @@ async fn configured_peer_reload_before_discovery_keeps_owner_and_removes_without
     assert_eq!(runtime.peer_count(), 1);
     assert!(runtime.apply_registry_snapshot(&[], 2).await);
     let trust = shared.store.roster_entry(key).unwrap();
-    reload(gauge, path, BOOT.into()).await;
+    reload(&runtime, None, false).await;
     assert_eq!(runtime.peer_count(), 0);
     assert!(!runtime.router.pinned_keys().contains(&key));
     assert!(shared.health.snapshot()["peers"].get("iPhone").is_none());

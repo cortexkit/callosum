@@ -138,54 +138,17 @@
     }
     #[cfg(test)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn uncached_profile_check_does_not_block_async_health_peer() {
+    async fn device_policy_health_snapshot_does_not_block_async_heartbeat() {
         let health = Arc::new(HealthState::default());
-        let root = temp_dir("profile-health-progress");
-        let path = root.join("profile.json");
-        let boot =
-            br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[]}},"peers":[]}"#;
-        let edited = br#"{"device_key_path":"key","expose_profiles":{"shared":{"expose":[{"module":"stub","tool":"read"}]}},"peers":[]}"#;
-        std::fs::write(&path, boot).unwrap();
-        health.set_profile(
-            path.clone(),
-            boot,
-            PublicKey::try_from_bytes([0x5a; 32]).unwrap(),
-        );
-        let gauge = Arc::clone(health.profile.lock().unwrap().as_ref().unwrap());
-        struct ParkedApplier(StdMutex<Option<Box<dyn FnOnce() + Send>>>);
-        impl ExposureApplier for ParkedApplier {
-            fn apply(&self, _: &Profile) -> Result<(), (Vec<String>, bool)> {
-                self.0.lock().unwrap().take().unwrap()();
-                Ok(())
-            }
-        }
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        gauge.install_applier(Arc::new(ParkedApplier(StdMutex::new(Some(Box::new(
-            move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-            },
-        ))))));
-        std::fs::write(&path, edited).unwrap();
-        let reconcile = tokio::task::spawn_blocking(move || gauge.reconcile_now());
-        tokio::task::spawn_blocking(move || {
-            entered_rx.recv_timeout(Duration::from_secs(30)).unwrap()
-        })
-        .await
-        .unwrap();
         let (park, progress) = super::async_progress_probe::probe();
-        *health.before_profile_snapshot.lock().unwrap() = Some(Box::new(park));
+        *health.before_policy_snapshot.lock().unwrap() = Some(Box::new(park));
         let work = tokio::spawn(async move { health.report_async().await });
         let progressed = progress.await.unwrap();
-        release_tx.send(()).unwrap();
         work.await.unwrap();
-        reconcile.await.unwrap();
         assert!(
             progressed,
-            "profile health blocked the async heartbeat until the check was released"
+            "device policy health blocked the async heartbeat"
         );
-        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     use super::*;
@@ -407,10 +370,6 @@
     #[cfg(test)]
     mod tombstone_durability {
         include!("tombstone_durability_tests.rs");
-    }
-    #[cfg(test)]
-    mod profile_deferred_health {
-        include!("profile_deferred_health_tests.rs");
     }
     #[cfg(test)]
     mod roster_retry_coalescing {
