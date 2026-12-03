@@ -999,6 +999,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "watch": "a74e9c78b1d1c5ccbfc7edfa6d12c33a05ecb6939752cbab7398f66e952cfe6b",
         }.items()
     },
+    **{
+        f"test-vectors/declared-operations-v3/{name}.json": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated declared operation reads and watches v3)",
+            "source_path": "crates/fed-module/src/runtime/own_declared_operations_tests.rs",
+        }
+        for name, sha256 in {
+            "app-refusals": "6328d5d4f300ee0adaebb9b090d48743948290c39d290cce60b86aea6bd9d0a9",
+            "computer-refusals": "6328d5d4f300ee0adaebb9b090d48743948290c39d290cce60b86aea6bd9d0a9",
+            "fingerprint-refusals": "0225bbd766cf45ef8c47bdc608b3099b7facf599ea438ebdf9be2ba7d26aaac1",
+            "release-phone": "696b7d72e4b5ee05c5f482b2d4bb2077188e87f065fea0b689561050c588ef30",
+            "simulator": "2ccf455da57614d58813e2cdb0f9cf5bf25349c5b07d2f8f31c462e1f96e561e",
+            "unproven-phone": "2ccf455da57614d58813e2cdb0f9cf5bf25349c5b07d2f8f31c462e1f96e561e",
+            "watch": "a74e9c78b1d1c5ccbfc7edfa6d12c33a05ecb6939752cbab7398f66e952cfe6b",
+        }.items()
+    },
     "test-vectors/local-management-watches-v1/cases.json": {
         "sha256": "9d599c359a0110f1ca2d8b062e7a138967a8b1e9cc7df8c4e4125bcd7061f5c3",
         "source_repo": "callosum (production-generated local management watch sequences v1)",
@@ -1413,6 +1429,8 @@ SCOPED_SCENARIO_IDS = {
             "unproven-phone", "watch",
         )
     },
+    "test-vectors/declared-operations-v3/release-phone.json": {"remote"},
+    "test-vectors/declared-operations-v3/watch.json": {"remote"},
 }
 
 

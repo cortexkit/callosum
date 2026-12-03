@@ -8,7 +8,6 @@ use subc_client_rs::HandlerOutcome;
 pub const DECLARED_OPERATION_SET: &str = "callosum.declared_operation_set";
 pub(crate) const OWN_READ: &str = "callosum.own_declared_operations_read";
 pub(crate) const OWN_WATCH: &str = "callosum.own_declared_operations_watch";
-pub(crate) const OWN_SET: &str = "callosum.own_declared_operation_set";
 
 pub(crate) fn is_own_declared_operation_call(
     module: &str,
@@ -17,7 +16,7 @@ pub(crate) fn is_own_declared_operation_call(
 ) -> bool {
     module == "callosum"
         && surface == CallSurfaceKind::Management
-        && matches!(name, OWN_READ | OWN_WATCH | OWN_SET)
+        && matches!(name, OWN_READ | OWN_WATCH)
 }
 
 pub(crate) fn class_admits_read(class: Option<DeviceClass>) -> bool {
@@ -25,13 +24,8 @@ pub(crate) fn class_admits_read(class: Option<DeviceClass>) -> bool {
 }
 
 pub(crate) fn identity_admits_own_call(identity: &subc_protocol::BindIdentity, name: &str) -> bool {
-    match name {
-        OWN_READ => {
-            identity.harness.starts_with("fed-phone:") || identity.harness.starts_with("fed-sim:")
-        }
-        OWN_SET => crate::consent_key::identity_admits(identity),
-        _ => false,
-    }
+    name == OWN_READ
+        && (identity.harness.starts_with("fed-phone:") || identity.harness.starts_with("fed-sim:"))
 }
 
 pub(crate) fn empty_params(params: &Value) -> bool {
@@ -39,10 +33,7 @@ pub(crate) fn empty_params(params: &Value) -> bool {
 }
 
 pub(super) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watches: bool) {
-    let mut operations = vec![
-        json!({"name": OWN_READ, "kind": "query"}),
-        json!({"name": OWN_SET, "kind": "mutate"}),
-    ];
+    let mut operations = vec![json!({"name": OWN_READ, "kind": "query"})];
     if supports_watches {
         operations.push(json!({"name": OWN_WATCH, "kind": "query", "delivery": "watch"}));
     }
@@ -285,15 +276,6 @@ impl From<RequestSurface> for PhoneOperationSurface {
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OwnSwitchParams {
-    module: String,
-    surface: RequestSurface,
-    name: String,
-    enabled: bool,
-}
-
 /// Bound to the serving session at construction, not to any JSON parameter.
 #[derive(Clone)]
 pub(crate) struct OwnDeclaredOperations {
@@ -361,39 +343,6 @@ impl OwnDeclaredOperations {
         Ok(serde_json::to_vec(&json!({"operations": rows})).expect("JSON values serialize"))
     }
 
-    async fn set(&self, params: OwnSwitchParams) -> Result<Vec<u8>, HandlerOutcome> {
-        let session = self.clone();
-        run_supervised_blocking(
-            &self.shared,
-            "own declared operation switch publication",
-            move || {
-                let (_, release_phone) = session.access()?;
-                let Some(roster) = session.admission.roster_entry().filter(|roster| {
-                    release_phone
-                        && roster.effective_verified()
-                        && roster.device_class == Some(DeviceClass::Phone)
-                }) else {
-                    return Err(not_exposed());
-                };
-                session.shared.sharing.set_declared_operation(
-                    &session.shared.store,
-                    session.peer,
-                    &roster,
-                    (params.module, params.surface.into(), params.name),
-                    params.enabled,
-                )?;
-                Ok(b"{}".to_vec())
-            },
-        )
-        .await
-        .map_err(|_| {
-            crate::sharing::error(
-                "fed_target_unavailable",
-                "could not save declared operation switch",
-            )
-        })?
-    }
-
     pub(crate) async fn serve(&self, name: &str, body: &[u8]) -> DispatchOutcome {
         let Ok(request) = serde_json::from_slice::<Value>(body) else {
             return own_call_error(bad_params("invalid management request"));
@@ -401,10 +350,6 @@ impl OwnDeclaredOperations {
         let result = match name {
             OWN_READ if empty_params(&request["params"]) => self.listing().await,
             OWN_READ => Err(bad_params("params must be {}")),
-            OWN_SET => match serde_json::from_value::<OwnSwitchParams>(request["params"].clone()) {
-                Ok(params) => self.set(params).await,
-                Err(_) => Err(bad_params("invalid declared operation switch params")),
-            },
             _ => return DispatchOutcome::NotExposed,
         };
         match result {

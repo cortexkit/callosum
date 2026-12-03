@@ -222,7 +222,19 @@ impl SwitchPeer {
             .unwrap()
     }
 
-    async fn finish(self, file: &str) {
+    async fn local_set(&self, enabled: bool) {
+        let mut params = switch(enabled);
+        params["fingerprint"] = json!(PublicKey::fingerprint(&self.harness.peer_public));
+        let result = handle_declared_operation_set(
+            Some(Arc::clone(&self.runtime)),
+            Some(&subc_protocol::Principal::Direct),
+            &json!({"params":params}),
+        )
+        .await;
+        assert!(matches!(result, HandlerOutcome::Response(body) if body == b"{}"));
+    }
+
+    async fn close(self) -> Vec<Value> {
         assert_eq!(
             self.dispatch.dispatched_calls(),
             0,
@@ -234,8 +246,13 @@ impl SwitchPeer {
             .unwrap()
             .unwrap();
         self.harness.cleanup();
-        let path = format!("../../test-vectors/declared-operations-v2/{file}.json");
-        let bytes = serde_json::to_string_pretty(&json!({"cases":self.cases})).unwrap() + "\n";
+        self.cases
+    }
+
+    async fn finish(self, file: &str) {
+        let cases = self.close().await;
+        let path = format!("../../test-vectors/declared-operations-v3/{file}.json");
+        let bytes = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
         if std::env::var_os("WRITE_OWN_DECLARED_OPERATIONS_VECTORS").is_some() {
             std::fs::write(path, bytes).unwrap();
         } else {
@@ -244,12 +261,32 @@ impl SwitchPeer {
     }
 }
 
-fn switch(name: &str, enabled: bool) -> Value {
-    json!({"module":"remote", "surface":"tool", "name":name, "enabled":enabled})
+fn switch(enabled: bool) -> Value {
+    json!({"module":"remote", "surface":"tool", "name":"search", "enabled":enabled})
 }
 
 #[tokio::test]
-async fn own_declared_operations_release_phone_reads_and_writes_without_exposure() {
+async fn own_declared_operations_release_phone_cannot_reenable_local_switch() {
+    let mut p = SwitchPeer::new(DeviceClass::Phone, true).await;
+    p.local_set(false).await;
+    let off = p.off();
+    assert_eq!(
+        off,
+        BTreeSet::from([("remote".into(), "tool".into(), "search".into())])
+    );
+
+    let (kind, body) = p.call(SET, switch(true)).await;
+    assert_eq!(kind, "error", "{body}");
+    assert_eq!(
+        (kind, body),
+        p.call("callosum.unknown_operation", json!({})).await
+    );
+    assert_eq!(p.off(), off);
+    p.close().await;
+}
+
+#[tokio::test]
+async fn own_declared_operations_release_phone_reads_without_exposure() {
     let mut p = SwitchPeer::new(DeviceClass::Phone, true).await;
     let (kind, before) = p.call(READ, json!({})).await;
     assert_eq!(kind, "response", "{before}");
@@ -257,10 +294,7 @@ async fn own_declared_operations_release_phone_reads_and_writes_without_exposure
     assert_eq!(before["operations"].as_array().unwrap().len(), 2);
     assert_eq!(before["operations"][0]["name"], "search");
     assert_eq!(before["operations"][0]["enabled"], true);
-    assert_eq!(
-        p.call(SET, switch("search", false)).await,
-        ("response".into(), json!({}))
-    );
+    p.local_set(false).await;
     assert_eq!(
         p.off(),
         BTreeSet::from([("remote".into(), "tool".into(), "search".into())])
@@ -269,10 +303,7 @@ async fn own_declared_operations_release_phone_reads_and_writes_without_exposure
     assert_eq!(kind, "response", "{after}");
     assert_eq!(after["operations"], p.inventory().await);
     assert_eq!(after["operations"][0]["enabled"], false);
-    assert_eq!(
-        p.call(SET, switch("search", true)).await,
-        ("response".into(), json!({}))
-    );
+    p.local_set(true).await;
     assert!(p.off().is_empty());
     assert_eq!(p.call(READ, json!({})).await.1, before);
     p.finish("release-phone").await;
@@ -284,28 +315,16 @@ async fn own_declared_operations_watch_matches_read_after_local_changes_and_dedu
     assert_eq!(p.subscribe(1, json!({})).await, FedHeader::Open { id: 1 });
     let initial = p.notice().await;
     assert_eq!(p.call(READ, json!({})).await.1, initial);
-    let local = |runtime: Arc<RendezvousRuntime>, peer, enabled| async move {
-        let mut params = switch("search", enabled);
-        params["fingerprint"] = json!(PublicKey::fingerprint(&peer));
-        let result = handle_declared_operation_set(
-            Some(runtime),
-            Some(&subc_protocol::Principal::Direct),
-            &json!({"params":params}),
-        )
-        .await;
-        assert!(matches!(result, HandlerOutcome::Response(body) if body == b"{}"));
-    };
-    let peer = p.harness.peer_public;
-    local(Arc::clone(&p.runtime), peer, false).await;
+    p.local_set(false).await;
     let off = p.notice().await;
     assert_eq!(off["operations"][0]["enabled"], false);
     assert_eq!(p.call(READ, json!({})).await.1, off);
-    local(Arc::clone(&p.runtime), peer, false).await;
+    p.local_set(false).await;
     assert!(
         timeout(Duration::from_millis(150), p.next()).await.is_err(),
         "unchanged rows emitted a notice"
     );
-    local(Arc::clone(&p.runtime), peer, true).await;
+    p.local_set(true).await;
     assert_eq!(p.notice().await, initial);
     p.finish("watch").await;
 }
@@ -324,34 +343,7 @@ async fn own_declared_operations_rejects_fingerprint_params() {
             code: "fed_bad_request".into()
         }
     );
-    let mut params = switch("search", false);
-    params["fingerprint"] = json!(fingerprint);
-    let (_, body) = p.call(SET, params).await;
-    assert_eq!(body["code"], "fed_bad_request");
-    assert!(p.off().is_empty());
     p.finish("fingerprint-refusals").await;
-}
-
-#[tokio::test]
-async fn own_declared_operations_refuses_undeclared_row() {
-    let mut p = SwitchPeer::new(DeviceClass::Phone, true).await;
-    let (_, body) = p.call(SET, switch("undeclared", false)).await;
-    assert_eq!(body["code"], "fed_bad_request");
-    assert!(p.off().is_empty());
-    p.finish("undeclared-refusal").await;
-}
-
-#[tokio::test]
-async fn own_declared_operations_refuses_required_off() {
-    let mut p = SwitchPeer::new(DeviceClass::Phone, true).await;
-    let (_, body) = p.call(SET, switch("write", false)).await;
-    assert_eq!(body["code"], "fed_bad_request");
-    assert!(p.off().is_empty());
-    assert_eq!(
-        p.call(SET, switch("write", true)).await,
-        ("response".into(), json!({}))
-    );
-    p.finish("required-refusal").await;
 }
 
 async fn empty_operations(class: DeviceClass, release: bool, file: &str) {
@@ -363,9 +355,6 @@ async fn empty_operations(class: DeviceClass, release: bool, file: &str) {
     );
     assert_eq!(p.subscribe(1, json!({})).await, FedHeader::Open { id: 1 });
     assert_eq!(p.notice().await, empty);
-    let (_, body) = p.call(SET, switch("search", false)).await;
-    assert_eq!(body["code"], "fed_not_exposed");
-    assert!(p.off().is_empty());
     p.finish(file).await;
 }
 
@@ -390,9 +379,6 @@ async fn refused_class(class: DeviceClass, file: &str) {
             code: "fed_not_exposed".into()
         }
     );
-    let (_, body) = p.call(SET, switch("search", false)).await;
-    assert_eq!(body["code"], "fed_not_exposed");
-    assert!(p.off().is_empty());
     p.finish(file).await;
 }
 

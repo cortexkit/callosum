@@ -1788,11 +1788,7 @@ impl PeerAdmission {
                 .roster_entry
                 .as_ref()
                 .and_then(|entry| entry.device_class);
-            if name == declared_operations::OWN_SET {
-                class == Some(DeviceClass::Phone)
-            } else {
-                declared_operations::class_admits_read(class)
-            }
+            declared_operations::class_admits_read(class)
         } else {
             match surface {
                 CallSurfaceKind::Tool => peer.exposes_tool(
