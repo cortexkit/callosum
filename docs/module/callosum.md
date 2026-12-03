@@ -45,16 +45,16 @@ These modules use Connected Devices:
 - Agents and Projects: hub moves use the `entorhinal/hub-move` switch;
 - Agent Coordination: it sends push notifications and agent notices, and sees
   which paired computers offer which modules;
-- Approvals: settings changes that need your approval can be approved on a
-  paired phone;
+- Approvals: cards that need your answer, such as settings changes and vault
+  access, can be answered on a paired phone.
 - Chat Views: the desktop app calls its operations through the app's
   permission group.
 
 ## How to use it
 
-Most commands talk to the running CortexKit daemon, so start it first. Commands
-that read the store need the daemon to have run at least once, because only the
-daemon creates the store.
+Most commands talk to the CortexKit daemon, which runs after `ck setup`.
+Commands that read the store need that daemon to have run at least once,
+because only it creates the store.
 
 ### Join your account
 
@@ -149,10 +149,10 @@ the one in front of you. The two computers must already be paired.
 - `ck callosum expose show` lists each paired device by name and key, with the
   tools and operations it may call.
 - `ck callosum roster list` lists every trusted device key on this computer,
-  with how it was trusted and whether it is still in your device settings.
-- `ck callosum devices --store <store path>` lists unacknowledged "device
+  with how it was trusted and whether it is still a configured device.
+- `ck callosum devices` lists unacknowledged "device
   joined" notices, and removed devices that are enrolling again and need
-  pairing again. You can set `FED_STORE_PATH` instead of passing `--store`.
+  pairing again.
 
 ### Remove a device
 
@@ -250,8 +250,8 @@ refuse it with `ck callosum devices cancel removal <id>` (or
 
 ### Router port mapping
 
-When a computer listens for connections and uses the CortexKit cloud
-(`/rendezvous`), Connected Devices asks your router to forward the listening
+When a computer listens for connections and router port mapping is on,
+Connected Devices asks your router to forward the listening
 port to it, using UPnP. It then checks from the CortexKit cloud that the port
 really is reachable before it shares the public address with your devices. The
 mapping lasts one hour and is renewed every 30 minutes. Connected Devices
@@ -288,8 +288,8 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 
 ### What it can reach
 
-- **The network.** It listens on the address in `/listen_addr`, if you set
-  one. It connects to the CortexKit cloud for your device list, addresses,
+- **The network.** It listens on the address in `/network/listen_address`, if
+  you set one. It connects to the CortexKit cloud for your device list, addresses,
   relayed links and push notifications. It talks to your router for port
   mapping, and it announces itself on the local network with mDNS.
 - **Your modules, for paired devices.** A paired device can call only the
@@ -311,7 +311,13 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   another one.
 - **The store** is a database at `cortexkit/callosum/store.db` in the CortexKit
   data directory. On Linux and macOS, that's `$XDG_DATA_HOME`, or
-  `~/.local/share` when it isn't set. Windows uses its own data folder.
+  `~/.local/share` when it isn't set. On Windows, the daemon defaults to
+  `%LOCALAPPDATA%\cortexkit\callosum\store.db`. Commands that open the store
+  directly currently look in `%APPDATA%\cortexkit\callosum\store.db` instead.
+  If those variables are unset, the daemon uses `%USERPROFILE%\AppData\Local`
+  and the commands use `%USERPROFILE%\AppData\Roaming`.
+  If those locations differ, set `FED_STORE_PATH` to the daemon's store before
+  running those commands. `XDG_DATA_HOME` overrides both defaults.
   It holds your paired devices and their types, pairing records, sharing
   switches, removal history, and a record of each device's calls. That record
   never includes call contents. Successful reads are counted per minute rather
@@ -320,8 +326,9 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 
 ### What it asks your approval for
 
-Connected Devices asks the CortexKit daemon to confirm these actions with a
-biometric or your device passcode before they take effect:
+Connected Devices asks the CortexKit daemon to confirm these actions with this
+computer's own prompt (see [Platform differences](#platform-differences))
+before they take effect:
 
 - pairing a phone or desktop app with a QR code, pairing two computers with
   `pair --computer`, and confirming a remote pairing;
@@ -333,10 +340,10 @@ biometric or your device passcode before they take effect:
   computer its own hub.
 
 Approving a join or a removal also needs the 12-digit code of that device.
-When a settings change needs your approval and the computer can't show a
-prompt, the daemon can ask a paired phone instead. The phone signs your answer
-after a biometric or device passcode check, and Connected Devices checks that
-signature before it accepts the answer.
+A small settings change is approved with this computer's own prompt. A larger
+one, or a change to settings approval itself, goes to a paired phone, which
+signs your answer after a biometric or passcode check. Connected Devices
+checks that signature before it accepts the answer.
 
 Turning a switch off, unpairing, and cancelling a join request don't need a
 prompt.
@@ -359,7 +366,8 @@ prompt.
   old sharing switches.
 - **mDNS is visible to your local network.** Anyone on the same network can see
   that this computer uses CortexKit. The announcement carries only a shortened
-  key fingerprint, never the key itself. Turn it off with `/mdns_advertise`.
+  key fingerprint, never the key itself. Turn it off with
+  `/network/announce_on_local_network`.
 - **A `sim` device has no authority.** A phone simulator's key can be read by
   other programs on the same computer, so a device paired as `sim` can't make
   approvals.
@@ -464,13 +472,12 @@ megabytes (1,048,576 bytes each).
 ## Commands
 
 You can also run each command as `ck-callosum <command>`, for example when
-`ck` isn't installed. Commands that take `--store <store path>` also read
-`FED_STORE_PATH`.
+`ck` isn't installed.
 
 - `ck callosum --help` (also `-h` or `help`): lists the commands.
 - `ck callosum --version` (also `-V`): prints the version and build commit.
   It touches no store, settings or network.
-- `ck callosum fingerprint [--store <store path>]`: prints this computer's
+- `ck callosum fingerprint`: prints this computer's
   fingerprint.
 - `ck callosum enroll --account-file <account path> [--signin-context-file <context path>] [--control-url <url>] [--device-name <name>] [--platform <platform>]`:
   enrolls this computer in your account.
@@ -489,26 +496,26 @@ You can also run each command as `ck-callosum <command>`, for example when
   paired phone runs a verified release build.
 - `ck callosum pair --computer <name or fingerprint>`: pairs two computers in
   your account.
-- `ck callosum pair --peer <name> (--window <seconds> [--peer-machine-id <id>] | --confirm-code <code>) [--class <type>] [--store <store path>]`:
+- `ck callosum pair --peer <name> (--window <seconds> [--peer-machine-id <id>] | --confirm-code <code>) [--class <type>]`:
   pairs a device you added by hand with `add-peer`.
-- `ck callosum verify-code --peer <name> [--confirm [--class <type>]] [--store <store path>]`:
+- `ck callosum verify-code --peer <name> [--confirm [--class <type>]]`:
   prints the code to compare for a device added by hand, and with `--confirm`
   confirms it.
-- `ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>] [--store <store path>]`:
+- `ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>]`:
   adds a device by its public key to the local store. Start Connected Devices
   first, then compare and confirm the key with `pair --peer`.
-- `ck callosum peer set-profile --peer <name> --profile <group> [--store <store path>]`:
+- `ck callosum peer set-profile --peer <name> --profile <group>`:
   gives a paired device a permission group.
-- `ck callosum expose show [--store <store path>]`: lists each device and the tools and
+- `ck callosum expose show`: lists each device and the tools and
   operations it may call.
-- `ck callosum expose add|remove --profile <group> --module <module> (--tool <tool> | --operation <operation>) [--store <store path>]`:
+- `ck callosum expose add|remove --profile <group> --module <module> (--tool <tool> | --operation <operation>)`:
   adds an entry to a permission group, or removes one. `add` creates a group
   if it doesn't exist. Removing the last entry leaves the group empty.
 - `ck callosum remote-pair allow <computer> (--classes phone,app | --off)`:
   lets a paired computer add phones or desktop apps to this one, or stops it.
 - `ck callosum remote-pair devices`: lists the phones and desktop apps you can
   add to another computer and the groups used for remote pairings to this one.
-- `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear) [--store <store path>]`:
+- `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear)`:
   chooses the permission group used when this computer receives a remote
   pairing of that class. Clearing it disables remote pairing for that class.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
@@ -520,32 +527,32 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum hub show`: shows the message hub and any conflict.
 - `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.
 - `ck callosum hub clear`: stops using a message hub.
-- `ck callosum devices [--store <store path>]`: lists device-joined notices
+- `ck callosum devices`: lists device-joined notices
   that need acknowledging, and removed devices that need pairing again.
-- `ck callosum devices ack <fingerprint> [--store <store path>]`: acknowledges
+- `ck callosum devices ack <fingerprint>`: acknowledges
   a device-joined notice.
 - `ck callosum devices list`: lists pending join and removal requests.
 - `ck callosum devices approve [join|removal] <id>`: approves a pending
   request after you type its 12-digit code.
 - `ck callosum devices cancel [join|removal] <id>`: refuses a pending request.
-- `ck callosum devices remove <key> [--rotate-token] [--account-file <account path>] [--store <store path>]`:
+- `ck callosum devices remove <key> [--rotate-token] [--account-file <account path>]`:
   removes a device from your account, or with `--rotate-token` replaces
   another device's account token instead.
 - `ck callosum devices remove --removal <id>`: confirms a pending removal by
   its id.
 - `ck callosum devices removal-cancel <id>`: cancels a pending removal.
-- `ck callosum roster list [--store <store path>]`: lists the device keys this
+- `ck callosum roster list`: lists the device keys this
   computer trusts.
-- `ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store path>]`:
+- `ck callosum roster retire --pubkey <hex> --expect-version <n>`:
   removes trust from an old key that's no longer a configured device.
-- `ck callosum roster set-class <device> phone|sim|app|computer [--store <store path>]`:
+- `ck callosum roster set-class <device> phone|sim|app|computer`:
   gives a type to a device paired by an older release that has none.
 - `ck callosum trust export <backup path>`: saves the trusted-device records from the
   store named by `FED_STORE_PATH`, for example from a backup copy.
 - `ck callosum trust import <backup path> --into <store folder>`: restores
   trusted-device records into a new store. Stop Connected Devices first
   (`ck module stop callosum`).
-- `ck callosum audit [--store <store path>]`: prints the latest 100 records of
+- `ck callosum audit`: prints the latest 100 records of
   device calls.
 
 ## Troubleshooting
@@ -581,9 +588,9 @@ reasons, separated by `;`. The reasons are:
 - **Message bus unreachable for N minutes.** Connected Devices couldn't publish
   device removals to Message Bus for at least a minute. Check that Message Bus
   is running. The reason clears after the next successful publish.
-- **Could not read or apply saved device sharing settings.** A stored device
-  or permission-group change hasn't been applied. Check the store and the
-  reported error before retrying.
+- **Could not read or apply saved device sharing settings.** Connected Devices
+  couldn't read or apply the saved devices and permission groups in its store.
+  Check the store and the reported error before retrying.
 - **Using default settings until your settings are approved.** Connected
   Devices is running with its built-in settings. Review and approve the
   settings in desktop Settings. If the upgrade lists settings from the
@@ -594,7 +601,8 @@ reasons, separated by `;`. The reasons are:
   computer couldn't list its network interfaces. Check its network connection.
 - **The network route for incoming device connections was lost.** The router
   port mapping was lost. Devices still connect on the local network or through
-  the relay. Check your router's UPnP setting, or turn off `/wan_port_mapping`.
+  the relay. Check your router's UPnP setting, or turn off
+  `/network/router_port_mapping`.
 - **A connection to a paired device failed.** A link to a device hit an error.
   It reconnects by itself; if this stays, check that device.
 - **Could not exchange shared feature lists with a paired device.** The lists
@@ -610,13 +618,13 @@ as unavailable.
 ### A phone can't connect
 
 - For QR pairing, the phone must reach this computer on the local network.
-  Check that both are on the same network and that `/listen_addr` is set. If
-  it still fails, pair from your account's list instead.
+  Check that both are on the same network and that `/network/listen_address`
+  is set. If it still fails, pair from your account's list instead.
 - If the QR code expired (after five minutes), run the command again. If the
   command says a device used the code but wasn't added, someone may have
   photographed the code: run it again.
 - Check that the computer's firewall allows inbound TCP on the port in
-  `/listen_addr`.
+  `/network/listen_address`.
 - If the phone app was reinstalled and its stored keys were cleared, the phone
   has a new key and is a new device to Connected Devices. Pair it again.
 
@@ -627,13 +635,13 @@ mapping can't make the computer reachable from the internet. Your devices then
 connect through the CortexKit cloud relay instead. The link stays end-to-end
 encrypted, so the relay sees only encrypted bytes. On the same local network,
 devices still connect directly. Nothing needs to change; you can set
-`/wan_port_mapping` to `false` to stop the router requests.
+`/network/router_port_mapping` to `false` to stop the router requests.
 
 ### A device shows unavailable
 
 - Make sure the device is on, online, and running CortexKit. A sleeping
   computer reconnects when it wakes.
-- Run `ck callosum devices --store <store path>`. A removed device that is
+- Run `ck callosum devices`. A removed device that is
   enrolling again appears there and needs pairing again.
 - A device that got a new key (a reinstall, a wiped store or a new computer)
   is a new device. Pair it again, then remove the old key with
