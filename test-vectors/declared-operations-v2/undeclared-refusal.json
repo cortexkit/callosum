@@ -1,0 +1,20 @@
+{
+  "cases": [
+    {
+      "body": {
+        "code": "fed_bad_request",
+        "message": "operation is not declared for phones"
+      },
+      "kind": "error",
+      "request": {
+        "method": "callosum.own_declared_operation_set",
+        "params": {
+          "enabled": false,
+          "module": "remote",
+          "name": "undeclared",
+          "surface": "tool"
+        }
+      }
+    }
+  ]
+}

@@ -270,10 +270,10 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
 /// to send another, and the snapshot's deduplication does not suppress it: the
 /// new one lists the phone consent-key operations.
 #[tokio::test]
-async fn a_late_verified_assertion_resends_the_catalog_with_the_consent_key_operations() {
+async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_switch_operations() {
     use crate::consent_key::{REGISTER_OPERATION, STATUS_OPERATION};
     let sample = sample();
-    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
     enroll(&harness, Some(DeviceClass::Phone), Some(&sample.key));
     let (session, forwarder, retention, mut outputs) =
         new_session(&mut harness, sample.handshake_hash);
@@ -308,6 +308,9 @@ async fn a_late_verified_assertion_resends_the_catalog_with_the_consent_key_oper
         Some(serde_json::json!([
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
+            {"name": "callosum.own_declared_operations_read", "kind": "query"},
+            {"name": "callosum.own_declared_operation_set", "kind": "mutate"},
+            {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
         ]))
     );
     forwarder.shutdown();

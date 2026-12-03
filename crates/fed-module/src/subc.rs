@@ -1316,6 +1316,7 @@ pub struct PeerDispatch {
     /// The peer's display name, for the notice a consent-key replacement
     /// posts.
     peer_name: String,
+    own_declared_operations: Option<crate::runtime::declared_operations::OwnDeclaredOperations>,
 }
 
 /// The shared consumer connection behind every [`PeerDispatch`].
@@ -2213,6 +2214,7 @@ impl PeerDispatch {
             pending_cancels: Arc::default(),
             federated_peer: None,
             peer_name: String::new(),
+            own_declared_operations: None,
         }
     }
 
@@ -2223,6 +2225,14 @@ impl PeerDispatch {
 
     pub(crate) fn with_peer_name(mut self, name: &str) -> Self {
         self.peer_name = name.to_string();
+        self
+    }
+
+    pub(crate) fn with_own_declared_operations(
+        mut self,
+        operations: crate::runtime::declared_operations::OwnDeclaredOperations,
+    ) -> Self {
+        self.own_declared_operations = Some(operations);
         self
     }
 
@@ -3162,6 +3172,20 @@ impl LocalDispatch for PeerDispatch {
         if crate::consent_key::is_phone_consent_key_call(module, surface, &name) {
             finish!(self.serve_consent_key_call(&body, framed).await);
         }
+        if crate::runtime::declared_operations::is_own_declared_operation_call(
+            module, surface, &name,
+        ) {
+            if framed {
+                finish!(DispatchOutcome::NotExposed);
+            }
+            let Some(operations) = self.own_declared_operations.as_ref() else {
+                finish!(DispatchOutcome::NotDispatched(
+                    "declared operation switches are not installed".into(),
+                    None
+                ));
+            };
+            finish!(operations.serve(&name, &body).await);
+        }
         let declaration_fence = prepared.declaration_fence.take();
         if declaration_fence.is_some() && (framed || surface == CallSurfaceKind::Management) {
             // The SDK's pinned unary API can neither send a framed body nor
@@ -3459,6 +3483,9 @@ fn peer_route_permits_call(
     // caller rule: a phone session whose release-build proof (App Attest on iOS) verified.
     if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
         return crate::consent_key::identity_admits(identity);
+    }
+    if crate::runtime::declared_operations::is_own_declared_operation_call(module, surface, name) {
+        return crate::runtime::declared_operations::identity_admits_own_call(identity, name);
     }
     if module == "claustrum" {
         if surface != CallSurfaceKind::Management {

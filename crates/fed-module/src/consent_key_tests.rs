@@ -436,9 +436,8 @@ fn the_caller_rule_needs_a_phone_harness_and_a_verified_release_build() {
 }
 
 /// The forwarder is the one place a peer call can skip the exposure check.
-/// Exactly two flags may bypass it: `consent_key_call`, which only
-/// `is_phone_consent_key_call` sets, and `declared`, which only a module's
-/// declaration grant for a release-proven phone sets (`declaration_fence`).
+/// Only the two fixed lists of built-in phone operations and a module's
+/// declaration grant for a release-proven phone may stand in for exposure.
 #[test]
 fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     let source = include_str!("forwarder.rs");
@@ -449,9 +448,17 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
             .count(),
         1
     );
+    assert_eq!(
+        production
+            .matches(
+                "let own_declared_operation_call = phone_switches::is_own_declared_operation_call("
+            )
+            .count(),
+        1
+    );
     for guarded in [
-        "!consent_key_call\n            && !declared\n            && !peer.configured_module(",
-        "!consent_key_call\n            && !declared\n            && !surface.exposed(",
+        "!consent_key_call\n            && !own_declared_operation_call\n            && !declared\n            && !peer.configured_module(",
+        "!consent_key_call\n            && !own_declared_operation_call\n            && !declared\n            && !surface.exposed(",
     ] {
         assert_eq!(production.matches(guarded).count(), 1, "{guarded}");
     }
@@ -464,9 +471,16 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     assert_eq!(production.matches("!declared").count(), 2);
     assert_eq!(production.matches("peer.configured_module(").count(), 1);
     assert_eq!(production.matches("surface.exposed(").count(), 1);
-    // The flag's own uses (set once, the class gate, the two guards, the
-    // ledger rule) plus the two calls of the list check: the default
-    // dispatch refusal and the flag itself.
+    // Each flag has a binding, a class gate, two exposure guards and the
+    // ledger rule. Its list predicate is called by the default dispatch
+    // refusal as well as by the binding.
     assert_eq!(production.matches("is_phone_consent_key_call(").count(), 2);
     assert_eq!(production.matches("consent_key_call").count(), 7);
+    assert_eq!(
+        production
+            .matches("is_own_declared_operation_call(")
+            .count(),
+        2
+    );
+    assert_eq!(production.matches("own_declared_operation_call").count(), 7);
 }

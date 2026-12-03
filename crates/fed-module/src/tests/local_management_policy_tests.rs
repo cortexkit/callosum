@@ -80,6 +80,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
         ("callosum.declared_operation_set", "direct caller"),
+        ("callosum.own_declared_operations_read", "none"),
+        ("callosum.own_declared_operations_watch", "none"),
+        ("callosum.own_declared_operation_set", "none"),
         ("callosum.pairing_qr_open", "direct caller"),
         ("callosum.pairing_qr_watch", "direct caller"),
         ("callosum.pairing_qr_confirm", "direct caller"),
@@ -264,7 +267,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
 
     let mut sorted_operations = found_operations.clone();
     sorted_operations.sort_unstable();
-    let mut expected_operations: Vec<_> = OPERATION_POLICY.iter().map(|(name, _)| *name).collect();
+    let mut expected_operations: Vec<_> = OPERATION_POLICY
+        .iter()
+        .filter_map(|(name, callers)| (*callers != "none").then_some(*name))
+        .collect();
     expected_operations.sort_unstable();
     assert_eq!(
         sorted_operations, expected_operations,
@@ -281,9 +287,14 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             row.to_ascii_lowercase().contains(caller_policy),
             "push-wire caller table does not state the policy for {operation}: {row}"
         );
+        let federation_rule = if *caller_policy == "none" {
+            "peers only:"
+        } else {
+            "never federated"
+        };
         assert!(
-            row.to_ascii_lowercase().contains("never federated"),
-            "push-wire caller table does not mark {operation} never federated: {row}"
+            row.to_ascii_lowercase().contains(federation_rule),
+            "push-wire caller table does not mark {operation} {federation_rule}: {row}"
         );
     }
 }

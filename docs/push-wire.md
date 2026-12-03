@@ -1616,6 +1616,40 @@ stays off after recovery.
 See [`declared-operations-v1`](../test-vectors/declared-operations-v1) for
 generated inventory members and switch replies.
 
+#### A phone's declared-operation switches on a paired computer
+
+Each paired computer serves these operations itself, without an expose-profile
+entry. The target is the calling device from the authenticated peer session,
+never a fingerprint supplied by the caller.
+
+- `callosum.own_declared_operations_read {}` is a query returning
+  `{"operations":[...]}`. Rows have exactly the shape and order of that
+  device's `declared_operations` in `devices_read`.
+- `callosum.own_declared_operations_watch {}` is a query with watch delivery.
+  Send `subscribe` with empty object params, not `call`. The first notice is
+  the read body; subsequent notices send the full body only when it changes.
+  Catalog, live exposure and switch changes wake the watch without polling;
+  intermediate changes may coalesce.
+- `callosum.own_declared_operation_set {module, surface, name, enabled}` is a
+  mutate returning `{}` without a prompt. It writes the same per-pairing
+  switch as the local-only `declared_operation_set`; either caller sees changes
+  made by the other. Off wins over the declaration, not over a separate
+  profile grant. A required operation cannot be turned off but can be
+  re-enabled. An operation not currently declared for the caller cannot be set.
+
+Only a phone whose current session has a verified release-build proof gets
+rows or can set a switch. Unproven phones and simulators can read and watch
+`{"operations":[]}` but cannot set a switch. Computers and apps cannot use
+any of the three operations. The federated catalog advertises the operations
+only to release-proven phones, and lists the watch only on a session that
+negotiated subscriptions. A caller outside the operation's policy gets
+`fed_not_exposed`. For an admitted caller, a `fingerprint` or other extra
+param, an undeclared row, or an attempt to disable a required row gets
+`fed_bad_request`, with no store change.
+
+See [`declared-operations-v2`](../test-vectors/declared-operations-v2) for
+generated phone replies, watch notices and refusals.
+
 ### Watching the inventory: `callosum.devices_watch`
 
 The desktop app and the `ck` terminal can follow device status instead of
@@ -2252,13 +2286,16 @@ applies to the waiting-call tools (`federation_call_when_online`,
 `federation_call_status` and `federation_call_cancel`) and to the tool-provider
 operations `role.describe` and `tool.catalog`.
 
-Two operations are the reverse: they are served only to peers and to no local
-caller. A local call to either answers `fed_bad_request`, as an unknown method does.
+These operations are the reverse: they are served only to peers and to no local
+caller. A local call answers `fed_bad_request`, as an unknown method does.
 
 | Operation | Local callers | Federation |
 | --- | --- | --- |
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's release-build proof (App Attest on iOS) verified, without an exposure entry (fed-wire.md §8.3) |
 | `callosum.consent_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_register` |
+| `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
+| `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
+| `callosum.own_declared_operation_set` | None | Peers only: a release-proven roster phone, without an exposure entry |
 
 Both consent-key operations include `computer` (this computer's static public
 key, 64 lowercase hex), `device_fingerprint` (the calling phone's fingerprint,

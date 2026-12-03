@@ -1,0 +1,46 @@
+{
+  "cases": [
+    {
+      "body": {
+        "code": "fed_bad_request",
+        "message": "params must be {}"
+      },
+      "kind": "error",
+      "request": {
+        "method": "callosum.own_declared_operations_read",
+        "params": {
+          "fingerprint": "1313131313131313131313131313131313131313131313131313131313131313"
+        }
+      }
+    },
+    {
+      "reply": {
+        "code": "fed_bad_request",
+        "type": "subscription_refused"
+      },
+      "request": {
+        "op": "callosum.own_declared_operations_watch",
+        "params": {
+          "fingerprint": "1313131313131313131313131313131313131313131313131313131313131313"
+        }
+      }
+    },
+    {
+      "body": {
+        "code": "fed_bad_request",
+        "message": "invalid declared operation switch params"
+      },
+      "kind": "error",
+      "request": {
+        "method": "callosum.own_declared_operation_set",
+        "params": {
+          "enabled": false,
+          "fingerprint": "1313131313131313131313131313131313131313131313131313131313131313",
+          "module": "remote",
+          "name": "search",
+          "surface": "tool"
+        }
+      }
+    }
+  ]
+}

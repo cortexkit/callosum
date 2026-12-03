@@ -72,10 +72,10 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
     forwarder::{
-        body_too_large_error_body, relayed_module_error_body, ServingDrain,
+        body_too_large_error_body, relayed_module_error_body, CallSurfaceKind, ServingDrain,
         NEVER_FEDERATE_MANAGEMENT_OPERATIONS,
     },
-    runtime::{CatalogWatchValue, DispatchAuthoritySnapshot, HealthState},
+    runtime::{declared_operations, CatalogWatchValue, DispatchAuthoritySnapshot, HealthState},
     store::{AuditEvent, FedStore},
     subc::ConsumerDispatchShared,
 };
@@ -1156,6 +1156,7 @@ pub(crate) struct SubscriptionRelay {
     limits: Arc<SubscriptionLimits>,
     health: Arc<HealthState>,
     routes: Arc<dyn WatchRoutes>,
+    own_declared_operations: Option<declared_operations::OwnDeclaredOperations>,
     entries: StdMutex<HashMap<u64, Entry>>,
     /// Set when every subscription of the session was ended together (key
     /// rotation, the daemon's drain, or the session closing). No subscription
@@ -1177,7 +1178,10 @@ impl SubscriptionRelay {
     /// Build the relay and start its two background tasks: the notice pump,
     /// and the watcher that ends subscriptions when the peer's authority, the
     /// local catalog or the daemon's drain notice says they must end.
-    pub(crate) fn new(parts: RelayParts) -> Arc<Self> {
+    pub(crate) fn new(
+        parts: RelayParts,
+        own_declared_operations: Option<declared_operations::OwnDeclaredOperations>,
+    ) -> Arc<Self> {
         let relay = Arc::new(Self {
             peer_fp: parts.peer.public_key.fingerprint(),
             peer: parts.peer,
@@ -1191,6 +1195,7 @@ impl SubscriptionRelay {
             limits: parts.limits,
             health: parts.health,
             routes: parts.routes,
+            own_declared_operations,
             entries: StdMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             lane: StdMutex::new(LaneState::default()),
@@ -1216,6 +1221,24 @@ impl SubscriptionRelay {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn own_declared_watch(
+        &self,
+        module: &str,
+        op: &str,
+    ) -> Option<&declared_operations::OwnDeclaredOperations> {
+        if op == declared_operations::OWN_WATCH
+            && declared_operations::is_own_declared_operation_call(
+                module,
+                CallSurfaceKind::Management,
+                op,
+            )
+        {
+            self.own_declared_operations.as_ref()
+        } else {
+            None
+        }
     }
 
     /// Handle an inbound `subscribe`. The session codec has already checked
@@ -1340,6 +1363,15 @@ impl SubscriptionRelay {
         {
             return Err(FED_NOT_EXPOSED);
         }
+        let own_watch = self.own_declared_watch(module, op).is_some();
+        if declared_operations::is_own_declared_operation_call(
+            module,
+            CallSurfaceKind::Management,
+            op,
+        ) && (!own_watch || !declared_operations::class_admits_read(snapshot.device_class))
+        {
+            return Err(FED_NOT_EXPOSED);
+        }
         if !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
             && snapshot.module_unavailable(module)
         {
@@ -1353,7 +1385,8 @@ impl SubscriptionRelay {
         // A module named by either the static profile or the org grant is
         // configured. An org grant of `Some([])` therefore leaves a statically
         // exposed module configured, and the exposure check refuses it.
-        if !declared
+        if !own_watch
+            && !declared
             && !self
                 .peer
                 .configured_module(module, static_expose, org_grant)
@@ -1361,7 +1394,9 @@ impl SubscriptionRelay {
         {
             return Err(FED_UNKNOWN_MODULE);
         }
-        let (concurrency, is_watch) = {
+        let (concurrency, is_watch) = if own_watch {
+            (WireConcurrency::ModuleManaged, true)
+        } else {
             let catalog = self.catalog.borrow();
             let Some(Ok(catalog)) = catalog.as_ref() else {
                 return Err(FED_TARGET_UNAVAILABLE);
@@ -1390,7 +1425,8 @@ impl SubscriptionRelay {
             return Err(FED_TARGET_UNAVAILABLE);
         }
         if NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
-            || (!declared
+            || (!own_watch
+                && !declared
                 && !self.peer.exposes_operation(
                     module,
                     op,
@@ -1409,6 +1445,13 @@ impl SubscriptionRelay {
             return Err(FED_NOT_EXPOSED);
         }
         let request = module_request(op, body).ok_or(FED_BAD_CALL)?;
+        if own_watch {
+            let request: serde_json::Value =
+                serde_json::from_slice(&request).map_err(|_| FED_BAD_CALL)?;
+            if !declared_operations::empty_params(&request["params"]) {
+                return Err("fed_bad_request");
+            }
+        }
         if !has_token {
             return Err(FED_SUBSCRIPTION_LIMIT);
         }
@@ -1457,12 +1500,17 @@ impl SubscriptionRelay {
             snapshot,
             cancelled,
         } = pending;
-        let declaration_fence = snapshot.declaration_only_fence(
-            &self.peer,
-            &module,
-            crate::forwarder::CallSurfaceKind::Management,
-            &op,
-        );
+        let own_watch = self.own_declared_watch(&module, &op);
+        let declaration_fence = if own_watch.is_some() {
+            None
+        } else {
+            snapshot.declaration_only_fence(
+                &self.peer,
+                &module,
+                crate::forwarder::CallSurfaceKind::Management,
+                &op,
+            )
+        };
         let subscribed = {
             let opening = timings
                 .measure(
@@ -1477,7 +1525,9 @@ impl SubscriptionRelay {
                 finish_open!();
             }
             let device_class = self.authority.device_class();
-            if declaration_fence.is_some()
+            if let Some(operations) = own_watch {
+                Ok((operations.watch(), device_class))
+            } else if declaration_fence.is_some()
                 && self
                     .authority
                     .still_exposed(&self.peer, &module, &op, &snapshot)
@@ -1922,6 +1972,20 @@ impl SubscriptionRelay {
                         || device_class != served.device_class
                     {
                         return Some((id, END_REVOKED));
+                    }
+                    if self
+                        .own_declared_watch(&served.module, &served.op)
+                        .is_some()
+                    {
+                        if !declared_operations::class_admits_read(snapshot.device_class) {
+                            return Some((id, END_REVOKED));
+                        }
+                        if snapshot.module_unavailable(&served.module) {
+                            return Some((id, END_MODULE_RESTARTED));
+                        }
+                        return snapshot
+                            .exposure_indeterminate
+                            .then_some((id, END_NOT_EXPOSED));
                     }
                     let still_watch = match catalog.as_ref() {
                         // A module missing from the catalog has gone away, and
@@ -2936,19 +3000,22 @@ mod tests {
             let (catalog, catalog_rx) = watch::channel(local);
             let health = Arc::new(HealthState::default());
             health.set_for_peer(peer.public_key, &peer.name, "established");
-            let relay = SubscriptionRelay::new(RelayParts {
-                peer: Arc::clone(&peer),
-                incarnation: INCARNATION.to_string(),
-                peer_max_body_bytes,
-                wire,
-                store: Arc::clone(&store),
-                authority: authority.clone(),
-                drain: Arc::clone(&drain),
-                catalog: catalog_rx,
-                limits: Arc::clone(&limits),
-                health: Arc::clone(&health),
-                routes: routes.clone(),
-            });
+            let relay = SubscriptionRelay::new(
+                RelayParts {
+                    peer: Arc::clone(&peer),
+                    incarnation: INCARNATION.to_string(),
+                    peer_max_body_bytes,
+                    wire,
+                    store: Arc::clone(&store),
+                    authority: authority.clone(),
+                    drain: Arc::clone(&drain),
+                    catalog: catalog_rx,
+                    limits: Arc::clone(&limits),
+                    health: Arc::clone(&health),
+                    routes: routes.clone(),
+                },
+                None,
+            );
             Self {
                 relay,
                 sent,
@@ -5165,19 +5232,22 @@ mod tests {
             let authority = ScriptedAuthority::verified(expose);
             authority.current.lock().unwrap().device_class = Some(class);
             authority.set_device_class(Some(class.as_str()));
-            let relay = SubscriptionRelay::new(RelayParts {
-                peer,
-                incarnation: INCARNATION.to_string(),
-                peer_max_body_bytes: PEER_MAX_BODY_BYTES,
-                wire,
-                store: Arc::clone(&store),
-                authority,
-                drain: Arc::clone(&drain),
-                catalog: catalog_rx,
-                limits: Arc::clone(&limits),
-                health,
-                routes,
-            });
+            let relay = SubscriptionRelay::new(
+                RelayParts {
+                    peer,
+                    incarnation: INCARNATION.to_string(),
+                    peer_max_body_bytes: PEER_MAX_BODY_BYTES,
+                    wire,
+                    store: Arc::clone(&store),
+                    authority,
+                    drain: Arc::clone(&drain),
+                    catalog: catalog_rx,
+                    limits: Arc::clone(&limits),
+                    health,
+                    routes,
+                },
+                None,
+            );
             relay
                 .on_subscribe(1, MODULE.to_string(), WATCH.to_string(), BODY.to_vec())
                 .await;

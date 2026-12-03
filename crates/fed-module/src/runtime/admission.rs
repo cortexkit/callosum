@@ -1775,15 +1775,24 @@ impl PeerAdmission {
             return Err("fed_admission_fenced");
         }
         let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
-        // The phone consent-key operations have no exposure entry; their
-        // rule here is the live roster class. The dispatch rechecks the
-        // session's verified assertion through its bind identity.
+        // These built-ins use the live roster class instead of an exposure
+        // entry. Unary dispatch checks the release proof on the bind identity.
         let exposed = if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
             state
                 .roster_entry
                 .as_ref()
                 .and_then(|entry| entry.device_class)
                 == Some(DeviceClass::Phone)
+        } else if declared_operations::is_own_declared_operation_call(module, surface, name) {
+            let class = state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class);
+            if name == declared_operations::OWN_SET {
+                class == Some(DeviceClass::Phone)
+            } else {
+                declared_operations::class_admits_read(class)
+            }
         } else {
             match surface {
                 CallSurfaceKind::Tool => peer.exposes_tool(

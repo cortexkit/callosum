@@ -1627,16 +1627,7 @@ impl RendezvousRuntime {
                             .peer_by_key(&key)
                             .map_or(&[][..], |peer| peer.expose.as_slice())
                     },
-                    |snapshot| {
-                        if snapshot.exposure_indeterminate {
-                            &[][..]
-                        } else {
-                            snapshot
-                                .org_grant_exposure
-                                .as_deref()
-                                .unwrap_or(&snapshot.static_expose)
-                        }
-                    },
+                    DispatchAuthoritySnapshot::declared_operation_profile_expose,
                 );
                 device["declared_operations"] = serde_json::json!(self
                     .shared
