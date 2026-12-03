@@ -1,7 +1,5 @@
 # Connected Devices
 
-## Intro
-
 Connected Devices (module id `callosum`) links your computers, phones and the
 CortexKit desktop app. It pairs each device with the others you own and
 connects them over end-to-end encrypted links. Your agents, approvals,
@@ -376,10 +374,11 @@ in the `/peers` list, and `/expose_profiles/share_operations` is that field of
 every permission group. Connected Devices doesn't declare its settings to the
 desktop app yet, so they're changed in `fed-profile.json`.
 
-The daemon checks the file every 30 seconds. It applies these changes without a
+Connected Devices checks the file every 30 seconds. It applies these changes without a
 restart: adding or removing a device, changing permission groups, and changing
 a device's `expose_profile`. Renaming a device usually applies too. Other
-changes need a daemon restart.
+changes take effect after you restart Connected Devices
+(`ck module restart callosum`).
 For a number field, leave the field out to get its default: `null` is refused.
 
 ### `/listen_addr`
@@ -630,7 +629,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum trust export <file>`: saves the trusted-device records from the
   store named by `FED_STORE_PATH`, for example from a backup copy.
 - `ck callosum trust import <file> --into <store folder>`: restores
-  trusted-device records into a new store. Stop the daemon first.
+  trusted-device records into a new store. Stop Connected Devices first
+  (`ck module stop callosum`).
 - `ck callosum audit [--store <store path>]`: prints the latest 100 records of
   device calls.
 
@@ -666,7 +666,8 @@ reasons, separated by `;`. The reasons are:
   is running. The reason clears after the next successful publish.
 - **Could not read or apply saved device sharing settings.** `fed-profile.json`
   can't be read, or it changed in a way that needs a restart, or a change
-  hasn't been applied yet. Fix the JSON if it's broken, or restart the daemon.
+  hasn't been applied yet. Fix the JSON if it's broken, or restart Connected Devices
+  (`ck module restart callosum`).
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
   Some links are down while others work. See the problems below.
 - **Could not find network addresses to share with paired devices.** The
