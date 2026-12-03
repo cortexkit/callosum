@@ -12,11 +12,36 @@ use subc_protocol::{
 // bounds delivery of the provider's GOODBYE to its writer queue.
 const PROVIDER_ROUTE_CLOSE_GRACE: Duration = Duration::from_secs(30);
 
-// Bounds one scope call to the daemon, including the wait for room in the SDK's
-// writer queue. The SDK bounds only the reply wait (10 s). Some scope calls run
-// while the shared scope state is locked, so an unbounded one would stall every
-// peer's dispatch.
+// Bounds a scope change, including retry delays and waiting for room in the
+// SDK's writer queue. Some calls hold shared scope state and would otherwise
+// stall every peer's dispatch.
 const SCOPE_CALL_DEADLINE: Duration = Duration::from_secs(15);
+const SCOPE_BUSY_INITIAL: Duration = Duration::from_millis(100);
+const SCOPE_BUSY_MAX: Duration = Duration::from_secs(2);
+
+async fn retry_busy_scope_call<
+    T,
+    F: std::future::Future<Output = Result<T, subc_client_rs::ScopeCallError>>,
+>(
+    mut send: impl FnMut() -> F,
+) -> Result<T, subc_client_rs::ScopeCallError> {
+    tokio::time::timeout(SCOPE_CALL_DEADLINE, async {
+        let mut delay = SCOPE_BUSY_INITIAL;
+        loop {
+            match send().await {
+                // The daemon has not established which launch owns the scope.
+                // It refused the whole change, so the same generation can retry.
+                Err(error) if error.code() == Some("busy") => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(SCOPE_BUSY_MAX);
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(subc_client_rs::ScopeCallError::Timeout))
+}
 
 struct ScopeSyncAck {
     results: Vec<ScopeRecordResult>,
@@ -713,10 +738,8 @@ impl FederatedScopes {
         Ok(task)
     }
 
-    /// Sends one `scope.apply` with a fresh generation, in generation order
-    /// with every other scope call and bounded by `SCOPE_CALL_DEADLINE`. A
-    /// deadline miss reads as `ScopeCallError::Timeout`: the daemon may still
-    /// have applied the change.
+    /// Sends `scope.apply` with a fresh generation, in generation order with
+    /// every other scope change. Only a whole-call `busy` refusal retries.
     async fn apply_scopes(
         &self,
         upsert: Vec<ScopeRecord>,
@@ -724,12 +747,11 @@ impl FederatedScopes {
     ) -> Result<ScopeApplyAck, String> {
         let _order = self.control.lock().await;
         let generation = self.generation().await?;
-        tokio::time::timeout(
-            SCOPE_CALL_DEADLINE,
-            self.handle.scope_apply(generation, upsert, end),
-        )
+        retry_busy_scope_call(|| {
+            self.handle
+                .scope_apply(generation, upsert.clone(), end.clone())
+        })
         .await
-        .unwrap_or(Err(subc_client_rs::ScopeCallError::Timeout))
         .map_err(|error| error.to_string())
     }
 
@@ -737,13 +759,9 @@ impl FederatedScopes {
     async fn sync_scopes(&self, records: Vec<ScopeRecord>) -> Result<ScopeSyncAck, String> {
         let _order = self.control.lock().await;
         let generation = self.generation().await?;
-        tokio::time::timeout(
-            SCOPE_CALL_DEADLINE,
-            self.handle.scope_sync(generation, records),
-        )
-        .await
-        .unwrap_or(Err(subc_client_rs::ScopeCallError::Timeout))
-        .map_err(|error| error.to_string())
+        retry_busy_scope_call(|| self.handle.scope_sync(generation, records.clone()))
+            .await
+            .map_err(|error| error.to_string())
     }
 
     async fn cleanup_uncertain_claims(&self, state: &mut ScopeState) {
