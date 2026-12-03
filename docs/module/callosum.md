@@ -370,9 +370,10 @@ prompt.
 Connected Devices reads its settings from `fed-profile.json`, a plain JSON
 file. The daemon passes its path in the `FED_PROFILE` variable. Commands that
 read it use `FED_PROFILE` too, or `~/.config/cortexkit/fed-profile.json` when it
-isn't set. Each key below is the JSON pointer of the field in that file.
-`<group>` stands for a permission group name and `<n>` for a device's position
-in the `/peers` list. Connected Devices doesn't declare its settings to the
+isn't set. Each key below is the field's JSON pointer in that file, without the parts you
+choose: `/peers/expose_profile` is the `expose_profile` field of every entry
+in the `/peers` list, and `/expose_profiles/share_operations` is that field of
+every permission group. Connected Devices doesn't declare its settings to the
 desktop app yet, so they're changed in `fed-profile.json`.
 
 The daemon checks the file every 30 seconds. It applies these changes without a
@@ -463,7 +464,7 @@ entries, and each entry names a `module` and either a `tool` or an `operation`.
 A device can call only what its group lists. Example:
 `{"app": {"expose": [{"module": "occipital", "operation": "session.details"}]}}`.
 
-### `/expose_profiles/<group>/share_operations`
+### `/expose_profiles/share_operations`
 
 Default: empty. Extra operations, each with a `module` and an `operation`,
 that devices in this group may call during short-lived share sessions. Vault
@@ -487,64 +488,64 @@ remove entries for you. Each entry has a display `name`, the device's
 `public_key_hex` and a `bind_identity` with a `session` name. The name is for
 display only and never identifies the device.
 
-### `/peers/<n>/expose_profile`
+### `/peers/expose_profile`
 
 Default: not set, which allows the device nothing. The permission group from
 `/expose_profiles` that this device gets.
 
-### `/peers/<n>/address`
+### `/peers/address`
 
 Default: not set, which means the device dials this computer. A fixed
 `host:port` this computer dials to reach the device.
 
-### `/peers/<n>/max_body_bytes`
+### `/peers/max_body_bytes`
 
 Default: `16777216` (16 MiB). Range: `4096` to `4294967295`. The largest call
 or reply body accepted on this device's link.
 
-### `/peers/<n>/max_in_flight`
+### `/peers/max_in_flight`
 
 Default: `64`. Range: `1` to `4096`. How many of this device's calls can run at
 once.
 
-### `/peers/<n>/max_subscriptions`
+### `/peers/max_subscriptions`
 
 Default: `16`. Range: `1` to `64`. How many live watches this device can hold
 open at once.
 
-### `/peers/<n>/keepalive_interval_ms`
+### `/peers/keepalive_interval_ms`
 
 Default: `15000` (15 seconds). Range: `1000` to `60000`. How often the link
 checks that the device is still there. A silent drop is noticed within three
 intervals.
 
-### `/peers/<n>/default_deadline_ms`
+### `/peers/default_deadline_ms`
 
 Default: `300000` (5 minutes). Range: `1` to `3600000`. The time limit put on
 each call this computer sends to the device. It's also how long a call waits
 for the link to come back.
 
-### `/peers/<n>/reconnect_grace_ms`
+### `/peers/reconnect_grace_ms`
 
 Default: `90000` (90 seconds). Range: `1000` to `300000`. How long waiting calls
 are held after the link pauses before they fail.
 
-### `/peers/<n>/ledger_retention_grace_ms`
+### `/peers/ledger_retention_grace_ms`
 
 Default: `86400000` (24 hours). How long records of finished changes are kept
 after the device confirms it has their results. These records make sure a
 retried change never runs twice.
 
-### `/peers/<n>/max_ledger_rows_per_peer`
+### `/peers/max_ledger_rows_per_peer`
 
 Default: `4096`. Minimum: `1`. The most change records kept for this device.
 
-### `/peers/<n>/max_ledger_bytes_per_peer`
+### `/peers/max_ledger_bytes_per_peer`
 
 Default: `268435456` (256 MiB). Minimum: `4096`. The most space change records
 for this device may use.
 
-### `/peers/<n>/ledger_dispatch_max_ms`
+### `/peers/ledger_dispatch_max_ms`
 
 Default: twice `default_deadline_ms`, at most `7200000` (2 hours); `600000`
 (10 minutes) with the default deadline. Range: `default_deadline_ms` to
