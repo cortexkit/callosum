@@ -8,15 +8,15 @@ pub const QR_PENDING_MS: u64 = 120_000;
 pub const QR_FAILED_TRIAL_CAP: i64 = 64;
 
 fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
-    let path: Option<String> = conn
+    let selected = conn
         .query_row(
-            "SELECT path FROM qr_credential_selector WHERE id = 1",
+            "SELECT path IS NOT NULL OR vault FROM qr_credential_selector WHERE id = 1",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, bool>(0),
         )
         .optional()?
-        .flatten();
-    if path.is_some() {
+        .unwrap_or(false);
+    if selected {
         super::enrollment::account_binding(conn)
     } else {
         Ok(None)
@@ -437,7 +437,7 @@ pub fn qr_cli_open(
     credential_path: &Path,
     now: u64,
 ) -> Result<i64, StoreError> {
-    open_window_row(path, psk, credential_path, now, |_| {
+    open_window_row(path, psk, Some(credential_path), now, |_| {
         Ok((class.to_string(), group.to_string(), None))
     })
 }
@@ -456,7 +456,7 @@ pub fn qr_cli_open_attest(
     credential_path: &Path,
     now: u64,
 ) -> Result<i64, StoreError> {
-    open_window_row(path, psk, credential_path, now, |tx| {
+    open_window_row(path, psk, Some(credential_path), now, |tx| {
         let Some(target) = key_with_fingerprint(tx, fingerprint, profile_peers)? else {
             return Err(sql_error(QrPairingError::new(format!(
                 "no paired device has fingerprint {fingerprint}"
@@ -468,6 +468,36 @@ pub fn qr_cli_open_attest(
         // The group is never used: an attest-only confirmation writes only
         // the proof, so the phone keeps the group it was paired with.
         Ok(("phone".to_string(), String::new(), Some(target)))
+    })
+}
+
+pub(crate) fn qr_cli_open_managed(
+    path: &Path,
+    psk: &[u8; 32],
+    class: &str,
+    group: &str,
+    attest: Option<&str>,
+    now: u64,
+) -> Result<i64, StoreError> {
+    open_window_row(path, psk, None, now, |tx| {
+        if let Some(fingerprint) = attest {
+            let peers = super::paired_devices::read(tx)?
+                .devices
+                .into_iter()
+                .map(|device| device.public_key)
+                .collect::<Vec<_>>();
+            let target = key_with_fingerprint(tx, fingerprint, &peers)?.ok_or_else(|| {
+                sql_error(QrPairingError::new(format!(
+                    "no paired device has fingerprint {fingerprint}"
+                )))
+            })?;
+            if let Some(reason) = attest_target_refusal(tx, target)? {
+                return Err(sql_error(QrPairingError::new(reason)));
+            }
+            Ok(("phone".into(), String::new(), Some(target)))
+        } else {
+            Ok((class.to_owned(), group.to_owned(), None))
+        }
     })
 }
 
@@ -524,7 +554,7 @@ fn attest_target_refusal(
 fn open_window_row(
     path: &Path,
     psk: &[u8; 32],
-    credential_path: &Path,
+    credential_path: Option<&Path>,
     now: u64,
     kind: impl FnOnce(
         &rusqlite::Transaction<'_>,
@@ -533,7 +563,9 @@ fn open_window_row(
     let mut conn = open_daemon_migrated_store(path)?;
     db((|| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        select_credential(&tx, Some(credential_path), now)?;
+        if let Some(credential_path) = credential_path {
+            select_credential(&tx, Some(credential_path), now)?;
+        }
         if !bound(&tx)? {
             tx.commit()?;
             return Err(sql_error(QrPairingError::with_guidance(
@@ -646,6 +678,16 @@ pub fn qr_cli_confirm(
     typed: &str,
     now: u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    qr_cli_confirm_managed(path, id, typed, now, None)
+}
+
+pub(crate) fn qr_cli_confirm_managed(
+    path: &Path,
+    id: i64,
+    typed: &str,
+    now: u64,
+    own: Option<PublicKey>,
+) -> Result<RdvPairingConfirmationOutcome, StoreError> {
     // The attest target is fixed when the window is inserted, so reading it
     // outside the confirmation transaction can't race a change to it.
     let attest_only = qr_cli_window(path, id, now)?.is_some_and(|row| row.attest_target.is_some());
@@ -680,6 +722,17 @@ pub fn qr_cli_confirm(
             tx.commit()?;
             return Ok(None);
         }
+        if own.is_some()
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
+                [peer.to_hex()],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            decline(&tx, &row, "declined", &digest, now)?;
+            tx.commit()?;
+            return Ok(None);
+        }
         let (version, enrollment): (u64, Option<String>) = tx.query_row("SELECT expected_roster_version, expected_enrollment_id FROM qr_pairing_windows WHERE id = ?1", [id], |r| Ok((sql_unsigned(r, 0)?, r.get(1)?)))?;
         let granted = roster_cli_compare_and_grant_tx(
             &tx,
@@ -703,6 +756,22 @@ pub fn qr_cli_confirm(
                     environment: fed_core::app_attest::Environment::Production,
                 });
             super::roster::roster_set_attestation_conn(&tx, peer, key.as_ref())?;
+            if let Some(own) = own {
+                super::paired_devices::record_paired_device(
+                    &tx,
+                    own,
+                    PairedDevice {
+                        public_key: peer,
+                        name: row
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| peer.fingerprint()[..8].to_owned()),
+                        address: None,
+                        bind_session: String::new(),
+                        permission_group: Some(row.group.clone()),
+                    },
+                )?;
+            }
             tx.execute(
                 "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
                 [id],
@@ -1048,6 +1117,17 @@ impl FedStore {
         with_registry_write_transaction(self, |tx| select_credential(tx, path, now))
     }
 
+    pub fn qr_select_vault_credential(&self, available: bool, now: u64) -> Result<(), StoreError> {
+        with_registry_write_transaction(self, |tx| {
+            tx.execute(
+                "INSERT INTO qr_credential_selector (id, path, vault) VALUES (1, NULL, ?1)
+                 ON CONFLICT(id) DO UPDATE SET path = NULL, vault = excluded.vault",
+                [available],
+            )?;
+            invalidate(tx, now)
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn observe_sql_for_test<F>(&self, observer: F) -> Result<(), StoreError>
     where
@@ -1065,6 +1145,6 @@ fn select_credential(
     path: Option<&Path>,
     now: u64,
 ) -> rusqlite::Result<()> {
-    tx.execute("INSERT INTO qr_credential_selector VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET path = excluded.path", [path.map(|p| p.to_string_lossy().into_owned())])?;
+    tx.execute("INSERT INTO qr_credential_selector (id, path, vault) VALUES (1, ?1, 0) ON CONFLICT(id) DO UPDATE SET path = excluded.path, vault = 0", [path.map(|p| p.to_string_lossy().into_owned())])?;
     invalidate(tx, now)
 }

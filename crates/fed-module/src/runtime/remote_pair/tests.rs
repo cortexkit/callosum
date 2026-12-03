@@ -523,6 +523,7 @@ mod ops_vectors {
                 control_ended: &active,
                 session_id: &row.session_id,
                 profile_pending: false,
+                stored_device: None,
             })
             .unwrap()
             .unwrap();

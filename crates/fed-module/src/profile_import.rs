@@ -80,6 +80,18 @@ impl LegacyProfile {
         };
         let document = fed_core::strict_json::parse(&bytes)
             .map_err(|error| format!("old device configuration: {error}"))?;
+        if let Some(cloud) = document.get("rendezvous").filter(|value| !value.is_null()) {
+            if cloud.get("account").and_then(Value::as_bool) != Some(true) {
+                return Err("old device configuration: rendezvous.account must be true".into());
+            }
+            if cloud
+                .get("device_token_path")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err("old device configuration: rendezvous.device_token_path must name the former credential".into());
+            }
+        }
         Ok(Some(Self {
             path: fs::canonicalize(path).map_err(|error| error.to_string())?,
             bytes,

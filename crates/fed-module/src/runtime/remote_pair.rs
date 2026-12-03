@@ -485,7 +485,8 @@ impl RemotePairHub {
         let Some(config) = self.config.get() else {
             return;
         };
-        let profile = config
+        #[cfg(test)]
+        let legacy_fixture = config
             .profile
             .as_ref()
             .map(|paths| (paths.path.clone(), paths.store_path.clone()));
@@ -493,10 +494,16 @@ impl RemotePairHub {
         let bound = control.clone();
         let own = config.keypair.public();
         let opened = run_blocking("remote pairing open", move || {
-            let profile = profile.and_then(|(path, db)| {
-                crate::cli::remote_pair::remote_profile(&path, &db, class)
-                    .ok()
-                    .flatten()
+            let profile = store
+                .remote_pair_profile(class)
+                .map_err(|error| error.to_string())?;
+            #[cfg(test)]
+            let profile = profile.or_else(|| {
+                legacy_fixture.and_then(|(path, db)| {
+                    crate::cli::remote_pair::remote_profile(&path, &db, class)
+                        .ok()
+                        .flatten()
+                })
             });
             let mut id = [0; 16];
             rand::rngs::OsRng

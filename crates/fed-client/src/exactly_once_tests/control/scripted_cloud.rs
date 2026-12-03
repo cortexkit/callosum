@@ -234,12 +234,10 @@ impl CloudScript {
             identity: DeviceKeypair::generate().unwrap(),
             peer: DeviceKeypair::generate().unwrap(),
             config: RendezvousConfig {
-                account: true,
                 control_url: format!("ws://{address}/v1/ws"),
                 relay_base_url: format!("ws://{address}"),
                 allow_insecure_relay: false,
                 allow_insecure_enrollment: false,
-                device_token_path: Default::default(),
             },
         }
     }

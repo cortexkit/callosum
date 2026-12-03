@@ -396,6 +396,7 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
             },
         );
         let challenger = PreparedSession {
+            limits: None,
             stream,
             noise,
             negotiated,

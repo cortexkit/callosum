@@ -34,6 +34,7 @@ pub struct LocalPairing {
     /// Held for every profile edit made inside this process. The profile is
     /// a file outside the store, so two edits that overlap would lose one.
     profile_writes: Arc<Mutex<()>>,
+    managed_store: Option<Arc<crate::store::FedStore>>,
 }
 
 impl LocalPairing {
@@ -43,6 +44,21 @@ impl LocalPairing {
             store,
             own,
             profile_writes: Arc::new(Mutex::new(())),
+            managed_store: None,
+        })
+    }
+
+    pub fn from_store(
+        store: PathBuf,
+        managed_store: Arc<crate::store::FedStore>,
+        own: PublicKey,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            profile: PathBuf::new(),
+            store,
+            own,
+            profile_writes: Arc::default(),
+            managed_store: Some(managed_store),
         })
     }
 
@@ -184,7 +200,13 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
     // this request is dropped while it runs.
     let outcome = crate::blocking::run_blocking("computer unpair", move || {
         let _guard = guard;
-        unpair(&pairing.profile, &pairing.store, &params.fingerprint)
+        let result = unpair(&pairing.store, &params.fingerprint);
+        if result.is_ok() {
+            if let Some(store) = &pairing.managed_store {
+                store.management_signals.notify_device_configuration();
+            }
+        }
+        result
     })
     .await;
     match outcome {
@@ -195,7 +217,7 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
         // `fed_` code only ever reaches a local caller.
         Ok(Err(UnpairError::UnknownPeer)) => error(
             "fed_not_paired",
-            "no device with that fingerprint is in the profile or on the roster",
+            "no device with that fingerprint is paired or on the roster",
         ),
         Ok(Err(UnpairError::Storage(message))) => {
             tracing::warn!(target: "callosum", "callosum.unpair failed: {message}");
@@ -285,13 +307,12 @@ pub async fn open(
             }) else {
                 return Ok(None);
             };
-            let in_profile = crate::cli::computer_pair::profile_names_peer(
-                &lookup.profile,
-                &lookup.store,
-                device.public_key,
-            )
-            .map_err(|error| error.to_string())?;
-            Ok((!in_profile).then_some(device.public_key))
+            let configured = crate::store::device_configuration_cli_read(&lookup.store)
+                .map_err(|error| error.to_string())?
+                .devices
+                .iter()
+                .any(|entry| entry.public_key == device.public_key);
+            Ok((!configured).then_some(device.public_key))
         },
     )
     .await;

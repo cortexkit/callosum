@@ -367,7 +367,8 @@ fn remote_pair_profile_recovers_before_after_and_without_a_durable_window() {
                         cancelled: &live,
                         control_ended: &live,
                         session_id: &window.session_id,
-                        profile_pending: true
+                        profile_pending: true,
+                        stored_device: None,
                     })
                     .unwrap(),
                 Ok(())
@@ -433,6 +434,7 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
                 control_ended: &cancellation,
                 session_id: &row.session_id,
                 profile_pending: false,
+                stored_device: None,
             })
             .unwrap()
     };

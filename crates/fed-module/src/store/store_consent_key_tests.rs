@@ -262,6 +262,7 @@ fn device_access_migrates_old_off_rows_and_imports_old_trust_documents() {
     pair_phone(&path, phone);
     let legacy = open_sqlite(&descriptor(&source)).unwrap();
     legacy.with_conn(|conn| {
+        undo_paired_device_schema_fixture(conn)?;
         conn.execute_batch("DROP TABLE device_access_choices; DROP TABLE device_access_revisions;
             DROP TABLE device_access_replays;
             DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 80;")?;

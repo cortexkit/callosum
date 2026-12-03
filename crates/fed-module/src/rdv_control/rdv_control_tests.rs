@@ -220,12 +220,10 @@ async fn relay_grant_of_seq_is_extracted_by_single_decode() {
         expires_at_ms: DecimalString::from(4_102_444_800_000_u64),
     };
     let config = fed_core::profile::RendezvousConfig {
-        account: true,
         control_url: "wss://control.example/v1/ws".into(),
         relay_base_url: "wss://relay.example".into(),
         allow_insecure_relay: false,
         allow_insecure_enrollment: false,
-        device_token_path: PathBuf::from("/tmp/unused-typed-grant"),
     };
     let (response, mut receive) = tokio::sync::oneshot::channel();
     let mut pending = PendingRelayGrants::new();
@@ -1491,12 +1489,13 @@ fn test_runtime_with_identity(
         keypair.clone(),
         store.clone(),
     ));
-    if let Some(config) = &profile.rendezvous {
+    if profile.rendezvous.is_some() {
         secrets
-            .initialize_credential(&config.device_token_path)
+            .initialize_credential(&root.join("device-token.json"))
             .unwrap();
     }
     let shared = Arc::new(Shared {
+        settings: None,
         remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(secrets),
         keypair,
@@ -1596,12 +1595,10 @@ fn authenticated_session_inputs(
             expires_at_ms: DecimalString::new("4102444800000").unwrap(),
         },
         fed_core::profile::RendezvousConfig {
-            account: true,
             control_url: "wss://control.example/v1/ws".to_string(),
             relay_base_url: "wss://relay.example".to_string(),
             allow_insecure_relay: false,
             allow_insecure_enrollment: false,
-            device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
         },
         ChallengeBody {
             challenge_id: "01J4K9M3T2D0RZ1P1A9P7D6V5Q".to_string(),
@@ -1708,12 +1705,10 @@ async fn deliver_server_message(
         expires_at_ms: DecimalString::new("4102444800000").unwrap(),
     };
     let config = fed_core::profile::RendezvousConfig {
-        account: true,
         control_url: "wss://control.example/v1/ws".to_string(),
         relay_base_url: "wss://relay.example".to_string(),
         allow_insecure_relay: false,
         allow_insecure_enrollment: false,
-        device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
     };
     let context = ControlSessionContext {
         shared,
@@ -3303,12 +3298,10 @@ async fn deliver_tombstone(
         expires_at_ms: DecimalString::new("4102444800000").unwrap(),
     };
     let config = fed_core::profile::RendezvousConfig {
-        account: true,
         control_url: "wss://control.example/v1/ws".to_string(),
         relay_base_url: "wss://relay.example".to_string(),
         allow_insecure_relay: false,
         allow_insecure_enrollment: false,
-        device_token_path: PathBuf::from("/tmp/fed-rdv-control.token"),
     };
     let context = ControlSessionContext {
         shared,
@@ -3376,12 +3369,10 @@ fn control_test_config(
         })
         .unwrap();
     fed_core::profile::RendezvousConfig {
-        account: true,
         control_url: format!("ws://{address}/v1/ws"),
         relay_base_url: "ws://relay.example".to_string(),
         allow_insecure_relay: true,
         allow_insecure_enrollment: false,
-        device_token_path,
     }
 }
 

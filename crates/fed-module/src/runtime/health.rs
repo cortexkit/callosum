@@ -23,6 +23,7 @@ impl Default for HealthState {
             audit_chain_broken: std::sync::Mutex::new(None),
             audit_oldest_retained_ms: std::sync::Mutex::new(None),
             profile: std::sync::Mutex::new(None),
+            stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
             identity_error: std::sync::Mutex::new(None),
@@ -720,6 +721,12 @@ impl HealthState {
     }
 
     pub(super) fn expose_profiles(&self) -> Option<Vec<(String, usize, usize)>> {
+        if let Some(expose) = crate::lock_poison::lock(&self.stored_policy)
+            .expose_profiles
+            .clone()
+        {
+            return Some(expose);
+        }
         let gauge = self
             .profile
             .lock()
@@ -753,6 +760,9 @@ impl HealthState {
     }
 
     fn profile_snapshot(&self) -> Option<crate::profile_health::ProfileHealthReport> {
+        if let Some(report) = crate::lock_poison::lock(&self.stored_policy).report.clone() {
+            return Some(report);
+        }
         #[cfg(test)]
         if let Some(hook) = self.before_profile_snapshot.lock().unwrap().take() {
             hook();

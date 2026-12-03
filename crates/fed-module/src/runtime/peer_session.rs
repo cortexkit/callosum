@@ -776,7 +776,11 @@ impl PeerSession {
             self.shared.health.set_ledger_capacity_for_peer(
                 peer.public_key,
                 &peer.name,
-                peer.max_ledger_bytes_per_peer,
+                self.shared
+                    .live_settings()
+                    .map_or(peer.max_ledger_bytes_per_peer, |live| {
+                        live.max_ledger_bytes_per_peer
+                    }),
                 self.negotiated.peer_max_body_bytes,
                 peer.max_in_flight,
             );
@@ -788,6 +792,7 @@ impl PeerSession {
                     reachability,
                     Arc::clone(&self.link.pure_dedup),
                 )
+                .with_settings(self.shared.settings.clone())
                 .with_quota_observer(
                     self.shared
                         .health
@@ -869,12 +874,15 @@ impl PeerSession {
             Arc::clone(&self.shared.store),
             fingerprint.clone(),
         ));
-        let retention = Arc::new(LedgerRetention::with_reachability(
-            Arc::clone(&self.shared.store),
-            fingerprint.clone(),
-            peer.ledger_retention_grace_ms,
-            Arc::clone(&reachability),
-        ));
+        let retention = Arc::new(
+            LedgerRetention::with_reachability(
+                Arc::clone(&self.shared.store),
+                fingerprint.clone(),
+                peer.ledger_retention_grace_ms,
+                Arc::clone(&reachability),
+            )
+            .with_settings(self.shared.settings.clone()),
+        );
         let admission = self.serving_admission(Arc::clone(&reachability));
         let forwarder = Forwarder::with_execution_budget_and_authority(
             dispatch,

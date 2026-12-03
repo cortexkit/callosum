@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     panic::{catch_unwind, AssertUnwindSafe},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -53,7 +53,7 @@ pub(crate) struct ProfileHealthReport {
 }
 
 impl ProfileHealthReport {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         Self {
             status: ProfileHealthStatus::Current,
             last_changed_unix_ms: None,
@@ -71,7 +71,7 @@ impl ProfileHealthReport {
         }
     }
 
-    fn unreadable(error: String) -> Self {
+    pub(crate) fn unreadable(error: String) -> Self {
         Self {
             status: ProfileHealthStatus::Unreadable,
             last_changed_unix_ms: None,
@@ -80,7 +80,7 @@ impl ProfileHealthReport {
         }
     }
 
-    fn deferred(error: String) -> Self {
+    pub(crate) fn deferred(error: String) -> Self {
         Self {
             status: ProfileHealthStatus::Deferred,
             last_changed_unix_ms: None,
@@ -198,7 +198,6 @@ fn same_except_exposure_and_peer_names(baseline: &Profile, candidate: &Profile) 
 /// setting reloads live (leave it out) or needs a restart (add it).
 #[derive(PartialEq)]
 struct NonExposure<'a> {
-    device_key_path: &'a Path,
     listen_addr: Option<&'a str>,
     mdns_advertise: bool,
     wan_port_mapping: bool,
@@ -211,12 +210,10 @@ struct NonExposure<'a> {
 
 #[derive(PartialEq)]
 struct RendezvousSettings<'a> {
-    account: bool,
     control_url: &'a str,
     relay_base_url: &'a str,
     allow_insecure_relay: bool,
     allow_insecure_enrollment: bool,
-    device_token_path: &'a Path,
 }
 
 #[derive(PartialEq)]
@@ -241,7 +238,6 @@ impl<'a> NonExposure<'a> {
     /// `profile`'s settings, keeping only the peers `other` also names.
     fn of(profile: &'a Profile, other: &Profile) -> Self {
         let Profile {
-            device_key_path,
             listen_addr,
             mdns_advertise,
             wan_port_mapping,
@@ -260,7 +256,6 @@ impl<'a> NonExposure<'a> {
             .collect::<Vec<_>>();
         shared_peers.sort_by_key(|peer| peer.public_key);
         Self {
-            device_key_path,
             listen_addr: listen_addr.as_deref(),
             mdns_advertise: *mdns_advertise,
             wan_port_mapping: *wan_port_mapping,
@@ -275,20 +270,16 @@ impl<'a> NonExposure<'a> {
 impl<'a> RendezvousSettings<'a> {
     fn of(config: &'a RendezvousConfig) -> Self {
         let RendezvousConfig {
-            account,
             control_url,
             relay_base_url,
             allow_insecure_relay,
             allow_insecure_enrollment,
-            device_token_path,
         } = config;
         Self {
-            account: *account,
             control_url,
             relay_base_url,
             allow_insecure_relay: *allow_insecure_relay,
             allow_insecure_enrollment: *allow_insecure_enrollment,
-            device_token_path,
         }
     }
 }

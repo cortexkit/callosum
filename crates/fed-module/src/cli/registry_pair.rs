@@ -1,11 +1,11 @@
 use super::*;
-use crate::store::{
-    rdv_cli_pairing_fingerprint_unavailable, rdv_cli_registry_pairing_devices,
-    RegistryPairingDevice,
-};
+#[cfg(test)]
+use crate::store::rdv_cli_pairing_fingerprint_unavailable;
+use crate::store::{rdv_cli_registry_pairing_devices, RegistryPairingDevice};
 use std::io::{self, BufRead, IsTerminal};
 
 const MISMATCH: &str = "That code doesn't match. Nothing was paired.";
+#[cfg(test)]
 const PENDING: &str = "registry_pairing";
 const SCRIPTED: &str =
     "ck callosum pair --device <fingerprint> --class <phone|sim|app|computer> --expose-profile <name>";
@@ -61,17 +61,153 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     let options = parse(args)?;
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     require_terminal(&options, terminal)?;
-    let profile = default_profile_path()?;
     let store = daemon_store_path(options.store.clone())
         .ok_or_else(|| CliError::usage("could not resolve the daemon store; set FED_STORE_PATH"))?;
-    execute(
+    execute_stored(
         options,
-        &profile,
         &store,
         terminal,
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
     )
+}
+
+fn execute_stored(
+    options: Options,
+    store: &Path,
+    terminal: bool,
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+) -> Result<(), CliError> {
+    require_terminal(&options, terminal)?;
+    let profile = read_device_policy(store)?;
+    let own = load_own_public_key(Some(store.to_path_buf()))?;
+    let devices = rdv_cli_registry_pairing_devices(store).map_err(device_store_error)?;
+    let available = |device: &RegistryPairingDevice| {
+        !device.unavailable
+            && device.public_key != own
+            && profile.peer_by_key(&device.public_key).is_none()
+    };
+    let code = |device: &RegistryPairingDevice| {
+        pairing_code(
+            own,
+            read_local_machine_id().as_ref(),
+            device.public_key,
+            None,
+        )
+    };
+    let begin = |device: &RegistryPairingDevice, class: &str, group: &str| {
+        if !available(device) {
+            return Err(CliError::usage(
+                "that account device is not available for pairing",
+            ));
+        }
+        declared_class(class)?;
+        let current = read_device_policy(store)?;
+        if !current.expose_profiles.contains_key(group) {
+            return Err(CliError::unknown_expose_profile(group));
+        }
+        validate_declared_exposure(&current, Some(group), class)?;
+        crate::store::rdv_cli_begin_registry_pair(
+            store,
+            device.public_key,
+            unix_now_ms().saturating_add(600_000),
+            &device.name,
+            group,
+            class,
+        )
+        .map_err(device_store_error)
+    };
+    let finish = |device: &RegistryPairingDevice, typed: &str, writer: &mut dyn Write| {
+        let confirmation = check_code(typed, &code(device), writer).and_then(|()| {
+            match crate::store::rdv_cli_confirm_registry_pair(store, device.public_key, own)
+                .map_err(device_store_error)?
+            {
+                RdvPairingConfirmationOutcome::Granted => Ok(()),
+                RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason } => {
+                    eprintln!(
+                        "ck-callosum: warning: trust granted; journal repair failed: {reason}"
+                    );
+                    Ok(())
+                }
+                _ => Err(CliError::usage(
+                    "no current pairing for that fingerprint; open a new pairing first",
+                )),
+            }
+        });
+        if let Err(error) = confirmation {
+            rdv_cli_delete_pairing_window(store, device.public_key).map_err(device_store_error)?;
+            return Err(error);
+        }
+        writeln!(writer, "Paired {}.", display_label(&device.name)).map_err(io_error)
+    };
+    if let Some(fingerprint) = options.device {
+        let device = devices.iter().find(|device| device.public_key.fingerprint() == fingerprint)
+            .filter(|device| !device.unavailable)
+            .ok_or_else(|| CliError::usage("that fingerprint is not an available account device; let the daemon sync first"))?;
+        if let Some(typed) = options.confirm_code {
+            return finish(device, &typed, writer);
+        }
+        begin(
+            device,
+            &require_flag(options.class, "--class")?,
+            &require_flag(options.expose_profile, "--expose-profile")?,
+        )?;
+        return writeln!(
+            writer,
+            "{}\nConfirm with: ck callosum pair --device {fingerprint} --confirm-code <code>",
+            code(device)
+        )
+        .map_err(io_error);
+    }
+    let selectable = devices
+        .iter()
+        .filter(|device| available(device))
+        .collect::<Vec<_>>();
+    if selectable.is_empty() {
+        return Err(CliError::usage(
+            "no unpaired devices in the account registry mirror; let the daemon sync first",
+        ));
+    }
+    for (index, device) in selectable.iter().enumerate() {
+        writeln!(
+            writer,
+            "{}. {} ({}) {}",
+            index + 1,
+            display_label(&device.name),
+            display_label(&device.platform),
+            &device.public_key.fingerprint()[..8]
+        )
+        .map_err(io_error)?;
+    }
+    let device = prompt(reader, writer, "Device number: ")?
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| selectable.get(i))
+        .ok_or_else(|| CliError::usage("choose one of the listed device numbers"))?;
+    let class = prompt(
+        reader,
+        writer,
+        "Device type (phone, sim, app or computer): ",
+    )?;
+    writeln!(
+        writer,
+        "Permission groups: {}",
+        profile
+            .expose_profiles
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+    .map_err(io_error)?;
+    let group = prompt(reader, writer, "Permission group: ")?;
+    writeln!(writer, "{}", code(device)).map_err(io_error)?;
+    let typed = prompt(reader, writer, "Type the code shown on the other device: ")?;
+    check_code(&typed, &code(device), writer)?;
+    begin(device, &class, &group)?;
+    finish(device, &typed, writer)
 }
 
 fn require_terminal(options: &Options, terminal: bool) -> Result<(), CliError> {
@@ -83,6 +219,7 @@ fn require_terminal(options: &Options, terminal: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn execute(
     options: Options,
     profile_path: &Path,
@@ -264,6 +401,7 @@ fn display_label(label: &str) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn code_for(loaded: &LoadedProfile, key: PublicKey) -> String {
     // Registry rows carry keys, not machine ids. Passing no peer id uses the
     // same v1 fallback as the existing ceremony, including for phones.
@@ -275,7 +413,11 @@ fn code_for(loaded: &LoadedProfile, key: PublicKey) -> String {
     )
 }
 
-fn check_code(typed: &str, expected: &str, writer: &mut impl Write) -> Result<(), CliError> {
+fn check_code(
+    typed: &str,
+    expected: &str,
+    writer: &mut (impl Write + ?Sized),
+) -> Result<(), CliError> {
     if normalized_code(typed) != normalized_code(expected) {
         writeln!(writer, "{MISMATCH}").map_err(io_error)?;
         return Err(CliError::new(EXIT_UNVERIFIED, ""));
@@ -315,6 +457,7 @@ pub(super) fn validate_exposure(loaded: &LoadedProfile, exposure: &str) -> Resul
     Ok(())
 }
 
+#[cfg(test)]
 fn add_pending(
     path: &Path,
     loaded: &mut LoadedProfile,
@@ -352,11 +495,13 @@ pub(super) fn add_pending_with_marker(
     Ok(name)
 }
 
+#[cfg(test)]
 fn open_window(store: &Path, key: PublicKey) -> Result<(), CliError> {
     rdv_cli_begin_pairing_ceremony_for_machine(store, key, unix_now_ms() + 600_000, None)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("pair window open failed: {error}")))
 }
 
+#[cfg(test)]
 fn remove_pending(path: &Path, loaded: &mut LoadedProfile, key: PublicKey) -> Result<(), CliError> {
     peers_array_mut(&mut loaded.document)?.retain(|peer| {
         peer["public_key_hex"].as_str() != Some(&key.to_hex()) || peer.get(PENDING).is_none()
@@ -364,6 +509,7 @@ fn remove_pending(path: &Path, loaded: &mut LoadedProfile, key: PublicKey) -> Re
     write_loaded_profile(path, loaded)
 }
 
+#[cfg(test)]
 fn cancel_owned_pending(
     path: &Path,
     store: &Path,
@@ -388,6 +534,7 @@ fn cancel_owned_pending(
     Ok(())
 }
 
+#[cfg(test)]
 fn confirm_pending(
     path: &Path,
     store: &Path,

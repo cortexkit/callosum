@@ -243,6 +243,25 @@ pub(crate) struct RemotePairProfile {
     pub digest: wire::Hash,
 }
 
+fn remote_pair_profile_conn(
+    conn: &rusqlite::Connection,
+    class: Class,
+) -> rusqlite::Result<Option<RemotePairProfile>> {
+    use sha2::{Digest, Sha256};
+    conn.query_row(
+        "SELECT permission_groups.name, permission_groups.expose, permission_groups.share_operations
+           FROM remote_pair_groups JOIN permission_groups ON permission_groups.name = remote_pair_groups.permission_group
+          WHERE remote_pair_groups.class = ?1",
+        [class.as_str()],
+        |row| {
+            let expose: String = row.get(1)?;
+            let share: String = row.get(2)?;
+            let bytes = format!("[{expose},{share}]");
+            Ok(RemotePairProfile { name: row.get(0)?, digest: Sha256::digest(bytes.as_bytes()).into() })
+        },
+    ).optional()
+}
+
 #[derive(Clone)]
 pub(crate) struct RemotePairWindow {
     pub wire: wire::Window,
@@ -694,6 +713,14 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn remote_pair_profile(
+        &self,
+        class: Class,
+    ) -> Result<Option<RemotePairProfile>, StoreError> {
+        self.store
+            .with_conn(|conn| remote_pair_profile_conn(conn, class))
+    }
+
     pub(crate) fn remote_pair_status(
         &self,
         device: PublicKey,
@@ -758,8 +785,18 @@ impl FedStore {
             }) else {
                 return Ok((Err(RefusalCode::NotAccountDevice), false));
             };
+            let stored_profile = grant
+                .stored_device
+                .map(|_| remote_pair_profile_conn(tx, window.class))
+                .transpose()?
+                .flatten();
+            let profile = if grant.stored_device.is_some() {
+                stored_profile.as_ref()
+            } else {
+                grant.profile
+            };
             if device.class != Some(window.class)
-                || grant.profile.is_none_or(|current| {
+                || profile.is_none_or(|current| {
                     current.name != window.profile.name || current.digest != window.profile.digest
                 })
             {
@@ -782,6 +819,19 @@ impl FedStore {
             )?;
             if window.class == Class::Phone {
                 super::roster::roster_set_attestation_conn(tx, device.key, grant.attestation)?;
+            }
+            if let Some((own, name)) = grant.stored_device {
+                super::paired_devices::record_paired_device(
+                    tx,
+                    own,
+                    PairedDevice {
+                        public_key: device.key,
+                        name: name.to_owned(),
+                        address: None,
+                        bind_session: String::new(),
+                        permission_group: Some(window.profile.name.clone()),
+                    },
+                )?;
             }
             let generation: u64 = tx.query_row(
                 "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
@@ -820,6 +870,9 @@ impl FedStore {
                 tracing::warn!(target: "store", "remote pairing committed; roster retirement journal repair failed: {error}");
             }
             self.management_signals.pairing_changed();
+            if grant.stored_device.is_some() {
+                self.management_signals.notify_device_configuration();
+            }
         }
         Ok(outcome)
     }
@@ -890,6 +943,7 @@ pub(crate) struct RemotePairGrant<'a> {
     pub control_ended: &'a tokio_util::sync::CancellationToken,
     pub session_id: &'a str,
     pub profile_pending: bool,
+    pub stored_device: Option<(PublicKey, &'a str)>,
 }
 
 #[cfg(test)]

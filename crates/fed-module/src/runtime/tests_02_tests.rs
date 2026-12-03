@@ -513,6 +513,7 @@ impl Shared {
         root: &Path,
     ) -> Self {
         Self {
+            settings: None,
             secrets: Default::default(),
             remote_pairing: Default::default(),
             keypair,
@@ -556,6 +557,7 @@ fn catalog_test_shared(label: &str, results: Vec<ScriptedCatalogResult>) -> (Pat
     (
         root.clone(),
         Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             catalog: CatalogClient::scripted(results),
@@ -2031,6 +2033,7 @@ impl Harness {
         self.admission.state.lock().unwrap().static_expose = peer.expose.clone().into();
         let dispatch = ConsumerDispatchShared::disconnected();
         let shared = Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             catalog,

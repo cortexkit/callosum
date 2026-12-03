@@ -17,6 +17,7 @@ use tokio::{sync::mpsc, time};
 const REMOTE_USAGE: &str =
     "usage: ck callosum remote-pair allow <computer> (--classes phone,app | --off)
        ck callosum remote-pair add <target-computer> <device> [--class phone|app]
+       ck callosum remote-pair set-profile --class phone|app (--profile NAME | --clear) [--store <store-path>]
        ck callosum remote-pair devices
 
 Allow or revoke remote pairing on the target computer. Run add and devices on
@@ -106,12 +107,78 @@ fn parse_vault_hold<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+    if args.first().is_some_and(|action| action == "set-profile") {
+        return set_profile(&args[1..]);
+    }
     run_command(
         args,
         REMOTE_USAGE,
         &["allow", "add", "devices"],
         parse_remote,
-    )
+    )?;
+    if args == [OsString::from("devices")] {
+        let store = require_device_store(None)?;
+        let configuration =
+            crate::store::device_configuration_cli_read(&store).map_err(device_store_error)?;
+        for class in ["phone", "app"] {
+            let group = configuration
+                .remote_pair_groups
+                .get(class)
+                .map_or("not set", String::as_str);
+            println!("{class} permission group: {group}");
+        }
+    }
+    Ok(())
+}
+
+fn set_profile(args: &[OsString]) -> Result<(), CliError> {
+    let mut class = None;
+    let mut profile = None;
+    let mut store = None;
+    let mut clear = false;
+    let mut i = 0;
+    while i < args.len() {
+        match string_arg(&args[i], "flag")?.as_str() {
+            "--class" if class.is_none() => {
+                class = Some(parse_string_flag(args, &mut i, "--class")?)
+            }
+            "--profile" if profile.is_none() => {
+                profile = Some(parse_string_flag(args, &mut i, "--profile")?)
+            }
+            "--clear" if !clear => {
+                clear = true;
+                i += 1;
+            }
+            "--store" if store.is_none() => store = Some(parse_path_flag(args, &mut i, "--store")?),
+            "-h" | "--help" if args.len() == 1 => {
+                println!("{REMOTE_USAGE}");
+                return Ok(());
+            }
+            _ => return Err(CliError::usage(REMOTE_USAGE)),
+        }
+    }
+    let class = class
+        .as_deref()
+        .and_then(parse_class)
+        .ok_or_else(|| CliError::usage(REMOTE_USAGE))?;
+    if clear == profile.is_some() {
+        return Err(CliError::usage(REMOTE_USAGE));
+    }
+    with_device_edit(store, |state, _, _| {
+        if let Some(profile) = profile {
+            if !state.groups.contains_key(&profile) {
+                return Err(CliError::usage(format!(
+                    "unknown permission group '{profile}'"
+                )));
+            }
+            state
+                .remote_pair_groups
+                .insert(class.as_str().to_owned(), profile);
+        } else {
+            state.remote_pair_groups.remove(class.as_str());
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn run_vault_hold(args: &[OsString]) -> Result<(), CliError> {

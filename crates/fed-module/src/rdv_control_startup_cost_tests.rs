@@ -35,7 +35,7 @@ async fn session_start_loads_the_credential_off_the_async_worker() {
     // A token that fails to decode ends the session right after the load,
     // before any network traffic.
     write_session_token(&shared, "not-a-token");
-    let before = credential_load_threads(&config.device_token_path).len();
+    let before = credential_load_threads(&root.join("device-token.json")).len();
     let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_sender, mut updates) = watch::channel(CandidateSet::empty());
 
@@ -49,7 +49,7 @@ async fn session_start_loads_the_credential_off_the_async_worker() {
     .await;
 
     assert!(result.is_err(), "an undecodable token must end the session");
-    let loads = credential_loads_since(&config.device_token_path, before);
+    let loads = credential_loads_since(&root.join("device-token.json"), before);
     assert_eq!(loads.len(), 1, "session start loads the credential once");
     let async_worker = std::thread::current().id();
     let on_worker = loads

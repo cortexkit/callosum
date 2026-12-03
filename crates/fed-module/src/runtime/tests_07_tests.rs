@@ -431,6 +431,7 @@
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             health: Arc::clone(&health),
@@ -613,6 +614,7 @@
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             health: Arc::clone(&health),
@@ -647,6 +649,7 @@
             demand_gate,
         };
         let prepared = PreparedSession {
+            limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
             stream: Box::new(stream),
@@ -777,6 +780,7 @@
         let health = Arc::new(HealthState::default());
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             health: Arc::clone(&health),
@@ -820,6 +824,7 @@
         incumbent.negotiated = negotiated.clone();
 
         let prepared = PreparedSession {
+            limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
             stream: Box::new(stream),

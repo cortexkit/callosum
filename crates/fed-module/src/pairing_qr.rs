@@ -26,13 +26,15 @@ pub struct PairingQr {
     // Profile updates are not transactional with the store. Serialize local
     // confirmations so competing requests cannot publish duplicate peers.
     confirms: Arc<Mutex<()>>,
+    managed_store: Option<Arc<crate::store::FedStore>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenParams {
-    class: String,
-    expose_profile: String,
+    class: Option<String>,
+    expose_profile: Option<String>,
+    attest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +105,19 @@ fn watch_id(caller: Option<&Principal>, value: &Value) -> Result<i64, HandlerOut
 }
 
 impl PairingQr {
+    pub fn from_store(
+        store: PathBuf,
+        managed_store: Arc<crate::store::FedStore>,
+        listen_addr: SocketAddr,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            profile: PathBuf::new(),
+            store,
+            listen_addr,
+            confirms: Arc::default(),
+            managed_store: Some(managed_store),
+        })
+    }
     pub fn new(profile: PathBuf, store: PathBuf, listen_addr: SocketAddr) -> Arc<Self> {
         Self::with_profile_lock(profile, store, listen_addr, Arc::new(Mutex::new(())))
     }
@@ -121,6 +136,7 @@ impl PairingQr {
             store,
             listen_addr,
             confirms: profile_lock,
+            managed_store: None,
         })
     }
 
@@ -136,18 +152,48 @@ impl PairingQr {
             Ok(p) => p,
             Err(e) => return e,
         };
-        if !matches!(p.class.as_str(), "phone" | "sim" | "app") {
-            return error("fed_bad_request", "class must be phone, sim or app");
-        }
+        let (class, group, attest) =
+            match (p.class, p.expose_profile, p.attest) {
+                (Some(class), Some(group), None)
+                    if matches!(class.as_str(), "phone" | "sim" | "app") =>
+                {
+                    (class, group, None)
+                }
+                (None, None, Some(fingerprint))
+                    if self.managed_store.is_some()
+                        && fingerprint.len() == 32
+                        && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+                {
+                    (
+                        "phone".into(),
+                        String::new(),
+                        Some(fingerprint.to_ascii_lowercase()),
+                    )
+                }
+                _ => return error(
+                    "fed_bad_request",
+                    "supply a class and permission group, or the fingerprint of a phone to attest",
+                ),
+            };
         let this = self.clone();
         match crate::blocking::run_blocking("QR window open", move || {
-            qr_pair::open_window(
-                &this.profile,
-                &this.store,
-                &p.class,
-                &p.expose_profile,
-                Some(&this.listen_addr.to_string()),
-            )
+            if this.managed_store.is_some() {
+                qr_pair::open_managed(
+                    &this.store,
+                    &class,
+                    &group,
+                    attest.as_deref(),
+                    &this.listen_addr.to_string(),
+                )
+            } else {
+                qr_pair::open_window(
+                    &this.profile,
+                    &this.store,
+                    &class,
+                    &group,
+                    Some(&this.listen_addr.to_string()),
+                )
+            }
         })
         .await
         {
@@ -362,7 +408,15 @@ impl PairingQr {
         // A blocking commit survives a dropped request future. Keep its profile
         // lock until the work really ends, and never race approval against cancel.
         match commit_confirmation(guard, move || {
-            qr_pair::confirm_window(&this.profile, &this.store, &row, &p.words)
+            if let Some(store) = &this.managed_store {
+                let granted = qr_pair::confirm_managed(&this.store, &row, &p.words)?;
+                if granted {
+                    store.management_signals.notify_device_configuration();
+                }
+                Ok(granted)
+            } else {
+                qr_pair::confirm_window(&this.profile, &this.store, &row, &p.words)
+            }
         })
         .await
         {

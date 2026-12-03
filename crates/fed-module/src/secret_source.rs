@@ -30,16 +30,6 @@ use serde_json::{json, Value};
 
 use crate::{rdv_control::RendezvousCredential, store::FedStore};
 
-/// Read only the legacy import location before profile validation can use the
-/// vault identity. The profile loader later validates the complete document.
-pub fn configured_token_import(profile_raw: &str) -> Result<Option<PathBuf>, String> {
-    let raw: Value = serde_json::from_str(profile_raw).map_err(|_| "invalid profile JSON")?;
-    Ok(raw
-        .pointer("/rendezvous/device_token_path")
-        .and_then(Value::as_str)
-        .map(PathBuf::from))
-}
-
 struct TokenState {
     path: Option<PathBuf>,
     token: Result<Option<String>, String>,
@@ -173,6 +163,10 @@ impl SecretSource {
             .unwrap_or_else(|p| p.into_inner())
             .path
             .clone()
+    }
+
+    pub(crate) fn has_credential_storage(&self) -> bool {
+        self.backend.is_some() || self.credential_path().is_some()
     }
 
     /// Copy public fields before stripping the old file. A crash between the
@@ -397,12 +391,13 @@ impl SecretSource {
 
     fn persist_locked(&self, state: &mut TokenState) -> Result<(), String> {
         if state.dirty {
-            let path = state
-                .path
-                .as_deref()
-                .ok_or("rendezvous is not configured")?;
             let token = self.checked_token(state)?.ok_or("no device token")?;
-            Self::write_token_record(state, path, token, state.pin_digest.as_deref())?;
+            Self::write_token_record(
+                state,
+                state.path.as_deref(),
+                token,
+                state.pin_digest.as_deref(),
+            )?;
             state.dirty = false;
         }
         Ok(())
@@ -415,23 +410,20 @@ impl SecretSource {
 
     pub fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        let path = state
-            .path
-            .as_deref()
-            .ok_or("rendezvous is not configured")?;
         let account = enrollment_account(&token).ok();
         let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), &pin);
         // Write the bound bearer first. If the pin commit is interrupted, even
         // a sign-in over a legacy unbound record reopens with a digest mismatch.
         let written =
-            Self::write_token_record(&state, path, &token, Some(&digest)).and_then(|()| {
-                self.store
-                    .set_enrollment_fields(&[
-                        ("account_signing_key", json!(pin)),
-                        ("account_id", json!(account)),
-                    ])
-                    .map_err(|e| e.to_string())
-            });
+            Self::write_token_record(&state, state.path.as_deref(), &token, Some(&digest))
+                .and_then(|()| {
+                    self.store
+                        .set_enrollment_fields(&[
+                            ("account_signing_key", json!(pin)),
+                            ("account_id", json!(account)),
+                        ])
+                        .map_err(|e| e.to_string())
+                });
         // Do not serve an unacknowledged bearer or retry a superseded renewal.
         state.dirty = false;
         state.pin_digest = Some(digest);
@@ -440,6 +432,11 @@ impl SecretSource {
             return Err(error);
         }
         state.token = Ok(Some(token));
+        if state.backend.is_some() {
+            self.store
+                .qr_select_vault_credential(account.is_some(), crate::qr_pairing::now_ms())
+                .map_err(|error| error.to_string())?;
+        }
         if !state.legacy_unimportable.is_empty() {
             let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
             let raw = backend
@@ -469,14 +466,14 @@ impl SecretSource {
 
     fn write_token_record(
         state: &TokenState,
-        path: &Path,
+        path: Option<&Path>,
         token: &str,
         digest: Option<&str>,
     ) -> Result<(), String> {
         if let Some(backend) = &state.backend {
             VaultToken::write(backend, token, digest)
         } else {
-            files::write_token_record(path, token, digest)
+            files::write_token_record(path.ok_or("rendezvous is not configured")?, token, digest)
         }
     }
 

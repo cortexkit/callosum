@@ -50,6 +50,7 @@ use subc_protocol::MachineId;
 #[path = "store/pairing.rs"]
 mod pairing;
 pub use pairing::*;
+pub(crate) use pairing::{qr_cli_confirm_managed, qr_cli_open_managed};
 
 #[path = "store/cpair.rs"]
 mod cpair;
@@ -57,8 +58,10 @@ pub use cpair::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow};
 
 #[path = "store/remote_pair.rs"]
 mod remote_pair;
+#[cfg(test)]
+pub(crate) use remote_pair::RemotePairProfile;
 pub(crate) use remote_pair::{
-    RemotePairGrant, RemotePairOpen, RemotePairPermission, RemotePairProfile, RemotePairWindow,
+    RemotePairGrant, RemotePairOpen, RemotePairPermission, RemotePairWindow,
 };
 
 #[path = "store/sharing.rs"]
@@ -2122,6 +2125,7 @@ pub use pairing_cli::rdv_cli_confirm_pairing_ceremony_for_device;
 pub use pairing_cli::rdv_cli_confirm_pairing_ceremony_for_machine;
 pub use pairing_cli::rdv_cli_pairing_ceremony;
 pub use pairing_cli::rdv_cli_retire_roster_entry;
+pub use pairing_cli::rdv_cli_unpair_device;
 pub use pairing_cli::roster_cli_class_binding;
 pub use pairing_cli::roster_cli_class_peers;
 #[cfg(test)]
@@ -2129,8 +2133,11 @@ pub use pairing_cli::roster_cli_compare_and_grant;
 pub use pairing_cli::roster_cli_reenrolled_pending;
 pub use pairing_cli::roster_cli_set_class;
 use pairing_cli::*;
+pub(crate) use pairing_cli::{rdv_cli_begin_registry_pair, rdv_cli_confirm_registry_pair};
 
 mod paired_devices;
+#[cfg(test)]
+use paired_devices::undo_paired_device_schema_fixture;
 pub use paired_devices::{
     device_configuration_cli_read, device_configuration_cli_write, DeviceConfiguration,
     PairedDevice, PermissionGroup,

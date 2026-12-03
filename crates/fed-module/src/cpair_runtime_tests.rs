@@ -155,6 +155,7 @@ impl Computer {
         let boot = std::fs::read_to_string(&profile).unwrap();
         let parsed = fed_core::profile::Profile::parse(&boot, own).unwrap();
         let shared = Arc::new(Shared {
+            settings: None,
             shutdown: shutdown.clone(),
             ..Shared::for_test(Arc::clone(&keypair), parsed, Arc::clone(&store), &dir)
         });

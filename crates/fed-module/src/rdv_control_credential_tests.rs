@@ -126,7 +126,7 @@ async fn control_waits_for_an_unreadable_pending_journal_before_dialing() {
         &shared,
         crate::rdv_renew::tests::token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
     );
-    let pending_path = crate::rdv_pending::pending_path(&config.device_token_path);
+    let pending_path = crate::rdv_pending::pending_path(&root.join("device-token.json"));
     std::fs::create_dir(&pending_path).unwrap();
     assert!(
         crate::rdv_pending::waiting_for_approval(&shared.secrets().unwrap(), &shared.keypair)
@@ -181,13 +181,13 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
     );
     let credential = shared.secrets().unwrap().credential().unwrap();
-    std::fs::remove_file(&config.device_token_path).unwrap();
+    std::fs::remove_file(&root.join("device-token.json")).unwrap();
     rdv_pending::save(
-        &config.device_token_path,
+        &root.join("device-token.json"),
         &approval_pending(&shared.keypair),
     )
     .unwrap();
-    assert!(rdv_pending::waiting_for_fixture(&config.device_token_path, &shared.keypair).unwrap());
+    assert!(rdv_pending::waiting_for_fixture(&root.join("device-token.json"), &shared.keypair).unwrap());
     let other = DeviceKeypair::generate().unwrap();
     let mut old_credential = credential.clone();
     old_credential.device_token = token(&other, real_now_ms() + 60 * 86_400_000);
@@ -240,7 +240,7 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         .unwrap()
         .replace_for_test(credential)
         .unwrap();
-    rdv_pending::delete(&config.device_token_path).unwrap();
+    rdv_pending::delete(&root.join("device-token.json")).unwrap();
     let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
         .await
         .expect("credential installation must resume ordinary control dialing")
@@ -280,11 +280,11 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
     )
     .unwrap()
     .0;
-    rdv_pending::save(&config.device_token_path, &pending).unwrap();
+    rdv_pending::save(&root.join("device-token.json"), &pending).unwrap();
     let mark = install_test_logger();
     for _ in 0..2 {
         assert!(
-            !rdv_pending::waiting_for_fixture(&config.device_token_path, &shared.keypair).unwrap(),
+            !rdv_pending::waiting_for_fixture(&root.join("device-token.json"), &shared.keypair).unwrap(),
             "a stale companion-key sidecar must not disable this active computer"
         );
     }
@@ -458,7 +458,7 @@ async fn unusable_local_credential_counts_towards_refused_health() {
     let (_sender, mut updates) = watch::channel(CandidateSet::empty());
     for case in ["malformed token", "missing file"] {
         if case == "missing file" {
-            std::fs::remove_file(&config.device_token_path).unwrap();
+            std::fs::remove_file(&root.join("device-token.json")).unwrap();
         } else {
             write_token(&shared, "not-a-token".into());
         }

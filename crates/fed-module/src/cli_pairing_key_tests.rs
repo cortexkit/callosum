@@ -1,5 +1,5 @@
-//! The pairing commands parse the peer key once, at the profile boundary, so a
-//! hand-written or corrupted key never reaches a pairing-store write. The
+//! The pairing commands parse the stored peer key before a ceremony, so a
+//! corrupted key never reaches a pairing-store write. The
 //! computer's own public identity must already be present in the store.
 
 use super::*;
@@ -9,34 +9,16 @@ fn peer_hex() -> String {
     DeviceKeypair::generate().unwrap().public().to_hex()
 }
 
-fn profile_with_peer_key(
-    tag: &str,
-    public_key_hex: &str,
-) -> (std::path::PathBuf, std::path::PathBuf) {
+fn rig(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("cli-pairing-key-{tag}-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     let device = dir.join("device.key");
     DeviceKeypair::generate().unwrap().save(&device).unwrap();
-    let profile = dir.join("profile.json");
-    fs::write(
-        &profile,
-        serde_json::json!({
-            "device_key_path": device,
-            "peers": [{
-                "name": "phone",
-                "public_key_hex": public_key_hex,
-                "bind_identity": {"session": "fed-peer-phone"}
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    (dir, profile)
+    (dir, device)
 }
 
-fn pair_args(profile: &Path, store: &Path) -> Vec<OsString> {
+fn pair_args(store: &Path) -> Vec<OsString> {
     [
-        profile.as_os_str(),
         "--peer".as_ref(),
         "phone".as_ref(),
         "--window".as_ref(),
@@ -51,8 +33,8 @@ fn pair_args(profile: &Path, store: &Path) -> Vec<OsString> {
     .collect()
 }
 
-fn record_identity(store: &Path, profile: &Path) {
-    let identity = DeviceKeypair::load(&profile.parent().unwrap().join("device.key")).unwrap();
+fn record_identity(store: &Path, device: &Path) {
+    let identity = DeviceKeypair::load(device).unwrap();
     let database = crate::store::FedStore::open(&StorageDescriptor {
         module_id: "callosum".into(),
         storage_namespace: "default".into(),
@@ -67,6 +49,12 @@ fn record_identity(store: &Path, profile: &Path) {
         .unwrap();
 }
 
+fn seed_peer(store: &Path, hex: &str) -> rusqlite::Result<usize> {
+    rusqlite::Connection::open(store)?.execute(
+        "INSERT INTO paired_devices (name, public_key_hex, bind_session) VALUES ('phone', ?1, 'fed-peer-phone')", [hex],
+    )
+}
+
 #[test]
 fn a_nonhex_peer_key_cannot_create_a_store_or_open_a_pairing_window() {
     let good = peer_hex();
@@ -74,11 +62,11 @@ fn a_nonhex_peer_key_cannot_create_a_store_or_open_a_pairing_window() {
         ("nonhex", "zz".repeat(32)),
         ("short", good[..60].to_string()),
     ] {
-        let (dir, profile) = profile_with_peer_key(tag, &hex);
+        let (dir, device) = rig(tag);
         let store = dir.join("store.db");
-        let error = cmd_pair(&pair_args(&profile, &store)).unwrap_err();
+        let error = cmd_pair(&pair_args(&store)).unwrap_err();
         assert!(
-            error.message.contains("public identity"),
+            error.message.contains("does not exist"),
             "{tag}: {}",
             error.message
         );
@@ -86,11 +74,21 @@ fn a_nonhex_peer_key_cannot_create_a_store_or_open_a_pairing_window() {
             !store.exists(),
             "a public identity lookup must not create the pairing store"
         );
-        record_identity(&store, &profile);
-        fs::remove_file(dir.join("device.key")).unwrap();
-        let error = cmd_pair(&pair_args(&profile, &store)).unwrap_err();
+        record_identity(&store, &device);
+        fs::remove_file(device).unwrap();
+        let inserted = seed_peer(&store, &hex);
+        assert_eq!(
+            inserted.is_ok(),
+            tag == "nonhex",
+            "length constraint must reject a short key"
+        );
+        let error = cmd_pair(&pair_args(&store)).unwrap_err();
         assert!(
-            error.message.contains("profile"),
+            error.message.contains(if tag == "short" {
+                "no peer"
+            } else {
+                "device configuration"
+            }),
             "{tag}: {}",
             error.message
         );
@@ -109,12 +107,13 @@ fn a_nonhex_peer_key_cannot_create_a_store_or_open_a_pairing_window() {
 #[test]
 fn a_valid_peer_key_opens_the_window_under_its_own_lowercase_hex() {
     let hex = peer_hex();
-    let (dir, profile) = profile_with_peer_key("valid", &hex);
+    let (dir, device) = rig("valid");
     let store = dir.join("store.db");
-    record_identity(&store, &profile);
-    fs::remove_file(dir.join("device.key")).unwrap();
+    record_identity(&store, &device);
+    fs::remove_file(device).unwrap();
+    assert_eq!(seed_peer(&store, &hex).unwrap(), 1);
 
-    cmd_pair(&pair_args(&profile, &store)).unwrap();
+    cmd_pair(&pair_args(&store)).unwrap();
 
     // The window is keyed by the canonical lowercase hex of the parsed key.
     let conn = rusqlite::Connection::open(&store).unwrap();

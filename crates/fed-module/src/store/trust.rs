@@ -1372,6 +1372,7 @@ fn verify_trust_import(
                 | "remote_pair_permissions"
                 | "remote_pair_grants"
                 | "hub_joined"
+                | "paired_devices"
         ) {
             document
                 .tables
@@ -1379,10 +1380,10 @@ fn verify_trust_import(
                 .into_iter()
                 .flatten()
                 .filter(|row| {
-                    match row.get(if spec.name == "hub_joined" {
-                        "peer_key_hex"
-                    } else {
-                        "peer_pubkey_hex"
+                    match row.get(match spec.name {
+                        "hub_joined" => "peer_key_hex",
+                        "paired_devices" => "public_key_hex",
+                        _ => "peer_pubkey_hex",
                     }) {
                         Some(TrustSqlValue::Text(peer)) => !retired_keys.contains(peer),
                         _ => true,
@@ -1719,8 +1720,11 @@ pub(super) fn import_trust_document_with_clock(
                     "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
                     [&peer_pubkey_hex],
                 )?;
+                let deleted_device = transaction.execute(
+                    "DELETE FROM paired_devices WHERE public_key_hex = ?1", [&peer_pubkey_hex],
+                )?;
                 delete_peer_projections_conn(&transaction, &peer_pubkey_hex)?;
-                if deleted_roster > 0 || deleted_supersession > 0 {
+                if deleted_roster > 0 || deleted_supersession > 0 || deleted_device > 0 {
                     reapplied += 1;
                 }
                 retired_keys.insert(peer_pubkey_hex);

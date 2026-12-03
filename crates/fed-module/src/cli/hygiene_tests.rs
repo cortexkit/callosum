@@ -52,23 +52,18 @@ fn pair_confirmation_ignores_spacing_and_dashes_in_the_typed_code() {
     let root = temp_root("pair-normalized");
     let local_key = root.join("local.key");
     keygen(&local_key).unwrap();
-    let profile = root.join("profile.json");
     let store_path = root.join("store.db");
     let identity = DeviceKeypair::load(&local_key).unwrap();
     open_store(&store_path)
         .record_public_key(identity.public(), identity.cloud_signing_public_hex())
         .unwrap();
     fs::remove_file(&local_key).unwrap();
-    let profile_text = profile.to_str().unwrap();
     let store_text = store_path.to_str().unwrap();
     let mut peers = Vec::new();
     for name in ["joined", "dashed", "wrong"] {
         let key = DeviceKeypair::generate().unwrap().public();
         run(args(&[
             "add-peer",
-            profile_text,
-            "--device-key",
-            local_key.to_str().unwrap(),
             "--name",
             name,
             "--pubkey",
@@ -79,23 +74,12 @@ fn pair_confirmation_ignores_spacing_and_dashes_in_the_typed_code() {
         .unwrap();
         peers.push((name, key));
     }
-    let own = load_profile_at_store(&profile, Some(store_path.clone()))
-        .unwrap()
-        .own_public_key;
+    let own = load_own_public_key(Some(store_path.clone())).unwrap();
     let local_id = read_local_machine_id();
 
     for (name, key) in peers {
         let open = [
-            "pair",
-            profile_text,
-            "--peer",
-            name,
-            "--class",
-            "sim",
-            "--window",
-            "600",
-            "--store",
-            store_text,
+            "pair", "--peer", name, "--class", "sim", "--window", "600", "--store", store_text,
         ];
         run(args(&open)).unwrap();
         let printed = pairing_code(own, local_id.as_ref(), key, None);

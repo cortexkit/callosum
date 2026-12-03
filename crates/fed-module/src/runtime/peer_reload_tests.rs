@@ -32,7 +32,11 @@ async fn connect_peer(runtime: &RendezvousRuntime, phone: &DeviceKeypair) -> Act
     let pinned = [phone.public()];
     let (local_noise, remote_noise) = tokio::join!(
         respond(&mut local, runtime.shared.keypair.clone(), &pinned),
-        initiate(&mut remote, std::sync::Arc::new(phone.clone()), runtime.shared.keypair.public()),
+        initiate(
+            &mut remote,
+            std::sync::Arc::new(phone.clone()),
+            runtime.shared.keypair.public()
+        ),
     );
     let accepted = runtime.router.inner.senders.lock().unwrap()[&phone.public()].clone();
     accepted
@@ -90,9 +94,7 @@ fn assert_configured(runtime: &RendezvousRuntime, key: PublicKey) -> Arc<PeerAdm
     );
     let health = runtime.shared.health.peers.lock().unwrap();
     assert_eq!(health.get(&key).unwrap().name, "iPhone");
-    assert!(!health
-        .values()
-        .any(|entry| entry.name == "rdv-iPhone"));
+    assert!(!health.values().any(|entry| entry.name == "rdv-iPhone"));
     admission
 }
 
@@ -131,6 +133,77 @@ async fn stop_peers(runtime: &RendezvousRuntime) {
             .withdrawing = true;
         runtime.retire_peer_runtime(key, &admission);
     }
+}
+
+#[tokio::test]
+async fn committed_device_configuration_wakes_peer_admission() {
+    use crate::store::{PairedDevice, PermissionGroup};
+
+    let (root, shared) = catalog_test_shared("store-configuration-wake", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    // The local commit must reach admission even with the external-writer
+    // backstop kept out of the way for the full duration of this test.
+    let worker = runtime.watch_device_configuration(0, Duration::from_secs(3600));
+    let key = DeviceKeypair::generate().unwrap().public();
+    shared
+        .store
+        .edit_device_configuration(|state| {
+            state.groups.insert(
+                "sim".into(),
+                PermissionGroup {
+                    expose: vec![serde_json::json!({"module":"remote","tool":"read"})],
+                    share_operations: Vec::new(),
+                },
+            );
+            state.devices.push(PairedDevice {
+                name: "iPhone".into(),
+                public_key: key,
+                address: None,
+                bind_session: "paired-phone".into(),
+                permission_group: Some("sim".into()),
+            });
+            Ok(())
+        })
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while !runtime.peers.lock().unwrap().contains_key(&key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("store mutation did not reach admission");
+    let admission = assert_configured(&runtime, key);
+    shared
+        .store
+        .edit_device_configuration(|state| {
+            state.groups.get_mut("sim").unwrap().expose.clear();
+            Ok(())
+        })
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while !admission.authority_snapshot().static_expose.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("permission group change did not reach admission");
+    shared
+        .store
+        .edit_device_configuration(|state| {
+            state.devices.clear();
+            Ok(())
+        })
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while runtime.peers.lock().unwrap().contains_key(&key) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("store removal did not retire admission");
+    shared.shutdown.cancel();
+    worker.await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -247,7 +320,10 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
 
     shared
         .dispatch
-        .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: b"ok".to_vec(), binary: false });
+        .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        });
     let header = call_header(
         INC_B,
         1,
@@ -272,7 +348,10 @@ async fn discovered_peer_reload_retires_redials_and_dispatches_configured_identi
     assert_eq!(response.body, b"ok");
     let identities = shared.dispatch.dispatched_identities();
     assert_eq!(identities.len(), 1);
-    assert!(serde_json::to_value(&identities[0]).unwrap().get("project_root").is_none());
+    assert!(serde_json::to_value(&identities[0])
+        .unwrap()
+        .get("project_root")
+        .is_none());
     assert_eq!(identities[0].session, "paired-phone");
 
     let mut widened: serde_json::Value = serde_json::from_str(&paired_profile(key)).unwrap();

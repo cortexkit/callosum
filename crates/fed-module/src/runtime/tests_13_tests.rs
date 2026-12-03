@@ -1092,7 +1092,6 @@
             remote_pairing: Default::default(),
             expose_profiles: BTreeMap::new(),
             share_operations: BTreeMap::new(),
-            device_key_path: root.join("restart-device.key"),
             listen_addr: None,
             mdns_advertise: true,
             wan_port_mapping: true,
@@ -1102,6 +1101,7 @@
             peers: vec![profile_peer],
         };
         let shared = Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             own_module_id: "exposure-restart-test".to_string(),

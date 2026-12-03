@@ -101,10 +101,12 @@ pub fn declaration(path: &Path) -> ConfigDeclareRequest {
 pub struct DeveloperFlags {
     pub insecure_enrollment: bool,
     pub insecure_relay: bool,
+    #[cfg(feature = "fault-hooks")]
+    test_limits: TestLimits,
 }
 
 impl DeveloperFlags {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> Result<Self, String> {
         fn enabled(name: &str) -> bool {
             let enabled = std::env::var(name).is_ok_and(|value| value == "1");
             if enabled {
@@ -112,10 +114,61 @@ impl DeveloperFlags {
             }
             enabled
         }
-        Self {
+        Ok(Self {
             insecure_enrollment: enabled("CALLOSUM_ALLOW_INSECURE_ENROLLMENT"),
             insecure_relay: enabled("CALLOSUM_ALLOW_INSECURE_RELAY"),
+            #[cfg(feature = "fault-hooks")]
+            test_limits: match std::env::var("CALLOSUM_TEST_LIMITS") {
+                Ok(raw) => serde_json::from_str(&raw)
+                    .map_err(|error| format!("invalid CALLOSUM_TEST_LIMITS: {error}"))?,
+                Err(std::env::VarError::NotPresent) => TestLimits::default(),
+                Err(error) => return Err(format!("invalid CALLOSUM_TEST_LIMITS: {error}")),
+            },
+        })
+    }
+}
+
+#[cfg(feature = "fault-hooks")]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestLimits {
+    max_in_flight: Option<u64>,
+    max_subscriptions: Option<u64>,
+    max_body_bytes: Option<u64>,
+    keepalive_interval_ms: Option<u64>,
+    default_deadline_ms: Option<u64>,
+    reconnect_grace_ms: Option<u64>,
+    ledger_dispatch_max_ms: Option<u64>,
+    ledger_retention_grace_ms: Option<u64>,
+    max_ledger_rows_per_peer: Option<u64>,
+    max_ledger_bytes_per_peer: Option<u64>,
+}
+
+#[cfg(feature = "fault-hooks")]
+impl TestLimits {
+    fn apply(self, mut settings: Settings) -> Settings {
+        macro_rules! override_fields {
+            ($group:ident { $($field:ident),* $(,)? }) => {
+                $(if let Some(value) = self.$field { settings.$group.$field = value; })*
+            };
         }
+        override_fields!(links {
+            max_in_flight,
+            max_subscriptions,
+            max_body_bytes,
+            keepalive_interval_ms,
+            default_deadline_ms,
+            reconnect_grace_ms
+        });
+        settings.links.ledger_dispatch_max_ms = self
+            .ledger_dispatch_max_ms
+            .unwrap_or_else(|| derived_ledger_dispatch_max_ms(settings.links.default_deadline_ms));
+        override_fields!(live {
+            ledger_retention_grace_ms,
+            max_ledger_rows_per_peer,
+            max_ledger_bytes_per_peer
+        });
+        settings
     }
 }
 
@@ -134,15 +187,27 @@ pub struct LinkLimits {
     pub max_body_bytes: u64,
     pub default_deadline_ms: u64,
     pub reconnect_grace_ms: u64,
+    pub keepalive_interval_ms: u64,
+    pub ledger_dispatch_max_ms: u64,
 }
 
 impl LinkLimits {
     pub fn keepalive_interval_ms(self) -> u64 {
-        DEFAULT_KEEPALIVE_MS
+        self.keepalive_interval_ms
     }
 
     pub fn ledger_dispatch_max_ms(self) -> u64 {
-        derived_ledger_dispatch_max_ms(self.default_deadline_ms)
+        self.ledger_dispatch_max_ms
+    }
+
+    pub(crate) fn update_peer(self, peer: &mut fed_core::profile::Peer) {
+        peer.max_in_flight = self.max_in_flight;
+        peer.max_subscriptions = self.max_subscriptions;
+        peer.max_body_bytes = self.max_body_bytes;
+        peer.default_deadline_ms = self.default_deadline_ms;
+        peer.reconnect_grace_ms = self.reconnect_grace_ms;
+        peer.keepalive_interval_ms = self.keepalive_interval_ms();
+        peer.ledger_dispatch_max_ms = self.ledger_dispatch_max_ms();
     }
 }
 
@@ -161,6 +226,15 @@ pub struct Settings {
     pub restart: RestartSettings,
     pub links: LinkLimits,
     pub live: LiveSettings,
+}
+
+pub async fn changed(receiver: &mut Option<watch::Receiver<Option<Settings>>>) {
+    if let Some(receiver) = receiver {
+        if receiver.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 impl Default for Settings {
@@ -220,7 +294,8 @@ impl Settings {
             "/cloud/relay_url must be a secure WebSocket URL without a query or fragment"
         })?;
         reqwest::Url::parse(relay_url).map_err(|_| "/cloud/relay_url is not a valid URL")?;
-        Ok(Self {
+        let default_deadline_ms = number("devices", "call_time_limit_minutes") * MINUTE;
+        let settings = Self {
             restart: RestartSettings {
                 listen_addr: (!listen.is_empty()).then(|| listen.into()),
                 mdns_advertise: boolean("network", "announce_on_local_network"),
@@ -231,8 +306,10 @@ impl Settings {
                 max_in_flight: number("devices", "calls_at_once"),
                 max_subscriptions: number("devices", "live_watches"),
                 max_body_bytes: number("devices", "max_message_mb") * MB,
-                default_deadline_ms: number("devices", "call_time_limit_minutes") * MINUTE,
+                default_deadline_ms,
                 reconnect_grace_ms: number("devices", "reconnect_grace_seconds") * SECOND,
+                keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
+                ledger_dispatch_max_ms: derived_ledger_dispatch_max_ms(default_deadline_ms),
             },
             live: LiveSettings {
                 wan_port_mapping: boolean("network", "router_port_mapping"),
@@ -242,7 +319,10 @@ impl Settings {
                 max_ledger_rows_per_peer: number("devices", "change_records_max"),
                 max_ledger_bytes_per_peer: number("devices", "change_records_max_mb") * MB,
             },
-        })
+        };
+        #[cfg(feature = "fault-hooks")]
+        let settings = flags.test_limits.apply(settings);
+        Ok(settings)
     }
 }
 
@@ -399,7 +479,9 @@ impl ActiveSettings {
     }
 
     pub fn startup_snapshot(&self) -> Settings {
-        self.active.borrow().clone().unwrap_or_default()
+        self.active.borrow().clone().unwrap_or_else(|| {
+            Settings::validate(MODULE, None, self.flags).expect("valid settings defaults")
+        })
     }
 
     pub fn apply(&self, module: &str, view: ConfigView) -> Result<(), Vec<String>> {
@@ -432,6 +514,29 @@ impl ActiveSettings {
 mod tests {
     use super::*;
     use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot, ConfigStatus};
+
+    #[cfg(feature = "fault-hooks")]
+    #[test]
+    fn exact_rig_limits_do_not_extend_the_settings_schema() {
+        let test_limits = serde_json::from_value(
+            json!({"max_body_bytes":4096,"default_deadline_ms":3200,"ledger_dispatch_max_ms":4000}),
+        )
+        .unwrap();
+        assert!(serde_json::from_value::<TestLimits>(json!({"unknown":1})).is_err());
+        let flags = DeveloperFlags {
+            test_limits,
+            ..DeveloperFlags::default()
+        };
+        let settings = Settings::validate(MODULE, None, flags).unwrap();
+        assert_eq!(settings.links.max_body_bytes, 4096);
+        assert_eq!(settings.links.ledger_dispatch_max_ms(), 4000);
+        assert!(Settings::validate(
+            MODULE,
+            Some(json!({"devices":{"max_body_bytes":4096}})),
+            flags
+        )
+        .is_err());
+    }
 
     #[test]
     fn settings_schema_and_defaults_follow_daemon_rules() {

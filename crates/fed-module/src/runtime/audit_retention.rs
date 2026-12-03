@@ -219,11 +219,13 @@ pub(super) async fn run_audit_retention_task(
     wake: Arc<Notify>,
     poll_interval: Duration,
     max_batches_per_wake: usize,
+    mut settings: Option<watch::Receiver<Option<crate::settings::Settings>>>,
 ) {
     assert!(max_batches_per_wake > 0);
     let mut continuation_target: Option<AuditPruneContinuation> = None;
     let mut audit_pruning_disabled = false;
     let mut cap_prune_log = CapPruneLog::default();
+    let mut previous_limits = (retention_ms, max_rows);
 
     loop {
         let notified = wake.notified();
@@ -231,7 +233,22 @@ pub(super) async fn run_audit_retention_task(
             () = shutdown.cancelled() => return,
             () = sleep(poll_interval) => {},
             () = notified => {},
+            () = crate::settings::changed(&mut settings) => {},
         }
+
+        let limits = settings
+            .as_ref()
+            .and_then(|settings| {
+                let live = settings.borrow().as_ref()?.live;
+                Some((live.audit_retention_ms, live.audit_max_rows))
+            })
+            .unwrap_or((retention_ms, max_rows));
+        if limits != previous_limits {
+            // A continuation was calculated under different pruning bounds.
+            continuation_target = None;
+            previous_limits = limits;
+        }
+        let (retention_ms, max_rows) = limits;
 
         let outcome = if audit_pruning_disabled {
             AuditRetentionWakeOutcome {
@@ -337,5 +354,6 @@ pub fn spawn_audit_retention_task(shared: Arc<Shared>) -> tokio::task::JoinHandl
         wake,
         Duration::from_millis(AUDIT_PRUNE_POLL_MS),
         AUDIT_MAX_BATCHES_PER_WAKE,
+        shared.settings.clone(),
     ))
 }

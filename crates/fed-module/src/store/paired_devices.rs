@@ -1,5 +1,17 @@
 use super::*;
 
+#[cfg(test)]
+pub(in crate::store) fn undo_paired_device_schema_fixture(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<()> {
+    conn.execute_batch("DROP TABLE remote_pair_groups;
+        DROP TABLE paired_devices; DROP TABLE permission_groups; DROP TABLE device_configuration_state;
+        ALTER TABLE rdv_pairing_ceremonies DROP COLUMN device_name;
+        ALTER TABLE rdv_pairing_ceremonies DROP COLUMN device_group;
+        ALTER TABLE rdv_pairing_ceremonies DROP COLUMN device_class;
+        ALTER TABLE qr_credential_selector DROP COLUMN vault;")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairedDevice {
     pub public_key: PublicKey,
@@ -103,7 +115,6 @@ impl DeviceConfiguration {
             })
             .collect::<serde_json::Map<_, _>>();
         let raw = serde_json::json!({
-            "device_key_path":"",
             "peers":peers,
             "expose_profiles":groups,
             "remote_pairing":{"profiles": self.remote_pair_groups},
@@ -132,7 +143,7 @@ fn revision(conn: &rusqlite::Connection) -> rusqlite::Result<u64> {
     )
 }
 
-fn read(conn: &rusqlite::Connection) -> rusqlite::Result<DeviceConfiguration> {
+pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<DeviceConfiguration> {
     let revision = revision(conn)?;
     let mut statement = conn.prepare(
         "SELECT public_key_hex, name, address, bind_session, permission_group
@@ -208,6 +219,40 @@ fn write(conn: &rusqlite::Connection, state: &DeviceConfiguration) -> rusqlite::
         )?;
     }
     bump_revision(conn)
+}
+
+/// Store a confirmed peer with its grant. A retry or re-pair preserves the
+/// configured address, local session name and user-selected display name.
+pub(super) fn record_paired_device(
+    tx: &rusqlite::Connection,
+    own: PublicKey,
+    mut peer: PairedDevice,
+) -> rusqlite::Result<()> {
+    let mut policy = read(tx)?;
+    if let Some(old) = policy
+        .devices
+        .iter_mut()
+        .find(|old| old.public_key == peer.public_key)
+    {
+        old.permission_group = peer.permission_group;
+    } else {
+        let base = peer.name.clone();
+        let mut suffix = 2;
+        while policy.devices.iter().any(|other| other.name == peer.name) {
+            peer.name = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        peer.bind_session = format!("fed-peer-{}", peer.name);
+        policy.devices.push(peer);
+    }
+    let classes = super::roster::roster_entries_conn(tx)?
+        .into_iter()
+        .filter_map(|(key, entry)| Some((key, entry.device_class?.exposure_class())))
+        .collect::<BTreeMap<_, _>>();
+    policy
+        .policy(own, |key| classes.get(&key).copied().unwrap_or_default())
+        .map_err(|error| decode_error(0, error))?;
+    write(tx, &policy)
 }
 
 pub(super) fn bump_revision(conn: &rusqlite::Connection) -> rusqlite::Result<()> {

@@ -250,14 +250,19 @@ impl SessionPreparation {
 
     pub(super) async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let peer = self.peer();
+        let limits = self.shared.link_limits();
         if !self.admission.new_session_allowed() {
             return None;
         }
         let ours = HelloParams {
-            max_subscriptions: peer.max_subscriptions,
-            max_body_bytes: peer.max_body_bytes,
-            max_in_flight: peer.max_in_flight,
-            keepalive_interval_ms: peer.keepalive_interval_ms,
+            max_subscriptions: limits
+                .map_or(peer.max_subscriptions, |limits| limits.max_subscriptions),
+            max_body_bytes: limits.map_or(peer.max_body_bytes, |limits| limits.max_body_bytes),
+            max_in_flight: limits.map_or(peer.max_in_flight, |limits| limits.max_in_flight),
+            keepalive_interval_ms: limits.map_or(
+                peer.keepalive_interval_ms,
+                crate::settings::LinkLimits::keepalive_interval_ms,
+            ),
             incarnation: self.shared.store.incarnation().to_string(),
             ledger_epoch: self.shared.store.ledger_epoch().to_string(),
             device_name: hostname(),
@@ -474,6 +479,7 @@ impl SessionPreparation {
         };
 
         Some(PreparedSession {
+            limits,
             stream: raw.stream,
             noise: raw.noise,
             negotiated,

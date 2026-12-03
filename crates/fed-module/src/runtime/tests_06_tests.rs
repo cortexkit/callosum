@@ -868,6 +868,7 @@
         health.set_for_peer(peer_public, &peer.name, "awaiting_dial");
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             health: Arc::clone(&health),
@@ -904,6 +905,7 @@
         );
         assert_eq!(recovery, ActivationRecovery::Background);
         let prepared = PreparedSession {
+            limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
             stream: Box::new(local_stream),

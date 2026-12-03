@@ -1,7 +1,7 @@
 use super::*;
 use crate::store::{
-    qr_cli_confirm, qr_cli_confirm_attest, qr_cli_decline, qr_cli_open, qr_cli_open_attest,
-    qr_cli_window, QrAttestOutcome, QrWindow, QrWindowWatch, RegistryPairingDevice, QR_WINDOW_MS,
+    qr_cli_confirm, qr_cli_confirm_attest, qr_cli_decline, qr_cli_open, qr_cli_window,
+    QrAttestOutcome, QrWindow, QrWindowWatch, RegistryPairingDevice, QR_WINDOW_MS,
 };
 use fed_core::pairing::{derive_psk, QrPayload};
 use std::{
@@ -89,12 +89,32 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
             "QR pairing requires a terminal; use the typed code for scripted pairing",
         ));
     }
-    let path = default_profile_path()?;
     let store = daemon_store_path(options.store).ok_or_else(|| failure("set FED_STORE_PATH"))?;
-    let opened = match &options.purpose {
-        Purpose::Pair { class, group } => open_window(&path, &store, class, group, None)?,
-        Purpose::Attest { fingerprint } => open_attest_window(&path, &store, fingerprint, None)?,
-    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(failure)?;
+    let opened: OpenedWindow = runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .map_err(failure)?;
+        let ops = super::computer_pair::DaemonOps {
+            consumer: consumer.into(),
+        };
+        let params = match &options.purpose {
+            Purpose::Pair { class, group } => {
+                serde_json::json!({"class": class, "expose_profile": group})
+            }
+            Purpose::Attest { fingerprint } => serde_json::json!({"attest": fingerprint}),
+        };
+        let opened = ops
+            .call_management(crate::PAIRING_QR_OPEN_OPERATION, params)
+            .await
+            .map_err(|error| failure(error.message))?;
+        serde_json::from_value(opened).map_err(failure)
+    })?;
     let id = opened.window_id;
     let text = opened.qr_payload;
     let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
@@ -109,7 +129,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         )
         .map_err(failure)?;
         output.flush().map_err(failure)?;
-        wait(&path, &store, id, &mut output)
+        wait(&store, id, &mut output)
     })();
     if result.is_err() {
         let _ = qr_cli_decline(&store, id, unix_now_ms());
@@ -120,7 +140,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     result
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 pub(crate) struct OpenedWindow {
     pub window_id: i64,
     pub qr_payload: String,
@@ -146,34 +166,12 @@ pub(crate) fn open_window(
     })
 }
 
-/// Open an attest-only window for the paired phone with `fingerprint`. The
-/// QR payload is the same as for a new pairing, so the phone does exactly
-/// what it does then; the store refuses before opening unless that phone is
-/// verified, of class phone and not tombstoned.
-pub(crate) fn open_attest_window(
-    profile: &Path,
-    store: &Path,
-    fingerprint: &str,
-    listen_addr: Option<&str>,
-) -> Result<OpenedWindow, CliError> {
-    let loaded = load_profile_at_store(profile, Some(store.to_path_buf()))?;
-    let peers: Vec<_> = loaded
-        .profile
-        .peers
-        .iter()
-        .map(|peer| peer.public_key)
-        .collect();
-    open_with(&loaded, listen_addr, |psk, credential, now| {
-        qr_cli_open_attest(store, psk, fingerprint, &peers, credential, now)
-    })
-}
-
 fn open_with(
     loaded: &LoadedProfile,
     listen_addr: Option<&str>,
     open: impl FnOnce(&[u8; 32], &Path, u64) -> Result<i64, cortexkit_store::StoreError>,
 ) -> Result<OpenedWindow, CliError> {
-    let credential = loaded.profile.rendezvous.as_ref().ok_or_else(|| failure("no account device list; enroll with rendezvous, or use ck callosum pair with the typed code"))?;
+    let credential = loaded.document.pointer("/rendezvous/device_token_path").and_then(Value::as_str).map(Path::new).ok_or_else(|| failure("no account device list; enroll with rendezvous, or use ck callosum pair with the typed code"))?;
     let hints =
         crate::rdv_control::qr_lan_hints(listen_addr.or(loaded.profile.listen_addr.as_deref()))
             .map_err(failure)?;
@@ -193,17 +191,76 @@ fn open_with(
     };
     let text = payload.encode().map_err(failure)?;
     qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
-    let id = open(
-        &derive_psk(loaded.own_public_key, &secret),
-        &credential.device_token_path,
-        now,
-    )
-    .map_err(failure)?;
+    let id = open(&derive_psk(loaded.own_public_key, &secret), credential, now).map_err(failure)?;
     Ok(OpenedWindow {
         window_id: id,
         qr_payload: text,
         expires_at_ms: now + QR_WINDOW_MS,
     })
+}
+
+pub(crate) fn open_managed(
+    store: &Path,
+    class: &str,
+    group: &str,
+    attest: Option<&str>,
+    listen_addr: &str,
+) -> Result<OpenedWindow, CliError> {
+    let own = load_own_public_key(Some(store.to_path_buf()))?;
+    if attest.is_none() {
+        let profile = read_device_policy(store)?;
+        if !profile.expose_profiles.contains_key(group) {
+            return Err(CliError::unknown_expose_profile(group));
+        }
+        validate_declared_exposure(&profile, Some(group), class)?;
+    }
+    let hints = crate::rdv_control::qr_lan_hints(Some(listen_addr)).map_err(failure)?;
+    if hints.is_empty() {
+        return Err(failure(
+            "no LAN IPv4 listener address is available; check the listener or use the typed code",
+        ));
+    }
+    let secret: [u8; 32] = rand::random();
+    let now = unix_now_ms();
+    let payload = QrPayload {
+        computer_key: own,
+        secret,
+        expiry_unix: u32::try_from((now + QR_WINDOW_MS) / 1000).map_err(failure)?,
+        name: computer_name(),
+        hints,
+    }
+    .encode()
+    .map_err(failure)?;
+    qrcode::QrCode::new(payload.as_bytes()).map_err(failure)?;
+    let window_id = crate::store::qr_cli_open_managed(
+        store,
+        &derive_psk(own, &secret),
+        class,
+        group,
+        attest,
+        now,
+    )
+    .map_err(failure)?;
+    Ok(OpenedWindow {
+        window_id,
+        qr_payload: payload,
+        expires_at_ms: now + QR_WINDOW_MS,
+    })
+}
+
+pub(crate) fn confirm_managed(store: &Path, row: &QrWindow, typed: &str) -> Result<bool, CliError> {
+    let own = load_own_public_key(Some(store.to_path_buf()))?;
+    let outcome =
+        crate::store::qr_cli_confirm_managed(store, row.id, typed, unix_now_ms(), Some(own))
+            .map_err(failure)?;
+    if let RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason } = &outcome {
+        eprintln!("ck-callosum: warning: trust granted; journal repair failed: {reason} — a future trust import will retire this peer; re-pair after fixing the journal");
+    }
+    Ok(matches!(
+        outcome,
+        RdvPairingConfirmationOutcome::Granted
+            | RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { .. }
+    ))
 }
 
 fn foreign_notices(
@@ -230,7 +287,7 @@ fn warn_consumed(row: &QrWindow, output: &mut impl Write) -> Result<(), CliError
     Ok(())
 }
 
-fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Result<(), CliError> {
+fn wait(store: &Path, id: i64, output: &mut impl Write) -> Result<(), CliError> {
     let mut seen = HashSet::new();
     let mut input = None;
     let mut watch = QrWindowWatch::open(store, id).map_err(failure)?;
@@ -263,7 +320,7 @@ fn wait(profile: &Path, store: &Path, id: i64, output: &mut impl Write) -> Resul
                     if typed.trim().is_empty() {
                         qr_cli_decline(store, id, unix_now_ms()).map_err(failure)?;
                     } else {
-                        complete(profile, store, &row, &typed, output)?;
+                        report_confirmation(confirm_managed(store, &row, &typed)?, &row, output)?;
                     }
                 }
             }
@@ -343,6 +400,7 @@ fn computer_name() -> String {
     name
 }
 
+#[cfg(test)]
 fn complete(
     profile: &Path,
     store: &Path,
@@ -350,7 +408,19 @@ fn complete(
     typed: &str,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
-    if !confirm_window_with_output(profile, store, row, typed, output)? {
+    report_confirmation(
+        confirm_window_with_output(profile, store, row, typed, output)?,
+        row,
+        output,
+    )
+}
+
+fn report_confirmation(
+    granted: bool,
+    row: &QrWindow,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    if !granted {
         let message = if row.attest_target.is_some() {
             "Nothing was recorded: the words didn't match, no verified release build arrived, or the phone is no longer a verified phone."
         } else {

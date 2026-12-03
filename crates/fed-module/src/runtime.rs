@@ -276,6 +276,7 @@ pub struct AuthorityDomains {
 
 /// Everything shared by all peers of one fed-module process.
 pub struct Shared {
+    pub settings: Option<watch::Receiver<Option<crate::settings::Settings>>>,
     pub keypair: Arc<DeviceKeypair>,
     pub remote_pairing: std::sync::OnceLock<Arc<crate::remote_pair_runtime::RemotePairHub>>,
     pub secrets: std::sync::OnceLock<Arc<crate::secret_source::SecretSource>>,
@@ -323,6 +324,24 @@ pub struct Shared {
     pub leaf_bridges: Arc<LeafBridges>,
 }
 
+impl Shared {
+    pub(crate) fn live_settings(&self) -> Option<crate::settings::LiveSettings> {
+        self.settings
+            .as_ref()?
+            .borrow()
+            .as_ref()
+            .map(|settings| settings.live)
+    }
+
+    fn link_limits(&self) -> Option<crate::settings::LinkLimits> {
+        self.settings
+            .as_ref()?
+            .borrow()
+            .as_ref()
+            .map(|settings| settings.links)
+    }
+}
+
 #[path = "runtime/share_serving.rs"]
 mod share_serving;
 
@@ -368,6 +387,7 @@ pub struct HealthState {
     audit_chain_broken: std::sync::Mutex<Option<i64>>,
     audit_oldest_retained_ms: std::sync::Mutex<Option<u64>>,
     profile: std::sync::Mutex<Option<Arc<ProfileHealthGauge>>>,
+    stored_policy: StdMutex<device_configuration::StoredPolicyHealth>,
     #[cfg(test)]
     before_profile_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
@@ -1022,6 +1042,7 @@ enum DialControlAction {
 }
 
 struct PreparedSession {
+    limits: Option<crate::settings::LinkLimits>,
     stream: BoxedSessionStream,
     noise: NoiseSession,
     negotiated: NegotiatedSession,
@@ -1130,6 +1151,7 @@ type TestDormantDialAttempts = mpsc::UnboundedSender<oneshot::Sender<Option<RawC
 
 #[derive(Clone)]
 struct PeerLinkHandle {
+    limits: Arc<StdMutex<Option<crate::settings::LinkLimits>>>,
     state: Arc<StdMutex<PeerLinkState>>,
     changed: Arc<Notify>,
     watches: Arc<StdMutex<HashMap<u64, Arc<cortexkit_fed_client::WatchSession>>>>,
@@ -2387,6 +2409,7 @@ pub use catalog::spawn_catalog_hub;
 use catalog::*;
 #[path = "runtime/device_access.rs"]
 pub mod device_access;
+mod device_configuration;
 pub(crate) use declared_operations::{DeclarationFence, DeclarationGrants};
 pub use sharing::SharingRegistry;
 
@@ -2493,6 +2516,7 @@ source_files!(
         "runtime/dial.rs",
         "runtime/health.rs",
         "runtime/grant_publication.rs",
+        "runtime/device_configuration.rs",
         "runtime/hub.rs",
         "runtime/leaf_bridge.rs",
         "runtime/listener.rs",

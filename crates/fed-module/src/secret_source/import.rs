@@ -220,6 +220,30 @@ impl SecretSource {
                 &path.with_extension("enroll-transition.json"),
             )?
             .is_some();
+        } else {
+            let current = backend.read(DEVICE_TOKEN)?;
+            let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
+            state.backend = Some(backend.clone());
+            state.token = current
+                .as_deref()
+                .map(VaultToken::decode)
+                .transpose()
+                .map(|record| {
+                    record.map(|record| {
+                        state.pin_digest = record.pin_digest;
+                        record.device_token
+                    })
+                });
+            if let Err(error) = source.checked_token(&state) {
+                state.token = Err(error);
+            }
+            drop(state);
+            source.boot_waiting_for_approval = crate::rdv_pending::check_waiting(
+                backend.read(PENDING)?,
+                Path::new(""),
+                &source.keypair,
+            );
+            source.boot_transition_present = backend.read(TRANSITION)?.is_some();
         }
         import_bytes(
             &backend,

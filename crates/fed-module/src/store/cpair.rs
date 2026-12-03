@@ -604,6 +604,34 @@ impl FedStore {
         allow_remote_pairing: bool,
         now: u64,
     ) -> Result<CpairGrantOutcome, StoreError> {
+        self.cpair_grant_with_device(
+            id,
+            generation,
+            attempt,
+            peer,
+            own_machine_id,
+            peer_machine_id,
+            confirmed_with,
+            allow_remote_pairing,
+            now,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cpair_grant_with_device(
+        &self,
+        id: i64,
+        generation: i64,
+        attempt: &str,
+        peer: PublicKey,
+        own_machine_id: &MachineId,
+        peer_machine_id: &MachineId,
+        confirmed_with: &str,
+        allow_remote_pairing: bool,
+        now: u64,
+        device: Option<(PublicKey, &str)>,
+    ) -> Result<CpairGrantOutcome, StoreError> {
         let mut journal = match lock_roster_retirement_journal(self.data_dir()) {
             Ok(journal) => journal,
             Err(error) => {
@@ -657,6 +685,16 @@ impl FedStore {
                 return Ok(Err(reason));
             }
             let hex = peer.to_hex();
+            if device.is_some()
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
+                    [&hex],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                end_window(tx, &row, CpairState::Failed, "interrupted", now)?;
+                return Ok(Err("the computer is already paired"));
+            }
             refuse_machine_id_clone_tx(tx, &hex, peer_machine_id)
                 .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
             let granted = roster_cli_compare_and_grant_tx(
@@ -676,6 +714,24 @@ impl FedStore {
                 [&hex],
             )?;
             sharing::enable_paired_automatic_shares_tx(tx, &hex)?;
+            if let Some((own, name)) = device {
+                let name = if name.trim().is_empty() {
+                    format!("computer-{}", &peer.fingerprint()[..8])
+                } else {
+                    name.to_owned()
+                };
+                super::paired_devices::record_paired_device(
+                    tx,
+                    own,
+                    PairedDevice {
+                        public_key: peer,
+                        name,
+                        address: None,
+                        bind_session: String::new(),
+                        permission_group: None,
+                    },
+                )?;
+            }
             if allow_remote_pairing {
                 tx.execute(
                     "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
@@ -719,6 +775,9 @@ impl FedStore {
         match granted {
             Err(reason) => Ok(CpairGrantOutcome::Refused(reason)),
             Ok(()) => {
+                if device.is_some() {
+                    self.management_signals.notify_device_configuration();
+                }
                 match pairing_roster_repair(&mut journal, self.data_dir(), &peer.to_hex(), now) {
                     Ok(()) => Ok(CpairGrantOutcome::Granted),
                     Err(error) => Ok(CpairGrantOutcome::GrantedJournalRepairFailed(

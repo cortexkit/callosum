@@ -202,6 +202,12 @@ impl Drop for ClaimBindGuard<'_> {
 }
 
 impl ReexportHandler {
+    fn connection_deadline_ms(&self) -> u64 {
+        self.session
+            .limits()
+            .map_or(self.deadline_ms, |limits| limits.default_deadline_ms)
+    }
+
     fn reject_claim_bind(
         &self,
         handle: subc_client_rs::RouteHandle,
@@ -399,7 +405,8 @@ impl ReexportHandler {
         provider_effects: Option<Arc<ProviderCallEffects>>,
         attribution: crate::claims::Attribution,
     ) -> subc_client_rs::HandlerOutcome {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.deadline_ms);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(self.connection_deadline_ms());
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
         let mut mutation = if mutating {
             self.session.notify_demand();
@@ -628,7 +635,7 @@ impl ReexportHandler {
             Some(&surface),
             facts.peer_effects_v1.then_some(mutating),
             watermark.as_ref(),
-            self.deadline_ms,
+            self.connection_deadline_ms(),
         );
         let follows_link = mutation.is_none() && attribution.claim.is_none();
         let origin_header = if follows_link {

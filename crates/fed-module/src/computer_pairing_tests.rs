@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v4";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v5";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -112,34 +112,22 @@ fn synced_registry(f: &Fixture) -> Arc<LocalPairing> {
     LocalPairing::new(f.dir.join("profile.json"), f.path.clone(), own)
 }
 
-/// A profile naming `peer`, which is also verified on the roster.
+/// A stored device entry whose key is also verified on the roster.
 fn paired_peer(f: &Fixture, peer: PublicKey) -> Arc<LocalPairing> {
-    let profile = f.dir.join("profile.json");
-    std::fs::write(
-        &profile,
-        serde_json::to_vec_pretty(&json!({
-            "device_key_path": f.dir.join("key.json"),
-            "peers": [{
-                "name": "Office Mac",
-                "public_key_hex": peer.to_hex(),
-                "bind_identity": {"session": "fed-peer-Office Mac"},
-            }],
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    f.store
+        .edit_device_configuration(|state| {
+            state.devices.push(crate::store::PairedDevice {
+                name: "Office Mac".into(),
+                public_key: peer,
+                address: None,
+                bind_session: "fed-peer-Office Mac".into(),
+                permission_group: None,
+            });
+            Ok(())
+        })
+        .unwrap();
     roster_row(f, peer, "local_verified");
-    LocalPairing::new(profile, f.path.clone(), f.local.public())
-}
-
-fn profile_keys(path: &Path) -> Vec<String> {
-    let document: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    document["peers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|peer| peer["public_key_hex"].as_str().unwrap().to_string())
-        .collect()
+    LocalPairing::from_store(f.path.clone(), Arc::clone(&f.store), f.local.public())
 }
 
 fn candidates_request() -> Value {
@@ -1203,22 +1191,21 @@ async fn generated_cases() -> String {
         .await,
     );
 
-    // The profile entry goes first, then the roster retirement fails before
-    // it commits. The key is used by no other test, so no parallel test can
-    // consume the armed fault.
+    // Both rows must survive a retirement fault before the store commits.
+    // The key is unique to this case, so another test cannot consume the fault.
     let f = Fixture::new();
     let pairing = paired_peer(&f, partly_unpaired());
     crate::store::arm_roster_retirement_before_commit_fault(&partly_unpaired().to_hex());
     cases.push(
         run(
-            "unpair_partly_done",
+            "unpair_store_rollback",
             &pairing,
             &direct(),
             unpair_request(partly_unpaired()),
         )
         .await,
     );
-    assert!(profile_keys(&f.dir.join("profile.json")).is_empty());
+    assert_eq!(f.store.device_configuration().unwrap().devices.len(), 1);
     assert!(f.store.roster_entry(partly_unpaired()).unwrap().is_some());
 
     // This computer's identity and signed device list come from the QR
@@ -1290,7 +1277,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v4",
+            version: "computer-pairing-ops-v5",
             cases,
         })
         .unwrap()
@@ -1357,13 +1344,22 @@ async fn vectors_match_production() {
         )),
         "98a4f20c00b6f47283f8e3482b7229b0b408f5cffdaa1131d7068d4f19150035"
     );
-    // Pins this version's inventory bodies. It moved once, in
-    // computer-pairing-ops-v3.1, when devices_read/devices_watch gained the
-    // additive `hub` member; a change here must be such a deliberate wire change.
-    assert_eq!(
-        hex::encode(Sha256::digest(serde_json::to_vec(&cases[..34]).unwrap())),
-        "9e12f8cd78676206e615dc6041f346707103d3624c691c0cfe07d996abaee566"
-    );
+    let v4: Value = serde_json::from_slice(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/computer-pairing-ops-v4/cases.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let v4 = v4["cases"].as_array().unwrap();
+    // Only the unknown-device diagnostic and atomic rollback replace earlier
+    // unpair replies. All other inventory and pairing replies stay identical.
+    for (index, (now, before)) in cases.iter().zip(v4).enumerate() {
+        if !matches!(index, 5 | 6) {
+            assert_eq!(now, before, "case {index}");
+        }
+    }
     assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9 + 3);
     // The last three cases declare all automatic shares, including hub move status.
     assert_eq!(
@@ -1387,7 +1383,7 @@ async fn vectors_match_production() {
             "unpair_not_direct",
             "unpair_success",
             "unpair_unknown_fingerprint",
-            "unpair_partly_done",
+            "unpair_store_rollback",
             "devices_watch_first_notice",
             "devices_watch_not_direct",
             "devices_watch_bad_params"
@@ -1468,22 +1464,24 @@ async fn candidates_wait_without_a_signed_device_list() {
 }
 
 #[tokio::test]
-async fn unpair_removes_profile_entry_and_roster_row_once_and_only_for_direct_callers() {
+async fn unpair_removes_stored_device_and_roster_row_once_and_only_for_direct_callers() {
     let f = Fixture::new();
     let peer = paired();
     let pairing = paired_peer(&f, peer);
-    let profile = f.dir.join("profile.json");
 
     for caller in [module_caller(), Principal::Unverified] {
         let refused = run("not_direct", &pairing, &caller, unpair_request(peer)).await;
         assert_eq!(refused.error.unwrap().code, "fed_not_authorized");
     }
-    assert_eq!(profile_keys(&profile), vec![peer.to_hex()]);
+    assert_eq!(
+        f.store.device_configuration().unwrap().devices[0].public_key,
+        peer
+    );
     assert!(f.store.roster_entry(peer).unwrap().is_some());
 
     let done = run("unpair", &pairing, &direct(), unpair_request(peer)).await;
     assert_eq!(done.reply.unwrap(), json!({}));
-    assert!(profile_keys(&profile).is_empty());
+    assert!(f.store.device_configuration().unwrap().devices.is_empty());
     assert!(f.store.roster_entry(peer).unwrap().is_none());
     let journal = std::fs::read_to_string(f.dir.join("roster-retirements.jsonl")).unwrap();
     assert!(journal.contains(&peer.to_hex()), "retirement is journalled");
@@ -1508,7 +1506,7 @@ async fn unpair_retires_a_roster_only_peer_and_refuses_malformed_fingerprints() 
     .await;
     assert_eq!(done.reply.unwrap(), json!({}));
     assert!(f.store.roster_entry(available()).unwrap().is_none());
-    assert_eq!(profile_keys(&f.dir.join("profile.json")).len(), 1);
+    assert_eq!(f.store.device_configuration().unwrap().devices.len(), 1);
 
     let upper = paired().fingerprint().to_uppercase();
     for params in [

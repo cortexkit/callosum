@@ -499,6 +499,7 @@ impl RemotePairHub {
                 self.end_target(&window, failure).await;
                 session.send_result(wire::Outcome::NotGranted).await;
             }
+            #[cfg(test)]
             Err(GrantFailure::Unsettled) => {
                 window.cancel.cancel();
                 self.remove_target(&window);
@@ -612,6 +613,7 @@ fn typed_refusal(frame: &wire::ReceivedFrame) -> Option<EndFailure> {
 
 enum GrantFailure {
     Refused(EndFailure),
+    #[cfg(test)]
     Unsettled,
 }
 
@@ -834,6 +836,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         attempt: wire::Attempt,
         attestation: Option<AttestedKey>,
     ) -> Result<(), GrantFailure> {
+        #[cfg(test)]
+        if config
+            .profile
+            .as_ref()
+            .is_some_and(|paths| paths.path.is_file())
+        {
+            return self.grant_file_fixture(config, attempt, attestation).await;
+        }
+        let window = Arc::clone(&self.leg.window);
+        let store = Arc::clone(&self.hub.store);
+        let owner = self.leg.id.clone();
+        let key = self.transport.noise.peer_static();
+        let own = config.keypair.public();
+        run_blocking("commit remote pairing", move || {
+            let row = &window.row;
+            let name = safe_name(row.device.name.as_deref().unwrap_or_default(), key);
+            let result = store.remote_pair_grant(crate::store::RemotePairGrant {
+                window: row, owner: &owner, authenticated_key: key,
+                profile: None, transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
+                cancelled: &window.cancel, control_ended: &window.control.ended,
+                session_id: &hex::encode(window.control.session), profile_pending: false,
+                stored_device: Some((own, &name)),
+            });
+            match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) if window.control.ended.is_cancelled() => Err(GrantFailure::Refused(EndFailure::SESSION_LOST)),
+                Ok(Err(code)) => Err(code.into()),
+                Err(error) => {
+                    tracing::warn!(target: "runtime", "remote pairing grant transaction failed: {error}");
+                    Err(GrantFailure::Refused(EndFailure::untyped("grant_store_failed")))
+                }
+            }
+        }).await.unwrap_or(Err(GrantFailure::Refused(EndFailure::untyped("grant_worker_failed"))))
+    }
+
+    #[cfg(test)]
+    async fn grant_file_fixture(
+        &mut self,
+        config: &CpairConfig,
+        attempt: wire::Attempt,
+        attestation: Option<AttestedKey>,
+    ) -> Result<(), GrantFailure> {
         let paths = config
             .profile
             .as_ref()
@@ -873,6 +917,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 profile: current.as_ref(), transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
                 cancelled: &window.cancel, control_ended: &window.control.ended, session_id: &hex::encode(window.control.session),
                 profile_pending: true,
+                stored_device: None,
             });
             #[cfg(test)]
             if let Some((entered, release)) = before_profile_settle {

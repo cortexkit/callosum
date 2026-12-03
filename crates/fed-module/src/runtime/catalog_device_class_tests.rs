@@ -8,6 +8,7 @@ fn phone_declaration_shared(harness: &Harness, catalog: CatalogClient) -> Shared
     )
     .unwrap();
     Shared {
+        settings: None,
         remote_pairing: Default::default(),
         secrets: Default::default(),
         catalog,

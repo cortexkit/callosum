@@ -1092,6 +1092,7 @@
             wake,
             poll_interval,
             max_batches_per_wake,
+            None,
         ))
     }
     #[cfg(test)]
@@ -1116,6 +1117,7 @@
             Arc::clone(&wake),
             Duration::from_millis(10),
             2,
+            None,
         ));
         // Wait for events, not a fixed time: on a loaded build server the first
         // prune pass can take longer than any sleep. First the pass must select

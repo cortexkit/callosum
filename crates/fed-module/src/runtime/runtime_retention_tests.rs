@@ -22,6 +22,7 @@ async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {
         Arc::clone(&wake),
         Duration::from_millis(10),
         1,
+        None,
     ));
     tokio::time::timeout(Duration::from_secs(30), async {
         while health.snapshot()["audit"]["reason"] != "audit_chain_broken" {

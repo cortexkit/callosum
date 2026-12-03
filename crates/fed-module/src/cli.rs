@@ -50,9 +50,7 @@ use crate::store::{
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_UNVERIFIED: u8 = 2;
-const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:7841";
 const FED_STORE_PATH_ENV: &str = "FED_STORE_PATH";
-const FED_PROFILE_ENV: &str = "FED_PROFILE";
 
 pub fn run_from_env() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -161,17 +159,12 @@ fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
-    let Some(profile_path) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>] [--store <store-path>]",
-        ));
-    };
+    const USAGE: &str = "usage: ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>] [--store <store-path>]";
     let mut name = None;
     let mut pubkey = None;
     let mut address = None;
-    let mut device_key = None;
     let mut store = None;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--name" => {
@@ -184,12 +177,9 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
                 address = Some(parse_string_flag(args, &mut i, "--address")?);
             }
             "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
-            "--device-key" => {
-                device_key = Some(parse_path_flag(args, &mut i, "--device-key")?);
-            }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum add-peer <profile> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>] [--store <store-path>])"
+                    "unexpected argument '{other}' ({USAGE})"
                 )));
             }
         }
@@ -203,97 +193,54 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
         )
     })?;
 
-    let store = daemon_store_path(store);
-    let profile_path = Path::new(profile_path);
-    let _edit = ProfileEditLock::acquire(profile_path)?;
-    if profile_path.exists() {
-        let mut loaded = load_profile_at_store(profile_path, store.clone())?;
-        validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
-
-        if loaded.profile.peers.iter().any(|peer| peer.name == name) {
+    with_device_edit(store, |state, _, _| {
+        if state.devices.iter().any(|peer| peer.name == name) {
             return Err(CliError::new(
                 EXIT_FAILURE,
-                format!("profile already has a peer named '{name}'"),
+                format!("already has a peer named '{name}'"),
             ));
         }
-        if loaded
-            .profile
-            .peers
+        if state
+            .devices
             .iter()
             .any(|peer| peer.public_key == public_key)
         {
             return Err(CliError::new(
                 EXIT_FAILURE,
                 format!(
-                    "profile already has a peer pinned to public key {}",
+                    "already has a peer pinned to public key {}",
                     public_key.to_hex()
                 ),
             ));
         }
-
-        let peers = peers_array_mut(&mut loaded.document)?;
-        peers.push(new_peer_value(&name, public_key, address.as_deref())?);
-        write_loaded_profile(profile_path, &loaded)
-    } else {
-        let device_key_path = device_key.ok_or_else(|| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!(
-                    "profile '{}' does not exist; pass --device-key <path> to create it",
-                    profile_path.display()
-                ),
-            )
-        })?;
-        let device_key_path = std::path::absolute(&device_key_path).map_err(|error| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!("could not make device key configuration absolute: {error}"),
-            )
-        })?;
-        let mut document = Value::Object(new_profile_document(&device_key_path));
-        if address.is_none() {
-            document
-                .as_object_mut()
-                .expect("new profile is an object")
-                .insert(
-                    "listen_addr".to_string(),
-                    Value::String(DEFAULT_LISTEN_ADDR.to_string()),
-                );
-        }
-        let peers = peers_array_mut(&mut document)?;
-        peers.push(new_peer_value(&name, public_key, address.as_deref())?);
-        write_profile_with_validation(profile_path, &document, |raw| {
-            Profile::validate_configuration(raw).map_err(|error| error.to_string())
-        })
-    }
+        state.devices.push(crate::store::PairedDevice {
+            public_key,
+            bind_session: format!("fed-peer-{name}"),
+            name,
+            address,
+            permission_group: None,
+        });
+        Ok(())
+    })
 }
 
 fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum expose show [<file>] | ck callosum expose <add|remove> <file> --profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>] (show file defaults to FED_PROFILE, then the default profile)";
+    const USAGE: &str = "usage: ck callosum expose show [--store <store-path>] | ck callosum expose <add|remove> --profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>]";
     let Some(action) = args.first() else {
         return Err(CliError::usage(USAGE));
     };
     match string_arg(action, "expose action")?.as_str() {
         "show" => {
-            if args.len() > 2 {
-                return Err(CliError::usage(
-                    "usage: ck callosum expose show [<file>] (file defaults to FED_PROFILE, then the default profile)",
-                ));
-            }
-            let profile_path = match args.get(1) {
-                Some(path) => PathBuf::from(path),
-                None => default_profile_path()?,
+            let store = match &args[1..] {
+                [] => None,
+                [flag, path] if flag == "--store" => Some(PathBuf::from(path)),
+                _ => return Err(CliError::usage(USAGE)),
             };
-            let loaded = load_profile(&profile_path)?;
-            print!("{}", render_exposures(&loaded.profile));
+            let store = require_device_store(store)?;
+            print!("{}", render_exposures(&read_device_policy(&store)?));
             Ok(())
         }
-        action @ ("add" | "remove") => {
-            let Some(path) = args.get(1) else {
-                return Err(CliError::usage(USAGE));
-            };
-            cmd_expose_edit(Path::new(path), &args[2..], action)
-        }
+        action @ ("add" | "remove") => cmd_expose_edit(&args[1..], action),
         other => Err(CliError::usage(format!(
             "unknown expose action '{other}' (expected show, add, or remove)"
         ))),
@@ -330,8 +277,8 @@ fn render_exposures(profile: &Profile) -> String {
     output
 }
 
-fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum expose <add|remove> <file> --profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>]";
+fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
+    const USAGE: &str = "usage: ck callosum expose <add|remove> --profile <name> --module <module> (--tool <tool> | --operation <operation>) [--store <store-path>]";
     let mut profile_name = None;
     let mut module = None;
     let mut tool = None;
@@ -355,37 +302,34 @@ fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), C
     let profile_name = require_flag(profile_name, "--profile")?;
     let module = require_flag(module, "--module")?;
     let axis = parse_axis(tool, operation)?;
-    let _edit = ProfileEditLock::acquire(path)?;
-    let mut loaded = load_profile_at_store(path, store_path.clone())?;
-    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
-    if !loaded.profile.expose_profiles.contains_key(&profile_name) {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            format!("undefined expose profile '{profile_name}'"),
-        ));
-    }
-    let peers = referencing_peers(&loaded.profile, &profile_name);
-    let statuses = peer_verification_statuses(store_path.clone(), &peers, "expose")?;
-    let expose = loaded.document["expose_profiles"][profile_name.as_str()]["expose"]
-        .as_array_mut()
-        .expect("validated expose profile has an array");
-    match action {
-        "add" => {
+    let statuses = with_device_edit(store_path, |state, profile, store| {
+        let peers = referencing_peers(profile, &profile_name);
+        let statuses = peer_verification_statuses(Some(store.to_path_buf()), &peers, "expose")?;
+        if action == "add" {
+            let expose = &mut state.groups.entry(profile_name.clone()).or_default().expose;
             if expose.iter().any(|entry| axis.matches(entry, &module)) {
                 return Err(CliError::new(EXIT_FAILURE, format!("expose profile '{profile_name}' already exposes the requested {} on module '{module}'", axis.axis_name())));
             }
             expose.push(axis.to_value(&module));
-        }
-        "remove" => {
+        } else {
+            let expose = &mut state
+                .groups
+                .get_mut(&profile_name)
+                .ok_or_else(|| {
+                    CliError::new(
+                        EXIT_FAILURE,
+                        format!("undefined expose profile '{profile_name}'"),
+                    )
+                })?
+                .expose;
             let before = expose.len();
             expose.retain(|entry| !axis.matches(entry, &module));
             if expose.len() == before {
                 return Err(CliError::new(EXIT_FAILURE, format!("expose profile '{profile_name}' does not expose the requested {} on module '{module}'", axis.axis_name())));
             }
         }
-        _ => unreachable!("action checked by dispatcher"),
-    }
-    write_validated_profile_at_store(path, &loaded.document, loaded.own_public_key, store_path)?;
+        Ok(statuses)
+    })?;
     for (name, verified) in statuses {
         println!("{name} verified={verified}");
     }
@@ -393,18 +337,15 @@ fn cmd_expose_edit(path: &Path, args: &[OsString], action: &str) -> Result<(), C
 }
 
 fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum peer set-profile <file> --peer <name> --profile <name> [--store <store-path>]";
+    const USAGE: &str =
+        "usage: ck callosum peer set-profile --peer <name> --profile <name> [--store <store-path>]";
     if args.first().map(|s| s.to_str()) != Some(Some("set-profile")) {
         return Err(CliError::usage(USAGE));
     }
-    let Some(path) = args.get(1) else {
-        return Err(CliError::usage(USAGE));
-    };
-    let path = Path::new(path);
     let mut peer_name = None;
     let mut profile_name = None;
     let mut store_path = None;
-    let mut i = 2;
+    let mut i = 1;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
@@ -419,23 +360,73 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     }
     let peer_name = require_flag(peer_name, "--peer")?;
     let profile_name = require_flag(profile_name, "--profile")?;
-    let _edit = ProfileEditLock::acquire(path)?;
-    let mut loaded = load_profile_at_store(path, store_path.clone())?;
-    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
-    let peer = find_parsed_peer(&loaded.profile, &peer_name)?;
-    if !loaded.profile.expose_profiles.contains_key(&profile_name) {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            format!("undefined expose profile '{profile_name}'"),
-        ));
-    }
-    let statuses = peer_verification_statuses(store_path.clone(), &[peer], "peer set-profile")?;
-    if !statuses[0].1 {
-        return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; open a pairing window on both machines, compare the code printed when each window opens, then confirm before changing exposure")));
-    }
-    find_peer_object_mut(&mut loaded.document, &peer_name)?
-        .insert("expose_profile".to_string(), Value::String(profile_name));
-    write_validated_profile_at_store(path, &loaded.document, loaded.own_public_key, store_path)
+    with_device_edit(store_path, |state, profile, store| {
+        let peer = find_parsed_peer(profile, &peer_name)?;
+        if !state.groups.contains_key(&profile_name) {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                format!("undefined expose profile '{profile_name}'"),
+            ));
+        }
+        let statuses =
+            peer_verification_statuses(Some(store.to_path_buf()), &[peer], "peer set-profile")?;
+        if !statuses[0].1 {
+            return Err(CliError::new(EXIT_UNVERIFIED, format!("peer '{peer_name}' is unverified; open a pairing window on both machines, compare the code printed when each window opens, then confirm before changing exposure")));
+        }
+        state
+            .devices
+            .iter_mut()
+            .find(|device| device.public_key == peer.public_key)
+            .expect("parsed device")
+            .permission_group = Some(profile_name);
+        Ok(())
+    })
+}
+
+fn require_device_store(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
+    daemon_store_path(explicit).ok_or_else(|| {
+        CliError::usage("could not resolve the daemon store; pass --store or set FED_STORE_PATH")
+    })
+}
+
+fn read_device_policy(store: &Path) -> Result<Profile, CliError> {
+    let path = Some(store.to_path_buf());
+    let own = load_own_public_key(path.clone())?;
+    let classes = peer_exposure_classes(path)?;
+    crate::store::device_configuration_cli_read(store)
+        .map_err(device_store_error)?
+        .policy(own, |key| classes.get(&key).copied().unwrap_or_default())
+        .map_err(device_store_error)
+}
+
+fn device_store_error(error: impl std::fmt::Display) -> CliError {
+    CliError::new(EXIT_FAILURE, format!("device configuration: {error}"))
+}
+
+fn with_device_edit<T>(
+    explicit: Option<PathBuf>,
+    edit: impl FnOnce(&mut crate::store::DeviceConfiguration, &Profile, &Path) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let store = require_device_store(explicit)?;
+    crate::store::device_configuration_cli_write(&store, |state| {
+        let mut candidate = state.clone();
+        let result = (|| {
+            let path = Some(store.clone());
+            let own = load_own_public_key(path.clone())?;
+            let classes = peer_exposure_classes(path)?;
+            let class = |key| classes.get(&key).copied().unwrap_or_default();
+            let current = state.policy(own, class).map_err(device_store_error)?;
+            let result = edit(&mut candidate, &current, &store)?;
+            candidate.policy(own, class).map_err(device_store_error)?;
+            Ok(result)
+        })();
+        // Keep the command's refusal code without publishing its candidate.
+        if result.is_ok() {
+            *state = candidate;
+        }
+        Ok(result)
+    })
+    .map_err(device_store_error)?
 }
 
 fn referencing_peers<'a>(profile: &'a Profile, name: &str) -> Vec<&'a fed_core::profile::Peer> {
@@ -510,17 +501,11 @@ fn peer_verification_statuses(
 }
 
 fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
-    let Some(profile_path) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|app|computer] [--store <store-path>]]",
-        ));
-    };
-    let profile_path = Path::new(profile_path);
     let mut peer_name = None;
     let mut confirm = false;
     let mut store_path = None;
     let mut class = None;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
@@ -532,37 +517,28 @@ fn cmd_verify_code(args: &[OsString]) -> Result<(), CliError> {
             }
             other => {
                 return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' (usage: ck callosum verify-code <profile> --peer <name> [--confirm [--class phone|sim|app|computer] [--store <store-path>]])"
+                    "unexpected argument '{other}' (usage: ck callosum verify-code --peer <name> [--confirm [--class phone|sim|app|computer]] [--store <store-path>])"
                 )));
             }
         }
     }
 
-    let mut loaded = load_profile_at_store(profile_path, store_path.clone())?;
-    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
-    let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
-    let mut code = verification_code(loaded.own_public_key, peer.public_key);
+    let store_path = require_device_store(store_path)?;
+    let policy = read_device_policy(&store_path)?;
+    let own = load_own_public_key(Some(store_path.clone()))?;
+    let peer = find_parsed_peer(&policy, &require_flag(peer_name, "--peer")?)?;
+    let mut code = verification_code(own, peer.public_key);
 
     if confirm {
-        let confirmation_store = resolve_store_path(store_path).ok_or_else(|| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!("confirmation requires --store <store-path> or {FED_STORE_PATH_ENV}"),
-            )
-        })?;
+        let confirmation_store = store_path;
         // Confirm exactly what the open window pinned, and print the code
         // that covers it: v2 when the window pinned a peer machine id.
         let pinned_id = pinned_peer_id(&confirmation_store, peer.public_key)?;
         let local_id = read_local_machine_id();
         refuse_peer_id_without_local_id(pinned_id.as_ref(), local_id.as_ref())?;
-        code = pairing_code(
-            loaded.own_public_key,
-            local_id.as_ref(),
-            peer.public_key,
-            pinned_id.as_ref(),
-        );
+        code = pairing_code(own, local_id.as_ref(), peer.public_key, pinned_id.as_ref());
         let class = pairing_class(class.as_deref(), pinned_id.as_ref())?;
-        validate_declared_exposure(&loaded.profile, peer.expose_profile.as_deref(), &class)?;
+        validate_declared_exposure(&policy, peer.expose_profile.as_deref(), &class)?;
         confirm_pairing_ceremony(
             &confirmation_store,
             peer.public_key,
@@ -839,7 +815,7 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
 fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
     let Some(subcommand) = args.first() else {
         return Err(CliError::usage(
-            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|app|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)",
+            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|app|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store)",
         ));
     };
     match string_arg(subcommand, "roster subcommand")?.as_str() {
@@ -952,7 +928,7 @@ fn pairing_class(class: Option<&str>, peer_id: Option<&MachineId>) -> Result<Str
 }
 
 fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|app|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; names resolve via FED_PROFILE, then the default profile; --yes is not allowed)";
+    let usage = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|app|computer [--store <store-path>] (--yes is not allowed)";
     if args.len() < 2 {
         return Err(CliError::usage(usage));
     }
@@ -974,13 +950,8 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
     let store_path = daemon_store_path(store_path).ok_or_else(|| {
         CliError::usage("could not resolve the daemon store; set --store or FED_STORE_PATH")
     })?;
-    let loaded = roster_command_profile(Some(&store_path))?;
-    let name_for = |key| {
-        loaded
-            .as_ref()
-            .and_then(|loaded| loaded.profile.peer_by_key(&key))
-            .map(|peer| peer.name.as_str())
-    };
+    let policy = read_device_policy(&store_path)?;
+    let name_for = |key| policy.peer_by_key(&key).map(|peer| peer.name.as_str());
     let peers: Vec<_> = roster_cli_class_peers(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("set-class failed: {error}")))?
         .into_iter()
@@ -988,22 +959,18 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
         .collect();
     if peers.len() != 1 {
         return Err(CliError::usage(format!(
-            "peer {target:?} must identify exactly one roster row by fingerprint or profile name (names resolve via FED_PROFILE, then the default profile)"
+            "peer {target:?} must identify exactly one roster row by fingerprint or stored device name"
         )));
     }
     let peer = peers[0];
-    if let Some(loaded) = &loaded {
-        validate_declared_exposure(
-            &loaded.profile,
-            loaded
-                .profile
-                .peer_by_key(&peer)
-                .and_then(|peer| peer.expose_profile.as_deref()),
-            &class,
-        )?;
-    }
-    let name =
-        name_for(peer).unwrap_or("unavailable (not named in FED_PROFILE or the default profile)");
+    validate_declared_exposure(
+        &policy,
+        policy
+            .peer_by_key(&peer)
+            .and_then(|peer| peer.expose_profile.as_deref()),
+        &class,
+    )?;
+    let name = name_for(peer).unwrap_or("unavailable (no paired-device name)");
     let (current, machine_id, version) = roster_cli_class_binding(&store_path, peer)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("set-class failed: {error}")))?;
     if let Some(current) = current {
@@ -1042,7 +1009,7 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster list [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)";
+    let usage = "usage: ck callosum roster list [--store <store-path>]";
     let mut store_path = None;
     let mut i = 0;
     while i < args.len() {
@@ -1061,14 +1028,19 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
             "could not resolve the daemon store; set --store or FED_STORE_PATH".to_string(),
         )
     })?;
-    let configured_peers = configured_profile_peers()?;
+    let configured_peers = crate::store::device_configuration_cli_read(&store_path)
+        .map_err(device_store_error)?
+        .devices
+        .into_iter()
+        .map(|device| device.public_key)
+        .collect::<BTreeSet<_>>();
     for (peer, entry) in rdv_cli_roster_list(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("roster list failed: {error}")))?
     {
-        let profile_peer = match &configured_peers {
-            Some(peers) if peers.contains(&peer) => "yes".to_string(),
-            Some(_) => "no".to_string(),
-            None => format!("unavailable ({FED_PROFILE_ENV} is not set)"),
+        let profile_peer = if configured_peers.contains(&peer) {
+            "yes"
+        } else {
+            "no"
         };
         println!(
             "peer_pubkey_hex={} provenance={} roster_version={} profile_peer={profile_peer}",
@@ -1081,7 +1053,7 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store; profile defaults to FED_PROFILE, then the default profile)";
+    let usage = "usage: ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>]";
     let mut pubkey = None;
     let mut expect_version = None;
     let mut store_path = None;
@@ -1115,19 +1087,12 @@ fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
             "could not resolve the daemon store; set --store or FED_STORE_PATH".to_string(),
         )
     })?;
-    let configured_peers = configured_profile_peers()?.ok_or_else(|| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "roster retire requires {FED_PROFILE_ENV} or the default profile so it can refuse a key that is still configured"
-            ),
-        )
-    })?;
+    crate::store::device_configuration_cli_read(&store_path).map_err(device_store_error)?;
     match rdv_cli_retire_roster_entry(
         &store_path,
         &peer.to_hex(),
         expected_roster_version,
-        configured_peers.contains(&peer),
+        false,
     )
     .map_err(|error| CliError::new(EXIT_FAILURE, format!("roster retire failed: {error}")))?
     {
@@ -1149,63 +1114,11 @@ fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
         RosterRetirementOutcome::StillConfigured => Err(CliError::new(
             EXIT_FAILURE,
             format!(
-                "refusing to retire {} because it is still configured in FED_PROFILE or the default profile; remove it from the profile before retiring its trust grant",
+                "refusing to retire {} because it is still a configured device; use the device's unpair operation",
                 peer.to_hex()
             ),
         )),
     }
-}
-
-fn configured_profile_peers() -> Result<Option<BTreeSet<PublicKey>>, CliError> {
-    if let Some(explicit) = std::env::var_os(FED_PROFILE_ENV).map(PathBuf::from) {
-        let loaded = load_profile(&explicit)?;
-        return Ok(Some(
-            loaded
-                .profile
-                .peers
-                .into_iter()
-                .map(|peer| peer.public_key)
-                .collect(),
-        ));
-    }
-    // Without an explicit FED_PROFILE, a missing or unresolvable default
-    // profile only means the profile_peer column is unavailable: it must not
-    // fail the listing or create a file. An explicit FED_PROFILE that points
-    // nowhere keeps its existing refusal from load_profile.
-    let Ok(default) = default_profile_path() else {
-        return Ok(None);
-    };
-    if !default.is_file() {
-        return Ok(None);
-    }
-    let loaded = load_profile(&default)?;
-    Ok(Some(
-        loaded
-            .profile
-            .peers
-            .into_iter()
-            .map(|peer| peer.public_key)
-            .collect(),
-    ))
-}
-
-/// The profile a roster command resolves names against: an explicit
-/// `FED_PROFILE` wins, otherwise the daemon default profile when it exists.
-/// A missing default profile reads as `None`, so commands still resolve roster
-/// rows by fingerprint from the store; an explicit `FED_PROFILE` that points
-/// nowhere keeps its existing refusal from the loader. Never creates a file.
-fn roster_command_profile(store_path: Option<&Path>) -> Result<Option<LoadedProfile>, CliError> {
-    if let Some(explicit) = std::env::var_os(FED_PROFILE_ENV).map(PathBuf::from) {
-        return load_profile_at_store(&explicit, store_path.map(|path| path.to_path_buf()))
-            .map(Some);
-    }
-    let Ok(default) = default_profile_path() else {
-        return Ok(None);
-    };
-    if !default.is_file() {
-        return Ok(None);
-    }
-    load_profile_at_store(&default, store_path.map(|path| path.to_path_buf())).map(Some)
 }
 
 fn roster_provenance_name(provenance: Provenance) -> &'static str {
@@ -1227,21 +1140,17 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     if args.iter().any(|arg| arg == "--qr") {
         return qr_pair::run(args);
     }
-    if args.is_empty() || args[0].to_string_lossy().starts_with('-') {
+    if !args.iter().any(|arg| arg == "--peer") {
         return registry_pair::run(args);
     }
-    let usage = "usage: ck callosum pair <profile> --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|app|computer] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
-    let Some(profile_path) = args.first() else {
-        return Err(CliError::usage(usage));
-    };
-    let profile_path = Path::new(profile_path);
+    let usage = "usage: ck callosum pair --peer <name> (--window <secs> [--peer-machine-id <id>] | --confirm-code <verify-code>) [--class phone|sim|app|computer] [--store <store-path>] (--class is required without --peer-machine-id, on both steps)";
     let mut peer_name = None;
     let mut window = None;
     let mut confirm_code = None;
     let mut store_path = None;
     let mut supplied_peer_id = None;
     let mut class = None;
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer_name = Some(parse_string_flag(args, &mut i, "--peer")?),
@@ -1266,17 +1175,10 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
             }
         }
     }
-    let store_path = resolve_store_path(store_path).ok_or_else(|| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("pair requires --store <store-path> or {FED_STORE_PATH_ENV}"),
-        )
-    })?;
-    let mut loaded = load_profile_at_store(profile_path, Some(store_path.clone()))?;
-    validate_profile_peer_shape(&mut loaded.document, &loaded.profile)?;
-    let peer = find_parsed_peer(&loaded.profile, &require_flag(peer_name, "--peer")?)?;
-    // The key is parsed once, by the profile loader, and the store takes it
-    // from here on: a pairing never re-reads the key as text.
+    let store_path = require_device_store(store_path)?;
+    let policy = read_device_policy(&store_path)?;
+    let own = load_own_public_key(Some(store_path.clone()))?;
+    let peer = find_parsed_peer(&policy, &require_flag(peer_name, "--peer")?)?;
     let peer_key = peer.public_key;
     let peer_name = peer.name.clone();
     let local_id = read_local_machine_id();
@@ -1305,13 +1207,8 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     };
     refuse_peer_id_without_local_id(peer_id.as_ref(), local_id.as_ref())?;
     let class = pairing_class(class.as_deref(), peer_id.as_ref())?;
-    validate_declared_exposure(&loaded.profile, peer.expose_profile.as_deref(), &class)?;
-    let code = pairing_code(
-        loaded.own_public_key,
-        local_id.as_ref(),
-        peer.public_key,
-        peer_id.as_ref(),
-    );
+    validate_declared_exposure(&policy, peer.expose_profile.as_deref(), &class)?;
+    let code = pairing_code(own, local_id.as_ref(), peer.public_key, peer_id.as_ref());
     let Some(confirm_code) = confirm_code else {
         let window_secs = require_flag(window, "--window")?
             .parse::<u64>()
@@ -1464,18 +1361,6 @@ fn daemon_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
-/// The daemon's profile: `FED_PROFILE`, then
-/// `$HOME/.config/cortexkit/fed-profile.json`.
-fn default_profile_path() -> Result<PathBuf, CliError> {
-    std::env::var_os(FED_PROFILE_ENV)
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".config/cortexkit/fed-profile.json"))
-        })
-        .ok_or_else(|| CliError::usage("could not resolve the profile; set FED_PROFILE"))
-}
-
 /// The data home the daemon keeps its files under, from the same shared resolver
 /// the store and logger use, so native Windows locations and XDG overrides agree.
 /// That resolver returns a path relative to the current directory when no
@@ -1503,6 +1388,7 @@ fn read_local_machine_id() -> Option<MachineId> {
     MachineId::parse(value).ok()
 }
 
+#[cfg(test)]
 fn new_profile_document(device_key_path: &Path) -> Map<String, Value> {
     let mut profile = Map::new();
     profile.insert(
@@ -1535,10 +1421,6 @@ fn new_peer_value(
         )])),
     );
     Ok(Value::Object(peer))
-}
-
-fn load_profile(path: &Path) -> Result<LoadedProfile, CliError> {
-    load_profile_at_store(path, None)
 }
 
 fn peer_exposure_classes(
@@ -1638,6 +1520,7 @@ fn load_own_public_key(store: Option<PathBuf>) -> Result<PublicKey, CliError> {
     crate::store::identity_cli_public_key(&store).map_err(|error| CliError::new(EXIT_FAILURE, format!("could not read this computer's public identity from '{}': {error}; start callosum once or select its store with --store/FED_STORE_PATH", store.display())))
 }
 
+#[cfg(test)]
 fn validate_profile_peer_shape(document: &mut Value, profile: &Profile) -> Result<(), CliError> {
     let peers = peers_array_mut(document)?;
     if peers.len() != profile.peers.len() || peers.iter().any(|peer| !peer.is_object()) {
@@ -1906,38 +1789,6 @@ fn find_parsed_peer<'a>(
         ));
     }
     Ok(first)
-}
-
-fn find_peer_object_mut<'a>(
-    document: &'a mut Value,
-    name: &str,
-) -> Result<&'a mut Map<String, Value>, CliError> {
-    let peers = peers_array_mut(document)?;
-    let matches: Vec<usize> = peers
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, peer)| {
-            peer.get("name")
-                .and_then(Value::as_str)
-                .filter(|candidate| *candidate == name)
-                .map(|_| idx)
-        })
-        .collect();
-    match matches.as_slice() {
-        [] => Err(CliError::new(
-            EXIT_FAILURE,
-            format!("profile has no peer named '{name}'"),
-        )),
-        [idx] => peers[*idx].as_object_mut().ok_or_else(|| {
-            CliError::new(EXIT_FAILURE, format!("peer '{name}' must be a JSON object"))
-        }),
-        _ => Err(CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "profile has multiple peers named '{name}'; repair the profile before using --peer"
-            ),
-        )),
-    }
 }
 
 fn parse_axis(tool: Option<String>, operation: Option<String>) -> Result<ExposureAxis, CliError> {
@@ -2251,27 +2102,18 @@ mod tests {
         run_hook(&ON_PROFILE_LOCK_CONTENDED, path);
     }
 
-    /// A computer pairing grant (in the daemon) and `ck callosum add-peer`
-    /// (in the CLI) each read the profile, change it and replace it. The
-    /// grant is held between its read and its write while the CLI edit runs;
-    /// the test goes on once the CLI edit either finished or found the profile
-    /// locked. Both entries must survive.
+    /// The CLI's write transaction must not reuse a device snapshot taken
+    /// before the daemon finished its own commit.
     #[test]
-    fn a_cli_profile_edit_during_a_pairing_grant_edit_is_not_lost() {
+    fn concurrent_daemon_and_cli_device_edits_preserve_both_rows() {
         let root = std::env::temp_dir().join(format!("fed-cli-lock-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        let local_key = root.join("local.key");
-        keygen(&local_key).unwrap();
-        let identity = DeviceKeypair::load(&local_key).unwrap();
+        let identity = DeviceKeypair::generate().unwrap();
         let store = root.join("store.db");
         record_test_public_identity(&store, &identity);
-        let profile = root.join("profile.json");
         let add_peer = |name: &str, key: PublicKey| {
             run(vec![
                 "add-peer".into(),
-                profile.clone().into(),
-                "--device-key".into(),
-                local_key.clone().into(),
                 "--name".into(),
                 name.into(),
                 "--pubkey".into(),
@@ -2280,62 +2122,53 @@ mod tests {
                 store.clone().into(),
             ])
         };
-        add_peer("first", DeviceKeypair::generate().unwrap().public()).unwrap();
-
         let (granted_key, cli_key) = (
             DeviceKeypair::generate().unwrap().public(),
             DeviceKeypair::generate().unwrap().public(),
         );
         let (read_tx, read_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        AFTER_PROFILE_LOAD.lock().unwrap().push((
-            profile.clone(),
-            Box::new(move || {
-                let _ = read_tx.send(());
-                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
-            }),
-        ));
         let grant = {
-            let (profile, store) = (profile.clone(), store.clone());
+            let store = store.clone();
             std::thread::spawn(move || {
-                computer_pair::add_pending_peer(&profile, &store, granted_key, "Granted")
+                crate::store::device_configuration_cli_write(&store, |state| {
+                    read_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(30))
+                        .unwrap();
+                    state.devices.push(crate::store::PairedDevice {
+                        name: "Granted".into(),
+                        public_key: granted_key,
+                        address: None,
+                        bind_session: "granted".into(),
+                        permission_group: None,
+                    });
+                    Ok(())
+                })
             })
         };
         read_rx
             .recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the grant read the profile");
+            .expect("the first writer acquired the store transaction");
 
         let (progress_tx, progress_rx) = std::sync::mpsc::channel();
-        let contended = progress_tx.clone();
-        ON_PROFILE_LOCK_CONTENDED.lock().unwrap().push((
-            profile.clone(),
-            Box::new(move || {
-                let _ = contended.send("waiting for the lock");
-            }),
-        ));
         let cli = std::thread::scope(|scope| {
             let cli = scope.spawn(|| {
-                let result = add_peer("typed", cli_key);
-                let _ = progress_tx.send("finished");
-                result
+                progress_tx.send(()).unwrap();
+                add_peer("typed", cli_key)
             });
             progress_rx
                 .recv_timeout(std::time::Duration::from_secs(30))
-                .expect("the CLI edit finished or waited for the lock");
+                .expect("the CLI edit started");
             release_tx.send(()).unwrap();
             cli.join().unwrap()
         });
         grant.join().unwrap().unwrap();
         cli.unwrap();
-        ON_PROFILE_LOCK_CONTENDED
-            .lock()
-            .unwrap()
-            .retain(|(hooked, _)| hooked != &profile);
-
-        let peers = load_profile_at_store(&profile, Some(store.clone()))
-            .unwrap()
-            .profile
-            .peers
+        let devices = crate::store::device_configuration_cli_read(&store).unwrap();
+        assert_eq!(devices.revision, 2);
+        let peers = devices
+            .devices
             .iter()
             .map(|peer| peer.public_key)
             .collect::<Vec<_>>();
@@ -2359,85 +2192,52 @@ mod tests {
     }
 
     #[test]
-    fn add_peer_first_setup_creates_configuration_without_identity_or_store() {
+    fn add_peer_requires_an_existing_managed_store_and_does_not_create_it() {
         let root = std::env::temp_dir().join(format!("cli-first-setup-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let missing_store = root.join("not-yet-created.db");
-        let missing_key = root.join("identity-not-opened.json");
         let peer = DeviceKeypair::generate().unwrap().public();
-        for (name, address) in [("listener", None), ("origin", Some("127.0.0.1:7841"))] {
-            let profile = root.join(format!("{name}.json"));
-            let mut args = vec![
-                profile.clone().into_os_string(),
-                "--device-key".into(),
-                missing_key.clone().into_os_string(),
-                "--name".into(),
-                "peer".into(),
-                "--pubkey".into(),
-                peer.to_hex().into(),
-                "--store".into(),
-                missing_store.clone().into_os_string(),
-            ];
-            if let Some(address) = address {
-                args.extend(["--address".into(), address.into()]);
-            }
-            cmd_add_peer(&args).unwrap();
-            let document: Value = serde_json::from_slice(&fs::read(&profile).unwrap()).unwrap();
-            assert_eq!(
-                document["device_key_path"],
-                std::path::absolute(&missing_key)
-                    .unwrap()
-                    .to_string_lossy()
-                    .as_ref()
-            );
-            assert_eq!(document["peers"][0]["name"], "peer");
-            assert_eq!(document["peers"][0]["public_key_hex"], peer.to_hex());
-            if address.is_none() {
-                assert_eq!(document["listen_addr"], DEFAULT_LISTEN_ADDR);
-            }
-            assert!(
-                !missing_store.exists(),
-                "configuration creation must not create a store"
-            );
-            assert!(
-                !missing_key.exists(),
-                "configuration creation must not open an identity backend"
-            );
-        }
+        let error = cmd_add_peer(&[
+            "--name".into(),
+            "peer".into(),
+            "--pubkey".into(),
+            peer.to_hex().into(),
+            "--store".into(),
+            missing_store.clone().into_os_string(),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("start the daemon once"));
+        assert!(!missing_store.exists());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn first_setup_self_peer_is_refused_by_strict_daemon_startup_validation() {
+    fn add_peer_refuses_the_local_identity_without_writing() {
         let root =
             std::env::temp_dir().join(format!("cli-bootstrap-self-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        let profile = root.join("profile.json");
+        let store = root.join("store.db");
         let identity = DeviceKeypair::generate().unwrap();
-        cmd_add_peer(&[
-            profile.clone().into_os_string(),
-            "--device-key".into(),
-            root.join("identity.json").into_os_string(),
+        record_test_public_identity(&store, &identity);
+        let error = cmd_add_peer(&[
             "--name".into(),
             "self".into(),
             "--pubkey".into(),
             identity.public().to_hex().into(),
             "--store".into(),
-            root.join("missing.db").into_os_string(),
+            store.clone().into_os_string(),
         ])
-        .unwrap();
-        let raw = fs::read_to_string(&profile).unwrap();
-        for error in [
-            Profile::parse(&raw, identity.public()).unwrap_err(),
-            Profile::parse_with_computer_peers(&raw, identity.public(), |_| true).unwrap_err(),
-        ] {
-            assert!(
-                error
-                    .to_string()
-                    .contains("public key equals this device's own key"),
-                "{error}"
-            );
-        }
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("public key equals this device's own key"),
+            "{error}"
+        );
+        assert!(crate::store::device_configuration_cli_read(&store)
+            .unwrap()
+            .devices
+            .is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2446,17 +2246,14 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("cli-bootstrap-invalid-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
-        let profile = root.join("profile.json");
+        let store = root.join("missing.db");
         let error = cmd_add_peer(&[
-            profile.clone().into_os_string(),
-            "--device-key".into(),
-            root.join("identity.json").into_os_string(),
             "--name".into(),
             "peer".into(),
             "--pubkey".into(),
             "not-a-public-key".into(),
             "--store".into(),
-            root.join("missing.db").into_os_string(),
+            store.clone().into_os_string(),
         ])
         .unwrap_err();
         assert!(
@@ -2466,7 +2263,7 @@ mod tests {
             "{error}"
         );
         assert!(
-            !profile.exists(),
+            !store.exists(),
             "invalid configuration must never be published"
         );
         fs::remove_dir_all(root).unwrap();
@@ -2480,16 +2277,14 @@ mod tests {
         let store = root.join("store.db");
         record_test_public_identity(&store, &identity);
         let absent_key = root.join("not-a-private-key-file.json");
-        let profile = root.join("profile.json");
         let peer = DeviceKeypair::generate().unwrap().public();
         cmd_add_peer(&[
-            profile.clone().into_os_string(),
-            "--device-key".into(),
-            absent_key.clone().into_os_string(),
             "--name".into(),
             "peer".into(),
             "--pubkey".into(),
             peer.to_hex().into(),
+            "--address".into(),
+            "127.0.0.1:7841".into(),
             "--store".into(),
             store.clone().into_os_string(),
         ])
@@ -2498,14 +2293,11 @@ mod tests {
             !absent_key.exists(),
             "profile configuration must not create or open a key backend"
         );
-        let loaded = load_profile_at_store(&profile, Some(store.clone())).unwrap();
-        assert_eq!(loaded.own_public_key, identity.public());
+        let persisted = crate::store::device_configuration_cli_read(&store).unwrap();
+        assert_eq!(persisted.devices[0].public_key, peer);
         assert_eq!(
-            loaded.document["device_key_path"],
-            std::path::absolute(&absent_key)
-                .unwrap()
-                .to_string_lossy()
-                .as_ref()
+            persisted.devices[0].address.as_deref(),
+            Some("127.0.0.1:7841")
         );
         assert_eq!(
             load_own_public_key(Some(store.clone())).unwrap(),
@@ -2537,7 +2329,6 @@ mod tests {
             let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
             let store = fixture.dir.join("store.db");
             let own = DeviceKeypair::generate().unwrap();
-            let key_path = fixture.dir.join("device.key");
             fixture
                 .store
                 .record_public_key(own.public(), own.cloud_signing_public_hex())
@@ -2555,16 +2346,26 @@ mod tests {
                     crate::store::rdv_cli_confirm_pairing_ceremony(&store, peer).unwrap();
                 }
             }
-            let path = fixture.dir.join("profile.json");
-            let original = serde_json::json!({
-                "device_key_path":key_path,"expose_profiles":{"shared":{"expose":[]}},
-                "peers":[{"name":"peer","public_key_hex":peer.to_hex(),"expose_profile":"shared","bind_identity":{"project_root":".","session":"s"}}]
-            }).to_string();
-            fs::write(&path, &original).unwrap();
+            fixture
+                .store
+                .edit_device_configuration(|state| {
+                    state
+                        .groups
+                        .insert("shared".into(), crate::store::PermissionGroup::default());
+                    state.devices.push(crate::store::PairedDevice {
+                        public_key: peer,
+                        name: "peer".into(),
+                        address: None,
+                        permission_group: Some("shared".into()),
+                        bind_session: "s".into(),
+                    });
+                    Ok(())
+                })
+                .unwrap();
+            let original = fixture.store.device_configuration().unwrap();
             let result = run(vec![
                 "expose".into(),
                 "add".into(),
-                path.clone().into_os_string(),
                 "--profile".into(),
                 "shared".into(),
                 "--module".into(),
@@ -2576,9 +2377,9 @@ mod tests {
             ]);
             if class == Some("computer") {
                 result.unwrap();
-                let loaded = load_profile_at_store(&path, Some(store)).unwrap();
+                let policy = read_device_policy(&store).unwrap();
                 assert_eq!(
-                    loaded.profile.peers[0].expose,
+                    policy.peers[0].expose,
                     vec![fed_core::profile::ExposeEntry::Operation {
                         module: "claustrum".into(),
                         operation: "credential.public_key".into()
@@ -2589,7 +2390,7 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains("roster class computer"));
-                assert_eq!(fs::read_to_string(path).unwrap(), original);
+                assert_eq!(fixture.store.device_configuration().unwrap(), original);
             }
         }
     }

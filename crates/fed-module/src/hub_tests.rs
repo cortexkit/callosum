@@ -239,20 +239,13 @@ fn hub_conflict_unpair_drops_the_joined_row_and_forgets_the_latest_choice() {
     let peer = peer();
     let f = crate::sharing::tests::setup(peer);
     let store_path = f.store_root.as_ref().unwrap().join("store.db");
-    let profile_path = f.root.join("profile.json");
-    let key_path = f.root.join("key");
     f.shared
         .store
         .record_public_key(f.shared.keypair.public(), None)
         .unwrap();
-    std::fs::write(
-        &profile_path,
-        json!({"device_key_path": key_path, "peers": []}).to_string(),
-    )
-    .unwrap();
     receive(&f, peer, announcement(&peer.fingerprint(), 1, B));
     assert!(joined(&f, peer));
-    crate::cli::unpair::unpair(&profile_path, &store_path, &peer.fingerprint()).unwrap();
+    crate::cli::unpair::unpair(&store_path, &peer.fingerprint()).unwrap();
     assert!(!joined(&f, peer));
     assert!(f.shared.store.roster_entry(peer).unwrap().is_none());
 
@@ -268,7 +261,7 @@ fn hub_conflict_unpair_drops_the_joined_row_and_forgets_the_latest_choice() {
         f.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"],
         json!({"their_hub_fingerprint": own})
     );
-    crate::cli::unpair::unpair(&profile_path, &store_path, &peer.fingerprint()).unwrap();
+    crate::cli::unpair::unpair(&store_path, &peer.fingerprint()).unwrap();
     assert!(f.runtime.devices_read().unwrap()["devices"][0]
         .get("hub_conflict")
         .is_none());

@@ -13,6 +13,9 @@ exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
 [lib]
 name = "fed_core"
 
+[features]
+profile-limit-fixtures = []
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["unbounded_depth"] }

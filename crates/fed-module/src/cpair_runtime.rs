@@ -1663,6 +1663,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         let peer = self.window.target;
         let name = display_name(&self.window);
         let owner = attempt.clone();
+        let profile = self
+            .hub
+            .config
+            .get()
+            .and_then(|config| config.profile.as_ref());
+        let Some(profile) = profile else {
+            if cancel.is_cancelled() {
+                return GrantWait::Cancelled;
+            }
+            if Instant::now() >= deadline {
+                return GrantWait::Deadline;
+            }
+            let own = self.hub.config.get().map(|config| config.keypair.public());
+            return GrantWait::Done(
+                crate::blocking::run_blocking("pairing store-only grant", move || {
+                    store
+                        .cpair_grant_with_device(
+                            id,
+                            generation,
+                            &owner,
+                            peer,
+                            &own_mid,
+                            &peer_mid,
+                            confirmed_with,
+                            allow_remote_pairing,
+                            now_ms(),
+                            own.map(|own| (own, name.as_str())),
+                        )
+                        .ok()
+                })
+                .await
+                .ok()
+                .flatten(),
+            );
+        };
         let grant = move |store: &FedStore| {
             store.cpair_grant(
                 id,
@@ -1675,21 +1710,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 allow_remote_pairing,
                 now_ms(),
             )
-        };
-        let profile = self
-            .hub
-            .config
-            .get()
-            .and_then(|config| config.profile.as_ref());
-        let Some(profile) = profile else {
-            return GrantWait::Done(
-                crate::blocking::run_blocking("pairing store-only grant", move || {
-                    grant(&store).ok()
-                })
-                .await
-                .ok()
-                .flatten(),
-            );
         };
         let guard = tokio::select! {
             biased;

@@ -221,15 +221,13 @@
         let sites = verified_trust_mint_sites(&source);
 
         let mut expected = vec![
-            // The shipped pairing grant's transaction body, reached only through
-            // `rdv_cli_confirm_pairing_ceremony`: that requires the pairing
-            // window to be live at the transaction's own clock reading and
-            // consumes the ceremony in the same transaction.
+            // Pairing grants validate the live ceremony and consume it in the
+            // same transaction as the roster change.
             "roster_cli_compare_and_grant_tx".to_string(),
             // One-shot legacy migration. A durable marker row stops it running
             // twice, and it mints only for peers the operator had already
             // marked verified in their own profile.
-            "migrate_profile_verified".to_string(),
+            "migrate_profile_verified_conn".to_string(),
         ];
         expected.sort();
 

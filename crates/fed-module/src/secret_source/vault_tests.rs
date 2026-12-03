@@ -160,6 +160,24 @@ impl Drop for Harness {
 }
 
 #[test]
+fn vault_only_start_loads_and_updates_a_bound_token_without_a_legacy_path() {
+    let h = Harness::new();
+    let boot =
+        || SecretSource::load_vault(&h.key, None, Arc::clone(&h.store), h.vault.clone()).unwrap();
+    let source = boot();
+    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("account", [7; 32]).pin();
+    source.publish_sign_in(token.clone(), pin).unwrap();
+    let source = boot();
+    assert_eq!(
+        source.authentication_credential().unwrap().device_token,
+        token
+    );
+    assert_eq!(source.credential_path(), None);
+    assert!(!h.token.exists());
+}
+
+#[test]
 fn lost_pending_delete_reply_recovers_on_the_next_read() {
     use cortexkit_fed_client::enrollment::EnrollmentStore;
 

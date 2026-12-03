@@ -5,7 +5,6 @@ use std::{
     collections::{BTreeMap, HashSet},
     error::Error,
     fmt,
-    path::PathBuf,
 };
 
 use serde::Deserialize;
@@ -173,9 +172,6 @@ impl std::fmt::Display for NonDefaultSetting {
 /// A validated profile: what `fed-module` runs from.
 #[derive(Debug, Clone)]
 pub struct Profile {
-    /// Legacy identity import source, not a steady-state secret destination.
-    /// An old vault without module-secret support temporarily retains file use.
-    pub device_key_path: PathBuf,
     /// Absent on a dial-only node.
     pub listen_addr: Option<String>,
     /// Whether this listener is announced as `_cortexkit._tcp` on the local LAN.
@@ -252,15 +248,11 @@ fn remote_pair_profiles_require_existing_class_compatible_assignments() {
 
 #[derive(Debug, Clone)]
 pub struct RendezvousConfig {
-    pub account: bool,
     pub control_url: String,
     pub relay_base_url: String,
     pub allow_insecure_relay: bool,
     /// Development-only permission to send enrollment credentials over HTTP.
     pub allow_insecure_enrollment: bool,
-    /// Legacy token/journal import source; current credentials live in the vault.
-    /// Only the old-vault compatibility mode continues using this file backend.
-    pub device_token_path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -878,7 +870,6 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Deserialize)]
 struct RawProfile {
-    device_key_path: String,
     #[serde(default)]
     listen_addr: Option<String>,
     #[serde(default = "default_mdns_advertise")]
@@ -907,15 +898,12 @@ struct RawRemotePairing {
 
 #[derive(Deserialize)]
 struct RawRendezvousConfig {
-    #[serde(default)]
-    account: bool,
     control_url: String,
     relay_base_url: String,
     #[serde(default)]
     allow_insecure_relay: bool,
     #[serde(default)]
     allow_insecure_enrollment: bool,
-    device_token_path: String,
 }
 
 #[derive(Deserialize)]
@@ -935,27 +923,13 @@ struct RawPeer {
     )]
     legacy_verified: Option<bool>,
     bind_identity: RawBindIdentity,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    max_body_bytes: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    max_in_flight: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    max_subscriptions: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    keepalive_interval_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    default_deadline_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    ledger_retention_grace_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    max_ledger_rows_per_peer: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    max_ledger_bytes_per_peer: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    ledger_dispatch_max_ms: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_non_null_option")]
-    reconnect_grace_ms: Option<u64>,
+    #[cfg(any(test, feature = "profile-limit-fixtures"))]
+    #[serde(flatten)]
+    limits: fixture_limits::FixtureLimits,
 }
+
+#[cfg(any(test, feature = "profile-limit-fixtures"))]
+mod fixture_limits;
 
 #[derive(Deserialize)]
 struct RawExposeEntry {
@@ -1257,50 +1231,61 @@ impl Profile {
                     }))
                 }
             };
+            // Fixtures can construct an in-memory Peer at exact wire bounds.
+            // Serving processes take one set of caps from module settings.
+            macro_rules! limit {
+                ($field:ident, $default:expr) => {{
+                    #[cfg(any(test, feature = "profile-limit-fixtures"))]
+                    {
+                        peer.limits.$field.unwrap_or($default)
+                    }
+                    #[cfg(not(any(test, feature = "profile-limit-fixtures")))]
+                    {
+                        $default
+                    }
+                }};
+            }
             let max_body_bytes = range(
                 "max_body_bytes",
-                peer.max_body_bytes.unwrap_or(DEFAULT_MAX_BODY_BYTES),
+                limit!(max_body_bytes, DEFAULT_MAX_BODY_BYTES),
                 MIN_MAX_BODY_BYTES,
                 MAX_MAX_BODY_BYTES,
             )?;
             let max_in_flight = range(
                 "max_in_flight",
-                peer.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT),
+                limit!(max_in_flight, DEFAULT_MAX_IN_FLIGHT),
                 MIN_MAX_IN_FLIGHT,
                 MAX_MAX_IN_FLIGHT,
             )?;
             let keepalive_interval_ms = range(
                 "keepalive_interval_ms",
-                peer.keepalive_interval_ms.unwrap_or(DEFAULT_KEEPALIVE_MS),
+                limit!(keepalive_interval_ms, DEFAULT_KEEPALIVE_MS),
                 MIN_KEEPALIVE_MS,
                 MAX_KEEPALIVE_MS,
             )?;
             let max_subscriptions = range(
                 "max_subscriptions",
-                peer.max_subscriptions.unwrap_or(DEFAULT_MAX_SUBSCRIPTIONS),
+                limit!(max_subscriptions, DEFAULT_MAX_SUBSCRIPTIONS),
                 MIN_MAX_SUBSCRIPTIONS,
                 MAX_MAX_SUBSCRIPTIONS,
             )?;
             let default_deadline_ms = range(
                 "default_deadline_ms",
-                peer.default_deadline_ms.unwrap_or(DEFAULT_DEADLINE_MS),
+                limit!(default_deadline_ms, DEFAULT_DEADLINE_MS),
                 MIN_DEADLINE_MS,
                 MAX_DEADLINE_MS,
             )?;
-            let ledger_retention_grace_ms = peer
-                .ledger_retention_grace_ms
-                .unwrap_or(DEFAULT_LEDGER_RETENTION_GRACE_MS);
+            let ledger_retention_grace_ms =
+                limit!(ledger_retention_grace_ms, DEFAULT_LEDGER_RETENTION_GRACE_MS);
             let max_ledger_rows_per_peer = range(
                 "max_ledger_rows_per_peer",
-                peer.max_ledger_rows_per_peer
-                    .unwrap_or(DEFAULT_MAX_LEDGER_ROWS_PER_PEER),
+                limit!(max_ledger_rows_per_peer, DEFAULT_MAX_LEDGER_ROWS_PER_PEER),
                 MIN_LEDGER_ROWS_PER_PEER,
                 u64::MAX,
             )?;
             let max_ledger_bytes_per_peer = range(
                 "max_ledger_bytes_per_peer",
-                peer.max_ledger_bytes_per_peer
-                    .unwrap_or(DEFAULT_MAX_LEDGER_BYTES_PER_PEER),
+                limit!(max_ledger_bytes_per_peer, DEFAULT_MAX_LEDGER_BYTES_PER_PEER),
                 MIN_LEDGER_BYTES_PER_PEER,
                 u64::MAX,
             )?;
@@ -1308,15 +1293,13 @@ impl Profile {
                 derived_ledger_dispatch_max_ms(default_deadline_ms);
             let ledger_dispatch_max_ms = range(
                 "ledger_dispatch_max_ms",
-                peer.ledger_dispatch_max_ms
-                    .unwrap_or(default_ledger_dispatch_max_ms),
+                limit!(ledger_dispatch_max_ms, default_ledger_dispatch_max_ms),
                 default_deadline_ms,
                 MAX_LEDGER_DISPATCH_MAX_MS,
             )?;
             let reconnect_grace_ms = range(
                 "reconnect_grace_ms",
-                peer.reconnect_grace_ms
-                    .unwrap_or(DEFAULT_RECONNECT_GRACE_MS),
+                limit!(reconnect_grace_ms, DEFAULT_RECONNECT_GRACE_MS),
                 MIN_RECONNECT_GRACE_MS,
                 MAX_RECONNECT_GRACE_MS,
             )?;
@@ -1362,11 +1345,6 @@ impl Profile {
 
         let rendezvous = match raw.rendezvous {
             Some(config) => {
-                if !config.account {
-                    return Err(ProfileError::Rendezvous(
-                        "rendezvous.account must be true when the rendezvous section is present",
-                    ));
-                }
                 if config.control_url.is_empty() {
                     return Err(ProfileError::Rendezvous(
                         "rendezvous.control_url must be non-empty",
@@ -1377,20 +1355,13 @@ impl Profile {
                         "rendezvous.relay_base_url must be non-empty",
                     ));
                 }
-                if config.device_token_path.is_empty() {
-                    return Err(ProfileError::Rendezvous(
-                        "rendezvous.device_token_path must be non-empty",
-                    ));
-                }
                 let control_url = normalize_control_url(&config.control_url)?;
                 validate_relay_base_url(&config.relay_base_url, config.allow_insecure_relay)?;
                 Some(RendezvousConfig {
-                    account: config.account,
                     control_url,
                     relay_base_url: config.relay_base_url,
                     allow_insecure_relay: config.allow_insecure_relay,
                     allow_insecure_enrollment: config.allow_insecure_enrollment,
-                    device_token_path: PathBuf::from(config.device_token_path),
                 })
             }
             None => None,
@@ -1414,7 +1385,6 @@ impl Profile {
             }
         }
         let profile = Self {
-            device_key_path: PathBuf::from(raw.device_key_path),
             listen_addr: raw.listen_addr,
             mdns_advertise: raw.mdns_advertise,
             wan_port_mapping: raw.wan_port_mapping,
@@ -1452,7 +1422,6 @@ impl Profile {
     /// function exists to catch.
     pub fn non_default_settings(&self) -> Vec<NonDefaultSetting> {
         let Profile {
-            device_key_path: _,
             listen_addr: _,
             mdns_advertise,
             wan_port_mapping,
@@ -1483,12 +1452,10 @@ impl Profile {
             }
         }
         if let Some(RendezvousConfig {
-            account: _,
             control_url: _,
             relay_base_url: _,
             allow_insecure_relay,
             allow_insecure_enrollment,
-            device_token_path: _,
         }) = rendezvous
         {
             // Off unless the profile says otherwise. When on, relay traffic
@@ -2486,11 +2453,9 @@ mod tests {
         );
         let profile = Profile::parse(&json, own_key()).unwrap();
         let rdv = profile.rendezvous.as_ref().unwrap();
-        assert!(rdv.account);
         assert_eq!(rdv.control_url, "wss://rdv.example/v1/ws");
         assert_eq!(rdv.relay_base_url, "wss://relay.example");
         assert!(!rdv.allow_insecure_relay);
-        assert_eq!(rdv.device_token_path, PathBuf::from("/tmp/fed.token"));
         assert_eq!(profile.peers.len(), 1);
         assert_eq!(profile.peers[0].expose.len(), 1);
     }

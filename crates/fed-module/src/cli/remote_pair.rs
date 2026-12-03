@@ -1,11 +1,17 @@
 use super::*;
-use crate::store::{FedStore, RemotePairProfile};
-use fed_core::remote_pair::{Class, Window};
+use crate::store::FedStore;
+#[cfg(test)]
+use crate::store::RemotePairProfile;
+#[cfg(test)]
+use fed_core::remote_pair::Class;
+use fed_core::remote_pair::Window;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 const PENDING: &str = "remote_pairing_pending";
 
+#[cfg(test)]
 pub(crate) fn remote_profile(
     path: &Path,
     store: &Path,
@@ -15,6 +21,7 @@ pub(crate) fn remote_profile(
     Ok(profile_binding(&loaded.profile, class))
 }
 
+#[cfg(test)]
 fn profile_binding(
     profile: &fed_core::profile::Profile,
     class: Class,
@@ -41,6 +48,7 @@ struct PendingPeer {
     committed: Value,
 }
 
+#[cfg(test)]
 pub(crate) struct ProfilePeer<'a> {
     pub key: PublicKey,
     pub name: &'a str,
@@ -49,6 +57,7 @@ pub(crate) struct ProfilePeer<'a> {
     pub window: Window,
 }
 
+#[cfg(test)]
 pub(crate) fn stage_peer(
     path: &Path,
     store: &Path,

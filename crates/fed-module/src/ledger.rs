@@ -176,6 +176,7 @@ pub struct LedgerRetention {
     store: Arc<FedStore>,
     peer_fp: String,
     retention_grace_ms: u64,
+    settings: Option<tokio::sync::watch::Receiver<Option<crate::settings::Settings>>>,
     reachability: Arc<LedgerReachability>,
     confirmed_watermarks: StdMutex<HashMap<String, u64>>,
     /// Stored-metadata reads made by the unconfirmed-watermark fallback.
@@ -203,11 +204,20 @@ impl LedgerRetention {
             store,
             peer_fp,
             retention_grace_ms,
+            settings: None,
             reachability,
             confirmed_watermarks: StdMutex::new(HashMap::new()),
             #[cfg(test)]
             meta_reads: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn with_settings(
+        mut self,
+        settings: Option<tokio::sync::watch::Receiver<Option<crate::settings::Settings>>>,
+    ) -> Self {
+        self.settings = settings;
+        self
     }
 
     pub fn close_reachable_time(&self) {
@@ -353,7 +363,14 @@ impl LedgerRetention {
     }
 
     pub fn prune_due(&self) {
-        self.reachability.prune_due(self.retention_grace_ms);
+        let retention = self.settings.as_ref().and_then(|settings| {
+            settings
+                .borrow()
+                .as_ref()
+                .map(|settings| settings.live.ledger_retention_grace_ms)
+        });
+        self.reachability
+            .prune_due(retention.unwrap_or(self.retention_grace_ms));
     }
 }
 
@@ -375,6 +392,7 @@ pub struct LedgerAdmission {
     max_bytes_per_peer: u64,
     reachability: Arc<LedgerReachability>,
     quota_observer: Option<Arc<dyn LedgerQuotaObserver>>,
+    settings: Option<tokio::sync::watch::Receiver<Option<crate::settings::Settings>>>,
 }
 
 impl LedgerAdmission {
@@ -396,6 +414,7 @@ impl LedgerAdmission {
             max_bytes_per_peer,
             reachability,
             quota_observer: None,
+            settings: None,
         }
     }
 
@@ -413,11 +432,20 @@ impl LedgerAdmission {
             max_bytes_per_peer,
             reachability,
             quota_observer: None,
+            settings: None,
         }
     }
 
     pub fn with_quota_observer(mut self, observer: Arc<dyn LedgerQuotaObserver>) -> Self {
         self.quota_observer = Some(observer);
+        self
+    }
+
+    pub(crate) fn with_settings(
+        mut self,
+        settings: Option<tokio::sync::watch::Receiver<Option<crate::settings::Settings>>>,
+    ) -> Self {
+        self.settings = settings;
         self
     }
 
@@ -432,13 +460,23 @@ impl LedgerAdmission {
         reservation_bytes: u64,
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<TypedAdmissionResult, String> {
+        let limits = self.settings.as_ref().and_then(|settings| {
+            settings.borrow().as_ref().map(|settings| {
+                (
+                    settings.live.max_ledger_rows_per_peer,
+                    settings.live.max_ledger_bytes_per_peer,
+                )
+            })
+        });
+        let (max_rows, max_bytes) =
+            limits.unwrap_or((self.max_rows_per_peer, self.max_bytes_per_peer));
         let admit = |delta| {
             self.store.ledger_admit_claim(
                 peer_fp,
                 &call.effect,
                 reservation_bytes,
-                self.max_rows_per_peer,
-                self.max_bytes_per_peer,
+                max_rows,
+                max_bytes,
                 delta,
                 call.confirmed_watermark.as_ref(),
                 try_acquire,

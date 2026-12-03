@@ -122,6 +122,7 @@ impl From<SessionSendError> for PeerLinkSendError {
 impl PeerLinkHandle {
     pub(super) fn new() -> Self {
         Self {
+            limits: Arc::default(),
             watches: Arc::default(),
             state: Arc::new(StdMutex::new(PeerLinkState::Down)),
             changed: Arc::new(Notify::new()),
@@ -132,6 +133,14 @@ impl PeerLinkHandle {
             #[cfg(test)]
             header_decodes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(super) fn limits(&self) -> Option<crate::settings::LinkLimits> {
+        *crate::lock_poison::lock(&self.limits)
+    }
+
+    pub(super) fn set_limits(&self, limits: Option<crate::settings::LinkLimits>) {
+        *crate::lock_poison::lock(&self.limits) = limits;
     }
 
     #[cfg(test)]

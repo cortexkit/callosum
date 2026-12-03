@@ -392,6 +392,7 @@ pub(crate) mod fixture {
                 }],
             }))));
             let shared = Arc::new(Shared {
+                settings: None,
                 remote_pairing: Default::default(),
                 secrets: Default::default(),
                 keypair,

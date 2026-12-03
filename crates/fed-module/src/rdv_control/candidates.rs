@@ -391,6 +391,8 @@ pub async fn spawn_local_candidate_advertiser(
         let mut consecutive_failures = 0;
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         let mut mapping = mapping_controller(&shared);
+        let mut settings = shared.settings.clone();
+        let mut mapping_enabled = wants_port_mapping(&shared);
         candidate_refresh.tick().await;
         // The caller waits for `ready` before starting the control client, so it
         // fires after the first enumeration pass has been handed to
@@ -413,16 +415,54 @@ pub async fn spawn_local_candidate_advertiser(
         )
         .await;
         loop {
-            tokio::select! {
+            let settings_changed = tokio::select! {
                 biased;
                 () = shared.shutdown.cancelled() => break,
-                _ = candidate_refresh.tick() => {
-                    if !advertiser_refresh(&shared.shutdown, refresh_local_candidates_with_mapping(
-                        &shared, &mut candidate_publication, mdns_advertise, transport_pubkey,
-                        &mut mdns, &updates, &mut consecutive_failures, mapping.as_mut(), listener_families,
-                        None,
-                    )).await { break; }
+                _ = candidate_refresh.tick() => false,
+                () = crate::settings::changed(&mut settings) => true,
+            };
+            if settings_changed {
+                let enabled = wants_port_mapping(&shared);
+                if enabled == mapping_enabled {
+                    continue;
                 }
+                mapping_enabled = enabled;
+                if enabled {
+                    mapping = mapping_controller(&shared);
+                } else if let Some(mut controller) = mapping.take() {
+                    if let Some(candidate) = controller.candidate() {
+                        if let Some(current) = &mut candidate_publication.last_published {
+                            current
+                                .public_candidates
+                                .retain(|entry| entry.addr != candidate.addr);
+                            updates.send_replace(current.clone());
+                        }
+                        candidate_publication.pending = None;
+                    }
+                    shared
+                        .health
+                        .set_wan_port_mapping(crate::wan_mapping::MappingState::Unsupported, None);
+                    controller.shutdown().await;
+                }
+            }
+            if !advertiser_refresh(
+                &shared.shutdown,
+                refresh_local_candidates_with_mapping(
+                    &shared,
+                    &mut candidate_publication,
+                    mdns_advertise,
+                    transport_pubkey,
+                    &mut mdns,
+                    &updates,
+                    &mut consecutive_failures,
+                    mapping.as_mut(),
+                    listener_families,
+                    None,
+                ),
+            )
+            .await
+            {
+                break;
             }
         }
         if let Some(mapping) = mapping.as_mut() {
@@ -463,9 +503,7 @@ fn mapping_controller(
 ) -> Option<
     PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho, StoredReachabilityMemory>,
 > {
-    let listen_port = shared
-        .profile
-        .wan_port_mapping
+    let listen_port = wants_port_mapping(shared)
         .then(|| {
             shared
                 .profile
@@ -494,6 +532,14 @@ fn mapping_controller(
         listen_port,
         Instant::now(),
     ))
+}
+
+fn wants_port_mapping(shared: &Shared) -> bool {
+    shared
+        .live_settings()
+        .map_or(shared.profile.wan_port_mapping, |settings| {
+            settings.wan_port_mapping
+        })
 }
 
 #[allow(clippy::too_many_arguments)]

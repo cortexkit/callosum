@@ -1322,6 +1322,7 @@
         let shutdown = CancellationToken::new();
         let health = Arc::new(HealthState::default());
         let shared = Arc::new(Shared {
+            settings: None,
             remote_pairing: Default::default(),
             secrets: Default::default(),
             health,

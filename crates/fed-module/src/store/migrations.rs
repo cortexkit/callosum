@@ -1695,6 +1695,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 legacy_import TEXT CHECK (legacy_import IS NULL OR json_valid(legacy_import))
             );
             INSERT INTO device_configuration_state (id, revision) VALUES (0, 0);
+            ALTER TABLE rdv_pairing_ceremonies ADD COLUMN device_name TEXT;
+            ALTER TABLE rdv_pairing_ceremonies ADD COLUMN device_group TEXT;
+            ALTER TABLE rdv_pairing_ceremonies ADD COLUMN device_class TEXT;
+            ALTER TABLE qr_credential_selector ADD COLUMN vault INTEGER NOT NULL DEFAULT 0 CHECK (vault IN (0, 1));
          ",
     },
 ];

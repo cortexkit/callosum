@@ -3,8 +3,8 @@
 //! One binary, two roles by argv:
 //! - Serve mode (`--subc <connection-file>`, how subc supervises it): registers
 //!   under the id the daemon supplies in `SUBC_MODULE_ID` (falling back to
-//!   [`MODULE_ID`]), opens the managed store from HELLO_ACK, loads the profile
-//!   from `FED_PROFILE`, and runs the WAN endpoint + peer runtimes.
+//!   [`MODULE_ID`]), opens the managed store from HELLO_ACK, and runs the WAN
+//!   endpoint and peer runtimes with daemon-managed settings.
 //! - CLI mode (any invocation without `--subc`): the operator CLI in
 //!   [`fed_module::cli`], reached directly as `ck-callosum <cmd>` or transparently
 //!   through the `ck callosum <cmd>` umbrella dispatch.
@@ -13,14 +13,15 @@
 
 use fed_module::secret_ops;
 
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use fed_core::frame::EffectRef;
 use fed_core::identity::DeviceKeypair;
-use fed_core::profile::Profile;
 use fed_core::rdv::LocalTombstoneRecord;
 use fed_module::blocking::run_blocking;
 use fed_module::devices_watch;
@@ -75,10 +76,6 @@ use subc_protocol::manifest::{
 };
 use subc_protocol::MachineId;
 use tokio_util::sync::CancellationToken;
-
-/// The environment variable carrying the profile path (set in the module's
-/// `env` stanza in subc.jsonc).
-const FED_PROFILE_ENV: &str = "FED_PROFILE";
 
 /// Fallback module id, used only when `SUBC_MODULE_ID` is absent.
 ///
@@ -140,6 +137,7 @@ async fn replay_roster_then_bind(
     replay_tombstones_then_bind(store, tombstones, listen_addr).await
 }
 
+#[cfg(test)]
 fn migrate_profile_legacy_verified(
     store: &FedStore,
     raw: &str,
@@ -758,11 +756,13 @@ async fn run_module(
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| MODULE_ID.to_string());
-
-    let profile_path = std::env::var(FED_PROFILE_ENV)
-        .map_err(|_| format!("{FED_PROFILE_ENV} must point at the profile JSON"))?;
-    let profile_raw = std::fs::read_to_string(&profile_path)
-        .map_err(|e| format!("could not read profile '{profile_path}': {e}"))?;
+    let developer_flags = fed_module::settings::DeveloperFlags::from_env()?;
+    let managed_settings = Arc::new(ModuleSettings {
+        module_id: module_id.clone(),
+        user_file: fed_module::settings::user_file()?,
+        flags: developer_flags,
+        active: fed_module::settings::ActiveSettings::new(developer_flags),
+    });
 
     // Register the federation control surface on this module's own id. Remote
     // tools still appear as separately registered fed:* providers.
@@ -773,6 +773,8 @@ async fn run_module(
     health.set_identity_unavailable();
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
     let handler_state = Arc::new(FedModuleHandlerState {
+        settings: Some(Arc::clone(&managed_settings)),
+        imported_settings: std::sync::OnceLock::new(),
         consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
         config_consent: std::sync::OnceLock::new(),
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
@@ -822,14 +824,33 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&store));
 
-    // Device identity + profile (validated against our own public key).
-    let device_key_path = extract_device_key_path(&profile_raw)?;
+    let mut delivery = managed_settings.active.delivery();
+    let initial_delivery = tokio::select! {
+        result = delivery.wait_for(Option::is_some) => result.map_err(|_| "settings delivery closed")?.clone().expect("delivery state"),
+        _ = &mut connection_end => return Ok(Stop::Closed),
+    };
+    use fed_module::settings::Delivery;
+    let unstamped = matches!(initial_delivery, Delivery::Unstamped | Delivery::Files);
+    let profile_path = fed_module::profile_import::legacy_path(&managed_settings.user_file);
+    let legacy = {
+        let store = Arc::clone(&store);
+        let profile_path = profile_path.clone();
+        run_blocking("read old device configuration for import", move || {
+            fed_module::profile_import::LegacyProfile::load(&store, &profile_path)
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let device_key_path = legacy
+        .as_ref()
+        .and_then(|profile| profile.identity_path())
+        .unwrap_or_else(|| store.data_dir().join("device-key.json"));
+    let token_import = legacy.as_ref().and_then(|profile| profile.token_path());
     // Registration must precede consumer calls: the SDK authenticates them with
     // its registration claim. Only health is available while identity waits.
     let dispatch = ConsumerDispatchShared::connect(&connection_file)
         .await
         .map_err(|e| format!("consumer connect: {e}"))?;
-    let token_import = fed_module::secret_source::configured_token_import(&profile_raw)?;
     let vault = dispatch
         .secret_vault()
         .ok_or("module consumer unavailable")?;
@@ -838,32 +859,56 @@ async fn run_module(
         _ = &mut connection_end => return Ok(Stop::Closed),
     };
     let keypair = secrets.keypair();
-    let profile_raw =
-        if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
-            let (path, db, store) = (
-                PathBuf::from(&profile_path),
-                PathBuf::from(path),
-                Arc::clone(&store),
-            );
-            run_blocking("remote pairing profile recovery", move || {
-                fed_module::remote_pair_runtime::recover_profile(&store, &path, &db)
-            })
-            .await
-            .map_err(|error| error.to_string())??
-        } else {
-            profile_raw
-        };
+    let policy = {
+        let store = Arc::clone(&store);
+        let user_file = managed_settings.user_file.clone();
+        let own = keypair.public();
+        let (policy, imported) = run_blocking("import old device configuration", move || {
+            if let Some(legacy) = legacy {
+                legacy.commit(&store, own, unstamped, developer_flags)?;
+            }
+            let imported = fed_module::profile_import::finish(&store, &user_file, unstamped)?;
+            let policy = store
+                .device_configuration()
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((policy, imported))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if let Some(summary) = imported.summary {
+            let _ = handler_state.imported_settings.set(summary);
+        }
+        if imported.settings_written {
+            if matches!(initial_delivery, Delivery::Files) {
+                managed_settings
+                    .active
+                    .files(&managed_settings.module_id, &managed_settings.user_file)
+                    .await?;
+            } else {
+                let mut views = managed_settings.active.subscribe();
+                drop(views.borrow_and_update());
+                drop(delivery.borrow_and_update());
+                if handle.refresh_config() {
+                    tokio::select! {
+                        result = views.changed() => result.map_err(|_| "settings delivery closed after import")?,
+                        result = delivery.changed() => result.map_err(|_| "settings delivery closed after import")?,
+                        _ = &mut connection_end => return Ok(Stop::Closed),
+                    }
+                }
+            }
+        }
+        policy
+    };
     *handler_state
         .device_keypair
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&keypair));
-    let profile_raw = migrate_profile_legacy_verified(&store, &profile_raw, &profile_path)?;
     if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
         let _ = handler_state
             .local_pairing
-            .set(computer_pairing::LocalPairing::new(
-                PathBuf::from(&profile_path),
+            .set(computer_pairing::LocalPairing::from_store(
                 PathBuf::from(path),
+                Arc::clone(&store),
                 keypair.public(),
             ));
     }
@@ -877,15 +922,19 @@ async fn run_module(
             .map(fed_module::roster::DeviceClass::exposure_class)
             .unwrap_or_default()
     });
-    let profile =
-        Profile::parse_with_roster_classes(&profile_raw, keypair.public(), |key| roster_class(key))
-            .map_err(|e| format!("profile: {e}"))?;
-    health.set_profile_with_roster_classes(
-        PathBuf::from(&profile_path),
-        profile_raw.as_bytes(),
-        keypair.public(),
-        roster_class,
-    );
+    let mut profile = policy.policy(keypair.public(), |key| roster_class(key))?;
+    let settings = managed_settings.active.startup_snapshot();
+    profile.listen_addr = settings.restart.listen_addr;
+    profile.mdns_advertise = settings.restart.mdns_advertise;
+    profile.wan_port_mapping = settings.live.wan_port_mapping;
+    profile.audit_retention_ms = settings.live.audit_retention_ms;
+    profile.audit_max_rows = settings.live.audit_max_rows;
+    profile.rendezvous = Some(fed_core::profile::RendezvousConfig {
+        control_url: settings.restart.control_url,
+        relay_base_url: settings.restart.relay_url,
+        allow_insecure_relay: developer_flags.insecure_relay,
+        allow_insecure_enrollment: developer_flags.insecure_enrollment,
+    });
     let waiting_for_approval = secrets.boot_waiting_for_approval()?;
     health.set_rendezvous(if waiting_for_approval {
         RendezvousHealth::WaitingForApproval
@@ -946,12 +995,9 @@ async fn run_module(
     };
     let shutdown = CancellationToken::new();
     let qr_store = store.clone();
-    let qr_credential_path = profile
-        .rendezvous
-        .as_ref()
-        .map(|config| config.device_token_path.clone());
+    let has_token = secrets.account_id().ok().flatten().is_some();
     run_blocking("QR credential selection", move || {
-        qr_store.qr_select_credential(qr_credential_path.as_deref(), fed_core::time::now_ms())
+        qr_store.qr_select_vault_credential(has_token, fed_core::time::now_ms())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -976,6 +1022,7 @@ async fn run_module(
     let authority_domains = AuthorityDomains::reconstruct(&store);
     let probe_watch = fed_module::reachability::ProbeWatch::default();
     let shared = Arc::new(Shared {
+        settings: Some(managed_settings.active.subscribe()),
         remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(Arc::clone(&secrets)),
         keypair: Arc::clone(&keypair),
@@ -1048,7 +1095,6 @@ async fn run_module(
     })
     .await
     .map_err(|error| format!("peer runtime construction failed: {error}"))?;
-    health.install_exposure_applier(Arc::clone(&rendezvous_runtime));
     *handler_state
         .peer_keys
         .lock()
@@ -1063,27 +1109,13 @@ async fn run_module(
     rendezvous_runtime
         .initialize_federated_scopes(handle.clone())
         .await?;
-    // Report every knob running off-default. A relaxed knob is otherwise
-    // invisible: the daemon boots, works, and says nothing, so a drill-time
-    // override outlives the drill. Logged at WARN because the interesting case
-    // is not a typo but a stale intention, and a stale intention looks exactly
-    // like a deliberate setting until something contradicts it.
-    for setting in shared.profile.non_default_settings() {
-        tracing::warn!(target: "callosum", "profile override in force: {setting}");
-    }
 
     let router = Arc::new(router);
     let cpair = router.cpair();
     cpair.configure(fed_module::cpair_runtime::CpairConfig {
         keypair: Arc::clone(&keypair),
         relay_control: shared.relay_control.clone(),
-        profile: handler_state.local_pairing.get().map(|pairing| {
-            fed_module::cpair_runtime::CpairProfile {
-                path: pairing.profile_path().to_path_buf(),
-                store_path: pairing.store_path().to_path_buf(),
-                lock: pairing.profile_writes(),
-            }
-        }),
+        profile: None,
         shutdown: shutdown.clone(),
     });
     let _ = handler_state.cpair.set(Arc::clone(&cpair));
@@ -1092,13 +1124,7 @@ async fn run_module(
         .configure(fed_module::cpair_runtime::CpairConfig {
             keypair: Arc::clone(&keypair),
             relay_control: shared.relay_control.clone(),
-            profile: handler_state.local_pairing.get().map(|pairing| {
-                fed_module::cpair_runtime::CpairProfile {
-                    path: pairing.profile_path().to_path_buf(),
-                    store_path: pairing.store_path().to_path_buf(),
-                    lock: pairing.profile_writes(),
-                }
-            }),
+            profile: None,
             shutdown: shutdown.clone(),
         });
     router
@@ -1121,17 +1147,10 @@ async fn run_module(
                 if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend
                 {
                     let _ = handler_state.pairing_qr.set(
-                        fed_module::pairing_qr::PairingQr::with_profile_lock(
-                            PathBuf::from(&profile_path),
+                        fed_module::pairing_qr::PairingQr::from_store(
                             PathBuf::from(path),
+                            Arc::clone(&store),
                             listen_addr,
-                            // QR confirmations and unpair both edit the
-                            // profile, so they take the same lock.
-                            handler_state
-                                .local_pairing
-                                .get()
-                                .map(|pairing| pairing.profile_writes())
-                                .unwrap_or_default(),
                         ),
                     );
                 }
@@ -1178,6 +1197,8 @@ async fn run_module(
     let roster_poller = rendezvous_runtime.spawn_roster_poller();
     let assertion_grace_sweeper = rendezvous_runtime.spawn_assertion_grace_sweeper();
     let exposure_recovery = rendezvous_runtime.spawn_exposure_recovery();
+    let device_configuration =
+        rendezvous_runtime.spawn_device_configuration_changes(policy.revision);
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
 
     // Three ways this process ends. The daemon closes the registration
@@ -1243,6 +1264,7 @@ async fn run_module(
             ("roster poller", roster_poller),
             ("assertion grace sweeper", assertion_grace_sweeper),
             ("exposure recovery", exposure_recovery),
+            ("paired device changes", device_configuration),
             ("catalog hub", catalog_hub_supervisor),
             ("audit retention", audit_retention_task),
             ("hub pin refresh", hub_pin_refresh),
@@ -1467,6 +1489,8 @@ struct FedModuleHandler {
 }
 
 struct FedModuleHandlerState {
+    settings: Option<Arc<ModuleSettings>>,
+    imported_settings: std::sync::OnceLock<String>,
     consent_served: bool,
     config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
@@ -1493,6 +1517,13 @@ struct FedModuleHandlerState {
     module_handle: std::sync::OnceLock<subc_client_rs::ModuleHandle>,
     registration_teardown: Arc<RegistrationTeardown>,
     health: Arc<HealthState>,
+}
+
+struct ModuleSettings {
+    module_id: String,
+    user_file: PathBuf,
+    flags: fed_module::settings::DeveloperFlags,
+    active: fed_module::settings::ActiveSettings,
 }
 
 /// Caller word for the local management call log: `reserved:<module>` for a
@@ -2170,8 +2201,76 @@ impl ModuleHandler for FedModuleHandler {
         }
     }
 
+    fn config_declaration(&self) -> Option<subc_client_rs::config::ConfigDeclareRequest> {
+        let settings = self.state.settings.as_ref()?;
+        Some(fed_module::settings::declaration(&settings.user_file))
+    }
+
+    async fn config_review(
+        &self,
+        request: subc_client_rs::config::ConfigReviewRequest,
+    ) -> subc_client_rs::config::ConfigReviewReply {
+        let settings = self.state.settings.as_ref().expect("declared settings");
+        fed_module::settings::review(&settings.module_id, &request, settings.flags)
+    }
+
+    async fn config_apply(
+        &self,
+        view: subc_client_rs::config::ConfigView,
+    ) -> Result<(), Vec<String>> {
+        let settings = self.state.settings.as_ref().expect("declared settings");
+        settings.active.apply(&settings.module_id, view)
+    }
+
+    async fn config_files(&self) {
+        let settings = self.state.settings.as_ref().expect("declared settings");
+        settings
+            .active
+            .fallback(&settings.module_id, &settings.user_file)
+            .await;
+    }
+
+    async fn on_config_state(&self, state: subc_client_rs::config::ConfigState) {
+        if let Some(settings) = &self.state.settings {
+            settings.active.daemon_state(state);
+        }
+    }
+
+    async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
+        if let Some(settings) = &self.state.settings {
+            settings.active.delivery_error(error.to_string());
+        }
+    }
+
     async fn health(&self) -> subc_protocol::session::HealthReport {
-        let (status, summary, mut metrics) = self.state.health.report_async().await;
+        let (mut status, mut summary, mut metrics) = self.state.health.report_async().await;
+        if let Some(settings) = &self.state.settings {
+            use fed_module::settings::Delivery;
+            use subc_protocol::session::HealthStatus;
+            let delivery = settings.active.delivery();
+            let delivery = delivery.borrow();
+            let line = match &*delivery {
+                Some(Delivery::Gated) => {
+                    Some("Using default settings until your settings are approved")
+                }
+                Some(Delivery::Failed(_)) => Some("Could not apply Connected Devices settings"),
+                _ => None,
+            };
+            if let Some(line) = line {
+                if status == HealthStatus::Ok {
+                    status = HealthStatus::Degraded;
+                }
+                summary = Some(
+                    summary.map_or_else(|| line.to_owned(), |summary| format!("{summary}\n{line}")),
+                );
+            }
+        }
+        if let Some(imported) = self.state.imported_settings.get() {
+            summary = Some(summary.map_or_else(
+                || imported.clone(),
+                |summary| format!("{summary}\n{imported}"),
+            ));
+        }
         metrics["listen_addr"] =
             serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
         // Read-summary rows the store could not commit, and how many reads a
@@ -2759,17 +2858,6 @@ fn parse_subc_arg() -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Pull `device_key_path` out of the raw profile before full validation (the
-/// full parse needs our public key, which needs the key file path).
-fn extract_device_key_path(profile_raw: &str) -> Result<PathBuf, String> {
-    let doc: serde_json::Value =
-        serde_json::from_str(profile_raw).map_err(|e| format!("profile json: {e}"))?;
-    doc.get("device_key_path")
-        .and_then(|v| v.as_str())
-        .map(PathBuf::from)
-        .ok_or_else(|| "profile missing device_key_path".to_string())
 }
 
 #[cfg(test)]
@@ -3508,6 +3596,8 @@ mod tests {
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         let incarnation = store.incarnation().to_string();
         let state = Arc::new(FedModuleHandlerState {
+            settings: None,
+            imported_settings: std::sync::OnceLock::new(),
             consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
             config_consent: std::sync::OnceLock::new(),
             storage_tx: std::sync::Mutex::new(None),
@@ -3745,6 +3835,8 @@ mod tests {
     fn test_handler_with_consent_served(consent_served: bool) -> FedModuleHandler {
         FedModuleHandler {
             state: Arc::new(FedModuleHandlerState {
+                settings: None,
+                imported_settings: std::sync::OnceLock::new(),
                 consent_served,
                 config_consent: std::sync::OnceLock::new(),
                 storage_tx: std::sync::Mutex::new(None),

@@ -1056,7 +1056,14 @@ impl ConnectionManager {
         #[cfg(test)]
         self.enter_dormant_count.fetch_add(1, Ordering::SeqCst);
         let now = Instant::now();
-        let deadline = now + Duration::from_millis(self.peer().reconnect_grace_ms);
+        let grace = self
+            .link
+            .session
+            .limits()
+            .map_or(self.peer().reconnect_grace_ms, |limits| {
+                limits.reconnect_grace_ms
+            });
+        let deadline = now + Duration::from_millis(grace);
         let queue_capacity = usize::try_from(negotiated.peer_max_in_flight)
             .unwrap_or(usize::MAX)
             .max(1);
@@ -2172,6 +2179,15 @@ impl ConnectionManager {
         let peer_fp = peer.public_key.fingerprint();
         let negotiated = prepared.negotiated.clone();
         let local_max_in_flight = prepared.ours.max_in_flight as usize;
+        let limits = prepared.limits;
+        let session_peer = limits.map_or_else(
+            || Arc::clone(&self.runtime.peer),
+            |limits| {
+                let mut session_peer = peer.clone();
+                limits.update_peer(&mut session_peer);
+                Arc::new(session_peer)
+            },
+        );
         let carrier = prepared.carrier;
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
@@ -2271,7 +2287,7 @@ impl ConnectionManager {
         );
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
-            peer: Arc::clone(&self.runtime.peer),
+            peer: Arc::clone(&session_peer),
             negotiated: negotiated.clone(),
             handle: handle.clone(),
             link: Arc::clone(&self.link),
@@ -2288,7 +2304,7 @@ impl ConnectionManager {
             startup_buffer_policy: StartupBufferPolicy::default(),
             subscriptions: session_subscription_relay(
                 &self.runtime.shared,
-                &self.runtime.peer,
+                &session_peer,
                 &negotiated,
                 &handle,
                 &self.link.admission,
@@ -2465,6 +2481,7 @@ impl ConnectionManager {
             driver_abort.abort();
             return None;
         }
+        self.link.session.set_limits(limits);
         let _ = barrier_tx.send(());
         self.runtime
             .shared

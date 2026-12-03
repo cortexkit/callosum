@@ -98,7 +98,7 @@ impl Context {
         base.set_path("/");
         base.set_query(None);
         base.set_fragment(None);
-        if secrets.credential_path().is_none() {
+        if !secrets.has_credential_storage() {
             return Err("rendezvous is not configured".into());
         }
         Ok(Self {
