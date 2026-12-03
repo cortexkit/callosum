@@ -94,17 +94,27 @@ pub(super) fn session_subscription_relay(
         .with_federated_peer(peer.public_key)
         .with_shared_memo(shared.health.serving_subscriptions()),
     );
-    session_subscription_relay_with_routes(
-        shared,
-        peer,
-        negotiated,
-        handle,
-        admission,
-        session_generation,
-        routes,
+    crate::subscription::SubscriptionRelay::new(
+        subscription_relay_parts(
+            shared,
+            peer,
+            negotiated,
+            handle,
+            admission,
+            session_generation,
+            routes,
+        ),
+        Some(declared_operations::OwnDeclaredOperations::new(
+            shared,
+            peer.public_key,
+            admission,
+            session_generation,
+            release_build,
+        )),
     )
 }
 
+#[cfg(test)]
 pub(super) fn session_subscription_relay_with_routes(
     shared: &Arc<Shared>,
     peer: &Arc<Peer>,
@@ -114,7 +124,30 @@ pub(super) fn session_subscription_relay_with_routes(
     session_generation: u64,
     routes: Arc<dyn crate::subscription::WatchRoutes>,
 ) -> Arc<crate::subscription::SubscriptionRelay> {
-    crate::subscription::SubscriptionRelay::new(crate::subscription::RelayParts {
+    crate::subscription::SubscriptionRelay::new(
+        subscription_relay_parts(
+            shared,
+            peer,
+            negotiated,
+            handle,
+            admission,
+            session_generation,
+            routes,
+        ),
+        None,
+    )
+}
+
+fn subscription_relay_parts(
+    shared: &Arc<Shared>,
+    peer: &Arc<Peer>,
+    negotiated: &NegotiatedSession,
+    handle: &SessionHandle,
+    admission: &Arc<PeerAdmission>,
+    session_generation: u64,
+    routes: Arc<dyn crate::subscription::WatchRoutes>,
+) -> crate::subscription::RelayParts {
+    crate::subscription::RelayParts {
         peer: Arc::clone(peer),
         incarnation: negotiated.peer_incarnation.clone(),
         peer_max_body_bytes: negotiated.peer_max_body_bytes,
@@ -129,5 +162,5 @@ pub(super) fn session_subscription_relay_with_routes(
         limits: Arc::clone(shared.health.serving_subscriptions()),
         health: Arc::clone(&shared.health),
         routes,
-    })
+    }
 }

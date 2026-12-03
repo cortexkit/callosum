@@ -32,8 +32,14 @@ struct RegistryState {
 
 /// Serializes declaration publication and switch writes. Admission locks never
 /// perform store I/O; only their in-memory grant projections are replaced here.
-#[derive(Clone, Default)]
-pub struct SharingRegistry(Arc<StdMutex<RegistryState>>);
+#[derive(Clone)]
+pub struct SharingRegistry(Arc<StdMutex<RegistryState>>, Arc<watch::Sender<()>>);
+
+impl Default for SharingRegistry {
+    fn default() -> Self {
+        Self(Arc::default(), Arc::new(watch::channel(()).0))
+    }
+}
 
 fn grants(declarations: &BTreeMap<(String, String), Share>, approvals: &Approvals) -> Vec<Grant> {
     declarations
@@ -79,6 +85,10 @@ fn projection(state: &RegistryState, approvals: &Approvals) -> (Vec<Grant>, BTre
 }
 
 impl SharingRegistry {
+    pub(super) fn subscribe_declared_operations(&self) -> watch::Receiver<()> {
+        self.1.subscribe()
+    }
+
     pub(super) fn catalog_declared_operations(&self, catalog: DeclarationCatalog) {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if state.phone_declarations == catalog {
@@ -126,6 +136,7 @@ impl SharingRegistry {
                 tracing::info!(target: "runtime", module, operations, devices, "updated declared phone operation grants");
             }
         }
+        self.1.send_replace(());
     }
 
     pub(super) fn declared_operations_for_device(
@@ -200,6 +211,7 @@ impl SharingRegistry {
                 state.phone_overrides.get(&peer),
             ));
         }
+        self.1.send_replace(());
         Ok(())
     }
 

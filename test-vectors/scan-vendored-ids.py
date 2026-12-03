@@ -981,6 +981,24 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated declared operation switches v1)",
         "source_path": "crates/fed-module/src/runtime/declared_operations.rs",
     },
+    **{
+        f"test-vectors/declared-operations-v2/{name}.json": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated own declared operation switches v2)",
+            "source_path": "crates/fed-module/src/runtime/own_declared_operations_tests.rs",
+        }
+        for name, sha256 in {
+            "app-refusals": "17f3d4155ce0d79a71087791b6e288a88ebf97edf90fce3348cc718d355dacce",
+            "computer-refusals": "17f3d4155ce0d79a71087791b6e288a88ebf97edf90fce3348cc718d355dacce",
+            "fingerprint-refusals": "3a4fe5321bc581d2b1261e55338743cd6b2ced6c681522e036d62d72cd0da9f0",
+            "release-phone": "062ac7b01beb8a89da9a45777efbc158a4680adadc14c38beeb1635f814dbd7e",
+            "required-refusal": "1075cf4d007b1fbf2205955d67c9a88062d72394278569e7bb2fcf99d8754edf",
+            "simulator": "871c6490c2911dd7f288c51e3031e756ffd401217d5b9703aefe50c288b8c5cf",
+            "undeclared-refusal": "0141816652eadd8b005ab405e098e5f99a7d0f8b8ab40d0e9b07d350ad5e449c",
+            "unproven-phone": "871c6490c2911dd7f288c51e3031e756ffd401217d5b9703aefe50c288b8c5cf",
+            "watch": "a74e9c78b1d1c5ccbfc7edfa6d12c33a05ecb6939752cbab7398f66e952cfe6b",
+        }.items()
+    },
     "test-vectors/local-management-watches-v1/cases.json": {
         "sha256": "9d599c359a0110f1ca2d8b062e7a138967a8b1e9cc7df8c4e4125bcd7061f5c3",
         "source_repo": "callosum (production-generated local management watch sequences v1)",
@@ -1386,6 +1404,15 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/framed-body-v1/manifest-zero-payload-limit.json": {"upload"},
     # The inventory harness's fixed phone profile exposes the synthetic module `remote`.
     "test-vectors/declared-operations-v1/cases.json": {"remote"},
+    # The peer-session harness declares switches for its synthetic Notes module.
+    **{
+        f"test-vectors/declared-operations-v2/{name}.json": {"remote"}
+        for name in (
+            "app-refusals", "computer-refusals", "fingerprint-refusals",
+            "release-phone", "required-refusal", "simulator", "undeclared-refusal",
+            "unproven-phone", "watch",
+        )
+    },
 }
 
 

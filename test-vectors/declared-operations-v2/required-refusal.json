@@ -1,0 +1,33 @@
+{
+  "cases": [
+    {
+      "body": {
+        "code": "fed_bad_request",
+        "message": "required operations cannot be disabled"
+      },
+      "kind": "error",
+      "request": {
+        "method": "callosum.own_declared_operation_set",
+        "params": {
+          "enabled": false,
+          "module": "remote",
+          "name": "write",
+          "surface": "tool"
+        }
+      }
+    },
+    {
+      "body": {},
+      "kind": "response",
+      "request": {
+        "method": "callosum.own_declared_operation_set",
+        "params": {
+          "enabled": true,
+          "module": "remote",
+          "name": "write",
+          "surface": "tool"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "cases": [
+    {
+      "body": {
+        "code": "fed_not_exposed",
+        "message": "operation is not exposed to this peer"
+      },
+      "kind": "error",
+      "request": {
+        "method": "callosum.own_declared_operations_read",
+        "params": {}
+      }
+    },
+    {
+      "reply": {
+        "code": "fed_not_exposed",
+        "type": "subscription_refused"
+      },
+      "request": {
+        "op": "callosum.own_declared_operations_watch",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "code": "fed_not_exposed",
+        "message": "operation is not exposed to this peer"
+      },
+      "kind": "error",
+      "request": {
+        "method": "callosum.own_declared_operation_set",
+        "params": {
+          "enabled": false,
+          "module": "remote",
+          "name": "search",
+          "surface": "tool"
+        }
+      }
+    }
+  ]
+}

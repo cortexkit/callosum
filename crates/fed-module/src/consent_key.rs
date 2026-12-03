@@ -74,6 +74,14 @@ pub fn add_to_snapshot(snapshot: &mut Value, module_version: &str) {
             })
         })
         .collect::<Vec<_>>();
+    add_management_operations(snapshot, module_version, operations);
+}
+
+pub(crate) fn add_management_operations(
+    snapshot: &mut Value,
+    module_version: &str,
+    operations: Vec<Value>,
+) {
     let Some(modules) = snapshot.get_mut("modules").and_then(Value::as_array_mut) else {
         return;
     };

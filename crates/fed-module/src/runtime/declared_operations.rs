@@ -1,7 +1,53 @@
 use super::*;
+use crate::forwarder::DispatchOutcome;
 use crate::subc::{ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface};
+use crate::subscription::{ModuleWatch, ModuleWatchEnd};
+use serde_json::{json, Value};
+use subc_client_rs::HandlerOutcome;
 
 pub const DECLARED_OPERATION_SET: &str = "callosum.declared_operation_set";
+pub(crate) const OWN_READ: &str = "callosum.own_declared_operations_read";
+pub(crate) const OWN_WATCH: &str = "callosum.own_declared_operations_watch";
+pub(crate) const OWN_SET: &str = "callosum.own_declared_operation_set";
+
+pub(crate) fn is_own_declared_operation_call(
+    module: &str,
+    surface: CallSurfaceKind,
+    name: &str,
+) -> bool {
+    module == "callosum"
+        && surface == CallSurfaceKind::Management
+        && matches!(name, OWN_READ | OWN_WATCH | OWN_SET)
+}
+
+pub(crate) fn class_admits_read(class: Option<DeviceClass>) -> bool {
+    matches!(class, Some(DeviceClass::Phone | DeviceClass::Sim))
+}
+
+pub(crate) fn identity_admits_own_call(identity: &subc_protocol::BindIdentity, name: &str) -> bool {
+    match name {
+        OWN_READ => {
+            identity.harness.starts_with("fed-phone:") || identity.harness.starts_with("fed-sim:")
+        }
+        OWN_SET => crate::consent_key::identity_admits(identity),
+        _ => false,
+    }
+}
+
+pub(crate) fn empty_params(params: &Value) -> bool {
+    params.as_object().is_some_and(serde_json::Map::is_empty)
+}
+
+pub(super) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watches: bool) {
+    let mut operations = vec![
+        json!({"name": OWN_READ, "kind": "query"}),
+        json!({"name": OWN_SET, "kind": "mutate"}),
+    ];
+    if supports_watches {
+        operations.push(json!({"name": OWN_WATCH, "kind": "query", "delivery": "watch"}));
+    }
+    crate::consent_key::add_management_operations(snapshot, version, operations);
+}
 
 pub(super) type DeclarationCatalog = Arc<BTreeMap<String, ModulePhoneDeclaration>>;
 pub(super) type OperationOverrides = BTreeSet<(String, String, String)>;
@@ -141,6 +187,16 @@ pub(super) fn project_grants(
 }
 
 impl DispatchAuthoritySnapshot {
+    pub(super) fn declared_operation_profile_expose(&self) -> &[ExposeEntry] {
+        if self.exposure_indeterminate {
+            &[]
+        } else {
+            self.org_grant_exposure
+                .as_deref()
+                .unwrap_or(&self.static_expose)
+        }
+    }
+
     pub(crate) fn profile_grants(
         &self,
         peer: &Peer,
@@ -215,6 +271,233 @@ enum RequestSurface {
     Tool,
 }
 
+impl From<RequestSurface> for PhoneOperationSurface {
+    fn from(value: RequestSurface) -> Self {
+        match value {
+            RequestSurface::Management => Self::Management,
+            RequestSurface::Tool => Self::Tool,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnSwitchParams {
+    module: String,
+    surface: RequestSurface,
+    name: String,
+    enabled: bool,
+}
+
+/// Bound to the serving session at construction, not to any JSON parameter.
+#[derive(Clone)]
+pub(crate) struct OwnDeclaredOperations {
+    shared: Arc<Shared>,
+    peer: PublicKey,
+    admission: Arc<PeerAdmission>,
+    session_generation: u64,
+    release_build: Arc<AtomicBool>,
+}
+
+impl OwnDeclaredOperations {
+    pub(super) fn new(
+        shared: &Arc<Shared>,
+        peer: PublicKey,
+        admission: &Arc<PeerAdmission>,
+        session_generation: u64,
+        release_build: &Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            peer,
+            admission: Arc::clone(admission),
+            session_generation,
+            release_build: Arc::clone(release_build),
+        }
+    }
+
+    fn access(&self) -> Result<(DispatchAuthoritySnapshot, bool), HandlerOutcome> {
+        let snapshot = self.admission.authority_snapshot();
+        if snapshot.session_generation != self.session_generation
+            || !snapshot.effective_verified
+            || !class_admits_read(snapshot.device_class)
+        {
+            return Err(not_exposed());
+        }
+        let release_phone = snapshot.device_class == Some(DeviceClass::Phone)
+            && self.release_build.load(Ordering::Acquire);
+        Ok((snapshot, release_phone))
+    }
+
+    async fn listing(&self) -> Result<Vec<u8>, HandlerOutcome> {
+        let (snapshot, release_phone) = self.access()?;
+        let rows = if release_phone {
+            let shared = Arc::clone(&self.shared);
+            let peer = self.peer;
+            run_blocking("own declared operations read", move || {
+                shared.sharing.declared_operations_for_device(
+                    &shared.store,
+                    peer,
+                    snapshot.declared_operation_profile_expose(),
+                )
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                crate::sharing::error(
+                    "fed_target_unavailable",
+                    "could not read declared operations",
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+        Ok(serde_json::to_vec(&json!({"operations": rows})).expect("JSON values serialize"))
+    }
+
+    async fn set(&self, params: OwnSwitchParams) -> Result<Vec<u8>, HandlerOutcome> {
+        let session = self.clone();
+        run_supervised_blocking(
+            &self.shared,
+            "own declared operation switch publication",
+            move || {
+                let (_, release_phone) = session.access()?;
+                let Some(roster) = session.admission.roster_entry().filter(|roster| {
+                    release_phone
+                        && roster.effective_verified()
+                        && roster.device_class == Some(DeviceClass::Phone)
+                }) else {
+                    return Err(not_exposed());
+                };
+                session.shared.sharing.set_declared_operation(
+                    &session.shared.store,
+                    session.peer,
+                    &roster,
+                    (params.module, params.surface.into(), params.name),
+                    params.enabled,
+                )?;
+                Ok(b"{}".to_vec())
+            },
+        )
+        .await
+        .map_err(|_| {
+            crate::sharing::error(
+                "fed_target_unavailable",
+                "could not save declared operation switch",
+            )
+        })?
+    }
+
+    pub(crate) async fn serve(&self, name: &str, body: &[u8]) -> DispatchOutcome {
+        let Ok(request) = serde_json::from_slice::<Value>(body) else {
+            return own_call_error(bad_params("invalid management request"));
+        };
+        let result = match name {
+            OWN_READ if empty_params(&request["params"]) => self.listing().await,
+            OWN_READ => Err(bad_params("params must be {}")),
+            OWN_SET => match serde_json::from_value::<OwnSwitchParams>(request["params"].clone()) {
+                Ok(params) => self.set(params).await,
+                Err(_) => Err(bad_params("invalid declared operation switch params")),
+            },
+            _ => return DispatchOutcome::NotExposed,
+        };
+        match result {
+            Ok(body) => DispatchOutcome::Response {
+                body,
+                binary: false,
+            },
+            Err(error) => own_call_error(error),
+        }
+    }
+
+    pub(crate) fn watch(&self) -> Box<dyn ModuleWatch> {
+        Box::new(OwnDeclaredWatch {
+            session: self.clone(),
+            changes: self.shared.sharing.subscribe_declared_operations(),
+            previous: None,
+            ended: None,
+        })
+    }
+}
+
+fn not_exposed() -> HandlerOutcome {
+    crate::sharing::error("fed_not_exposed", "operation is not exposed to this peer")
+}
+
+fn bad_params(message: &str) -> HandlerOutcome {
+    crate::sharing::error("fed_bad_request", message)
+}
+
+fn own_call_error(outcome: HandlerOutcome) -> DispatchOutcome {
+    let HandlerOutcome::Error { code, message } = outcome else {
+        unreachable!("an error outcome is required");
+    };
+    let code = match code.as_str() {
+        "fed_bad_request" => "fed_bad_request",
+        "fed_not_exposed" => "fed_not_exposed",
+        "fed_not_paired" => "fed_not_paired",
+        "fed_target_unavailable" => "fed_target_unavailable",
+        _ => return DispatchOutcome::Internal("unexpected declared operation error".into()),
+    };
+    DispatchOutcome::BuiltinError { code, message }
+}
+
+fn error_body(outcome: HandlerOutcome) -> Vec<u8> {
+    let HandlerOutcome::Error { code, message } = outcome else {
+        unreachable!("an error outcome is required");
+    };
+    serde_json::to_vec(&json!({"code":code, "message":message})).expect("JSON values serialize")
+}
+
+struct OwnDeclaredWatch {
+    session: OwnDeclaredOperations,
+    changes: watch::Receiver<()>,
+    previous: Option<Vec<u8>>,
+    ended: Option<ModuleWatchEnd>,
+}
+
+#[async_trait::async_trait]
+impl ModuleWatch for OwnDeclaredWatch {
+    fn unsubscribe(&mut self) {
+        self.ended = Some(ModuleWatchEnd::Completed);
+    }
+
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        while self.ended.is_none() {
+            // Arm before reading so a change during projection cannot be lost.
+            // Re-read on entry, including after a yielded notice: the authority
+            // signal does not retain changes while the relay takes the notice.
+            let authority_changed = self.session.admission.catalog_authority_changed.notified();
+            tokio::pin!(authority_changed);
+            authority_changed.as_mut().enable();
+            drop(self.changes.borrow_and_update());
+            match self.session.listing().await {
+                Ok(body) if self.previous.as_ref() != Some(&body) => {
+                    self.previous = Some(body.clone());
+                    return Some(body);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.ended = Some(ModuleWatchEnd::ModuleError(error_body(error)));
+                    return None;
+                }
+            }
+            tokio::select! {
+                () = authority_changed => {}
+                result = self.changes.changed() => {
+                    if result.is_err() { break; }
+                }
+            }
+        }
+        None
+    }
+
+    async fn closed(&mut self) -> ModuleWatchEnd {
+        self.ended.take().unwrap_or(ModuleWatchEnd::Completed)
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SwitchParams {
@@ -263,10 +546,7 @@ pub async fn handle_declared_operation_set(
             "declared operation switches are available only for paired phones",
         );
     }
-    let surface = match params.surface {
-        RequestSurface::Management => PhoneOperationSurface::Management,
-        RequestSurface::Tool => PhoneOperationSurface::Tool,
-    };
+    let surface = params.surface.into();
     let result = runtime
         .run_peer_publication(peer, "declared operation switch publication", {
             let runtime = Arc::clone(&runtime);

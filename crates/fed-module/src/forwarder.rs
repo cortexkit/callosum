@@ -38,7 +38,10 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    runtime::{CatalogWatchValue, DispatchAuthoritySnapshot, InboundDispatchGuard, PeerAdmission},
+    runtime::{
+        declared_operations as phone_switches, CatalogWatchValue, DispatchAuthoritySnapshot,
+        InboundDispatchGuard, PeerAdmission,
+    },
     store::{AuditEvent, FedStore},
     subc::{PeerDispatchStage, PeerDispatchTimings},
 };
@@ -335,6 +338,9 @@ pub enum DispatchOutcome {
     /// The module emitted an Error frame. Bodies relay verbatim unless the
     /// module squats on the reserved `fed_` error-code prefix (§8.5).
     ModuleError(Vec<u8>),
+    /// Callosum refused one of its own operations. A loopback module cannot
+    /// produce this outcome or send a code in the reserved federation namespace.
+    BuiltinError { code: &'static str, message: String },
     /// A target that could not be reached, with no proof covering every
     /// attempt of the call. It is not a non-execution proof: a ledgered call
     /// that ends here is treated as ambiguous, and only a pure call answers
@@ -451,11 +457,12 @@ pub trait LocalDispatch: Send + Sync + 'static {
         !fed_core::profile::CONSUMED_SERVICES.contains(&module)
     }
     /// Recheck operation-level route authority using the current peer identity.
-    /// The phone consent-key operations are refused unless the dispatch can
-    /// see the session's identity and admits it (see `consent_key`).
+    /// Built-in phone operations are refused unless the dispatch can see
+    /// the session's identity and admits it.
     fn permits_call(&self, module: &str, surface: CallSurfaceKind, name: &str) -> bool {
         self.permits_module(module)
             && !crate::consent_key::is_phone_consent_key_call(module, surface, name)
+            && !phone_switches::is_own_declared_operation_call(module, surface, name)
     }
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
@@ -2243,9 +2250,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
-        // The one place a peer reaches callosum's own operations: the fixed
-        // phone consent-key list stands in for the exposure checks below, for
-        // a current roster phone whose session the dispatch admitted above.
+        // The fixed lists for consent keys and own declared operations stand
+        // in for the exposure checks below only for sessions admitted above.
         // Any other caller hears exactly what an unexposed operation answers.
         let consent_key_call = crate::consent_key::is_phone_consent_key_call(
             &call.module,
@@ -2255,6 +2261,21 @@ impl<D: LocalDispatch> Forwarder<D> {
         if consent_key_call
             && (!call.authority_snapshot.effective_verified
                 || call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Phone))
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                "fed_not_exposed",
+                "operation is not exposed to this peer",
+            ));
+        }
+        let own_declared_operation_call = phone_switches::is_own_declared_operation_call(
+            &call.module,
+            surface_kind,
+            &canonical.name,
+        );
+        if own_declared_operation_call
+            && (!call.authority_snapshot.effective_verified
+                || !phone_switches::class_admits_read(call.authority_snapshot.device_class))
         {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
@@ -2283,6 +2304,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             .declaration_fence(&call.module, surface_kind, &canonical.name)
             .is_some();
         if !consent_key_call
+            && !own_declared_operation_call
             && !declared
             && !peer.configured_module(
                 &call.module,
@@ -2310,6 +2332,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             ));
         }
         if !consent_key_call
+            && !own_declared_operation_call
             && !declared
             && !surface.exposed(
                 peer,
@@ -2405,6 +2428,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         // that requires ledgering has no durable caller intent and must not execute.
         let requires_ledger = if consent_key_call {
             crate::consent_key::is_mutating(&canonical.name)
+        } else if own_declared_operation_call {
+            canonical.name == phone_switches::OWN_SET
         } else {
             Self::surface_requires_ledger(local, surface_kind, &canonical.name)
         };
@@ -4331,6 +4356,9 @@ fn dispatch_outcome_to_frame(
                 "module_error",
                 detail,
             )
+        }
+        DispatchOutcome::BuiltinError { code, message } => {
+            (OutboundCallFrame::error(effect, code, &message), code, None)
         }
         DispatchOutcome::Unavailable(detail, hint) => {
             tracing::warn!(target: "forwarder", "dispatch unavailable for {module}: {detail}");

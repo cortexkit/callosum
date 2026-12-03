@@ -2267,6 +2267,9 @@ mod tests {
     mod phone_consent_key_tests {
         include!("runtime/phone_consent_key_tests.rs");
     }
+    mod own_declared_operations_tests {
+        include!("runtime/own_declared_operations_tests.rs");
+    }
 
     mod catalog_drop_tests {
         include!("runtime/catalog_drop_tests.rs");
@@ -2369,7 +2372,7 @@ mod authority;
 mod away;
 
 mod catalog;
-mod declared_operations;
+pub(crate) mod declared_operations;
 pub(crate) mod federated;
 mod sharing;
 pub use catalog::new_catalog_credit_pool;
@@ -2544,6 +2547,7 @@ source_files!(
         "runtime/relay_manager_progress_tests.rs",
         "runtime/phone_vault_tests.rs",
         "runtime/phone_consent_key_tests.rs",
+        "runtime/own_declared_operations_tests.rs",
         "runtime/roster_notification_tests.rs",
         "runtime/roster_retry_coalescing_tests.rs",
         "runtime/runtime_cleanup_5k_tests.rs",

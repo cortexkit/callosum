@@ -856,6 +856,13 @@ impl PeerSession {
                 ),
             )
             .with_federated_peer(peer.public_key)
+            .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
+                &self.shared,
+                peer.public_key,
+                &self.link.admission,
+                self.admission_generation,
+                &self.release_build,
+            ))
             .with_peer_name(&peer.name),
         );
         let reachability = Arc::new(LedgerReachability::new(
@@ -1755,6 +1762,11 @@ impl PeerSession {
                     module.module_version.as_str()
                 });
             crate::consent_key::add_to_snapshot(&mut body_value, version);
+            declared_operations::add_to_snapshot(
+                &mut body_value,
+                version,
+                self.negotiated.peer_supports_subscriptions(),
+            );
         }
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
@@ -1857,7 +1869,7 @@ impl PeerSession {
     }
 
     /// What a sent snapshot depended on: the authority's catalog key, and
-    /// whether this session is offered the phone consent-key operations.
+    /// whether this session is offered the built-in release phone operations.
     /// The second part changes within a session when its release-build
     /// proof verifies, so it is part of the deduplication key.
     async fn sent_catalog_key(
