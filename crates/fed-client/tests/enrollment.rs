@@ -251,6 +251,23 @@ async fn exchange_status(
     status: &str,
     reply: impl serde::Serialize,
 ) -> (String, Value) {
+    let reply = serde_json::to_vec(&reply).unwrap();
+    let (headers, body) = exchange_bytes(listener, line, bearer, status, &reply).await;
+    let body = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body).unwrap()
+    };
+    (headers, body)
+}
+
+async fn exchange_bytes(
+    listener: &TcpListener,
+    line: &str,
+    bearer: &str,
+    status: &str,
+    reply: &[u8],
+) -> (String, Vec<u8>) {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = BufReader::new(socket);
     let mut request = String::new();
@@ -275,14 +292,8 @@ async fn exchange_status(
     );
     let mut body = vec![0; length];
     socket.read_exact(&mut body).await.unwrap();
-    let body = if body.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&body).unwrap()
-    };
-    let reply = serde_json::to_vec(&reply).unwrap();
     socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
-    socket.write_all(&reply).await.unwrap();
+    socket.write_all(reply).await.unwrap();
     (headers, body)
 }
 
@@ -436,6 +447,114 @@ fn start_params(control_url: String, account_id: &str) -> StartEnrollment {
         capabilities: vec!["fed-dial".into()],
         signin_context: Some("current-signin-context".into()),
         dev_operator_secret: Some("operator".into()),
+    }
+}
+
+async fn replay_enrollment_exchange(listener: &TcpListener, case: &Value) -> Vec<u8> {
+    let request = &case["request"];
+    let line = format!(
+        "{} {} HTTP/1.1",
+        request["method"].as_str().unwrap(),
+        request["path"].as_str().unwrap(),
+    );
+    let bearer = request["authorization"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap();
+    let reply = &case["reply"];
+    assert_eq!(reply["status"], 200);
+    let (_, body) = exchange_bytes(
+        listener,
+        &line,
+        bearer,
+        "200 OK",
+        reply["body"].as_str().unwrap().as_bytes(),
+    )
+    .await;
+    body
+}
+
+#[tokio::test]
+async fn cloud_enrollment_vectors_match_client_requests() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-approval-server/enroll-flow.json"
+    ))
+    .unwrap();
+    let case = |name| {
+        fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == name)
+            .unwrap_or_else(|| panic!("missing cloud enrollment vector: {name}"))
+    };
+
+    for (flow, device, account_id, pending) in [
+        ("joining", "joining", "01K00000000000000000000E04", true),
+        (
+            "enforced bootstrap",
+            "approver",
+            "01K00000000000000000000E04",
+            false,
+        ),
+        ("off", "off", "01K00000000000000000000E01", false),
+    ] {
+        let challenge = case(format!("{flow}: enroll challenge"));
+        let enroll = case(format!("{flow}: enroll"));
+        let expected_challenge: Value =
+            serde_json::from_str(challenge["request"]["body"].as_str().unwrap()).unwrap();
+        let fixture_device = &fixture["devices"][device];
+        // The device identity importer takes a version byte, then X25519 and Ed25519 secrets.
+        let mut secret = vec![1];
+        for field in ["x25519_private_hex", "ed25519_seed_hex"] {
+            secret.extend(hex::decode(fixture_device[field].as_str().unwrap()).unwrap());
+        }
+        let device = Arc::new(DeviceKeypair::from_secret_bytes(&secret).unwrap());
+        let store = Arc::new(Memory::default());
+        let client = EnrollmentClient::new(store.clone(), store, device.clone(), device, None)
+            .with_insecure_http(true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (outcome, ()) = timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                client.start(StartEnrollment {
+                    control_url: format!("http://{}", listener.local_addr().unwrap()),
+                    account_id: account_id.into(),
+                    account_token: format!("fake:{account_id}"),
+                    device_name: fixture_device["name"].as_str().unwrap().into(),
+                    platform: fixture_device["platform"].as_str().unwrap().into(),
+                    capabilities: vec![],
+                    signin_context: expected_challenge["signin_context"]
+                        .as_str()
+                        .map(str::to_owned),
+                    dev_operator_secret: None,
+                }),
+                async {
+                    let request = replay_enrollment_exchange(&listener, challenge).await;
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&request).unwrap(),
+                        expected_challenge,
+                        "{flow}: challenge request members"
+                    );
+                    let request = replay_enrollment_exchange(&listener, enroll).await;
+                    assert_eq!(
+                        std::str::from_utf8(&request).unwrap(),
+                        enroll["request"]["body"].as_str().unwrap(),
+                        "{flow}: enrollment proof bytes"
+                    );
+                },
+            )
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{flow}: enrollment replay timed out"));
+        assert!(
+            matches!(
+                (outcome.unwrap_or_else(|e| panic!("{flow}: {e}")), pending),
+                (EnrollmentOutcome::Pending { .. }, true)
+                    | (EnrollmentOutcome::Active { .. }, false)
+            ),
+            "{flow}: enrollment state did not match the recorded reply"
+        );
     }
 }
 

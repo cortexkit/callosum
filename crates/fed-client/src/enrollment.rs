@@ -88,7 +88,8 @@ pub struct StartEnrollment {
     pub device_name: String,
     /// Platform label to publish in the registry.
     pub platform: String,
-    /// Capability claims bound into the proof. Dial-only apps omit `fed-serve`.
+    /// Capability claims sent and bound into the proof. An empty list is omitted.
+    /// Dial-only apps omit `fed-serve`.
     pub capabilities: Vec<String>,
     /// Service-issued sign-in context, if supplied by the sign-in flow.
     pub signin_context: Option<String>,
@@ -379,7 +380,7 @@ impl EnrollmentClient {
             push_seal_pubkey_hex: push_key.clone(),
             device_name: params.device_name.clone(),
             platform: params.platform.clone(),
-            capabilities: params.capabilities.clone(),
+            capabilities: params.capabilities,
             signin_context: params.signin_context,
         };
         let prepared = async {
@@ -402,8 +403,14 @@ impl EnrollmentClient {
                 params.platform,
                 push_key.clone(),
             )
-            .map_err(proof_error)?
-            .with_capabilities(params.capabilities);
+            .map_err(proof_error)?;
+            // An empty capabilities list is omitted from the challenge request,
+            // so the server leaves that member out of the proof context too.
+            let context = if request.capabilities.is_empty() {
+                context
+            } else {
+                context.with_capabilities(request.capabilities.clone())
+            };
             let pop = prove_enroll_context(self.identity.as_ref(), self.signer.as_ref(), &context)
                 .map_err(proof_error)?;
             Ok(EnrollRequest {
