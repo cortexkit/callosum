@@ -1020,6 +1020,32 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated local management watch sequences v1)",
         "source_path": "crates/fed-module/src/management_watch_tests.rs",
     },
+    **{
+        f"test-vectors/device-access-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated device access vectors v1)",
+            "source_path": (
+                "crates/fed-module/src/runtime/own_declared_operations_tests.rs"
+                if name.startswith("own-")
+                else "crates/fed-module/src/runtime/device_access_tests.rs"
+                if name.endswith(".json")
+                else f"test-vectors/device-access-v1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "9d45b3d1bc81501f2653225e3b80d8241669b87b7212d04ce9e3e3e02f983818",
+            "SHA256SUMS": "bdeb9744bfc9c6df996160919ef860140c56aefaa96697e07f6760b99b29581d",
+            "operations.json": "fecd1b91a04ba9fca5db665dd4c804610db5f04fd464a47360531789358d2e35",
+            "own-app-refusals.json": "6328d5d4f300ee0adaebb9b090d48743948290c39d290cce60b86aea6bd9d0a9",
+            "own-computer-refusals.json": "6328d5d4f300ee0adaebb9b090d48743948290c39d290cce60b86aea6bd9d0a9",
+            "own-fingerprint-refusals.json": "0225bbd766cf45ef8c47bdc608b3099b7facf599ea438ebdf9be2ba7d26aaac1",
+            "own-release-phone.json": "4dfe4d04b416ac6ea032b8e15ea1eeb2eb495a1f4d814a97f9b754bb3b82024b",
+            "own-simulator.json": "a17494a349151b699c1d34d826155c4a5e9d9faa86110c495c4589fa11adc93e",
+            "own-unproven-phone.json": "a17494a349151b699c1d34d826155c4a5e9d9faa86110c495c4589fa11adc93e",
+            "own-watch.json": "ed72dbf9916af4fd682acdda8a43053eded70bf715396c552822bc0c1e1e80d6",
+            "watch.json": "81f389a1a26a13f1992f71d076866ecea8b13373cbd6b632c5fe8865157a1c0e",
+        }.items()
+    },
     "test-vectors/device-approval/rendezvous.json": {
         "sha256": "931da5aefc104993d21d66f674caf1b41fa62c0c97c6f7a49bf783c942e2ddf0",
         "source_repo": "callosum (production-generated device-approval vectors v1.1, CLOUD design r3.2 §14)",
