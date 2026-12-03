@@ -519,7 +519,7 @@ async fn recover_boot_install(source: &Arc<SecretSource>, key: &Path) -> Result<
                     let source = source.clone();
                     crate::blocking::run_blocking("recovered enrollment pin", move || {
                         source
-                            .credential()
+                            .authentication_credential()
                             .map(|value| value.account_signing_key.key_id)
                     })
                     .await
