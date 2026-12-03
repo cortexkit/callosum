@@ -7,8 +7,8 @@ use std::{path::PathBuf, time::Duration};
 use crate::common::conformance_peer::{ListeningPeer, ServeAction, WireEvent, WireRecord};
 use crate::common::{
     assert_origin_effect_unsettled, callosum_daemon_config, catalog_modules, connect_consumer,
-    count_origin_send_log_rows, route_open, start_daemon_in, tool_call, wait_for_origin_migration,
-    OriginRig, ScriptedOriginKeys, TempDir,
+    count_origin_send_log_rows, route_open, start_daemon_in, tool_call, OriginRig,
+    ScriptedOriginKeys, TempDir,
 };
 use fed_core::{
     frame::{EffectRef, FedHeader},
@@ -52,7 +52,7 @@ impl Fixture {
             connection_attempt_id: None,
         };
         let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, hello).await;
-        let profile = keys.write_origin_profile(
+        let profile = keys.origin_fixture(
             &peer.address().to_string(),
             json!({
                 "keepalive_interval_ms": T.as_millis() as u64,
@@ -74,7 +74,6 @@ impl Fixture {
         let origin = OriginRig {
             daemon,
             config,
-            profile,
             key_dir: keys.dir,
             peer_pub: keys.peer_pub,
         };
@@ -88,7 +87,6 @@ impl Fixture {
             .find(|r| matches!(r.event, WireEvent::Hello))
             .unwrap()
             .session_id;
-        wait_for_origin_migration(&origin.profile, SETUP_TIMEOUT).await;
         Self {
             subc,
             peer,
@@ -136,7 +134,6 @@ impl Fixture {
         let OriginRig {
             daemon,
             config,
-            profile,
             key_dir,
             peer_pub,
         } = origin;
@@ -147,10 +144,6 @@ impl Fixture {
                 &root,
                 fed_core::identity::PublicKey::from_hex(&peer_pub).unwrap(),
             );
-            let mut profile_json: Value =
-                serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-            profile_json["peers"][0]["verified"] = json!(true);
-            std::fs::write(&profile, serde_json::to_vec_pretty(&profile_json).unwrap()).unwrap();
         }
         let daemon = start_daemon_in(&subc, root, None, config.clone(), SETUP_TIMEOUT).await;
         let log = peer
@@ -164,14 +157,12 @@ impl Fixture {
             .find(|r| r.session_id > old_session && matches!(r.event, WireEvent::Hello))
             .unwrap()
             .session_id;
-        wait_for_origin_migration(&profile, SETUP_TIMEOUT).await;
         Self {
             subc,
             peer,
             origin: OriginRig {
                 daemon,
                 config,
-                profile,
                 key_dir,
                 peer_pub,
             },

@@ -100,11 +100,8 @@ async fn app_subscription_survives_share_calls_and_share_close() {
         Duration::from_secs(30),
     )
     .await;
-    let mut profile: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&rig.profile).unwrap()).unwrap();
-    profile["expose_profiles"]["scripted_peer"]["share_operations"] =
+    rig.fixture_devices()["expose_profiles"]["scripted_peer"]["share_operations"] =
         json!([{"module":"stub","operation":"messages.send"}]);
-    std::fs::write(&rig.profile, serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
     rig.daemon_config["modules"]["stub"]["program"] = json!(fixture);
     rig.respawn(Duration::from_secs(60), Duration::from_secs(30))
         .await;

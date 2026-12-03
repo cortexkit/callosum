@@ -390,10 +390,7 @@ async fn start_quota_rig() -> QuotaRig {
     let (serving_pub, serving_fp) = fed_init(&serving_key);
     let (origin_pub, _origin_fp) = fed_init(&origin_key);
 
-    let serving_profile = keys_dir.join("serving-profile.json");
-    std::fs::write(
-        &serving_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let serving_fixture = rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": "127.0.0.1:0",
             "expose_profiles": {"serving": {"expose": [
@@ -410,10 +407,7 @@ async fn start_quota_rig() -> QuotaRig {
                     "session": "fed-peer-origin"
                 }
             }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
 
     let serving = start_daemon(
         &subc_core,
@@ -434,7 +428,7 @@ async fn start_quota_rig() -> QuotaRig {
                 },
                 "callosum": {
                     "program": fed_module,
-                    "env": { "FED_PROFILE": serving_profile },
+                    "test_fixture": serving_fixture,
                     "reserved": true,
                     "reserved_prefixes": ["fed:"]
                 }
@@ -445,10 +439,7 @@ async fn start_quota_rig() -> QuotaRig {
     .await;
 
     let listen_addr = crate::common::wait_for_callosum_listener(&serving, SETUP_TIMEOUT).await;
-    let origin_profile = keys_dir.join("origin-profile.json");
-    std::fs::write(
-        &origin_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let origin_fixture = rig_profile(json!({
             "device_key_path": origin_key,
             "listen_addr": "127.0.0.1:0",
             "peers": [{
@@ -462,10 +453,7 @@ async fn start_quota_rig() -> QuotaRig {
                     "session": "fed-peer-serving"
                 }
             }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
 
     let origin = crate::common::start_daemon_with_computer_peer(
         &subc_core,
@@ -476,7 +464,7 @@ async fn start_quota_rig() -> QuotaRig {
             "modules": {
                 "callosum": {
                     "program": fed_module,
-                    "env": { "FED_PROFILE": origin_profile },
+                    "test_fixture": origin_fixture,
                     "reserved": true,
                     "reserved_prefixes": ["fed:"]
                 }

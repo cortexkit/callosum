@@ -181,7 +181,7 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
     );
     let credential = shared.secrets().unwrap().credential().unwrap();
-    std::fs::remove_file(&root.join("device-token.json")).unwrap();
+    std::fs::remove_file(root.join("device-token.json")).unwrap();
     rdv_pending::save(
         &root.join("device-token.json"),
         &approval_pending(&shared.keypair),
@@ -458,7 +458,7 @@ async fn unusable_local_credential_counts_towards_refused_health() {
     let (_sender, mut updates) = watch::channel(CandidateSet::empty());
     for case in ["malformed token", "missing file"] {
         if case == "missing file" {
-            std::fs::remove_file(&root.join("device-token.json")).unwrap();
+            std::fs::remove_file(root.join("device-token.json")).unwrap();
         } else {
             write_token(&shared, "not-a-token".into());
         }

@@ -86,7 +86,7 @@ async fn setup(label: &str) -> Rig {
     let epoch = uuid::Uuid::new_v4().to_string();
     let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, hello(epoch.clone())).await;
     let module = format!("fed:{}:vector", keys.peer_fp);
-    let profile = keys.write_origin_profile(
+    let profile = keys.origin_fixture(
         &peer.address().to_string(),
         json!({"keepalive_interval_ms": T.as_millis() as u64}),
     );

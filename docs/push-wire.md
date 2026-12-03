@@ -1405,7 +1405,7 @@ these defaults need no separate operator confirmation on the computer. Phone,
 simulator, desktop-app and unknown-class pairing do not enable them, nor does a
 later class edit. No other sharing switch is enabled by pairing. The operator,
 through the `ck` command or the desktop app (the daemon's direct caller), can
-also enable a module-owned switch without editing `fed-profile.json`:
+also enable a module-owned switch without editing any settings file:
 
 ```json
 {"method":"callosum.sharing_set","params":{"fingerprint":"<peer fingerprint>","module":"claustrum","share":"vault","enabled":true}}
@@ -1719,29 +1719,22 @@ and the client may subscribe again. Startup returns `fed_not_ready`, as for
 ### Profile health in `health.check`
 
 The `ck` terminal also reads the `profile` object of callosum's `health.check`
-metrics payload. It says whether the running daemon serves what the profile
-file on disk says, and is `null` when the daemon runs without a profile file:
+metrics payload. It says whether the running daemon has applied the paired-device
+configuration in its store, and is `null` until that configuration loads:
 
 ```json
-{"status":"deferred","restart_required":false,"error":"exposure apply deferred: phone"}
+{"status":"deferred","restart_required":false,"error":"device sharing changes not yet applied: phone"}
 ```
 
 `status` is one of:
 
-- `current`: the file matches the running profile.
-- `drifted`: a setting that sessions capture at startup changed (anything other
-  than exposure or adding and removing peers). `last_changed_unix_ms` is the
-  file's modification time when it is known.
-- `unreadable`: the file could not be read or parsed. The running profile is
-  unchanged.
-- `deferred`: the file parsed and changes only parts that reload live
-  (exposure, peers added or removed), but the live exposure applier has not
-  accepted it yet, for example because a peer could not apply it. The daemon
-  keeps the last accepted profile and retries at the next check, every 30
-  seconds. The exception is a peer whose exposure generation counter is used
-  up: the applier closes that peer and stops retrying, and the profile reports
-  `deferred` with `restart_required: true` until callosum restarts. Older builds
-  report these cases as `unreadable`.
+- `current`: the stored device policy matches what the module is serving.
+- `unreadable`: the device policy could not be read or validated.
+- `deferred`: the saved device policy could not yet be applied. Changes wake the
+  runtime after daemon commits; a 10-second backstop also notices separate CLI
+  commits and retries deferred work.
+- `drifted`: emitted by older releases when file-based settings required a
+  restart. It is not emitted for current store-backed configuration.
 
 `error` explains `unreadable` and `deferred`, and is absent otherwise.
 `restart_required` is true for `drifted`, and for every status once an apply
@@ -1783,11 +1776,9 @@ The nullable `identity_error` metric carries only two fixed safe strings:
   operations until its identity loads. Health is Degraded during this wait.
 - `vault_upgrade_required`: claustrum answered module-secret calls with
   `unknown_method`, meaning that vault version doesn't support module secrets.
-  Callosum keeps every legacy secret file, imports
-  nothing, and serves with the temporary file backend. A local WARN names the
-  requirement: claustrum with module-secret support (client 0.13.0). Upgrade
-  claustrum and restart callosum. This diagnostic alone does not change the
-  existing peer/rendezvous severity rules.
+  Callosum leaves the legacy profile and secret files unchanged. Health is
+  Failing and no federation or management operations are available. Update
+  Credential Vault and restart Connected Devices.
 
 The metric is `null` after vault-backed identity startup succeeds. It never
 contains a path, key, token, vault error text or version taken from a response.
@@ -2148,9 +2139,9 @@ new device's side of the ceremony.
   paired phone starts held; a QR-paired phone does not. While held, the vault
   actions are omitted from its catalog and refuse with `fed_not_exposed`.
 
-T chooses the initial exposure profile from `remote_pairing.profiles.phone`
-or `.app` in `fed-profile.json`. Each configured value names an existing
-`expose_profiles` entry; a missing assignment disallows that class. The T
+T chooses the initial permission group from its stored `phone` or `app`
+assignment, set with `ck callosum remote-pair set-profile`. Each assignment
+names an existing group; a missing assignment disallows that class. The T
 device inventory and watch mark held phones with `vault_held: true`; computer
 rows with remote pairing activity list `remote_pairing.confirm_classes` and
 `remote_pairing.confirmed_devices` (fingerprints).

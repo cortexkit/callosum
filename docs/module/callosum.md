@@ -198,9 +198,9 @@ Turning a switch on asks for your approval. Turning it off doesn't.
   `ck`), never the device the switch limits, can turn optional ones off or back on.
 
 To change a permission group, edit it with
-`ck callosum expose add|remove <file> --profile <group> --module <module> --tool <tool>`
+`ck callosum expose add|remove --profile <group> --module <module> --tool <tool>`
 (or `--operation <operation>`), and assign a group to a device with
-`ck callosum peer set-profile <file> --peer <name> --profile <group>`.
+`ck callosum peer set-profile --peer <name> --profile <group>`.
 
 ### Choose the message hub
 
@@ -472,11 +472,11 @@ You can also run each command as `ck-callosum <command>`, for example when
   It touches no store, settings or network.
 - `ck callosum fingerprint [--store <store path>]`: prints this computer's
   fingerprint.
-- `ck callosum enroll --account-file <file> [--signin-context-file <file>] [--control-url <url>] [--device-name <name>] [--platform <platform>]`:
+- `ck callosum enroll --account-file <account path> [--signin-context-file <context path>] [--control-url <url>] [--device-name <name>] [--platform <platform>]`:
   enrolls this computer in your account.
 - `ck callosum enroll --resume`: resumes an interrupted enrollment.
 - `ck callosum withdraw`: withdraws this computer's pending enrollment.
-- `ck callosum login (--token <token> | --token-file <file>) --account-key-id <id> --account-key-pubkey <hex>`:
+- `ck callosum login (--token <token> | --token-file <token path>) --account-key-id <id> --account-key-pubkey <hex>`:
   repairs or imports a device token that your account already issued.
 - `ck callosum pair`: pairs a device from your account's list, comparing a
   typed code.
@@ -489,24 +489,28 @@ You can also run each command as `ck-callosum <command>`, for example when
   paired phone runs a verified release build.
 - `ck callosum pair --computer <name or fingerprint>`: pairs two computers in
   your account.
-- `ck callosum pair <file> --peer <name> (--window <seconds> [--peer-machine-id <id>] | --confirm-code <code>) [--class <type>] [--store <store path>]`:
+- `ck callosum pair --peer <name> (--window <seconds> [--peer-machine-id <id>] | --confirm-code <code>) [--class <type>] [--store <store path>]`:
   pairs a device you added by hand with `add-peer`.
-- `ck callosum verify-code <file> --peer <name> [--confirm [--class <type>] [--store <store path>]]`:
+- `ck callosum verify-code --peer <name> [--confirm [--class <type>]] [--store <store path>]`:
   prints the code to compare for a device added by hand, and with `--confirm`
   confirms it.
-- `ck callosum add-peer <file> --name <name> --pubkey <hex> [--address <host:port>] [--device-key <path>] [--store <store path>]`:
-  adds a device to a settings file by its public key, for setups without the
-  CortexKit cloud.
-- `ck callosum peer set-profile <file> --peer <name> --profile <group> [--store <store path>]`:
+- `ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>] [--store <store path>]`:
+  adds a device by its public key to the local store. Start Connected Devices
+  first, then compare and confirm the key with `pair --peer`.
+- `ck callosum peer set-profile --peer <name> --profile <group> [--store <store path>]`:
   gives a paired device a permission group.
-- `ck callosum expose show [<file>]`: lists each device and the tools and
+- `ck callosum expose show [--store <store path>]`: lists each device and the tools and
   operations it may call.
-- `ck callosum expose add|remove <file> --profile <group> --module <module> (--tool <tool> | --operation <operation>) [--store <store path>]`:
-  adds an entry to a permission group, or removes one.
+- `ck callosum expose add|remove --profile <group> --module <module> (--tool <tool> | --operation <operation>) [--store <store path>]`:
+  adds an entry to a permission group, or removes one. `add` creates a group
+  if it doesn't exist. Removing the last entry leaves the group empty.
 - `ck callosum remote-pair allow <computer> (--classes phone,app | --off)`:
   lets a paired computer add phones or desktop apps to this one, or stops it.
 - `ck callosum remote-pair devices`: lists the phones and desktop apps you can
-  add to another computer.
+  add to another computer and the groups used for remote pairings to this one.
+- `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear) [--store <store path>]`:
+  chooses the permission group used when this computer receives a remote
+  pairing of that class. Clearing it disables remote pairing for that class.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
 - `ck callosum vault-hold clear <phone>`: lets a phone added through remote
@@ -524,7 +528,7 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum devices approve [join|removal] <id>`: approves a pending
   request after you type its 12-digit code.
 - `ck callosum devices cancel [join|removal] <id>`: refuses a pending request.
-- `ck callosum devices remove <key> [--rotate-token] [--account-file <file>] [--store <store path>]`:
+- `ck callosum devices remove <key> [--rotate-token] [--account-file <account path>] [--store <store path>]`:
   removes a device from your account, or with `--rotate-token` replaces
   another device's account token instead.
 - `ck callosum devices remove --removal <id>`: confirms a pending removal by
@@ -533,12 +537,12 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum roster list [--store <store path>]`: lists the device keys this
   computer trusts.
 - `ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store path>]`:
-  removes trust from an old key that's no longer in your settings.
+  removes trust from an old key that's no longer a configured device.
 - `ck callosum roster set-class <device> phone|sim|app|computer [--store <store path>]`:
   gives a type to a device paired by an older release that has none.
-- `ck callosum trust export <file>`: saves the trusted-device records from the
+- `ck callosum trust export <backup path>`: saves the trusted-device records from the
   store named by `FED_STORE_PATH`, for example from a backup copy.
-- `ck callosum trust import <file> --into <store folder>`: restores
+- `ck callosum trust import <backup path> --into <store folder>`: restores
   trusted-device records into a new store. Stop Connected Devices first
   (`ck module stop callosum`).
 - `ck callosum audit [--store <store path>]`: prints the latest 100 records of
@@ -555,6 +559,9 @@ reasons, separated by `;`. The reasons are:
 - **Waiting for the vault to load this computer's identity.** The vault isn't
   reachable yet, so Connected Devices can't load its key. Only health is
   served until it does. Check that Credential Vault is running.
+- **Update the Credential Vault: Connected Devices needs a newer version to
+  start** (failing). Update Credential Vault and restart Connected Devices.
+  The upgrade has not changed the old configuration or identity files.
 - **No paired device can be reached** (failing). No device is connected and
   at least one paired device is down. Check this computer's network, then see
   the problems below.
@@ -574,10 +581,13 @@ reasons, separated by `;`. The reasons are:
 - **Message bus unreachable for N minutes.** Connected Devices couldn't publish
   device removals to Message Bus for at least a minute. Check that Message Bus
   is running. The reason clears after the next successful publish.
-- **Could not read or apply saved device sharing settings.** `fed-profile.json`
-  can't be read, or it changed in a way that needs a restart, or a change
-  hasn't been applied yet. Fix the JSON if it's broken, or restart Connected Devices
-  (`ck module restart callosum`).
+- **Could not read or apply saved device sharing settings.** A stored device
+  or permission-group change hasn't been applied. Check the store and the
+  reported error before retrying.
+- **Using default settings until your settings are approved.** Connected
+  Devices is running with its built-in settings. Review and approve the
+  settings in desktop Settings. If the upgrade lists settings from the
+  previous configuration, enter those values there first.
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
   Some links are down while others work. See the problems below.
 - **Could not find network addresses to share with paired devices.** The

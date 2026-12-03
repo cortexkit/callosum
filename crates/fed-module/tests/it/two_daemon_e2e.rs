@@ -39,7 +39,7 @@ use crate::common::{
     build_subc_binary, catalog_modules, ckdev_binary, ckdev_callosum, ckdev_subc, connect_consumer,
     control_rpc, count_origin_send_log_rows, fed_init, read_origin_store, recreate_origin_store,
     rig_profile, route_open, start_daemon, start_origin_rig, stub_event_count, tool_call,
-    unique_temp_dir, wait_for_origin_migration, DaemonRig, OriginRig,
+    unique_temp_dir, wait_for_callosum_listener, DaemonRig, OriginRig,
 };
 use serde_json::{json, Value};
 use subc_protocol::{manifest::ExecutionMode, FrameType};
@@ -238,10 +238,7 @@ async fn start_fed_rig_with_grace(
         expose.push(json!({"module":"scope-probe","operation":"watch"}));
     }
     // The serving peer can call stub_echo and modeflip:write.
-    let serving_profile = keys_dir.join("serving-profile.json");
-    std::fs::write(
-        &serving_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let serving_fixture = rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": "127.0.0.1:0",
             "expose_profiles": {"serving": {"expose": expose}},
@@ -256,10 +253,7 @@ async fn start_fed_rig_with_grace(
                     "session": "fed-peer-origin"
                 }
             }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
 
     // SERVING daemon: stub + fed-module, with managed storage (the descriptor
     // arrives via the real HELLO_ACK path — broker guidance) and the P2
@@ -284,7 +278,7 @@ async fn start_fed_rig_with_grace(
                     },
                     "callosum": {
                         "program": fed_module,
-                        "env": { "FED_PROFILE": serving_profile },
+                        "test_fixture": serving_fixture,
                         "reserved": true,
                         "reserved_prefixes": ["fed:"]
                     }
@@ -316,10 +310,7 @@ async fn start_fed_rig_with_grace(
     }
 
     // Publish the bound address before starting the peer that dials it.
-    let origin_profile = keys_dir.join("origin-profile.json");
-    std::fs::write(
-        &origin_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let origin_fixture = rig_profile(json!({
             "device_key_path": origin_key,
             "listen_addr": "127.0.0.1:0",
             "peers": [{
@@ -334,10 +325,7 @@ async fn start_fed_rig_with_grace(
                     "session": "fed-peer-serving"
                 }
             }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
 
     // ORIGIN daemon: fed-module only.
     let origin = crate::common::start_daemon_in(
@@ -351,7 +339,7 @@ async fn start_fed_rig_with_grace(
                 "modules": {
                     "callosum": {
                         "program": fed_module,
-                        "env": { "FED_PROFILE": origin_profile },
+                        "test_fixture": origin_fixture,
                         "reserved": true,
                         "reserved_prefixes": ["fed:"]
                     }
@@ -973,7 +961,7 @@ async fn scripted_origin_store_recreation_remigrates_peer() {
         SETUP_TIMEOUT,
     )
     .await;
-    wait_for_origin_migration(&origin.profile, SETUP_TIMEOUT).await;
+    wait_for_callosum_listener(&origin.daemon, SETUP_TIMEOUT).await;
     let first_path = OriginRig::stop_retaining(origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
     let first = read_origin_store(&first_path.join("data"));
     assert!(first.roster_keys.contains(&peer_pub));
@@ -989,7 +977,7 @@ async fn scripted_origin_store_recreation_remigrates_peer() {
     .await;
     let origin = OriginRig { daemon, ..origin };
     let origin = recreate_origin_store(&subc, origin, SETUP_TIMEOUT, READ_TIMEOUT).await;
-    wait_for_origin_migration(&origin.profile, SETUP_TIMEOUT).await;
+    wait_for_callosum_listener(&origin.daemon, SETUP_TIMEOUT).await;
     let second_path = OriginRig::stop_retaining(origin.daemon, SETUP_TIMEOUT, READ_TIMEOUT).await;
     let second = read_origin_store(&second_path.join("data"));
     assert_ne!(first.incarnation, second.incarnation);

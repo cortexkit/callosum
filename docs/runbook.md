@@ -52,15 +52,8 @@ There is no command that generates or upgrades a key.
 
 1. Configure claustrum with module-secret support (the API used by
    `cortexkit-claustrum-client` 0.13.0) and managed callosum storage as in §4.
-2. Create the profile with no peers yet, for example:
-
-   ```json
-   {"device_key_path":"/etc/fed/device.key","listen_addr":"0.0.0.0:7841","peers":[],"expose_profiles":{}}
-   ```
-
-   `device_key_path` is the legacy identity import source. It is not a place
-   where a new key is written. Keep the configured path for upgrades. A
-   computer that only dials can omit `listen_addr`.
+2. To accept direct incoming connections, set the listen address in desktop
+   Settings (for example `0.0.0.0:7841`). Leave it empty to dial out only.
 3. Start callosum under the subc daemon. After registration, callosum connects
    to the vault through its own daemon connection, so the vault knows the
    caller is callosum. A connection that cannot prove this sees no module
@@ -102,26 +95,20 @@ cannot replace the protected identity item; only the operator can delete it.
 
 All items are private to callosum's attested module space. The import changes
 no cloud or phone wire format. Plain pins and revocation history stay in the
-managed store. If claustrum answers `unknown_method`, it predates module secrets.
-Callosum then imports nothing, keeps every legacy file, uses the file backend
-for now, and logs one upgrade warning. Upgrade claustrum, then restart callosum
-to import. `identity_error` in
-[health.check](push-wire.md#identity-health-in-healthcheck) tells this
-compatibility mode apart from an unreachable vault.
+managed store. Credential Vault must support module secrets. An older vault
+leaves every legacy file unchanged and Connected Devices serves only its failing
+health report. Update Credential Vault and restart Connected Devices to import.
 
-## 3. Profiles and manual verification
+## 3. Paired devices and manual verification
 
-`ck callosum` edits plain JSON profiles on disk. Before it replaces a file, it
-parses the result with the real profile loader to validate it.
+`ck callosum` validates device and permission-group edits before committing them
+to the managed store.
 
-Enrollment start, resume and withdrawal require HTTPS. For an isolated
-development rendezvous service only, set `rendezvous.allow_insecure_enrollment`
-to `true` to permit plain HTTP. It defaults to `false`, and callosum logs a
-startup warning when it is enabled. `rendezvous.allow_insecure_relay` does not
-affect enrollment.
+Enrollment start, resume and withdrawal require HTTPS. For isolated test
+services, see the [developer startup flags](development.md#local-module-settings).
 
-**First setup is an empty profile, then daemon startup, then `fingerprint` and
-`add-peer`.** The daemon provisions its identity in the vault and records the
+**Start the daemon before using `fingerprint` or `add-peer`.** The daemon
+provisions its identity in the vault and records the
 X25519 and public Ed25519 identity halves in its store. An existing identity is
 imported without changing its X25519 private key. A legacy identity without an
 Ed25519 companion gets one during import, in memory, before the protected item
@@ -129,10 +116,8 @@ is created. If the store already records an Ed25519 public companion, a
 differing or missing private companion stops startup instead of generating a
 replacement.
 
-Creating a new profile with `add-peer --device-key` only writes configuration:
-the argument names the legacy import source, and no private file is opened.
-Daemon startup checks that no peer in the profile is the daemon's own identity.
-After startup, `fingerprint`, edits to an existing profile (`add-peer`,
+`add-peer` refuses the daemon's own public key. After startup, `fingerprint`,
+edits to device state (`add-peer`,
 `expose`, `peer set-profile`), `verify-code`, pairing and roster lookups use
 public store state, never the private identity item. For a non-default store,
 pass `--store` where the command supports it, or set `FED_STORE_PATH` to the
@@ -156,8 +141,8 @@ ck callosum pair
 The computer lists this account's unpaired registry devices by number, device
 name, platform and short fingerprint. Revoked and tombstoned devices, existing
 peers and this computer are hidden. Choose the phone's number. Then choose its
-type explicitly (`phone`, `sim`, `app` or `computer`) and one of the profile's
-permission groups (`expose_profiles`). The platform is only a display hint and
+type explicitly (`phone`, `sim`, `app` or `computer`) and one of the stored
+permission groups. The platform is only a display hint and
 never chooses the type. Compare the six groups of five digits on both screens,
 and type the code shown on the phone into the computer. Whitespace, hyphens and
 letter case are ignored; no other characters are substituted. A registry row
@@ -174,14 +159,12 @@ ck callosum pair --device <fingerprint> --confirm-code <code>
 ```
 
 Use the full fingerprint, which `ck callosum fingerprint` prints on the other
-device. The first step adds an unverified peer and opens a ten-minute window.
-Only a matching typed code confirms it. A mismatch closes the window and removes
-the entry this command added. The registry name becomes the peer name, with
-`-2`, `-3` and so on appended when needed. Replacing the profile keeps its file
-mode.
+device. The first step opens a ten-minute window. Only a matching typed code
+adds a paired device and commits its trust. A mismatch closes the window.
+The registry name becomes the peer name, with `-2`, `-3` and so on appended
+when needed.
 
-Both forms use the profile named by `FED_PROFILE`, else
-`~/.config/cortexkit/fed-profile.json`. The store is `--store` or
+The store is `--store` or
 `FED_STORE_PATH`, else the daemon's data-home path `cortexkit/callosum/store.db`.
 Start the daemon once to migrate the store and sync the account registry,
 including device names. The CLI never migrates a store. Registry rows carry no
@@ -215,8 +198,8 @@ ck callosum pair --qr --class <phone|sim|app> --expose-profile <group>
 The command needs a terminal. It prints a QR code that expires after five
 minutes; scan it on the phone. When the phone connects, the command shows the
 device and asks you to type the four words shown on the phone. A blank answer
-declines. `--expose-profile` names a group already defined in
-`expose_profiles`. QR pairing needs an enrolled account and a LAN IPv4 listener
+declines. `--expose-profile` names an existing permission group. QR pairing
+needs an enrolled account and a LAN IPv4 listener
 that the phone can reach; otherwise use the typed-code flows above.
 
 `ck callosum pair --qr --attest <fingerprint>` takes the full fingerprint of an
@@ -231,10 +214,9 @@ the same four words. Nothing else about the phone changes. Both QR forms accept
 Use remote pairing when the computer that will receive the new device (the
 **target**) is not the computer where you can compare codes (the **confirming
 computer**). The two computers must already be paired and running their
-daemons. On the target, configure the initial permission group for each class
-you intend to allow: `remote_pairing.profiles.phone` and
-`remote_pairing.profiles.app` in `fed-profile.json` name entries in
-`expose_profiles`.
+daemons. On the target, configure the initial group for each class you intend
+to allow: `ck callosum remote-pair set-profile --class phone --profile <group>`
+(use `app` for desktop apps). The group must already exist.
 
 1. On the **target**, allow the confirming computer to confirm new devices:
    `ck callosum remote-pair allow <computer> --classes phone,app`. Use just
@@ -264,53 +246,46 @@ store.
 
 ### Pair a manually configured peer (`--peer` form)
 
-1. Create the serving profile before starting the daemon. The first `add-peer`
-   on a missing profile needs `--device-key` and no store. Without `--address`,
-   this profile listens on `0.0.0.0:7841`.
+1. Start the daemon on both computers. In desktop Settings, give the serving
+   computer a listen address, for example `0.0.0.0:7841`. Then add the other
+   computer by its public key:
 
 ```sh
-ck callosum add-peer /etc/fed/serving-profile.json \
-  --device-key /etc/fed/device.key \
+ck callosum add-peer \
   --name laptop \
   --pubkey <laptop public_key_hex>
 ```
 
-2. Create the origin profile on the dialing computer. Supplying `--address`
-   makes this profile dial the serving side.
+2. Add the serving computer on the dialing computer. Supply its address to
+   dial it directly.
 
 ```sh
-ck callosum add-peer ~/.config/fed/origin-profile.json \
-  --device-key ~/.config/fed/device.key \
+ck callosum add-peer \
   --name box \
   --pubkey <box public_key_hex> \
   --address <box public IPv4>:7841
 ```
 
-Start the supervised daemon on each computer with its new profile before the
-verification and confirmation steps below. Edits to an existing profile still
-refuse a peer that is this computer's own identity, and they need the public
-identity the daemon recorded.
+`add-peer` refuses a peer whose public key matches this computer's identity.
 
 3. Compare the verification code out of band on both computers. The two
    commands must print the same code of six groups of five digits.
 
 ```sh
-ck callosum verify-code /etc/fed/serving-profile.json --peer laptop
-ck callosum verify-code ~/.config/fed/origin-profile.json --peer box
+ck callosum verify-code --peer laptop
+ck callosum verify-code --peer box
 ```
 
-If either profile pins the wrong public key, the codes differ. Do not confirm
+If either store pins the wrong public key, the codes differ. Do not confirm
 or expose anything until the mismatch is resolved.
 
 4. After the people at both computers have compared matching codes, open a
    pairing ceremony on each computer before confirming. Every confirmation is
    bound to the enrollment ID and roster version that its ceremony captured. If
    the peer re-enrolls in the meantime, the confirmation becomes stale instead
-   of granting trust to the replacement enrollment. Typed `pair <profile>`
-   needs `--store` or `FED_STORE_PATH` for its ceremony. Set `FED_STORE_PATH`
-   to the managed store on each computer before running the examples below.
-   Commands that only read public state otherwise use the daemon's usual
-   data-home path.
+   of granting trust to the replacement enrollment. These commands use the
+   daemon's usual store unless you select another one with `--store` or
+   `FED_STORE_PATH`.
 
    **The daemon must have run once on each computer first.** Only the daemon
    creates and migrates the store. `pair`, `verify-code --confirm` and
@@ -328,10 +303,10 @@ or expose anything until the mismatch is resolved.
    platform.
 
 ```sh
-ck callosum pair /etc/fed/serving-profile.json --peer laptop --class sim --window 600 --store "$FED_STORE_PATH"
-ck callosum pair ~/.config/fed/origin-profile.json --peer box --class sim --window 600 --store "$FED_STORE_PATH"
-ck callosum verify-code /etc/fed/serving-profile.json --peer laptop --class sim --confirm
-ck callosum verify-code ~/.config/fed/origin-profile.json --peer box --class sim --confirm
+ck callosum pair --peer laptop --class sim --window 600
+ck callosum pair --peer box --class sim --window 600
+ck callosum verify-code --peer laptop --class sim --confirm
+ck callosum verify-code --peer box --class sim --confirm
 ```
 
 Alternatively, run each `ck callosum pair` command again with the displayed
@@ -343,10 +318,10 @@ in its daemon's `<data home>/cortexkit/machine-id` file, where the data home is
 row, give it when the window opens, on both computers:
 
 ```sh
-ck callosum pair /etc/fed/serving-profile.json --peer laptop --window 600 \
-  --peer-machine-id <laptop's machine id> --class computer --store "$FED_STORE_PATH"
-ck callosum pair ~/.config/fed/origin-profile.json --peer box --window 600 \
-  --peer-machine-id <box's machine id> --class computer --store "$FED_STORE_PATH"
+ck callosum pair --peer laptop --window 600 \
+  --peer-machine-id <laptop's machine id> --class computer
+ck callosum pair --peer box --window 600 \
+  --peer-machine-id <box's machine id> --class computer
 ```
 
 When both computers have an id, the printed code is v2. It covers both keys and
@@ -377,18 +352,16 @@ confirmation is refused. Notes:
 - Plain `verify-code` without `--confirm` always prints the v1 code. When ids
   are bound, use the code that `pair` printed.
 
-5. Grant exposure only after both peers are verified. Exposure is managed
-   through named permission groups in `expose_profiles`. Define the group in
-   the profile JSON first, for example
-   `"expose_profiles": {"stub-callers": {"expose": []}}`. Then add entries to
-   it and assign it to the peer:
+5. Grant exposure only after both peers are verified. Add an entry to a
+   named permission group in the store, then assign it to the peer. The first
+   entry creates the group if it does not exist:
 
 ```sh
-ck callosum expose add /etc/fed/serving-profile.json \
+ck callosum expose add \
   --profile stub-callers \
   --module stub \
   --tool stub_echo
-ck callosum peer set-profile /etc/fed/serving-profile.json \
+ck callosum peer set-profile \
   --peer laptop --profile stub-callers
 ```
 
@@ -396,8 +369,7 @@ To expose a management operation, use `--operation <name>` (for example
 `--operation usage.get`) instead of `--tool`. `expose remove` takes the same
 flags. `expose add` and `expose remove` print `<peer> verified=<true|false>`
 for every peer that uses the group. `peer set-profile` refuses an unverified
-peer and exits 2. Both need `--store` or `FED_STORE_PATH` to read verification
-state. `ck callosum expose show [<file>]` lists each peer with its exposed
+peer and exits 2. Both use the managed store. `ck callosum expose show` lists each peer with its exposed
 tools and operations.
 
 Consumed services stay unexposable, with one exception: ten `claustrum`
@@ -432,8 +404,9 @@ class is stamped `fed-unknown:`.
 
 ### Seed a calling-only app profile
 
-If you don't already maintain an `app` group, add this entry under
-`expose_profiles` in `fed-profile.json`. Pair with
+If you don't already maintain an `app` group, run `ck callosum expose add
+--profile app --module occipital --operation <operation>` for each operation
+in the example. The first command creates the group. Pair with
 `--class app --expose-profile app`; the class comes from pairing, not from the
 group's name. The app dials the paired computer and serves no providers.
 Everything not listed is denied. An `app` peer's group must not contain any
@@ -517,8 +490,8 @@ switch, and disabling a switch needs no operator prompt.
 ### Manage which declared operations a phone can use
 
 A paired phone that proves a release build on its current connection gains the
-app operations declared by local modules. No edit to `fed-profile.json` is
-needed. A simulator, an app, a computer, or a phone without that proof gets no
+app operations declared by local modules without changing its permission group.
+A simulator, an app, a computer, or a phone without that proof gets no
 access from those declarations. Their configured profiles and sharing switches
 keep working as before.
 
@@ -540,7 +513,7 @@ Only a peer with no recorded class can be backfilled. Changing an existing
 declaration requires re-pairing. The daemon must first migrate the store;
 neither this command nor `pair` migrates it. The store is `--store`, else
 `FED_STORE_PATH`, else the daemon store. A peer name resolves through the
-profile named by `FED_PROFILE`, else `~/.config/cortexkit/fed-profile.json`.
+paired-device list in that store.
 The command shows the resolved name with the fingerprint and bound machine id.
 
 ```sh
@@ -558,38 +531,33 @@ from an older release imports with no class. Only verified `computer` peers'
 catalogs register `fed:<fingerprint>:*` providers. If a legacy computer still
 has no class, backfill it to `computer` before relying on its re-exports.
 
-### When profile edits take effect
+### When changes take effect
 
-The daemon checks the profile file every 30 seconds. It applies these edits
-live, without a restart:
+Pairing, unpairing and permission-group changes don't require a restart. The
+daemon wakes when it commits a change itself. Store changes made by a separate
+CLI process take effect within about 10 seconds. The health report's `profile`
+object indicates when the daemon could not apply the saved device policy.
 
-- adding or removing a peer;
-- changes to exposure: `expose_profiles` entries and a peer's
-  `expose_profile`;
-- in most setups, renaming a peer.
+Use the desktop Settings page for network, cloud, audit and connection limits.
+It shows which changes apply immediately, to new connections only, or on the
+next module start. See the [settings reference](module/callosum.md#settings).
 
-Any other change to the settings a running session uses needs a daemon
-restart. The health report's `profile` object shows the state: `status` is
-`current`, `drifted` (the file differs in a way that needs a restart;
-`restart_required` is true), `unreadable`, or `deferred` (a live edit that has
-not been applied yet; `error` says why). Any status other than `current`
-degrades callosum's health.
-
-### Appendix: profiles are plain JSON
-
-Profiles are plain JSON files. `ck callosum` is a convenience and validation
-layer, not a second configuration format. To inspect or hand-edit
-`listen_addr`, `bind_identity` or an exposure list, edit the JSON and keep the
-file valid under `fed_core::profile::Profile::parse`.
+When upgrading an older install, the first start imports the devices and
+permission groups from `fed-profile.json`. `FED_PROFILE` selects a non-default
+legacy input for that import only. The old file is then moved to the managed
+data folder as `fed-profile.imported.json`. An unstamped daemon writes any
+non-default values to `callosum.jsonc` only if that settings file does not exist.
+On a stamped install, the health summary lists those values so you can set and
+approve them in desktop Settings.
 
 ### LAN mDNS discovery
 
-A listening profile advertises `_cortexkit._tcp` on the local network by
-default. Set the profile-level `mdns_advertise` flag to `false` to turn this off
-on a shared network:
+A listening computer advertises `_cortexkit._tcp` on the local network by
+default. Turn off **Announce on the local network** in desktop Settings to
+avoid announcing on a shared network. The daemon setting is:
 
 ```json
-{ "mdns_advertise": false }
+{ "network": { "announce_on_local_network": false } }
 ```
 
 Cloud rendezvous and the other discovery paths are scoped to the account: they
@@ -608,14 +576,13 @@ service deliberately refuses machine-key tokens here: a stolen machine key must
 not be enough to add a device to the account's dialable roster. Pass the
 sign-in token in an owner-only file (`--account-file`), never on the command
 line, where other local users could read it with `ps`. The running callosum
-daemon owns the identity key and the device token, so start it with the
-intended profile before enrolling. The CLI sends the sign-in token to that
+daemon owns the identity key and the device token, so start it before
+enrolling. The CLI sends the sign-in token to that
 local daemon, which never stores it.
 
-Before enrollment, configure the profile's `rendezvous` block with the
-deployment's `control_url`, `relay_base_url` and `device_token_path`, then
-restart callosum to load it. `device_token_path` is only the legacy import
-source for the token and its journals. First enrollment creates the vault's
+For a private deployment, set **Service URL** and **Relay URL** in desktop
+Settings, then restart Connected Devices before enrolling. The defaults use
+the CortexKit cloud, so a normal install needs no edit. First enrollment creates the vault's
 `device-token` item, not a new file. `enroll`, `login`, `withdraw`,
 `devices remove` and `devices removal-cancel` all require the running daemon.
 They accept neither `--key` nor `--credential`, and no positional path to the
@@ -746,7 +713,6 @@ the `fed:` prefix reservation. `ck setup` writes this entry. In `subc.jsonc`:
     "callosum": {
       // The CortexKit bin directory, the same binary `ck callosum` finds.
       "program": "~/.local/share/cortexkit/bin/ck-callosum",
-      "env": { "FED_PROFILE": "/path/to/profile.json" },
       "reserved": true,
       "registration_channel": true,
       // No other module may register fed:* ids.
@@ -1054,10 +1020,8 @@ assert something the system cannot know.
 
 A device that regenerates its identity becomes a different peer. Examples are
 an app reinstall that clears the phone's keychain, a wiped store, or a new key.
-Editing `public_key_hex` in the profile is necessary but not sufficient. The
-profile is not the trust authority; the `roster` table is, and the one-time
-migration from profile to roster has already run. The daemon refuses the new
-key with:
+Adding the new key to the paired-device list does not grant trust. The roster
+is the trust authority, so an unconfirmed key is refused with:
 
 ```
 accepted peer <fp> has no roster authority; refusing connection
@@ -1068,7 +1032,8 @@ and the peer receives `fed_suspended`.
 ### Do this
 
 ```
-# 1. Update public_key_hex for that peer in the profile (keep its exposure).
+# 1. Unpair the old device. Add the new key as a separate device.
+ck callosum add-peer --name <name> --pubkey <new-key> --store <store.db>
 
 # 2. Open a pairing window; it prints the verify code for the new key. For a
 #    computer peer, replace --class phone with --class computer and add
@@ -1076,10 +1041,10 @@ and the peer receives `fed_suspended`.
 #    clears any id bound before. If the old key's row holds that same id, the
 #    confirmation is refused until the old row is retired (below), so retire
 #    it first when you bind the id.
-ck callosum pair <profile> --peer <name> --class phone --window 300 --store <store.db>
+ck callosum pair --peer <name> --class phone --window 300 --store <store.db>
 
 # 3. Confirm by typing the code back. A bare yes or no is refused.
-ck callosum pair <profile> --peer <name> --class phone --window 300 \
+ck callosum pair --peer <name> --class phone --window 300 \
     --confirm-code <code-from-step-2> --store <store.db>
 ```
 
@@ -1093,11 +1058,9 @@ store and migrate again.
 
 ### Retire the old key after re-keying
 
-After step 1, the old key is no longer in the profile. Once the new key has
-paired, list the durable roster. Both commands below use `--store`, else
-`FED_STORE_PATH`, else the daemon store, and the profile named by
-`FED_PROFILE`, else `~/.config/cortexkit/fed-profile.json`. The `--store`
-override is optional when the defaults already point at the right files.
+Unpairing already retires the old key. If the key remains only on the roster,
+list and retire it explicitly. Both commands use `--store`, else
+`FED_STORE_PATH`, else the daemon store.
 
 ```
 ck callosum roster list --store <store.db>
@@ -1151,7 +1114,7 @@ INSERT gets the row right and these guarantees wrong.
   need re-pairing, not all local peers. A locally verified peer is deliberately
   absent.
 - The stale roster row for the old key can stay for a while. Use
-  `ck callosum roster retire` once the key is absent from the profile and the
+  `ck callosum roster retire` once the key is absent from the paired-device list and the
   standing local trust grant should be removed.
 - The verify code is derived from both keys, so it changes when the peer
   re-keys. A code remembered from the previous identity will not match.

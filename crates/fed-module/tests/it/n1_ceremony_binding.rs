@@ -897,7 +897,6 @@ fn cli(data_home: &Path) -> Command {
     let mut command = Command::new(crate::common::ckdev_callosum());
     command.env("XDG_DATA_HOME", data_home);
     command.env_remove("FED_STORE_PATH");
-    command.env_remove("FED_PROFILE");
     command
 }
 
@@ -917,10 +916,9 @@ fn run_ok(data_home: &Path, args: &[&str]) -> String {
 }
 
 /// One machine: its data home (with or without a machine-id file), device
-/// key, profile naming one peer, and migrated store.
+/// key and migrated store naming one peer.
 struct Machine {
     data_home: PathBuf,
-    profile: PathBuf,
     store: PathBuf,
     public_key: PublicKey,
 }
@@ -954,7 +952,6 @@ fn machine(temp: &TempDir, name: &str, id: Option<&str>) -> Machine {
     .unwrap();
     Machine {
         store,
-        profile: root.join("profile.json"),
         data_home,
         public_key,
     }
@@ -965,13 +962,12 @@ fn add_peer(local: &Machine, peer: &Machine) {
         &local.data_home,
         &[
             "add-peer",
-            local.profile.to_str().unwrap(),
-            "--device-key",
-            local.profile.with_file_name("device.key").to_str().unwrap(),
             "--name",
             "peer",
             "--pubkey",
             &peer.public_key.to_hex(),
+            "--store",
+            local.store.to_str().unwrap(),
         ],
     );
 }
@@ -979,7 +975,6 @@ fn add_peer(local: &Machine, peer: &Machine) {
 fn pair_args<'a>(local: &'a Machine, extra: &[&'a str]) -> Vec<&'a str> {
     let mut args = vec![
         "pair",
-        local.profile.to_str().unwrap(),
         "--peer",
         "peer",
         "--window",
@@ -988,13 +983,14 @@ fn pair_args<'a>(local: &'a Machine, extra: &[&'a str]) -> Vec<&'a str> {
         local.store.to_str().unwrap(),
     ];
     args.extend_from_slice(extra);
-    let profile: Value = serde_json::from_slice(&std::fs::read(&local.profile).unwrap()).unwrap();
-    let peer_hex = profile["peers"][0]["public_key_hex"].as_str().unwrap();
+    let peer = fed_module::store::device_configuration_cli_read(&local.store)
+        .unwrap()
+        .devices[0]
+        .public_key;
     let v2 = extra.contains(&"--peer-machine-id")
         || (extra.contains(&"--confirm-code")
-            && PublicKey::from_hex(peer_hex)
+            && rdv_cli_pairing_ceremony(&local.store, peer)
                 .ok()
-                .and_then(|peer| rdv_cli_pairing_ceremony(&local.store, peer).ok())
                 .flatten()
                 .is_some_and(|ceremony| ceremony.expected_machine_id.is_some()));
     if !v2 {

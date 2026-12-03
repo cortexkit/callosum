@@ -417,9 +417,11 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let mut profile: Value = serde_json::from_slice(&std::fs::read(&rig.profile).unwrap()).unwrap();
-    profile["peers"][0]["name"] = json!("Renamed locally");
-    std::fs::write(&rig.profile, serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
+    fed_module::store::device_configuration_cli_write(&rig.store_path(), |state| {
+        state.devices[0].name = "Renamed locally".into();
+        Ok(())
+    })
+    .unwrap();
     // Absence is intentionally a short observation; the positive wait below
     // proves the rename was applied after the mutation finished.
     tokio::time::sleep(Duration::from_millis(200)).await;

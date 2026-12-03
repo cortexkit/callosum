@@ -58,12 +58,11 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
     let body=URL_SAFE_NO_PAD.encode(json!({"account_id":"qr-test-account","x25519_pubkey_hex":local.public().to_hex(),"token_id":"seeded","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
     let cred=serde_json::from_value(json!({"device_token":format!("{body}.seeded"),"account_signing_key":{"key_id":"seeded","ed25519_pubkey_hex":"11".repeat(32)}})).unwrap();
     fed_module::rdv_control::write_credential(&credential, &cred).unwrap();
-    let profile = keys.join("profile.json");
-    std::fs::write(&profile,rig_profile(json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}})).to_string()).unwrap();
-    fed_core::profile::Profile::parse(&std::fs::read_to_string(&profile).unwrap(), local.public())
-        .expect("valid daemon pairing profile");
+    let fixture = rig_profile(
+        json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}),
+    );
     let subc = ckdev_subc();
-    let mut daemon=start_daemon(&subc,"qr-pairing",json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}}),Duration::from_secs(90)).await;
+    let mut daemon=start_daemon(&subc,"qr-pairing",json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]}}}),Duration::from_secs(90)).await;
     let address = wait_for_callosum_listener(&daemon, Duration::from_secs(90)).await;
     let store = daemon_store(&daemon.rig.join("data")).expect("daemon migrated its QR store");
     let phone =
@@ -181,14 +180,15 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     let body = URL_SAFE_NO_PAD.encode(json!({"account_id":"qr-management","x25519_pubkey_hex":local.public().to_hex(),"token_id":"seeded","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
     let cred = serde_json::from_value(json!({"device_token":format!("{body}.seeded"),"account_signing_key":{"key_id":"seeded","ed25519_pubkey_hex":"11".repeat(32)}})).unwrap();
     fed_module::rdv_control::write_credential(&credential, &cred).unwrap();
-    let profile = keys.join("profile.json");
-    std::fs::write(&profile, rig_profile(json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}})).to_string()).unwrap();
+    let fixture = rig_profile(
+        json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}),
+    );
     let script = keys.join("operator-script");
     std::fs::write(&script, "decline\nunavailable\nhang\napprove\napprove\n").unwrap();
     let events = keys.join("operator-events");
     let _events_on_failure = OperatorEventsOnFailure(events.clone());
     let mut daemon = start_daemon_in_with_env(&subc, unique_temp_dir("qr-management-daemon"), None,
-        json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}}),
+        json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]}}}),
         Duration::from_secs(90), &[
             ("SUBC_TEST_OPERATOR_SCRIPT", script.into_os_string()),
             ("SUBC_TEST_OPERATOR_EVENTS", events.clone().into_os_string()),

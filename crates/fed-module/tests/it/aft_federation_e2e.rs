@@ -191,10 +191,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
     let (serving_pub, serving_fp) = fed_init(&serving_key);
     let (origin_pub, _origin_fp) = fed_init(&origin_key);
 
-    let serving_profile = keys_dir.join("serving-profile.json");
-    std::fs::write(
-        &serving_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let serving_fixture = rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": "127.0.0.1:0",
             "expose_profiles": {"serving": {"expose": [ { "module": "aft", "tool": "read" } ]}},
@@ -209,10 +206,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
                     "session": "fed-peer-origin"
                 }
             }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
 
     let serving = start_daemon(
         &subc_core,
@@ -227,7 +221,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
                 },
                 "callosum": {
                     "program": fed_module,
-                    "env": { "FED_PROFILE": serving_profile },
+                    "test_fixture": serving_fixture,
                     "reserved": true,
                     "reserved_prefixes": ["fed:"]
                 }
@@ -253,17 +247,11 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
         origin_peer["max_body_bytes"] = json!(max_body);
     }
 
-    let origin_profile = keys_dir.join("origin-profile.json");
-    std::fs::write(
-        &origin_profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let origin_fixture = rig_profile(json!({
             "device_key_path": origin_key,
             "listen_addr": "127.0.0.1:0",
             "peers": [origin_peer]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
 
     let origin = crate::common::start_daemon_with_computer_peer(
         &subc_core,
@@ -274,7 +262,7 @@ async fn start_aft_rig(origin_max_body_bytes: Option<u64>) -> AftRig {
             "modules": {
                 "callosum": {
                     "program": fed_module,
-                    "env": { "FED_PROFILE": origin_profile },
+                    "test_fixture": origin_fixture,
                     "reserved": true,
                     "reserved_prefixes": ["fed:"]
                 }

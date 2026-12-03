@@ -703,12 +703,10 @@ async fn serving_14c_18_sender_suppression() {
     close_session(peer).await;
     eprintln!("sender suppression: G1 = {g1}");
 
-    let mut profile: Value = serde_json::from_slice(&std::fs::read(&rig.profile).unwrap()).unwrap();
-    profile["expose_profiles"]["scripted_peer"]["expose"] = tools
+    rig.fixture_devices()["expose_profiles"]["scripted_peer"]["expose"] = tools
         .iter()
         .map(|tool| json!({"module": "stub", "tool": tool}))
         .collect();
-    std::fs::write(&rig.profile, serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
     rig.respawn(SETUP_TIMEOUT, READ_TIMEOUT).await;
 
     // Readiness: the respawned daemon's local catalog lists all 257 tools.

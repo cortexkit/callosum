@@ -254,6 +254,161 @@ pub(crate) fn seed_computer_roster(rig: &Path, peer: fed_core::identity::PublicK
     path
 }
 
+/// Translate rig input into the three resources the serving process uses:
+/// managed settings, the vault, and paired-device state. The rig input never
+/// becomes a file read by Callosum.
+fn prepare_callosum_fixture(config: &mut Value, rig: &Path) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use fed_core::{
+        identity::{DeviceKeypair, PublicKey},
+        profile::Profile,
+    };
+    use fed_module::store::{DeviceConfiguration, FedStore};
+
+    let Some(module) = config
+        .pointer_mut("/modules/callosum")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(mut fixture) = module.remove("test_fixture") else {
+        return;
+    };
+    let key_path = fixture["device_key_path"]
+        .as_str()
+        .expect("fixture identity path");
+    let keypair = DeviceKeypair::load(Path::new(key_path)).expect("load fixture identity");
+    let mut vault = json!({"items":{"identity":{
+        "value":STANDARD.encode(keypair.secret_bytes().unwrap()),"version":1,"protected":true,
+    }}});
+    let credential = fixture
+        .pointer("/rendezvous/device_token_path")
+        .and_then(Value::as_str)
+        .and_then(|path| std::fs::read(path).ok())
+        .map(|bytes| {
+            serde_json::from_slice::<fed_module::rdv_control::RendezvousCredential>(&bytes)
+                .expect("valid fixture credential")
+        });
+    if let Some(credential) = &credential {
+        let account =
+            cortexkit_fed_client::enrollment::enrollment_account(&credential.device_token).unwrap();
+        let pin_digest =
+            cortexkit_fed_client::credential_pin_digest(&account, &credential.account_signing_key);
+        let record = json!({"device_token":credential.device_token,"pin_digest":pin_digest});
+        vault["items"]["device-token"] =
+            json!({"value":STANDARD.encode(record.to_string()),"version":1,"protected":false});
+    }
+    std::fs::create_dir_all(rig).unwrap();
+    let vault_path = rig.join("claustrum-secrets.json");
+    if !vault_path.exists() {
+        std::fs::write(vault_path, serde_json::to_vec(&vault).unwrap()).unwrap();
+    }
+
+    let mut settings =
+        json!({"network": {"announce_on_local_network":false,"router_port_mapping":false}});
+    if let Some(addr) = fixture["listen_addr"].as_str() {
+        settings["network"]["listen_address"] = json!(addr);
+    }
+    if let Some(rdv) = fixture["rendezvous"].as_object() {
+        settings["cloud"] =
+            json!({"service_url":rdv["control_url"],"relay_url":rdv["relay_base_url"]});
+        for (old, flag) in [
+            ("allow_insecure_relay", "CALLOSUM_ALLOW_INSECURE_RELAY"),
+            (
+                "allow_insecure_enrollment",
+                "CALLOSUM_ALLOW_INSECURE_ENROLLMENT",
+            ),
+        ] {
+            if rdv.get(old).and_then(Value::as_bool) == Some(true) {
+                module.entry("env").or_insert_with(|| json!({}))[flag] = json!("1");
+            }
+        }
+    }
+    let mut limits = serde_json::Map::new();
+    let mut verified = Vec::new();
+    if let Some(peers) = fixture["peers"].as_array_mut() {
+        for peer in peers {
+            let peer = peer.as_object_mut().expect("fixture peer");
+            if let Some(verified_bit) = peer.remove("verified") {
+                verified.push((
+                    PublicKey::from_hex(peer["public_key_hex"].as_str().unwrap()).unwrap(),
+                    verified_bit.as_bool().unwrap(),
+                ));
+            }
+            for knob in [
+                "max_in_flight",
+                "max_subscriptions",
+                "max_body_bytes",
+                "keepalive_interval_ms",
+                "default_deadline_ms",
+                "reconnect_grace_ms",
+                "ledger_dispatch_max_ms",
+                "ledger_retention_grace_ms",
+                "max_ledger_rows_per_peer",
+                "max_ledger_bytes_per_peer",
+            ] {
+                if let Some(value) = peer.remove(knob) {
+                    if let Some(old) = limits.insert(knob.to_owned(), value.clone()) {
+                        assert_eq!(old, value, "each device uses the same limit for {knob}");
+                    }
+                }
+            }
+        }
+    }
+    if !limits.is_empty() {
+        module.entry("env").or_insert_with(|| json!({}))["CALLOSUM_TEST_LIMITS"] =
+            json!(Value::Object(limits).to_string());
+    }
+    let settings_path = rig.join("config/cortexkit/callosum.jsonc");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    std::fs::write(settings_path, serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
+
+    let path = rig.join("data/cortexkit/callosum/store.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = FedStore::open(&cortexkit_store::StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    store
+        .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
+        .unwrap();
+    if let Some(credential) = credential {
+        let account =
+            cortexkit_fed_client::enrollment::enrollment_account(&credential.device_token).unwrap();
+        store
+            .set_enrollment_fields(&[
+                ("account_id", json!(account)),
+                ("account_signing_key", json!(credential.account_signing_key)),
+            ])
+            .unwrap();
+    }
+    store.migrate_profile_verified(&verified).unwrap();
+    let profile =
+        Profile::parse_with_roster_classes(&fixture.to_string(), keypair.public(), |key| {
+            store
+                .roster_entry(key)
+                .unwrap()
+                .and_then(|entry| entry.device_class)
+                .map(|class| class.exposure_class())
+                .unwrap_or_default()
+        })
+        .unwrap();
+    let seeded = DeviceConfiguration::from_profile(&profile);
+    store
+        .edit_device_configuration(|state| {
+            state.devices = seeded.devices;
+            state.groups = seeded.groups;
+            state.remote_pair_groups = seeded.remote_pair_groups;
+            Ok(())
+        })
+        .unwrap();
+}
+
 pub(crate) async fn start_daemon_with_computer_peer(
     subc_core: &Path,
     label: &str,
@@ -313,6 +468,7 @@ pub(crate) async fn start_daemon_in_with_env(
         assert_eq!(previous.rig, rig, "replacement must use the previous rig");
         stop_daemon_retaining(previous, setup_timeout).await;
     }
+    prepare_callosum_fixture(&mut subc_jsonc, &rig);
     let config_dir = rig.join("config/cortexkit");
     let runtime_dir = rig.join("runtime");
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -820,10 +976,8 @@ impl ScriptedOriginKeys {
         }
     }
 
-    /// Write the origin's profile, whose one peer is the scripted listener at
-    /// `address`, and return its path. `peer_settings` adds fields to that
-    /// peer's entry or replaces the defaults.
-    pub(crate) fn write_origin_profile(&self, address: &str, peer_settings: Value) -> PathBuf {
+    /// Fixture for the origin's one peer, the scripted listener at `address`.
+    pub(crate) fn origin_fixture(&self, address: &str, peer_settings: Value) -> Value {
         let root = self.dir.join("origin-root");
         std::fs::create_dir_all(&root).unwrap();
         let mut peer = json!({
@@ -840,30 +994,23 @@ impl ScriptedOriginKeys {
         {
             entry.insert(key.clone(), value.clone());
         }
-        let profile = self.dir.join("origin-profile.json");
-        std::fs::write(
-            &profile,
-            serde_json::to_vec_pretty(&rig_profile(json!({
+        rig_profile(json!({
                 "device_key_path": self.origin_key,
                 "listen_addr": "127.0.0.1:0",
                 "peers": [peer]
-            })))
-            .unwrap(),
-        )
-        .unwrap();
-        profile
+        }))
     }
 }
 
 /// The daemon config that runs callosum, with the fed namespace reserved,
-/// from the profile at `profile`.
-pub(crate) fn callosum_daemon_config(profile: &Path) -> Value {
+/// from the rig's settings and device fixture.
+pub(crate) fn callosum_daemon_config(fixture: &Value) -> Value {
     json!({
         "version": 1,
         "storage": { "backend": "sqlite" },
         "modules": { "callosum": {
             "program": ckdev_callosum(),
-            "env": { "FED_PROFILE": profile },
+            "test_fixture": fixture,
             "reserved": true,
             "reserved_prefixes": ["fed:"]
         }}
@@ -874,9 +1021,8 @@ pub(crate) fn callosum_daemon_config(profile: &Path) -> Value {
 pub(crate) struct OriginRig {
     pub(crate) daemon: DaemonRig,
     pub(crate) config: Value,
-    pub(crate) profile: PathBuf,
-    /// Holds the device keys and the profile. Declared after `daemon`, so a
-    /// dropped rig reaps its daemon before deleting the files it reads.
+    /// Holds the scripted device keys. Declared after `daemon`, so a dropped
+    /// rig reaps its daemon before deleting the fixtures.
     pub(crate) key_dir: TempDir,
     pub(crate) peer_pub: String,
 }
@@ -952,10 +1098,7 @@ pub(crate) async fn start_origin_rig(
     fed_init(&key);
     let root = key_dir.join("origin-root");
     std::fs::create_dir_all(&root).unwrap();
-    let profile = key_dir.join("origin-profile.json");
-    std::fs::write(
-        &profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let profile = rig_profile(json!({
             "device_key_path": key,
             "listen_addr": "127.0.0.1:0",
             "peers": [{
@@ -970,19 +1113,12 @@ pub(crate) async fn start_origin_rig(
                     "session": "scripted-peer"
                 }
             }]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
-    let written_profile: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-    assert_eq!(written_profile["mdns_advertise"], false);
-    assert_eq!(written_profile["wan_port_mapping"], false);
+    }));
     let config = callosum_daemon_config(&profile);
     let daemon = start_daemon(subc, "fed-scripted-origin", config.clone(), setup_timeout).await;
     OriginRig {
         daemon,
         config,
-        profile,
         key_dir,
         peer_pub: peer_pub.to_string(),
     }
@@ -1067,24 +1203,6 @@ pub(crate) fn read_origin_store(root: &Path) -> OriginStore {
     visit(root).expect("origin fed store after child exit")
 }
 
-pub(crate) async fn wait_for_origin_migration(profile: &Path, setup_timeout: Duration) {
-    let deadline = Instant::now() + setup_timeout;
-    loop {
-        if let Ok(bytes) = std::fs::read(profile) {
-            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                if value["peers"][0].get("verified").is_none() {
-                    return;
-                }
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "origin profile verification was not migrated"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 pub(crate) async fn recreate_origin_store(
     subc: &Path,
     origin: OriginRig,
@@ -1094,21 +1212,15 @@ pub(crate) async fn recreate_origin_store(
     let OriginRig {
         daemon,
         config,
-        profile,
         key_dir,
         peer_pub,
     } = origin;
     let rig = OriginRig::stop_retaining(daemon, setup_timeout, read_timeout).await;
     std::fs::remove_dir_all(rig.join("data")).expect("remove origin store, retain device key");
-    let mut profile_json: Value =
-        serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-    profile_json["peers"][0]["verified"] = json!(true);
-    std::fs::write(&profile, serde_json::to_vec_pretty(&profile_json).unwrap()).unwrap();
     let daemon = start_daemon_in(subc, rig, None, config.clone(), setup_timeout).await;
     OriginRig {
         daemon,
         config,
-        profile,
         key_dir,
         peer_pub,
     }

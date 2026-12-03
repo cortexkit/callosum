@@ -836,16 +836,6 @@ impl AsyncWrite for CountingStream {
     }
 }
 
-/// Replace the serving profile's `peers` array in place, at the same path, so
-/// the respawned daemon keeps its `device_key_path` and store.
-fn rewrite_peers(profile: &Path, peers: Vec<Value>) {
-    let mut document: Value =
-        serde_json::from_slice(&std::fs::read(profile).expect("read serving profile")).unwrap();
-    document["peers"] = Value::Array(peers);
-    std::fs::write(profile, serde_json::to_vec_pretty(&document).unwrap())
-        .expect("rewrite serving profile in place");
-}
-
 /// fed-wire §14 12, redial arm: "a redial from the removed key dies pre-msg2
 /// with no response bytes."
 ///
@@ -898,8 +888,8 @@ async fn serving_14_12_removed_key_redial() {
     drop(before);
 
     // Remove the peer key, keep the second key; kill, observe exit, respawn.
-    let profile: Value = serde_json::from_slice(&std::fs::read(&rig.profile).unwrap()).unwrap();
-    let kept: Vec<Value> = profile["peers"]
+    let fixture = rig.fixture_devices();
+    let kept: Vec<Value> = fixture["peers"]
         .as_array()
         .expect("profile peers")
         .iter()
@@ -907,7 +897,7 @@ async fn serving_14_12_removed_key_redial() {
         .cloned()
         .collect();
     assert_eq!(kept.len(), 1, "second peer entry in the profile");
-    rewrite_peers(&rig.profile, kept);
+    fixture["peers"] = Value::Array(kept);
     rig.respawn(SETUP_TIMEOUT, READ_TIMEOUT).await;
 
     // (a)

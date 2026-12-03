@@ -25,7 +25,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const STAMP_POLL_PAUSE: Duration = Duration::from_secs(3);
 struct Fixture {
     root: PathBuf,
-    profile: PathBuf,
     store: PathBuf,
     peer: PublicKey,
 }
@@ -37,31 +36,29 @@ impl Fixture {
         let key = DeviceKeypair::generate().unwrap();
         key.save(&root.join("key")).unwrap();
         let peer = DeviceKeypair::generate().unwrap().public();
-        let profile = root.join("profile.json");
-        std::fs::write(&profile, serde_json::to_vec(&json!({
-                    "device_key_path": root.join("key"),
-                    "listen_addr": "127.0.0.1:0",
-                    "mdns_advertise": false,
-                    "wan_port_mapping": false,
-            "peers": [{"name":"peer", "public_key_hex":peer.to_hex(), "bind_identity":{"project_root":root,"session":"s"}}]
-        })).unwrap()).unwrap();
         let store = root.join("store.db");
-        FedStore::open(&descriptor(&store))
-            .unwrap()
+        let opened = FedStore::open(&descriptor(&store)).unwrap();
+        opened
             .record_public_key(key.public(), key.cloud_signing_public_hex())
             .unwrap();
-        Self {
-            root,
-            profile,
-            store,
-            peer,
-        }
+        opened
+            .edit_device_configuration(|state| {
+                state.devices.push(fed_module::store::PairedDevice {
+                    public_key: peer,
+                    name: "peer".into(),
+                    address: None,
+                    bind_session: "s".into(),
+                    permission_group: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+        Self { root, store, peer }
     }
     fn command(&self) -> Command {
         let mut command = Command::new(crate::common::ckdev_callosum());
         command
             .env("XDG_DATA_HOME", &self.root)
-            .env("FED_PROFILE", &self.profile)
             .env("FED_STORE_PATH", &self.store)
             .stdin(Stdio::null());
         command
@@ -69,7 +66,6 @@ impl Fixture {
     fn pair_args(&self) -> Vec<String> {
         vec![
             "pair".into(),
-            self.profile.display().to_string(),
             "--peer".into(),
             "peer".into(),
             "--window".into(),
@@ -169,7 +165,6 @@ fn v1_app_confirmation_records_the_declared_class() {
     let out = f
         .command()
         .arg("pair")
-        .arg(&f.profile)
         .args(["--peer", "peer", "--class", "app", "--confirm-code", code])
         .output()
         .unwrap();

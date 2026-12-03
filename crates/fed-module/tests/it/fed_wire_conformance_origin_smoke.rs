@@ -41,11 +41,11 @@ async fn origin_smoke_listening_role() {
     // Binding before the daemon starts proves that its single address-bearing
     // peer entry, rather than an inbound connection, initiates this session.
     let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, hello).await;
-    let profile = keys.write_origin_profile(
+    let profile = keys.origin_fixture(
         &peer.address().to_string(),
         json!({"keepalive_interval_ms": T.as_millis() as u64}),
     );
-    let profile_body: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+    let profile_body = &profile;
     assert_eq!(profile_body["peers"].as_array().unwrap().len(), 1);
     assert!(profile_body["peers"][0]["address"].is_string());
     assert!(
@@ -162,20 +162,14 @@ async fn origin_call_and_watch_on_listener_accepted_session() {
 
     let subc = crate::common::ckdev_subc();
     let keys = ScriptedOriginKeys::new("fed-origin-accepted-keys");
-    let profile = keys.dir.join("origin-profile.json");
     // There is no address for the pinned peer: only the scripted peer can
     // initiate this connection, and both origin operations must use its socket.
-    std::fs::write(
-        &profile,
-        serde_json::to_vec(&crate::common::rig_profile(json!({
+    let profile = crate::common::rig_profile(json!({
             "device_key_path": keys.origin_key,
             "listen_addr": "127.0.0.1:0",
             "peers": [{"name":"scripted", "public_key_hex":keys.peer_pub,
                        "bind_identity":{"session":"scripted-peer"}}]
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
     let daemon = crate::common::start_daemon_with_computer_peer(
         &subc,
         "fed-origin-accepted",

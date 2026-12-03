@@ -1832,21 +1832,20 @@ fn trust_retirement_survives_restore() {
 
     let local_key = temp.path.join("local.key");
     let other_key = temp.path.join("other.key");
-    let profile_path = temp.path.join("profile.json");
     keygen(&local_key);
     let (other_pub, _) = keygen(&other_key);
+    seed_cli_identity(&source_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "other",
         "--pubkey",
         &other_pub,
+        "--store",
+        source_path.to_str().unwrap(),
     ]);
 
-    let retired_output = run_with_store_and_profile(
+    let retired_output = run_with_store(
         &[
             "roster",
             "retire",
@@ -1856,7 +1855,6 @@ fn trust_retirement_survives_restore() {
             "7",
         ],
         &source_path,
-        &profile_path,
     );
     assert!(
         retired_output.status.success(),
@@ -1949,21 +1947,20 @@ fn trust_re_pair_clears_retirement() {
 
     let local_key = temp.path.join("local.key");
     let other_key = temp.path.join("other.key");
-    let retire_profile_path = temp.path.join("retire-profile.json");
     keygen(&local_key);
     let (other_pub, _) = keygen(&other_key);
+    seed_cli_identity(&source_path, &local_key);
     run_ok(&[
         "add-peer",
-        retire_profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "other",
         "--pubkey",
         &other_pub,
+        "--store",
+        source_path.to_str().unwrap(),
     ]);
 
-    let retired_output = run_with_store_and_profile(
+    let retired_output = run_with_store(
         &[
             "roster",
             "retire",
@@ -1973,7 +1970,6 @@ fn trust_re_pair_clears_retirement() {
             "7",
         ],
         &source_path,
-        &retire_profile_path,
     );
     assert!(retired_output.status.success());
     let journal_src = source_directory.join("roster-retirements.jsonl");
@@ -1985,21 +1981,18 @@ fn trust_re_pair_clears_retirement() {
         .collect();
     assert_eq!(lines_after_retire.len(), 1);
 
-    let pair_profile_path = temp.path.join("pair-profile.json");
     run_ok(&[
         "add-peer",
-        pair_profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &fixture.compromise_peer,
+        "--store",
+        source_path.to_str().unwrap(),
     ]);
 
     let opened = stdout(&[
         "pair",
-        pair_profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2012,7 +2005,6 @@ fn trust_re_pair_clears_retirement() {
     let code = opened.lines().next().unwrap().to_string();
     let confirmed = run(&[
         "pair",
-        pair_profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2145,26 +2137,29 @@ fn trust_import_refuses_malformed_roster_retirement_journal_line_by_number() {
 }
 
 #[test]
-fn registry_pair_command_resolves_default_paths_and_confirmation() {
+fn registry_pair_command_resolves_default_store_and_confirms_into_it() {
     let temp = TempDir::new("registry-pair-command");
-    let profile_path = temp.path.join(".config/cortexkit/fed-profile.json");
-    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
     let local_key = temp.path.join("local.key");
     let (local_hex, _) = keygen(&local_key);
     let (phone_hex, phone_fingerprint) = keygen(&temp.path.join("phone.key"));
-    write_document(
-        &profile_path,
-        &serde_json::json!({
-            "device_key_path": local_key, "listen_addr": "127.0.0.1:0", "peers": [],
-            "mdns_advertise": false,
-            "expose_profiles": {"reader": {"expose": []}}
-        }),
-    );
     let store_path = temp.path.join("data/cortexkit/callosum/store.db");
     std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
     let phone = PublicKey::from_hex(&phone_hex).unwrap();
     {
         let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+        let own = DeviceKeypair::load(&local_key).unwrap();
+        store
+            .record_public_key(own.public(), own.cloud_signing_public_hex())
+            .unwrap();
+        store
+            .edit_device_configuration(|state| {
+                state.groups.insert(
+                    "reader".into(),
+                    fed_module::store::PermissionGroup::default(),
+                );
+                Ok(())
+            })
+            .unwrap();
         store
             .rdv_apply_authoritative_registry_row_with_name(
                 (phone, &[], Some(1), Some("phone-enrollment"), false),
@@ -2174,13 +2169,11 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
             )
             .unwrap();
     }
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let command = || {
         let mut command = cli_command();
         command
             .env("HOME", &temp.path)
             .env("XDG_DATA_HOME", temp.path.join("data"))
-            .env_remove("FED_PROFILE")
             .env_remove("FED_STORE_PATH");
         command
     };
@@ -2230,7 +2223,12 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
         "That code doesn't match. Nothing was paired.\n"
     );
     assert!(mismatch.stderr.is_empty());
-    assert!(load_profile(&profile_path).peers.is_empty());
+    assert!(
+        fed_module::store::device_configuration_cli_read(&store_path)
+            .unwrap()
+            .devices
+            .is_empty()
+    );
     assert!(!pairing_window_open(&store_path, &phone_hex));
     let opened = command()
         .args([
@@ -2245,10 +2243,7 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
         .output()
         .unwrap();
     assert!(opened.status.success());
-    let explicit_profile = temp.path.join("override-profile.json");
-    std::fs::rename(&profile_path, &explicit_profile).unwrap();
     let confirmed = command()
-        .env("FED_PROFILE", &explicit_profile)
         .env("FED_STORE_PATH", &store_path)
         .env("XDG_DATA_HOME", temp.path.join("absent-data-home"))
         .args([
@@ -2269,7 +2264,12 @@ fn registry_pair_command_resolves_default_paths_and_confirmation() {
         String::from_utf8_lossy(&confirmed.stdout),
         "Paired My phone.\n"
     );
-    assert_eq!(load_profile(&explicit_profile).peers[0].public_key, phone);
+    let paired = fed_module::store::device_configuration_cli_read(&store_path).unwrap();
+    assert_eq!(paired.devices[0].public_key, phone);
+    assert_eq!(
+        paired.devices[0].permission_group.as_deref(),
+        Some("reader")
+    );
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     assert_eq!(
         store.roster_entry(phone).unwrap().unwrap().provenance,
@@ -2282,13 +2282,13 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     let temp = TempDir::new("pair");
     let a_key = temp.path.join("a.key");
     let b_key = temp.path.join("b.key");
-    let a_profile = temp.path.join("a-profile.json");
-    let b_profile = temp.path.join("b-profile.json");
     let a_store = temp.path.join("a-store.db");
     let b_store = temp.path.join("b-store.db");
 
     let (a_pub, a_fp) = keygen(&a_key);
     let (b_pub, _b_fp) = keygen(&b_key);
+    seed_cli_identity(&a_store, &a_key);
+    seed_cli_identity(&b_store, &b_key);
 
     let refused = run(&["fingerprint", a_key.to_str().unwrap()]);
     assert!(!refused.status.success());
@@ -2296,58 +2296,60 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
 
     run_ok(&[
         "add-peer",
-        a_profile.to_str().unwrap(),
-        "--device-key",
-        a_key.to_str().unwrap(),
         "--name",
         "box-b",
         "--pubkey",
         &b_pub,
+        "--store",
+        a_store.to_str().unwrap(),
     ]);
     run_ok(&[
         "add-peer",
-        b_profile.to_str().unwrap(),
-        "--device-key",
-        b_key.to_str().unwrap(),
         "--name",
         "box-a",
         "--pubkey",
         &a_pub,
         "--address",
         "127.0.0.1:7841",
+        "--store",
+        b_store.to_str().unwrap(),
     ]);
 
-    assert_eq!(fingerprint(&a_profile), a_fp);
-    for path in [&a_profile, &b_profile] {
-        let mut document: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        document["expose_profiles"] = serde_json::json!({"shared": {"expose": []}});
-        document["peers"][0]["expose_profile"] = serde_json::json!("shared");
-        std::fs::write(path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    assert_eq!(
+        stdout(&["fingerprint", "--store", a_store.to_str().unwrap()]).trim(),
+        a_fp
+    );
+    for path in [&a_store, &b_store] {
+        fed_module::store::device_configuration_cli_write(path, |state| {
+            state.groups.insert(
+                "shared".into(),
+                fed_module::store::PermissionGroup::default(),
+            );
+            state.devices[0].permission_group = Some("shared".into());
+            Ok(())
+        })
+        .unwrap();
     }
 
     let code_a = stdout(&[
         "verify-code",
-        a_profile.to_str().unwrap(),
         "--peer",
         "box-b",
+        "--store",
+        a_store.to_str().unwrap(),
     ]);
     let code_b = stdout(&[
         "verify-code",
-        b_profile.to_str().unwrap(),
         "--peer",
         "box-a",
+        "--store",
+        b_store.to_str().unwrap(),
     ]);
     assert_eq!(code_a, code_b);
-    initialize_store(&a_store);
-    record_fixture_identity_in_store(&a_profile, &a_store);
-    initialize_store(&b_store);
-    record_fixture_identity_in_store(&b_profile, &b_store);
 
     run_ok(&[
         "expose",
         "add",
-        a_profile.to_str().unwrap(),
         "--profile",
         "shared",
         "--module",
@@ -2357,7 +2359,7 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         "--store",
         a_store.to_str().unwrap(),
     ]);
-    let unverified = load_profile(&a_profile);
+    let unverified = load_stored_policy(&a_store);
     assert!(!unverified.peers[0].exposes_tool(
         "stub",
         "stub_echo",
@@ -2368,7 +2370,6 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
 
     run_ok(&[
         "pair",
-        a_profile.to_str().unwrap(),
         "--peer",
         "box-b",
         "--class",
@@ -2380,7 +2381,6 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     ]);
     run_ok(&[
         "pair",
-        b_profile.to_str().unwrap(),
         "--peer",
         "box-a",
         "--class",
@@ -2392,7 +2392,6 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     ]);
     run_ok(&[
         "pair",
-        a_profile.to_str().unwrap(),
         "--peer",
         "box-b",
         "--class",
@@ -2406,7 +2405,6 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     ]);
     run_ok(&[
         "pair",
-        b_profile.to_str().unwrap(),
         "--peer",
         "box-a",
         "--class",
@@ -2422,7 +2420,6 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
     run_ok(&[
         "expose",
         "add",
-        b_profile.to_str().unwrap(),
         "--profile",
         "shared",
         "--module",
@@ -2433,11 +2430,11 @@ fn fed_cli_pairs_and_gates_exposure_end_to_end() {
         b_store.to_str().unwrap(),
     ]);
 
-    let a_profile = load_profile(&a_profile);
+    let a_profile = load_stored_policy(&a_store);
     let a_peer = &a_profile.peers[0];
     assert!(a_peer.exposes_tool("stub", "stub_echo", true, &a_peer.expose, None));
 
-    let b_profile = load_profile(&b_profile);
+    let b_profile = load_stored_policy(&b_store);
     let b_peer = &b_profile.peers[0];
     assert!(b_peer.exposes_tool("stub", "stub_echo", true, &b_peer.expose, None));
 }
@@ -2447,23 +2444,20 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
     let temp = TempDir::new("pair-window");
     let local_key = temp.path.join("local.key");
     let peer_key = temp.path.join("peer.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_pub, _) = keygen(&peer_key);
+    seed_cli_identity(&store_path, &local_key);
 
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer_pub,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     assert!(store.roster_entry(peer).unwrap().is_none());
@@ -2471,7 +2465,6 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
 
     let initial = stdout(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2486,7 +2479,6 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
 
     let mismatch = run(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2503,7 +2495,6 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
 
     run_ok(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2517,7 +2508,6 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
 
     let confirmed = stdout(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2538,28 +2528,24 @@ fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
     assert!(first_pairing.reenrollment_enrollment_id.is_none());
 }
 
-fn open_pairing_fixture(tag: &str) -> (TempDir, PathBuf, PathBuf, String, String) {
+fn open_pairing_fixture(tag: &str) -> (TempDir, PathBuf, String, String) {
     let temp = TempDir::new(tag);
     let key = temp.path.join("local.key");
     keygen(&key);
     let (peer, _) = keygen(&temp.path.join("peer.key"));
-    let profile = temp.path.join("profile.json");
     let store = temp.path.join("store.db");
+    seed_cli_identity(&store, &key);
     run_ok(&[
         "add-peer",
-        profile.to_str().unwrap(),
-        "--device-key",
-        key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer,
+        "--store",
+        store.to_str().unwrap(),
     ]);
-    initialize_store(&store);
-    record_fixture_identity_in_store(&profile, &store);
     let opened = stdout(&[
         "pair",
-        profile.to_str().unwrap(),
         "--peer",
         "peer",
         "--window",
@@ -2570,15 +2556,14 @@ fn open_pairing_fixture(tag: &str) -> (TempDir, PathBuf, PathBuf, String, String
         store.to_str().unwrap(),
     ]);
     let code = opened.lines().next().unwrap().to_owned();
-    (temp, profile, store, peer, code)
+    (temp, store, peer, code)
 }
 
 #[test]
 fn pair_confirmation_does_not_require_window() {
-    let (_temp, profile, store, peer, code) = open_pairing_fixture("confirm-without-window");
+    let (_temp, store, peer, code) = open_pairing_fixture("confirm-without-window");
     let output = run(&[
         "pair",
-        profile.to_str().unwrap(),
         "--peer",
         "peer",
         "--confirm-code",
@@ -2605,10 +2590,9 @@ fn pair_confirmation_does_not_require_window() {
 
 #[test]
 fn pair_mismatch_reports_window_closed_and_reopen_required() {
-    let (_temp, profile, store, peer, _) = open_pairing_fixture("mismatch-message");
+    let (_temp, store, peer, _) = open_pairing_fixture("mismatch-message");
     let output = run(&[
         "pair",
-        profile.to_str().unwrap(),
         "--peer",
         "peer",
         "--window",
@@ -2631,12 +2615,11 @@ fn pair_mismatch_reports_window_closed_and_reopen_required() {
 
 #[test]
 fn verify_code_confirm_accepts_explicit_store() {
-    let (temp, profile, store, peer, _) = open_pairing_fixture("verify-explicit-store");
+    let (temp, store, peer, _) = open_pairing_fixture("verify-explicit-store");
     let output = cli_command()
         .env_remove("FED_STORE_PATH")
         .args([
             "verify-code",
-            profile.to_str().unwrap(),
             "--peer",
             "peer",
             "--confirm",
@@ -2665,7 +2648,6 @@ fn verify_code_confirm_accepts_explicit_store() {
             .env_remove("FED_STORE_PATH")
             .args([
                 "verify-code",
-                profile.to_str().unwrap(),
                 "--peer",
                 "peer",
                 "--confirm",
@@ -2682,20 +2664,24 @@ fn verify_code_confirm_accepts_explicit_store() {
             existed,
             "confirmation must not create a store"
         );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("start the daemon once"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("start callosum once"));
     }
 }
 
 #[test]
 fn set_profile_repair_hint_names_pairing_window_code() {
-    let (_temp, profile, store, _, _) = open_pairing_fixture("pairing-hint");
-    let mut doc: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-    doc["expose_profiles"] = serde_json::json!({"shared": {"expose": []}});
-    std::fs::write(&profile, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let (_temp, store, _, _) = open_pairing_fixture("pairing-hint");
+    fed_module::store::device_configuration_cli_write(&store, |state| {
+        state.groups.insert(
+            "shared".into(),
+            fed_module::store::PermissionGroup::default(),
+        );
+        Ok(())
+    })
+    .unwrap();
     let output = run(&[
         "peer",
         "set-profile",
-        profile.to_str().unwrap(),
         "--peer",
         "peer",
         "--profile",
@@ -2712,35 +2698,21 @@ fn set_profile_repair_hint_names_pairing_window_code() {
 }
 
 #[test]
-fn relative_device_key_profile_survives_different_daemon_cwd() {
+fn public_device_identity_remains_available_from_another_cwd() {
     let temp = TempDir::new("relative-key");
     let key = temp.path.join("device.key");
     let (public, _) = keygen(&key);
     let (peer, _) = keygen(&temp.path.join("peer.key"));
-    let profile = temp.path.join("profile.json");
-    let public_store = fixture_public_store(&profile, Some(&key)).unwrap();
+    let public_store = temp.path.join("store.db");
+    seed_cli_identity(&public_store, &key);
     let output = cli_command()
         .env("FED_STORE_PATH", &public_store)
         .current_dir(&temp.path)
-        .args([
-            "add-peer",
-            profile.to_str().unwrap(),
-            "--device-key",
-            "device.key",
-            "--name",
-            "peer",
-            "--pubkey",
-            &peer,
-        ])
+        .args(["add-peer", "--name", "peer", "--pubkey", &peer])
         .output()
         .unwrap();
     assert!(output.status.success());
-    let doc: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-    let stored_path = doc["device_key_path"].as_str().unwrap();
-    assert!(
-        Path::new(stored_path).is_absolute(),
-        "stored device key must be independent of daemon CWD"
-    );
+    std::fs::remove_file(key).unwrap();
     let other = temp.path.join("other");
     std::fs::create_dir(&other).unwrap();
     let loaded = cli_command()
@@ -2750,11 +2722,8 @@ fn relative_device_key_profile_survives_different_daemon_cwd() {
         .unwrap();
     assert!(loaded.status.success());
     assert_eq!(
-        DeviceKeypair::load(Path::new(stored_path))
-            .unwrap()
-            .public()
-            .to_hex(),
-        public
+        String::from_utf8_lossy(&loaded.stdout).trim(),
+        PublicKey::from_hex(&public).unwrap().fingerprint(),
     );
 }
 
@@ -2762,26 +2731,22 @@ fn relative_device_key_profile_survives_different_daemon_cwd() {
 fn fed_cli_expired_pairing_ceremony_cannot_grant_trust() {
     let temp = TempDir::new("expired-pairing-ceremony");
     let local_key = temp.path.join("local.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    seed_cli_identity(&store_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer_pub,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
 
     let opened = stdout(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2796,7 +2761,6 @@ fn fed_cli_expired_pairing_ceremony_cannot_grant_trust() {
 
     let expired = run(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2821,22 +2785,19 @@ fn fed_cli_expired_pairing_ceremony_cannot_grant_trust() {
 fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
     let temp = TempDir::new("modern-first-contact");
     let local_key = temp.path.join("local.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    seed_cli_identity(&store_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer_pub,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     store
@@ -2854,7 +2815,6 @@ fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
 
     let opened = stdout(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2867,7 +2827,6 @@ fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
     let code = opened.lines().next().unwrap();
     let confirmed = run(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2899,22 +2858,19 @@ fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
 fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
     let temp = TempDir::new("first-contact-moved-lineage");
     let local_key = temp.path.join("local.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    seed_cli_identity(&store_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer_pub,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     store
@@ -2924,7 +2880,6 @@ fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
 
     let opened = stdout(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2943,7 +2898,6 @@ fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
 
     let stale = run(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -2965,33 +2919,30 @@ fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
 fn fed_cli_stale_null_ceremony_cannot_verify_a_reenrollment() {
     let temp = TempDir::new("stale-null-ceremony");
     let local_key = temp.path.join("local.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    seed_cli_identity(&store_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer_pub,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let code = stdout(&[
         "verify-code",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
 
     run_ok(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -3023,7 +2974,6 @@ fn fed_cli_stale_null_ceremony_cannot_verify_a_reenrollment() {
 
     let stale = run(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -3051,27 +3001,23 @@ fn fed_cli_stale_null_ceremony_cannot_verify_a_reenrollment() {
 fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
     let temp = TempDir::new("verify-code-ceremony");
     let local_key = temp.path.join("local.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    seed_cli_identity(&store_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer_pub,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
 
     let missing = run_with_store(
         &[
             "verify-code",
-            profile_path.to_str().unwrap(),
             "--peer",
             "peer",
             "--confirm",
@@ -3085,7 +3031,6 @@ fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
 
     run_ok(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -3098,7 +3043,6 @@ fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
     let confirmed = run_with_store(
         &[
             "verify-code",
-            profile_path.to_str().unwrap(),
             "--peer",
             "peer",
             "--confirm",
@@ -3385,38 +3329,20 @@ fn failed_reenrollment_preserves_active_push_seal_key() {
 
 #[cfg(unix)]
 #[test]
-fn cli_profile_edit_preserves_private_mode() {
+fn cli_device_edit_preserves_private_store_mode() {
     use std::os::unix::fs::PermissionsExt;
     let temp = TempDir::new("private-profile");
     let key = temp.path.join("device.key");
     let (_, _) = keygen(&key);
-    let (peer, _) = keygen(&temp.path.join("peer.key"));
-    let profile = temp.path.join("profile.json");
-    run_ok(&[
-        "add-peer",
-        profile.to_str().unwrap(),
-        "--device-key",
-        key.to_str().unwrap(),
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer,
-    ]);
-    let mut doc: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
-    doc["expose_profiles"] = serde_json::json!({"private": {"expose": []}});
-    std::fs::write(&profile, serde_json::to_vec(&doc).unwrap()).unwrap();
-    std::fs::set_permissions(&profile, std::fs::Permissions::from_mode(0o600)).unwrap();
     let store = temp.path.join("store.db");
-    initialize_store(&store);
-    record_fixture_identity_in_store(&profile, &store);
+    seed_cli_identity(&store, &key);
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
     let output = Command::new("/bin/sh")
         .args(["-c", "umask 022; exec \"$@\"", "sh"])
         .arg(fed_cli())
         .args([
             "expose",
             "add",
-            profile.to_str().unwrap(),
             "--profile",
             "private",
             "--module",
@@ -3434,9 +3360,9 @@ fn cli_profile_edit_preserves_private_mode() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
         0o600,
-        "profile edit must preserve private mode"
+        "device edit must preserve the store's private mode"
     );
 }
 
@@ -3466,47 +3392,49 @@ fn fed_cli_verify_code_detects_swapped_keys() {
     let a_key = temp.path.join("a.key");
     let b_key = temp.path.join("b.key");
     let c_key = temp.path.join("c.key");
-    let a_profile = temp.path.join("a-profile.json");
-    let b_profile = temp.path.join("b-profile.json");
+    let a_store = temp.path.join("a-store.db");
+    let b_store = temp.path.join("b-store.db");
 
     let (a_pub, _) = keygen(&a_key);
     let (b_pub, _) = keygen(&b_key);
     let (c_pub, _) = keygen(&c_key);
+    seed_cli_identity(&a_store, &a_key);
+    seed_cli_identity(&b_store, &b_key);
 
     run_ok(&[
         "add-peer",
-        a_profile.to_str().unwrap(),
-        "--device-key",
-        a_key.to_str().unwrap(),
         "--name",
         "box-b",
         "--pubkey",
         &c_pub,
+        "--store",
+        a_store.to_str().unwrap(),
     ]);
     run_ok(&[
         "add-peer",
-        b_profile.to_str().unwrap(),
-        "--device-key",
-        b_key.to_str().unwrap(),
         "--name",
         "box-a",
         "--pubkey",
         &a_pub,
         "--address",
         "127.0.0.1:7841",
+        "--store",
+        b_store.to_str().unwrap(),
     ]);
 
     let code_a = stdout(&[
         "verify-code",
-        a_profile.to_str().unwrap(),
         "--peer",
         "box-b",
+        "--store",
+        a_store.to_str().unwrap(),
     ]);
     let code_b = stdout(&[
         "verify-code",
-        b_profile.to_str().unwrap(),
         "--peer",
         "box-a",
+        "--store",
+        b_store.to_str().unwrap(),
     ]);
     assert_ne!(code_a, code_b);
     assert_ne!(a_pub, b_pub);
@@ -3516,23 +3444,20 @@ fn fed_cli_verify_code_detects_swapped_keys() {
 fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     let temp = TempDir::new("roster");
     let local_key = temp.path.join("local.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (configured_peer_hex, _) = keygen(&temp.path.join("configured-peer.key"));
     let (retired_peer_hex, _) = keygen(&temp.path.join("retired-peer.key"));
+    seed_cli_identity(&store_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "configured",
         "--pubkey",
         &configured_peer_hex,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let configured_peer = PublicKey::from_hex(&configured_peer_hex).unwrap();
     let retired_peer = PublicKey::from_hex(&retired_peer_hex).unwrap();
@@ -3544,7 +3469,7 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
         .unwrap();
     drop(store);
 
-    let list = run_with_store_and_profile(&["roster", "list"], &store_path, &profile_path);
+    let list = run_with_store(&["roster", "list"], &store_path);
     assert!(list.status.success());
     let list_stdout = String::from_utf8_lossy(&list.stdout);
     assert!(list_stdout.contains(&format!(
@@ -3557,7 +3482,7 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     )));
 
     let configured_version = configured.roster_version.to_string();
-    let still_configured = run_with_store_and_profile(
+    let still_configured = run_with_store(
         &[
             "roster",
             "retire",
@@ -3567,13 +3492,12 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
             &configured_version,
         ],
         &store_path,
-        &profile_path,
     );
     assert_eq!(still_configured.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&still_configured.stderr).contains("still configured"));
 
     let retired_version = retired.roster_version.to_string();
-    let retired_result = run_with_store_and_profile(
+    let retired_result = run_with_store(
         &[
             "roster",
             "retire",
@@ -3583,53 +3507,46 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
             &retired_version,
         ],
         &store_path,
-        &profile_path,
     );
     assert!(retired_result.status.success());
     assert!(String::from_utf8_lossy(&retired_result.stdout)
         .contains(&format!("retired {retired_peer_hex}")));
 
-    let after = run_with_store_and_profile(&["roster", "list"], &store_path, &profile_path);
+    let after = run_with_store(&["roster", "list"], &store_path);
     assert!(after.status.success());
     let after_stdout = String::from_utf8_lossy(&after.stdout);
     assert!(!after_stdout.contains(&retired_peer_hex));
     assert!(after_stdout.contains(&configured_peer_hex));
 
-    // Without FED_PROFILE and without a default profile file, the profile_peer
-    // column is unavailable rather than an error. Isolate HOME so a developer
-    // machine's real default profile cannot leak into this assertion.
+    // A legacy profile location no longer influences the paired-device column.
     let unavailable = cli_command()
         .env("FED_STORE_PATH", &store_path)
-        .env_remove("FED_PROFILE")
+        .env("FED_PROFILE", temp.path.join("not-used.json"))
         .env("HOME", temp.path.join("empty-home"))
         .args(["roster", "list"])
         .output()
         .unwrap();
     assert!(unavailable.status.success());
-    assert!(String::from_utf8_lossy(&unavailable.stdout)
-        .contains("profile_peer=unavailable (FED_PROFILE is not set)"));
+    assert!(String::from_utf8_lossy(&unavailable.stdout).contains("profile_peer=yes"));
 }
 
 #[test]
 fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
     let temp = TempDir::new("reenrollment-pair");
     let local_key = temp.path.join("local.key");
-    let profile_path = temp.path.join("profile.json");
     let store_path = temp.path.join("store.db");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
+    seed_cli_identity(&store_path, &local_key);
     run_ok(&[
         "add-peer",
-        profile_path.to_str().unwrap(),
-        "--device-key",
-        local_key.to_str().unwrap(),
         "--name",
         "peer",
         "--pubkey",
         &peer_pub,
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let peer = PublicKey::from_hex(&peer_pub).unwrap();
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
@@ -3654,13 +3571,13 @@ fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
         .contains("previously removed device re-enrolling — re-pair required"));
     let code = stdout(&[
         "verify-code",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
+        "--store",
+        store_path.to_str().unwrap(),
     ]);
     run_ok(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -3672,7 +3589,6 @@ fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
     ]);
     run_ok(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -3700,7 +3616,6 @@ fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
 
     run_ok(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -3720,7 +3635,6 @@ fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
     drop(store);
     let stale = run(&[
         "pair",
-        profile_path.to_str().unwrap(),
         "--peer",
         "peer",
         "--class",
@@ -3749,24 +3663,6 @@ fn keygen(path: &Path) -> (String, String) {
     (key.public().to_hex(), key.public().fingerprint())
 }
 
-fn fingerprint(path: &Path) -> String {
-    let store = fixture_public_store(path, None).unwrap();
-    stdout(&["fingerprint", "--store", store.to_str().unwrap()])
-}
-
-fn load_profile(path: &Path) -> Profile {
-    let raw = std::fs::read_to_string(path).unwrap();
-    let own_public_key = DeviceKeypair::load(path.with_extension("key").as_path())
-        .ok()
-        .map(|kp| kp.public())
-        .unwrap_or_else(|| {
-            let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
-            let key_path = PathBuf::from(doc["device_key_path"].as_str().unwrap());
-            DeviceKeypair::load(&key_path).unwrap().public()
-        });
-    Profile::parse(&raw, own_public_key).unwrap()
-}
-
 // The store records its first writer's descriptor and refuses any other, so the
 // CLI tests open every store as the daemon does.
 fn store_descriptor(path: &Path) -> StorageDescriptor {
@@ -3775,6 +3671,37 @@ fn store_descriptor(path: &Path) -> StorageDescriptor {
 
 fn initialize_store(path: &Path) {
     drop(FedStore::open(&store_descriptor(path)).unwrap());
+}
+
+fn seed_cli_identity(store: &Path, key: &Path) {
+    let key = DeviceKeypair::load(key).unwrap();
+    FedStore::open(&store_descriptor(store))
+        .unwrap()
+        .record_public_key(key.public(), key.cloud_signing_public_hex())
+        .unwrap();
+}
+
+fn seed_stored_peer(store: &Path, own_path: &Path, name: &str, peer_hex: &str) {
+    seed_cli_identity(store, own_path);
+    fed_module::store::device_configuration_cli_write(store, |state| {
+        state.devices.push(fed_module::store::PairedDevice {
+            name: name.into(),
+            public_key: PublicKey::from_hex(peer_hex).unwrap(),
+            address: None,
+            bind_session: "s".into(),
+            permission_group: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn load_stored_policy(store: &Path) -> Profile {
+    let own = fed_module::store::identity_cli_public_key(store).unwrap();
+    fed_module::store::device_configuration_cli_read(store)
+        .unwrap()
+        .policy(own, |_| Default::default())
+        .unwrap()
 }
 
 fn pairing_window_open(path: &Path, peer_pubkey_hex: &str) -> bool {
@@ -3884,123 +3811,13 @@ fn run_ok(args: &[&str]) -> std::process::Output {
 
 // A fixture simulates daemon startup by recording only public identity halves
 // before launching the CLI. The child never needs the fixture's private file.
-fn fixture_public_store(profile: &Path, configured_key: Option<&Path>) -> Option<PathBuf> {
-    let path = profile.with_extension("public-state").join("store.db");
-    if path.exists() {
-        return Some(path);
-    }
-    let key = configured_key.map(Path::to_path_buf).or_else(|| {
-        let document: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(profile).ok()?).ok()?;
-        document["device_key_path"].as_str().map(PathBuf::from)
-    })?;
-    let identity = DeviceKeypair::load(&key).expect("fixture identity before daemon startup");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let store = FedStore::open(&store_descriptor(&path)).unwrap();
-    store
-        .record_public_key(identity.public(), identity.cloud_signing_public_hex())
-        .unwrap();
-    Some(path)
-}
-
-fn record_fixture_identity_in_store(profile: &Path, selected: &Path) {
-    let Some(public_store) = fixture_public_store(profile, None) else {
-        return;
-    };
-    if selected == public_store || !selected.exists() {
-        return;
-    }
-    let connection =
-        rusqlite::Connection::open_with_flags(selected, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let schema: Result<u32, _> = connection.query_row(
-        "SELECT MAX(version) FROM cortexkit_schema_version WHERE namespace = 'fed'",
-        [],
-        |row| row.get(0),
-    );
-    let identity: Result<Option<String>, _> = connection.query_row(
-        "SELECT public_key_hex FROM fed_identity WHERE id = 0",
-        [],
-        |row| row.get(0),
-    );
-    if schema.ok() != Some(fed_module::store::STORE_SCHEMA_VERSION as u32)
-        || !matches!(identity, Ok(None))
-    {
-        return;
-    }
-    drop(connection);
-    let public = fed_module::store::identity_cli_public_key(&public_store).unwrap();
-    let signing = fed_module::store::identity_cli_signing_key(&public_store).ok();
-    FedStore::open(&store_descriptor(selected))
-        .unwrap()
-        .record_public_key(public, signing)
-        .unwrap();
-}
-
-fn profile_argument<'a>(args: &'a [&str]) -> Option<&'a Path> {
-    let path = match *args.first()? {
-        "add-peer" | "verify-code" => args.get(1),
-        "pair" if !args.get(1)?.starts_with('-') => args.get(1),
-        "expose" if matches!(args.get(1).copied(), Some("show" | "add" | "remove")) => args.get(2),
-        "expose" => args.get(1),
-        "peer" => args.get(2),
-        _ => None,
-    }?;
-    Some(Path::new(path))
-}
-
-fn public_cli_command(
-    args: &[&str],
-    explicit_store: Option<&Path>,
-    explicit_profile: Option<&Path>,
-) -> Command {
-    let mut command = cli_command();
-    let Some(profile) = explicit_profile.or_else(|| profile_argument(args)) else {
-        return command;
-    };
-    let key = args
-        .windows(2)
-        .find(|words| words[0] == "--device-key")
-        .map(|words| Path::new(words[1]));
-    let Some(public_store) = fixture_public_store(profile, key) else {
-        return command;
-    };
-    let store = explicit_store
-        .or_else(|| {
-            args.windows(2)
-                .filter(|words| words[0] == "--store")
-                .map(|words| Path::new(words[1]))
-                .next_back()
-        })
-        .unwrap_or(&public_store);
-    record_fixture_identity_in_store(profile, store);
-    command.env("FED_STORE_PATH", store);
-    command
-}
-
 fn run(args: &[&str]) -> std::process::Output {
-    public_cli_command(args, None, None)
-        .args(args)
-        .output()
-        .unwrap()
+    cli_command().args(args).output().unwrap()
 }
 
 fn run_with_store(args: &[&str], store_path: &Path) -> std::process::Output {
-    public_cli_command(args, Some(store_path), None)
+    cli_command()
         .env("FED_STORE_PATH", store_path)
-        .args(args)
-        .output()
-        .unwrap()
-}
-
-fn run_with_store_and_profile(
-    args: &[&str],
-    store_path: &Path,
-    profile_path: &Path,
-) -> std::process::Output {
-    public_cli_command(args, Some(store_path), Some(profile_path))
-        .env("FED_STORE_PATH", store_path)
-        .env("FED_PROFILE", profile_path)
         .args(args)
         .output()
         .unwrap()
@@ -4176,34 +3993,26 @@ fn cli_defaults_roster_list_accepts_vault_exposure_for_a_default_store_computer(
     let temp = TempDir::new("cli-defaults-roster-computer");
     let home = temp.path.join("home");
     let data = temp.path.join("data");
-    let profile_path = home.join(".config/cortexkit/fed-profile.json");
-    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
     let store_path = data.join("cortexkit/callosum/store.db");
     std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
     let local_key = temp.path.join("local.key");
     let (_local_pub, _) = keygen(&local_key);
     let (computer_hex, _) = keygen(&temp.path.join("computer.key"));
-    std::fs::write(
-        &profile_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "device_key_path": local_key.to_str().unwrap(),
-            "listen_addr": "127.0.0.1:0",
-            "mdns_advertise": false,
-            "expose_profiles": {"computer-vault": {"expose": [
-                {"module": "claustrum", "operation": "federation.remote_token"}
-            ]}},
-            "peers": [{
-                "name": "computer",
-                "public_key_hex": computer_hex,
-                "expose_profile": "computer-vault",
-                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
-            }]
-        }))
-        .unwrap(),
-    )
+    seed_stored_peer(&store_path, &local_key, "computer", &computer_hex);
+    fed_module::store::device_configuration_cli_write(&store_path, |state| {
+        state.groups.insert(
+            "computer-vault".into(),
+            fed_module::store::PermissionGroup {
+                expose: vec![
+                    serde_json::json!({"module":"claustrum","operation":"federation.remote_token"}),
+                ],
+                share_operations: Vec::new(),
+            },
+        );
+        state.devices[0].permission_group = Some("computer-vault".into());
+        Ok(())
+    })
     .unwrap();
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let computer = PublicKey::from_hex(&computer_hex).unwrap();
     let committed = store
@@ -4224,7 +4033,6 @@ fn cli_defaults_roster_list_accepts_vault_exposure_for_a_default_store_computer(
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
         .env_remove("FED_STORE_PATH")
-        .env_remove("FED_PROFILE")
         .args(["roster", "list"])
         .output()
         .unwrap();
@@ -4249,43 +4057,24 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
     let temp = TempDir::new("cli-defaults-roster-list");
     let home = temp.path.join("home");
     let data = temp.path.join("data");
-    let profile_path = home.join(".config/cortexkit/fed-profile.json");
-    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
     let store_path = data.join("cortexkit/callosum/store.db");
     std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
     let local_key = temp.path.join("local.key");
     let (_local_pub, _) = keygen(&local_key);
     let (configured_hex, _) = keygen(&temp.path.join("configured.key"));
     let (other_hex, _) = keygen(&temp.path.join("other.key"));
-    std::fs::write(
-        &profile_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "device_key_path": local_key.to_str().unwrap(),
-            "listen_addr": "127.0.0.1:0",
-            "mdns_advertise": false,
-            "peers": [{
-                "name": "configured",
-                "public_key_hex": configured_hex,
-                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
-            }]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
+    seed_stored_peer(&store_path, &local_key, "configured", &configured_hex);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let configured = PublicKey::from_hex(&configured_hex).unwrap();
     let committed = store
         .roster_commit(configured, RosterEntry::local(LocalTrust::Verified, 0))
         .unwrap();
     drop(store);
-    // No flag and no variables: the daemon store and default profile apply.
+    // No flag and no variables: the daemon store apply.
     let output = cli_command()
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
         .env_remove("FED_STORE_PATH")
-        .env_remove("FED_PROFILE")
         .args(["roster", "list"])
         .output()
         .unwrap();
@@ -4304,8 +4093,7 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
     );
     // An explicit --store overrides the default store.
     let other_store = temp.path.join("other.db");
-    initialize_store(&other_store);
-    record_fixture_identity_in_store(&profile_path, &other_store);
+    seed_cli_identity(&other_store, &local_key);
     let other_store_handle = FedStore::open(&store_descriptor(&other_store)).unwrap();
     let other = PublicKey::from_hex(&other_hex).unwrap();
     let other_committed = other_store_handle
@@ -4316,7 +4104,6 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
         .env_remove("FED_STORE_PATH")
-        .env_remove("FED_PROFILE")
         .args(["roster", "list", "--store", other_store.to_str().unwrap()])
         .output()
         .unwrap();
@@ -4339,7 +4126,6 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
         .env("FED_STORE_PATH", &other_store)
-        .env_remove("FED_PROFILE")
         .args(["roster", "list"])
         .output()
         .unwrap();
@@ -4353,7 +4139,6 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
         .env("FED_STORE_PATH", &other_store)
-        .env_remove("FED_PROFILE")
         .args(["roster", "list", "--store", store_path.to_str().unwrap()])
         .output()
         .unwrap();
@@ -4373,7 +4158,6 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &missing_data)
         .env_remove("FED_STORE_PATH")
-        .env_remove("FED_PROFILE")
         .args(["roster", "list"])
         .output()
         .unwrap();
@@ -4387,49 +4171,26 @@ fn cli_defaults_roster_list_uses_daemon_store_and_explicit_overrides() {
     );
 }
 
-/// `expose show` without a file uses the default profile, and an explicit
-/// file still wins.
+/// `expose show` uses the daemon store unless a flag or environment selects a different store.
 #[test]
-fn cli_defaults_expose_show_uses_default_profile() {
+fn cli_defaults_expose_show_uses_default_store() {
     let temp = TempDir::new("cli-defaults-expose-show");
     let home = temp.path.join("home");
     let data = temp.path.join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let default_profile = home.join(".config/cortexkit/fed-profile.json");
-    std::fs::create_dir_all(default_profile.parent().unwrap()).unwrap();
     let local_key = temp.path.join("local.key");
     let (_local_pub, _) = keygen(&local_key);
     let (default_hex, _) = keygen(&temp.path.join("default-peer.key"));
     let (explicit_hex, _) = keygen(&temp.path.join("explicit-peer.key"));
-    let write_profile = |path: &Path, name: &str, hex: &str| {
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "device_key_path": local_key.to_str().unwrap(),
-                "listen_addr": "127.0.0.1:0",
-                "mdns_advertise": false,
-                "peers": [{
-                    "name": name,
-                    "public_key_hex": hex,
-                    "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
-                }]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    };
-    write_profile(&default_profile, "default-peer", &default_hex);
-    let explicit_profile = temp.path.join("explicit.json");
-    write_profile(&explicit_profile, "explicit-peer", &explicit_hex);
     let public_store = data.join("cortexkit/callosum/store.db");
     std::fs::create_dir_all(public_store.parent().unwrap()).unwrap();
-    initialize_store(&public_store);
-    record_fixture_identity_in_store(&default_profile, &public_store);
-    // No file argument: the default profile applies.
+    seed_stored_peer(&public_store, &local_key, "default-peer", &default_hex);
+    let explicit_store = temp.path.join("explicit.db");
+    seed_stored_peer(&explicit_store, &local_key, "explicit-peer", &explicit_hex);
+    // No store argument: the daemon store applies.
     let output = cli_command()
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
-        .env_remove("FED_PROFILE")
         .env_remove("FED_STORE_PATH")
         .args(["expose", "show"])
         .output()
@@ -4442,37 +4203,40 @@ fn cli_defaults_expose_show_uses_default_profile() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         stdout.contains("default-peer") && stdout.contains(&default_hex),
-        "default profile not used: {stdout}"
+        "default store not used: {stdout}"
     );
     assert!(
         !stdout.contains("explicit-peer"),
-        "default show listed the explicit profile: {stdout}"
+        "default show listed the explicit store: {stdout}"
     );
-    // An explicit file overrides the default profile.
+    // An explicit store overrides the daemon store.
     let explicit = cli_command()
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
-        .env_remove("FED_PROFILE")
         .env_remove("FED_STORE_PATH")
-        .args(["expose", "show", explicit_profile.to_str().unwrap()])
+        .args([
+            "expose",
+            "show",
+            "--store",
+            explicit_store.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(explicit.status.success());
     let explicit_stdout = String::from_utf8_lossy(&explicit.stdout).into_owned();
     assert!(
         explicit_stdout.contains("explicit-peer") && explicit_stdout.contains(&explicit_hex),
-        "explicit file did not win: {explicit_stdout}"
+        "explicit store did not win: {explicit_stdout}"
     );
     assert!(
         !explicit_stdout.contains("default-peer"),
-        "explicit show listed the default profile: {explicit_stdout}"
+        "explicit show listed the default store: {explicit_stdout}"
     );
-    // FED_PROFILE wins over the default file when no path argument is given.
+    // FED_STORE_PATH wins when no --store argument is given.
     let via_env = cli_command()
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
-        .env("FED_PROFILE", &explicit_profile)
-        .env_remove("FED_STORE_PATH")
+        .env("FED_STORE_PATH", &explicit_store)
         .args(["expose", "show"])
         .output()
         .unwrap();
@@ -4480,11 +4244,11 @@ fn cli_defaults_expose_show_uses_default_profile() {
     let via_env_stdout = String::from_utf8_lossy(&via_env.stdout).into_owned();
     assert!(
         via_env_stdout.contains("explicit-peer") && !via_env_stdout.contains("default-peer"),
-        "FED_PROFILE did not win over the default file: {via_env_stdout}"
+        "FED_STORE_PATH did not win over the daemon store: {via_env_stdout}"
     );
 }
 
-/// `roster retire` without flags uses the daemon store and default profile,
+/// `roster retire` without flags uses the daemon store and default store,
 /// and an explicit `--store` still wins. A missing default store is refused
 /// without creating a file.
 #[test]
@@ -4492,31 +4256,13 @@ fn cli_defaults_roster_retire_uses_daemon_paths() {
     let temp = TempDir::new("cli-defaults-roster-retire");
     let home = temp.path.join("home");
     let data = temp.path.join("data");
-    let profile_path = home.join(".config/cortexkit/fed-profile.json");
-    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
     let store_path = data.join("cortexkit/callosum/store.db");
     std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
     let local_key = temp.path.join("local.key");
     let (_local_pub, _) = keygen(&local_key);
     let (keep_hex, _) = keygen(&temp.path.join("keep.key"));
     let (retire_hex, _) = keygen(&temp.path.join("retire.key"));
-    std::fs::write(
-        &profile_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "device_key_path": local_key.to_str().unwrap(),
-            "listen_addr": "127.0.0.1:0",
-            "mdns_advertise": false,
-            "peers": [{
-                "name": "keep",
-                "public_key_hex": keep_hex,
-                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
-            }]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
+    seed_stored_peer(&store_path, &local_key, "keep", &keep_hex);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let keep = PublicKey::from_hex(&keep_hex).unwrap();
     let retire = PublicKey::from_hex(&retire_hex).unwrap();
@@ -4532,7 +4278,6 @@ fn cli_defaults_roster_retire_uses_daemon_paths() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
         .env_remove("FED_STORE_PATH")
-        .env_remove("FED_PROFILE")
         .args([
             "roster",
             "retire",
@@ -4565,7 +4310,6 @@ fn cli_defaults_roster_retire_uses_daemon_paths() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &missing_data)
         .env_remove("FED_STORE_PATH")
-        .env_remove("FED_PROFILE")
         .args([
             "roster",
             "retire",
@@ -4587,37 +4331,19 @@ fn cli_defaults_roster_retire_uses_daemon_paths() {
 }
 
 /// `roster set-class <name>` without variables resolves the name via the
-/// default profile and the daemon store default.
+/// default store and the daemon store default.
 #[test]
-fn cli_defaults_set_class_resolves_name_via_default_profile() {
+fn cli_defaults_set_class_resolves_stored_device_name() {
     use std::io::Write as _;
     let temp = TempDir::new("cli-defaults-set-class");
     let home = temp.path.join("home");
     let data = temp.path.join("data");
-    let profile_path = home.join(".config/cortexkit/fed-profile.json");
-    std::fs::create_dir_all(profile_path.parent().unwrap()).unwrap();
     let store_path = data.join("cortexkit/callosum/store.db");
     std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
     let local_key = temp.path.join("local.key");
     let (_local_pub, _) = keygen(&local_key);
     let (peer_hex, _) = keygen(&temp.path.join("peer.key"));
-    std::fs::write(
-        &profile_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "device_key_path": local_key.to_str().unwrap(),
-            "listen_addr": "127.0.0.1:0",
-            "mdns_advertise": false,
-            "peers": [{
-                "name": "peer",
-                "public_key_hex": peer_hex,
-                "bind_identity": {"project_root": temp.path.to_str().unwrap(), "session": "s"}
-            }]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    initialize_store(&store_path);
-    record_fixture_identity_in_store(&profile_path, &store_path);
+    seed_stored_peer(&store_path, &local_key, "peer", &peer_hex);
     let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
     let peer = PublicKey::from_hex(&peer_hex).unwrap();
     store
@@ -4628,7 +4354,6 @@ fn cli_defaults_set_class_resolves_name_via_default_profile() {
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
         .env_remove("FED_STORE_PATH")
-        .env_remove("FED_PROFILE")
         .args(["roster", "set-class", "peer", "phone"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -4645,7 +4370,7 @@ fn cli_defaults_set_class_resolves_name_via_default_profile() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         stdout.contains("name: peer") && stdout.contains(&peer.fingerprint()),
-        "default profile name not resolved: {stdout}"
+        "default store name not resolved: {stdout}"
     );
     let stored: Option<String> = rusqlite::Connection::open(&store_path)
         .unwrap()

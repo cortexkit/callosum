@@ -97,7 +97,6 @@ pub(super) async fn start_computer(
     let body = URL_SAFE_NO_PAD.encode(json!({"account_id":"remote-pairing", "x25519_pubkey_hex": key.public().to_hex(), "token_id":"seeded", "token_version":"1", "expires_at_ms":"4102444800000"}).to_string());
     let credential_data = serde_json::from_value(json!({"device_token":format!("{body}.seeded"),"account_signing_key":{"key_id":"seeded","ed25519_pubkey_hex":"11".repeat(32)}})).unwrap();
     rdv_control::write_credential(&credential, &credential_data).unwrap();
-    let profile = rig.join("profile.json");
     let mut peer_settings = json!({"name":"Other computer", "public_key_hex":peer.to_hex(), "bind_identity":{"session":"remote-pairing"}});
     if let Some(address) = peer_address {
         peer_settings["address"] = json!(address);
@@ -109,15 +108,11 @@ pub(super) async fn start_computer(
         "expose_profiles":{"mobile":{"expose":[{"module":"claustrum","operation":phone_vault}]}},"remote_pairing":{"profiles":{"phone":"mobile"}},
         "rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}});
     configure_profile(&mut settings);
-    std::fs::write(
-        &profile,
-        serde_json::to_vec(&rig_profile(settings)).unwrap(),
-    )
-    .unwrap();
+    let fixture = rig_profile(settings);
     let script_path = rig.join("operator-script");
     std::fs::write(&script_path, script).unwrap();
     let daemon = start_daemon_in_with_env(binary, rig, None,
-        json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"env":{"FED_PROFILE":profile},"reserved":true,"reserved_prefixes":["fed:"]}}}),
+        json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]}}}),
         WAIT, &[("SUBC_TEST_OPERATOR_SCRIPT", script_path.into_os_string()), ("SUBC_TEST_OPERATOR_TIMEOUT_MS", "1000".into())]).await;
     let address = wait_for_callosum_listener(&daemon, WAIT).await;
     (daemon, store, address)

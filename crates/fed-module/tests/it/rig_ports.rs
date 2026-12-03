@@ -22,14 +22,20 @@ async fn callosum_readback_port_accepts_connections_after_start_and_respawn() {
         if replacement {
             rig.respawn(SETUP_TIMEOUT, READ_TIMEOUT).await;
         }
-        let profile: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&rig.profile).unwrap()).unwrap();
-        assert_eq!(profile["listen_addr"], "127.0.0.1:0");
+        let settings_path = rig
+            .daemon
+            .as_ref()
+            .unwrap()
+            .rig
+            .join("config/cortexkit/callosum.jsonc");
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
+        assert_eq!(settings["network"]["listen_address"], "127.0.0.1:0");
         let address: std::net::SocketAddr = rig.listen_addr.parse().unwrap();
         assert_ne!(
             address.port(),
             0,
-            "readback must not return the profile's zero port"
+            "readback must not return the setting's zero port"
         );
         assert!(
             matches!(

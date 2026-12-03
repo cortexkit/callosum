@@ -14,21 +14,31 @@ use super::{
 };
 
 /// The daemon and its peer credentials have the same lifetime. Keep the
-/// serving profile path to allow respawn via `start_daemon_in` on this rig.
+/// serving fixture to allow respawn via `start_daemon_in` on this rig.
 pub(crate) struct ServingPeerRig {
     pub(crate) daemon: Option<DaemonRig>,
     pub(crate) listen_addr: String,
     pub(crate) serving_public_key: String,
     pub(crate) peer_key: PathBuf,
     pub(crate) stub_events: PathBuf,
-    pub(crate) profile: PathBuf,
     pub(crate) daemon_config: Value,
     subc: PathBuf,
     keys_dir: PathBuf,
 }
 
 impl ServingPeerRig {
-    /// Reuse the store and device key after rewriting `profile` if necessary.
+    pub(crate) fn fixture_devices(&mut self) -> &mut Value {
+        &mut self.daemon_config["modules"]["callosum"]["test_fixture"]
+    }
+
+    pub(crate) fn store_path(&self) -> PathBuf {
+        self.daemon
+            .as_ref()
+            .unwrap()
+            .rig
+            .join("data/cortexkit/callosum/store.db")
+    }
+    /// Reuse the store and device key, applying any changes to the rig fixture.
     /// The existing daemon's exit and replacement connection are checked by
     /// `start_daemon_in`; read the replacement's newly bound fed address.
     pub(crate) async fn respawn(&mut self, setup_timeout: Duration, read_timeout: Duration) {
@@ -243,7 +253,6 @@ async fn start_rig(
     let (serving_public_key, _) = fed_init(&serving_key);
     let (peer_pub, _) = fed_init(&peer_key);
     let stub_events = keys_dir.join("stub-events.jsonl");
-    let profile = keys_dir.join("serving-profile.json");
     let mut peer = json!({
         "name": "scripted-peer",
         "public_key_hex": peer_pub,
@@ -284,17 +293,12 @@ async fn start_rig(
             public_key,
         });
     }
-    std::fs::write(
-        &profile,
-        serde_json::to_vec_pretty(&rig_profile(json!({
+    let fixture = rig_profile(json!({
             "device_key_path": serving_key,
             "listen_addr": "127.0.0.1:0",
             "expose_profiles": {"scripted_peer": {"expose": expose}},
             "peers": peers
-        })))
-        .unwrap(),
-    )
-    .unwrap();
+    }));
     let mut env = json!({
         "FAKE_AFT_MODULE_ID": "stub",
         "FAKE_AFT_EVENTS_PATH": stub_events,
@@ -308,7 +312,7 @@ async fn start_rig(
     }
     let mut callosum = json!({
         "program": fed_module,
-        "env": { "FED_PROFILE": profile },
+        "test_fixture": fixture,
         "reserved": true,
         "reserved_prefixes": ["fed:"]
     });
@@ -360,7 +364,6 @@ async fn start_rig(
         serving_public_key,
         peer_key,
         stub_events,
-        profile,
         daemon_config,
         subc,
         keys_dir,

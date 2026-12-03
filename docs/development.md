@@ -1,5 +1,28 @@
 # Developing Callosum
 
+## Local module settings
+
+Give each daemon test rig its own config home and write its settings to
+`<config home>/cortexkit/callosum.jsonc`. Seed paired devices, permission groups
+and trust in that rig's Callosum store. Announce only when the test covers
+mDNS: otherwise set `/network/announce_on_local_network` to `false`.
+
+Private test services that deliberately use plaintext must opt in on the
+Callosum process: set `CALLOSUM_ALLOW_INSECURE_ENROLLMENT=1` for HTTP enrollment
+or `CALLOSUM_ALLOW_INSECURE_RELAY=1` for a relay without TLS. These are startup
+flags, not settings, and each generates a startup warning. Do not set them on
+deployed modules.
+
+Daemon rigs built with `fault-hooks` can set `CALLOSUM_TEST_LIMITS` to one
+JSON object of exact internal limits, for example
+`{"max_body_bytes":4096,"default_deadline_ms":3200}`. It accepts
+`max_in_flight`, `max_subscriptions`, `max_body_bytes`, `keepalive_interval_ms`,
+`default_deadline_ms`, `reconnect_grace_ms`, `ledger_dispatch_max_ms`,
+`ledger_retention_grace_ms`, `max_ledger_rows_per_peer`, and
+`max_ledger_bytes_per_peer`. Unknown keys are refused. The environment value
+is read at startup and overrides the corresponding settings-derived values in
+test builds only. The production binary does not recognize the variable.
+
 ## Vendored cross-repo vectors: drift check
 
 Run `python3 test-vectors/scan-vendored-ids.py` (`--verbose` for per-file counts).

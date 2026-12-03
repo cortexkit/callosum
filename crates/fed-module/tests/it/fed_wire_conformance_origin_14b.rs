@@ -61,7 +61,7 @@ impl Fixture {
         params.max_in_flight = parking_capacity;
         let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, params).await;
         let module = format!("fed:{}:vector", keys.peer_fp);
-        let profile = keys.write_origin_profile(
+        let profile = keys.origin_fixture(
             &peer.address().to_string(),
             json!({
                 "keepalive_interval_ms": T.as_millis() as u64,
@@ -94,7 +94,6 @@ impl Fixture {
             origin: OriginRig {
                 daemon,
                 config,
-                profile,
                 key_dir: keys.dir,
                 peer_pub: keys.peer_pub,
             },
