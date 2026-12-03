@@ -899,13 +899,14 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 
 **Consumed services and the phone vault exception.** Modules callosum consumes
 (`claustrum`) may expose static management operations to current roster computers,
-except for these nine phone-only management operations:
+except for these ten phone-only management operations:
 `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
 `secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`,
-`secret.revoke_grant`, and `manifest.approve`. Phones deposit sealed secrets
-and post signed approvals straight to the vault, ask any vault which computer
-holds the account's secrets, and approve a bot's GitHub App gaining a
-repository.
+`secret.revoke_grant`, `manifest.approve`, and `access.approve`. Phones
+deposit sealed secrets and post signed approvals straight to the vault, ask any
+vault which computer holds the account's secrets, approve a bot's GitHub App
+gaining a repository, and approve a module's request for access to a vault
+item.
 Each operation must still appear in the peer's effective exposure, and each call
 checks the current roster cache through its `fed-phone:<fingerprint>` identity;
 the forwarded harness is never `callosum-self`, the identity reserved for
@@ -1456,7 +1457,7 @@ A `subscription_refused` becomes a local Error with its code unchanged. Callosum
 | 4 | `module` is configured for the peer | `fed_unknown_module` |
 | 5 | a local catalog is held and lists the module | `fed_target_unavailable` |
 | 6 | the peer's exposure is determinate | `fed_target_unavailable` |
-| 7 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything) and is not on the never-federate list. A consumed service additionally requires static operation exposure, current roster class `computer`, and route harness `fed-computer:` (§8.4); the nine phone-only operations of §8.3 cannot be watched | `fed_not_exposed` |
+| 7 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything) and is not on the never-federate list. A consumed service additionally requires static operation exposure, current roster class `computer`, and route harness `fed-computer:` (§8.4); the ten phone-only operations of §8.3 cannot be watched | `fed_not_exposed` |
 | 8 | `op` is a watch operation (§7.1) | `fed_not_exposed` |
 | 9 | the module's management concurrency is not `serial` (one held watch would take a serial module's only route credit) | `fed_not_exposed` |
 | 10 | the body is valid (above) | `fed_bad_call` |

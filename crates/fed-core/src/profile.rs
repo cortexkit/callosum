@@ -60,7 +60,8 @@ pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 /// Phones deposit sealed secrets and post signed approvals straight to the vault,
 /// ask a vault which computer holds the account's secrets (`secret.home`), and
 /// post a signed approval when a bot's GitHub App gains a repository
-/// (`manifest.approve`).
+/// (`manifest.approve`) or when a module asks for access to a vault item
+/// (`access.approve`).
 pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "secret.home",
     "secret.phone_keys_register",
@@ -71,6 +72,7 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "secret.delete",
     "secret.revoke_grant",
     "manifest.approve",
+    "access.approve",
 ];
 
 fn exposable_module(module: &str) -> bool {
@@ -1903,7 +1905,7 @@ impl Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn phone_vault_operations_are_exactly_the_nine_management_names() {
+    fn phone_vault_operations_are_exactly_the_ten_management_names() {
         assert_eq!(
             PHONE_VAULT_OPERATIONS,
             &[
@@ -1916,12 +1918,13 @@ mod tests {
                 "secret.delete",
                 "secret.revoke_grant",
                 "manifest.approve",
+                "access.approve",
             ]
         );
     }
 
     #[test]
-    fn phone_vault_profile_allows_the_nine_without_computer_authority() {
+    fn phone_vault_profile_allows_the_ten_without_computer_authority() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
         for operation in PHONE_VAULT_OPERATIONS {
