@@ -971,6 +971,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval notices, CLOUD design r3.2)",
         "source_path": "crates/fed-core/src/rdv/approval_notices_tests.rs",
     },
+    "test-vectors/device-approval-server/enroll-flow.json": {
+        "sha256": "8556df675150789cf3139df97206e5e23171e00aaf59a2aaea25636b321c24f1",
+        "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",
+        "source_path": "test-vectors/device-approval-server/enroll-flow.json",
+    },
     "test-vectors/device-approval-ops-v1/cases.json": {
         "sha256": "3cf0319e3475dd86487137913e13476ffc65d2a21feeaccdbc2be905c15f7030",
         "source_repo": "callosum (production-generated device-approval management operations v1.2)",

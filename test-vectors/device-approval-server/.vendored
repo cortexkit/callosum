@@ -1,0 +1,10 @@
+{
+  "source": {
+    "repository": "cortexkit-cloud",
+    "tag": "enroll-flow-vectors-v1",
+    "commit": "43f0fb2a539ed399d86e658b0334a21976cc4fae",
+    "path": "test-vectors/device-approval-server/enroll-flow.json",
+    "family": "device-approval-enroll-flow-v1"
+  },
+  "sha256": "8556df675150789cf3139df97206e5e23171e00aaf59a2aaea25636b321c24f1"
+}
