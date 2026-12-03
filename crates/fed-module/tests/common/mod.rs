@@ -233,6 +233,25 @@ pub(crate) async fn start_daemon(
     start_daemon_in(subc_core, rig, None, subc_jsonc, setup_timeout).await
 }
 
+/// Start with an empty configuration authority store, not a settings-file fallback.
+pub(crate) async fn start_daemon_with_config_store(
+    subc_core: &Path,
+    label: &str,
+    subc_jsonc: Value,
+    setup_timeout: Duration,
+) -> DaemonRig {
+    start_daemon_inner(
+        subc_core,
+        unique_temp_dir(label),
+        None,
+        subc_jsonc,
+        setup_timeout,
+        &[],
+        true,
+    )
+    .await
+}
+
 /// Seed the managed store before dialing: legacy `verified` profile entries
 /// alone do not authorize catalog re-exports.
 pub(crate) fn seed_computer_roster(rig: &Path, peer: fed_core::identity::PublicKey) -> PathBuf {
@@ -460,6 +479,27 @@ pub(crate) async fn start_daemon_in_with_env(
     setup_timeout: Duration,
     environment: &[(&str, std::ffi::OsString)],
 ) -> DaemonRig {
+    start_daemon_inner(
+        subc_core,
+        rig,
+        previous,
+        subc_jsonc,
+        setup_timeout,
+        environment,
+        false,
+    )
+    .await
+}
+
+async fn start_daemon_inner(
+    subc_core: &Path,
+    rig: PathBuf,
+    previous: Option<DaemonRig>,
+    subc_jsonc: Value,
+    setup_timeout: Duration,
+    environment: &[(&str, std::ffi::OsString)],
+    config_store: bool,
+) -> DaemonRig {
     let mut subc_jsonc = subc_jsonc;
     claustrum::install(&mut subc_jsonc, &rig);
     assert_ckdev_programs(subc_core, &subc_jsonc);
@@ -501,6 +541,14 @@ pub(crate) async fn start_daemon_in_with_env(
         // would collide on the module store lease.
         .env("XDG_DATA_HOME", &data_dir)
         .env("SUBC_PORT", "0");
+    if config_store {
+        // The supervisor takes this path from its service arguments, not from
+        // subc.jsonc. Keep the rig's sealing key inside the empty store root.
+        command
+            .arg("--config-store-root")
+            .arg(data_dir.canonicalize().unwrap().join("config-store"))
+            .env("SUBC_TEST_CONFIG_GATE", "1");
+    }
     // Unix rig teardown signals the daemon's entire process group. Windows
     // has no POSIX process groups; its non-ignored suite never starts this rig.
     #[cfg(unix)]
@@ -657,6 +705,10 @@ pub(crate) fn ckdev_callosum() -> PathBuf {
 /// The sibling workspace's `ck-subc` daemon, under the `ckdev-subc` file name.
 pub(crate) fn ckdev_subc() -> PathBuf {
     ckdev_binary(build_subc_binary("ck-subc"))
+}
+
+pub(crate) fn ckdev_subc_with_config_store() -> PathBuf {
+    ckdev_binary(build_subc_binary("ck-subc-under-test"))
 }
 
 /// Refuse to start a rig daemon whose own binary, or any module `program` in

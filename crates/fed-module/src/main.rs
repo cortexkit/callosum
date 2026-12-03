@@ -138,55 +138,6 @@ async fn replay_roster_then_bind(
     replay_tombstones_then_bind(store, tombstones, listen_addr).await
 }
 
-#[cfg(test)]
-fn migrate_profile_legacy_verified(
-    store: &FedStore,
-    raw: &str,
-    profile_path: &str,
-) -> Result<String, String> {
-    let mut document: Value = serde_json::from_str(raw)
-        .map_err(|error| format!("profile JSON parse during migration: {error}"))?;
-    let Some(peers) = document.get_mut("peers").and_then(Value::as_array_mut) else {
-        store
-            .migrate_profile_verified(&[])
-            .map_err(|error| format!("profile roster migration: {error}"))?;
-        return Ok(raw.to_string());
-    };
-    let mut legacy = Vec::new();
-    for peer in peers.iter() {
-        let object = peer.as_object().ok_or("profile peers must be objects")?;
-        if let Some(value) = object.get("verified") {
-            let verified = value
-                .as_bool()
-                .ok_or("profile peer `verified` must be a boolean for migration")?;
-            let public_key = object
-                .get("public_key_hex")
-                .and_then(Value::as_str)
-                .ok_or("profile peer public_key_hex is required for migration")?;
-            let public_key = fed_core::identity::PublicKey::from_hex(public_key)
-                .map_err(|error| format!("profile peer public key migration: {error}"))?;
-            legacy.push((public_key, verified));
-        }
-    }
-    store
-        .migrate_profile_verified(&legacy)
-        .map_err(|error| format!("profile roster migration: {error}"))?;
-    if legacy.is_empty() {
-        return Ok(raw.to_string());
-    }
-    for peer in peers {
-        if let Some(object) = peer.as_object_mut() {
-            object.remove("verified");
-        }
-    }
-    let cleaned = serde_json::to_string_pretty(&document)
-        .map_err(|error| format!("profile migration serialization: {error}"))?
-        + "\n";
-    cli::atomic_replace(Path::new(profile_path), cleaned.as_bytes())
-        .map_err(|error| format!("profile migration write '{profile_path}': {error}"))?;
-    Ok(cleaned)
-}
-
 fn main() -> ExitCode {
     // This one binary plays both roles by argv. subc supervises it with
     // `--subc <connection-file>` (serve mode); any other invocation is the
@@ -3164,48 +3115,6 @@ mod tests {
             fed_module::rdv_control::ADVERTISER_SHUTDOWN_TIMEOUT,
             "mute advertiser deletion must be bounded by the teardown budget"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn legacy_profile_rewrite_failure_preserves_original_file() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = temp_dir("legacy-atomic");
-        let store = FedStore::open(&descriptor(&root)).unwrap();
-        let dir = root.join("profile-dir");
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("profile.json");
-        let peer = DeviceKeypair::generate().unwrap().public();
-        let raw =
-            serde_json::json!({"peers": [{"public_key_hex": peer.to_hex(), "verified": true}]})
-                .to_string();
-        std::fs::write(&path, &raw).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let result = migrate_profile_legacy_verified(&store, &raw, path.to_str().unwrap());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(
-            result.is_err(),
-            "migration must use a temp file rather than truncate the original"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
-        assert!(store
-            .roster_entry(peer)
-            .unwrap()
-            .unwrap()
-            .effective_verified());
-        let cleaned =
-            migrate_profile_legacy_verified(&store, &raw, path.to_str().unwrap()).unwrap();
-        assert!(
-            !cleaned.contains("verified"),
-            "retry after committed roster migration must finish profile cleanup"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), cleaned);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A phone's engine choice (`route.select_engine`) names colliculus's own
