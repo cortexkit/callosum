@@ -515,6 +515,7 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String>;
     /// The relay owns the acceptance clock and logs after its open reply. Direct
     /// route users can still subscribe without supplying a relay timing record.
+    #[allow(clippy::too_many_arguments)]
     async fn subscribe_timed(
         &self,
         module: &str,
@@ -659,6 +660,7 @@ impl WatchRoutes for PeerWatchRoutes {
         );
         outcome
     }
+    #[allow(clippy::too_many_arguments)]
     async fn subscribe_timed(
         &self,
         module: &str,

@@ -2450,6 +2450,7 @@ impl ConsumerDispatchShared {
 
     /// Open a held subscription on a module's management surface for a
     /// peer's watch route. `request` is the complete `{method, params}` body.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn subscribe_management(
         &self,
         module_id: &str,
