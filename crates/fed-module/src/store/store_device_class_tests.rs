@@ -409,6 +409,9 @@ fn document_with_mac_class(
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = schema_version;
+    if schema_version < PAIRED_DEVICE_SCHEMA {
+        remove_paired_device_tables(&mut document);
+    }
     document.tables.remove("device_access_choices");
     document.tables.remove("device_access_revisions");
     let rows = document.tables.get_mut("roster").unwrap();

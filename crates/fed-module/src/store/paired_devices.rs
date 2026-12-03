@@ -1,0 +1,346 @@
+use super::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedDevice {
+    pub public_key: PublicKey,
+    pub name: String,
+    pub address: Option<String>,
+    pub bind_session: String,
+    pub permission_group: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermissionGroup {
+    pub expose: Vec<serde_json::Value>,
+    pub share_operations: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceConfiguration {
+    pub revision: u64,
+    pub devices: Vec<PairedDevice>,
+    pub groups: BTreeMap<String, PermissionGroup>,
+    pub remote_pair_groups: BTreeMap<String, String>,
+}
+
+impl DeviceConfiguration {
+    pub fn from_profile(profile: &fed_core::profile::Profile) -> Self {
+        Self {
+            revision: 0,
+            devices: profile
+                .peers
+                .iter()
+                .map(|peer| PairedDevice {
+                    public_key: peer.public_key,
+                    name: peer.name.clone(),
+                    address: peer.address.clone(),
+                    bind_session: peer.bind_identity.session.clone(),
+                    permission_group: peer.expose_profile.clone(),
+                })
+                .collect(),
+            groups: profile
+                .expose_profiles
+                .iter()
+                .map(|(name, expose)| {
+                    let values = |entries: &[fed_core::profile::ExposeEntry]| {
+                        entries
+                            .iter()
+                            .map(|entry| {
+                                serde_json::to_value(entry).expect("exposure entry serializes")
+                            })
+                            .collect()
+                    };
+                    (
+                        name.clone(),
+                        PermissionGroup {
+                            expose: values(expose),
+                            share_operations: profile
+                                .share_operations
+                                .get(name)
+                                .map_or_else(Vec::new, |entries| values(entries)),
+                        },
+                    )
+                })
+                .collect(),
+            remote_pair_groups: [
+                ("phone", &profile.remote_pairing.phone),
+                ("app", &profile.remote_pairing.app),
+            ]
+            .into_iter()
+            .filter_map(|(class, group)| Some((class.to_owned(), group.clone()?)))
+            .collect(),
+        }
+    }
+
+    /// Validate stored policy with the same class and exposure checks as the
+    /// runtime. A nullable database column is absence, not an explicit null
+    /// group assignment in the policy validator.
+    pub fn policy(
+        &self,
+        own: PublicKey,
+        class: impl Fn(PublicKey) -> fed_core::profile::PeerExposureClass,
+    ) -> Result<fed_core::profile::Profile, String> {
+        let peers = self.devices.iter().map(|device| {
+            let mut peer = serde_json::json!({"name":device.name,"public_key_hex":device.public_key.to_hex(),"bind_identity":{"session":device.bind_session}});
+            if let Some(address) = &device.address {
+                peer["address"] = serde_json::json!(address);
+            }
+            if let Some(group) = &device.permission_group {
+                peer["expose_profile"] = serde_json::json!(group);
+            }
+            peer
+        }).collect::<Vec<_>>();
+        let groups = self
+            .groups
+            .iter()
+            .map(|(name, group)| {
+                (
+                    name.clone(),
+                    serde_json::json!({
+                        "expose":group.expose,"share_operations":group.share_operations,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let raw = serde_json::json!({
+            "device_key_path":"",
+            "peers":peers,
+            "expose_profiles":groups,
+            "remote_pairing":{"profiles": self.remote_pair_groups},
+        });
+        fed_core::profile::Profile::parse_with_roster_classes(&raw.to_string(), own, class)
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn decode_error(column: usize, error: impl std::fmt::Display) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.to_string(),
+        )),
+    )
+}
+
+fn revision(conn: &rusqlite::Connection) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "SELECT revision FROM device_configuration_state WHERE id = 0",
+        [],
+        |row| sql_unsigned(row, 0),
+    )
+}
+
+fn read(conn: &rusqlite::Connection) -> rusqlite::Result<DeviceConfiguration> {
+    let revision = revision(conn)?;
+    let mut statement = conn.prepare(
+        "SELECT public_key_hex, name, address, bind_session, permission_group
+           FROM paired_devices ORDER BY public_key_hex",
+    )?;
+    let devices = statement
+        .query_map([], |row| {
+            let hex: String = row.get(0)?;
+            Ok(PairedDevice {
+                public_key: PublicKey::from_hex(&hex).map_err(|error| decode_error(0, error))?,
+                name: row.get(1)?,
+                address: row.get(2)?,
+                bind_session: row.get(3)?,
+                permission_group: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut statement =
+        conn.prepare("SELECT name, expose, share_operations FROM permission_groups")?;
+    let groups = statement
+        .query_map([], |row| {
+            let expose: String = row.get(1)?;
+            let share: String = row.get(2)?;
+            Ok((
+                row.get(0)?,
+                PermissionGroup {
+                    expose: serde_json::from_str(&expose)
+                        .map_err(|error| decode_error(1, error))?,
+                    share_operations: serde_json::from_str(&share)
+                        .map_err(|error| decode_error(2, error))?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    let mut statement = conn.prepare("SELECT class, permission_group FROM remote_pair_groups")?;
+    let remote_pair_groups = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    Ok(DeviceConfiguration {
+        revision,
+        devices,
+        groups,
+        remote_pair_groups,
+    })
+}
+
+fn write(conn: &rusqlite::Connection, state: &DeviceConfiguration) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM remote_pair_groups", [])?;
+    conn.execute("DELETE FROM paired_devices", [])?;
+    conn.execute("DELETE FROM permission_groups", [])?;
+    for (name, group) in &state.groups {
+        conn.execute(
+            "INSERT INTO permission_groups (name, expose, share_operations) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                name,
+                serde_json::to_string(&group.expose).map_err(|error| decode_error(1, error))?,
+                serde_json::to_string(&group.share_operations)
+                    .map_err(|error| decode_error(2, error))?
+            ],
+        )?;
+    }
+    for device in &state.devices {
+        conn.execute(
+            "INSERT INTO paired_devices (public_key_hex, name, address, bind_session, permission_group)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![device.public_key.to_hex(), device.name, device.address, device.bind_session, device.permission_group],
+        )?;
+    }
+    for (class, group) in &state.remote_pair_groups {
+        conn.execute(
+            "INSERT INTO remote_pair_groups (class, permission_group) VALUES (?1, ?2)",
+            rusqlite::params![class, group],
+        )?;
+    }
+    bump_revision(conn)
+}
+
+pub(super) fn bump_revision(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE device_configuration_state SET revision = revision + 1 WHERE id = 0",
+        [],
+    )?;
+    Ok(())
+}
+
+fn require_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    if current_schema_version(conn).map_err(|error| StoreError::Backend(error.to_string()))?
+        < PAIRED_DEVICE_SCHEMA
+    {
+        return Err(StoreError::Backend("this store predates stored paired devices; start the current daemon once to migrate it".into()));
+    }
+    Ok(())
+}
+
+pub fn device_configuration_cli_read(path: &Path) -> Result<DeviceConfiguration, StoreError> {
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
+    require_schema(&conn)?;
+    let tx = conn
+        .transaction()
+        .map_err(|error| StoreError::Backend(error.to_string()))?;
+    read(&tx).map_err(|error| StoreError::Backend(error.to_string()))
+}
+
+pub fn device_configuration_cli_write<T>(
+    path: &Path,
+    edit: impl FnOnce(&mut DeviceConfiguration) -> Result<T, String>,
+) -> Result<T, StoreError> {
+    let mut conn = open_daemon_migrated_store(path)?;
+    require_schema(&conn)?;
+    conn.pragma_update(None, "foreign_keys", true)
+        .map_err(|error| StoreError::Backend(error.to_string()))?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| StoreError::Backend(error.to_string()))?;
+    let result =
+        edit_transaction(&tx, edit).map_err(|error| StoreError::Backend(error.to_string()))?;
+    tx.commit()
+        .map_err(|error| StoreError::Backend(error.to_string()))?;
+    Ok(result)
+}
+
+fn edit_transaction<T>(
+    tx: &rusqlite::Connection,
+    edit: impl FnOnce(&mut DeviceConfiguration) -> Result<T, String>,
+) -> rusqlite::Result<T> {
+    let mut state = read(tx)?;
+    let before = state.clone();
+    let result = edit(&mut state).map_err(|error| decode_error(0, error))?;
+    if state != before {
+        write(tx, &state)?;
+    }
+    Ok(result)
+}
+
+impl FedStore {
+    pub fn legacy_device_import(&self) -> Result<Option<serde_json::Value>, StoreError> {
+        self.store.with_conn(|conn| {
+            let record: Option<String> = conn.query_row(
+                "SELECT legacy_import FROM device_configuration_state WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )?;
+            record
+                .map(|record| serde_json::from_str(&record).map_err(|error| decode_error(0, error)))
+                .transpose()
+        })
+    }
+
+    /// Commit imported policy and the resumable file-work record together. A
+    /// CLI writer that got here first owns device configuration instead.
+    pub fn commit_legacy_device_import(
+        &self,
+        policy: &DeviceConfiguration,
+        legacy_verified: &[(PublicKey, bool)],
+        record: &serde_json::Value,
+    ) -> Result<bool, StoreError> {
+        with_pairing_write_transaction(self, |tx| {
+            let untouched: bool = tx.query_row(
+                "SELECT revision = 0 AND legacy_import IS NULL FROM device_configuration_state WHERE id = 0", [], |row| row.get(0),
+            )?;
+            if !untouched {
+                return Ok(false);
+            }
+            super::roster::migrate_profile_verified_conn(tx, legacy_verified)?;
+            write(tx, policy)?;
+            tx.execute(
+                "UPDATE device_configuration_state SET legacy_import = ?1 WHERE id = 0",
+                [record.to_string()],
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn complete_legacy_device_import(
+        &self,
+        record: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE device_configuration_state SET legacy_import = ?1 WHERE id = 0",
+                [record.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn device_configuration(&self) -> Result<DeviceConfiguration, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            read(&tx)
+        })
+    }
+
+    pub fn device_configuration_revision(&self) -> Result<u64, StoreError> {
+        self.store.with_conn(revision)
+    }
+
+    pub fn edit_device_configuration<T>(
+        &self,
+        edit: impl FnOnce(&mut DeviceConfiguration) -> Result<T, String>,
+    ) -> Result<T, StoreError> {
+        let result = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let result = edit_transaction(&tx, edit)?;
+            tx.commit()?;
+            Ok(result)
+        })?;
+        self.management_signals.notify_device_configuration();
+        Ok(result)
+    }
+}

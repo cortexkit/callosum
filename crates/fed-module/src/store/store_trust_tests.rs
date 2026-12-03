@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn paired_device_configuration_trust_round_trip_and_cli_commit() {
+    let source = temp_dir("paired-device-config-trust");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let key = DeviceKeypair::generate().unwrap().public();
+    let path = source.join("store.db");
+    device_configuration_cli_write(&path, |state| {
+        state.groups.insert(
+            "phone".into(),
+            PermissionGroup {
+                expose: vec![serde_json::json!({"module":"calendar","tool":"read"})],
+                share_operations: vec![serde_json::json!({"module":"notes","operation":"read"})],
+            },
+        );
+        state.devices.push(PairedDevice {
+            public_key: key,
+            name: "My phone".into(),
+            address: Some("phone.local:7841".into()),
+            bind_session: "personal".into(),
+            permission_group: Some("phone".into()),
+        });
+        state
+            .remote_pair_groups
+            .insert("phone".into(), "phone".into());
+        Ok(())
+    })
+    .unwrap();
+    let expected = store.device_configuration().unwrap();
+    assert_eq!(expected.revision, 1);
+    assert_eq!(device_configuration_cli_read(&path).unwrap(), expected);
+    drop(store);
+    let backup = export_trust_document(&path).unwrap();
+    let target = temp_dir("paired-device-config-restored");
+    import_trust_document(&backup.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(restored.device_configuration().unwrap(), expected);
+    drop(restored);
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
 fn hub_default_pre71_trust_import_and_current_opt_out_roundtrip() {
     let source = temp_dir("hub-default-old-trust");
     let store = FedStore::open(&descriptor(&source)).unwrap();
@@ -15,6 +57,7 @@ fn hub_default_pre71_trust_import_and_current_opt_out_roundtrip() {
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = 70;
+    remove_paired_device_tables(&mut document);
     document.tables.remove("device_access_choices");
     document.tables.remove("device_access_revisions");
     document
@@ -139,6 +182,7 @@ fn vault_default_pre67_trust_import_enables_verified_computers_once() {
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = 66;
+    remove_paired_device_tables(&mut document);
     document.tables.remove("device_access_choices");
     document.tables.remove("device_access_revisions");
     for row in document.tables.get_mut("peer_sharing").unwrap() {

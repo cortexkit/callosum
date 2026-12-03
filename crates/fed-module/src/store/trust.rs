@@ -356,10 +356,24 @@ const LEGACY_OFF_TABLE: TrustTableSpec = TrustTableSpec {
     order_by: "peer_pubkey_hex, module, surface, name",
 };
 
+#[cfg(test)]
+pub(super) fn remove_paired_device_tables(document: &mut TrustDocument) {
+    for table in ["permission_groups", "paired_devices", "remote_pair_groups"] {
+        document.tables.remove(table);
+    }
+}
+
 fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
     TRUST_TABLES
         .iter()
         .copied()
+        .filter(move |spec| {
+            schema >= PAIRED_DEVICE_SCHEMA
+                || !matches!(
+                    spec.name,
+                    "permission_groups" | "paired_devices" | "remote_pair_groups"
+                )
+        })
         .filter(move |spec| {
             schema >= DEVICE_ACCESS_SCHEMA
                 || !matches!(
@@ -1659,6 +1673,9 @@ pub(super) fn import_trust_document_with_clock(
         run_trust_import_after_empty_check_hook(store_directory);
         delete_ephemeral_tables(&transaction)?;
         insert_trust_tables(&transaction, &prepared)?;
+        if document.schema_version >= PAIRED_DEVICE_SCHEMA {
+            super::paired_devices::bump_revision(&transaction)?;
+        }
         let incarnation = uuid::Uuid::new_v4().to_string();
         transaction.execute(
             "UPDATE device_access_choices SET pairing_id = ?1 || ':' || (

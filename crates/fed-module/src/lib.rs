@@ -94,6 +94,7 @@ pub mod paired_devices_read;
 pub mod pairing_qr;
 pub mod peer_keys;
 mod profile_health;
+pub mod profile_import;
 mod qr_pairing;
 pub mod rdv_control;
 pub mod rdv_relay;

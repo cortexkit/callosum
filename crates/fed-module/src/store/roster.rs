@@ -1319,38 +1319,43 @@ impl FedStore {
         &self,
         peers: &[(PublicKey, bool)],
     ) -> Result<bool, StoreError> {
-        const MARKER: &str = "profile_verified_to_roster_v1";
-        with_pairing_write_transaction(self, |tx| {
-            let already_applied: Option<String> = tx
-                .query_row(
-                    "SELECT name FROM fed_migration_markers WHERE name = ?1",
-                    rusqlite::params![MARKER],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if already_applied.is_some() {
-                return Ok(false);
-            }
-            for (peer, verified) in peers {
-                if !verified {
-                    continue;
-                }
-                tx.execute(
-                    "INSERT OR IGNORE INTO roster
+        with_pairing_write_transaction(self, |tx| migrate_profile_verified_conn(tx, peers))
+    }
+}
+
+pub(super) fn migrate_profile_verified_conn(
+    tx: &rusqlite::Connection,
+    peers: &[(PublicKey, bool)],
+) -> rusqlite::Result<bool> {
+    const MARKER: &str = "profile_verified_to_roster_v1";
+    let already_applied: Option<String> = tx
+        .query_row(
+            "SELECT name FROM fed_migration_markers WHERE name = ?1",
+            rusqlite::params![MARKER],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if already_applied.is_some() {
+        return Ok(false);
+    }
+    for (peer, verified) in peers {
+        if !verified {
+            continue;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO roster
                         (peer_pubkey_hex, provenance, roster_version, device_epoch,
                          org, account, membership_epoch, grant_ref,
                          session_assertion_anchor_ms)
                      VALUES (?1, 'local_verified', 1, 0, NULL, NULL, NULL, NULL, NULL)",
-                    rusqlite::params![peer.to_hex()],
-                )?;
-            }
-            tx.execute(
-                "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
-                rusqlite::params![MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
-            )?;
-            Ok(true)
-        })
+            rusqlite::params![peer.to_hex()],
+        )?;
     }
+    tx.execute(
+        "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
+        rusqlite::params![MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
+    )?;
+    Ok(true)
 }
 
 pub(super) fn roster_set_attestation_conn(

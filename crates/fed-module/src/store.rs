@@ -107,6 +107,7 @@ const SHARE_SESSIONS_SCHEMA: u32 = 50;
 const HUB_JOINED_SCHEMA: u32 = 76;
 const DECLARED_OPERATION_OFF_SCHEMA: u32 = 79;
 const DEVICE_ACCESS_SCHEMA: u32 = 81;
+const PAIRED_DEVICE_SCHEMA: u32 = 82;
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
@@ -373,6 +374,27 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         order_by: "peer_pubkey_hex",
     },
     TrustTableSpec {
+        name: "permission_groups",
+        columns: &["name", "expose", "share_operations"],
+        order_by: "name",
+    },
+    TrustTableSpec {
+        name: "paired_devices",
+        columns: &[
+            "public_key_hex",
+            "name",
+            "address",
+            "bind_session",
+            "permission_group",
+        ],
+        order_by: "public_key_hex",
+    },
+    TrustTableSpec {
+        name: "remote_pair_groups",
+        columns: &["class", "permission_group"],
+        order_by: "class",
+    },
+    TrustTableSpec {
         name: "remote_pair_permissions",
         columns: &["peer_pubkey_hex", "pairing_generation", "phone", "app"],
         order_by: "peer_pubkey_hex",
@@ -403,6 +425,7 @@ const NEVER_RESTORE_TABLES: &[&str] = &[
 const DERIVED_TABLES: &[&str] = &[
     "rdv_tombstone_summary",
     "rdv_tombstone_revision",
+    "device_configuration_state",
     "sqlite_sequence",
 ];
 
@@ -2107,6 +2130,12 @@ pub use pairing_cli::roster_cli_reenrolled_pending;
 pub use pairing_cli::roster_cli_set_class;
 use pairing_cli::*;
 
+mod paired_devices;
+pub use paired_devices::{
+    device_configuration_cli_read, device_configuration_cli_write, DeviceConfiguration,
+    PairedDevice, PermissionGroup,
+};
+
 mod rdv_cli;
 pub use rdv_cli::rdv_cli_delete_pairing_window;
 pub use rdv_cli::rdv_cli_join_notices;
@@ -2170,6 +2199,7 @@ source_files!(
         "store/ledger.rs",
         "store/hub.rs",
         "store/migrations.rs",
+        "store/paired_devices.rs",
         "store/pairing.rs",
         "store/enrollment.rs",
         "store/pairing_cli.rs",

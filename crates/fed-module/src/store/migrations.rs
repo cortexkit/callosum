@@ -1670,4 +1670,31 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             DROP TABLE declared_operation_off;
         ",
     },
+    Migration {
+        version: PAIRED_DEVICE_SCHEMA,
+        statements: "
+            CREATE TABLE permission_groups (
+                name TEXT PRIMARY KEY NOT NULL CHECK (name <> ''),
+                expose TEXT NOT NULL CHECK (json_valid(expose) AND json_type(expose) = 'array'),
+                share_operations TEXT NOT NULL CHECK (json_valid(share_operations) AND json_type(share_operations) = 'array')
+            ) WITHOUT ROWID;
+            CREATE TABLE paired_devices (
+                public_key_hex TEXT PRIMARY KEY NOT NULL CHECK (length(public_key_hex) = 64),
+                name TEXT NOT NULL,
+                address TEXT,
+                bind_session TEXT NOT NULL CHECK (bind_session <> ''),
+                permission_group TEXT REFERENCES permission_groups(name)
+            ) WITHOUT ROWID;
+            CREATE TABLE remote_pair_groups (
+                class TEXT PRIMARY KEY NOT NULL CHECK (class IN ('phone', 'app')),
+                permission_group TEXT NOT NULL REFERENCES permission_groups(name)
+            ) WITHOUT ROWID;
+            CREATE TABLE device_configuration_state (
+                id INTEGER PRIMARY KEY CHECK (id = 0),
+                revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 0),
+                legacy_import TEXT CHECK (legacy_import IS NULL OR json_valid(legacy_import))
+            );
+            INSERT INTO device_configuration_state (id, revision) VALUES (0, 0);
+         ",
+    },
 ];

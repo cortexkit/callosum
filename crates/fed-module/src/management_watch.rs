@@ -25,6 +25,7 @@ pub struct Signals {
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
+    device_configuration: watch::Sender<u64>,
 }
 /// Run one local management read on the blocking pool. These reads hold no
 /// state worth keeping across a failure, so a panicked or cancelled lookup
@@ -87,6 +88,15 @@ impl Signals {
     }
     pub(crate) fn device_removed_changes(&self) -> watch::Receiver<u64> {
         self.device_removed.subscribe()
+    }
+
+    pub(crate) fn notify_device_configuration(&self) {
+        self.device_configuration
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub fn device_configuration_changes(&self) -> watch::Receiver<u64> {
+        self.device_configuration.subscribe()
     }
 }
 

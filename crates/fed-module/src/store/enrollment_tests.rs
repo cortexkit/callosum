@@ -207,6 +207,7 @@ fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
     );
     drop(store);
     document.schema_version = 71;
+    remove_paired_device_tables(&mut document);
     document.tables.remove("device_access_choices");
     document.tables.remove("device_access_revisions");
     document.tables.remove("fed_enrollment_state");

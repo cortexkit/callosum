@@ -1,0 +1,511 @@
+//! One-time import of the former settings and paired-device file.
+
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+use fed_core::{
+    identity::PublicKey,
+    profile::{PeerExposureClass, Profile},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    settings::{self, DeveloperFlags},
+    store::{DeviceConfiguration, FedStore},
+};
+
+pub fn legacy_path(user_file: &Path) -> PathBuf {
+    std::env::var_os("FED_PROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_file.with_file_name("fed-profile.json"))
+}
+
+pub struct LegacyProfile {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    document: Value,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum Import {
+    Pending {
+        path: PathBuf,
+        digest: String,
+        overrides: Value,
+        write_settings: bool,
+    },
+    Complete {
+        summary: Option<String>,
+    },
+}
+
+fn record(value: &Import) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+fn hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+impl LegacyProfile {
+    /// Once the transaction has committed, the legacy document is never
+    /// parsed again, even if publishing the settings or archive was interrupted.
+    pub fn load(store: &FedStore, path: &Path) -> Result<Option<Self>, String> {
+        if store
+            .legacy_device_import()
+            .map_err(|error| error.to_string())?
+            .is_some()
+            || store
+                .device_configuration_revision()
+                .map_err(|error| error.to_string())?
+                != 0
+        {
+            return Ok(None);
+        }
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "read old device configuration {}: {error}",
+                    path.display()
+                ))
+            }
+        };
+        let document = fed_core::strict_json::parse(&bytes)
+            .map_err(|error| format!("old device configuration: {error}"))?;
+        Ok(Some(Self {
+            path: fs::canonicalize(path).map_err(|error| error.to_string())?,
+            bytes,
+            document,
+        }))
+    }
+
+    pub fn identity_path(&self) -> Option<PathBuf> {
+        self.document
+            .get("device_key_path")?
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    }
+
+    pub fn token_path(&self) -> Option<PathBuf> {
+        self.document
+            .pointer("/rendezvous/device_token_path")?
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    }
+
+    pub fn commit(
+        self,
+        store: &FedStore,
+        own: PublicKey,
+        unstamped: bool,
+        flags: DeveloperFlags,
+    ) -> Result<(), String> {
+        let mut document = self.document;
+        let mut legacy_verified = Vec::new();
+        if let Some(peers) = document.get_mut("peers").and_then(Value::as_array_mut) {
+            for peer in peers {
+                let Some(verified) = peer
+                    .as_object_mut()
+                    .and_then(|peer| peer.remove("verified"))
+                else {
+                    continue;
+                };
+                let verified = verified
+                    .as_bool()
+                    .ok_or("old device verification value must be boolean")?;
+                let key = peer
+                    .get("public_key_hex")
+                    .and_then(Value::as_str)
+                    .ok_or("old device is missing its public key")?;
+                legacy_verified.push((
+                    PublicKey::from_hex(key).map_err(|error| error.to_string())?,
+                    verified,
+                ));
+            }
+        }
+        let classes = store
+            .roster_entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter_map(|(key, entry)| Some((key, entry.device_class?.exposure_class())))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let profile = Profile::parse_with_roster_classes(&document.to_string(), own, |key| {
+            classes
+                .get(&key)
+                .copied()
+                .unwrap_or(PeerExposureClass::Other)
+        })
+        .map_err(|error| format!("old device configuration: {error}"))?;
+        let overrides = overrides(&profile);
+        // When settings require daemon approval we only report the old values,
+        // even if the current process cannot use an old development endpoint.
+        if unstamped {
+            settings::Settings::validate("callosum", Some(overrides.clone()), flags)?;
+        }
+        let pending = Import::Pending {
+            path: self.path,
+            digest: hash(&self.bytes),
+            overrides,
+            write_settings: unstamped,
+        };
+        store
+            .commit_legacy_device_import(
+                &DeviceConfiguration::from_profile(&profile),
+                &legacy_verified,
+                &record(&pending)?,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+}
+
+fn overrides(profile: &Profile) -> Value {
+    let defaults = settings::Settings::default();
+    let mut result = json!({});
+    if let Some(listen) = profile
+        .listen_addr
+        .as_deref()
+        .filter(|listen| !listen.is_empty())
+    {
+        result["network"]["listen_address"] = json!(listen);
+    }
+    if profile.mdns_advertise != defaults.restart.mdns_advertise {
+        result["network"]["announce_on_local_network"] = json!(profile.mdns_advertise);
+    }
+    if profile.wan_port_mapping != defaults.live.wan_port_mapping {
+        result["network"]["router_port_mapping"] = json!(profile.wan_port_mapping);
+    }
+    if let Some(cloud) = &profile.rendezvous {
+        if cloud.control_url != defaults.restart.control_url {
+            result["cloud"]["service_url"] = json!(cloud.control_url);
+        }
+        if cloud.relay_base_url.trim_end_matches('/') != defaults.restart.relay_url {
+            result["cloud"]["relay_url"] = json!(cloud.relay_base_url);
+        }
+    }
+    if profile.audit_retention_ms != defaults.live.audit_retention_ms {
+        result["audit"]["keep_days"] = json!(profile.audit_retention_ms.div_ceil(86_400_000));
+    }
+    if profile.audit_max_rows != defaults.live.audit_max_rows {
+        result["audit"]["max_records"] = json!(profile.audit_max_rows);
+    }
+    result
+}
+
+fn parent(path: &Path) -> io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no directory"))
+}
+
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Publish without replacing a person's concurrent edit. The temporary file
+/// lives in the destination directory even when the legacy file does not.
+fn publish_new(path: &Path, body: &[u8]) -> io::Result<bool> {
+    let dir = parent(path)?;
+    fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!(".callosum-import-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    let result = (|| {
+        file.write_all(body)?;
+        file.sync_all()?;
+        match fs::hard_link(&temporary, path) {
+            Ok(()) => {
+                sync_dir(dir)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    })();
+    drop(file);
+    let _ = fs::remove_file(&temporary);
+    result
+}
+
+fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<()> {
+    let different = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "old device configuration changed during import; keeping both files",
+        )
+    };
+    match fs::read(source) {
+        Ok(bytes) => {
+            if hash(&bytes) != digest {
+                return Err(different());
+            }
+            if !publish_new(destination, &bytes)? && hash(&fs::read(destination)?) != digest {
+                return Err(different());
+            }
+            // The archive must survive loss of power before unlinking the old name.
+            sync_dir(parent(destination)?)?;
+            fs::remove_file(source)?;
+            sync_dir(parent(source)?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if hash(&fs::read(destination)?) == digest {
+                Ok(())
+            } else {
+                Err(different())
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub struct FinishedImport {
+    pub settings_written: bool,
+    pub summary: Option<String>,
+}
+
+/// Apply file steps only after the transaction commits. Either completed step
+/// can be observed and resumed on a later start without repeating the import.
+pub fn finish(
+    store: &FedStore,
+    user_file: &Path,
+    unstamped: bool,
+) -> Result<FinishedImport, String> {
+    let persisted = store
+        .legacy_device_import()
+        .map_err(|error| error.to_string())?;
+    let Some(value) = persisted else {
+        return Ok(FinishedImport {
+            settings_written: false,
+            summary: None,
+        });
+    };
+    let state: Import = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let Import::Pending {
+        path,
+        digest,
+        overrides,
+        write_settings,
+    } = state
+    else {
+        let Import::Complete { summary } = state else {
+            unreachable!()
+        };
+        return Ok(FinishedImport {
+            settings_written: false,
+            summary,
+        });
+    };
+    let has_overrides = overrides != json!({});
+    let write_settings = write_settings && unstamped;
+    let published = if has_overrides && write_settings {
+        publish_new(user_file, format!("{overrides}\n").as_bytes()).map_err(|error| {
+            format!("publish imported settings {}: {error}", user_file.display())
+        })?
+    } else {
+        false
+    };
+    let summary = (has_overrides && !write_settings).then(|| {
+        format!(
+            "Set these settings from the previous configuration in desktop Settings: {overrides}"
+        )
+    });
+    archive(
+        &path,
+        &store.data_dir().join("fed-profile.imported.json"),
+        &digest,
+    )
+    .map_err(|error| {
+        format!(
+            "archive old device configuration {}: {error}",
+            path.display()
+        )
+    })?;
+    store
+        .complete_legacy_device_import(&record(&Import::Complete {
+            summary: summary.clone(),
+        })?)
+        .map_err(|error| error.to_string())?;
+    Ok(FinishedImport {
+        settings_written: published,
+        summary,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+    use fed_core::identity::DeviceKeypair;
+
+    struct Rig {
+        root: PathBuf,
+        user_file: PathBuf,
+        old_file: PathBuf,
+        own: PublicKey,
+        store: FedStore,
+    }
+
+    impl Rig {
+        fn new(doc: &Value) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("callosum-import-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join("data")).unwrap();
+            let user_file = root.join("callosum.jsonc");
+            let old_file = root.join("fed-profile.json");
+            fs::write(&old_file, doc.to_string()).unwrap();
+            let store = FedStore::open(&StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: root.join("data/store.db").to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap();
+            let own = DeviceKeypair::generate().unwrap().public();
+            Self {
+                root,
+                user_file,
+                old_file,
+                own,
+                store,
+            }
+        }
+
+        fn commit(&self, unstamped: bool) {
+            LegacyProfile::load(&self.store, &self.old_file)
+                .unwrap()
+                .unwrap()
+                .commit(&self.store, self.own, unstamped, DeveloperFlags::default())
+                .unwrap();
+        }
+
+        fn finish(&self, unstamped: bool) -> FinishedImport {
+            finish(&self.store, &self.user_file, unstamped).unwrap()
+        }
+
+        fn archive_path(&self) -> PathBuf {
+            self.root.join("data/fed-profile.imported.json")
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn profile_import_six_devices_and_groups_omits_default_cloud_urls() {
+        let mut profile = json!({
+            "device_key_path":"legacy-key", "listen_addr":"0.0.0.0:7841",
+            "rendezvous":{"account":true,"control_url":"wss://rdv.cortexkit.io/v1/ws","relay_base_url":"wss://rdv.cortexkit.io","device_token_path":"legacy-token"},
+            "remote_pairing":{"profiles":{"phone":"group0","app":"group1"}},
+            "peers":[], "expose_profiles":{},
+        });
+        for index in 0..6 {
+            let name = format!("group{index}");
+            let expose = (0..if index == 5 { 159 } else { index })
+                .map(|i| json!({"module":"demo","operation":format!("tool.{i}")}))
+                .collect::<Vec<_>>();
+            profile["expose_profiles"][&name] = json!({"expose":expose});
+            profile["peers"].as_array_mut().unwrap().push(json!({
+                "name":format!("Device {index}"),"public_key_hex":DeviceKeypair::generate().unwrap().public().to_hex(),
+                "expose_profile":name,"bind_identity":{"session":"paired-session"},
+            }));
+        }
+        let rig = Rig::new(&profile);
+        rig.commit(true);
+        let state = rig.store.device_configuration().unwrap();
+        assert_eq!(state.devices.len(), 6);
+        assert_eq!(state.groups.len(), 6);
+        assert_eq!(state.groups["group5"].expose.len(), 159);
+        assert_eq!(state.remote_pair_groups["app"], "group1");
+        assert!(rig.finish(true).settings_written);
+        let written: Value = serde_json::from_slice(&fs::read(&rig.user_file).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            json!({"network":{"listen_address":"0.0.0.0:7841"}})
+        );
+        assert_eq!(
+            fs::read(rig.archive_path()).unwrap(),
+            profile.to_string().as_bytes()
+        );
+    }
+
+    #[test]
+    fn profile_import_resumes_after_commit_and_after_archive_without_reapplying_policy() {
+        let original = json!({"device_key_path":"legacy-key","wan_port_mapping":false});
+        let rig = Rig::new(&original);
+        rig.commit(true);
+        assert!(rig.old_file.exists());
+        assert!(!rig.archive_path().exists());
+        assert!(!rig.user_file.exists());
+        assert!(LegacyProfile::load(&rig.store, &rig.old_file)
+            .unwrap()
+            .is_none());
+        // Simulate exit after both file publications but before the final store marker.
+        let override_bytes = br#"{"network":{"router_port_mapping":false}}"#;
+        assert!(publish_new(&rig.user_file, override_bytes).unwrap());
+        archive(
+            &rig.old_file,
+            &rig.archive_path(),
+            &hash(original.to_string().as_bytes()),
+        )
+        .unwrap();
+        assert!(!rig.finish(true).settings_written);
+        assert!(!rig.old_file.exists());
+        assert_eq!(fs::read(&rig.user_file).unwrap(), override_bytes);
+        assert!(!rig.finish(true).settings_written);
+        assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn profile_import_maps_router_opt_out_and_handles_stamped_or_empty_settings() {
+        let profile = json!({"device_key_path":"legacy-key","wan_port_mapping":false});
+        let unstamped = Rig::new(&profile);
+        unstamped.commit(true);
+        assert!(unstamped.finish(true).settings_written);
+        assert_eq!(
+            fs::read_to_string(&unstamped.user_file).unwrap().trim(),
+            r#"{"network":{"router_port_mapping":false}}"#
+        );
+
+        let stamped = Rig::new(&profile);
+        stamped.commit(false);
+        let result = stamped.finish(false);
+        assert!(!stamped.user_file.exists());
+        assert!(result
+            .summary
+            .as_deref()
+            .unwrap()
+            .contains(r#"{"network":{"router_port_mapping":false}}"#));
+        assert_eq!(stamped.finish(false).summary, result.summary);
+
+        let default = Rig::new(&json!({"device_key_path":"legacy-key"}));
+        default.commit(true);
+        assert!(!default.finish(true).settings_written);
+        assert!(!default.user_file.exists());
+    }
+}
