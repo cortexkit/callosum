@@ -2098,8 +2098,8 @@ Cancelling only narrows access, so it needs no prompt.
 ## Local remote pairing
 
 These operations require a direct caller. They drive the computer roles in
-fed-wire §3.10 (`fed-wire.md`): C, the computer already paired with the target
-computer T that supplies the second screen, and T itself. They cannot start the
+fed-wire §3.10 (`fed-wire.md`): the target computer (T) and the computer (C)
+already paired with it that supplies the second screen. They cannot start the
 new device's side of the ceremony.
 
 - `callosum.remote_pairing_candidates_read {}` replies with `{"devices":[…]}`.

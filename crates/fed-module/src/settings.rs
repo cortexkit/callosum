@@ -53,7 +53,7 @@ pub fn document() -> Value {
         json!({
             "network": group("Network", json!({
                 "listen_address": leaf(json!({"type":"string", "default":""}), "Listen address", "Address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
-                "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), "Announce on the local network", "Let other devices on this network discover this device. The announcement is visible to anyone on the local network.", "module_restart"),
+                "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network.", "module_restart"),
                 "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), "Router port mapping", "Ask the router to map a port for incoming device connections.", "live"),
             })),
             "cloud": group("Cloud", json!({

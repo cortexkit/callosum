@@ -331,13 +331,18 @@ pub fn finish(
     let has_overrides = overrides != json!({});
     let write_settings = write_settings && unstamped;
     let published = if has_overrides && write_settings {
-        publish_new(user_file, format!("{overrides}\n").as_bytes()).map_err(|error| {
-            format!("publish imported settings {}: {error}", user_file.display())
-        })?
+        match publish_new(user_file, format!("{overrides}\n").as_bytes()) {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(target: "callosum", path = %user_file.display(), %error,
+                    "could not publish imported settings; listing the values in health instead");
+                false
+            }
+        }
     } else {
         false
     };
-    let summary = (has_overrides && !write_settings).then(|| {
+    let summary = (has_overrides && !published).then(|| {
         format!(
             "Set these settings from the previous configuration in desktop Settings: {overrides}"
         )
@@ -491,6 +496,45 @@ mod tests {
         assert_eq!(fs::read(&rig.user_file).unwrap(), override_bytes);
         assert!(!rig.finish(true).settings_written);
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn profile_import_reports_overrides_without_overwriting_existing_settings() {
+        let rig = Rig::new(&json!({"device_key_path":"legacy-key","listen_addr":"0.0.0.0:7841"}));
+        let existing = b"// Keep this edit\n{\"network\":{\"router_port_mapping\":false}}\n";
+        fs::write(&rig.user_file, existing).unwrap();
+        rig.commit(true);
+
+        let result = rig.finish(true);
+        assert!(!result.settings_written);
+        assert_eq!(fs::read(&rig.user_file).unwrap(), existing);
+        assert_eq!(
+            result.summary.as_deref(),
+            Some("Set these settings from the previous configuration in desktop Settings: {\"network\":{\"listen_address\":\"0.0.0.0:7841\"}}")
+        );
+        assert!(rig.archive_path().is_file());
+        assert_eq!(rig.finish(true).summary, result.summary);
+    }
+
+    #[test]
+    fn profile_import_reports_overrides_when_settings_cannot_be_written() {
+        let rig = Rig::new(&json!({"device_key_path":"legacy-key","wan_port_mapping":false}));
+        rig.commit(true);
+        let blocked_parent = rig.root.join("not-a-directory");
+        fs::write(&blocked_parent, b"not a directory").unwrap();
+        let user_file = blocked_parent.join("callosum.jsonc");
+
+        let result = finish(&rig.store, &user_file, true).unwrap();
+        assert!(!result.settings_written);
+        assert_eq!(
+            result.summary.as_deref(),
+            Some("Set these settings from the previous configuration in desktop Settings: {\"network\":{\"router_port_mapping\":false}}")
+        );
+        assert!(rig.archive_path().is_file());
+        assert_eq!(
+            finish(&rig.store, &user_file, true).unwrap().summary,
+            result.summary
+        );
     }
 
     #[test]

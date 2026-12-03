@@ -312,12 +312,7 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 - **The store** is a database at `cortexkit/callosum/store.db` in the CortexKit
   data directory. On Linux and macOS, that's `$XDG_DATA_HOME`, or
   `~/.local/share` when it isn't set. On Windows, the daemon defaults to
-  `%LOCALAPPDATA%\cortexkit\callosum\store.db`. Commands that open the store
-  directly currently look in `%APPDATA%\cortexkit\callosum\store.db` instead.
-  If those variables are unset, the daemon uses `%USERPROFILE%\AppData\Local`
-  and the commands use `%USERPROFILE%\AppData\Roaming`.
-  If those locations differ, set `FED_STORE_PATH` to the daemon's store before
-  running those commands. `XDG_DATA_HOME` overrides both defaults.
+  `%LOCALAPPDATA%\cortexkit\callosum\store.db`.
   It holds your paired devices and their types, pairing records, sharing
   switches, removal history, and a record of each device's calls. That record
   never includes call contents. Successful reads are counted per minute rather
@@ -340,10 +335,10 @@ before they take effect:
   computer its own hub.
 
 Approving a join or a removal also needs the 12-digit code of that device.
-A small settings change is approved with this computer's own prompt. A larger
-one, or a change to settings approval itself, goes to a paired phone, which
-signs your answer after a biometric or passcode check. Connected Devices
-checks that signature before it accepts the answer.
+A small settings change (one whose summary fits in this computer's prompt) is
+approved there. A larger one, or a change to settings approval itself, goes to
+a paired phone, which signs your answer after a biometric or passcode check.
+Connected Devices checks that signature before it accepts the answer.
 
 Turning a switch off, unpairing, and cancelling a join request don't need a
 prompt.
@@ -376,13 +371,15 @@ prompt.
 
 Open the desktop **Settings** page and choose **Connected Devices** to change
 these settings. The daemon manages `<config home>/cortexkit/callosum.jsonc`.
-On an install with a configuration stamp, changes go through settings review.
+On Windows, that defaults to `%APPDATA%\cortexkit\callosum.jsonc`.
+On an install where settings changes need your approval (`ck config status`
+shows it), a change waits for that approval.
 Leave a field out to use its default; `null` is not a setting value.
 
 Paired devices and permission groups are not settings. Connected Devices keeps
 them in its store; change them through pairing, the device-access screen, or
-the commands below. A trust backup carries them with the rest of the pairing
-records.
+the commands below. A backup made with `ck callosum trust export` carries them
+with the rest of the pairing records.
 
 ### Network
 

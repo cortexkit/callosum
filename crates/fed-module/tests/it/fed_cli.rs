@@ -1429,27 +1429,40 @@ fn machine_id_data_home_precedence_uses_explicit_environment() {
         }
     };
     let scenarios = [
-        ("xdg", "appdata", "userprofile", true, Some(MACHINE_X)),
-        ("", "appdata", "userprofile", true, windows_id(MACHINE_Y)),
+        ("xdg", "localappdata", "userprofile", true, Some(MACHINE_X)),
+        (
+            "",
+            "localappdata",
+            "userprofile",
+            true,
+            windows_id(MACHINE_Y),
+        ),
         ("", "", "userprofile", true, windows_id(MACHINE_Z)),
         ("", "", "", true, Some(MACHINE_X)),
         ("", "", "", false, None),
     ];
-    for (number, (xdg, appdata, profile, has_home, expected)) in scenarios.into_iter().enumerate() {
+    for (number, (xdg, localappdata, profile, has_home, expected)) in
+        scenarios.into_iter().enumerate()
+    {
         let case = machine_id_case(
             &format!("machine-home-precedence-{number}"),
             Some(MACHINE_X),
         );
         let home = case.temp.path.join("home");
         write_machine_id_file(&case.temp.path.join("xdg"), &format!("{MACHINE_X}\n"));
-        write_machine_id_file(&case.temp.path.join("appdata"), &format!("{MACHINE_Y}\n"));
+        write_machine_id_file(
+            &case.temp.path.join("localappdata"),
+            &format!("{MACHINE_Y}\n"),
+        );
+        // Roaming config is never a candidate for the data directory.
+        write_machine_id_file(&case.temp.path.join("appdata"), "not a machine id\n");
         write_machine_id_file(
             &case
                 .temp
                 .path
                 .join("userprofile")
                 .join("AppData")
-                .join("Roaming"),
+                .join("Local"),
             &format!("{MACHINE_Z}\n"),
         );
         write_machine_id_file(
@@ -1472,12 +1485,47 @@ fn machine_id_data_home_precedence_uses_explicit_environment() {
         };
         // Subprocess environments isolate concurrent tests, and the working
         // directory is the case folder that holds the relative-fallback file.
-        let output = cli_command()
-            .current_dir(&case.temp.path)
-            .env("XDG_DATA_HOME", value(xdg))
-            .env("APPDATA", value(appdata))
-            .env("USERPROFILE", value(profile))
-            .env("HOME", if has_home { home } else { PathBuf::new() })
+        let command = || {
+            let mut command = cli_command();
+            command
+                .current_dir(&case.temp.path)
+                .env("XDG_DATA_HOME", value(xdg))
+                .env("LOCALAPPDATA", value(localappdata))
+                .env("APPDATA", value("appdata"))
+                .env("USERPROFILE", value(profile))
+                .env(
+                    "HOME",
+                    if has_home {
+                        home.clone()
+                    } else {
+                        PathBuf::new()
+                    },
+                )
+                .env_remove("FED_STORE_PATH");
+            command
+        };
+        if let Some(id) = expected {
+            let data_home = match id {
+                MACHINE_X if !xdg.is_empty() => value(xdg),
+                MACHINE_X => home.join(".local/share"),
+                MACHINE_Y => value(localappdata),
+                MACHINE_Z => value(profile).join("AppData/Local"),
+                _ => unreachable!("unknown machine-id fixture"),
+            };
+            let store = data_home.join("cortexkit/callosum/store.db");
+            std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+            let key = case.temp.path.join("identity.key");
+            let (_, fingerprint) = keygen(&key);
+            seed_cli_identity(&store, &key);
+            let result = command().arg("fingerprint").output().unwrap();
+            assert!(
+                result.status.success(),
+                "default store for case {number}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), fingerprint);
+        }
+        let output = command()
             .args([
                 "trust",
                 "import",

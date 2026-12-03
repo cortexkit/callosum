@@ -166,6 +166,7 @@ when needed.
 
 The store is `--store` or
 `FED_STORE_PATH`, else the daemon's data-home path `cortexkit/callosum/store.db`.
+On Windows, the default is `%LOCALAPPDATA%\cortexkit\callosum\store.db`.
 Start the daemon once to migrate the store and sync the account registry,
 including device names. The CLI never migrates a store. Registry rows carry no
 machine ids, so these forms use the v1 pairing code, also for phones. Selecting
@@ -545,10 +546,10 @@ next module start. See the [settings reference](module/callosum.md#settings).
 When upgrading an older install, the first start imports the devices and
 permission groups from `fed-profile.json`. `FED_PROFILE` selects a non-default
 legacy input for that import only. The old file is then moved to the managed
-data folder as `fed-profile.imported.json`. An unstamped daemon writes any
-non-default values to `callosum.jsonc` only if that settings file does not exist.
-On a stamped install, the health summary lists those values so you can set and
-approve them in desktop Settings.
+data folder as `fed-profile.imported.json`. If settings changes don't need
+approval, Connected Devices writes non-default values to `callosum.jsonc` only
+if that file does not exist. The health summary lists any values that were not
+written so you can set them in desktop Settings.
 
 ### LAN mDNS discovery
 
