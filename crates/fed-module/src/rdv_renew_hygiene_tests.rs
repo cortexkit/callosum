@@ -149,6 +149,7 @@ async fn transport_failures_are_reported_by_kind() {
 }
 
 fn native(timeout: Duration) -> impl RenewalHttp {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     probes::native_http(
         reqwest::Client::builder()
             .no_proxy()

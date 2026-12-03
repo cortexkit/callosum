@@ -61,6 +61,10 @@ extern crate self as cortexkit_fed_client;
 #[path = "exactly_once_tests/mod.rs"]
 mod exactly_once;
 
+#[cfg(test)]
+#[path = "../../fed-module/tests/support/hybrid_tls.rs"]
+mod hybrid_tls;
+
 #[cfg(feature = "test-probes")]
 #[doc(hidden)]
 pub mod test_probes {

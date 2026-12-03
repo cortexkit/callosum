@@ -270,7 +270,7 @@ where
         }
         url.set_query(None);
         url.set_fragment(None);
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls_config = ClientConfig::builder()
             .with_root_certificates(roots)

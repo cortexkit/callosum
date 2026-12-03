@@ -152,6 +152,7 @@ pub(crate) mod tests {
 
     impl Harness {
         pub(crate) fn new(remaining_ms: i64) -> Self {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let root = std::env::temp_dir().join(format!("rdv-renew-{}", uuid::Uuid::new_v4()));
             let path = root.join("fed-device-token.json");
             let keypair = Arc::new(DeviceKeypair::generate().unwrap());
@@ -1415,6 +1416,7 @@ pub(crate) mod tests {
                 reply.status, reply.body.len()).as_bytes()).await.unwrap();
             socket.write_all(&reply.body).await.unwrap();
         });
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let native = probes::native_http(
             reqwest::Client::builder()
                 .no_proxy()

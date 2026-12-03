@@ -79,6 +79,9 @@ pub mod cpair_runtime;
 mod device_access;
 pub mod device_approvals;
 pub mod devices_read;
+#[cfg(test)]
+#[path = "../tests/support/hybrid_tls.rs"]
+mod hybrid_tls;
 #[path = "runtime/remote_pair.rs"]
 pub mod remote_pair_runtime;
 pub mod sharing;
