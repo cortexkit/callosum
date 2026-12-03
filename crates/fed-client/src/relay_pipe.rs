@@ -509,3 +509,50 @@ pub fn map_relay_noise_error(error: TransportError) -> RelayDialError {
         other => RelayDialError::Noise(other.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fed_core::{
+        identity::DeviceKeypair,
+        rdv::{DecimalString, PipeSide, RelayGrant},
+    };
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn relay_prefers_hybrid_tls_with_x25519_fallback() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("wss://{}", listener.local_addr().unwrap());
+        let pipe_id = "01JTESTREAYZPJPE0000000000";
+        let key = DeviceKeypair::generate().unwrap();
+        let ticket = RelayGrantTicket::received_now(
+            "test-account".into(),
+            origin.clone(),
+            false,
+            RelayGrant {
+                of_seq: None,
+                server_seq: DecimalString::new("1").unwrap(),
+                pipe_id: pipe_id.into(),
+                relay_url: format!("{origin}/v1/pipe/{pipe_id}"),
+                pipe_token: URL_SAFE_NO_PAD.encode(b"relay-test-token"),
+                side: PipeSide::A,
+                peer: key.public().to_hex(),
+                issued_at_ms: DecimalString::new("1").unwrap(),
+                expires_at_ms: DecimalString::new("60001").unwrap(),
+            },
+        );
+        let dial = connect_relay_carrier_with_ready_deadline(
+            &key,
+            &key,
+            &ticket,
+            relay_setup_deadline(&ticket).unwrap(),
+            |_| {},
+        );
+        let (_, result) = tokio::join!(
+            crate::hybrid_tls::assert_loopback_client_hello(listener),
+            dial
+        );
+        assert!(matches!(result, Err(RelayDialError::WebSocket(_))));
+    }
+}

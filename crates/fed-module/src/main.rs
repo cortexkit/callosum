@@ -189,6 +189,7 @@ fn migrate_profile_legacy_verified(
 }
 
 fn main() -> ExitCode {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // This one binary plays both roles by argv. subc supervises it with
     // `--subc <connection-file>` (serve mode); any other invocation is the
     // operator CLI (`ck-callosum <cmd>` directly, or transparently via the `ck callosum`
@@ -4543,6 +4544,7 @@ mod tests {
     }
 
     pub(super) fn test_secret_source(path: &Path) -> Arc<fed_module::secret_source::SecretSource> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         fed_module::secret_source::SecretSource::for_test(
             path,
             Arc::new(DeviceKeypair::generate().unwrap()),

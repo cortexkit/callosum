@@ -559,6 +559,32 @@ async fn verdict_store_calls_run_off_the_async_worker() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn address_echo_prefers_hybrid_tls_with_x25519_fallback() {
+    let (dir, store) = temp_store("address-echo-hybrid-tls");
+    let secrets = crate::secret_source::SecretSource::from_keypair(
+        Arc::new(fed_core::identity::DeviceKeypair::generate().unwrap()),
+        store,
+    );
+    let echo = RendezvousAddressEcho::from_control_url("wss://127.0.0.1/v1/ws", Arc::new(secrets))
+        .unwrap();
+    let groups = &echo.tls_config.crypto_provider().kx_groups;
+    assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+    assert!(groups
+        .iter()
+        .any(|group| group.name() == rustls::NamedGroup::X25519));
+    let mut client = rustls::ClientConnection::new(
+        Arc::clone(&echo.tls_config),
+        "rdv.example".try_into().unwrap(),
+    )
+    .unwrap();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    crate::hybrid_tls::assert_client_hello(&hello);
+    drop(echo);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn echo_credential_read_runs_off_the_async_worker() {
     let missing = std::env::temp_dir().join(format!(

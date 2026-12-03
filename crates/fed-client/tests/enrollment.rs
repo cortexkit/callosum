@@ -231,6 +231,7 @@ fn pin() -> AccountSigningKeyPin {
 }
 
 fn client(store: Arc<Memory>, device: Arc<DeviceKeypair>, use_push: bool) -> EnrollmentClient {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let push = use_push.then(|| store.clone() as Arc<dyn PushSealProvider>);
     EnrollmentClient::new(store.clone(), store, device.clone(), device, push)
 }
@@ -507,6 +508,7 @@ fn staged_enrollment_client(
     device: Arc<DeviceKeypair>,
     push: Arc<LimitedPush>,
 ) -> EnrollmentClient {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     EnrollmentClient::new(store.clone(), store, device.clone(), device, Some(push))
         .with_insecure_http(true)
 }
@@ -1541,6 +1543,7 @@ impl fed_core::identity::CloudSigner for MissingSigner {
 
 #[tokio::test]
 async fn enrollment_refuses_missing_signer_before_staging_or_network() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let store = Arc::new(Memory::default());
     let device = Arc::new(DeviceKeypair::generate().unwrap());
     let client = EnrollmentClient::new(
