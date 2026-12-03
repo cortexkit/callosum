@@ -2428,10 +2428,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         // that requires ledgering has no durable caller intent and must not execute.
         let requires_ledger = if consent_key_call {
             crate::consent_key::is_mutating(&canonical.name)
-        } else if own_declared_operation_call {
-            canonical.name == phone_switches::OWN_SET
         } else {
-            Self::surface_requires_ledger(local, surface_kind, &canonical.name)
+            !own_declared_operation_call
+                && Self::surface_requires_ledger(local, surface_kind, &canonical.name)
         };
         if declared_pure && requires_ledger {
             return Err(PreAdmissionRefusal::new(

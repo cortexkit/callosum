@@ -522,9 +522,11 @@ needed. A simulator, an app, a computer, or a phone without that proof gets no
 access from those declarations. Their configured profiles and sharing switches
 keep working as before.
 
-In **Connected Devices**, look for the phone's declared operations. Turn off
-an optional operation to withdraw its automatic grant for that phone only. If
-the row also says it is granted by the expose profile, the operation remains
+Only the computer (through the desktop app or `ck`), never the device the
+switch limits, can change a declared-operation switch. In **Connected Devices**,
+look for the phone's declared operations. Turn off an optional operation to
+withdraw its automatic grant for that phone only. If the row also says it is
+granted by the expose profile, the operation remains
 reachable until you remove it from that profile. You cannot turn off a required
 operation, but if you turned it off while it was optional, it stays off until
 you turn it back on. Trust backups preserve off switches; unpairing or pairing

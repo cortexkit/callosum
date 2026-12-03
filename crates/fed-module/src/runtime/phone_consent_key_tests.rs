@@ -270,7 +270,6 @@ async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_c
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
-            {"name": "callosum.own_declared_operation_set", "kind": "mutate"},
         ]))
     );
     for (class, release_build) in [

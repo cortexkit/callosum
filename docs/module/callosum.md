@@ -196,7 +196,8 @@ Turning a switch on asks for your approval. Turning it off doesn't.
 - The desktop app's **Computers** view shows each paired computer's sharing
   switches and whether each is on.
 - A phone that proves it runs a release build also gets the app operations that
-  your local modules declare. You can turn optional ones off for that phone.
+  your local modules declare. Only the computer (through the desktop app or
+  `ck`), never the device the switch limits, can turn optional ones off or back on.
 
 To change a permission group, edit it with
 `ck callosum expose add|remove <file> --profile <group> --module <module> --tool <tool>`

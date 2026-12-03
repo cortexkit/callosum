@@ -309,7 +309,6 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
-            {"name": "callosum.own_declared_operation_set", "kind": "mutate"},
             {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
         ]))
     );

@@ -1,0 +1,156 @@
+{
+  "cases": [
+    {
+      "reply": {
+        "type": "open"
+      },
+      "request": {
+        "op": "callosum.own_declared_operations_watch",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "operations": [
+          {
+            "also_granted": false,
+            "description": "Search the notes on this computer.",
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "search",
+            "required": false,
+            "surface": "tool",
+            "title": "Search notes"
+          },
+          {
+            "also_granted": true,
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "write",
+            "required": true,
+            "surface": "tool"
+          }
+        ]
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    },
+    {
+      "body": {
+        "operations": [
+          {
+            "also_granted": false,
+            "description": "Search the notes on this computer.",
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "search",
+            "required": false,
+            "surface": "tool",
+            "title": "Search notes"
+          },
+          {
+            "also_granted": true,
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "write",
+            "required": true,
+            "surface": "tool"
+          }
+        ]
+      },
+      "kind": "response",
+      "request": {
+        "method": "callosum.own_declared_operations_read",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "operations": [
+          {
+            "also_granted": false,
+            "description": "Search the notes on this computer.",
+            "enabled": false,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "search",
+            "required": false,
+            "surface": "tool",
+            "title": "Search notes"
+          },
+          {
+            "also_granted": true,
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "write",
+            "required": true,
+            "surface": "tool"
+          }
+        ]
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    },
+    {
+      "body": {
+        "operations": [
+          {
+            "also_granted": false,
+            "description": "Search the notes on this computer.",
+            "enabled": false,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "search",
+            "required": false,
+            "surface": "tool",
+            "title": "Search notes"
+          },
+          {
+            "also_granted": true,
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "write",
+            "required": true,
+            "surface": "tool"
+          }
+        ]
+      },
+      "kind": "response",
+      "request": {
+        "method": "callosum.own_declared_operations_read",
+        "params": {}
+      }
+    },
+    {
+      "body": {
+        "operations": [
+          {
+            "also_granted": false,
+            "description": "Search the notes on this computer.",
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "search",
+            "required": false,
+            "surface": "tool",
+            "title": "Search notes"
+          },
+          {
+            "also_granted": true,
+            "enabled": true,
+            "module": "remote",
+            "module_name": "Notes",
+            "name": "write",
+            "required": true,
+            "surface": "tool"
+          }
+        ]
+      },
+      "notice": "callosum.own_declared_operations_watch"
+    }
+  ]
+}
