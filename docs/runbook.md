@@ -1220,7 +1220,8 @@ computer would then see this one under its name.
 ## Local prefrontal integration
 
 The daemon catalog must register the prefrontal module as `prefrontal`.
-Callosum sends agent inbox notices and flow display lookups to that module ID.
+Callosum sends agent inbox notices to that module ID. Flow display lookups go to
+the `basal` module, which owns flow installs.
 The local push and remote-provider operations require the caller identity
 `reserved:prefrontal`, which the daemon stamps; a request body cannot supply
 it. See [the local caller policy](push-wire.md#local-management-caller-policy).

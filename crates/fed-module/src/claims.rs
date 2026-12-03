@@ -393,7 +393,9 @@ pub(crate) async fn with_local_name(
         }});
         records
             .call_management(
-                "prefrontal",
+                // Basal owns flow installs and approvals, so it holds the
+                // title the person sees for a flow.
+                "basal",
                 request.to_string().into_bytes(),
                 std::time::Duration::from_secs(2),
             )
@@ -864,7 +866,7 @@ mod tests {
             body: Vec<u8>,
             timeout: std::time::Duration,
         ) -> Result<Vec<u8>, String> {
-            assert_eq!(module, "prefrontal");
+            assert_eq!(module, "basal");
             assert_eq!(timeout, std::time::Duration::from_secs(2));
             assert_eq!(
                 serde_json::from_slice::<Value>(&body).unwrap(),
