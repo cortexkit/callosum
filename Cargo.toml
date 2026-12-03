@@ -25,9 +25,9 @@ members = ["crates/fed-core", "crates/fed-module", "crates/fed-client"]
 # block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
 subc-protocol = "=0.39.0"
-subc-transport = "=0.18.6"
-subc-control = "=0.47.0"
-subc-client-rs = "=0.46.0"
+subc-transport = "=0.19.0"
+subc-control = "=0.47.1"
+subc-client-rs = "=0.47.2"
 # Commons crates come from crates.io, not the ../commons checkout: a path
 # dependency puts the sibling's exact version in Cargo.lock, so every commons
 # release would break `--locked` gates here until the lock is refreshed. Move
@@ -35,8 +35,8 @@ subc-client-rs = "=0.46.0"
 cortexkit-store = "0.5.1"
 cortexkit-store-types = "0.2"
 cortexkit-lease = "0.1.2"
-cortexkit-claustrum-client = { version = "=0.18.0", default-features = false }
-cortexkit-bus-client = "=0.4.0"
+cortexkit-claustrum-client = { version = "=0.19.0", default-features = false }
+cortexkit-bus-client = "=0.5.0"
 # cortexkit-log writes the fleet-format dated log segments under the module's
 # data dir. `store-paths` derives that dir through cortexkit-store-types, the
 # same crate declared above, so the lock carries one copy of it.
