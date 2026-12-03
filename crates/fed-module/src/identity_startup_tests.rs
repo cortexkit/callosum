@@ -1,6 +1,43 @@
 use super::*;
 
 #[tokio::test]
+async fn health_summary_explains_wait_for_vault_identity() {
+    let handler = tests::test_handler();
+    handler.state.health.set_identity_unavailable();
+
+    let report = handler.health().await;
+    assert_eq!(
+        report.status,
+        subc_protocol::session::HealthStatus::Degraded
+    );
+    assert_eq!(
+        report.summary.as_deref(),
+        Some("Waiting for the vault to load this computer's identity"),
+    );
+    assert_eq!(report.detail, None);
+    assert_eq!(
+        report.metrics.unwrap()["identity_error"],
+        "identity_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn health_summary_is_absent_when_ok() {
+    let handler = tests::test_handler();
+    handler.state.health.set_vault_upgrade_required();
+    handler.state.health.set_for_peer(
+        DeviceKeypair::generate().unwrap().public(),
+        "Unpaired device",
+        "unpaired",
+    );
+
+    let report = handler.health().await;
+    assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(report.summary, None);
+    assert_eq!(report.detail, None);
+}
+
+#[tokio::test]
 async fn identity_unavailable_serves_health_but_refuses_management_until_ready() {
     let root = tests::temp_dir("identity-startup-gate");
     let handler = tests::test_handler();

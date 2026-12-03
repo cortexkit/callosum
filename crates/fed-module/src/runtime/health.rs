@@ -1,4 +1,6 @@
 use super::*;
+use std::borrow::Cow;
+use subc_protocol::session::HealthStatus;
 
 impl ExposureApplier for std::sync::Weak<RendezvousRuntime> {
     fn supports_live_peer_names(&self) -> bool {
@@ -104,6 +106,38 @@ pub(super) fn serialize_last_seen<S: serde::Serializer>(
 /// goes Degraded. The window rides out a bus restart without flapping, and
 /// the first success after it clears the failure run at once.
 const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct HealthIssues {
+    failing: Option<&'static str>,
+    degraded: [Option<Cow<'static, str>>; 11],
+}
+
+impl HealthIssues {
+    fn is_degraded(&self) -> bool {
+        self.failing.is_some() || self.degraded.iter().any(Option::is_some)
+    }
+
+    fn summary(self, identity_ready: bool) -> Option<String> {
+        let mut reasons = self
+            .failing
+            .map(Cow::Borrowed)
+            .into_iter()
+            .chain((!identity_ready).then_some(Cow::Borrowed(
+                "waiting for the vault to load this computer's identity",
+            )))
+            .chain(self.degraded.into_iter().flatten());
+        let mut line = reasons.next()?.into_owned();
+        if let Some(first_letter) = line.get_mut(..1) {
+            first_letter.make_ascii_uppercase();
+        }
+        if let Some(second) = reasons.next() {
+            line.push_str("; ");
+            line.push_str(&second);
+        }
+        Some(line)
+    }
+}
 
 impl HealthState {
     pub(super) fn set_away_for_peer(&self, peer: PublicKey, name: &str) {
@@ -728,20 +762,31 @@ impl HealthState {
             .map(|gauge| gauge.check())
     }
 
-    pub async fn report_async(self: &Arc<Self>) -> ((bool, bool), serde_json::Value) {
+    pub async fn report_async(
+        self: &Arc<Self>,
+    ) -> (HealthStatus, Option<String>, serde_json::Value) {
         // Health reads no longer wait for a profile apply, but the snapshot
         // still takes several std mutexes, so keep it off the async workers.
         let health = Arc::clone(self);
-        run_blocking("health snapshot", move || {
-            (health.status(), health.snapshot())
+        let (issues, metrics) = run_blocking("health snapshot", move || {
+            (health.issues(), health.snapshot())
         })
         .await
         .unwrap_or_else(|error| {
             (
-                (false, false),
+                HealthIssues::default(),
                 serde_json::json!({"error": error.to_string()}),
             )
-        })
+        });
+        let identity_ready = self.identity_ready();
+        let status = if issues.failing.is_some() {
+            HealthStatus::Failing
+        } else if issues.is_degraded() || !identity_ready {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Ok
+        };
+        (status, issues.summary(identity_ready), metrics)
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
@@ -811,13 +856,17 @@ impl HealthState {
     /// ages while attempts keep failing; an outbox that drains empty attempts
     /// nothing, so it leaves the run alone either way.
     fn bus_unreachable(&self) -> bool {
+        self.bus_unreachable_duration().is_some()
+    }
+
+    fn bus_unreachable_duration(&self) -> Option<Duration> {
         let first_failure = self
             .bus_first_failure
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        first_failure.is_some_and(|started| {
-            tokio::time::Instant::now().saturating_duration_since(started) >= BUS_UNREACHABLE_AFTER
-        })
+        first_failure
+            .map(|started| tokio::time::Instant::now().saturating_duration_since(started))
+            .filter(|&elapsed| elapsed >= BUS_UNREACHABLE_AFTER)
     }
 
     pub fn set_wan_port_mapping(
@@ -1162,6 +1211,11 @@ impl HealthState {
     /// also includes dormant non-computers, retained transport/catalog faults,
     /// rendezvous, publication, profile, mapping, identity and audit problems.
     pub fn status(&self) -> (bool, bool) {
+        let issues = self.issues();
+        (issues.failing.is_some(), issues.is_degraded())
+    }
+
+    fn issues(&self) -> HealthIssues {
         let profile_down = self
             .profile_snapshot()
             .is_some_and(|profile| profile.status.degrades_health());
@@ -1184,45 +1238,97 @@ impl HealthState {
         );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let total = peers.len();
-        let available = peers.values().filter(|p| p.tunnel.is_available()).count();
-        let down = peers
-            .values()
-            .filter(|p| {
-                let pending_gate = p.authority_gate.as_ref().is_some_and(|gate| match gate {
-                    MutationGateState::Open => false,
-                    MutationGateState::Closed(GateCloseReason::Other(reason)) => {
-                        reason != "peer session closed"
-                            && reason != "no active session"
-                            && reason != "peer entered dormant state"
-                    }
-                    MutationGateState::Closed(GateCloseReason::PoisonedEpoch(_)) => true,
-                });
-                (!p.tunnel.is_available() && !p.tunnel.is_neutral())
-                    || (p.computer && (p.poisoned_ledger_epoch.is_some() || pending_gate))
-            })
-            .count();
-        let dormant = peers.values().any(|p| p.tunnel == TunnelState::Dormant);
+        let mut available = false;
+        let mut down = 0;
+        let mut paired = 0;
+        let mut paired_down = 0;
+        let mut dormant = false;
+        let mut transport_fault = false;
+        let mut catalog_refused = false;
+        for peer in peers.values() {
+            let peer_available = peer.tunnel.is_available();
+            let pending_gate = peer.authority_gate.as_ref().is_some_and(|gate| match gate {
+                MutationGateState::Open => false,
+                MutationGateState::Closed(GateCloseReason::Other(reason)) => {
+                    reason != "peer session closed"
+                        && reason != "no active session"
+                        && reason != "peer entered dormant state"
+                }
+                MutationGateState::Closed(GateCloseReason::PoisonedEpoch(_)) => true,
+            });
+            let peer_down = (!peer_available && !peer.tunnel.is_neutral())
+                || (peer.computer && (peer.poisoned_ledger_epoch.is_some() || pending_gate));
+            available |= peer_available;
+            down += usize::from(peer_down);
+            if peer.tunnel != TunnelState::Unpaired {
+                paired += 1;
+                paired_down += usize::from(peer_down);
+            }
+            dormant |= peer.tunnel == TunnelState::Dormant;
+            transport_fault |= peer.transport_fault.is_some();
+            catalog_refused |= peer.catalog_refusal_reason.is_some();
+        }
+        drop(peers);
         // The first echo above what this machine can open is enough: it is
         // how a machine restored from an old backup learns it.
         let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
-        let all_down = (total > 0 && available == 0 && down > 0) || (total == 0 && rendezvous_down);
-        let degraded = down > 0
-            || peers.values().any(|peer| {
-                peer.transport_fault.is_some() || peer.catalog_refusal_reason.is_some()
+        let audit_broken = crate::lock_poison::lock(&self.audit_chain_broken).is_some();
+        const RENDEZVOUS_REFUSED: &str = "the device connection service refused the connection";
+        let rendezvous_failure = total == 0 && rendezvous_down;
+        let failing = if !available && down > 0 {
+            Some(if paired_down > 0 {
+                "no paired device can be reached"
+            } else {
+                "no device connection is available"
             })
-            || dormant
-            || rendezvous_down
-            || candidate_publication_down
-            || wan_port_mapping_down
-            || profile_down
-            || key_record_echoed
-            || self.bus_unreachable()
-            || self
-                .audit_chain_broken
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some();
-        (all_down, degraded)
+        } else if rendezvous_failure {
+            Some(RENDEZVOUS_REFUSED)
+        } else {
+            None
+        };
+        let devices_unavailable = (down > 0 && failing.is_none()).then(|| match paired_down {
+            0 => Cow::Borrowed("a device is unavailable"),
+            1 => Cow::Owned(format!("1 of {paired} paired devices is unavailable")),
+            _ => Cow::Owned(format!(
+                "{paired_down} of {paired} paired devices are unavailable"
+            )),
+        });
+        let bus_unreachable = self.bus_unreachable_duration().map(|elapsed| {
+            let minutes = elapsed.as_secs() / 60;
+            let unit = if minutes == 1 { "minute" } else { "minutes" };
+            Cow::Owned(format!("message bus unreachable for {minutes} {unit}"))
+        });
+        // A module-wide problem can affect every device, so put it ahead of
+        // individual connection symptoms when only two reasons fit.
+        HealthIssues {
+            failing,
+            degraded: [
+                audit_broken.then_some(Cow::Borrowed(
+                    "device activity history could not be verified",
+                )),
+                key_record_echoed.then_some(Cow::Borrowed(
+                    "a paired device last saw newer keys for this computer",
+                )),
+                bus_unreachable,
+                (rendezvous_down && !rendezvous_failure)
+                    .then_some(Cow::Borrowed(RENDEZVOUS_REFUSED)),
+                profile_down.then_some(Cow::Borrowed(
+                    "could not read or apply saved device sharing settings",
+                )),
+                devices_unavailable,
+                candidate_publication_down.then_some(Cow::Borrowed(
+                    "could not find network addresses to share with paired devices",
+                )),
+                wan_port_mapping_down.then_some(Cow::Borrowed(
+                    "the network route for incoming device connections was lost",
+                )),
+                transport_fault.then_some(Cow::Borrowed("a connection to a paired device failed")),
+                catalog_refused.then_some(Cow::Borrowed(
+                    "could not exchange shared feature lists with a paired device",
+                )),
+                dormant.then_some(Cow::Borrowed("a paired device's connection is paused")),
+            ],
+        }
     }
 }
 

@@ -2142,15 +2142,7 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn health(&self) -> subc_protocol::session::HealthReport {
-        // Health is reported from per-peer tunnel state, classified three ways:
-        // AVAILABLE (established | dormant), NEUTRAL (awaiting_dial | unpaired), and DOWN
-        // (other states, including dialing, fed_suspended and closed:<reason>).
-        // Failing requires every peer non-available AND at least one genuinely down;
-        // `awaiting_dial` is neutral because an accept-only peer waits there for
-        // the remote by design. An unpaired rendezvous-discovered account device
-        // is also a normal offline state. A Failing self-report risks a reap that
-        // drops the listener.
-        let ((all_down, some_down), mut metrics) = self.state.health.report_async().await;
+        let (status, summary, mut metrics) = self.state.health.report_async().await;
         metrics["listen_addr"] =
             serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
         // Read-summary rows the store could not commit, and how many reads a
@@ -2166,15 +2158,9 @@ impl ModuleHandler for FedModuleHandler {
                 .expect("read summary health serializes");
         }
         subc_protocol::session::HealthReport {
-            status: if all_down {
-                subc_protocol::session::HealthStatus::Failing
-            } else if some_down || !self.state.health.identity_ready() {
-                subc_protocol::session::HealthStatus::Degraded
-            } else {
-                subc_protocol::session::HealthStatus::Ok
-            },
+            status,
             detail: None,
-            summary: None,
+            summary,
             metrics: Some(metrics),
         }
     }

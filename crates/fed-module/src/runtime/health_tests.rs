@@ -1,13 +1,244 @@
-//! The device-removal bus rule: failing publishes degrade health once the
-//! failure run is 60 s old, and the first success clears it. Time here is the
-//! runtime's tokio clock, so these tests pause it and advance it instead of
-//! waiting.
+//! Person-facing summaries and diagnostic metrics for runtime health.
+
 use super::*;
 use crate::listener_rate::SourceLimits;
 use crate::runtime::{
     LISTENER_SOURCE_HALF_OPEN_CAP, MSG1_RATE_BURST, MSG1_RATE_PER_MINUTE, MSG1_SOURCE_TABLE_CAP,
 };
 use std::net::{IpAddr, Ipv4Addr};
+
+#[track_caller]
+fn assert_health_summary(
+    report: (HealthStatus, Option<String>, serde_json::Value),
+    status: HealthStatus,
+    summary: &str,
+) {
+    assert_eq!(report.0, status);
+    assert_eq!(report.1.as_deref(), Some(summary));
+    assert!(summary.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS);
+}
+
+#[tokio::test]
+async fn health_summary_counts_only_down_paired_devices_as_unavailable() {
+    let health = Arc::new(HealthState::default());
+    health.set("connected", "established");
+    health.set("sleeping", "away");
+    health.set("waiting", "awaiting_dial");
+    health.set("retrying", "dialing");
+    health.set("suspended", "fed_suspended");
+    health.set("discovered, not paired", "unpaired");
+
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "2 of 5 paired devices are unavailable",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_counts_connected_computer_with_blocked_sharing_as_unavailable() {
+    let health = Arc::new(HealthState::default());
+    let computer = DeviceKeypair::generate().unwrap().public();
+    health.set_computer_for_peer(computer, "blocked", true);
+    health.set_for_peer(computer, "blocked", "established");
+    health.set_gate_closed_for_peer(computer, "blocked", "local sharing is paused");
+    health.set("healthy", "established");
+
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "1 of 2 paired devices is unavailable",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_no_reachable_paired_devices_when_failing() {
+    let health = Arc::new(HealthState::default());
+    health.set("unreachable", "closed:transport");
+    health.set("waiting", "awaiting_dial");
+
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Failing,
+        "No paired device can be reached",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_connection_service_refusal_even_without_peers() {
+    let health = Arc::new(HealthState::default());
+    health.set_rendezvous(RendezvousHealth::Refused);
+
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Failing,
+        "The device connection service refused the connection",
+    );
+    health.set("connected", "established");
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "The device connection service refused the connection",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_summary_reports_elapsed_bus_outage_in_whole_minutes() {
+    let health = Arc::new(HealthState::default());
+    health.note_bus_publish_failed();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Message bus unreachable for 1 minute",
+    );
+    tokio::time::advance(Duration::from_secs(125)).await;
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Message bus unreachable for 3 minutes",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_summary_puts_failing_cause_first_and_limits_output_to_two_causes() {
+    let health = Arc::new(HealthState::default());
+    health.set("unreachable", "closed:transport");
+    health.set_identity_unavailable();
+    health.note_bus_publish_failed();
+    tokio::time::advance(Duration::from_secs(180)).await;
+
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Failing,
+        "No paired device can be reached; waiting for the vault to load this computer's identity",
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn health_summary_puts_module_wide_issue_before_partial_device_outage() {
+    let health = Arc::new(HealthState::default());
+    health.set("connected", "established");
+    health.set("unreachable", "closed:transport");
+    health.note_bus_publish_failed();
+    tokio::time::advance(Duration::from_secs(180)).await;
+
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Message bus unreachable for 3 minutes; 1 of 2 paired devices is unavailable",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_an_audit_history_problem() {
+    let health = Arc::new(HealthState::default());
+    *health.audit_chain_broken.lock().unwrap() = Some(42);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Device activity history could not be verified",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_newer_keys_seen_by_a_peer() {
+    let health = Arc::new(HealthState::default());
+    health.identity_alerts().key_record_echoes.insert(
+        "fingerprint".into(),
+        ("peer".into(), BTreeMap::from([("seal_x25519".into(), 5)])),
+    );
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "A paired device last saw newer keys for this computer",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_inactive_saved_settings() {
+    let health = Arc::new(HealthState::default());
+    let path = std::env::temp_dir()
+        .join(format!("fed-health-summary-{}", std::process::id()))
+        .join("missing-profile.json");
+    health.set_profile(
+        path,
+        br#"{"device_key_path":"key","peers":[]}"#,
+        DeviceKeypair::generate().unwrap().public(),
+    );
+    health.reconcile_profile_now_for_test();
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Could not read or apply saved device sharing settings",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_address_discovery_failure() {
+    let health = Arc::new(HealthState::default());
+    health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Could not find network addresses to share with paired devices",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_lost_incoming_connection_route() {
+    let health = Arc::new(HealthState::default());
+    health.set_wan_port_mapping(
+        crate::wan_mapping::MappingState::Lost {
+            reason: "detailed mapping error".into(),
+            degraded: true,
+        },
+        None,
+    );
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "The network route for incoming device connections was lost",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_transport_fault_retained_while_computer_is_away() {
+    let health = Arc::new(HealthState::default());
+    let computer = DeviceKeypair::generate().unwrap().public();
+    health.set_computer_for_peer(computer, "computer", true);
+    health.set_for_peer(computer, "computer", "closed:transport");
+    health.set_for_peer(computer, "computer", "awaiting_dial");
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "A connection to a paired device failed",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_failed_shared_feature_exchange() {
+    let health = Arc::new(HealthState::default());
+    let computer = DeviceKeypair::generate().unwrap().public();
+    health.set_for_peer(computer, "computer", "established");
+    health.set_catalog_refusal_for_peer(computer, Some("detailed catalog error".into()));
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Could not exchange shared feature lists with a paired device",
+    );
+}
+
+#[tokio::test]
+async fn health_summary_names_a_paused_connection_without_counting_it_as_down() {
+    let health = Arc::new(HealthState::default());
+    health.set_dormant("phone", Instant::now() + Duration::from_secs(30));
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "A paired device's connection is paused",
+    );
+}
 
 #[tokio::test(start_paused = true)]
 async fn bus_unreachable_stays_ok_before_sixty_seconds_of_failures() {
