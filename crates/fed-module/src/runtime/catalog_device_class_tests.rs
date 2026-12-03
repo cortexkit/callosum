@@ -430,6 +430,7 @@ async fn non_computer_catalogs_never_contain_config_schema() {
             vec!["usage.get".into()],
         )],
     );
+    harness.register_access_catalog(&session, &local);
     session
         .shared
         .catalog_tx

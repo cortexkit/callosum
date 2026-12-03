@@ -1,7 +1,7 @@
 //! Share connections never install an ordinary session or enter its recovery path.
 
 use super::*;
-use crate::forwarder::{LocalDispatch, SurfaceDispatch};
+use crate::forwarder::{LocalDispatch, SurfaceDispatch, FED_NOT_READY};
 use crate::store::{AuditEvent, ShareAdmit, ShareReply, ShareRequest};
 use fed_core::share::*;
 use sha2::{Digest, Sha256};
@@ -93,13 +93,16 @@ impl PeerAdmission {
         let _barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let state = self.lock_state();
+        // If the device's choices become unavailable, an otherwise authorized
+        // call should retry even though the capability generation changed.
+        let pending = Self::device_access_pending_locked(&state);
         if !Self::share_transport_supported_locked(&state)
             || !local.allows_new
             || !self.new_session_allowed_locked(&state, unix_now_ms())
             || !Self::effective_verified_locked(&state)
             || expected.is_some_and(|(snapshot, share_generation)| {
                 state.authority_generation != snapshot.authority_generation
-                    || state.capability_generation != snapshot.capability_generation
+                    || (!pending && state.capability_generation != snapshot.capability_generation)
                     || local.generation != snapshot.local_membership_generation
                     || state.share_generation != *share_generation
             })
@@ -123,17 +126,7 @@ impl PeerAdmission {
         ) {
             return Err("fed_unknown_module");
         }
-        // A share connection does not attest a release build. Limit its
-        // existing profile allowlist without adding declaration authority.
-        let device_enabled = Self::device_enabled_locked(&state, false);
         if crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&method)
-            || device_enabled.as_ref().is_some_and(|enabled| {
-                !enabled.contains(&crate::device_access::Operation::for_call(
-                    CallSurfaceKind::Management,
-                    module,
-                    method,
-                ))
-            })
             || !state.share_operations.iter().any(|entry| {
                 matches!(entry,
                 ExposeEntry::Operation { module: m, operation: op } if m == module && op == method)
@@ -146,6 +139,21 @@ impl PeerAdmission {
                 state.org_grant_exposure.as_deref(),
             )
         {
+            return Err("fed_not_exposed");
+        }
+        if pending {
+            return Err(FED_NOT_READY);
+        }
+        // Share connections do not verify that a phone runs a release build.
+        // Apply choices to the profile allowlist without granting declarations.
+        let device_enabled = Self::device_enabled_locked(&state, false);
+        if device_enabled.as_ref().is_some_and(|enabled| {
+            !enabled.contains(&crate::device_access::Operation::for_call(
+                CallSurfaceKind::Management,
+                module,
+                method,
+            ))
+        }) {
             return Err("fed_not_exposed");
         }
         let share_generation = state.share_generation;
@@ -168,6 +176,7 @@ impl PeerAdmission {
             // Share connections do not use named sharing switches.
             unavailable_modules: Default::default(),
             declared_grants: None,
+            device_access_pending: false,
             device_enabled,
         };
         Ok((snapshot, share_generation))
@@ -635,62 +644,65 @@ async fn call(
     let deadline = Instant::from_std(committed_at + SHARE_DISPATCH_BOUND);
     #[cfg(test)]
     admission.wait_before_final_start().await;
-    let (state, reply) =
-        if shared.shutdown.is_cancelled() || shared.health.serving_drain().is_draining() {
-            ("not_run", ShareReply::error("fed_busy", true))
-        } else if admission
-            .share_authorize(&peer, &module, &method, Some(&authority))
-            .is_err()
-        {
-            ("not_run", ShareReply::error("fed_not_exposed", true))
+    let (state, reply) = if shared.shutdown.is_cancelled()
+        || shared.health.serving_drain().is_draining()
+    {
+        ("not_run", ShareReply::error("fed_busy", true))
+    } else if let Err(code) = admission.share_authorize(&peer, &module, &method, Some(&authority)) {
+        let code = if code == FED_NOT_READY {
+            code
         } else {
-            let future = dispatch.call(
-                &effect,
-                &module,
-                CallSurfaceKind::Management,
-                canonical.bytes,
-                framed,
-            );
-            tokio::pin!(future);
-            let outcome = tokio::select! {
-                biased;
-                () = tokio::time::sleep_until(deadline) => {
-                    dispatch.cancel(&effect).await;
-                    None
-                }
-                result = &mut future => Some(result),
-            };
-            match outcome {
-                Some(crate::forwarder::DispatchOutcome::NotExposed) => {
-                    // This is the final authority fence, before any byte is sent, so it proves definitive non-dispatch.
-                    ("not_run", ShareReply::error("fed_not_exposed", true))
-                }
-                // Share result frames have no binary marker (fed-wire
-                // §8.10), so a module's binary flag does not travel on a share
-                // reply. The shareable operations reply with JSON.
-                Some(crate::forwarder::DispatchOutcome::Response { body, .. }) => {
-                    ("recorded", cap_outcome(ShareResultKind::Response, body))
-                }
-                Some(crate::forwarder::DispatchOutcome::ModuleError(body)) => (
-                    "recorded",
-                    cap_outcome(
-                        ShareResultKind::Error,
-                        crate::forwarder::relayed_module_error_body(body),
-                    ),
-                ),
-                // Only `NotDispatched` carries the SDK's whole-call proof that
-                // no attempt reached the module (fed-wire §8.8, r6.11).
-                // `Unavailable` and `Internal` carry no such proof, so they
-                // fall through to ambiguous below.
-                Some(crate::forwarder::DispatchOutcome::NotDispatched(..)) => {
-                    ("not_run", ShareReply::error("fed_target_unavailable", true))
-                }
-                _ => (
-                    "ambiguous",
-                    ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false),
-                ),
-            }
+            "fed_not_exposed"
         };
+        ("not_run", ShareReply::error(code, true))
+    } else {
+        let future = dispatch.call(
+            &effect,
+            &module,
+            CallSurfaceKind::Management,
+            canonical.bytes,
+            framed,
+        );
+        tokio::pin!(future);
+        let outcome = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => {
+                dispatch.cancel(&effect).await;
+                None
+            }
+            result = &mut future => Some(result),
+        };
+        match outcome {
+            Some(crate::forwarder::DispatchOutcome::NotExposed) => {
+                // This is the final authority fence, before any byte is sent, so it proves definitive non-dispatch.
+                ("not_run", ShareReply::error("fed_not_exposed", true))
+            }
+            // Share result frames have no binary marker (fed-wire
+            // §8.10), so a module's binary flag does not travel on a share
+            // reply. The shareable operations reply with JSON.
+            Some(crate::forwarder::DispatchOutcome::Response { body, .. }) => {
+                ("recorded", cap_outcome(ShareResultKind::Response, body))
+            }
+            Some(crate::forwarder::DispatchOutcome::ModuleError(body)) => (
+                "recorded",
+                cap_outcome(
+                    ShareResultKind::Error,
+                    crate::forwarder::relayed_module_error_body(body),
+                ),
+            ),
+            // Only `NotDispatched` carries the SDK's whole-call proof that
+            // no attempt reached the module (fed-wire §8.8, r6.11).
+            // `Unavailable` and `Internal` carry no such proof, so they
+            // fall through to ambiguous below.
+            Some(crate::forwarder::DispatchOutcome::NotDispatched(..)) => {
+                ("not_run", ShareReply::error("fed_target_unavailable", true))
+            }
+            _ => (
+                "ambiguous",
+                ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false),
+            ),
+        }
+    };
     let duration = committed_at.elapsed().as_millis() as u64;
     let event = audit(
         &peer_fp,

@@ -579,8 +579,19 @@ impl PeerAdmission {
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
             declared_grants,
+            device_access_pending: Self::device_access_pending_locked(&state),
             device_enabled,
         }
+    }
+
+    pub(super) fn device_access_pending_locked(state: &PeerAdmissionState) -> bool {
+        state.device_access.is_none()
+            && device_access::layered(
+                state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class),
+            )
     }
 
     pub(super) fn device_enabled_locked(
@@ -1816,6 +1827,12 @@ impl PeerAdmission {
         {
             return Err("fed_not_ready");
         }
+        if Self::device_access_pending_locked(&state)
+            && !crate::consent_key::is_phone_consent_key_call(module, surface, name)
+            && !declared_operations::is_own_declared_operation_call(module, surface, name)
+        {
+            return Err("fed_not_ready");
+        }
         if snapshot.exposure_indeterminate
             || state.capability_generation != snapshot.capability_generation
         {
@@ -2784,6 +2801,7 @@ impl PeerAdmission {
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
             declared_grants: None,
+            device_access_pending: false,
             device_enabled: None,
         };
         Self::session_admission_open_locked(&state, &local, &snapshot).then(|| {

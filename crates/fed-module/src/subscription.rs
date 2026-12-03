@@ -1373,7 +1373,8 @@ impl SubscriptionRelay {
             return Err(FED_NOT_EXPOSED);
         }
         if !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
-            && snapshot.module_unavailable(module)
+            && (snapshot.module_unavailable(module)
+                || (!own_watch && snapshot.device_access_pending))
         {
             return Err(FED_TARGET_UNAVAILABLE);
         }
@@ -2590,6 +2591,7 @@ pub(crate) mod test_support {
                     exposure_generation: 0,
                     unavailable_modules: Default::default(),
                     declared_grants: None,
+                    device_access_pending: false,
                     device_enabled: None,
                 }),
                 gate_open: AtomicBool::new(true),

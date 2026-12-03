@@ -46,6 +46,11 @@ impl VaultPeer {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);
+        let local = sender_local_catalog(1, vec![sender_local_module(
+            "claustrum".into(), vec![],
+            fed_core::profile::PHONE_VAULT_OPERATIONS.iter().map(|name| (*name).into()).collect(),
+        )]);
+        harness.register_access_catalog(&session, &local);
         dispatch.set_scripted_outcome(DispatchOutcome::Response {
             body: b"vault reply".to_vec(),
             binary: false,
@@ -168,10 +173,7 @@ async fn vault_peer_with_hold() -> (VaultPeer, mpsc::Receiver<SessionEvent>) {
     .await;
     let key = peer.harness.peer_public;
     let store = Arc::clone(&peer.harness.store);
-    store.migrate_profile_verified(&[(key, true)]).unwrap();
-    let version = store.roster_entry(key).unwrap().unwrap().roster_version;
     let path = peer.harness.root.join("store.db");
-    crate::store::roster_cli_set_class(&path, key, version, None, "phone").unwrap();
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute("INSERT INTO remote_pair_grants SELECT peer_pubkey_hex, ceremony_counter, ?2, 1 FROM roster WHERE peer_pubkey_hex = ?1",
         rusqlite::params![key.to_hex(), DeviceKeypair::generate().unwrap().public().to_hex()]).unwrap();

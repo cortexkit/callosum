@@ -13,6 +13,7 @@ struct RegistryState {
     peers: HashMap<PublicKey, (Weak<PeerAdmission>, Approvals)>,
     access_catalog: Arc<AccessCatalog>,
     device_choices: HashMap<PublicKey, Vec<Choice>>,
+    access_retries: BTreeSet<PublicKey>,
     access_profiles: Option<AccessProfiles>,
     builtin_retired: Option<bool>,
     builtin_retirement_seen: bool,
@@ -203,6 +204,7 @@ impl SharingRegistry {
         } = &result
         {
             state.device_choices.insert(peer, updated.choices.clone());
+            state.access_retries.remove(&peer);
             if let Some(admission) = state
                 .peers
                 .get(&peer)
@@ -323,9 +325,21 @@ impl SharingRegistry {
         match choices.as_ref() {
             Ok(Some(choices)) => {
                 state.device_choices.insert(peer, choices.choices.clone());
+                state.access_retries.remove(&peer);
             }
             _ => {
                 state.device_choices.remove(&peer);
+                if choices.is_err()
+                    || device_access::layered(
+                        admission
+                            .roster_entry()
+                            .and_then(|entry| entry.device_class),
+                    )
+                {
+                    state.access_retries.insert(peer);
+                } else {
+                    state.access_retries.remove(&peer);
+                }
             }
         }
         admission.set_access_input(state.access_input(peer));
@@ -334,6 +348,55 @@ impl SharingRegistry {
             .insert(peer, (Arc::downgrade(admission), loaded));
         self.notify_device_access_change();
         approvals.and(choices).map(|_| ())
+    }
+
+    pub(super) fn needs_access_retry(&self) -> bool {
+        !self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .access_retries
+            .is_empty()
+    }
+
+    pub(super) fn retry_pending_access(&self, store: &FedStore) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let pending: Vec<_> = state.access_retries.iter().copied().collect();
+        for key in pending {
+            let Some(admission) = state
+                .peers
+                .get(&key)
+                .and_then(|(admission, _)| admission.upgrade())
+            else {
+                state.access_retries.remove(&key);
+                continue;
+            };
+            // Read the roster after the choices so a newer pairing cannot
+            // supply switches to the session still using the previous roster.
+            let current = store
+                .device_access_choices(key)
+                .and_then(|choices| Ok((choices, store.roster_entry(key)?)));
+            match current {
+                Ok((Some(choices), roster)) if roster == admission.roster_entry() => {
+                    state.access_retries.remove(&key);
+                    state.device_choices.insert(key, choices.choices);
+                    admission.set_access_input(state.access_input(key));
+                    self.notify_device_access_change();
+                }
+                Ok(_) => {
+                    if !device_access::layered(
+                        admission
+                            .roster_entry()
+                            .and_then(|entry| entry.device_class),
+                    ) {
+                        state.access_retries.remove(&key);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(target: "runtime", %error, "could not retry loading device access choices")
+                }
+            }
+        }
     }
 
     #[cfg(test)]

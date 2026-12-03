@@ -459,6 +459,8 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     for guarded in [
         "!consent_key_call\n            && !own_declared_operation_call\n            && !declared\n            && !peer.configured_module(",
         "!consent_key_call\n            && !own_declared_operation_call\n            && !declared\n            && !surface.exposed(",
+        "if call.authority_snapshot.device_access_pending\n            && call.authority_snapshot.effective_verified\n            && !consent_key_call\n            && !own_declared_operation_call",
+        "if !consent_key_call\n            && !own_declared_operation_call\n            && !call\n                .authority_snapshot\n                .device_selects(",
     ] {
         assert_eq!(production.matches(guarded).count(), 1, "{guarded}");
     }
@@ -471,16 +473,16 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     assert_eq!(production.matches("!declared").count(), 2);
     assert_eq!(production.matches("peer.configured_module(").count(), 1);
     assert_eq!(production.matches("surface.exposed(").count(), 1);
-    // Each flag has a binding, a class gate, two exposure guards and the
-    // ledger rule. Its list predicate is called by the default dispatch
+    // The device-access readiness and selection gates also exempt each
+    // fixed list. Its predicate is called by the default dispatch
     // refusal as well as by the binding.
     assert_eq!(production.matches("is_phone_consent_key_call(").count(), 2);
-    assert_eq!(production.matches("consent_key_call").count(), 7);
+    assert_eq!(production.matches("consent_key_call").count(), 9);
     assert_eq!(
         production
             .matches("is_own_declared_operation_call(")
             .count(),
         2
     );
-    assert_eq!(production.matches("own_declared_operation_call").count(), 7);
+    assert_eq!(production.matches("own_declared_operation_call").count(), 9);
 }

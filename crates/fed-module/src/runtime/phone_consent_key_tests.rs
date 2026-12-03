@@ -254,6 +254,7 @@ async fn snapshot_for(class: Option<DeviceClass>, release_build: bool) -> FedFra
             vec!["usage.get".into()],
         )],
     );
+    harness.register_access_catalog(&session, &local);
     session.send_snapshot(&local, &mut None).await;
     let frame = harness.next_peer_catalog_frame().await;
     drop(session);

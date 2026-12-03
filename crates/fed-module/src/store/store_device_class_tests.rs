@@ -409,6 +409,8 @@ fn document_with_mac_class(
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = schema_version;
+    document.tables.remove("device_access_choices");
+    document.tables.remove("device_access_revisions");
     let rows = document.tables.get_mut("roster").unwrap();
     assert_eq!(rows.len(), 1);
     rows[0].insert("device_class".into(), TrustSqlValue::Text("mac".into()));

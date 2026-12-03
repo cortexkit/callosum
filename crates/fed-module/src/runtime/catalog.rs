@@ -102,7 +102,7 @@ pub(super) async fn publish_catalog_if_changed(
             &*shared.catalog_tx.borrow(),
             Some(Ok(current)) if current.phone_declarations == local.phone_declarations
         );
-    if changed {
+    if changed || shared.sharing.needs_access_retry() {
         let sharing = shared.sharing.clone();
         let store = Arc::clone(&shared.store);
         let catalog_tx = shared.catalog_tx.clone();
@@ -116,8 +116,13 @@ pub(super) async fn publish_catalog_if_changed(
             }
             // The sharing projection, including a fail-closed empty projection
             // on store error, must be installed before any peer sees this catalog.
-            sharing.install_access_catalog(&local);
-            catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+            if changed {
+                sharing.install_access_catalog(&local);
+            }
+            sharing.retry_pending_access(&store);
+            if changed {
+                catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+            }
         })
         .await
         .map_err(|error| error.to_string())?;

@@ -161,6 +161,8 @@ fn app_attest_trust_import_roundtrip_and_omitted_legacy_columns() {
 
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = 52;
+    document.tables.remove("device_access_choices");
+    document.tables.remove("device_access_revisions");
     for row in document.tables.get_mut("roster").unwrap() {
         for column in ["attest_public_key", "attest_counter", "build_class"] { row.remove(column); }
     }

@@ -1966,6 +1966,27 @@ impl Harness {
         )
     }
 
+    fn register_access_catalog(&self, session: &PeerSession, local: &LocalCatalog) {
+        if self.store.roster_entry(self.peer_public).unwrap().is_none() {
+            let entry = self.admission.roster_entry().expect("test peer has a roster entry");
+            self.commit_access_fixture_roster(entry);
+        }
+        session.shared.sharing.install_access_catalog(local);
+        session.shared.sharing.register(&self.store, self.peer_public, &self.admission).unwrap();
+    }
+
+    fn commit_access_fixture_roster(&self, entry: RosterEntry) -> RosterEntry {
+        let class = entry.device_class;
+        let stored = self.store.roster_commit(self.peer_public, entry).unwrap();
+        if let Some(class) = class {
+            // Roster commits preserve the class; it is recorded separately by pairing.
+            crate::store::roster_cli_set_class(
+                &self.root.join("store.db"), self.peer_public, stored.roster_version, None, class.as_str(),
+            ).unwrap();
+        }
+        self.store.roster_entry(self.peer_public).unwrap().unwrap()
+    }
+
     fn peer_session_with_catalog_and_exposure(
         &mut self,
         startup_barrier: Option<StartupBarrier>,

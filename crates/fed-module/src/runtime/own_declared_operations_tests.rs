@@ -390,6 +390,21 @@ async fn device_access_switch_withdraws_phone_profile_grant_before_dispatch() {
 }
 
 #[tokio::test]
+async fn device_access_final_start_refuses_pending_choices_as_retryable() {
+    let p = SwitchPeer::new(DeviceClass::Phone, false).await;
+    let peer = p.runtime.shared.profile.peer_by_key(&p.harness.peer_public).unwrap();
+    let before = p.harness.admission.authority_snapshot();
+    assert!(p.harness.admission.final_start_checked(peer, CallSurfaceKind::Tool, "remote", "write", &before).is_ok());
+    {
+        let mut state = p.harness.admission.lock_state();
+        state.device_access = None;
+        state.capability_generation += 1;
+    }
+    assert!(matches!(p.harness.admission.final_start_checked(peer, CallSurfaceKind::Tool, "remote", "write", &before), Err("fed_not_ready")));
+    p.close().await;
+}
+
+#[tokio::test]
 async fn device_access_switch_cannot_grant_a_live_operation_outside_the_universe() {
     let p = SwitchPeer::new(DeviceClass::Phone, true).await;
     let revision = p.choices().revision;

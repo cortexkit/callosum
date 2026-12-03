@@ -2287,6 +2287,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
+        if call.authority_snapshot.device_access_pending
+            && call.authority_snapshot.effective_verified
+            && !consent_key_call
+            && !own_declared_operation_call
+            && !(surface_kind == CallSurfaceKind::Management
+                && NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&canonical.name.as_str()))
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                FED_NOT_READY,
+                "device access has not been loaded yet",
+            ));
+        }
         // The peer has a sharing approval for this module, but the module has
         // not registered or published its sharing declaration since this
         // daemon started. Its operations are not dispatched, and the answer is
@@ -5968,6 +5981,7 @@ mod tests {
             exposure_generation: 0,
             unavailable_modules: Default::default(),
             declared_grants: None,
+            device_access_pending: false,
             device_enabled: None,
         }
     }

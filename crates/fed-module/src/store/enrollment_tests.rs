@@ -207,6 +207,8 @@ fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
     );
     drop(store);
     document.schema_version = 71;
+    document.tables.remove("device_access_choices");
+    document.tables.remove("device_access_revisions");
     document.tables.remove("fed_enrollment_state");
     document.digest = trust_digest(&document).unwrap();
     let old = temp_dir("enrollment-trust-old");

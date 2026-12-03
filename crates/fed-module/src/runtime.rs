@@ -1315,6 +1315,8 @@ pub(crate) struct DispatchAuthoritySnapshot {
     /// dispatched; refusals for them say "try again", not "not shared".
     pub unavailable_modules: Arc<BTreeSet<String>>,
     pub declared_grants: Option<Arc<DeclarationGrants>>,
+    /// Choices could not be loaded yet. An empty loaded choice set is ready.
+    pub(crate) device_access_pending: bool,
     pub(crate) device_enabled: Option<Arc<BTreeSet<crate::device_access::Operation>>>,
 }
 

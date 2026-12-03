@@ -270,6 +270,10 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);
+        let local = sender_local_catalog(1, vec![sender_local_module(
+            "messages".into(), vec![], vec!["messages.send".into()],
+        )]);
+        harness.register_access_catalog(&session, &local);
         let expected = format!("fed-{label}:{}", harness.peer_public.fingerprint());
         let share = share_bind_identity(&session.peer, Arc::clone(&harness.admission))();
         assert_eq!(share.harness, expected);
@@ -347,11 +351,12 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
     harness.admission.lock_state().share_operations = vec![exposure, phone_only].into();
     let mut phone = Phone::open(&context, &harness.phone_keypair, false, Some("share")).await;
     phone.ready().await;
-    let snapshot = harness.admission.authority_snapshot();
     let local = sender_local_catalog(1, vec![sender_local_module(
         "claustrum".into(), vec![],
         vec!["credential.public_key".into(), "secret.deposit".into()],
     )]);
+    harness.register_access_catalog(&session, &local);
+    let snapshot = harness.admission.authority_snapshot();
     for (index, class) in [
         Some(DeviceClass::Computer),
         Some(DeviceClass::Phone),
@@ -586,6 +591,61 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
     );
     drop(session);
     h.cleanup();
+}
+
+#[tokio::test]
+async fn share_calls_retry_until_device_access_choices_load() {
+    let mut harness = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut harness);
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::App);
+    let entry = harness.commit_access_fixture_roster(entry);
+    harness.admission.lock_state().roster_entry = Some(entry);
+    let pairing = harness.store.device_access_choices(harness.peer_public).unwrap().unwrap().pairing_id;
+    let db = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    db.execute(
+        "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice) VALUES (?1, ?2, 1, 'null')",
+        rusqlite::params![harness.peer_public.to_hex(), pairing],
+    ).unwrap();
+    let local = sender_local_catalog(2, vec![sender_local_module(
+        "messages".into(), vec![], vec!["messages.send".into()],
+    )]);
+    super::super::catalog::publish_catalog_if_changed(&context.shared, local.clone()).await.unwrap();
+    assert!(context.shared.sharing.register(&harness.store, harness.peer_public, &harness.admission).is_err());
+    assert!(context.shared.sharing.needs_access_retry());
+
+    let mut phone = Phone::open(&context, &harness.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    error(&phone.call(&share_id(1), "messages.send").await, "fed_not_ready", true);
+    assert_eq!(dispatch.dispatched_calls(), 0);
+
+    db.execute("DELETE FROM device_access_choices WHERE peer_pubkey_hex = ?1", [harness.peer_public.to_hex()]).unwrap();
+    drop(db);
+    // The catalog poll retries the store read even when the generation stays the same.
+    super::super::catalog::publish_catalog_if_changed(&context.shared, local).await.unwrap();
+    assert!(!context.shared.sharing.needs_access_retry());
+    let response = phone.call(&share_id(1), "messages.send").await;
+    assert!(matches!(response.header, FedHeader::ShareResult { kind: ShareResultKind::Response, .. }), "{response:?}");
+    assert_eq!(dispatch.dispatched_calls(), 1);
+
+    let (entered, reached) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *harness.admission.before_final_start.lock().unwrap() = Some((entered, wait));
+    phone.send(
+        &share_call_header(&share_id(2), "messages").unwrap(),
+        br#"{"method":"messages.send","params":{}}"#,
+    ).await;
+    tokio::time::timeout(Duration::from_secs(30), reached).await.unwrap().unwrap();
+    {
+        let mut state = harness.admission.lock_state();
+        state.device_access = None;
+        state.capability_generation += 1;
+    }
+    release.send(()).unwrap();
+    error(&phone.next().await, "fed_not_ready", true);
+    assert_eq!(dispatch.dispatched_calls(), 1);
+    drop(session);
+    harness.cleanup();
 }
 
 #[tokio::test]
