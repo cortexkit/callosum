@@ -3223,16 +3223,30 @@ mod tests {
     }
 
     #[test]
-    fn declared_operation_set_manifest_is_mutate() {
-        let method = "callosum.declared_operation_set";
+    fn device_access_manifest_kinds() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operation = wire["provides"][0]["operations"]
-            .as_array()
-            .unwrap()
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        let kind = |method: &str| {
+            operations
+                .iter()
+                .find(|operation| operation["name"] == method)
+                .unwrap_or_else(|| panic!("{method} is advertised"))["kind"]
+                .clone()
+        };
+        for method in [
+            device_access::READ,
+            device_access::WATCH,
+            device_access::PREVIEW,
+        ] {
+            assert_eq!(kind(method), "query", "{method}");
+        }
+        for method in [device_access::SAVE, device_access::RESET] {
+            assert_eq!(kind(method), "mutate", "{method}");
+        }
+        // The computer is the only writer of a device's switches.
+        assert!(operations
             .iter()
-            .find(|operation| operation["name"] == method)
-            .expect("the local switch is advertised");
-        assert_eq!(operation["kind"], "mutate");
+            .all(|operation| operation["name"] != "callosum.declared_operation_set"));
     }
 
     #[test]
