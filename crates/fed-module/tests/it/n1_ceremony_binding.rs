@@ -738,15 +738,22 @@ fn cli_refuses_a_file_without_a_fed_migration_record() {
 #[test]
 fn cli_pair_refuses_a_path_with_no_store() {
     let temp = temp_dir("cli-never-opened");
-    let a = machine(&temp, "a", Some(ID_X));
-    let b = machine(&temp, "b", Some(ID_Y));
-    add_peer(&a, &b);
-    let a = Machine {
-        store: temp.path.join("never-opened.db"),
-        ..a
-    };
-
-    let refused = run(&a.data_home, &pair_args(&a, &["--peer-machine-id", ID_Y]));
+    let store = temp.path.join("never-opened.db");
+    let refused = cli(&temp.path)
+        .current_dir(&temp.path)
+        .args([
+            "pair",
+            "--peer",
+            "peer",
+            "--window",
+            "600",
+            "--peer-machine-id",
+            ID_Y,
+            "--store",
+            store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
 
     assert_eq!(refused.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -754,7 +761,14 @@ fn cli_pair_refuses_a_path_with_no_store() {
         stderr.contains("does not exist") && stderr.contains(START_THE_DAEMON),
         "{stderr}"
     );
-    assert!(!a.store.exists());
+    assert!(
+        refused.stdout.is_empty(),
+        "refusal must not print a pairing code"
+    );
+    assert!(
+        std::fs::read_dir(&temp.path).unwrap().next().is_none(),
+        "pairing without a store must not create any files"
+    );
 }
 
 // ---------------------------------------------------------------------------

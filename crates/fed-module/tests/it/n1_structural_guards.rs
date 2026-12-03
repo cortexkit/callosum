@@ -55,11 +55,11 @@ const ALLOWED: &[(&str, &str)] = &[
     ("cpair.rs", "str"),
     ("cpair.rs", "impl"),
     ("cpair.rs", "cpair_row"),
-    ("cpair.rs", "cpair_grant"),
+    ("cpair.rs", "cpair_grant_with_device"),
     // The ceremony tests read the roster row the grant wrote, with raw SQL.
     ("cpair_runtime_tests.rs", "roster"),
     // Removal: both delete the row's facts with the row.
-    ("pairing_cli.rs", "rdv_cli_retire_roster_entry"),
+    ("pairing_cli.rs", "retire_roster_entry"),
     ("roster.rs", "roster_delete"),
     // Account removal copies the removed computer's pairing-bound id into the
     // device-removed event's outbox row in the same transaction, so the event
