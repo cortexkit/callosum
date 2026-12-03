@@ -178,6 +178,15 @@ fn module_off_covers_new_members_and_switches_do_not_grant_outside_universe() {
 }
 
 #[test]
+fn upstream_skips_requirements_outside_the_universe() {
+    let mut universe = inputs();
+    universe.members.remove(&id("other/c"));
+    let graph = Graph::new(&universe.members);
+    assert_eq!(graph.upstream(id("a")), names(&["a", "b"]));
+    assert!(graph.upstream(id("other/c")).is_empty());
+}
+
+#[test]
 fn unavailable_reasons_propagate_and_refuse_enables() {
     let mut universe = inputs();
     universe

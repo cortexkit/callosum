@@ -303,13 +303,20 @@ impl<'a> Graph<'a> {
     }
 
     fn upstream(&self, root: Operation) -> BTreeSet<Operation> {
-        reachable([root], |id| {
-            self.members[id]
-                .facts
-                .requires
-                .iter()
-                .filter_map(Requirement::operation)
-        })
+        reachable(
+            [root]
+                .into_iter()
+                .filter(|id| self.members.contains_key(id)),
+            |id| {
+                self.members
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|member| &member.facts.requires)
+                    .filter_map(Requirement::operation)
+                    // A requirement outside the device's universe cannot be enabled.
+                    .filter(|required| self.members.contains_key(required))
+            },
+        )
     }
 
     fn replay(&self, choices: &[Choice]) -> BTreeSet<Operation> {
