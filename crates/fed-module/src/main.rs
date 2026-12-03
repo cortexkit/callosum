@@ -2244,7 +2244,12 @@ impl ModuleHandler for FedModuleHandler {
 
     async fn health(&self) -> subc_protocol::session::HealthReport {
         let (mut status, mut summary, mut metrics) = self.state.health.report_async().await;
-        if let Some(settings) = &self.state.settings {
+        if let Some(settings) = self
+            .state
+            .settings
+            .as_ref()
+            .filter(|_| metrics["identity_error"] != "vault_upgrade_required")
+        {
             use fed_module::settings::Delivery;
             use subc_protocol::session::HealthStatus;
             let delivery = settings.active.delivery();

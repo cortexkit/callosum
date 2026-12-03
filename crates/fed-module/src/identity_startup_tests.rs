@@ -24,7 +24,6 @@ async fn health_summary_explains_wait_for_vault_identity() {
 #[tokio::test]
 async fn health_summary_is_absent_when_ok() {
     let handler = tests::test_handler();
-    handler.state.health.set_vault_upgrade_required();
     handler.state.health.set_for_peer(
         DeviceKeypair::generate().unwrap().public(),
         "Unpaired device",
@@ -35,6 +34,18 @@ async fn health_summary_is_absent_when_ok() {
     assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(report.summary, None);
     assert_eq!(report.detail, None);
+}
+
+#[tokio::test]
+async fn unsupported_vault_reports_a_failing_start_with_one_summary_line() {
+    let handler = tests::test_handler();
+    handler.state.health.set_vault_upgrade_required();
+    let report = handler.health().await;
+    assert_eq!(report.status, subc_protocol::session::HealthStatus::Failing);
+    assert_eq!(
+        report.summary.as_deref(),
+        Some("Update the Credential Vault: Connected Devices needs a newer version to start")
+    );
 }
 
 #[tokio::test]

@@ -656,30 +656,51 @@ async fn vault_unavailable_start_waits_reports_safe_health_then_recovers() {
 #[tokio::test]
 async fn vault_old_unknown_method_preserves_all_files_and_reports_upgrade() {
     let h = Harness::new();
-    let key = h.identity_file();
+    h.identity_file();
     files::write_token_file(&h.token, "legacy-token").unwrap();
     let before_key = fs::read(&h.key).unwrap();
     let before_token = fs::read(&h.token).unwrap();
+    let profile = h.root.join("fed-profile.json");
+    let before_profile = serde_json::json!({"device_key_path": h.key,"peers":[]}).to_string();
+    fs::write(&profile, &before_profile).unwrap();
     h.vault.old.store(true, Ordering::SeqCst);
     let health = Arc::new(crate::runtime::HealthState::default());
-    let source = wait_for_identity(
+    let start = tokio::spawn(wait_for_identity(
         h.key.clone(),
         Some(h.token.clone()),
         h.store.clone(),
         h.vault.clone(),
         health.clone(),
-    )
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while health.snapshot()["identity_error"] != "vault_upgrade_required" {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .unwrap();
-    assert_eq!(source.keypair().public(), key.public());
-    assert_eq!(source.token().unwrap(), "legacy-token");
+    .expect("old vault did not report upgrade status");
+    assert!(
+        !start.is_finished(),
+        "the serving runtime must never receive a file-backed identity"
+    );
+    let (status, summary, _) = health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Failing);
+    assert_eq!(
+        summary.as_deref(),
+        Some("Update the Credential Vault: Connected Devices needs a newer version to start")
+    );
     assert_eq!(fs::read(&h.key).unwrap(), before_key);
     assert_eq!(fs::read(&h.token).unwrap(), before_token);
+    assert_eq!(fs::read_to_string(&profile).unwrap(), before_profile);
+    assert!(!h.root.join("fed-profile.imported.json").exists());
+    assert_eq!(h.store.device_configuration_revision().unwrap(), 0);
     assert_eq!(
         health.snapshot()["identity_error"],
         "vault_upgrade_required"
     );
     assert!(h.vault.state.lock().unwrap().puts.is_empty());
+    start.abort();
+    assert!(matches!(start.await, Err(error) if error.is_cancelled()));
 }
 #[test]
 fn vault_journals_and_push_keys_import_and_use_versioned_updates_and_deletes() {

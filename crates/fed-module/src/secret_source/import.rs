@@ -281,44 +281,6 @@ impl SecretSource {
         }
         Ok(source)
     }
-
-    pub fn load_legacy(
-        key: &Path,
-        token: Option<&Path>,
-        store: Arc<FedStore>,
-    ) -> Result<Self, String> {
-        let keypair =
-            DeviceKeypair::load(key).map_err(|_| "could not read legacy identity import file")?;
-        if store
-            .recorded_public_companion()
-            .map_err(|e| e.to_string())?
-            .is_some_and(|recorded| Some(recorded) != keypair.cloud_signing_public_hex())
-        {
-            return Err(
-                "legacy identity Ed25519 companion key differs from the recorded companion".into(),
-            );
-        }
-        if store
-            .recorded_public_identity()
-            .map_err(|e| e.to_string())?
-            .is_some_and(|recorded| recorded != keypair.public().to_hex())
-        {
-            return Err("legacy identity differs from recorded public identity".into());
-        }
-        store
-            .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
-            .map_err(|e| e.to_string())?;
-        let mut source = Self::from_keypair(Arc::new(keypair), store);
-        if let Some(token) = token {
-            source.initialize_credential_file(token, false)?;
-            source.boot_waiting_for_approval =
-                crate::rdv_pending::waiting_for_approval(&source, &source.keypair);
-            source.boot_transition_present = source
-                .read_secret(TRANSITION, &enrollment_transition_path(token))?
-                .is_some();
-        }
-        Ok(source)
-    }
 }
 
 fn token_copy(path: &Path) -> Result<Option<VaultToken>, String> {
@@ -497,31 +459,24 @@ pub async fn wait_for_identity(
         })
         .await
         .map_err(|_| "identity startup worker failed")?;
-        let (source, legacy) = match result {
-            Ok(source) => (source, false),
+        let source = match result {
+            Ok(source) => source,
             Err(StartupError::Unavailable) => {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
             Err(StartupError::TooOld) => {
-                tracing::warn!(target: "secret-source", "vault requires claustrum module secrets (client 0.13.0); keeping legacy secret files until the vault is upgraded");
-                let source = crate::blocking::run_blocking("legacy identity startup", {
-                    let key = key.clone();
-                    move || SecretSource::load_legacy(&key, token.as_deref(), store)
-                })
-                .await
-                .map_err(|_| "legacy identity startup worker failed")??;
-                (source, true)
+                tracing::warn!(target: "secret-source", "Credential Vault does not support module secrets; keeping legacy files untouched until the vault is upgraded");
+                health.set_vault_upgrade_required();
+                // Don't open legacy secret files on a vault downgrade.
+                // The module connection keeps serving health until restart.
+                return std::future::pending().await;
             }
             Err(StartupError::Invalid(error)) => return Err(error),
         };
         let source = Arc::new(source);
         recover_boot_install(&source, &key).await?;
-        if legacy {
-            health.set_vault_upgrade_required();
-        } else {
-            health.clear_identity_error();
-        }
+        health.clear_identity_error();
         return Ok(source);
     }
 }

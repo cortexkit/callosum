@@ -788,6 +788,16 @@ impl HealthState {
                 serde_json::json!({"error": error.to_string()}),
             )
         });
+        if metrics["identity_error"] == "vault_upgrade_required" {
+            return (
+                HealthStatus::Failing,
+                Some(
+                    "Update the Credential Vault: Connected Devices needs a newer version to start"
+                        .into(),
+                ),
+                metrics,
+            );
+        }
         let identity_ready = self.identity_ready();
         let status = if issues.failing.is_some() {
             HealthStatus::Failing
@@ -828,7 +838,7 @@ impl HealthState {
         *crate::lock_poison::lock(&self.identity_error) = None;
     }
     pub fn identity_ready(&self) -> bool {
-        *crate::lock_poison::lock(&self.identity_error) != Some("identity_unavailable")
+        crate::lock_poison::lock(&self.identity_error).is_none()
     }
 
     pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
