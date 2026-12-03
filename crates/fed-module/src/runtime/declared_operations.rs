@@ -186,6 +186,11 @@ pub(super) fn project_grants(
         .collect()
 }
 
+#[cfg(test)]
+pub(crate) fn grants_without_overrides(catalog: &LocalCatalog) -> DeclarationGrants {
+    project_grants(&catalog.phone_declarations, Some(&BTreeSet::new()))
+}
+
 impl DispatchAuthoritySnapshot {
     pub(super) fn declared_operation_profile_expose(&self) -> &[ExposeEntry] {
         if self.exposure_indeterminate {

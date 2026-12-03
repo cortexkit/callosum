@@ -529,8 +529,8 @@ reachable until you remove it from that profile. You cannot turn off a required
 operation, but if you turned it off while it was optional, it stays off until
 you turn it back on. Trust backups preserve off switches; unpairing or pairing
 the phone again starts without the old switches. See the [declaration and switch wire
-contract](push-wire.md#declared-operations-for-release-proven-phones) for the
-current SUBC limits on unary management calls.
+contract](push-wire.md#declared-operations-for-release-proven-phones) for how
+these calls reach exactly the module process whose declaration granted them.
 
 ### Backfill a legacy peer's device class
 

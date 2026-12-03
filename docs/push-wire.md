@@ -1578,11 +1578,12 @@ incarnation and effective declaration digest that granted it. A mismatch fails
 as retryable, never sent, and triggers a catalog reread. A route served by a
 child process that a module starts under its own id prefix carries no such
 digest, so a declaration admits nothing on it. Changes take effect through the live permission update without
-disconnecting the phone. The current SUBC client can pin a route for tools and
-watches, but cannot preserve a unary management reply's binary flag or send a
-framed request on that pinned route. Declaration-only unary management calls
-are therefore refused before sending; profile-granted management calls are
-unaffected.
+disconnecting the phone. A declaration-only request, whether a tool, a watch, or
+a plain or framed management call, is sent once on the route whose target was
+checked; it is never reopened or resent on another route. A management reply
+keeps its binary flag exactly as on a profile-granted call. A declaration-only
+mutation is ledgered like any other: if the route fails after the request was
+sent, its outcome is unknown, never "not sent".
 
 Each release-proven phone row in `devices_read` and `devices_watch` includes
 `declared_operations`, ordered by `(module, surface, name)`. Other devices omit

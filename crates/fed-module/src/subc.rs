@@ -3187,15 +3187,6 @@ impl LocalDispatch for PeerDispatch {
             finish!(operations.serve(&name, &body).await);
         }
         let declaration_fence = prepared.declaration_fence.take();
-        if declaration_fence.is_some() && (framed || surface == CallSurfaceKind::Management) {
-            // The SDK's pinned unary API can neither send a framed body nor
-            // preserve the reply's binary flag. A managed call could reopen on
-            // a different registration, so it cannot substitute for that API.
-            finish!(DispatchOutcome::NotDispatched(
-                "the local SDK cannot fence a unary management call".into(),
-                None,
-            ));
-        }
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -3372,16 +3363,36 @@ impl LocalDispatch for PeerDispatch {
                         Ok(route) => route,
                         Err(reason) => return DispatchOutcome::NotDispatched(reason, None),
                     };
-                    // Tools have JSON replies by contract. Send on the checked
-                    // handle rather than letting a managed call reopen elsewhere.
-                    let (cancel, reply) =
-                        consumer.request_cancellable(&route, body, request_options);
-                    let _pending = self.pending_cancels.register(effect, cancel);
-                    match reply.await {
-                        Ok(body) => DispatchOutcome::Response {
+                    // Send only on the handle whose target matched the fence.
+                    // Neither SDK call below reopens the route, so a replaced
+                    // provider can never receive the call.
+                    let reply = if surface == CallSurfaceKind::Tool {
+                        // Tools have JSON replies by contract.
+                        let (cancel, reply) =
+                            consumer.request_cancellable(&route, body, request_options);
+                        let _pending = self.pending_cancels.register(effect, cancel);
+                        reply.await.map(|body| (body, false))
+                    } else {
+                        // A management reply may be binary, and the phone must
+                        // see its flag exactly as on a profile-granted call. A
+                        // framed body is already encoded, so the SDK sends it
+                        // verbatim with the binary request flag. This send never
+                        // retries, so a failure after the request was written
+                        // stays an unknown outcome rather than a second send.
+                        let (cancel, reply) = consumer.request_cancellable_with_reply(
+                            &route,
                             body,
-                            binary: false,
-                        },
+                            framed,
+                            request_options,
+                        );
+                        let _pending = self.pending_cancels.register(effect, cancel);
+                        reply.await.map(|reply| {
+                            let binary = reply.is_binary();
+                            (reply.into_body(), binary)
+                        })
+                    };
+                    match reply {
+                        Ok((body, binary)) => DispatchOutcome::Response { body, binary },
                         Err(error) => classify_call_error(error),
                     }
                 })
@@ -3655,40 +3666,196 @@ mod consumed_route_tests {
         }
     }
 
-    #[tokio::test]
-    async fn declared_operation_unary_management_and_framed_calls_are_never_sent() {
-        let inner = ConsumerDispatchShared::disconnected();
-        inner.set_scripted_outcome(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        });
+    /// A route.open target for the provider at `spawn`. The scripted fence was
+    /// taken from spawn 7, so any other spawn is a provider that replaced it.
+    fn declared_target(spawn: u64) -> serde_json::Value {
+        serde_json::json!({"kind":"spawn","spawn":spawn,"incarnation":"daemon",
+            "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
+            "effective_declarations_digest":"b".repeat(64)})
+    }
+
+    /// A management call body, framed with a two-byte payload or plain JSON.
+    fn management_body(framed: bool) -> Vec<u8> {
+        let head = serde_json::json!({"method":"usage.set","params":{}});
+        if framed {
+            subc_protocol::framed_body::encode(&head, &[0, 255]).unwrap()
+        } else {
+            serde_json::to_vec(&head).unwrap()
+        }
+    }
+
+    /// Start a phone's management call, admitted by a declaration when
+    /// `declared` and by the expose profile otherwise, and answer its
+    /// route.open with `target`. The call is still running on return.
+    async fn start_management_call(
+        label: &str,
+        declared: bool,
+        framed: bool,
+        target: Option<serde_json::Value>,
+    ) -> (
+        Arc<ConsumerDispatchShared>,
+        scripted_daemon::ScriptedDaemon,
+        tokio::task::JoinHandle<DispatchOutcome>,
+    ) {
+        let (inner, mut daemon) = scripted_daemon::start_with_manual_route_opens(label).await;
         let mut identity = BindIdentity::new("fed-phone:test", "test");
         identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
         let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
-        for framed in [false, true] {
-            let result = dispatch
+        let call = tokio::spawn(async move {
+            dispatch
                 .call_prepared(
                     &fed_core::frame::EffectRef {
                         incarnation: "test".into(),
                         seq: 1,
                     },
                     "quota",
-                    "usage.get",
+                    "usage.set",
                     CallSurfaceKind::Management,
-                    vec![],
+                    management_body(framed),
                     framed,
                     crate::forwarder::PreparedDispatch {
-                        declaration_fence: Some(crate::runtime::DeclarationFence::scripted()),
+                        declaration_fence: declared
+                            .then(crate::runtime::DeclarationFence::scripted),
                         ..Default::default()
                     },
                 )
-                .await;
+                .await
+        });
+        let open = daemon.next_of(FrameType::Request).await;
+        assert_eq!(open.header.channel, 0);
+        let mut opened = serde_json::json!({"op":"route.open",
+            "route_channel":scripted_daemon::FIRST_ROUTE_CHANNEL,
+            "route_epoch":scripted_daemon::ROUTE_EPOCH});
+        if let Some(target) = target {
+            opened["target"] = target;
+        }
+        daemon.send(scripted_daemon::reply(
+            FrameType::Response,
+            0,
+            0,
+            open.header.corr,
+            serde_json::to_vec(&opened).unwrap(),
+        ));
+        (inner, daemon, call)
+    }
+
+    /// Take the module request from the checked route, check that it carries
+    /// the call's exact body and request flag, and answer it with `reply`,
+    /// marked binary when `binary`.
+    async fn answer_management_call(
+        daemon: &mut scripted_daemon::ScriptedDaemon,
+        framed: bool,
+        reply: &[u8],
+        binary: bool,
+    ) {
+        use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+        let request = daemon.next_of(FrameType::Request).await;
+        assert_eq!(
+            (request.header.channel, request.header.epoch),
+            (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH)
+        );
+        assert_eq!(request.header.flags.is_binary(), framed);
+        assert_eq!(request.body, management_body(framed));
+        let mut response = scripted_daemon::reply(
+            FrameType::Response,
+            request.header.channel,
+            request.header.epoch,
+            request.header.corr,
+            reply.to_vec(),
+        );
+        response.header.flags =
+            subc_protocol::Flags::new(binary, subc_protocol::Priority::Interactive, false);
+        daemon.send(response);
+    }
+
+    /// Prove the consumer wrote no module request and no second route.open
+    /// after the call ended. The consumer answers a ping in order, so a Pong
+    /// arriving before any Request shows nothing else was queued.
+    async fn assert_nothing_else_sent(daemon: &mut scripted_daemon::ScriptedDaemon) {
+        daemon.send(scripted_daemon::reply(
+            FrameType::Ping,
+            0,
+            0,
+            998,
+            Vec::new(),
+        ));
+        let next = daemon
+            .next_of_any(&[FrameType::Request, FrameType::Pong])
+            .await;
+        assert_eq!(next.header.ty, FrameType::Pong, "{:?}", next.header);
+    }
+
+    #[tokio::test]
+    async fn declared_plain_management_call_is_sent_on_the_checked_route() {
+        let (_inner, mut daemon, call) =
+            start_management_call("declared-plain", true, false, Some(declared_target(7))).await;
+        answer_management_call(&mut daemon, false, br#"{"ok":true}"#, false).await;
+        let result = timeout(Duration::from_secs(30), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&result, DispatchOutcome::Response { body, binary: false } if body == br#"{"ok":true}"#),
+            "{result:?}"
+        );
+        assert_nothing_else_sent(&mut daemon).await;
+    }
+
+    #[tokio::test]
+    async fn declared_framed_management_call_keeps_the_binary_reply_flag() {
+        let (_inner, mut daemon, call) =
+            start_management_call("declared-framed", true, true, Some(declared_target(7))).await;
+        answer_management_call(&mut daemon, true, &[1, 2, 255], true).await;
+        let result = timeout(Duration::from_secs(30), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&result, DispatchOutcome::Response { body, binary: true } if body == &[1, 2, 255]),
+            "{result:?}"
+        );
+        assert_nothing_else_sent(&mut daemon).await;
+    }
+
+    #[tokio::test]
+    async fn declared_management_call_to_a_replaced_provider_is_never_sent() {
+        for framed in [false, true] {
+            let (inner, mut daemon, call) =
+                start_management_call("declared-replaced", true, framed, Some(declared_target(8)))
+                    .await;
+            let result = timeout(Duration::from_secs(30), call)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(
                 matches!(result, DispatchOutcome::NotDispatched(_, None)),
-                "{result:?}"
+                "framed {framed}: {result:?}"
+            );
+            timeout(
+                Duration::from_secs(30),
+                inner.catalog_refresh_requested.notified(),
+            )
+            .await
+            .unwrap();
+            assert_nothing_else_sent(&mut daemon).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_granted_management_calls_keep_their_reply_flags() {
+        for (framed, binary) in [(false, false), (false, true), (true, true)] {
+            let (_inner, mut daemon, call) =
+                start_management_call("profile-management", false, framed, None).await;
+            answer_management_call(&mut daemon, framed, b"reply", binary).await;
+            let result = timeout(Duration::from_secs(30), call)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(&result, DispatchOutcome::Response { body, binary: flag } if body == b"reply" && *flag == binary),
+                "framed {framed}: {result:?}"
             );
         }
-        assert_eq!(inner.dispatched_calls(), 0);
     }
 
     #[tokio::test]

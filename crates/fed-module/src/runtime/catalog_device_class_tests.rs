@@ -245,13 +245,22 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     Arc::make_mut(&mut local.phone_declarations).insert(
         "quota".into(),
         ModulePhoneDeclaration {
-            operations: std::collections::BTreeMap::from([(
-                (PhoneOperationSurface::Tool, "read".into()),
-                PhoneOperation {
-                    audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
-                    ..Default::default()
-                },
-            )]),
+            operations: std::collections::BTreeMap::from([
+                (
+                    (PhoneOperationSurface::Tool, "read".into()),
+                    PhoneOperation {
+                        audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    (PhoneOperationSurface::Management, "usage.reset".into()),
+                    PhoneOperation {
+                        audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                        ..Default::default()
+                    },
+                ),
+            ]),
             module_name: "Quota".into(),
             incarnation: Some("daemon".into()),
             spawn: Some(7),
@@ -299,14 +308,20 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
                 .is_none_or(|tools| tools.as_array().unwrap().is_empty()),
             "no declaration for {class:?}"
         );
+        assert_eq!(
+            management_operation_names(&catalog),
+            ["usage.get"],
+            "no declaration for {class:?}"
+        );
     }
     verify_class(DeviceClass::Phone, 4);
     session.send_snapshot(&published, &mut last_sent).await;
     let (_, catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
     assert_eq!(catalog["modules"][0]["tools"][0]["name"], "read");
+    // A declared unary management operation is offered like a declared tool.
     assert_eq!(
-        catalog["modules"][0]["management"]["operations"][0]["name"],
-        "usage.get"
+        management_operation_names(&catalog),
+        ["usage.get", "usage.reset"]
     );
 
     let before = harness.admission.authority_snapshot();
@@ -330,6 +345,7 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     assert!(catalog["modules"][0]
         .get("tools")
         .is_none_or(|tools| tools.as_array().unwrap().is_empty()));
+    assert_eq!(management_operation_names(&catalog), ["usage.get"]);
     let after = harness.admission.authority_snapshot();
     assert!(after.capability_generation > before.capability_generation);
     assert_eq!(before.session_generation, after.session_generation);
@@ -356,6 +372,15 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
         )
         .is_some());
     harness.cleanup();
+}
+
+fn management_operation_names(catalog: &serde_json::Value) -> Vec<&str> {
+    catalog["modules"][0]["management"]["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|operation| operation["name"].as_str().unwrap())
+        .collect()
 }
 
 fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>) {

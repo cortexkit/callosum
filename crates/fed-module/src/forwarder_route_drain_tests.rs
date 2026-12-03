@@ -612,3 +612,115 @@ async fn unsupported_daemon_versions_are_refused_before_route_open() {
         std::fs::remove_dir_all(dir).ok();
     }
 }
+
+/// A declaration-only mutation goes through the serving ledger like any other
+/// mutation. If its pinned route dies after the request was written (here the
+/// provider was replaced after the route check), the module may have run it:
+/// the ledger must record an unknown outcome, never "not sent", and the call
+/// must not be resent on a new route.
+#[tokio::test]
+async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
+    use crate::subc::{
+        ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
+    };
+    let (consumer, mut daemon) =
+        scripted_daemon::start_with_manual_route_opens("declared-mutation").await;
+    let mut identity = subc_protocol::BindIdentity::new("fed-phone:test", "declared-mutation-test");
+    identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+    let dispatch = Arc::new(crate::subc::PeerDispatch::new(consumer, identity));
+    let (store, dir) = temp_store("declared-mutation");
+    let mut catalog = management_catalog(1, WireOpKind::Mutate);
+    Arc::make_mut(&mut catalog.phone_declarations).insert(
+        "quota".into(),
+        ModulePhoneDeclaration {
+            operations: std::collections::BTreeMap::from([(
+                (PhoneOperationSurface::Management, "usage.set".into()),
+                PhoneOperation {
+                    audiences: std::collections::BTreeSet::from([PhoneAudience::Phone]),
+                    ..Default::default()
+                },
+            )]),
+            module_name: "Quota".into(),
+            incarnation: Some("daemon".into()),
+            spawn: Some(7),
+            effective_digest: Some("b".repeat(64)),
+        },
+    );
+    let grants = crate::runtime::declared_operations::grants_without_overrides(&catalog);
+    let (fwd, mut rx, _, _catalog) = catalog_forwarder(
+        dispatch,
+        Arc::new(crate::ledger::LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            PureDedupTracker::new(),
+        )),
+        Arc::clone(&store),
+        4,
+        true,
+        catalog,
+    );
+    let mut inbound = management_call(1, "quota", "usage.set");
+    inbound.mutating = Some(true);
+    inbound.deadline_ms = 300_000;
+    inbound.authority_snapshot.declared_grants = Some(Arc::new(grants));
+    // The profile grants only a tool, so the declaration alone admits the call.
+    fwd.on_call(&proof_profile().peers[0], inbound).await;
+
+    let open = next_route_open(&mut daemon).await;
+    daemon.send(reply(
+        FrameType::Response,
+        0,
+        0,
+        open.header.corr,
+        serde_json::to_vec(
+            &json!({"op":"route.open","route_channel":FIRST_ROUTE_CHANNEL,
+            "route_epoch":ROUTE_EPOCH,"target":{"kind":"spawn","spawn":7,"incarnation":"daemon",
+            "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
+            "effective_declarations_digest":"b".repeat(64)}}),
+        )
+        .unwrap(),
+    ));
+    let request = daemon.next_of(FrameType::Request).await;
+    assert_eq!(
+        (request.header.channel, request.header.epoch),
+        (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH)
+    );
+    let mut refusal = reply(
+        FrameType::Error,
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        serde_json::to_vec(&json!({"code":"unknown_channel","message":"provider replaced"}))
+            .unwrap(),
+    );
+    refusal.header.flags = refusal.header.flags.with_daemon_origin();
+    daemon.send(refusal);
+
+    assert_eq!(
+        error_code(&proof_terminal(&mut rx).await),
+        FED_DISPATCH_AMBIGUOUS
+    );
+    assert_eq!(
+        store.ledger_lookup("fp", &effect(1)).unwrap(),
+        LedgerAnswer::NotFound {
+            ledger_complete: false
+        }
+    );
+    assert_eq!(
+        store.ledger_orphans("fp", INC).unwrap(),
+        [1].into_iter().collect()
+    );
+    // A ping is a socket-reader barrier, not an absence sleep: the Pong comes
+    // before any reopened route or resent request the consumer had queued.
+    daemon.send(reply(FrameType::Ping, 0, 0, 998, Vec::new()));
+    assert_eq!(
+        daemon
+            .next_of_any(&[FrameType::Request, FrameType::Pong])
+            .await
+            .header
+            .ty,
+        FrameType::Pong
+    );
+    std::fs::remove_dir_all(dir).ok();
+}

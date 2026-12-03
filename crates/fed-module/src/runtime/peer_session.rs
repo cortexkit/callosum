@@ -1723,18 +1723,7 @@ impl PeerSession {
             })
             .cloned()
             .collect();
-        // The pinned SDK can serve tools and watches, but does not preserve
-        // unary reply flags. Do not advertise new unary management access.
-        let declared = authority
-            .declaration_entries(local)
-            .filter(|entry| match entry {
-                ExposeEntry::Tool { .. } => true,
-                ExposeEntry::Operation { module, operation } => local
-                    .modules
-                    .iter()
-                    .find(|local| local.module_id == *module)
-                    .is_some_and(|local| local.is_watch_operation(operation)),
-            });
+        let declared = authority.declaration_entries(local);
         let mut org_grant = authority.org_grant_exposure.as_deref().map(<[_]>::to_vec);
         if let Some(org_grant) = &mut org_grant {
             org_grant.extend(declared);
