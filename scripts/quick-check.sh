@@ -26,6 +26,10 @@ run_scans &
 scans_pid=$!
 run_gate fmt cargo fmt --check || :
 run_gate clippy cargo clippy --locked --workspace --all-targets -- -D warnings || :
+# Building tests turns on fed-module's test-only features (its dev-dependencies
+# enable them), so clippy and the test run can't see production code that
+# calls a test-only helper. Build the shipped library and binary alone.
+run_gate production-build cargo check --locked -p fed-module --lib --bins || :
 index=0
 e2e=false
 while IFS= read -r command; do

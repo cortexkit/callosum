@@ -401,6 +401,15 @@ if name == "cargo" and "--ignored" in args:
         self.assertIn("SKIP  e2e", result.stdout)
         self.assertIn(["python3", "test-vectors/scan-vendored-ids.py"], self.calls())
         self.assertIn(["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"], self.calls())
+        self.assertIn(["cargo", "check", "--locked", "-p", "fed-module", "--lib", "--bins"], self.calls())
+
+    def test_production_build_failure_fails_both_gates(self):
+        for script, args in (("local-gates.sh", ()), ("quick-check.sh", ("HEAD",))):
+            if script == "quick-check.sh":
+                self.init_git()
+            result = self.run_gate(script, *args, fail="cargo check --locked -p fed-module")
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("gates FAILED: production-build", result.stdout)
 
     def test_quick_untracked_rig_selects_e2e_and_fails_closed(self):
         self.init_git()
