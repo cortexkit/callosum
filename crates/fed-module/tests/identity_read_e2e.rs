@@ -17,8 +17,9 @@ mod common;
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use common::{
-    catalog_modules, ckdev_callosum, ckdev_subc, connect_consumer, control_rpc, fed_init,
-    rig_profile, start_daemon, unique_temp_dir, wait_for_callosum_listener, DaemonRig,
+    catalog_modules, ckdev_callosum, ckdev_subc_with_config_store, connect_consumer, control_rpc,
+    fed_init, rig_profile, start_daemon_with_config_store, unique_temp_dir,
+    wait_for_callosum_listener, DaemonRig,
 };
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
@@ -68,7 +69,7 @@ impl Drop for IdentityRig {
 }
 
 async fn start_identity_rig() -> IdentityRig {
-    let subc_core = ckdev_subc();
+    let subc_core = ckdev_subc_with_config_store();
     let fed_module = ckdev_callosum();
 
     let keys_dir = unique_temp_dir("identity-read-e2e-keys");
@@ -91,7 +92,7 @@ async fn start_identity_rig() -> IdentityRig {
     )
     .unwrap();
 
-    let daemon = start_daemon(
+    let daemon = start_daemon_with_config_store(
         &subc_core,
         "identity-read-e2e",
         json!({
@@ -246,10 +247,18 @@ async fn identity_read_returns_producer_real_vector() {
     let settings: Value = serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
     assert_eq!(settings["network"]["listen_address"], "127.0.0.1:0");
 
-    let status = consumer
+    let owner =
+        SubcConsumer::connect_local(&rig.daemon.connection_file, ConsumerOptions::default())
+            .await
+            .expect("connect over the daemon's same-user local endpoint");
+    let status = owner
         .config_status()
         .await
         .expect("read daemon config status");
+    assert_eq!(
+        status.state, "unstamped",
+        "the rig must test the daemon's settings gate"
+    );
     assert!(
         !status
             .ungated_modules

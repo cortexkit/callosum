@@ -880,6 +880,82 @@ struct ScriptedScopeControl {
     live: StdMutex<HashMap<String, ScopeRecord>>,
     lose_reply: StdMutex<std::collections::VecDeque<bool>>,
     fail_before_apply: StdMutex<std::collections::VecDeque<bool>>,
+    sync_generations: StdMutex<Vec<u64>>,
+    apply_generations: StdMutex<Vec<u64>>,
+    sync_refusal: StdMutex<Option<subc_client_rs::ScopeCallError>>,
+    apply_refusal: StdMutex<Option<subc_client_rs::ScopeCallError>>,
+}
+
+fn scope_test_refusal(code: &str) -> subc_client_rs::ScopeCallError {
+    subc_client_rs::ScopeCallError::Refused {
+        code: code.into(),
+        message: "scripted refusal".into(),
+        detail: None,
+    }
+}
+
+#[tokio::test]
+async fn scope_sync_retries_busy_at_the_same_generation() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("scope-sync-busy").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    *control.sync_refusal.lock().unwrap() = Some(scope_test_refusal("busy"));
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+
+    let reply = scopes
+        .sync_scopes(Vec::new())
+        .await
+        .expect("retry scope.sync after busy");
+    assert!(reply.results.is_empty());
+    let attempts = control.sync_generations.lock().unwrap().clone();
+    assert_eq!(attempts, [attempts[0]; 2]);
+    harness.shutdown().await;
+    drop(scopes);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn scope_apply_retries_busy_but_not_other_refusals() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("scope-apply-busy").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    *control.apply_refusal.lock().unwrap() = Some(scope_test_refusal("busy"));
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+
+    let reply = scopes
+        .apply_scopes(Vec::new(), Vec::new())
+        .await
+        .expect("retry scope.apply after busy");
+    assert!(reply.results.is_empty() && reply.end_results.is_empty());
+    let attempts = control.apply_generations.lock().unwrap().clone();
+    assert_eq!(attempts, [attempts[0]; 2]);
+
+    *control.apply_refusal.lock().unwrap() = Some(scope_test_refusal("scope_sync_stale"));
+    let refusal = scopes
+        .apply_scopes(Vec::new(), Vec::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(refusal.contains("scope_sync_stale"), "{refusal}");
+    assert_eq!(control.apply_generations.lock().unwrap().len(), 3);
+    harness.shutdown().await;
+    drop(scopes);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn scope_busy_backoff_caps_delay_and_total_wait() {
+    let start = tokio::time::Instant::now();
+    let mut sends = Vec::new();
+    let result = retry_busy_scope_call(|| {
+        sends.push(start.elapsed().as_millis());
+        std::future::ready(Err::<(), _>(scope_test_refusal("busy")))
+    })
+    .await;
+    assert_eq!(result, Err(subc_client_rs::ScopeCallError::Timeout));
+    assert_eq!(start.elapsed(), SCOPE_CALL_DEADLINE);
+    assert_eq!(
+        sends,
+        [0, 100, 300, 700, 1500, 3100, 5100, 7100, 9100, 11100, 13100]
+    );
 }
 
 impl ScriptedScopeControl {
@@ -903,9 +979,13 @@ impl ScriptedScopeControl {
 impl FederatedScopeControl for ScriptedScopeControl {
     async fn scope_sync(
         &self,
-        _generation: u64,
+        generation: u64,
         records: Vec<ScopeRecord>,
     ) -> Result<ScopeSyncAck, subc_client_rs::ScopeCallError> {
+        self.sync_generations.lock().unwrap().push(generation);
+        if let Some(error) = self.sync_refusal.lock().unwrap().take() {
+            return Err(error);
+        }
         *self.live.lock().unwrap() = records
             .iter()
             .map(|record| (record.scope_ref.clone(), record.clone()))
@@ -917,10 +997,14 @@ impl FederatedScopeControl for ScriptedScopeControl {
 
     async fn scope_apply(
         &self,
-        _generation: u64,
+        generation: u64,
         upsert: Vec<ScopeRecord>,
         end: Vec<ScopeEnd>,
     ) -> Result<ScopeApplyAck, subc_client_rs::ScopeCallError> {
+        self.apply_generations.lock().unwrap().push(generation);
+        if let Some(error) = self.apply_refusal.lock().unwrap().take() {
+            return Err(error);
+        }
         self.calls.lock().unwrap().push(ScopeApplyCall {
             upsert: upsert.clone(),
             end: end.clone(),

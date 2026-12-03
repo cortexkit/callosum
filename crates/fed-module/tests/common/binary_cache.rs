@@ -69,6 +69,9 @@ fn sibling_build_command(root: &Path, target: &Path, name: &str) -> Command {
         .current_dir(root)
         .args(["build", "--locked", "--bin", name])
         .env("CARGO_TARGET_DIR", target);
+    if name == "ck-subc-under-test" {
+        command.args(["--features", "test-support"]);
+    }
     command
 }
 
