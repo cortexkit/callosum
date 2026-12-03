@@ -112,6 +112,7 @@ netlink-packet-core = "0.7.0"
 netlink-packet-route = "0.17.1"
 
 [dev-dependencies]
+subc-config = "0.1.14"
 # The integration tests run the `ck-callosum` binary with the
 # `CK_CALLOSUM_TEST_*` seams set, so test builds must compile those seams in.
 # A dev-dependency on this package is how a test build turns on one of its

@@ -66,6 +66,7 @@ use fed_module::{
 };
 mod push_submit;
 mod push_targets;
+mod settings_health;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
 use subc_client_rs::{serve_with_handle, ConnectionEnd, HandlerOutcome, ModuleHandler, RequestCtx};
@@ -804,6 +805,9 @@ async fn run_module(
     let _ = handler_state.module_handle.set(handle.clone());
     let serve_task = tokio::spawn(serve_future);
 
+    let Some(initial_delivery) = managed_settings.ready_at_start(&mut connection_end).await? else {
+        return Ok(Stop::Closed);
+    };
     let storage_value = storage_rx
         .await
         .map_err(|_| "connection closed before HELLO_ACK storage arrived")?
@@ -824,11 +828,6 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&store));
 
-    let mut delivery = managed_settings.active.delivery();
-    let initial_delivery = tokio::select! {
-        result = delivery.wait_for(Option::is_some) => result.map_err(|_| "settings delivery closed")?.clone().expect("delivery state"),
-        _ = &mut connection_end => return Ok(Stop::Closed),
-    };
     use fed_module::settings::Delivery;
     let unstamped = matches!(initial_delivery, Delivery::Unstamped | Delivery::Files);
     let profile_path = fed_module::profile_import::legacy_path(&managed_settings.user_file);
@@ -882,10 +881,11 @@ async fn run_module(
             if matches!(initial_delivery, Delivery::Files) {
                 managed_settings
                     .active
-                    .files(&managed_settings.module_id, &managed_settings.user_file)
-                    .await?;
+                    .fallback(&managed_settings.module_id, &managed_settings.user_file)
+                    .await;
             } else {
                 let mut views = managed_settings.active.subscribe();
+                let mut delivery = managed_settings.active.delivery();
                 drop(views.borrow_and_update());
                 drop(delivery.borrow_and_update());
                 if handle.refresh_config() {
@@ -1524,6 +1524,34 @@ struct ModuleSettings {
     user_file: PathBuf,
     flags: fed_module::settings::DeveloperFlags,
     active: fed_module::settings::ActiveSettings,
+}
+
+impl ModuleSettings {
+    async fn ready_at_start(
+        &self,
+        connection_end: &mut tokio::sync::oneshot::Receiver<ConnectionEnd>,
+    ) -> Result<Option<fed_module::settings::Delivery>, String> {
+        use fed_module::settings::Delivery;
+
+        let mut delivery = self.active.delivery();
+        tokio::select! {
+            result = delivery.wait_for(Option::is_some) => {
+                drop(result.map_err(|_| "settings delivery closed")?);
+            }
+            _ = &mut *connection_end => return Ok(None),
+        }
+        let first = self
+            .active
+            .first_delivery()
+            .expect("first settings delivery");
+        if matches!(first, Delivery::Failed(_)) {
+            // Stay registered for health without opening the store or importing
+            // legacy settings and secrets. A restart can try a new declaration.
+            let _ = connection_end.await;
+            return Ok(None);
+        }
+        Ok(Some(first.clone()))
+    }
 }
 
 /// Caller word for the local management call log: `reserved:<module>` for a
@@ -2238,44 +2266,30 @@ impl ModuleHandler for FedModuleHandler {
 
     async fn on_config_error(&self, error: subc_client_rs::config::ConfigError) {
         if let Some(settings) = &self.state.settings {
-            settings.active.delivery_error(error.to_string());
+            settings.active.daemon_error(error);
         }
     }
 
     async fn health(&self) -> subc_protocol::session::HealthReport {
-        let (mut status, mut summary, mut metrics) = self.state.health.report_async().await;
-        if let Some(settings) = self
+        let (mut status, summary, mut metrics) = self.state.health.report_async().await;
+        let first = self
             .state
             .settings
             .as_ref()
-            .filter(|_| metrics["identity_error"] != "vault_upgrade_required")
-        {
-            use fed_module::settings::Delivery;
-            use subc_protocol::session::HealthStatus;
-            let delivery = settings.active.delivery();
-            let delivery = delivery.borrow();
-            let line = match &*delivery {
-                Some(Delivery::Gated) => {
-                    Some("Using default settings until your settings are approved")
-                }
-                Some(Delivery::Failed(_)) => Some("Could not apply Connected Devices settings"),
-                _ => None,
-            };
-            if let Some(line) = line {
-                if status == HealthStatus::Ok {
-                    status = HealthStatus::Degraded;
-                }
-                summary = Some(
-                    summary.map_or_else(|| line.to_owned(), |summary| format!("{summary}\n{line}")),
-                );
-            }
-        }
-        if let Some(imported) = self.state.imported_settings.get() {
-            summary = Some(summary.map_or_else(
-                || imported.clone(),
-                |summary| format!("{summary}\n{imported}"),
-            ));
-        }
+            .and_then(|settings| settings.active.first_delivery());
+        let latest = self
+            .state
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.active.delivery().borrow().clone());
+        let summary = settings_health::compose(
+            &mut status,
+            summary,
+            &mut metrics,
+            first,
+            latest.as_ref(),
+            self.state.imported_settings.get().map(String::as_str),
+        );
         metrics["listen_addr"] =
             serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
         // Read-summary rows the store could not commit, and how many reads a

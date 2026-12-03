@@ -291,6 +291,9 @@ fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<()> {
     }
 }
 
+pub const IMPORT_SUMMARY_PREFIX: &str =
+    "Set these settings from the previous configuration in desktop Settings: ";
+
 pub struct FinishedImport {
     pub settings_written: bool,
     pub summary: Option<String>,
@@ -342,11 +345,8 @@ pub fn finish(
     } else {
         false
     };
-    let summary = (has_overrides && !published).then(|| {
-        format!(
-            "Set these settings from the previous configuration in desktop Settings: {overrides}"
-        )
-    });
+    let summary =
+        (has_overrides && !published).then(|| format!("{IMPORT_SUMMARY_PREFIX}{overrides}"));
     archive(
         &path,
         &store.data_dir().join("fed-profile.imported.json"),

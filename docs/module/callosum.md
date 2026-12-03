@@ -383,19 +383,19 @@ with the rest of the pairing records.
 
 ### Network
 
-#### `/network/listen_address`
+### `/network/listen_address`
 
 Default: empty (dial out only). To accept connections, enter an address and
 port, for example `0.0.0.0:7841`, and allow inbound TCP on that port. Applies
 after Connected Devices restarts.
 
-#### `/network/announce_on_local_network`
+### `/network/announce_on_local_network`
 
 Default: `true`. Announces this computer as `_cortexkit._tcp` so nearby devices
 can find it. Turn it off on a shared network if you don't want others there to
 see that the computer uses CortexKit. Applies after restart.
 
-#### `/network/router_port_mapping`
+### `/network/router_port_mapping`
 
 Default: `true`. Asks your router to forward the listening port using UPnP.
 The public address is shared only after the cloud confirms it's reachable.
@@ -403,26 +403,26 @@ Turn it off to leave the router alone. Applies without restarting.
 
 ### Cloud
 
-#### `/cloud/service_url`
+### `/cloud/service_url`
 
 Default: `wss://rdv.cortexkit.io/v1/ws`. Coordinates device discovery and
 connections. Applies after restart.
 
-#### `/cloud/relay_url`
+### `/cloud/relay_url`
 
 Default: `wss://rdv.cortexkit.io`. Relays connections when devices cannot
 reach each other directly. Applies after restart.
 
 ### Audit
 
-#### `/audit/keep_days`
+### `/audit/keep_days`
 
-Default: `30`. How many days to keep records of device calls before pruning.
+Default: `30`; maximum: `3650`. How many days to keep records of device calls before pruning.
 Applies without restarting.
 
-#### `/audit/max_records`
+### `/audit/max_records`
 
-Default: `500000`; minimum: `1000`. The number of call records at which old
+Default: `500000`; range: `1000` to `100000000`. The number of call records at which old
 entries start being pruned. Applies without restarting.
 
 ### Devices
@@ -430,40 +430,40 @@ entries start being pruned. Applies without restarting.
 The same limits apply to every device. Connection limits apply only to new
 connections. Change-record retention and capacity apply without restarting.
 
-#### `/devices/calls_at_once`
+### `/devices/calls_at_once`
 
 Default: `64`. The maximum number of simultaneous calls per device connection.
 
-#### `/devices/live_watches`
+### `/devices/live_watches`
 
 Default: `16`. The maximum number of live watches per device connection.
 
-#### `/devices/max_message_mb`
+### `/devices/max_message_mb`
 
 Default: `16`. The maximum call or reply size in megabytes (1,048,576 bytes each).
 
-#### `/devices/call_time_limit_minutes`
+### `/devices/call_time_limit_minutes`
 
 Default: `5`. The time limit in minutes for a call without a shorter deadline.
 
-#### `/devices/reconnect_grace_seconds`
+### `/devices/reconnect_grace_seconds`
 
 Default: `90`. Seconds a device has to resume its connection before waiting
 calls fail.
 
-#### `/devices/change_records_keep_hours`
+### `/devices/change_records_keep_hours`
 
-Default: `24`. Hours to keep records of finished changes after the device
+Default: `24`; maximum: `8760`. Hours to keep records of finished changes after the device
 confirms their results. These records prevent retries from running a change
 twice.
 
-#### `/devices/change_records_max`
+### `/devices/change_records_max`
 
-Default: `4096`. The maximum number of change records retained per device.
+Default: `4096`; maximum: `1000000`. Caps change records retained per device.
 
-#### `/devices/change_records_max_mb`
+### `/devices/change_records_max_mb`
 
-Default: `256`. The maximum storage for change records per device, in
+Default: `256`; maximum: `65536`. Caps change-record storage per device, in
 megabytes (1,048,576 bytes each).
 
 ## Commands
@@ -557,7 +557,7 @@ You can also run each command as `ck-callosum <command>`, for example when
 ### Health
 
 Connected Devices reports its health to the CortexKit daemon as `ok`,
-`degraded` or `failing`, with a one-line summary. The summary shows up to two
+`degraded` or `failing`, with a one-line summary. It gives the most important
 reasons, separated by `;`. The reasons are:
 
 - **Waiting for the vault to load this computer's identity.** The vault isn't
@@ -592,6 +592,10 @@ reasons, separated by `;`. The reasons are:
   Devices is running with its built-in settings. Review and approve the
   settings in desktop Settings. If the upgrade lists settings from the
   previous configuration, enter those values there first.
+- **Connected Devices settings were refused by the daemon.** If the first
+  settings delivery was refused, Connected Devices serves only health and
+  doesn't import the old configuration or identity files. Check the reported
+  error, then restart Connected Devices.
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
   Some links are down while others work. See the problems below.
 - **Could not find network addresses to share with paired devices.** The

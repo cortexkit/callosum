@@ -821,6 +821,7 @@ dependencies = [
  "snow",
  "socket2",
  "subc-client-rs",
+ "subc-config",
  "subc-control",
  "subc-jsonc",
  "subc-protocol",
@@ -2493,9 +2494,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.1.13"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87215e5544e4639f97a546640f5b7a556764c6b6daf34c5daf6bb09c293b05a1"
+checksum = "300932f2c1615e6cf4f92bec3fea47522a83c4f211a4c2be29fb716a31ee84d6"
 dependencies = [
  "regex",
  "ryu",

@@ -1,11 +1,49 @@
 use super::*;
+use fed_module::settings::{ActiveSettings, Delivery, DeveloperFlags};
+use serde_json::json;
+use subc_client_rs::config::{
+    ConfigAvailability, ConfigError, ConfigState, ConfigStatus, ConfigView,
+};
+use subc_protocol::session::{HealthReport, HealthStatus, HEALTH_SUMMARY_MAX_CHARS};
+
+fn settings_handler(user_file: PathBuf) -> (FedModuleHandler, Arc<ModuleSettings>) {
+    let mut handler = tests::test_handler();
+    let flags = DeveloperFlags::default();
+    let settings = Arc::new(ModuleSettings {
+        module_id: "callosum".into(),
+        user_file,
+        flags,
+        active: ActiveSettings::new(flags),
+    });
+    Arc::get_mut(&mut handler.state).unwrap().settings = Some(Arc::clone(&settings));
+    (handler, settings)
+}
+
+async fn checked_health(handler: &FedModuleHandler) -> HealthReport {
+    let report = handler.health().await;
+    // The supervisor drops invalid summaries in subc-daemon/src/health_summary.rs.
+    if let Some(summary) = &report.summary {
+        assert!(!summary.trim().is_empty());
+        assert!(
+            summary.chars().count() <= HEALTH_SUMMARY_MAX_CHARS,
+            "{summary}"
+        );
+        assert!(
+            !summary.chars().any(
+                |ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}' | '{' | '[' | '`')
+            ),
+            "daemon would drop {summary:?}"
+        );
+    }
+    report
+}
 
 #[tokio::test]
 async fn health_summary_explains_wait_for_vault_identity() {
     let handler = tests::test_handler();
     handler.state.health.set_identity_unavailable();
 
-    let report = handler.health().await;
+    let report = checked_health(&handler).await;
     assert_eq!(
         report.status,
         subc_protocol::session::HealthStatus::Degraded
@@ -30,7 +68,7 @@ async fn health_summary_is_absent_when_ok() {
         "unpaired",
     );
 
-    let report = handler.health().await;
+    let report = checked_health(&handler).await;
     assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(report.summary, None);
     assert_eq!(report.detail, None);
@@ -40,12 +78,150 @@ async fn health_summary_is_absent_when_ok() {
 async fn unsupported_vault_reports_a_failing_start_with_one_summary_line() {
     let handler = tests::test_handler();
     handler.state.health.set_vault_upgrade_required();
-    let report = handler.health().await;
+    let report = checked_health(&handler).await;
     assert_eq!(report.status, subc_protocol::session::HealthStatus::Failing);
     assert_eq!(
         report.summary.as_deref(),
         Some("Update the Credential Vault: Connected Devices needs a newer version to start")
     );
+}
+
+fn active_view(effective: Value) -> ConfigView {
+    ConfigView::new(
+        1,
+        effective,
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    )
+}
+
+#[tokio::test]
+async fn refused_first_settings_delivery_keeps_startup_health_only() {
+    let root = tests::temp_dir("settings-refusal");
+    let profile = root.join("fed-profile.json");
+    let key = root.join("device.key");
+    let originals = [
+        (&profile, b"{\"device_key_path\":\"device.key\"}".as_slice()),
+        (&key, b"legacy private key".as_slice()),
+    ];
+    for (path, body) in originals {
+        std::fs::write(path, body).unwrap();
+    }
+    let (handler, settings) = settings_handler(root.join("callosum.jsonc"));
+    handler.state.health.set_identity_unavailable();
+    handler
+        .on_config_error(ConfigError::Refused(subc_protocol::ErrorBody::new(
+            "value_invalid",
+            "schema number is not lossless",
+        )))
+        .await;
+
+    // A later successful delivery cannot hide the refusal or release startup.
+    let view = active_view(json!({}));
+    handler.config_apply(view.clone()).await.unwrap();
+    handler.on_config_state(ConfigState::Active(view)).await;
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Failing);
+    assert_eq!(report.summary.as_deref(), Some("Connected Devices settings were refused by the daemon: value_invalid: schema number is not lossless"));
+    let metrics = report.metrics.unwrap();
+    assert_eq!(metrics["settings_first_delivery"], "failed");
+    assert_eq!(metrics["settings_delivery"], "active");
+
+    let (connected, mut ended) = tokio::sync::oneshot::channel();
+    let startup = settings.ready_at_start(&mut ended);
+    tokio::pin!(startup);
+    assert!(
+        futures_util::poll!(&mut startup).is_pending(),
+        "refused startup must wait for disconnect, not open storage"
+    );
+    drop(connected);
+    assert_eq!(startup.await.unwrap(), None);
+    for (path, body) in originals {
+        assert_eq!(std::fs::read(path).unwrap(), body);
+    }
+    assert!(!settings.user_file.exists());
+    assert!(handler.state.store.lock().unwrap().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn gated_first_delivery_boots_defaults_and_relays_both_health_notices() {
+    let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
+    handler
+        .on_config_state(ConfigState::ConfigGated {
+            view: ConfigAvailability::NoApprovedConfig,
+            refusal: subc_protocol::ErrorBody::new("config_gated", "no approval"),
+        })
+        .await;
+    let (_connected, mut ended) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        settings.ready_at_start(&mut ended).await.unwrap(),
+        Some(Delivery::Gated)
+    );
+    assert_eq!(
+        settings.active.startup_snapshot(),
+        fed_module::settings::Settings::default()
+    );
+
+    let values = json!({"network":{"listen_address":"0.0.0.0:7841"}});
+    handler
+        .state
+        .imported_settings
+        .set(format!(
+            "{}{values}",
+            fed_module::profile_import::IMPORT_SUMMARY_PREFIX
+        ))
+        .unwrap();
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Degraded);
+    assert_eq!(report.summary.as_deref(), Some("Using default settings until your settings are approved; Set in Settings: listen address 0.0.0.0:7841"));
+    let metrics = report.metrics.unwrap();
+    assert_eq!(metrics["settings_first_delivery"], "gated");
+    assert_eq!(metrics["imported_settings"], values);
+}
+
+#[tokio::test]
+async fn later_refusal_keeps_the_view_and_relays_oversized_import_details() {
+    let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
+    let view = active_view(json!({"network":{"router_port_mapping":false}}));
+    handler.config_apply(view.clone()).await.unwrap();
+    handler.on_config_state(ConfigState::Active(view)).await;
+    let values = json!({"network":{"listen_address":"[::1]:7841"}, "cloud":{"service_url":format!("wss://{}/v1/ws", "host".repeat(100))}});
+    handler
+        .state
+        .imported_settings
+        .set(format!(
+            "{}{values}",
+            fed_module::profile_import::IMPORT_SUMMARY_PREFIX
+        ))
+        .unwrap();
+    let message = format!("bad [value\n{{}} `operator`\u{2028} {}", "é".repeat(200));
+    handler
+        .on_config_error(ConfigError::Refused(subc_protocol::ErrorBody::new(
+            "value_invalid",
+            &message,
+        )))
+        .await;
+
+    let (_connected, mut ended) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        settings.ready_at_start(&mut ended).await.unwrap(),
+        Some(Delivery::Active)
+    );
+    assert!(!settings.active.startup_snapshot().live.wan_port_mapping);
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Degraded);
+    let summary = report.summary.unwrap();
+    assert!(
+        summary
+            .starts_with("Connected Devices settings were refused by the daemon: value_invalid:"),
+        "{summary}"
+    );
+    assert!(summary.contains("2 settings from the old configuration need setting; see Connected Devices health details"), "{summary}");
+    let metrics = report.metrics.unwrap();
+    assert_eq!(metrics["settings_error"]["message"], message);
+    assert_eq!(metrics["imported_settings"], values);
 }
 
 #[tokio::test]
@@ -63,7 +239,7 @@ async fn identity_unavailable_serves_health_but_refuses_management_until_ready()
     };
     *state.store.lock().unwrap() = Some(Arc::new(FedStore::open(&descriptor).unwrap()));
     state.health.set_identity_unavailable();
-    let report = handler.health().await;
+    let report = checked_health(&handler).await;
     assert_eq!(
         report.status,
         subc_protocol::session::HealthStatus::Degraded
@@ -114,8 +290,12 @@ fn identity_vault_bootstrap_follows_registration_and_precedes_runtime() {
         .next()
         .unwrap();
     let registered = body.find("serve_with_handle(").unwrap();
+    let settings = body.find(".ready_at_start(").unwrap();
+    let store = body.find("open_boot_store_off_worker(").unwrap();
+    let legacy = body.find("LegacyProfile::load(").unwrap();
     let consumer = body.find("ConsumerDispatchShared::connect(").unwrap();
     let identity = body.find("secret_source::wait_for_identity(").unwrap();
     let runtime = body.find("Arc::new(Shared {").unwrap();
-    assert!(registered < consumer && consumer < identity && identity < runtime);
+    assert!(registered < settings && settings < store && store < legacy);
+    assert!(legacy < consumer && consumer < identity && identity < runtime);
 }

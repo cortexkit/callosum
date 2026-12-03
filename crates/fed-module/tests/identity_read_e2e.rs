@@ -17,8 +17,8 @@ mod common;
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 use common::{
-    catalog_modules, ckdev_callosum, ckdev_subc, connect_consumer, fed_init, rig_profile,
-    start_daemon, unique_temp_dir, DaemonRig,
+    catalog_modules, ckdev_callosum, ckdev_subc, connect_consumer, control_rpc, fed_init,
+    rig_profile, start_daemon, unique_temp_dir, wait_for_callosum_listener, DaemonRig,
 };
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
@@ -245,4 +245,41 @@ async fn identity_read_returns_producer_real_vector() {
     let settings = rig.daemon.rig.join("config/cortexkit/callosum.jsonc");
     let settings: Value = serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
     assert_eq!(settings["network"]["listen_address"], "127.0.0.1:0");
+
+    let status = consumer
+        .config_status()
+        .await
+        .expect("read daemon config status");
+    assert!(
+        !status
+            .ungated_modules
+            .iter()
+            .any(|module| module == "callosum"),
+        "Callosum's declaration must be accepted: {:?}",
+        status.ungated_modules
+    );
+    let bound: std::net::SocketAddr = wait_for_callosum_listener(&rig.daemon, SETUP_TIMEOUT)
+        .await
+        .parse()
+        .unwrap();
+    let configured: std::net::SocketAddr = settings["network"]["listen_address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(bound.ip(), configured.ip(), "bind to the imported address");
+    assert_ne!(bound.port(), 0, "port zero requests an OS-assigned port");
+    let health = control_rpc(
+        &mut catalog_consumer,
+        2_000,
+        json!({"op":"supervisor.health_probe","module_id":"callosum"}),
+        READ_TIMEOUT,
+    )
+    .await;
+    assert_eq!(health.header.ty, subc_protocol::FrameType::Response);
+    let health: Value = serde_json::from_slice(&health.body).unwrap();
+    assert_eq!(
+        health["metrics"]["settings_first_delivery"], "unstamped",
+        "{health}"
+    );
 }

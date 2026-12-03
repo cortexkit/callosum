@@ -11,9 +11,9 @@ use fed_core::profile::{
 };
 use serde_json::{json, Value};
 use subc_client_rs::config::{
-    ApplyKind, ConfigAvailability, ConfigDeclareRequest, ConfigReviewRefusal, ConfigReviewReply,
-    ConfigReviewRequest, ConfigState, ConfigView, FieldChange, Layer, LayerValue, RecordedValue,
-    Schema, ValidationContext,
+    ApplyKind, ConfigAvailability, ConfigDeclareRequest, ConfigError, ConfigReviewRefusal,
+    ConfigReviewReply, ConfigReviewRequest, ConfigState, ConfigView, FieldChange, Layer,
+    LayerValue, RecordedValue, Schema, ValidationContext,
 };
 use tokio::sync::watch;
 
@@ -61,8 +61,8 @@ pub fn document() -> Value {
                 "relay_url": leaf(json!({"type":"string", "default":RELAY_URL}), "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"),
             })),
             "audit": group("Audit", json!({
-                "keep_days": integer("Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, i64::MAX as u64 / DAY, "live"),
-                "max_records": integer("Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, i64::MAX as u64, "live"),
+                "keep_days": integer("Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, 3_650, "live"),
+                "max_records": integer("Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, 100_000_000, "live"),
             })),
             "devices": group("Devices", json!({
                 "calls_at_once": integer("Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"),
@@ -70,9 +70,9 @@ pub fn document() -> Value {
                 "max_message_mb": integer("Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"),
                 "call_time_limit_minutes": integer("Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"),
                 "reconnect_grace_seconds": integer("Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"),
-                "change_records_keep_hours": integer("Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, i64::MAX as u64 / HOUR, "live"),
-                "change_records_max": integer("Maximum change records", "Maximum number of change records retained per device.", 4096, 1, i64::MAX as u64, "live"),
-                "change_records_max_mb": integer("Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, i64::MAX as u64 / MB, "live"),
+                "change_records_keep_hours": integer("Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"),
+                "change_records_max": integer("Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"),
+                "change_records_max_mb": integer("Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"),
             })),
         }),
     );
@@ -414,6 +414,7 @@ pub fn review(
 pub struct ActiveSettings {
     active: watch::Sender<Option<Settings>>,
     delivery: watch::Sender<Option<Delivery>>,
+    first_delivery: OnceLock<Delivery>,
     flags: DeveloperFlags,
 }
 
@@ -421,9 +422,36 @@ pub struct ActiveSettings {
 pub enum Delivery {
     Files,
     Unstamped,
-    Managed,
+    Active,
+    Pending,
     Gated,
-    Failed(String),
+    Failed(SettingsFailure),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsFailure {
+    pub code: String,
+    pub message: String,
+}
+
+impl Delivery {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Unstamped => "unstamped",
+            Self::Active => "active",
+            Self::Pending => "pending",
+            Self::Gated => "gated",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    pub fn failure(&self) -> Option<&SettingsFailure> {
+        match self {
+            Self::Failed(failure) => Some(failure),
+            _ => None,
+        }
+    }
 }
 
 impl ActiveSettings {
@@ -431,6 +459,7 @@ impl ActiveSettings {
         Self {
             active: watch::Sender::new(None),
             delivery: watch::Sender::new(None),
+            first_delivery: OnceLock::new(),
             flags,
         }
     }
@@ -443,38 +472,72 @@ impl ActiveSettings {
         self.delivery.subscribe()
     }
 
-    pub fn daemon_state(&self, state: ConfigState) {
-        let delivery = match state {
-            ConfigState::Unstamped(_) => Delivery::Unstamped,
-            ConfigState::Active(_) | ConfigState::Pending(_) => Delivery::Managed,
-            ConfigState::ConfigGated {
-                view: ConfigAvailability::NoApprovedConfig,
-                ..
-            }
-            | ConfigState::NotDeliveryTarget {
-                view: ConfigAvailability::NoApprovedConfig,
-                ..
-            }
-            | ConfigState::AnchorPending {
-                view: ConfigAvailability::NoApprovedConfig,
-                ..
-            } => Delivery::Gated,
-            ConfigState::Failed { reasons, .. } => Delivery::Failed(reasons.join("; ")),
-            _ => Delivery::Failed(state.as_str().into()),
-        };
+    pub fn first_delivery(&self) -> Option<&Delivery> {
+        self.first_delivery.get()
+    }
+
+    fn report_delivery(&self, delivery: Delivery) {
+        // A watch receiver may skip intermediate updates. Startup must decide
+        // from the first report even if the SDK later receives a different view.
+        self.first_delivery.get_or_init(|| delivery.clone());
         self.delivery.send_replace(Some(delivery));
     }
 
-    pub fn delivery_error(&self, error: String) {
-        self.delivery.send_replace(Some(Delivery::Failed(error)));
+    pub fn daemon_state(&self, state: ConfigState) {
+        let delivery = match state {
+            ConfigState::Unstamped(_) => Delivery::Unstamped,
+            ConfigState::Active(_) => Delivery::Active,
+            ConfigState::Pending(_) => Delivery::Pending,
+            ConfigState::ConfigGated {
+                view: ConfigAvailability::NoApprovedConfig,
+                ..
+            } => Delivery::Gated,
+            ConfigState::ConfigGated { refusal, .. }
+            | ConfigState::NotDeliveryTarget { refusal, .. }
+            | ConfigState::AnchorPending { refusal, .. } => Delivery::Failed(SettingsFailure {
+                code: refusal.code,
+                message: refusal.message,
+            }),
+            ConfigState::Failed { reasons, .. } => Delivery::Failed(SettingsFailure {
+                code: "apply_failed".into(),
+                message: reasons.join("; "),
+            }),
+            _ => Delivery::Failed(SettingsFailure {
+                code: "invalid_state".into(),
+                message: state.as_str().into(),
+            }),
+        };
+        self.report_delivery(delivery);
+    }
+
+    pub fn daemon_error(&self, error: ConfigError) {
+        match error {
+            ConfigError::Refused(body) => self.reject(body.code, body.message),
+            error => {
+                let code = match error {
+                    ConfigError::Protocol(_) => "config_protocol_error",
+                    ConfigError::Timeout => "config_timeout",
+                    ConfigError::ConnectionClosed => "connection_closed",
+                    _ => "config_error",
+                };
+                self.reject(code, error.to_string());
+            }
+        }
+    }
+
+    fn reject(&self, code: impl Into<String>, message: String) {
+        self.report_delivery(Delivery::Failed(SettingsFailure {
+            code: code.into(),
+            message,
+        }));
     }
 
     pub async fn fallback(&self, module: &str, path: &Path) {
         match self.files(module, path).await {
             Ok(()) => {
-                self.delivery.send_replace(Some(Delivery::Files));
+                self.report_delivery(Delivery::Files);
             }
-            Err(error) => self.delivery_error(error),
+            Err(error) => self.reject("settings_file_invalid", error),
         }
     }
 
@@ -494,7 +557,7 @@ impl ActiveSettings {
             .map_err(|reason| vec![reason])
     }
 
-    pub async fn files(&self, module: &str, path: &Path) -> Result<(), String> {
+    async fn files(&self, module: &str, path: &Path) -> Result<(), String> {
         let value = match tokio::fs::read(path).await {
             Ok(bytes) => Some(parse_jsonc(&bytes)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -514,6 +577,35 @@ impl ActiveSettings {
 mod tests {
     use super::*;
     use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot, ConfigStatus};
+
+    #[test]
+    fn settings_declaration_uses_only_lossless_numbers() {
+        // Check each number with the same encoder that config.declare uses.
+        fn check(value: &Value, path: &str) {
+            match value {
+                Value::Number(number) => {
+                    subc_config::canonical_json(value).unwrap_or_else(|error| {
+                        panic!("{path}: {number} is not lossless for config.declare: {error}")
+                    });
+                }
+                Value::Array(values) => {
+                    for (index, item) in values.iter().enumerate() {
+                        check(item, &format!("{path}/{index}"));
+                    }
+                }
+                Value::Object(values) => {
+                    for (key, item) in values {
+                        check(
+                            item,
+                            &format!("{path}/{}", key.replace('~', "~0").replace('/', "~1")),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        check(&document(), "");
+    }
 
     #[cfg(feature = "fault-hooks")]
     #[test]
@@ -564,32 +656,17 @@ mod tests {
 
     #[test]
     fn settings_reference_headings_match_schema_leaves() {
-        use std::collections::BTreeSet;
-
-        let schema = document();
-        let mut leaves = BTreeSet::new();
-        for (group, node) in schema["properties"].as_object().unwrap() {
-            for key in node["properties"].as_object().unwrap().keys() {
-                leaves.insert(format!("/{group}/{key}"));
-            }
-        }
         let docs = include_str!("../../../docs/module/callosum.md");
-        let (_, settings) = docs
-            .split_once("\n## Settings\n")
-            .expect("Settings section");
-        let settings = settings.split("\n## ").next().unwrap();
-        let mut headings = BTreeSet::new();
-        for heading in settings
-            .lines()
-            .filter_map(|line| line.strip_prefix("#### "))
-        {
-            let key = heading
-                .strip_prefix('`')
-                .and_then(|key| key.strip_suffix('`'))
-                .expect("literal settings pointer");
-            assert!(headings.insert(key.to_owned()), "duplicate heading {key}");
-        }
-        assert_eq!(headings, leaves);
+        let coverage = subc_config::settings_coverage(&document(), docs).unwrap();
+        assert_eq!(
+            coverage,
+            subc_config::SettingsCoverage {
+                section_found: true,
+                missing: vec![],
+                unknown: vec![],
+                duplicate: vec![],
+            }
+        );
     }
 
     fn view(effective: Value) -> ConfigView {
