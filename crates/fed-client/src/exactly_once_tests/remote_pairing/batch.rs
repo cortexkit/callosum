@@ -960,63 +960,92 @@ async fn batch_window_must_name_confirmer_from_the_authenticated_local_reply() {
     assert!(!fixture.pinned());
 }
 
+async fn exchange_before_watch_open(
+    fixture: &Fixture,
+) -> (Script, Target<TcpStream>, Binding, remote_pair::Attempt) {
+    let listener = listen().await;
+    let key = fixture.peer.public();
+    seed(fixture, key, Some(&listener), false);
+    let mut script = Script::new(fixture, &fixture.client(None), &[key]);
+    let (_, (_, ack)) = script.choose(BatchDecision::AcceptAll).await;
+    ack.send(()).unwrap();
+    script.publish(script.pairing());
+    let binding = script.binding(0);
+    let (target, attempt) = exchange(fixture, &listener, &fixture.peer, &binding).await;
+
+    // The target read the reveal and the device consumed its start, but the
+    // confirmer's watch still lists this target as waiting.
+    assert!(
+        matches!(fixture.record(), Some(PairingRecord::Consumed(claim)) if claim.binding == binding)
+    );
+    assert!(
+        timeout(ABSENCE, script.reports.recv()).await.is_err(),
+        "reported before opened"
+    );
+    assert_eq!(
+        script.handle.states().borrow().targets[0].confirmer_state,
+        TargetState::Waiting
+    );
+    (script, target, binding, attempt)
+}
+
 #[tokio::test]
-async fn batch_report_waits_for_exact_opened_window_and_never_reports_expired_child() {
-    for expires in [false, true] {
-        let fixture = Fixture::new();
-        let listener = listen().await;
-        let key = fixture.peer.public();
-        seed(&fixture, key, Some(&listener), false);
-        let client = fixture.client(None);
-        let mut script = Script::new(&fixture, &client, &[key]);
-        let (_, (_, ack)) = script.choose(BatchDecision::AcceptAll).await;
-        ack.send(()).unwrap();
-        let binding = script.binding(0);
-        let (mut target, attempt) = exchange(&fixture, &listener, &fixture.peer, &binding).await;
+async fn batch_report_waits_for_opened_with_matching_window_and_generation() {
+    let fixture = Fixture::new();
+    let key = fixture.peer.public();
+    let (mut script, mut target, binding, attempt) = exchange_before_watch_open(&fixture).await;
+    let mut notice = script.pairing();
+    opened(&mut notice.targets[0], &script.binding(1));
+    script.publish(notice.clone());
+    assert!(
+        timeout(ABSENCE, script.reports.recv()).await.is_err(),
+        "reported for the wrong window"
+    );
 
-        // The target's own exchange finished while the confirmer's watch still
-        // says waiting. Neither waiting nor an unrelated open admits a report.
-        assert!(
-            timeout(ABSENCE, script.reports.recv()).await.is_err(),
-            "reported before opened"
-        );
-        let mut notice = script.pairing();
-        opened(&mut notice.targets[0], &script.binding(1));
-        script.publish(notice.clone());
-        assert!(
-            timeout(ABSENCE, script.reports.recv()).await.is_err(),
-            "reported for the wrong window"
-        );
-        opened(&mut notice.targets[0], &binding);
+    opened(&mut notice.targets[0], &binding);
+    notice.targets[0].generation = Some(wire::Generation(NonZeroU64::MIN));
+    script.publish(notice.clone());
+    assert!(
+        timeout(ABSENCE, script.reports.recv()).await.is_err(),
+        "reported for the wrong generation"
+    );
 
-        if expires {
-            notice.targets[0].state = TargetState::Expired;
-            notice.targets[0].code = Some(TargetCode::Expired);
-            script.publish(finish(notice, BatchOutcome::Completed));
-            assert_eq!(
-                done(&script.handle).await.targets[0].state,
-                BatchTargetState::Expired
-            );
-            assert!(script.reports.try_recv().is_err());
-            target.expect_closed().await;
-            assert!(client.receipt(key).await.unwrap().is_none());
-        } else {
-            script.publish(notice.clone());
-            let report = guarded(script.reports.recv()).await.unwrap();
-            assert_report(&report, notice.batch_id, key, attempt);
-            matched(&mut notice.targets[0], &report);
-            script.publish(notice.clone());
-            assert_eq!(target.read().await, Frame::Match(true));
-            grant(&mut target, key).await;
-            notice.targets[0].state = TargetState::Granted;
-            script.publish(finish(notice, BatchOutcome::Completed));
-            assert_eq!(
-                done(&script.handle).await.targets[0].state,
-                BatchTargetState::Granted
-            );
-            assert!(script.reports.try_recv().is_err());
-        }
-    }
+    opened(&mut notice.targets[0], &binding);
+    script.publish(notice.clone());
+    let report = guarded(script.reports.recv()).await.unwrap();
+    assert_report(&report, notice.batch_id, key, attempt);
+    matched(&mut notice.targets[0], &report);
+    script.publish(notice.clone());
+    assert_eq!(target.read().await, Frame::Match(true));
+    grant(&mut target, key).await;
+    notice.targets[0].state = TargetState::Granted;
+    script.publish(finish(notice, BatchOutcome::Completed));
+    assert_eq!(
+        done(&script.handle).await.targets[0].state,
+        BatchTargetState::Granted
+    );
+    assert!(script.reports.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn batch_report_never_sent_if_window_expires_before_first_opened_notice() {
+    let fixture = Fixture::new();
+    let (mut script, mut target, binding, _) = exchange_before_watch_open(&fixture).await;
+    let mut notice = script.pairing();
+    let observed = &mut notice.targets[0];
+    observed.state = TargetState::Expired;
+    observed.code = Some(TargetCode::Expired);
+    observed.window_id = Some(LowerHex(binding.window.id));
+    observed.generation = Some(wire::Generation(binding.window.generation));
+    script.publish(finish(notice, BatchOutcome::Completed));
+    assert_eq!(
+        done(&script.handle).await.targets[0].state,
+        BatchTargetState::Expired
+    );
+    assert!(script.reports.try_recv().is_err());
+    target.expect_closed().await;
+    assert!(matches!(fixture.record(), Some(PairingRecord::Consumed(_))));
+    assert!(!fixture.pinned());
 }
 
 #[tokio::test]
