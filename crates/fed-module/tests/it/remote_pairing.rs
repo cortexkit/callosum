@@ -796,7 +796,7 @@ async fn wait_for_reference_batch_target(
     device: PublicKey,
 ) {
     // A single open is refused until the computer session is ready. Cancelling
-    // the unused window avoids consuming either of the batch approval prompts.
+    // the unused pairing attempt avoids consuming either of the batch approval prompts.
     let attempt = tokio::time::timeout(WAIT, async {
         loop {
             match call(

@@ -584,8 +584,8 @@ D identifies the failed key by the short fingerprint it computed. D MAY also
 show C's `name` for that key, but only worded as C's claim, for example:
 '"mac-studio" offered "studio-pc" (key a1b2c3d4), but your account's list
 doesn't show that key, so it was left out.' D MUST NOT show that name without
-the fingerprint, and MUST leave out a name that fails the display-safe check or
-contains U+0022. An offered
+the fingerprint, and MUST leave out a name that is not display-safe (as defined
+under "Closed encoding and violations" above) or contains U+0022. An offered
 key not in the intersection ends `key_disagrees`; both D and C raise a
 security alert. This requires both C's introduction and the registry's key
 even though D trusts C as an introducer.
