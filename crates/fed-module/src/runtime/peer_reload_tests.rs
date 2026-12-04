@@ -204,6 +204,11 @@ async fn committed_device_configuration_wakes_peer_admission() {
     .expect("store removal did not retire admission");
     shared.shutdown.cancel();
     worker.await.unwrap();
+    // Windows refuses to delete the store while any handle to it is open.
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop(admission);
+    drop(runtime);
+    drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -264,6 +269,11 @@ async fn deferred_device_policy_reports_health_until_the_store_update_applies() 
     assert_eq!(admission.authority_snapshot().static_expose.len(), 2);
     shared.shutdown.cancel();
     worker.await.unwrap();
+    // Windows refuses to delete the store while any handle to it is open.
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop(admission);
+    drop(runtime);
+    drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }
 
