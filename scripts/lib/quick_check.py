@@ -20,6 +20,7 @@ E2E_PATHS = (
     "crates/fed-core/src/transport/*",
     "crates/fed-core/src/frame.rs", "crates/fed-core/src/pairing.rs", "crates/fed-core/src/pairing/*",
     "crates/fed-core/src/rdv.rs", "crates/fed-core/src/rdv/*",
+    "crates/fed-core/src/remote_pair*.rs", "crates/fed-module/src/remote_pairing*.rs",
     FED_CLIENT_SOURCE + "*",
     "crates/fed-module/src/runtime.rs", "crates/fed-module/src/runtime/*", "crates/fed-module/src/forwarder.rs",
     "crates/fed-module/src/store.rs", "crates/fed-module/src/store/*", "crates/fed-module/src/subc.rs",
