@@ -1,7 +1,5 @@
 use super::*;
 
-const CLAUSTRUM_DECLARED: &str = "peer_sharing_claustrum_declared_v1";
-
 pub(crate) type SharingApprovals = BTreeMap<(String, String), crate::sharing::Approval>;
 
 pub(crate) enum SharingWrite {
@@ -23,28 +21,6 @@ fn sharing_pairing_coordinates_conn(
 }
 
 impl FedStore {
-    /// The built-in must never return after a module upgrade or downgrade.
-    /// Migration markers travel with trust exports and are not cleared on import.
-    pub fn sharing_retire_builtin(&self) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
-                rusqlite::params![CLAUSTRUM_DECLARED, now_unix_ms() as i64],
-            )?;
-            Ok(())
-        })
-    }
-
-    pub fn sharing_builtin_retired(&self) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM fed_migration_markers WHERE name = ?1)",
-                [CLAUSTRUM_DECLARED],
-                |row| row.get(0),
-            )
-        })
-    }
-
     pub fn sharing_approvals(&self, peer: PublicKey) -> Result<SharingApprovals, StoreError> {
         self.store
             .with_conn(|conn| sharing_approvals_conn(conn, peer))

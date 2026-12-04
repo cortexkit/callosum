@@ -1067,6 +1067,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated local management watch sequences v1)",
         "source_path": "crates/fed-module/src/management_watch_tests.rs",
     },
+    "test-vectors/local-management-watches-v2/cases.json": {
+        "sha256": "901c918f8bb053a70124757526e72e9652aafefa4e1d446f66fa9b9aa491481f",
+        "source_repo": "callosum (production-generated local management watch sequences v2)",
+        "source_path": "crates/fed-module/src/management_watch_tests.rs",
+    },
     **{
         f"test-vectors/device-access-v1/{name}": {
             "sha256": sha256,
@@ -1466,6 +1471,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     },
     "test-vectors/computer-pairing-ops-v5/cases.json": {
         "sha256": "b5b01947ccdb3a55cc857182cd778b46ecaedf28133b19c25e118b7c7811419c",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+    },
+    "test-vectors/computer-pairing-ops-v6/cases.json": {
+        "sha256": "c62128e4decbd88d45c4723c714d30eafa3be240d56f232f17f4a688835b3b0f",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
     },

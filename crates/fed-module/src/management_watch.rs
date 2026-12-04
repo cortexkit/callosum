@@ -21,6 +21,7 @@ pub(crate) const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub struct Signals {
     candidates: watch::Sender<u64>,
+    automatic_shares: watch::Sender<Vec<crate::sharing::AutomaticShareDisplay>>,
     approvals: watch::Sender<u64>,
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
@@ -57,6 +58,23 @@ impl Signals {
         self.candidates
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
+
+    pub(crate) fn set_automatic_shares(&self, shares: Vec<crate::sharing::AutomaticShareDisplay>) {
+        if self.automatic_shares.send_if_modified(|current| {
+            if *current == shares {
+                return false;
+            }
+            *current = shares;
+            true
+        }) {
+            self.pairing_changed();
+        }
+    }
+
+    pub(crate) fn automatic_shares(&self) -> Vec<crate::sharing::AutomaticShareDisplay> {
+        self.automatic_shares.borrow().clone()
+    }
+
     pub(crate) fn subscribe_pairing(&self) -> watch::Receiver<u64> {
         self.candidates.subscribe()
     }
