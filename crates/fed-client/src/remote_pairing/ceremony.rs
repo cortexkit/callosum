@@ -13,6 +13,13 @@ struct Closed {
     discard_receipt: bool,
 }
 
+impl Closed {
+    fn before_match_write(mut self) -> Self {
+        self.discard_receipt = true;
+        self
+    }
+}
+
 struct Completed {
     wire: Wire,
     claim: PairingClaim,
@@ -275,13 +282,15 @@ impl<S: RemotePairingStore> Context<S> {
         )
         .await?;
         *matched = Some(receipt);
+        // These failures occur before the match write was attempted. The target
+        // cannot have granted this match, so there is nothing to recover.
         tokio::select! {
             biased;
-            frame = wire.receive() => return Err(unexpected(frame)),
+            frame = wire.receive() => return Err(unexpected(frame).before_match_write()),
             () = ready(()) => {},
         }
         if wire.has_buffered_frame_bytes() {
-            return Err(PairingFailure::Protocol.into());
+            return Err(Closed::from(PairingFailure::Protocol).before_match_write());
         }
         wire.send(Frame::Match(true), deadline).await?;
         active.states.send_replace(PairingState::AwaitingGrant);

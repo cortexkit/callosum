@@ -1130,6 +1130,71 @@ async fn batch_final_notice_timeout_releases_reservation_and_preserves_receipt()
 }
 
 #[tokio::test]
+async fn batch_early_frame_before_match_write_discards_only_its_receipt() {
+    for incomplete in [false, true] {
+        let fixture = Fixture::new();
+        let key = fixture.peer.public();
+        let mut unrelated = saved_receipt(&fixture);
+        unrelated.start.target = keypair().public();
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .pairing
+            .insert(unrelated.start.target, PairingRecord::Matched(unrelated));
+
+        let (mut script, mut target, binding, attempt) = exchange_before_watch_open(&fixture).await;
+        let mut notice = script.pairing();
+        opened(&mut notice.targets[0], &binding);
+        script.publish(notice.clone());
+        let report = guarded(script.reports.recv()).await.unwrap();
+        let (persisted, resume) = MemoryStore::pause_commit(&fixture.store.next_pair_match_pause);
+        matched(&mut notice.targets[0], &report);
+        script.publish(notice.clone());
+        guarded(persisted).await.unwrap();
+        assert!(
+            matches!(fixture.record(), Some(PairingRecord::Matched(receipt)) if receipt.attempt == attempt)
+        );
+
+        // The receipt is durable, but the device has not tried to write its match.
+        let grant = Frame::Result(Outcome::Granted {
+            target_key: *key.as_bytes(),
+            machine_id: Some(TARGET_MACHINE_ID),
+        })
+        .encode();
+        let len = if incomplete {
+            grant.len() - 1
+        } else {
+            grant.len()
+        };
+        target.stream.set_nodelay(true).unwrap();
+        target.send_bytes(&grant[..len]).await;
+        target.expect_no_frame_yet().await;
+        resume.send(()).unwrap();
+        target.expect_closed().await;
+        notice.targets[0].state = TargetState::NotGranted;
+        notice.targets[0].code = Some(TargetCode::Failed);
+        script.publish(finish(notice, BatchOutcome::Completed));
+        assert_eq!(
+            done(&script.handle).await.targets[0].state,
+            BatchTargetState::NotGranted(PairingFailure::Protocol)
+        );
+
+        let client = fixture.client(None);
+        assert!(
+            client.receipt(key).await.unwrap().is_none(),
+            "kept a receipt for a match that could not have reached the target"
+        );
+        assert_eq!(
+            client.receipt(unrelated.start.target).await.unwrap(),
+            Some(unrelated)
+        );
+        assert!(!fixture.pinned());
+    }
+}
+
+#[tokio::test]
 async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capability() {
     let fixture = Fixture::new();
     let t = fixture.peer.public();
