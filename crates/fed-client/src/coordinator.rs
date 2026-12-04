@@ -169,6 +169,7 @@ struct PeerLane {
 #[derive(Clone)]
 pub struct OriginSession {
     pub(crate) handle: SessionHandle,
+    pub(crate) leaf_peer: Option<PublicKey>,
     peer: PeerEpoch,
     effects: bool,
     generation: u64,
@@ -354,6 +355,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         lane.generation.store(generation, Ordering::Release);
         Ok(OriginSession {
             handle,
+            leaf_peer: None,
             peer,
             effects: supported,
             generation,

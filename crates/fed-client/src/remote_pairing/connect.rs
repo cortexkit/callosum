@@ -286,8 +286,9 @@ impl<S: RemotePairingStore> Context<S> {
         if attempt.target != target.key || target.key == self.identity.public_key() {
             return PairingStatus::Unknown;
         }
-        let Ok(Some(PairingRecord::Matched(receipt))) =
-            self.call(|store| store.pairing_record()).await
+        let Ok(Some(PairingRecord::Matched(receipt))) = self
+            .call(move |store| store.pairing_record(attempt.target))
+            .await
         else {
             return PairingStatus::Unknown;
         };
@@ -380,11 +381,12 @@ impl<S: RemotePairingStore> Context<S> {
             return None;
         }
         self.active
-            .slot
+            .slots
             .lock()
             .ok()?
-            .as_ref()
-            .filter(|active| active.start.target == peer && active.pending())
+            .targets
+            .get(&peer)
+            .filter(|active| active.relay_allowed && active.pending())
             .cloned()
     }
 }

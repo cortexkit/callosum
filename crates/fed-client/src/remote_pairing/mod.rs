@@ -1,11 +1,14 @@
 //! Standalone remote pairing and recovery for a phone or desktop device (D).
 
+mod batch;
+mod batch_channel;
 mod ceremony;
 mod connect;
 mod store;
 mod wire;
 
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -22,7 +25,7 @@ use fed_core::{
 };
 use rand::{rngs::OsRng, TryRngCore};
 use tokio::{
-    sync::{mpsc, oneshot, watch, Semaphore},
+    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -33,7 +36,22 @@ use crate::{
     ClientCoordinator, CoordinatorError, LeafSessionError, StoreError, TargetRelayPairing,
 };
 
+pub use batch::{
+    BatchAlert, BatchConsentTarget, BatchDecision, BatchEnd, BatchHandle, BatchHooks,
+    BatchProgress, BatchTarget, BatchTargetState,
+};
+pub use batch_channel::{BatchChannel, BatchChannelError, BatchWatch};
 pub use store::{PairingClaim, PairingReceipt, PairingRecord, PairingStart, RemotePairingStore};
+
+impl PairingStart {
+    fn fresh(target: PublicKey, class: Class) -> Result<Self, PairingStartError> {
+        let mut id = [0; 32];
+        OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|_| PairingStartError::Entropy)?;
+        Ok(Self { id, target, class })
+    }
+}
 
 /// The selected target and its current signed registry coordinates. Its key is
 /// authenticated by Noise; the display name and addresses are not credentials.
@@ -93,6 +111,8 @@ pub enum PairingStartError {
     Stopped,
     /// The durable start could not be saved or local state is unavailable.
     Store,
+    /// The batch has no eligible authenticated channel to the confirmer.
+    NotAdmitted,
 }
 
 impl std::fmt::Display for PairingStartError {
@@ -232,7 +252,7 @@ impl<S: RemotePairingStore> RemotePairing<S> {
         Self { engine, context }
     }
 
-    /// Save a fresh start, superseding any older receipt, and drive eligible
+    /// Save a fresh start, superseding any older receipt for its target, and drive eligible
     /// outbound legs while waiting for the target. Busy starts never supersede.
     /// The actual confirmer name always comes from the authenticated window.
     pub async fn start(
@@ -244,18 +264,10 @@ impl<S: RemotePairingStore> RemotePairing<S> {
         if target.key == context.identity.public_key() {
             return Err(PairingStartError::OwnKey);
         }
-        let mut id = [0; 32];
-        OsRng
-            .try_fill_bytes(&mut id)
-            .map_err(|_| PairingStartError::Entropy)?;
-        let start = PairingStart {
-            id,
-            target: target.key,
-            class,
-        };
+        let start = PairingStart::fresh(target.key, class)?;
         let (states, state) = watch::channel(PairingState::Connecting);
         let (incoming, received) = mpsc::channel(1);
-        let guard = context.active.reserve(start, states, incoming)?;
+        let guard = context.active.reserve(start, states, incoming, None)?;
         let handle = PairingHandle {
             start,
             state,
@@ -275,7 +287,7 @@ impl<S: RemotePairingStore> RemotePairing<S> {
                 }
                 active.ready.store(true, Ordering::Release);
                 let _ = started.send(Ok(()));
-                let state = task.drive(&active, target, received).await;
+                let (state, _) = task.drive(&active, target, received, None).await;
                 drop(guard);
                 active.states.send_replace(state);
             })
@@ -309,10 +321,13 @@ impl<S: RemotePairingStore> RemotePairing<S> {
 
     /// Read the current, unexpired lookup receipt (including after a restart).
     /// This never reads a previous pending start into the live engine.
-    pub async fn receipt(&self) -> Result<Option<PairingReceipt>, CoordinatorError> {
+    pub async fn receipt(
+        &self,
+        target: PublicKey,
+    ) -> Result<Option<PairingReceipt>, CoordinatorError> {
         self.context
-            .call(|s| {
-                Ok(match s.pairing_record()? {
+            .call(move |s| {
+                Ok(match s.pairing_record(target)? {
                     Some(PairingRecord::Matched(receipt)) if receipt.is_unexpired() => {
                         Some(receipt)
                     }
@@ -335,30 +350,63 @@ impl<S: RemotePairingStore> RemotePairing<S> {
 }
 
 pub(crate) struct ActivePairing {
-    slot: Mutex<Option<Arc<Active>>>,
+    slots: Mutex<ActiveSlots>,
     generation: AtomicU64,
-    pub(crate) side_b_hold: Semaphore,
+    side_b_hold: Arc<Semaphore>,
+}
+
+#[derive(Default)]
+struct ActiveSlots {
+    batch: bool,
+    targets: HashMap<PublicKey, Arc<Active>>,
 }
 
 impl Default for ActivePairing {
     fn default() -> Self {
         Self {
-            slot: Mutex::default(),
+            slots: Mutex::default(),
             generation: AtomicU64::default(),
-            side_b_hold: Semaphore::new(1),
+            side_b_hold: Arc::new(Semaphore::new(1)),
         }
     }
 }
 
 impl ActivePairing {
+    fn reserve_batch(self: &Arc<Self>) -> Result<BatchGuard, PairingStartError> {
+        let mut slots = self.slots.lock().map_err(|_| PairingStartError::Store)?;
+        if slots.batch || !slots.targets.is_empty() {
+            return Err(PairingStartError::Busy);
+        }
+        slots.batch = true;
+        Ok(BatchGuard(Arc::clone(self)))
+    }
+
+    pub(crate) fn try_side_b_hold(
+        &self,
+        peer: PublicKey,
+        attempt: u64,
+    ) -> Option<OwnedSemaphorePermit> {
+        let slots = self.slots.lock().ok()?;
+        let hold = match slots.targets.get(&peer) {
+            Some(active) if active.generation == attempt => &active.side_b_hold,
+            Some(_) => return None,
+            None => &self.side_b_hold,
+        };
+        Arc::clone(hold).try_acquire_owned().ok()
+    }
+
     fn reserve(
         self: &Arc<Self>,
         start: PairingStart,
         states: watch::Sender<PairingState>,
         incoming: mpsc::Sender<connect::LegResult>,
+        batch: Option<(bool, CancellationToken)>,
     ) -> Result<ActiveGuard, PairingStartError> {
-        let mut slot = self.slot.lock().map_err(|_| PairingStartError::Store)?;
-        if slot.is_some() {
+        let mut slots = self.slots.lock().map_err(|_| PairingStartError::Store)?;
+        if slots.batch != batch.is_some()
+            || (batch.is_none() && !slots.targets.is_empty())
+            || slots.targets.contains_key(&start.target)
+        {
             return Err(PairingStartError::Busy);
         }
         let generation = self
@@ -367,21 +415,34 @@ impl ActivePairing {
                 value.checked_add(1)
             })
             .map_err(|_| PairingStartError::Stopped)?;
+        let (relay_allowed, cancel) = batch.unwrap_or_else(|| (true, CancellationToken::new()));
         let active = Arc::new(Active {
             start,
             generation,
             states,
             incoming,
             ready: std::sync::atomic::AtomicBool::new(false),
-            cancel: CancellationToken::new(),
+            cancel,
             relay_end: CancellationToken::new(),
+            relay_allowed,
+            side_b_hold: Arc::new(Semaphore::new(1)),
             deadline: Instant::now() + Duration::from_secs(WINDOW_LIFETIME_S),
         });
-        *slot = Some(Arc::clone(&active));
+        slots.targets.insert(start.target, Arc::clone(&active));
         Ok(ActiveGuard {
             slot: Arc::clone(self),
             active,
         })
+    }
+}
+
+struct BatchGuard(Arc<ActivePairing>);
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.0.slots.lock() {
+            slots.batch = false;
+        }
     }
 }
 
@@ -393,8 +454,8 @@ struct ActiveGuard {
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
         self.active.relay_end.cancel();
-        if let Ok(mut slot) = self.slot.slot.lock() {
-            *slot = None;
+        if let Ok(mut slots) = self.slot.slots.lock() {
+            slots.targets.remove(&self.active.start.target);
         }
     }
 }
@@ -405,6 +466,8 @@ struct Active {
     ready: std::sync::atomic::AtomicBool,
     cancel: CancellationToken,
     relay_end: CancellationToken,
+    relay_allowed: bool,
+    side_b_hold: Arc<Semaphore>,
     states: watch::Sender<PairingState>,
     incoming: mpsc::Sender<connect::LegResult>,
     deadline: Instant,
@@ -431,7 +494,7 @@ impl<S: RemotePairingStore> Context<S> {
     async fn check(&self, expected: PairingRecord, peer: PublicKey) -> Result<(), PairingFailure> {
         let admitted = self
             .call(move |store| {
-                let current = store.pairing_record()?;
+                let current = store.pairing_record(peer)?;
                 Ok(!store.is_tombstoned(peer)? && current.as_ref() == Some(&expected))
             })
             .await

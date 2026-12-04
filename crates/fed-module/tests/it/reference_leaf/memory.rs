@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Mutex,
 };
 
@@ -25,7 +25,7 @@ struct State {
     rows: BTreeMap<u64, (String, SendLogRow)>,
     poisons: HashSet<(String, String)>,
     pin: Option<PublicKey>,
-    pairing: Option<PairingRecord>,
+    pairing: HashMap<PublicKey, PairingRecord>,
     next_intent_saw_predecessor_settled: Option<bool>,
 }
 
@@ -260,12 +260,32 @@ impl ClientStore for MemoryStore {
 
 impl RemotePairingStore for MemoryStore {
     fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError> {
-        self.state.lock().unwrap().pairing = Some(PairingRecord::Pending(start));
+        self.state
+            .lock()
+            .unwrap()
+            .pairing
+            .insert(start.target, PairingRecord::Pending(start));
         Ok(())
     }
 
-    fn pairing_record(&self) -> Result<Option<PairingRecord>, StoreError> {
-        Ok(self.state.lock().unwrap().pairing.clone())
+    fn begin_batch_pairing(&self, start: PairingStart) -> Result<bool, StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if state.pin == Some(start.target)
+            || matches!(
+                state.pairing.get(&start.target),
+                Some(PairingRecord::Matched(_))
+            )
+        {
+            return Ok(false);
+        }
+        state
+            .pairing
+            .insert(start.target, PairingRecord::Pending(start));
+        Ok(true)
+    }
+
+    fn pairing_record(&self, target: PublicKey) -> Result<Option<PairingRecord>, StoreError> {
+        Ok(self.state.lock().unwrap().pairing.get(&target).cloned())
     }
 
     fn replace_pairing(
@@ -274,22 +294,28 @@ impl RemotePairingStore for MemoryStore {
         next: Option<PairingRecord>,
     ) -> Result<bool, StoreError> {
         let mut state = self.state.lock().unwrap();
-        if state.pairing.as_ref() != Some(expected) {
+        let target = expected.start().target;
+        if state.pairing.get(&target) != Some(expected) {
             return Ok(false);
         }
-        state.pairing = next;
+        if let Some(next) = next {
+            assert_eq!(next.start().target, target);
+            state.pairing.insert(target, next);
+        } else {
+            state.pairing.remove(&target);
+        }
         Ok(true)
     }
 
     fn commit_pairing_grant(&self, expected: &PairingReceipt) -> Result<bool, StoreError> {
         let mut state = self.state.lock().unwrap();
-        if state.pairing.as_ref() != Some(&PairingRecord::Matched(*expected))
+        if state.pairing.get(&expected.start.target) != Some(&PairingRecord::Matched(*expected))
             || !expected.is_unexpired()
         {
             return Ok(false);
         }
         state.pin = Some(expected.start.target);
-        state.pairing = None;
+        state.pairing.remove(&expected.start.target);
         Ok(true)
     }
 }

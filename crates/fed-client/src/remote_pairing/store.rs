@@ -32,13 +32,13 @@ pub struct PairingClaim {
 pub struct PairingReceipt {
     /// The matched start and authenticated target key.
     pub start: PairingStart,
-    /// The target's window and the transcript the user matched.
+    /// The target's window and the transcript the device matched.
     pub attempt: remote_pair::Attempt,
     /// Local wall-clock time at which the match was recorded.
     pub matched_at: SystemTime,
 }
 
-/// The device's sole saved remote pairing record.
+/// The device's saved remote pairing record for one target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairingRecord {
     /// Waiting for a target window. Only the creating engine may use it.
@@ -47,23 +47,41 @@ pub enum PairingRecord {
     Claimed(PairingClaim),
     /// The exact claim was consumed and can never claim or resume again.
     Consumed(PairingClaim),
-    /// The user matched this exact transcript; only its status can be recovered.
+    /// The device matched this exact transcript; only its status can be recovered.
     Matched(PairingReceipt),
+}
+
+impl PairingRecord {
+    /// The start that owns this record and identifies its storage key.
+    pub fn start(&self) -> PairingStart {
+        match self {
+            Self::Pending(start) => *start,
+            Self::Claimed(claim) | Self::Consumed(claim) => claim.start,
+            Self::Matched(receipt) => receipt.start,
+        }
+    }
 }
 
 /// Durable state for the device (D) role only. Implement this alongside
 /// [`ClientStore`] on the backend that owns peer pins. All methods run on the
 /// blocking pool; reads must not return speculative or uncertain state.
 pub trait RemotePairingStore: ClientStore {
-    /// Durably replace any previous record (including a receipt) with this pending
-    /// start. Serialize this transaction with the grant commit.
+    /// Durably replace this target's previous record (including a receipt) with
+    /// this single-computer pending start. Serialize with the grant commit.
     fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError>;
 
-    /// Read the sole durable pairing record, if any.
-    fn pairing_record(&self) -> Result<Option<PairingRecord>, StoreError>;
+    /// In one durable transaction, install the batch pending start only if its
+    /// target is not pinned and has no matched receipt. If either is present,
+    /// return false without changing anything. Refuse a tombstoned target with
+    /// an error. Serialize with pin, receipt, and revocation changes.
+    fn begin_batch_pairing(&self, start: PairingStart) -> Result<bool, StoreError>;
 
-    /// Compare the entire saved record with `expected` and durably replace it
-    /// with `next` or delete it. A mismatch leaves it untouched and returns false.
+    /// Read the durable pairing record for this target, if any.
+    fn pairing_record(&self, target: PublicKey) -> Result<Option<PairingRecord>, StoreError>;
+
+    /// Compare the entire saved record at `expected.start().target` with
+    /// `expected` and durably replace it with `next` or delete it. A mismatch
+    /// leaves it untouched and returns false. Never change another target's row.
     /// If the registry marks the target removed (a tombstone), refuse any
     /// non-deleting change.
     fn replace_pairing(

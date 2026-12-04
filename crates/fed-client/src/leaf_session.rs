@@ -253,7 +253,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
         {
             return Err(CoordinatorError::PoisonedEpoch.into());
         }
-        let session = result?;
+        let mut session = result?;
+        session.leaf_peer = Some(peer);
         if negotiated.peer_supports_effects() {
             let peer = session.peer_epoch().clone();
             // A watermark lets the destination prune its ledger. Wait until
