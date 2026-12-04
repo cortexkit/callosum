@@ -13,6 +13,7 @@ mod ceremony;
 pub(crate) use b::BatchId;
 const OFFER_LIFETIME: Duration = Duration::from_secs(120);
 const RESULT_RETENTION: Duration = Duration::from_secs(600);
+const MAX_BATCHES: usize = 32;
 const PROMPT_LIFETIME: Duration = Duration::from_secs(290);
 const WINDOW_LIFETIME: Duration = Duration::from_secs(wire::WINDOW_LIFETIME_S);
 
@@ -490,6 +491,10 @@ impl RemotePairHub {
         {
             return Err("fed_bad_request");
         }
+        let mut batches = self.batches.batches.lock().unwrap();
+        if batches.len() >= MAX_BATCHES {
+            return Err("fed_pairing_busy");
+        }
         let lease = self
             .arbiter
             .device(selection.key)
@@ -554,17 +559,13 @@ impl RemotePairHub {
         });
         // The batch is not discoverable until its first immutable snapshot exists.
         batch.publish(&batch.progress.try_lock().expect("new batch"));
-        self.batches
-            .batches
-            .lock()
-            .unwrap()
-            .insert(id, batch.clone());
+        batches.insert(id, batch.clone());
         let hub = self.clone();
         let monitored = batch.clone();
         if !self.spawn_tracked(async move {
             hub.monitor_batch(monitored).await;
         }) {
-            self.batches.batches.lock().unwrap().remove(&id);
+            batches.remove(&id);
             return Err("fed_pairing_busy");
         }
         if let Some((request, _)) = app {

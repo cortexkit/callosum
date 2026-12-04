@@ -18,6 +18,12 @@ Callosum terminates federation sessions with paired peers and forwards admitted 
 | `CATALOG_PARSE_CONCURRENCY`; `CATALOG_RETAINED_BODY_BYTE_LIMIT` | 8 parses; 8 × 1 MiB = 8 MiB process-wide retained catalog bodies | `crates/fed-module/src/runtime.rs` `CATALOG_PARSE_CONCURRENCY`, `CATALOG_RETAINED_BODY_BYTE_LIMIT`; `crates/fed-module/src/runtime/catalog.rs` `new_catalog_parse_permits`, `new_catalog_credit_pool` | Catalog parsing and assembled/queued/parsing catalog body credit shared across peers. A catalog moved into the startup buffer releases its catalog credit and is charged to the startup-buffer limits instead (`crates/fed-core/src/session.rs` `CatalogCredit::release_for_startup_buffer`). | Wait for credit before resuming assembly (`crates/fed-core/src/session.rs` `CatalogCreditPool::acquire`); no capacity refusal. |
 | `SETTLED_RING` | 4096 settled pure effects per peer | `crates/fed-module/src/forwarder.rs` `SETTLED_RING`, `PureDedupTracker::remember_settled` | Pure-call dedup history; oldest entry evicted when full. | Full ring evicts oldest; a duplicate still retained is refused `fed_duplicate_effect` (`PureDedupTracker::reserve`). |
 
+## Remote pairing batches (fed-wire §3.10)
+
+| Name | Value | Definition | Bounds | On limit |
+|---|---|---|---|---|
+| `MAX_BATCHES` | 32 batches | `crates/fed-module/src/runtime/remote_pair/batch.rs` `MAX_BATCHES`, `RemotePairHub::begin_batch_with_id` | All live batches and ended batches still retained by the confirming computer, across all devices and owner routes. | `callosum.remote_pairing_batch_open` refuses with `fed_pairing_busy` before prompting. No batch is evicted; ended batches expire on their normal schedule. |
+
 ## Subscriptions (`subscribe-v1`, fed-wire §8.9)
 
 | Name | Value | Definition | Bounds | On limit |

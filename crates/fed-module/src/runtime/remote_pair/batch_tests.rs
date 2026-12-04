@@ -117,6 +117,48 @@ async fn remote_pair_audit_request_id_is_retained_only_with_its_batch() {
     );
 }
 
+#[tokio::test]
+async fn remote_pair_audit_total_capacity_includes_live_and_retained_batches() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let other = d_peer(&rig, &DeviceKeypair::generate().unwrap(), true).await;
+    let mut retained = Vec::new();
+    for _ in 0..31 {
+        let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+        let batch = rig.hub.begin_batch(selection, false).unwrap();
+        rig.hub.answer_batch(&batch, false).await;
+        retained.push(open_reply(&batch).batch_id);
+    }
+    let live = start(&rig, &d, true).await;
+    let live_id = open_reply(&live).batch_id;
+    assert_eq!(live.subscribe().borrow().state, b::BatchState::Offered);
+    let result = crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&other),
+        false,
+        |_| -> std::future::Ready<Result<(), OperatorConfirmError>> {
+            panic!("over capacity reached the prompt")
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert!(matches!(result, HandlerOutcome::Error { code, .. } if code == "fed_pairing_busy"));
+    assert_eq!(
+        rig.hub
+            .batches
+            .get(live_id)
+            .unwrap()
+            .subscribe()
+            .borrow()
+            .state,
+        b::BatchState::Offered
+    );
+    assert!(retained
+        .into_iter()
+        .all(|id| rig.hub.batches.get(id).is_some()));
+}
+
 struct NoticeRecorder(mpsc::UnboundedSender<serde_json::Value>);
 
 #[async_trait::async_trait]

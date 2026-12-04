@@ -2214,9 +2214,12 @@ not admit a caller as D.
    for a phone, or `It gets no vault access on any of them.` for an app.
   The reply follows the system prompt's answer, including a decline. It has
   `{batch_id, device, targets}`; `device` is `{fingerprint, name, class}`
-  and each frozen target is `{target_key, name, short_fp}`. The stamped
-  shape's reply additionally has `request_id` (echoed), `capability` and
-  `confirmer_key` (C's static key); the `{device}` reply has none of these.
+   and each frozen target is `{target_key, name, short_fp}`. The stamped
+   shape's reply additionally has `request_id` (echoed), `capability` and
+   `confirmer_key` (C's static key); the `{device}` reply has none of these.
+   The confirming computer holds at most 32 batches in total, counting live
+   batches and ended batches still retained for watches. At capacity, a new
+   batch is refused with `fed_pairing_busy` before prompting; no batch is evicted.
    A batch whose local prompt was declined is observable on the local watch
    but not offered to D. After an offer, D can exclude a target with reason
    `declined`; if D accepts no targets, both watches end with outcome `declined`.
@@ -2241,7 +2244,7 @@ with `fed_pairing_not_found`. Open additionally refuses with exactly these codes
 | `fed_class_not_allowed` | D's record does not qualify as `app` on the stamped route, or D's paired class is neither `phone` nor `app`. |
 | `fed_device_unavailable` | The selected paired D has no live pinned session. |
 | `fed_limits_unsupported` | The pinned D↔C session did not negotiate `subscribe-v1`; refuse before showing the prompt. |
-| `fed_pairing_busy` | D already has a single or batch attempt in progress, or D's batch prompt cap is full. |
+| `fed_pairing_busy` | D already has a single or batch attempt in progress, D's batch prompt cap is full, or the confirming computer holds 32 live or retained batches. |
 | `fed_operator_typed_confirmation_required` | This platform needs the direct caller to obtain typed approval. |
 | `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection. |
 | `fed_prompt_too_long` | The complete summary exceeds the daemon's 200 Unicode scalar prompt limit. No prompt or offer was sent. |
