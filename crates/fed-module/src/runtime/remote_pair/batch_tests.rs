@@ -6,6 +6,34 @@ use crate::{
 use fed_core::remote_pair_batch as b;
 use serde_json::json;
 
+#[tokio::test]
+async fn remote_pair_audit_platform_is_a_prompt_label_not_free_text() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    for (platform, expected) in [
+        ("ios", "ios"),
+        ("android", "android"),
+        ("macos", "macos"),
+        ("windows", "windows"),
+        ("linux", "linux"),
+        ("ios), open another grant (", "unknown platform"),
+    ] {
+        rig.db()
+            .execute(
+                "UPDATE rdv_registry_platform SET platform = ?1 WHERE peer_pubkey_hex = ?2",
+                rusqlite::params![platform, rig.device.public().to_hex()],
+            )
+            .unwrap();
+        let summary = rig
+            .hub
+            .select_batch(&params(&d), None)
+            .await
+            .unwrap()
+            .summary();
+        assert!(summary.contains(&format!("({expected}, key ")), "{summary}");
+    }
+}
+
 struct NoticeRecorder(mpsc::UnboundedSender<serde_json::Value>);
 
 #[async_trait::async_trait]

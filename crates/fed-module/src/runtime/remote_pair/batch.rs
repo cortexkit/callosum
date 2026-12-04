@@ -58,7 +58,7 @@ pub(crate) struct Selection {
     key: PublicKey,
     class: wire::Class,
     device: Device,
-    platform: String,
+    platform: &'static str,
     targets: Vec<Control>,
     owner: Owner,
     app: Option<(RequestId, Key)>,
@@ -437,14 +437,15 @@ impl RemotePairHub {
         let platform = registry
             .iter()
             .find(|row| row.key == key)
-            .map_or_else(|| "unknown platform".into(), |row| row.platform.clone());
+            .map(|row| row.platform.as_str())
+            .unwrap_or_default();
         Ok(Selection {
             key,
             class,
             owner,
             app,
             targets,
-            platform,
+            platform: prompt_platform(platform),
             device: Device {
                 fingerprint: fingerprint(key),
                 name,
@@ -663,7 +664,7 @@ pub(super) async fn check_batch_vectors(hub: &Arc<RemotePairHub>, mut control: C
         class,
         owner,
         app,
-        platform: "ios".into(),
+        platform: "ios",
         targets: vec![control.clone()],
         device: Device {
             fingerprint: fingerprint(key),
