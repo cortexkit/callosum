@@ -1080,6 +1080,56 @@ async fn batch_cancel_or_shutdown_after_match_reports_result_not_received() {
 }
 
 #[tokio::test]
+async fn batch_final_notice_timeout_releases_reservation_and_preserves_receipt() {
+    let fixture = Fixture::new();
+    let receipt = saved_receipt(&fixture);
+    let pending = receipt.start.target;
+    let eligible = keypair().public();
+    for key in [pending, eligible] {
+        seed(&fixture, key, None, false);
+    }
+    fixture
+        .store
+        .state
+        .lock()
+        .unwrap()
+        .pairing
+        .insert(pending, PairingRecord::Matched(receipt));
+    let client = fixture.client(None);
+    let mut script = Script::new(&fixture, &client, &[pending, eligible]);
+    let (_, (accept, ack)) = script.choose(BatchDecision::Decline).await;
+    assert!(accept.targets.is_empty());
+
+    // The confirmer acknowledges the empty accept but leaves its watch open.
+    tokio::time::pause();
+    ack.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert!(script.handle.states().borrow().end.is_none());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let end = done(&script.handle).await;
+    tokio::time::resume();
+    assert_eq!(end.end, Some(BatchEnd::FinalStateUnknown));
+    assert_eq!(end.targets[0].state, BatchTargetState::AlreadyPaired);
+    assert_eq!(end.targets[1].state, BatchTargetState::Declined);
+    assert_eq!(client.receipt(pending).await.unwrap(), Some(receipt));
+    assert!(!fixture.store.is_pinned(eligible).unwrap());
+    assert!(script.reports.try_recv().is_err());
+
+    let next = client
+        .start(
+            PairingTarget {
+                key: eligible,
+                ..fixture.target(None)
+            },
+            Class::App,
+        )
+        .await
+        .unwrap();
+    next.cancel();
+    assert_eq!(terminal(&next).await, PairingState::Cancelled);
+}
+
+#[tokio::test]
 async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capability() {
     let fixture = Fixture::new();
     let t = fixture.peer.public();

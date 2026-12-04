@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 use super::{batch_channel::PairedChannel, *};
 use crate::{control::RegistryStore, OriginSession};
 
+const FINAL_NOTICE_WAIT: Duration = Duration::from_secs(30);
+
 /// A computer on the batch consent card. No identity text comes from the confirmer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchConsentTarget {
@@ -117,6 +119,8 @@ pub struct BatchTarget {
 pub enum BatchEnd {
     /// The confirmer's watch ended with this outcome.
     Finished(BatchOutcome),
+    /// Local work ended, but the confirmer's final notice never arrived.
+    FinalStateUnknown,
     /// The caller cancelled or the pairing engine stopped.
     Cancelled,
     /// Local allocation or preparation failed.
@@ -329,6 +333,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
                     biased;
                     () = self.stopped() => BatchEnd::Cancelled,
                     end = &mut pump => end,
+                    () = tokio::time::sleep(FINAL_NOTICE_WAIT) => BatchEnd::FinalStateUnknown,
                 },
                 Err(end) => end,
             },
