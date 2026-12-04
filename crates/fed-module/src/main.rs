@@ -331,6 +331,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .display_name(Some("Connected Devices".to_owned()))
         .expect("the Connected Devices display name is valid")
+        .module_name(Some("Callosum".to_owned()))
+        .expect("the Callosum module name is valid")
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
@@ -3199,6 +3201,7 @@ mod tests {
     fn local_manifest_names_the_connected_devices_surface() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         assert_eq!(wire["display_name"], "Connected Devices");
+        assert_eq!(wire["module_name"], "Callosum");
     }
 
     #[test]

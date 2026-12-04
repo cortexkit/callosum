@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Refuse test-only fault hooks and retained debug information in the production image.
+# Refuse test-only fault hooks, retained debug info and unsupported glibc requirements.
 set -euo pipefail
 
 binary="${1:?usage: $0 <ck-callosum-binary>}"
@@ -18,7 +18,8 @@ if marker in binary.read_bytes():
 PY
 
 export LC_ALL=C
-case "$(uname -s)" in
+platform=$(uname -s)
+case "$platform" in
     Darwin)
         # Cargo may succeed even if stripping failed. Mach-O debug-map entries
         # name object files on the build machine, so reject them explicitly.
@@ -37,5 +38,26 @@ esac
 if [[ -n "$debug" ]]; then
     echo "$binary: retained debug information: $debug" >&2
     exit 1
+fi
+
+if [[ "$platform" == Linux ]]; then
+    "${PYTHON:-python3}" - "$binary" <<'PY'
+import re
+import subprocess
+import sys
+
+binary = sys.argv[1]
+version_info = subprocess.check_output(
+    ["readelf", "--wide", "--version-info", "--", binary], text=True,
+)
+# readelf prints Name before Flags for requirements; definitions are exports.
+versions = re.findall(r"^\s*0x[0-9a-f]+:\s+Name: GLIBC_([0-9]+(?:\.[0-9]+)+)\s+Flags:", version_info, re.M)
+required = max((tuple(map(int, version.split("."))) for version in versions), default=None)
+if required is not None:
+    version = "GLIBC_" + ".".join(map(str, required))
+    if required > (2, 28):
+        sys.exit(f"{binary}: requires {version}, exceeds GLIBC_2.28")
+    print(f"{binary}: requires {version} (limit GLIBC_2.28)")
+PY
 fi
 echo "$binary: no test fault hooks or debug information found"

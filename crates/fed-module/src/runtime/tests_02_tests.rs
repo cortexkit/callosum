@@ -2327,13 +2327,21 @@ impl Harness {
     }
 
     async fn next_peer_non_keepalive(&mut self) -> FedFrame {
-        for _ in 0..8 {
+        // Keepalives run on the session's own timer. Under a paused clock the
+        // runtime jumps time forward whenever it waits on blocking store work,
+        // so a slow machine can see many keepalives before the data frame.
+        // Bound the wait in real time, not by a keepalive count.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
             let frame = self.next_peer_frame(Duration::from_secs(30)).await;
             if !matches!(frame.header, FedHeader::Keepalive { .. }) {
                 return frame;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "peer sent only keepalives for 30 s while a data frame was expected"
+            );
         }
-        panic!("peer sent only keepalives while a data frame was expected");
     }
 
     /// Wait for the keepalive that publishes one specific settled watermark.
