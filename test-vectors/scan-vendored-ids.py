@@ -176,6 +176,48 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated call-origin-v1 vectors)",
         "source_path": "crates/fed-module/src/claims.rs:call_origin_vectors_match_production_builders",
     },
+    **{
+        f"test-vectors/remote-pairing-batch-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "callosum (remote-pairing-batch-v1 vectors)",
+            "source_path": (
+                "crates/fed-core/src/remote_pair_batch_tests.rs"
+                if name.endswith(".json")
+                else f"test-vectors/remote-pairing-batch-v1/{name}"
+            ),
+        }
+        for name, digest in {
+            "README.md": "b52a515fc1dc785cc601330df0c06ff1580d552b132140e80899d4de903a54f6",
+            "SHA256SUMS": "5a5c6eace95423c831259ec50377c57e5d269df8bccb1f06cf4729aed765eaea",
+            "already-paired-01-offered.json": "d2c7475a821751adcbad4f077e0b5ad26027f1ff282437c0eb731deb91439b41",
+            "already-paired-02-excluded.json": "a5a528906682e5c58b9c750e49a67d6adf1b7664c8a81f72c5a552dfe62c72fd",
+            "channel-loss-01-pairing.json": "12c3298bb96b3dae4894e6a296afd3f253a50d00f1f44ada2139652564ce8e1d",
+            "channel-loss-02-disconnected.json": "2e8344f2a92dfaf0b32fa51aecc2483e96d39aabb02e6f8ceebaa0d7769df595",
+            "channel-loss-03-ended.json": "e625de93c25a68d56b5fef418173d59e681ff190b17c4674a87ac63970651813",
+            "early-grant-01-opened.json": "2c80ddee90120605f2ea74e84c3d4655be1faebd04893fc269a7ebfe862f705b",
+            "early-grant-02-ignored.json": "47a3d6161b59cc7fc9a5598f6f12172ff2489393b987668571f71c2e4b1ead92",
+            "lost-grant.json": "cb74cff090b6b7f6588baf2f0d357c9036757e19e4e94b54b081c34f00f9d7d8",
+            "mismatch-01-opened.json": "8212bb0cd97cf89088d6a5032cd34202ebf784d4c5963478729587415b59864c",
+            "mismatch-02-isolated.json": "07acdce0a183b6d5795adc81d2ff524c4894c3ba024be33647356ed3605edbf4",
+            "mismatch-03-completed.json": "dde27a18737c4e3e02af6f209dffafccf4f7427c476234d77d05ae8a6e3537ba",
+            "not-granted.json": "5eedb8007ad29f45355a08c289717f233c3dae43904609953eec4416fbf25c43",
+            "operations.json": "8943d8f554ab6b9401d1a751218b89e4b19874670d24bc3ee782557578ad0e6b",
+            "prompt-01-confirming.json": "dd03551bf248e26f6e51ef4eb2521f6c231364ffdde2383d5c3ac184e071cb8c",
+            "prompt-02-declined.json": "6006ed6606b5be5f4ab7a1d4c3ac0403d132c2acb65a6dd9c41001f648667e8c",
+            "registry-01-offered.json": "b56e1dca57f2889cd067f6ea6f73070c2d7672d1095d03625c475fa96d5d2c1d",
+            "registry-02-excluded.json": "349d556538ccda734abff829d89ae185759ea7038213f305b6d2ca12282cf11a",
+            "relay-01-offered.json": "df4d4fde1e783ce7e1f1e7e2405a47b5b2953c1d0333ba8c8deba4d92f837dd7",
+            "relay-02-ready.json": "069ea938635893e1020c21f8e3a6609369925240a726692c4e8121d11e96fff7",
+            "relay-03-opened.json": "a7c0ad06cf00568145eed48cbbd8fdc855a07d8f8ba7918637a97e99eb516d7d",
+            "relay-04-matched.json": "92d1716cdb7287517e87ebea110ea900827c8e5a60ca29e905715575905a1e59",
+            "relay-05-granted.json": "8f946be5c9ec17cd9f7a5dc3555f77dbff3a5e9cf9a1865a480db9d7c5662f05",
+            "result-unknown.json": "d5811e917291e7273933573b39d2abc6f8f06cc4f3e54a193a3e6c55c04a7150",
+            "wrong-session-01-opened.json": "3fe5ec68587c4da871ff57fdc6894f58aa6b47bc7fdf0534d088934b0d42676f",
+            "wrong-session-02-ignored.json": "e721ec6c247b4c0d032afe6ee0e3c3931a3f215923c1b09b8f6851152c64440c",
+            "wrong-session-03-stale.json": "bd26a8f49c57ab4c829512f077c5ebea93d8846745f588ee96e2e1d4a7567f2b",
+            "wrong-session-04-matched.json": "ca66880bc3d45177fac0fc448bdf1ea5eeb924042c3bf5437deb5c9846ad9cfa",
+        }.items()
+    },
     "test-vectors/remote-pairing-ops-v1/README.md": {
         "sha256": "661483549c221f23ccfb0f9f367d9ee4e8013b8802c66fe3f93188b90e1a7314",
         "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",

@@ -2186,6 +2186,49 @@ device inventory and watch mark held phones with `vault_held: true`; computer
 rows with remote pairing activity list `remote_pairing.confirm_classes` and
 `remote_pairing.confirmed_devices` (fingerprints).
 
+### Local batch management on C
+
+These three operations are local only, never federated. They use the closed
+encoding in fed-wire §3.10, **Confirming several computers at once**. The D
+operations `remote_pairing_offer_*` are separate; being a direct caller does
+not admit a caller as D.
+
+- `callosum.remote_pairing_batch_open` (mutate) takes exactly one of two
+  shapes. `{device_key, request_id}` is for the local trusted desktop app
+  on its daemon-stamped `operator_app: alfonso-desktop` route. `device_key`
+  is the app's static key; `request_id` is its fresh one-use 32-lowercase-hex
+  id. `{device}` is for a direct caller or the trusted app operating C; it
+  selects an already paired D by its full 32-lowercase-hex fingerprint.
+  Neither shape takes a class, target list or prompt text.
+  The reply follows the system prompt's answer, including a decline. It has
+  `{batch_id, device, targets}`; `device` is `{fingerprint, name, class}`
+  and each frozen target is `{target_key, name, short_fp}`. The stamped
+  shape's reply additionally has `request_id` (echoed), `capability` and
+  `confirmer_key` (C's static key); the `{device}` reply has none of these.
+  A declined batch is observable on the local watch but not offered to D.
+- `callosum.remote_pairing_batch_watch` takes `{batch_id}` and streams C's
+  watch objects defined in fed-wire §3.10, ending on `ended` with one result
+  per target. It never includes a child window id, generation or verdict.
+- `callosum.remote_pairing_batch_cancel` (mutate) takes `{batch_id}` and
+  replies `{}`. It ends the batch as `cancelled` if live and cancels open,
+  unconfirmed children. It does not undo grants or change an ended batch.
+  This operation needs no prompt.
+
+All three refuse invalid params with `fed_bad_request`, or an ineligible
+route with `fed_not_authorized`. A reused local `request_id` is invalid
+params. Watch and cancel require a direct or stamped trusted-app route and
+refuse an unknown batch id with `fed_pairing_not_found`. Open additionally
+refuses with exactly these codes:
+
+| Code | Reason |
+|---|---|
+| `fed_not_account_device` | D's key does not identify a live, approved account device. |
+| `fed_not_paired` | `{device}` does not identify a current verified pairing with D. |
+| `fed_class_not_allowed` | D's record does not qualify as `app` on the stamped route, or D's paired class is neither `phone` nor `app`. |
+| `fed_device_unavailable` | The selected paired D has no live pinned session. |
+| `fed_limits_unsupported` | The pinned D↔C session did not negotiate `subscribe-v1`; refuse before showing the prompt. |
+| `fed_pairing_busy` | D already has a single or batch attempt in progress, or D's batch prompt cap is full. |
+
 ## Local target discovery: `callosum.push_targets_read`
 
 Before each send, prefrontal requests
