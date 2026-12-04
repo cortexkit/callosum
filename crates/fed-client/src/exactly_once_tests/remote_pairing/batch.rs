@@ -1067,9 +1067,9 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
             br#"{
         "modules":[{"module_id":"callosum","module_version":"1","concurrency":"serial","tools":[],
         "management":{"operations":[
-            {"name":"remote_pairing_offer_watch","kind":"query","delivery":"watch"},
-            {"name":"remote_pairing_offer_accept","kind":"mutate"},
-            {"name":"remote_pairing_offer_report","kind":"mutate"}
+            {"name":"callosum.remote_pairing_offer_watch","kind":"query","delivery":"watch"},
+            {"name":"callosum.remote_pairing_offer_accept","kind":"mutate"},
+            {"name":"callosum.remote_pairing_offer_report","kind":"mutate"}
         ]}}]}"#,
         )
         .await;
@@ -1096,7 +1096,7 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
         panic!("expected a single subscription on the pinned session");
     };
     assert_eq!(module, "callosum");
-    assert_eq!(op, "remote_pairing_offer_watch");
+    assert_eq!(op, "callosum.remote_pairing_offer_watch");
     assert_eq!(body, b"{}");
     computer
         .send(serde_json::json!({"type":"open","id":id}), b"")
@@ -1110,7 +1110,7 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
     computer.send(notice.clone(), &send(&watch)).await;
     let (_, consent) = guarded(prompts.recv()).await.unwrap();
     consent.send(BatchDecision::AcceptAll).unwrap();
-    let accept = acknowledge_mutation(&mut computer, "remote_pairing_offer_accept").await;
+    let accept = acknowledge_mutation(&mut computer, "callosum.remote_pairing_offer_accept").await;
     assert_eq!(accept["targets"], serde_json::json!([wire_key(t)]));
     assert!(matches!(fixture.record(), Some(PairingRecord::Pending(_))));
 
@@ -1121,7 +1121,7 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
     computer.send(notice.clone(), &send(&watch)).await;
     let (mut target, attempt) = exchange(&fixture, &listener, &fixture.peer, &binding).await;
     let report: OfferReportParams = serde_json::from_value(
-        acknowledge_mutation(&mut computer, "remote_pairing_offer_report").await,
+        acknowledge_mutation(&mut computer, "callosum.remote_pairing_offer_report").await,
     )
     .unwrap();
     assert_report(&report, watch.batch_id, t, attempt);

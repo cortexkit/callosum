@@ -13,9 +13,9 @@ use serde::Serialize;
 use crate::{ClientCoordinator, ClientStore, OriginRequest, OriginSession};
 
 const MODULE: &str = "callosum";
-const WATCH: &str = "remote_pairing_offer_watch";
-const ACCEPT: &str = "remote_pairing_offer_accept";
-const REPORT: &str = "remote_pairing_offer_report";
+const WATCH: &str = "callosum.remote_pairing_offer_watch";
+const ACCEPT: &str = "callosum.remote_pairing_offer_accept";
+const REPORT: &str = "callosum.remote_pairing_offer_report";
 const CALL_DEADLINE_MS: u64 = 10_000;
 
 /// A batch operation failed on the device's authenticated route to the confirmer.
