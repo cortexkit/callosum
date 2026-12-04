@@ -57,7 +57,7 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
     ),
 ];
 
-const LOCAL_APP_ENABLED: bool = false;
+pub const LOCAL_APP_ENABLED: bool = false;
 // Match the daemon's operator.confirm limit; every offered name must fit.
 const MAX_PROMPT_CHARS: usize = 200;
 const BAD: &str = "fed_bad_request";
