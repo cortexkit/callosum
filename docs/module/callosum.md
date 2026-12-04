@@ -335,10 +335,11 @@ before they take effect:
   computer its own hub.
 
 Approving a join or a removal also needs the 12-digit code of that device.
-A small settings change (one whose summary fits in this computer's prompt) is
-approved there. A larger one, or a change to settings approval itself, goes to
-a paired phone, which signs your answer after a biometric or passcode check.
-Connected Devices checks that signature before it accepts the answer.
+Settings changes are approved with this computer's prompt. A small change can be
+approved from its summary in the prompt itself. A larger one is reviewed in full
+in the desktop app and then approved with the same prompt, or on a paired phone,
+which signs your answer after a biometric or passcode check. Connected Devices
+checks that signature before it accepts the answer.
 
 Turning a switch off, unpairing, and cancelling a join request don't need a
 prompt.
