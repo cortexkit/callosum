@@ -393,8 +393,8 @@ impl RemotePairHub {
             let attempt = Outgoing {
                 id: id.clone(),
                 target: control.clone(),
-                target_name: safe_name(&control.name, control.key),
-                device_name: safe_name(device.name.as_deref().unwrap_or_default(), device.key),
+                target_name: prompt_name(&control.name, control.key),
+                device_name: prompt_name(device.name.as_deref().unwrap_or_default(), device.key),
                 device_platform: prompt_platform(&device.platform),
                 device_key: device.key,
                 class,

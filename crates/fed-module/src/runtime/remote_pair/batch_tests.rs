@@ -34,6 +34,52 @@ async fn remote_pair_audit_platform_is_a_prompt_label_not_free_text() {
     }
 }
 
+#[tokio::test]
+async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
+    let rig = Rig::new();
+    let d_key = rig.device.public();
+    let t_key = rig.confirmer.public();
+    let deceptive = "Mac\" (key 1a2b3c4d), \"Spare";
+    rig.db()
+        .execute(
+            "UPDATE qr_account_devices SET name = ?1 WHERE peer_pubkey_hex = ?2",
+            rusqlite::params![deceptive, d_key.to_hex()],
+        )
+        .unwrap();
+    let d = rig
+        .control_for(
+            &rig.device,
+            class(&rig, d_key, "phone"),
+            deceptive,
+            Some((Class::Phone, true)),
+        )
+        .await;
+    assert!(rig.hub.register(d.control.clone()));
+    let mut t = t_peer(&rig, &rig.confirmer, deceptive).await;
+    let batch = rig
+        .hub
+        .select_batch(&params(&d), None)
+        .await
+        .unwrap()
+        .summary();
+    let id = rig
+        .hub
+        .open_confirmer(&t_key.fingerprint(), &d_key.fingerprint(), Class::Phone)
+        .await
+        .unwrap();
+    let proof = attempt(9);
+    opened(&rig, &d, &mut t, proof).await;
+    code(&rig, &t, proof).await;
+    let single = rig.hub.confirmer.take_answer(&id).unwrap().summary;
+    let d_fp = d_key.fingerprint();
+    let t_fp = t_key.fingerprint();
+    let (d_fp, t_fp) = (&d_fp[..8], &t_fp[..8]);
+    assert_eq!([batch, single], [
+        format!("Pair \"{d_fp}\" (ios, key {d_fp}) with these computers, each with its standard phone access? \"{t_fp}\" (key {t_fp}). Its vault actions wait for confirmation on each computer."),
+        format!("Does \"{d_fp}\" (ios, key {d_fp}) show {}? Pair it with \"{t_fp}\" with {t_fp}'s standard phone access? Its vault actions wait for confirmation on \"{t_fp}\".", wire::code(&proof.transcript_hash).render()),
+    ]);
+}
+
 struct NoticeRecorder(mpsc::UnboundedSender<serde_json::Value>);
 
 #[async_trait::async_trait]

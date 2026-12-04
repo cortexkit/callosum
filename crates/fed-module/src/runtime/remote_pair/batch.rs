@@ -72,7 +72,7 @@ impl Selection {
             .map(|t| {
                 format!(
                     "\"{}\" (key {})",
-                    safe_name(&t.name, t.key),
+                    prompt_name(&t.name, t.key),
                     &t.key.fingerprint()[..8]
                 )
             })
@@ -89,7 +89,7 @@ impl Selection {
             ),
             wire::Class::App => ("desktop app", "It gets no vault access on any of them."),
         };
-        format!("Pair \"{}\" ({}, key {}) with these computers, each with its standard {category} access? {names}. {access}", self.device.name, self.platform, &self.key.fingerprint()[..8])
+        format!("Pair \"{}\" ({}, key {}) with these computers, each with its standard {category} access? {names}. {access}", prompt_name(&self.device.name, self.key), self.platform, &self.key.fingerprint()[..8])
     }
 
     pub(crate) fn typed_binding(&self) -> String {
