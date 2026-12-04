@@ -171,6 +171,41 @@ struct Route {
     local: Option<LocalAppOpenReply>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum BatchRouteKey {
+    Paired(PublicKey, u64),
+    Local(PublicKey, BatchId),
+}
+
+struct RouteReservation {
+    pairing: Arc<ActivePairing>,
+    key: BatchRouteKey,
+}
+
+impl ActivePairing {
+    fn reserve_batch_route(
+        self: &Arc<Self>,
+        key: BatchRouteKey,
+    ) -> Result<RouteReservation, PairingStartError> {
+        let mut slots = self.slots.lock().map_err(|_| PairingStartError::Store)?;
+        if !slots.batch_routes.insert(key) {
+            return Err(PairingStartError::Busy);
+        }
+        Ok(RouteReservation {
+            pairing: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+impl Drop for RouteReservation {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.pairing.slots.lock() {
+            slots.batch_routes.remove(&self.key);
+        }
+    }
+}
+
 impl Route {
     fn capability(&self) -> Option<Capability> {
         self.local.as_ref().map(|reply| reply.capability.clone())
@@ -198,11 +233,13 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
             .check_session_owner(&session)
             .map_err(|_| PairingStartError::NotAdmitted)?;
         let confirmer = session.leaf_peer.ok_or(PairingStartError::NotAdmitted)?;
+        let key = BatchRouteKey::Paired(confirmer, session.installation_generation());
         let channel = Arc::new(PairedChannel {
             engine: Arc::clone(&self.engine),
             session,
         });
         self.start_batch(
+            key,
             Route {
                 channel,
                 confirmer,
@@ -234,6 +271,7 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
             return Err(PairingStartError::NotAdmitted);
         }
         self.start_batch(
+            BatchRouteKey::Local(confirmer, reply.batch_id),
             Route {
                 channel,
                 confirmer,
@@ -247,10 +285,14 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
 
     fn start_batch(
         &self,
+        key: BatchRouteKey,
         route: Route,
         account_binding: String,
         hooks: Arc<dyn BatchHooks>,
     ) -> Result<BatchHandle, PairingStartError> {
+        // An idle watch reserves only its route. The ceremony reservation starts
+        // when an offer arrives, so waiting for an offer doesn't block pairing.
+        let reservation = self.context.active.reserve_batch_route(key)?;
         let (progress, states) = watch::channel(BatchProgress::default());
         let cancel = CancellationToken::new();
         let run = Run {
@@ -264,7 +306,7 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
         self.context
             .work
             .spawn(async move {
-                let end = run.run().await;
+                let end = run.run(reservation).await;
                 run.progress.send_modify(|progress| {
                     for target in &mut progress.targets {
                         if matches!(
@@ -305,7 +347,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
         }
     }
 
-    async fn run(&self) -> BatchEnd {
+    async fn run(&self, route_reservation: RouteReservation) -> BatchEnd {
         let (offer, stream) = tokio::select! {
             biased;
             () = self.stopped() => return BatchEnd::Cancelled,
@@ -327,7 +369,10 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
         tokio::pin!(pump, local);
         tokio::select! {
             biased;
-            end = &mut pump => local.await.err().unwrap_or(end),
+            end = &mut pump => {
+                drop(route_reservation);
+                local.await.err().unwrap_or(end)
+            },
             res = &mut local => match res {
                 Ok(()) => tokio::select! {
                     biased;

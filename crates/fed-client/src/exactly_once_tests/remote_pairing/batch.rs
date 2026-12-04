@@ -1195,6 +1195,70 @@ async fn batch_early_frame_before_match_write_discards_only_its_receipt() {
 }
 
 #[tokio::test]
+async fn batch_reserves_only_its_route_before_spawn_and_drop_releases_it() {
+    let fixture = Fixture::new();
+    let client = fixture.client(None);
+    let (session, mut computer) = paired_idle_session(&fixture).await;
+    let (other_session, mut other_computer) = paired_idle_session(&fixture).await;
+    let (prompt, _) = mpsc::unbounded_channel();
+    let (alerts, _) = mpsc::unbounded_channel();
+    let hooks = Arc::new(Card { prompt, alerts });
+    let run = |session| client.run_batch(session, ACCOUNT.into(), Class::Phone, hooks.clone());
+
+    let first = run(session.clone()).unwrap();
+    // Neither run has polled the watch yet on this current-thread test runtime.
+    assert!(matches!(run(session.clone()), Err(PairingStartError::Busy)));
+    let other = run(other_session).unwrap();
+    assert!(matches!(
+        computer.next_frame().await.header,
+        FedHeader::Subscribe { id: 1, .. }
+    ));
+    assert!(matches!(
+        other_computer.next_frame().await.header,
+        FedHeader::Subscribe { id: 1, .. }
+    ));
+    computer
+        .send(serde_json::json!({"type":"open","id":1}), b"")
+        .await;
+
+    let mut states = first.states();
+    drop(first);
+    let ended = guarded(states.wait_for(|state| state.end.is_some()))
+        .await
+        .unwrap();
+    assert_eq!(ended.end, Some(BatchEnd::Cancelled));
+    assert!(matches!(
+        computer.next_frame().await.header,
+        FedHeader::Unsubscribe { id: 1 }
+    ));
+    computer
+        .send(
+            serde_json::json!({"type":"end","id":1,"reason":"unsubscribed"}),
+            b"",
+        )
+        .await;
+
+    let replacement = run(session).unwrap();
+    assert!(matches!(
+        computer.next_frame().await.header,
+        FedHeader::Subscribe { id: 2, .. }
+    ));
+    drop((replacement, other));
+    guarded(fixture.engine.shutdown()).await;
+}
+
+async fn paired_idle_session(fixture: &Fixture) -> (OriginSession, LeafPeer) {
+    let (local, remote) =
+        leaf_transport_with_keys(Arc::new(fixture.leaf.clone()), Arc::new(keypair())).await;
+    let mut hello = serving_hello();
+    hello.max_subscriptions = 2;
+    let (install, mut computer) =
+        LeafPeer::connect_transport(&fixture.engine, local, remote, hello).await;
+    computer.empty_catalog().await;
+    (guarded(install).await.unwrap().unwrap(), computer)
+}
+
+#[tokio::test]
 async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capability() {
     let fixture = Fixture::new();
     let t = fixture.peer.public();

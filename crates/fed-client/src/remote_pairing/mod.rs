@@ -8,7 +8,7 @@ mod store;
 mod wire;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -358,6 +358,7 @@ pub(crate) struct ActivePairing {
 #[derive(Default)]
 struct ActiveSlots {
     batch: bool,
+    batch_routes: HashSet<batch::BatchRouteKey>,
     targets: HashMap<PublicKey, Arc<Active>>,
 }
 
