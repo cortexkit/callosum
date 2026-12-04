@@ -19,16 +19,27 @@ fi
 [[ "$version" == "${RELEASE_VERSION:-$version}" ]] || die "expected version $RELEASE_VERSION, found $version"
 "$python" "$assets" check-features
 
+platform=$(uname -s)
+release_dir="${CARGO_TARGET_DIR:-target}/release"
+build=(build --locked --release)
+if [[ "$platform" == Linux ]]; then
+    rust_target=${RUST_TARGET:-$(rustc -vV | awk '/^host: / { print $2 }')}
+    [[ -n "$rust_target" ]] || die "could not determine the Linux Rust target"
+    # Pin the linker sysroot so C dependencies cannot pick up the runner's glibc.
+    build=(zigbuild --locked --release --target "$rust_target.2.28")
+    release_dir="${CARGO_TARGET_DIR:-target}/$rust_target/release"
+fi
+
 echo "Building ck-callosum $version at $revision"
 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo \
-    cargo build --locked --release --no-default-features -p fed-module --bin ck-callosum
+    cargo "${build[@]}" --no-default-features -p fed-module --bin ck-callosum
 
 after_revision=$(git rev-parse HEAD)
 dirty=$(git status --porcelain --untracked-files=all)
 [[ "$after_revision" == "$revision" && -z "$dirty" ]] || die "the checkout changed during the build; expected clean $revision"
 
-binary="${CARGO_TARGET_DIR:-target}/release/ck-callosum"
-case "$(uname -s)" in
+binary="$release_dir/ck-callosum"
+case "$platform" in
     MINGW*|MSYS*|CYGWIN*) binary+=.exe ;;
 esac
 bash scripts/check-release-binaries.sh "$binary"

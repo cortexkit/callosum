@@ -242,6 +242,11 @@ esac
     [ "$CARGO_PROFILE_RELEASE_STRIP:$CARGO_PROFILE_RELEASE_DEBUG" = debuginfo:0 ] || exit 92
     touch built
     ;;
+  zigbuild)
+    [ "$*" = "zigbuild --locked --release --target $RUST_TARGET.2.28 --no-default-features -p fed-module --bin ck-callosum" ] || exit 91
+    [ "$CARGO_PROFILE_RELEASE_STRIP:$CARGO_PROFILE_RELEASE_DEBUG" = debuginfo:0 ] || exit 92
+    touch zigbuilt
+    ;;
   *) exit 93 ;;
 esac
 ''')
@@ -249,6 +254,10 @@ esac
         self.tool("objdump", 'printf "%s\\n" "  0 .text  00000100" "${MOCK_DEBUG:-}"\n')
         self.tool("llvm-objdump", 'exec objdump "$@"\n')
         self.tool("nm", 'printf "%s\\n" "${MOCK_DEBUG:-}"\n')
+        self.tool("readelf", '''[ "$1 $2 $3" = '--wide --version-info --' ] && [ -s "$4" ] || exit 94
+printf '  0x0010:   Name: GLIBC_%s  Flags: none  Version: 2\\n' "${MOCK_GLIBC:-2.28}"
+printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
+''')
         executable(self.image, f"#!/bin/sh\necho 'ck-callosum {VERSION} ({REVISION[:12]})'\n")
 
     def tool(self, name, script):
@@ -268,11 +277,24 @@ esac
         self.assertFalse((self.root / "built").exists())
 
     def test_release_build_defaults_to_one_stripped_binary(self):
-        result = self.run_script("release-build.sh")
+        result = self.run_script("release-build.sh", MOCK_PLATFORM="Darwin")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.root / "built").is_file())
         self.assertIn("no fault-hooks or test-probes", result.stdout)
         self.assertIn(f"ck-callosum {VERSION} ({REVISION[:12]})", result.stdout)
+
+    def test_linux_build_uses_glibc_target_and_verifies_target_binary(self):
+        for triple in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+            with self.subTest(triple=triple):
+                image = self.target.parent / triple / "release" / self.image.name
+                image.parent.mkdir(parents=True)
+                self.image.replace(image)
+                result = self.run_script("release-build.sh", RUST_TARGET=triple)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((self.root / "zigbuilt").is_file())
+                (self.root / "zigbuilt").unlink()
+                self.assertIn(f"ck-callosum {VERSION} ({REVISION[:12]})", result.stdout)
+                image.replace(self.image)
 
     def test_dirty_tree_or_test_feature_is_rejected_before_build(self):
         dirty = self.root / "dirty"
@@ -298,6 +320,15 @@ esac
                 result = self.run_script("check-release-binaries.sh", self.image,
                                          MOCK_PLATFORM=platform, MOCK_DEBUG=debug)
                 self.assert_failed(result, "retained debug information")
+
+    def test_linux_binary_checker_accepts_glibc_2_28(self):
+        result = self.run_script("check-release-binaries.sh", self.image, MOCK_GLIBC="2.28")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("requires GLIBC_2.28", result.stdout)
+
+    def test_linux_binary_checker_rejects_glibc_2_29(self):
+        result = self.run_script("check-release-binaries.sh", self.image, MOCK_GLIBC="2.29")
+        self.assert_failed(result, "requires GLIBC_2.29, exceeds GLIBC_2.28")
 
     def mock_signing_tools(self):
         self.tool("security", '''printf '%s\\n' '  1) HASH "Developer ID Application: Fixture (TEAM)"'
