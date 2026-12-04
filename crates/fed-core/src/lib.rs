@@ -22,6 +22,7 @@ pub mod pairing;
 pub mod profile;
 pub mod rdv;
 pub mod remote_pair;
+pub mod remote_pair_batch;
 pub mod session;
 pub mod share;
 pub mod strict_json;

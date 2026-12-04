@@ -519,6 +519,206 @@ T fully authenticates message 1 as above. Only a D key with an unexpired receipt
 
 The D↔T streaming decoder refuses a header length over 1024 bytes before buffering the header, except at T's one optional phone attestation slot. Only `pairing_attestation` may use up to 16 KiB in that slot; match and bye still have the 1024-byte cap. Once a frame occupies the slot, the decoder restores the 1024-byte ceiling for all remaining frames. The ordinary C↔T frames use the normal §5 header limit. Wrong scope/direction, unknown type, invalid schema or nonzero body is a violation (§12); on D↔T a duplicate or out-of-order frame is also a violation. Base64 or verification failure in an otherwise valid attestation is the only proof-specific exception. In a ceremony, close and grant nothing on a violation; after binding a side may send `bye {code:"fed_pairing_failed"}` before closing. A status violation closes without granting or pinning. C↔T violations follow §12's ordinary-session close. New vocabulary requires a new feature or Noise purpose/version, not an extra member.
 
+#### Confirming several computers at once
+
+In this flow C is an introducer for computers it has verified and paired with.
+D MUST already have one of these authenticated channels to C:
+
+- **(a) The trusted desktop app on C.** Callosum declares `operator-app/v1`.
+  The local route MUST have the daemon-set `operator_app: alfonso-desktop`
+  stamp; neither `Principal::Direct` alone nor any request-body field can
+  provide it. D supplies its own static key over this route. C checks that key
+  is a live, approved account device meeting the `app` preconditions above.
+  On each `offer_*` call C requires both the stamp and the capability from the
+  app's own `batch_open` reply. C draws 32 fresh capability bytes from the
+  operating system's cryptographically secure random number generator and
+  returns them only in `batch_open`. The stamp alone does not distinguish app
+  instances. Linux has no operator-app stamp. Do not enable case (a) until the
+  daemon tests that direct callers (including the `ck` command line) and
+  untrusted builds cannot get the stamp and a body field cannot confer it.
+- **(b) A phone or desktop app already paired with C.** D uses its live pinned
+  ordinary D↔C session from a verified pairing (QR or §3.10 with another
+  confirmer). Only a current `phone` or `app` peer is eligible. C binds the
+  offer to D's authenticated Noise key, roster pairing generation and exact
+  session, and takes D's class from that roster row. This is a hard class rule,
+  not a profile entry. Account membership alone does not qualify.
+
+The two owner forms do not fall back to each other. Check the owner at
+dispatch and again on every watch delivery. The local `batch_*` operations in
+push-wire's **Local remote pairing** section are never federated.
+
+**Selection, prompt and readiness.** Instead of starting one ceremony on D
+with a T chosen from the account list, start with C's frozen list of at most
+16 candidates: current verified `computer` peers with a pinned session that
+negotiated `remote-pair-v1`, excluding any pairings C already knows D holds.
+Bind each child to the batch, D's key and class, T's key and pairing generation,
+and the exact C↔T session. C uses one arbiter for single and batch attempts:
+at most one open attempt (single or batch) for D, and at most three batch
+prompts per D per hour.
+
+Before offering the batch or sending anything to a T, C MUST obtain one
+system-prompt approval. Build the prompt from C's own records, not caller
+text. Name D and every T with their short fingerprints and say each T gives
+its standard access for D's class. Say phone vault actions wait for a
+confirmation on each T, or that a desktop app gets no vault access. An
+unavailable, cancelled, lost or timed-out prompt declines the batch without
+opening any child. Approval covers only the named list or a subset, never
+additions or substitutions.
+
+After approval, C offers the frozen list. In (a), the app MUST accept only the
+batch tied to the fresh one-use `request_id` from the user's press; `batch_open`
+echoes that id. In (b), D shows an accept card listing the computers and waits
+for the person's acceptance. In both cases D MUST use only the intersection of
+C's offered keys and D's own signed registry mirror's live account computer
+keys. Display names come from D's own signed row, not C's display strings, and
+D computes the short fingerprint from the key. If there is no matching row,
+D identifies the failed key by its fingerprint, not C's name for it. An offered
+key not in the intersection ends `key_disagrees`; both D and C raise a
+security alert. This requires both C's introduction and the registry's key
+even though D trusts C as an introducer.
+
+At pending-start allocation, D MUST exclude any target it already pins or
+for which it holds a half-pair receipt awaiting Check status. Both are
+`already_paired` for this batch; do not invoke ordinary Start or delete the
+receipt. Re-pairing a target D knows remains a single-computer operation. If
+only T still has a roster row, T can re-pair under the unchanged grant rules.
+D creates one §3.10 pending start naming each accepted key **before** sending
+`offer_accept`. C sends `remote_pair_open` only for those accepted keys, only
+after accept, on their bound sessions. An open refusal leaves the child
+`skipped` with its §3.10 code; a missing session uses `fed_target_unavailable`.
+This order makes D ready for
+the inbound mode `02` relay even when a lower-key T is relay-only. D still
+dials candidates from its own registry mirror and authenticates only the
+offered key.
+
+**Comparison and match.** D checks the window names C's static key (from the
+case-(a) `batch_open` reply or case-(b) pinned session) and D's own class.
+Both sides still perform the full §3.10 exchange. Neither D nor C displays
+the six-digit code in batch mode. Its derivation, the optional attestation
+slot and order, and T's `remote_pair_code` including its code are unchanged.
+D reports its full transcript hash after the exchange and optional proof.
+
+C accepts T's `remote_pair_code` only for the child bound to that T's pinned
+session, `window_id` and `generation`. Before latching a D report, C checks
+the batch owner, the accepted and live child for `target_key`, and the same
+window id and generation received from T for that child. A stale or foreign
+frame or report cannot populate either latch. The first valid report wins.
+C compares only the two full hashes for this binding. On equality, C sends
+`remote_pair_confirm` with `decision: "confirm"` for the exact live attempt
+under the batch's consent. It publishes the `matched` verdict on D's watch
+only. This verdict echoes D's latched digest, never T's. On inequality, C
+sends `remote_pair_cancel`, ends that child `mismatch`, and C and D alert the
+user that the connection to that T may have been intercepted. No digest is
+exposed for the mismatch; other children continue. If D does not report
+before the window deadline, C cancels the window and marks the child `expired`.
+
+In place of a person's code comparison, before sending `remote_pair_match`
+with `match: true` D MUST have all of: its accepted pending start naming T;
+the authenticated T key equal to the offered key; a window naming C and D's
+own class; the completed, consumed exchange; and C's `matched` verdict for
+the exact batch, target key, window id, generation and D transcript hash for
+that start. D durably records its own match before sending `match: true`.
+D pins only after that local match and a D↔T `granted` whose payload key equals
+both the authenticated T key and the offered key. An early right-key grant,
+a verdict alone or a watch summary never pins. Bind `machine_id` only from
+T's `granted`, with the pin, never from C or the offer. Keep receipts per
+target: parallel starts cannot delete each other's receipts. If D loses the
+grant result after recording its match, it remains unpinned and retains that
+target's receipt for Check status. It does not start again automatically.
+
+**Session loss and results.** Loss or rotation of C↔T ends that child, just as
+in the single-computer flow. Loss of D's channel to C ends all unconfirmed
+children; C cancels their open windows. An opened, unconfirmed child lost to
+cancellation or session loss is `expired` with `fed_pairing_expired`. Nothing
+resumes on a successor session or after restart. A grant is never rolled back
+by another child's failure, cancellation, or session loss. Both watches show
+only what C observed: `granted` means T sent C `done: granted`, not that D
+pinned; `result_unknown` means C confirmed but did not observe a terminal
+result from T. D reports a lost D↔T result locally even when C saw a grant.
+
+The D↔T and C↔T frames, their order, and T's checks do not change. A computer
+that implements single-computer §3.10 can be a T without an update. The
+single-computer flow keeps its codes and its existing start and receipt rules.
+
+**D's operations on C.** The following table gives case-(b) params. Case (a)
+adds exactly one `capability` member to each of these objects. No case-(b)
+request carries `capability`. Replies are the same in both cases.
+
+| Operation | Params | Successful reply |
+|---|---|---|
+| `callosum.remote_pairing_offer_watch` | `{}` | Stream of D watch objects below, ending with `ended` if still admitted. No idle or pre-consent object. |
+| `callosum.remote_pairing_offer_accept` | `{batch_id, targets: [<key>], excluded: [{target_key, reason}]}` | `{}` |
+| `callosum.remote_pairing_offer_report` | `{batch_id, target_key, window_id, generation, transcript_hash}` | `{}`; any verdict travels on the watch. |
+
+Case (a) uses the local management route. In (b), advertise these three
+Callosum-owned operations only to `phone` and `app` peers. `offer_watch` has
+`delivery: "watch"` and uses §8.9 `subscribe` and `notice`; D's session MUST
+negotiate `subscribe-v1`. `offer_accept` and `offer_report` are mutating
+management operations in the catalog and use §8.1 calls and the ordinary
+§8.8 exactly-once ledger. Only for these three operations, the hard class and
+owner rule is checked before, and instead of, profile exposure. A profile
+cannot grant or deny these operations. The other transport gates still apply,
+including the live-catalog mutability check, dispatch fence and ledger quotas.
+The local `batch_*` operations remain on the never-federate list.
+
+Accept MUST account for every offered key exactly once across `targets` and
+`excluded`, which are both required arrays. An empty `targets` is valid.
+`reason` is exactly `key_disagrees` or `already_paired`; that is also the
+excluded child's state in both watches. No child is opened on a malformed
+accept. Accept and report are idempotent; the first valid answer wins. A
+well-formed report for an owned batch with a nonmatching or non-live child is
+ignored with `{}` and cannot poison the latch. A watch exposes only its own
+batch and no pre-consent state or private refusal details.
+
+All three operations refuse with `fed_bad_request` for an
+invalid params object (including an accept that does not partition the frozen
+offer) or `fed_not_authorized` for an ineligible route or owner credential.
+Accept and report also refuse with `fed_pairing_not_found` for an unknown or
+inaccessible batch named by id. Do not reveal whether an inaccessible id
+exists. These are operation refusals, not new transport refusal codes. A
+case-(b) watch can wait for an offer without emitting a state.
+
+**State objects for both watches.** The common required members are
+`batch_id`, `state`, `device` and `targets`. `device` has exactly
+`{fingerprint, name, class}`; `class` is `phone` or `app`. `state` is
+`confirming`, `offered`, `pairing` or `ended`. `confirming` is local to C.
+`outcome` is required on `ended` only, and is exactly `completed`, `declined`
+or `cancelled`. D's watch never shows an outcome of `declined` because it
+cannot see a batch whose prompt was declined. A prompt decline leaves unopened
+children `skipped` with `fed_pairing_declined`; a cancellation before open
+leaves them `skipped` with `fed_pairing_expired`. `completed` does not mean
+every child granted.
+
+Each target has required `{fingerprint, name, target_key, state}`. Its state
+is exactly `waiting`, `skipped`, `opened`, `matched`, `granted`, `not_granted`,
+`expired`, `mismatch`, `key_disagrees`, `already_paired` or `result_unknown`.
+`code` is required on `skipped`, `not_granted` and `expired` only. It is one
+of the eight §3.10 refusal codes above or `fed_pairing_failed` when the
+ceremony failed without a more specific code; `expired` uses
+`fed_pairing_expired`. No refusal detail is carried with it.
+
+In the D view, `window_id` and `generation` appear together from `opened`
+onward and remain on a child that opened. They are absent on `waiting`,
+`skipped`, `key_disagrees` and `already_paired`, and on `expired` if the child
+never opened. `verdict` is exactly
+`{result: "matched", window_id, generation, transcript_hash}`; its window
+members MUST equal the enclosing target's. It is required for `matched`,
+`granted` and `result_unknown`, and retained on `not_granted` if equality
+was reached. It is absent otherwise. C's local view never includes
+`window_id`, `generation` or `verdict`.
+
+**Operation encoding.** Params and replies are closed strict JSON objects:
+no duplicate or unknown members, no `null` for omitted members, and no
+unknown state words or codes. A receiver rejects an unrecognized state rather
+than using it as a decision; a UI may show “couldn't finish.” `batch_id`,
+`request_id`, `window_id` and full fingerprints are 32 lowercase hex
+characters; keys, transcript hashes and `capability` are 64. `short_fp` is
+the first eight characters of the §4 fingerprint. Names are strings.
+`generation` is the canonical positive-u64 decimal string above. No target
+array contains more than 16 entries or repeats a key, and the two accept
+arrays share the same 16-entry limit. These operation objects are not §3.10
+control or ceremony frame headers.
+
 ## 4. Peer identity and fingerprints
 
 - Peer identity = the 32-byte X25519 static public key. Display names are cosmetic.
