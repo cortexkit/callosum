@@ -199,7 +199,7 @@ fn cmd_add_peer(args: &[OsString], output: &mut impl Write) -> Result<(), CliErr
             let short = short.get(..8).unwrap_or(&short);
             writeln!(
                 output,
-                "Nothing changed: {} ({short}) is already recorded as unpaired device.",
+                "Nothing changed: {} ({short}) is already recorded as an unpaired device.",
                 fed_core::pairing::display_safe(&name)
             )
             .map_err(device_store_error)?;
@@ -222,7 +222,7 @@ fn cmd_add_peer(args: &[OsString], output: &mut impl Write) -> Result<(), CliErr
     let short = short.get(..8).unwrap_or(&short);
     writeln!(
         output,
-        "{} ({short}) recorded as unpaired device.",
+        "{} ({short}) recorded as an unpaired device.",
         fed_core::pairing::display_safe(&name)
     )
     .map_err(device_store_error)?;
@@ -1955,7 +1955,7 @@ mod tests {
         let text = String::from_utf8(output).unwrap();
         assert!(
             text.contains(&format!(
-                "Office Mac ({short}) recorded as unpaired device."
+                "Office Mac ({short}) recorded as an unpaired device."
             )),
             "{text}"
         );
@@ -1964,7 +1964,7 @@ mod tests {
         let text = String::from_utf8(output).unwrap();
         assert!(
             text.contains(&format!(
-                "Nothing changed: Office Mac ({short}) is already recorded as unpaired device."
+                "Nothing changed: Office Mac ({short}) is already recorded as an unpaired device."
             )),
             "{text}"
         );

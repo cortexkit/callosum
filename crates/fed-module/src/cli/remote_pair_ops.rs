@@ -413,7 +413,7 @@ async fn execute(
                 } else {
                     writeln!(
                         output,
-                        "Nothing changed: {name} ({short}) may already confirm no new phones or desktops for this computer."
+                        "Nothing changed: {name} ({short}) already may not confirm new phones or desktops for this computer."
                     )
                     .map_err(output_error)?;
                 }

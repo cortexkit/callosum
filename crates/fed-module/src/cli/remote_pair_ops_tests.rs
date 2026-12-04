@@ -275,7 +275,7 @@ async fn allow_off_reports_changed_and_nothing_changed_lines() {
         ),
         (
             paired_inventory(),
-            "Nothing changed: Build box (11111111) may already confirm no new phones or desktops for this computer.",
+            "Nothing changed: Build box (11111111) already may not confirm new phones or desktops for this computer.",
             false,
         ),
     ] {
