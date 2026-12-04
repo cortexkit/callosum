@@ -146,6 +146,9 @@ fn main() -> ExitCode {
     // umbrella dispatch). `--subc` is exclusively the supervision flag — no CLI
     // subcommand accepts it and subc always passes it — so its presence is a
     // safe serve-vs-CLI discriminator.
+    if is_manifest_probe() {
+        return print_manifest_probe();
+    }
     if parse_subc_arg().is_none() {
         return cli::run_from_env();
     }
@@ -2866,6 +2869,40 @@ fn parse_local_effect_status_value(value: &Value) -> Result<EffectRef, String> {
     })
 }
 
+/// Whether this invocation is the offline manifest probe: exactly
+/// `ck-callosum --manifest` and nothing else. The daemon's lint runs each
+/// module program this way, with stdin closed, and reads the registration
+/// manifest from stdout. `--subc` still selects serve mode wherever it
+/// appears, so a probe never carries it and this check stays exact.
+fn is_manifest_probe() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    matches!((args.next(), args.next()), (Some(only), None) if only == "--manifest")
+}
+
+/// The exact bytes the `--manifest` probe prints: the registration manifest
+/// the way serve mode sends it in HELLO (compact `serde_json`), built without
+/// opening a store, reading config, or contacting a vault or daemon.
+fn manifest_probe_output() -> Result<String, String> {
+    serde_json::to_string(&local_manifest("callosum"))
+        .map_err(|error| format!("manifest serialization failed: {error}"))
+}
+
+/// Print the registration manifest on stdout and exit 0. Serialization cannot
+/// fail for a manifest the builder produced, but a failure still exits
+/// nonzero rather than printing nothing with success.
+fn print_manifest_probe() -> ExitCode {
+    match manifest_probe_output() {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("ck-callosum: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn parse_subc_arg() -> Option<PathBuf> {
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
@@ -4206,6 +4243,18 @@ mod tests {
             Some(expected_schema.as_str())
         );
         println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+    }
+
+    #[test]
+    fn manifest_probe_matches_the_registration_manifest() {
+        // The `--manifest` probe prints `local_manifest("callosum")` the way
+        // serve mode sends it in HELLO (compact `serde_json`, one line), so
+        // parsing the probe output must give back the registration manifest.
+        let json = manifest_probe_output().expect("the probe output must serialize");
+        assert_eq!(json.lines().count(), 1, "the probe prints one line");
+        let parsed: ModuleManifest =
+            serde_json::from_str(&json).expect("the probe output must parse as a manifest");
+        assert_eq!(parsed, local_manifest("callosum"));
     }
 
     use serde_json::json;

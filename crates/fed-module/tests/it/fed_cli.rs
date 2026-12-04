@@ -75,6 +75,7 @@ fn help_at_every_command_level_without_a_store() {
             "",
             &[
                 "--version",
+                "--manifest",
                 "add-peer",
                 "audit",
                 "devices",
@@ -511,6 +512,44 @@ fn version_prints_the_crate_version_and_build_commit_and_exits_zero() {
             );
         }
     }
+}
+
+/// `ck daemon lint` runs each module program as `<program> --manifest` with
+/// stdin closed and reads the registration manifest from stdout: offline, with
+/// no store, vault or daemon contact, and nothing written anywhere.
+#[test]
+fn manifest_probe_prints_the_registration_manifest_without_touching_home() {
+    let home = TempDir::new("cli-manifest-probe");
+    let data_home = home.path.join("data-home");
+    let output = Command::new(fed_cli())
+        .arg("--manifest")
+        .stdin(std::process::Stdio::null())
+        .env("XDG_DATA_HOME", &data_home)
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "--manifest must exit 0: {output:?}"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "--manifest must stay silent on stderr: {output:?}"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let manifest: subc_protocol::manifest::ModuleManifest =
+        serde_json::from_str(stdout.trim()).expect("--manifest must print a manifest");
+    assert_eq!(manifest.module_id, "callosum");
+    assert_eq!(manifest.module_version, env!("CARGO_PKG_VERSION"));
+    assert!(
+        !data_home.exists(),
+        "--manifest must not create anything under the data home"
+    );
+    assert_eq!(
+        std::fs::read_dir(&home.path).unwrap().count(),
+        0,
+        "--manifest must not write into the home directory"
+    );
 }
 
 #[test]

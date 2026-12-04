@@ -259,7 +259,7 @@ Run on the confirming computer. Use names or full fingerprints for the target co
   add           Start remote pairing from the confirming computer.
   devices       Show paired devices and remote pairing profiles.
   set-profile   Set or clear the profile for a device class."),
-        _ => ("", " <command>\n       ck callosum --version
+        _ => ("", " <command>\n       ck callosum --version\n       ck callosum --manifest
 
 Manage access between paired computers and phones.
 
@@ -281,7 +281,8 @@ Commands:
   vault-hold    Manage vault access for a remotely paired phone.
   withdraw      Withdraw this computer's pending enrollment.
 
-  --version, -V           Print the version and build commit."),
+  --version, -V           Print the version and build commit.
+  --manifest              Print the registration manifest as JSON and exit."),
     };
     Help { path, body }
 }
