@@ -6,11 +6,17 @@ use fed_core::{
 };
 use tokio::time::sleep_until;
 
-use super::{connect::LegResult, wire::Wire, *};
+use super::{batch::BatchChild, connect::LegResult, wire::Wire, *};
 
 struct Closed {
     reason: PairingFailure,
     discard_receipt: bool,
+}
+
+struct Completed {
+    wire: Wire,
+    claim: PairingClaim,
+    transcript: Hash,
 }
 
 impl From<PairingFailure> for Closed {
@@ -28,16 +34,17 @@ impl<S: RemotePairingStore> Context<S> {
         active: &Arc<Active>,
         target: PairingTarget,
         incoming: mpsc::Receiver<LegResult>,
-    ) -> PairingState {
+        batch: Option<&BatchChild>,
+    ) -> (PairingState, bool) {
         let mut matched = None;
         let result = tokio::select! {
             biased;
-            () = self.work.stopping() => return PairingState::Cancelled,
-            () = active.cancel.cancelled() => return PairingState::Cancelled,
+            () = self.work.stopping() => return (PairingState::Cancelled, false),
+            () = active.cancel.cancelled() => return (PairingState::Cancelled, false),
             () = sleep_until(active.deadline) => Err(PairingFailure::Expired.into()),
-            result = self.ceremony(active, &target, incoming, &mut matched) => result,
+            result = self.ceremony(active, &target, incoming, &mut matched, batch) => result,
         };
-        match result {
+        let state = match result {
             Ok((receipt, machine_id)) => {
                 match self.commit(receipt, machine_id, Some(&active.cancel)).await {
                     Ok(()) => PairingState::Granted,
@@ -55,13 +62,20 @@ impl<S: RemotePairingStore> Context<S> {
                         if let Err(reason) =
                             self.replace(PairingRecord::Matched(receipt), None).await
                         {
-                            return refused(reason);
+                            return (refused(reason), false);
                         }
                     }
                 }
-                refused(closed.reason)
+                let lost = !closed.discard_receipt
+                    && matched.is_some()
+                    && matches!(
+                        closed.reason,
+                        PairingFailure::Transport | PairingFailure::Expired
+                    );
+                return (refused(closed.reason), lost);
             }
-        }
+        };
+        (state, false)
     }
 
     /// Check cancellation when the durable operation begins. Once the backend
@@ -88,13 +102,13 @@ impl<S: RemotePairingStore> Context<S> {
         committed.then_some(()).ok_or(PairingFailure::NotAdmitted)
     }
 
-    async fn ceremony(
+    async fn exchange(
         self: &Arc<Self>,
         active: &Arc<Active>,
         target: &PairingTarget,
         incoming: mpsc::Receiver<LegResult>,
-        matched: &mut Option<PairingReceipt>,
-    ) -> Result<(PairingReceipt, Option<MachineId>), Closed> {
+        batch: Option<&BatchChild>,
+    ) -> Result<Completed, Closed> {
         let leg = self.choose(active, target, incoming).await?;
         let super::connect::Leg {
             mut wire,
@@ -105,6 +119,9 @@ impl<S: RemotePairingStore> Context<S> {
         let mode = wire.mode();
         if peer != active.start.target || mode.device_initiates() != wire.noise.is_initiator() {
             return Err(PairingFailure::Protocol.into());
+        }
+        if batch.is_some_and(|batch| binding.confirmer_key != *batch.confirmer().as_bytes()) {
+            return Err(PairingFailure::NotAdmitted.into());
         }
         let deadline = active.deadline;
         let claim = PairingClaim {
@@ -167,44 +184,92 @@ impl<S: RemotePairingStore> Context<S> {
             let proof = tokio::select! {
                 biased;
                 frame = wire.receive() => return Err(unexpected(frame)),
-                proof = phone_attestation(self.hooks.as_ref(), &claim.handshake_hash) => proof,
+                proof = async {
+                    match batch {
+                        Some(batch) => batch.attest(remote_pair::attestation_client_data_hash(&claim.handshake_hash)).await,
+                        None => phone_attestation(self.hooks.as_ref(), &claim.handshake_hash).await,
+                    }
+                } => proof,
             };
             if let Some(proof) = proof {
                 wire.send(Frame::Attestation(proof), deadline).await?;
             }
         }
-        let details = PairingDetails {
-            target_name: target.name.clone(),
-            target_fingerprint: peer.fingerprint(),
-            confirmer_name: claim.binding.confirmer_name.as_str().to_owned(),
-            class: claim.binding.class,
-            code: remote_pair::code(&transcript),
-        };
-        active
-            .states
-            .send_replace(PairingState::AwaitingConfirmation(details.clone()));
-        let decision = tokio::select! {
+        Ok(Completed {
+            wire,
+            claim,
+            transcript,
+        })
+    }
+
+    async fn ceremony(
+        self: &Arc<Self>,
+        active: &Arc<Active>,
+        target: &PairingTarget,
+        incoming: mpsc::Receiver<LegResult>,
+        matched: &mut Option<PairingReceipt>,
+        batch: Option<&BatchChild>,
+    ) -> Result<(PairingReceipt, Option<MachineId>), Closed> {
+        let Completed {
+            mut wire,
+            claim,
+            transcript,
+        } = tokio::select! {
             biased;
-            frame = wire.receive() => return Err(unexpected(frame)),
-            decision = self.hooks.confirm(details) => decision,
+            reason = async {
+                match batch {
+                    Some(batch) => batch.stop_before_report().await,
+                    None => std::future::pending().await,
+                }
+            } => return Err(reason.into()),
+            result = self.exchange(active, target, incoming, batch) => result?,
         };
-        if decision != Decision::Confirm {
-            wire.send(Frame::Match(false), deadline).await?;
-            return Err(PairingFailure::Declined.into());
+        let deadline = active.deadline;
+        let peer = wire.noise.peer_static();
+        let attempt = remote_pair::Attempt {
+            window: claim.binding.window,
+            transcript_hash: transcript,
+        };
+        if let Some(batch) = batch {
+            tokio::select! {
+                biased;
+                frame = wire.receive() => return Err(unexpected(frame)),
+                verdict = batch.approve(attempt) => verdict?,
+            }
+        } else {
+            let details = PairingDetails {
+                target_name: target.name.clone(),
+                target_fingerprint: peer.fingerprint(),
+                confirmer_name: claim.binding.confirmer_name.as_str().to_owned(),
+                class: claim.binding.class,
+                code: remote_pair::code(&transcript),
+            };
+            active
+                .states
+                .send_replace(PairingState::AwaitingConfirmation(details.clone()));
+            let decision = tokio::select! {
+                biased;
+                frame = wire.receive() => return Err(unexpected(frame)),
+                decision = self.hooks.confirm(details) => decision,
+            };
+            if decision != Decision::Confirm {
+                wire.send(Frame::Match(false), deadline).await?;
+                return Err(PairingFailure::Declined.into());
+            }
         }
 
         let receipt = PairingReceipt {
             start: active.start,
-            attempt: remote_pair::Attempt {
-                window: claim.binding.window,
-                transcript_hash: transcript,
-            },
+            attempt,
             matched_at: SystemTime::now(),
         };
         // An affirmative match may result in a grant even if the connection
         // fails. Save the matching receipt before that write can reach the target.
-        self.replace(consumed, Some(PairingRecord::Matched(receipt)))
-            .await?;
+        self.replace(
+            PairingRecord::Consumed(claim),
+            Some(PairingRecord::Matched(receipt)),
+        )
+        .await?;
         *matched = Some(receipt);
         tokio::select! {
             biased;
@@ -216,6 +281,9 @@ impl<S: RemotePairingStore> Context<S> {
         }
         wire.send(Frame::Match(true), deadline).await?;
         active.states.send_replace(PairingState::AwaitingGrant);
+        if let Some(batch) = batch {
+            batch.awaiting_grant();
+        }
         let response = wire.receive().await;
         match response {
             Ok(Some(Frame::Result(Outcome::Granted {

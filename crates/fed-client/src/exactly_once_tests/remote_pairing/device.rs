@@ -34,6 +34,9 @@ use super::{
     *,
 };
 
+#[path = "batch.rs"]
+mod batch_tests;
+
 const TARGET_MACHINE_ID: MachineId = [0xa5; 16];
 
 impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
@@ -49,17 +52,18 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             }
         }
         let mut state = self.state.lock().unwrap();
-        let target = match expected {
-            PairingRecord::Pending(start) => start.target,
-            PairingRecord::Claimed(claim) | PairingRecord::Consumed(claim) => claim.start.target,
-            PairingRecord::Matched(receipt) => receipt.start.target,
-        };
-        if state.pairing.as_ref() != Some(expected)
+        let target = expected.start().target;
+        if state.pairing.get(&target) != Some(expected)
             || (next.is_some() && state.tombstones.contains(&target))
         {
             return Ok(false);
         }
-        state.pairing = next;
+        if let Some(next) = next {
+            assert_eq!(next.start().target, target);
+            state.pairing.insert(target, next);
+        } else {
+            state.pairing.remove(&target);
+        }
         Ok(true)
     }
 
@@ -73,7 +77,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             self.runtime.block_on(pause.resume).unwrap();
         }
         let mut state = self.state.lock().unwrap();
-        if state.pairing != Some(PairingRecord::Matched(*receipt))
+        if state.pairing.get(&receipt.start.target) != Some(&PairingRecord::Matched(*receipt))
             || !receipt.is_unexpired()
             || state.tombstones.contains(&receipt.start.target)
         {
@@ -86,7 +90,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
         } else {
             state.machine_ids.remove(&target);
         }
-        state.pairing = None;
+        state.pairing.remove(&target);
         Ok(true)
     }
 }
@@ -95,13 +99,36 @@ macro_rules! pairing_store_methods {
     () => {
         fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError> {
             self.runtime.block_on(std::future::ready(()));
-            self.state.lock().unwrap().pairing = Some(PairingRecord::Pending(start));
+            self.state
+                .lock()
+                .unwrap()
+                .pairing
+                .insert(start.target, PairingRecord::Pending(start));
             Ok(())
         }
 
-        fn pairing_record(&self) -> Result<Option<PairingRecord>, StoreError> {
+        fn begin_batch_pairing(&self, start: PairingStart) -> Result<bool, StoreError> {
+            let mut state = self.state.lock().unwrap();
+            if state.tombstones.contains(&start.target) || state.tombstone_lookup_failed {
+                return Err(StoreError::Backend("target is not admitted".into()));
+            }
+            if state.pins.contains(&start.target)
+                || matches!(
+                    state.pairing.get(&start.target),
+                    Some(PairingRecord::Matched(_))
+                )
+            {
+                return Ok(false);
+            }
+            state
+                .pairing
+                .insert(start.target, PairingRecord::Pending(start));
+            Ok(true)
+        }
+
+        fn pairing_record(&self, target: PublicKey) -> Result<Option<PairingRecord>, StoreError> {
             self.runtime.block_on(std::future::ready(()));
-            Ok(self.state.lock().unwrap().pairing.clone())
+            Ok(self.state.lock().unwrap().pairing.get(&target).cloned())
         }
 
         fn replace_pairing(
@@ -213,7 +240,13 @@ impl Fixture {
     }
 
     fn record(&self) -> Option<PairingRecord> {
-        self.store.state.lock().unwrap().pairing.clone()
+        self.store
+            .state
+            .lock()
+            .unwrap()
+            .pairing
+            .get(&self.peer.public())
+            .cloned()
     }
 
     async fn answer(&mut self, expected: remote_pair::Code, answer: Decision) {
@@ -711,7 +744,7 @@ async fn d_role_replacement_never_redeems_a_grant_for_persisted_pending_start() 
         .route_relay(ticket(&listener, fixture.peer.public()))
         .unwrap();
     assert!(!guarded(route).await.unwrap().unwrap());
-    assert!(next.receipt().await.unwrap().is_none());
+    assert!(next.receipt(fixture.peer.public()).await.unwrap().is_none());
     assert_eq!(
         next.status(&fixture.target(Some(&listener)), old.attempt_ref())
             .await,
@@ -747,7 +780,11 @@ async fn d_role_busy_decline_and_cancel_do_not_publish_a_pin() {
             assert_eq!(terminal(&handle).await, denied(PairingFailure::Declined));
         }
         assert!(!fixture.pinned());
-        assert!(client.receipt().await.unwrap().is_none());
+        assert!(client
+            .receipt(fixture.peer.public())
+            .await
+            .unwrap()
+            .is_none());
     }
 }
 
@@ -772,7 +809,11 @@ async fn lose_final_frame(
     assert_eq!(peer.read().await, Frame::Match(true));
     drop(peer);
     assert_eq!(terminal(&handle).await, denied(PairingFailure::Transport));
-    let receipt = client.receipt().await.unwrap().unwrap();
+    let receipt = client
+        .receipt(fixture.peer.public())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(receipt.start, handle.attempt_ref());
     assert_eq!(receipt.attempt, attempt);
     assert!(!fixture.pinned());
@@ -798,7 +839,11 @@ async fn d_role_status_after_lost_result_recovers_receipt_across_handover() {
         fixture.engine.peer_machine_id(target.key).await.unwrap(),
         Some(TARGET_MACHINE_ID)
     );
-    assert!(client.receipt().await.unwrap().is_none());
+    assert!(client
+        .receipt(fixture.peer.public())
+        .await
+        .unwrap()
+        .is_none());
 }
 
 async fn answer_status_grant(listener: &TcpListener, fixture: &Fixture, receipt: PairingReceipt) {
@@ -820,7 +865,12 @@ async fn d_role_legacy_grant_commit_still_pins_without_a_machine_id() {
     fixture.engine.shutdown().await;
 
     let legacy = MemoryStore::<false>::make();
-    legacy.state.lock().unwrap().pairing = Some(PairingRecord::Matched(receipt));
+    legacy
+        .state
+        .lock()
+        .unwrap()
+        .pairing
+        .insert(receipt.start.target, PairingRecord::Matched(receipt));
     let engine = Arc::new(ClientCoordinator::new(Arc::clone(&legacy)));
     let client = RemotePairing::new(
         Arc::clone(&engine),
@@ -839,7 +889,11 @@ async fn d_role_legacy_grant_commit_still_pins_without_a_machine_id() {
     assert_eq!(answer, PairingStatus::Granted);
     assert!(legacy.is_pinned(target.key).unwrap());
     assert_eq!(engine.peer_machine_id(target.key).await.unwrap(), None);
-    assert!(client.receipt().await.unwrap().is_none());
+    assert!(client
+        .receipt(fixture.peer.public())
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -917,11 +971,14 @@ async fn d_role_status_admission_refuses_tombstone_lookup_failure_expiry_and_no_
                 }
                 _ => {}
             }
-            store.pairing = Some(if case == "unmatched" {
-                PairingRecord::Pending(receipt.start)
-            } else {
-                PairingRecord::Matched(receipt)
-            });
+            store.pairing.insert(
+                receipt.start.target,
+                if case == "unmatched" {
+                    PairingRecord::Pending(receipt.start)
+                } else {
+                    PairingRecord::Matched(receipt)
+                },
+            );
         }
         let listener = listen().await;
         let mut target = fixture.target(Some(&listener));
@@ -949,7 +1006,13 @@ async fn d_role_status_rejects_wrong_key_and_extra_frame_but_clears_non_grant() 
         let fixture = Fixture::new();
         let client = fixture.client(None);
         let receipt = saved_receipt(&fixture);
-        fixture.store.state.lock().unwrap().pairing = Some(PairingRecord::Matched(receipt));
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .pairing
+            .insert(receipt.start.target, PairingRecord::Matched(receipt));
         let listener = listen().await;
         let target = fixture.target(Some(&listener));
         let server = async {
@@ -990,7 +1053,11 @@ async fn d_role_status_rejects_wrong_key_and_extra_frame_but_clears_non_grant() 
         };
         assert_eq!(result, expected, "{case}");
         assert_eq!(
-            client.receipt().await.unwrap().is_none(),
+            client
+                .receipt(fixture.peer.public())
+                .await
+                .unwrap()
+                .is_none(),
             case == "not_granted",
             "{case}"
         );
@@ -1046,7 +1113,11 @@ async fn d_role_does_not_commit_before_binding_or_accept_early_or_wrong_key_gran
                 PairingFailure::PeerRefused
             };
             assert_eq!(terminal(&handle).await, denied(expected));
-            assert!(client.receipt().await.unwrap().is_none());
+            assert!(client
+                .receipt(fixture.peer.public())
+                .await
+                .unwrap()
+                .is_none());
         } else {
             fixture
                 .answer(
@@ -1083,7 +1154,11 @@ async fn d_role_does_not_commit_before_binding_or_accept_early_or_wrong_key_gran
             peer.send(frame).await;
             assert_eq!(terminal(&handle).await, denied(reason));
             assert_eq!(
-                client.receipt().await.unwrap().is_none(),
+                client
+                    .receipt(fixture.peer.public())
+                    .await
+                    .unwrap()
+                    .is_none(),
                 matches!(case, "bye" | "non_grant")
             );
         }
@@ -1233,7 +1308,13 @@ async fn d_role_lower_key_relay_uses_mode_01_for_ceremony_and_status() {
         let control_client = cloud.client(&mirror, &stop);
         let receipt = saved_receipt(&fixture);
         if status {
-            fixture.store.state.lock().unwrap().pairing = Some(PairingRecord::Matched(receipt));
+            fixture
+                .store
+                .state
+                .lock()
+                .unwrap()
+                .pairing
+                .insert(receipt.start.target, PairingRecord::Matched(receipt));
         }
         let (ack, ready) = oneshot::channel();
         let server = async {

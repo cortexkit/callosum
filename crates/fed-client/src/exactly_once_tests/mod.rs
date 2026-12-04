@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -66,7 +66,7 @@ struct State {
     registry_commits: usize,
     tombstones: HashSet<PublicKey>,
     tombstone_lookup_failed: bool,
-    pairing: Option<cortexkit_fed_client::remote_pairing::PairingRecord>,
+    pairing: HashMap<PublicKey, cortexkit_fed_client::remote_pairing::PairingRecord>,
 }
 
 struct CommitPause {

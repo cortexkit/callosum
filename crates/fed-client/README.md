@@ -23,4 +23,37 @@ This makes cloud and relay connections prefer the X25519MLKEM768 hybrid key
 exchange while still offering X25519 for older servers. The library does not
 install or replace the application's process default.
 
+## Remote pairing in 0.7.0
+
+Single-computer pairing still uses `RemotePairing::start` and `PairingHooks`.
+Store backends must migrate the old singleton pairing record to a row keyed by
+`PairingRecord::start().target`. Preserve any existing matched receipt under
+that key; a saved pending or consumed start still cannot resume after restart.
+Implement `RemotePairingStore::pairing_record(target)` and key the begin,
+compare-and-replace, and grant transactions by the record's target. A single
+`begin_pairing` replaces only that target's record. Implement
+`begin_batch_pairing` as an atomic pin, receipt, and revocation check plus
+pending-start insertion; an existing pin or receipt returns `false` without
+changing it. The grant transaction still publishes the pin (and, when the
+backend supports it, the machine ID) and removes only its own receipt. Callers
+now pass the target key to `RemotePairing::receipt(target)`; `status` still
+takes the exact saved start reference. Exhaustive matches on `PairingStartError`
+must handle `NotAdmitted` for an ineligible batch route.
+
+Batch pairing also needs a `RegistryStore` on the same backend and the
+account binding for the signed registry mirror. For a pinned computer, call
+`RemotePairing::run_batch` with the live `OriginSession` from the leaf client
+and the local device class. Don't restart the batch on a replacement session.
+For a desktop app's stamped local route, implement `BatchChannel`, validate
+that the `LocalAppOpenReply` echoes the fresh request ID for the user's press,
+and pass that reply to `run_local_batch`. Forward the capability supplied in
+each operation's parameters over the same local route.
+
+Implement `BatchHooks` to present names from the device's registry and local short fingerprints, mark
+automatic exclusions as unavailable for selection, and return a `BatchDecision`
+for the user's selection. Surface security alerts for key disagreements and
+transcript mismatches. Observe `BatchHandle::states()` for local outcomes:
+only local `Granted` means a pin landed; `ResultNotReceived` keeps that
+target's receipt for Check status even if the confirmer saw a grant.
+
 License: MIT.

@@ -425,9 +425,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
             {
                 return Ok(None);
             }
-            let Ok(permit) = self.pairing.side_b_hold.try_acquire() else {
+            let Some(permit) = self.pairing.try_side_b_hold(peer, attempt) else {
                 return Ok(None);
             };
+            if pairing.current_attempt(peer) != Some(attempt) {
+                return Ok(None);
+            }
             hold = Some(permit);
             let noise = handshake
                 .finish()

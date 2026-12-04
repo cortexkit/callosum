@@ -133,7 +133,7 @@ async fn pair_app(
         .await
         .unwrap();
     assert_eq!(
-        store.pairing_record().unwrap(),
+        store.pairing_record(config.peer).unwrap(),
         Some(PairingRecord::Pending(attempt.attempt_ref()))
     );
     assert!(!store.is_pinned(config.peer).unwrap());

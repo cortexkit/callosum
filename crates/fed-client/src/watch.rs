@@ -134,6 +134,10 @@ impl WatchSession {
         self.retiring.cancel();
     }
 
+    pub(crate) async fn retiring(&self) {
+        self.retiring.cancelled().await;
+    }
+
     /// The negotiated cap, distinguishing lack of feature support from a
     /// peer that negotiated the feature without announcing a limit.
     pub fn serving_limit(&self) -> Result<u64, WatchError> {
