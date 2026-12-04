@@ -4,6 +4,7 @@ use std::sync::Arc;
 use cortexkit_fed_client::enrollment::{
     EnrollmentClient, EnrollmentError, EnrollmentOutcome, StartEnrollment,
 };
+use fed_core::rdv::FED_SERVE_CAPABILITY;
 
 use super::*;
 use crate::secret_source::{PushSealVault, SecretSource};
@@ -64,7 +65,7 @@ pub(crate) async fn start_or_poll(
                     account_token: auth.bearer_token,
                     device_name,
                     platform: params.platform.unwrap_or_else(default_enroll_platform),
-                    capabilities: vec!["fed-serve".to_owned()],
+                    capabilities: vec![FED_SERVE_CAPABILITY.to_owned()],
                     signin_context: params.signin_context,
                     dev_operator_secret: params.dev_operator_secret,
                 })

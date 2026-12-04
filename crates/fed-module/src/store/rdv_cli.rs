@@ -204,8 +204,7 @@ pub fn rdv_cli_registry_pairing_devices(
         .collect()
 }
 
-/// Registry platforms that name a computer running callosum. Only these rows
-/// are offered for computer pairing; phones pair through the QR flow.
+/// Registry platforms eligible for computer pairing; phones pair through the QR flow.
 pub const COMPUTER_PLATFORMS: [&str; 3] = ["macos", "windows", "linux"];
 
 /// Where one registry computer stands on this computer's roster.
@@ -247,11 +246,10 @@ pub struct PairingCandidates {
     pub devices: Vec<PairingCandidate>,
 }
 
-/// The account registry's computers, other than `own`, each classified
-/// against the roster, all read in one snapshot. The rows are the same
-/// registry names the `ck callosum pair` picker lists. Without a signed
-/// account device list nothing is offered, because the registry rows can't
-/// yet be tied to this account.
+/// The account registry's serving or already-paired computers, other than
+/// `own`, each classified against the roster in one snapshot. Without a signed
+/// account device list nothing is offered, because the registry rows can't yet
+/// be tied to this account.
 pub fn rdv_cli_pairing_candidates(
     path: &Path,
     own: PublicKey,
@@ -274,7 +272,7 @@ pub fn rdv_cli_pairing_candidates(
         }
         let rows = snapshot
             .prepare(
-                "SELECT peer_pubkey_hex, registry_name, platform FROM rdv_registry_platform
+                "SELECT peer_pubkey_hex, registry_name, platform, capabilities FROM rdv_registry_platform
                  WHERE registry_name IS NOT NULL AND platform IN (?1, ?2, ?3)
                  ORDER BY registry_name, peer_pubkey_hex",
             )?
@@ -283,11 +281,12 @@ pub fn rdv_cli_pairing_candidates(
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
+                    super::rendezvous::registry_row_serves(row, 3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut devices = Vec::with_capacity(rows.len());
-        for (hex, name, platform) in rows {
+        for (hex, name, platform, serves) in rows {
             let public_key = PublicKey::from_hex(&hex).map_err(|error| {
                 rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(format!(
                     "invalid registry key {hex}: {error}"
@@ -297,6 +296,9 @@ pub fn rdv_cli_pairing_candidates(
                 continue;
             }
             let entry = super::roster::roster_entry_conn(&snapshot, &hex)?;
+            if !serves && !entry.as_ref().is_some_and(RosterEntry::effective_verified) {
+                continue;
+            }
             let state = if rdv_is_tombstoned_conn(&snapshot, &hex)?
                 || entry
                     .as_ref()

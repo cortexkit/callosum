@@ -1803,6 +1803,116 @@ fn registry_row(peer: PublicKey, candidates: Vec<Candidate>) -> RegistryRow {
     }
 }
 
+async fn sync_pairing_capability_registry(
+    f: &crate::runtime::qr_pairing_tests::Fixture,
+    devices: Vec<RegistryRow>,
+) {
+    let inventory = crate::devices_read::fixture::InventoryFixture::with_store(
+        "pairing-capability-registry",
+        f.phone,
+        Arc::clone(&f.store),
+        Arc::clone(&f.local),
+    );
+    let mut state = SessionState::new();
+    state.qr_binding = f.store.qr_account_binding().unwrap();
+    handle_signed_payload(
+        &mut RecordingSink::default(),
+        &inventory.shared,
+        &inventory.runtime,
+        &mut state,
+        SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(2),
+            devices,
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+fn mac_pairing_registry_row(peer: PublicKey, name: &str, serves: bool) -> RegistryRow {
+    let mut row = registry_row(peer, Vec::new());
+    row.name = name.into();
+    row.platform = "macos".into();
+    if serves {
+        row.capabilities.push(FED_SERVE_CAPABILITY.into());
+    }
+    row
+}
+
+#[tokio::test]
+async fn pairing_capability_registry_lists_serving_or_paired_computers() {
+    use crate::store::PairingCandidateState::{Available, Paired};
+
+    let f = crate::runtime::qr_pairing_tests::Fixture::new();
+    let app = PublicKey::from_hex(&"21".repeat(32)).unwrap();
+    let computer = PublicKey::from_hex(&"24".repeat(32)).unwrap();
+    let verified = PublicKey::from_hex(&"25".repeat(32)).unwrap();
+    let member = PublicKey::from_hex(&"26".repeat(32)).unwrap();
+    f.store
+        .roster_commit(
+            verified,
+            RosterEntry::local(crate::roster::LocalTrust::Verified, 0),
+        )
+        .unwrap();
+    f.store.roster_commit(member, org_member(1, false)).unwrap();
+    sync_pairing_capability_registry(
+        &f,
+        vec![
+            mac_pairing_registry_row(app, "Alfonso", false),
+            mac_pairing_registry_row(member, "Office Mac", false),
+            mac_pairing_registry_row(verified, "Home Mac", false),
+            mac_pairing_registry_row(computer, "Build Mac", true),
+        ],
+    )
+    .await;
+
+    let candidates = crate::store::rdv_cli_pairing_candidates(&f.path, f.local.public()).unwrap();
+    assert!(candidates.registry_synced);
+    assert_eq!(
+        candidates
+            .devices
+            .iter()
+            .map(|device| (device.public_key, device.name.as_str(), device.state))
+            .collect::<Vec<_>>(),
+        [
+            (computer, "Build Mac", Available),
+            (verified, "Home Mac", Paired),
+            (member, "Office Mac", Paired),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn pairing_capability_registry_refuses_window_for_non_serving_computer() {
+    let f = crate::runtime::qr_pairing_tests::Fixture::new();
+    let app = PublicKey::from_hex(&"21".repeat(32)).unwrap();
+    let computer = PublicKey::from_hex(&"24".repeat(32)).unwrap();
+    sync_pairing_capability_registry(
+        &f,
+        vec![
+            mac_pairing_registry_row(app, "Alfonso", false),
+            mac_pairing_registry_row(computer, "Build Mac", true),
+        ],
+    )
+    .await;
+
+    let own = f.local.public();
+    let now = unix_now_ms();
+    assert_eq!(
+        f.store.cpair_open(own, app, now).unwrap(),
+        Err(crate::store::CpairOpenRefusal::NotAvailable),
+    );
+    assert!(f.store.cpair_active(now).unwrap().is_none());
+    assert_eq!(
+        f.store
+            .cpair_open(own, computer, now)
+            .unwrap()
+            .unwrap()
+            .target,
+        computer,
+    );
+}
+
 #[tokio::test]
 async fn own_registry_name_follows_snapshot_delta_and_withdrawal_without_becoming_pairable() {
     let f = crate::runtime::qr_pairing_tests::Fixture::new();

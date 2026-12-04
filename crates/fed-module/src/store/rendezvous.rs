@@ -1,4 +1,23 @@
 use super::*;
+use fed_core::rdv::FED_SERVE_CAPABILITY;
+
+pub(super) fn registry_row_serves(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<bool> {
+    let Some(capabilities) = row.get::<_, Option<String>>(column)? else {
+        // Keep migrated computers eligible until registry sync fills in the column.
+        return Ok(true);
+    };
+    let capabilities: Vec<String> = serde_json::from_str(&capabilities).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })?;
+    Ok(capabilities.iter().any(|cap| cap == FED_SERVE_CAPABILITY))
+}
 
 fn write_remote_pair_coordinates(
     tx: &rusqlite::Transaction<'_>,

@@ -270,26 +270,32 @@ fn sweep(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
 }
 
 /// Whether `target` is a computer this one may open a window for: a
-/// registry computer, a live device of the signed account list, and without
-/// trust on the roster yet (no row, or a pending one). This is the same
+/// serving registry computer, a live device of the signed account list, and
+/// without trust on the roster yet (no row, or a pending one). This is the same
 /// classification as `available` in `callosum.pairing_candidates_read`.
 fn available_target(
     tx: &rusqlite::Transaction<'_>,
     target: PublicKey,
 ) -> rusqlite::Result<Option<Option<String>>> {
     let hex = target.to_hex();
-    let platform: Option<(String, String)> = tx
+    let registry: Option<(String, String, bool)> = tx
         .query_row(
-            "SELECT registry_name, platform FROM rdv_registry_platform
+            "SELECT registry_name, platform, capabilities FROM rdv_registry_platform
              WHERE peer_pubkey_hex = ?1 AND registry_name IS NOT NULL",
             [&hex],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    super::rendezvous::registry_row_serves(row, 2)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((name, platform)) = platform else {
+    let Some((name, platform, serves)) = registry else {
         return Ok(None);
     };
-    if !COMPUTER_PLATFORMS.contains(&platform.as_str()) {
+    if !COMPUTER_PLATFORMS.contains(&platform.as_str()) || !serves {
         return Ok(None);
     }
     if !target_is_live(tx, target)? {

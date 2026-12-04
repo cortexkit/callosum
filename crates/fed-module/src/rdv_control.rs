@@ -19,7 +19,7 @@ use fed_core::{
     rdv::{
         is_global_unicast, parse_epoch_push_jws, AccountSigningKeyPin, Candidate, DecimalString,
         DeviceJoinedReceipt, LanCandidate, LocalTombstoneRecord, PrivateSubnet, PublicCandidate,
-        RegistryChange, RegistryRow, SignedPayload,
+        RegistryChange, RegistryRow, SignedPayload, FED_SERVE_CAPABILITY,
     },
 };
 use futures_util::FutureExt;
@@ -51,7 +51,6 @@ mod test_adapters;
 mod device_notices;
 
 const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
-const FED_SERVE_CAPABILITY: &str = "fed-serve";
 const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";
 
 /// The advertiser and dialers share one observed interface view. An empty

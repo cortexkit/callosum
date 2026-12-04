@@ -46,22 +46,17 @@ fn registered_device(
                     row.get::<_, String>(0)?,
                     row.get(1)?,
                     row.get(2)?,
-                    row.get::<_, String>(3)?,
+                    super::rendezvous::registry_row_serves(row, 3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((platform, enrollment_id, supersession, capabilities)) = record else {
+    let Some((platform, enrollment_id, supersession, serves)) = record else {
         return Ok(None);
     };
-    let capabilities: Vec<String> = serde_json::from_str(&capabilities).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(error))
-    })?;
     let class = match platform.as_str() {
         "ios" | "android" => Some(Class::Phone),
-        "macos" | "windows" | "linux" if !capabilities.iter().any(|cap| cap == "fed-serve") => {
-            Some(Class::App)
-        }
+        "macos" | "windows" | "linux" if !serves => Some(Class::App),
         _ => None,
     };
     Ok(Some(RemotePairDevice {

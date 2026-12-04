@@ -16,6 +16,9 @@ pub use json::{canonical_bytes, canonical_string, parse as parse_json, JsonError
 pub use message::*;
 pub use policy::*;
 
+/// Registry capability announced by devices that serve federation traffic.
+pub const FED_SERVE_CAPABILITY: &str = "fed-serve";
+
 /// The assertion freshness window used by fed for new org-grant sessions.
 /// These values are shared with the org-grant contract and are deliberately
 /// named in fed-core so every boundary uses the same clock formula.
