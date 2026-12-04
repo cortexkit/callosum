@@ -580,7 +580,12 @@ for the person's acceptance. In both cases D MUST use only the intersection of
 C's offered keys and D's own signed registry mirror's live account computer
 keys. Display names come from D's own signed row, not C's display strings, and
 D computes the short fingerprint from the key. If there is no matching row,
-D identifies the failed key by its fingerprint, not C's name for it. An offered
+D identifies the failed key by the short fingerprint it computed. D MAY also
+show C's `name` for that key, but only worded as C's claim, for example:
+'"mac-studio" offered "studio-pc" (key a1b2c3d4), but your account's list
+doesn't show that key, so it was left out.' D MUST NOT show that name without
+the fingerprint, and MUST leave out a name that fails the display-safe check or
+contains U+0022. An offered
 key not in the intersection ends `key_disagrees`; both D and C raise a
 security alert. This requires both C's introduction and the registry's key
 even though D trusts C as an introducer.
