@@ -163,6 +163,11 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
     let d = DeviceKeypair::generate().unwrap();
     let (target, target_store, address) =
         daemon(&binary, &t, c.public(), None, "approve\napprove\n").await;
+    let machine_id_text = std::fs::read_to_string(target.rig.join("data/cortexkit/machine-id"))
+        .expect("read the target daemon's machine ID");
+    let mut target_machine_id = fed_core::cpair::MachineId::default();
+    hex::decode_to_slice(machine_id_text.trim(), &mut target_machine_id)
+        .expect("the target daemon's machine ID is hex");
     let (confirmer, confirmer_store, _) = daemon(
         &binary,
         &c,
@@ -239,7 +244,7 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
                     assert!(matches!(response, Err(CallError::Module(error)) if error.code == "fed_operator_confirmation_refused"));
                 } else { assert_eq!(response.unwrap(), json!({})); }
             }
-            let expected = if case == "grant" { Outcome::Granted { target_key: *t.public().as_bytes(), machine_id: None } } else { Outcome::NotGranted };
+            let expected = if case == "grant" { Outcome::Granted { target_key: *t.public().as_bytes(), machine_id: Some(target_machine_id) } } else { Outcome::NotGranted };
             assert_eq!(receive(&mut noise, &mut stream).await, Frame::Result(expected));
             if case == "grant" {
                 let params = crate::common::conformance::serving::hello_params(
@@ -337,12 +342,14 @@ async fn remote_pairing_batch_two_daemons_grant_only_after_d_reports() {
     d.save(&phone_key).unwrap();
     let params = crate::common::conformance::serving::hello_params(
         "a2a2a2a2-a2a2-42a2-82a2-a2a2a2a2a2a2",
-        &["mgmt-v1", "subscribe-v1"],
+        &["mgmt-v1", "subscribe-v1", "effects-v1", "effects-v2"],
         "e2e2e2e2-e2e2-42e2-82e2-e2e2e2e2e2e2",
     );
     let mut device =
         ConformancePeer::dial(&confirmer_addr, &phone_key, &c.public().to_hex(), params).await;
-    assert!(device.hello().await.peer_supports_subscriptions());
+    let negotiated = device.hello().await;
+    assert!(negotiated.peer_supports_subscriptions());
+    assert!(negotiated.peer_supports_effects_v2());
     device.keepalives_during_hold(true);
     let subscribe = subscription_header(&FedHeader::Subscribe {
         id: 1,
