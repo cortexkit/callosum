@@ -14,7 +14,7 @@ exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
 async-trait = "0.1"
 base64 = { workspace = true }
 blake3 = { workspace = true }
-fed-core = { package = "cortexkit-fed-core", path = "../fed-core", version = "0.5.0" }
+fed-core = { package = "cortexkit-fed-core", path = "../fed-core", version = "0.6.0" }
 futures-util = { workspace = true }
 hex = { workspace = true }
 rand = { workspace = true }
