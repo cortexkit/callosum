@@ -167,17 +167,15 @@ impl Fixture {
     fn loaded_registry(&self) -> crate::runtime::SharingRegistry {
         use crate::sharing::{tests::entry, Declarations};
         let sharing = crate::runtime::SharingRegistry::default();
-        sharing
-            .catalog(
-                &self.store,
-                &Declarations::from_catalog(&[entry(
-                    "claustrum",
-                    &[],
-                    Some(json!({"shares": []})),
-                    true,
-                )]),
-            )
-            .unwrap();
+        sharing.catalog(
+            &self.store,
+            &Declarations::from_catalog(&[entry(
+                "claustrum",
+                &[],
+                Some(json!({"shares": []})),
+                true,
+            )]),
+        );
         sharing
     }
 }
@@ -424,7 +422,7 @@ fn vault_registry(fixture: &Fixture) -> crate::runtime::SharingRegistry {
         entry("other", &["files_read"], Some(json!({"shares":[
             {"id":"files", "label":"Files", "operations":["files_read"], "peer_classes":["computer"]}
         ]})), true),
-    ])).unwrap();
+    ]));
     sharing
 }
 
@@ -1634,12 +1632,10 @@ async fn switches_are_unknown_until_the_installed_catalog_lists_the_caller() {
 
     assert_not_ready(read().await);
 
-    sharing
-        .catalog(
-            &fixture.store,
-            &Declarations::from_catalog(&[entry("other", &["files_read"], None, true)]),
-        )
-        .unwrap();
+    sharing.catalog(
+        &fixture.store,
+        &Declarations::from_catalog(&[entry("other", &["files_read"], None, true)]),
+    );
     assert_not_ready(read().await);
 
     sharing
@@ -1650,8 +1646,7 @@ async fn switches_are_unknown_until_the_installed_catalog_lists_the_caller() {
                 {"id":"vault", "label":"Vault", "operations":["federation.remote_token"], "peer_classes":["computer"]}
             ]})),
             true,
-        )]))
-        .unwrap();
+        )]));
     assert_eq!(
         response(read().await)["devices"][0]["shares"],
         json!([{"share": "vault", "enabled": true}])

@@ -11,6 +11,15 @@ use subc_protocol::{
     Principal,
 };
 
+pub(crate) const VAULT_OPERATIONS: &[&str] = &[
+    "federation.remote_token",
+    "federation.report_auth_failure",
+    "federation.transfer_deliver",
+    "federation.secret_use",
+    "federation.secret_request_flow_approval",
+    "federation.secret_revoke_flow_grants",
+];
+
 pub(crate) fn entry(
     module: &str,
     operations: &[&str],
@@ -76,6 +85,7 @@ fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
         let share = Share {
             id: id.into(),
             label: "Share".into(),
+            description: None,
             operations: BTreeSet::new(),
             peer_classes: BTreeSet::from(["computer".into(), "phone".into(), "sim".into()]),
         };
@@ -107,7 +117,12 @@ pub(crate) fn setup(peer: PublicKey) -> InventoryFixture {
     fixture.runtime.publish_roster_entry_startup(peer, roster);
     install(
         &fixture,
-        &[entry("claustrum", VAULT_OPERATIONS, None, true)],
+        &[entry(
+            "claustrum",
+            VAULT_OPERATIONS,
+            Some(declaration(VAULT_OPERATIONS)),
+            true,
+        )],
     );
     fixture
 }
@@ -115,8 +130,7 @@ pub(crate) fn setup(peer: PublicKey) -> InventoryFixture {
 pub(crate) fn install(f: &InventoryFixture, entries: &[CatalogEntry]) {
     f.shared
         .sharing
-        .catalog(&f.shared.store, &Declarations::from_catalog(entries))
-        .unwrap();
+        .catalog(&f.shared.store, &Declarations::from_catalog(entries));
 }
 
 pub(crate) fn request(peer: PublicKey, enabled: bool) -> Value {
@@ -506,8 +520,20 @@ async fn vault_default_follows_added_operations_but_other_shares_hold_for_review
 }
 
 #[test]
-fn sharing_builtin_retires_durably_even_for_malformed_declarations() {
+fn sharing_vault_requires_a_live_declaration() {
     let peer = PublicKey::from_hex(&"46".repeat(32)).unwrap();
+    let undeclared = entry("claustrum", VAULT_OPERATIONS, None, true);
+    let fresh_store = crate::runtime::qr_pairing_tests::Fixture::new();
+    let fresh = crate::runtime::SharingRegistry::default();
+    fresh.catalog(
+        &fresh_store.store,
+        &Declarations::from_catalog(std::slice::from_ref(&undeclared)),
+    );
+    assert!(fresh
+        .module_switches(&BTreeMap::new(), Some(DeviceClass::Computer), "claustrum")
+        .unwrap()
+        .is_empty());
+
     let f = setup(peer);
     assert_eq!(share(&f)["share"], "vault");
     install(
@@ -519,31 +545,15 @@ fn sharing_builtin_retires_durably_even_for_malformed_declarations() {
             true,
         )],
     );
-    assert!(f.shared.store.sharing_builtin_retired().unwrap());
-    install(&f, &[entry("claustrum", VAULT_OPERATIONS, None, true)]);
     assert_eq!(
         f.runtime.devices_read().unwrap()["devices"][0]["shares"],
         json!([])
     );
-    let reopened = crate::runtime::SharingRegistry::default();
-    reopened
-        .catalog(
-            &f.shared.store,
-            &Declarations::from_catalog(&[entry("claustrum", VAULT_OPERATIONS, None, true)]),
-        )
-        .unwrap();
-    let root = offline(f);
-    let artifact = crate::store::export_trust_document(&root.join("store.db")).unwrap();
-    let document: Value = serde_json::from_slice(&artifact.bytes).unwrap();
-    assert!(document["tables"]["fed_migration_markers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|row| row["name"]["value"] == "peer_sharing_claustrum_declared_v1"));
-    let store = open_store(&root);
-    assert!(store.sharing_builtin_retired().unwrap());
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    install(&f, &[undeclared]);
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["shares"],
+        json!([])
+    );
 }
 
 #[tokio::test]

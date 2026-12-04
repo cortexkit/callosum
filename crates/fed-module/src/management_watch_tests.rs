@@ -361,6 +361,47 @@ async fn candidate_watch_backstop_skips_a_signalled_change_but_finds_an_external
 }
 
 #[tokio::test]
+async fn automatic_candidates_watch_follows_catalog_declarations() {
+    use crate::{runtime::SharingRegistry, sharing};
+
+    let f = Fixture::new();
+    let pairing = computer_pairing::LocalPairing::from_store(
+        f.path.clone(),
+        Arc::clone(&f.store),
+        f.local.public(),
+    );
+    let (mut rx, ended, task) = start_candidates(&f, pairing);
+    let first = next(&mut rx).await;
+    assert_eq!(first["registry"], "synced");
+
+    let sharing = SharingRegistry::default();
+    let declared = sharing::Declarations::from_catalog(&[sharing::tests::entry(
+        "entorhinal",
+        &["hub.move_status"],
+        Some(
+            json!({"shares":[{"id":"hub-move","label":"Check hub movement","operations":["hub.move_status"],"peer_classes":["computer"]}]}),
+        ),
+        true,
+    )]);
+    sharing.catalog(&f.store, &declared);
+    assert_eq!(
+        next(&mut rx).await,
+        json!({"registry":"synced","devices":[],"automatic_shares":[
+            {"module":"entorhinal","share":"hub-move","label":"Check hub movement"}
+        ]})
+    );
+
+    let unchanged = f.store.management_signals.subscribe_pairing();
+    sharing.catalog(&f.store, &declared);
+    assert!(!unchanged.has_changed().unwrap());
+
+    sharing.catalog(&f.store, &sharing::Declarations::default());
+    assert_eq!(next(&mut rx).await, first);
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+#[tokio::test]
 async fn candidates_follow_registry_roster_and_external_connection_changes() {
     let f = Fixture::new();
     let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();
@@ -371,7 +412,10 @@ async fn candidates_follow_registry_roster_and_external_connection_changes() {
     );
     let (mut rx, ended, task) = start_candidates(&f, Arc::clone(&pairing));
     let first = next(&mut rx).await;
-    assert_eq!(first, json!({"registry":"synced","devices":[]}));
+    assert_eq!(
+        first,
+        json!({"registry":"synced","devices":[],"automatic_shares":[]})
+    );
     let HandlerOutcome::Response(read) =
         computer_pairing::candidates(Some(&pairing), &json!({"params":{}})).await
     else {
@@ -544,20 +588,30 @@ async fn published_management_watch_vectors_match_production() {
     shutdown.cancel();
     settle().await;
 
-    let cases = json!({"version":1,"cases":[
+    let cases = json!({"version":2,"cases":[
         {"id":"pairing_candidates_watch_registry_change","caller":"direct","request":{"method":crate::PAIRING_CANDIDATES_WATCH_OPERATION,"params":{}},"notices":[candidates_first,candidates_changed]},
         {"id":"device_approvals_watch_resolved","caller":"direct","request":{"method":device_approvals::WATCH,"params":{}},"notices":[approvals_first,approvals_changed]}
     ]});
     let mut bytes = serde_json::to_vec_pretty(&cases).unwrap();
     bytes.push(b'\n');
-    let sums = format!("{:x}  cases.json\n", Sha256::digest(&bytes));
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/local-management-watches-v1");
-    if std::env::var_os("UPDATE_MANAGEMENT_WATCH_VECTORS").is_some() {
+        .join("../../test-vectors/local-management-watches-v2");
+    let sums = format!(
+        "{:x}  README.md\n{:x}  cases.json\n",
+        Sha256::digest(std::fs::read(dir.join("README.md")).unwrap()),
+        Sha256::digest(&bytes),
+    );
+    let dir = if std::env::var_os("UPDATE_MANAGEMENT_WATCH_VECTORS").is_some() {
+        let dir = std::env::var_os("MANAGEMENT_WATCH_VECTOR_OUTPUT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("cases.json"), &bytes).unwrap();
         std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
-    }
+        dir
+    } else {
+        dir
+    };
     assert_eq!(std::fs::read(dir.join("cases.json")).unwrap(), bytes);
     assert_eq!(
         std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),

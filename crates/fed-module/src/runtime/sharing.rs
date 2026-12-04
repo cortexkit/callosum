@@ -15,21 +15,13 @@ struct RegistryState {
     device_choices: HashMap<PublicKey, Vec<Choice>>,
     access_retries: BTreeSet<PublicKey>,
     access_profiles: Option<AccessProfiles>,
-    builtin_retired: Option<bool>,
-    builtin_retirement_seen: bool,
-    /// Modules listed by the last successfully installed catalog; `None`
-    /// before the first install or after a failed one. Until a module appears
-    /// here its switches are unknown, not off.
+    /// Modules in the installed catalog; `None` before the first install. Until
+    /// a module appears here its switches are unknown, not off.
     catalog_modules: Option<BTreeSet<String>>,
-    /// Modules in that catalog with a usable sharing declaration: a valid
-    /// `peer-sharing/v1` role, or the vault's built-in declaration while it is
-    /// still live and grants something. A declaration is authoritative even
-    /// when it lists fewer shares or operations than before; a listed module
-    /// without one has not told us its switches yet.
+    /// Modules with a valid `peer-sharing/v1` role. A declaration is
+    /// authoritative even when it lists fewer shares or operations than before;
+    /// a listed module without one has not told us its switches yet.
     declared_modules: BTreeSet<String>,
-    /// The last install failed and left the fail-closed projection. The next
-    /// catalog poll installs again even when the daemon generation is the same.
-    install_failed: bool,
     #[cfg(test)]
     work_hooks: BTreeMap<&'static str, Box<dyn FnOnce() + Send>>,
 }
@@ -217,76 +209,13 @@ impl SharingRegistry {
         Ok(result)
     }
 
-    pub(crate) fn catalog(
-        &self,
-        store: &FedStore,
-        declarations: &Declarations,
-    ) -> Result<(), StoreError> {
+    pub(crate) fn catalog(&self, store: &FedStore, declarations: &Declarations) {
         #[cfg(test)]
         self.run_work_hook("catalog");
-        self.catalog_blocking_unit(
-            declarations,
-            || store.sharing_builtin_retired(),
-            || store.sharing_retire_builtin(),
-        )
-    }
-
-    pub(super) fn catalog_blocking_unit(
-        &self,
-        declarations: &Declarations,
-        read_marker: impl FnOnce() -> Result<bool, StoreError>,
-        retire_marker: impl FnOnce() -> Result<(), StoreError>,
-    ) -> Result<(), StoreError> {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        state.builtin_retirement_seen |= declarations.claustrum_declared;
-        let update = (|| {
-            // Startup installs the first catalog before peers are created.
-            // Callosum is the marker's only writer while the daemon is running.
-            // Restoring a trust backup requires stopping the daemon to release
-            // its exclusive store lease. No restore can change this cached
-            // value during the registry's lifetime; retirement below updates it.
-            let retired = match state.builtin_retired {
-                Some(retired) => retired,
-                None => {
-                    let retired = read_marker()?;
-                    state.builtin_retired = Some(retired);
-                    retired
-                }
-            };
-            if state.builtin_retirement_seen && !retired {
-                retire_marker()?;
-                state.builtin_retired = Some(true);
-            }
-            Ok::<_, StoreError>(
-                declarations
-                    .live(state.builtin_retired.unwrap_or(true) || state.builtin_retirement_seen),
-            )
-        })();
-        if update.is_err() {
-            // Retry unknown marker state on the next install, never cache a
-            // failed read/write as permission to use the built-in declaration.
-            state.builtin_retired = None;
-        }
-        // A failed retirement write must not keep the built-in granting access.
-        let next = update.as_ref().cloned().unwrap_or_default();
-        let mut declared = declarations.declared.clone();
-        // Without an explicit role, a vault share in the live set can only be
-        // the built-in one; it counts as a declaration while it grants anything.
-        if !declarations.claustrum_declared
-            && next
-                .get(&("claustrum".to_string(), "vault".to_string()))
-                .is_some_and(|share| !share.operations.is_empty())
-        {
-            declared.insert("claustrum".into());
-        }
-        state.declarations = next;
-        state.install_failed = update.is_err();
-        state.catalog_modules = update.is_ok().then(|| declarations.modules.clone());
-        state.declared_modules = if update.is_ok() {
-            declared
-        } else {
-            BTreeSet::new()
-        };
+        state.declarations = declarations.shares.clone();
+        state.catalog_modules = Some(declarations.modules.clone());
+        state.declared_modules = declarations.declared.clone();
         let state = &*state;
         for (admission, approvals) in state.peers.values() {
             if let Some(admission) = admission.upgrade() {
@@ -294,16 +223,9 @@ impl SharingRegistry {
                 admission.set_named_shares(grants, unavailable);
             }
         }
-        update.map(|_| ())
-    }
-
-    /// Whether the last declaration install failed, so the installed
-    /// projection is the fail-closed one and needs another attempt.
-    pub(super) fn needs_reinstall(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .install_failed
+        store
+            .management_signals
+            .set_automatic_shares(declarations.automatic_share_display());
     }
 
     pub(super) fn register(
