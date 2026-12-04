@@ -39,7 +39,10 @@
       "fed_class_not_allowed",
       "fed_device_unavailable",
       "fed_limits_unsupported",
-      "fed_pairing_busy"
+      "fed_pairing_busy",
+      "fed_operator_typed_confirmation_required",
+      "fed_operator_confirmation_stale",
+      "fed_prompt_too_long"
     ],
     "replies": [
       {
@@ -135,6 +138,12 @@
         }
       },
       {
+        "payload": {
+          "confirm": "61616161616161616161616161616161",
+          "device": "bd75a82b9957d6d043076dea52262635"
+        }
+      },
+      {
         "error_contains": "did not match any variant",
         "payload": {
           "device_key": "8080808080808080808080808080808080808080808080808080808080808080",
@@ -149,7 +158,14 @@
           "request_id": "23232323232323232323232323232323"
         }
       }
-    ]
+    ],
+    "typed_confirmation_required": {
+      "code": "fed_operator_typed_confirmation_required",
+      "detail": {
+        "confirm": "61616161616161616161616161616161",
+        "summary": "Pair \"Example phone\" (ios, key bd75a82b) with these computers, each with its standard phone access? \"Relay-only VM\" (key baa501b3). Its vault actions wait for confirmation on each computer."
+      }
+    }
   },
   "callosum.remote_pairing_batch_watch": {
     "refusals": [

@@ -9,6 +9,9 @@ use fed_core::{
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use tokio::{io::DuplexStream, sync::mpsc, task::JoinHandle, time::timeout};
 
+#[path = "batch_tests.rs"]
+mod batch_tests;
+
 const WAIT: Duration = Duration::from_secs(30);
 
 struct Rig {
@@ -102,8 +105,19 @@ impl Rig {
     }
 
     async fn control(&self) -> Link {
+        self.control_for(&self.confirmer, self.generation, "confirmer", None)
+            .await
+    }
+
+    async fn control_for(
+        &self,
+        keypair: &DeviceKeypair,
+        generation: u64,
+        name: &str,
+        batch_device: Option<(Class, bool)>,
+    ) -> Link {
         let (mut target, mut confirmer) = tokio::io::duplex(4096);
-        let pinned = [self.confirmer.public()];
+        let pinned = [keypair.public()];
         let (ta, ca) = tokio::join!(
             respond(
                 &mut target,
@@ -112,14 +126,18 @@ impl Rig {
             ),
             initiate(
                 &mut confirmer,
-                std::sync::Arc::new(self.confirmer.clone()),
+                std::sync::Arc::new(keypair.clone()),
                 self.fixture.local.public()
             ),
         );
         let (mut ta, mut ca) = (ta.unwrap(), ca.unwrap());
         let session = ta.handshake_hash();
         let hello = |name: &str| HelloParams {
-            features: vec![wire::FEATURE.into()],
+            features: if batch_device.is_some_and(|(_, subs)| subs) {
+                vec![wire::FEATURE.into(), "subscribe-v1".into()]
+            } else {
+                vec![wire::FEATURE.into()]
+            },
             max_subscriptions: 16,
             max_body_bytes: 16_384,
             max_in_flight: 16,
@@ -139,15 +157,16 @@ impl Rig {
         let (confirmer_driver, c_handle, events) =
             SessionDriver::new(confirmer, ca, cn.unwrap(), cp);
         let control = Control {
-            key: self.confirmer.public(),
-            name: "confirmer".into(),
-            generation: self.generation,
+            key: keypair.public(),
+            name: name.into(),
+            generation,
             session,
             handle,
             ended: CancellationToken::new(),
             unanswered_open: Arc::default(),
             ambiguous_open: Arc::default(),
             last_opened: Arc::default(),
+            batch_device,
         };
         control.observe_driver(&mut target_driver);
         Link {

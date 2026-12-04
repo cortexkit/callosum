@@ -246,6 +246,9 @@ Run on the target computer. Choose the confirming computer by name or full finge
 Run on the confirming computer. Use names or full fingerprints for the target computer and device.
 
   --class <phone|app>     Set the device class instead of using the listed class."),
+        ("remote-pair", "add-all") => ("remote-pair add-all", " <device>
+
+On the confirming computer, approve an offer to pair an already paired phone or app with the eligible computers. Choose the device by name or full fingerprint. Prints the result each computer reported."),
         ("remote-pair", "devices") => ("remote-pair devices", "\n\nList phones and apps available for remote pairing, and this computer's remote pairing profiles."),
         ("remote-pair", "set-profile") => ("remote-pair set-profile", " --class phone|app (--profile <name> | --clear) [--store <store-path>]
 
@@ -256,6 +259,7 @@ Run on the confirming computer. Use names or full fingerprints for the target co
         ("remote-pair", _) => ("remote-pair", " <command>
 
   allow         Allow or revoke remote pairing on the target computer.
+  add-all       Offer a paired phone or app pairing with the eligible computers.
   add           Start remote pairing from the confirming computer.
   devices       Show paired devices and remote pairing profiles.
   set-profile   Set or clear the profile for a device class."),

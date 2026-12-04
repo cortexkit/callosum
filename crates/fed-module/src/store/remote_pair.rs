@@ -125,8 +125,16 @@ impl FedStore {
         &self,
         peer: PublicKey,
     ) -> Result<Option<u64>, StoreError> {
+        self.remote_pair_verified_generation(peer, "computer")
+    }
+
+    pub(crate) fn remote_pair_verified_generation(
+        &self,
+        peer: PublicKey,
+        class: &str,
+    ) -> Result<Option<u64>, StoreError> {
         self.store
-            .with_conn(|conn| verified_generation(conn, peer, "computer"))
+            .with_conn(|conn| verified_generation(conn, peer, class))
     }
 
     pub(crate) fn remote_pair_permission(

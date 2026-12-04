@@ -100,6 +100,30 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_computer_confirm", "direct caller"),
         ("callosum.pairing_cancel", "direct caller"),
         ("callosum.remote_pairing_open", "direct caller"),
+        (
+            "callosum.remote_pairing_batch_open",
+            "direct caller or stamped trusted app",
+        ),
+        (
+            "callosum.remote_pairing_batch_watch",
+            "direct caller or stamped trusted app",
+        ),
+        (
+            "callosum.remote_pairing_batch_cancel",
+            "direct caller or stamped trusted app",
+        ),
+        (
+            "callosum.remote_pairing_offer_watch",
+            "stamped trusted app with a batch capability",
+        ),
+        (
+            "callosum.remote_pairing_offer_accept",
+            "stamped trusted app with a batch capability",
+        ),
+        (
+            "callosum.remote_pairing_offer_report",
+            "stamped trusted app with a batch capability",
+        ),
         ("callosum.remote_pairing_watch", "direct caller"),
         ("callosum.remote_pairing_confirm", "direct caller"),
         ("callosum.remote_pairing_cancel", "direct caller"),
@@ -188,6 +212,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("computer_pairing::confirm(")
                 || body.contains("computer_pairing::cancel(")
                 || body.contains("remote_pairing::handle(")
+                || body.contains("remote_pairing_batch::handle(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
@@ -248,6 +273,24 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_COMPUTER_CONFIRM_OPERATION" => "callosum.pairing_computer_confirm",
                 "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
                 "REMOTE_PAIRING_OPEN_OPERATION" => "callosum.remote_pairing_open",
+                "fed_module::remote_pairing_batch::BATCH_OPEN" => {
+                    "callosum.remote_pairing_batch_open"
+                }
+                "fed_module::remote_pairing_batch::BATCH_WATCH" => {
+                    "callosum.remote_pairing_batch_watch"
+                }
+                "fed_module::remote_pairing_batch::BATCH_CANCEL" => {
+                    "callosum.remote_pairing_batch_cancel"
+                }
+                "fed_module::remote_pairing_batch::OFFER_WATCH" => {
+                    "callosum.remote_pairing_offer_watch"
+                }
+                "fed_module::remote_pairing_batch::OFFER_ACCEPT" => {
+                    "callosum.remote_pairing_offer_accept"
+                }
+                "fed_module::remote_pairing_batch::OFFER_REPORT" => {
+                    "callosum.remote_pairing_offer_report"
+                }
                 "REMOTE_PAIRING_WATCH_OPERATION" => "callosum.remote_pairing_watch",
                 "REMOTE_PAIRING_CONFIRM_OPERATION" => "callosum.remote_pairing_confirm",
                 "REMOTE_PAIRING_CANCEL_OPERATION" => "callosum.remote_pairing_cancel",
@@ -304,6 +347,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         );
         let federation_rule = if *caller_policy == "none" {
             "peers only:"
+        } else if operation.starts_with("callosum.remote_pairing_offer_") {
+            "owned phone/app peer session only"
         } else {
             "never federated"
         };

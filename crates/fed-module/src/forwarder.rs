@@ -117,6 +117,9 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_COMPUTER_WATCH_OPERATION,
     crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_OPEN_OPERATION,
+    crate::remote_pairing_batch::BATCH_OPEN,
+    crate::remote_pairing_batch::BATCH_WATCH,
+    crate::remote_pairing_batch::BATCH_CANCEL,
     crate::REMOTE_PAIRING_WATCH_OPERATION,
     crate::REMOTE_PAIRING_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_CANCEL_OPERATION,
@@ -470,6 +473,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
         self.permits_module(module)
             && !crate::consent_key::is_phone_consent_key_call(module, surface, name)
             && !phone_switches::is_own_declared_operation_call(module, surface, name)
+            && !crate::remote_pairing_batch::offer_operation(module, surface, name)
     }
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
@@ -2247,6 +2251,28 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
+        let batch_offer = crate::remote_pairing_batch::offer_operation(
+            &call.module,
+            surface_kind,
+            &canonical.name,
+        );
+        if batch_offer
+            && (!call.authority_snapshot.effective_verified
+                || !crate::remote_pairing_batch::class_admits(call.authority_snapshot.device_class))
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                "fed_not_authorized",
+                "not an eligible remote pairing device",
+            ));
+        }
+        if batch_offer && canonical.name != crate::remote_pairing_batch::OFFER_WATCH {
+            // Validate the original params before normalization can erase duplicate keys.
+            crate::remote_pairing_batch::PeerOffers::mutation_params(&canonical.name, &call.body)
+                .map_err(|code| {
+                PreAdmissionRefusal::new(&canonical.name, code, "invalid batch offer parameters")
+            })?;
+        }
         if !self
             .dispatch
             .permits_call(&call.module, surface_kind, &canonical.name)
@@ -2294,6 +2320,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             && call.authority_snapshot.effective_verified
             && !consent_key_call
             && !own_declared_operation_call
+            && !batch_offer
             && !(surface_kind == CallSurfaceKind::Management
                 && NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&canonical.name.as_str()))
         {
@@ -2311,6 +2338,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // refusal below.
         if matches!(surface_kind, CallSurfaceKind::Management)
             && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&canonical.name.as_str())
+            && !batch_offer
             && call.authority_snapshot.module_unavailable(&call.module)
         {
             return Err(PreAdmissionRefusal::new(
@@ -2325,6 +2353,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             .is_some();
         if !consent_key_call
             && !own_declared_operation_call
+            && !batch_offer
             && !declared
             && !peer.configured_module(
                 &call.module,
@@ -2353,6 +2382,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         if !consent_key_call
             && !own_declared_operation_call
+            && !batch_offer
             && !declared
             && !surface.exposed(
                 peer,
@@ -2376,6 +2406,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         if !consent_key_call
             && !own_declared_operation_call
+            && !batch_offer
             && !call
                 .authority_snapshot
                 .device_selects(surface_kind, &call.module, &canonical.name)
@@ -2397,12 +2428,27 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .iter()
                 .find(|module| module.module_id == call.module)
         });
-        if let Some(fence) = call.authority_snapshot.declaration_only_fence(
-            peer,
-            &call.module,
-            surface_kind,
-            &canonical.name,
-        ) {
+        if batch_offer
+            && canonical.name != crate::remote_pairing_batch::OFFER_WATCH
+            && !Self::surface_requires_ledger(local, surface_kind, &canonical.name)
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                FED_NOT_READY,
+                MODULE_NOT_READY_MESSAGE,
+            ));
+        }
+        let declaration_fence = (!batch_offer)
+            .then(|| {
+                call.authority_snapshot.declaration_only_fence(
+                    peer,
+                    &call.module,
+                    surface_kind,
+                    &canonical.name,
+                )
+            })
+            .flatten();
+        if let Some(fence) = declaration_fence {
             // Use operation properties from the same publication that supplied
             // the grant, not the old catalog while a new grant is being installed.
             if local.is_none()
@@ -2417,7 +2463,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         let is_watch = matches!(surface_kind, CallSurfaceKind::Management)
             && local.is_some_and(|module| module.is_watch_operation(&canonical.name));
-        if is_watch {
+        if is_watch || (batch_offer && canonical.name == crate::remote_pairing_batch::OFFER_WATCH) {
             // A watch is never a unary call, whatever this session negotiated:
             // it is held open only as a subscription (fed-wire §8.1, §8.9).
             return Err(PreAdmissionRefusal::new(

@@ -1,0 +1,748 @@
+//! In-memory state for the confirming computer. Each target still opens and
+//! consumes its own single-computer pairing window and commits its own grant.
+use super::*;
+use crate::roster::{DeviceClass, LocalTrust, Provenance};
+use b::TargetState;
+use fed_core::remote_pair_batch::{self as b, *};
+use std::{collections::HashSet, sync::atomic::Ordering};
+use tokio::sync::{watch, Mutex as AsyncMutex};
+
+#[path = "batch_ceremony.rs"]
+mod ceremony;
+
+pub(crate) use b::BatchId;
+const OFFER_LIFETIME: Duration = Duration::from_secs(120);
+const RESULT_RETENTION: Duration = Duration::from_secs(600);
+const PROMPT_LIFETIME: Duration = Duration::from_secs(290);
+const WINDOW_LIFETIME: Duration = Duration::from_secs(wire::WINDOW_LIFETIME_S);
+
+#[derive(Clone)]
+pub(crate) enum Owner {
+    Paired(Control),
+    App(Capability, CancellationToken),
+}
+
+impl Owner {
+    fn ended(&self) -> &CancellationToken {
+        match self {
+            Self::Paired(control) => &control.ended,
+            Self::App(_, ended) => ended,
+        }
+    }
+
+    fn admits(&self, caller: &Caller) -> bool {
+        !self.ended().is_cancelled()
+            && match (self, caller) {
+                (Self::Paired(owner), Caller::Paired(peer)) => owner.matches(peer),
+                (Self::App(secret, _), Caller::App(proof)) => secret == proof,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Caller {
+    Paired(Control),
+    App(Capability),
+}
+
+impl Control {
+    fn matches(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.session == other.session
+            && self.generation == other.generation
+    }
+}
+
+pub(crate) struct Selection {
+    key: PublicKey,
+    class: wire::Class,
+    device: Device,
+    platform: String,
+    targets: Vec<Control>,
+    owner: Owner,
+    app: Option<(RequestId, Key)>,
+}
+
+impl Selection {
+    pub(crate) fn summary(&self) -> String {
+        let names = self
+            .targets
+            .iter()
+            .map(|t| {
+                format!(
+                    "\"{}\" (key {})",
+                    safe_name(&t.name, t.key),
+                    &t.key.fingerprint()[..8]
+                )
+            })
+            .collect::<Vec<_>>();
+        let names = if names.is_empty() {
+            "no eligible computers".to_owned()
+        } else {
+            names.join(", ")
+        };
+        let (category, access) = match self.class {
+            wire::Class::Phone => (
+                "phone",
+                "Its vault actions wait for confirmation on each computer.",
+            ),
+            wire::Class::App => ("desktop app", "It gets no vault access on any of them."),
+        };
+        format!("Pair \"{}\" ({}, key {}) with these computers, each with its standard {category} access? {names}. {access}", self.device.name, self.platform, &self.key.fingerprint()[..8])
+    }
+
+    pub(crate) fn typed_binding(&self) -> String {
+        let Owner::Paired(peer) = &self.owner else {
+            unreachable!("typed approval is paired-only")
+        };
+        let identity = |c: &Control| (c.key.to_hex(), c.generation, hex::encode(c.session));
+        serde_json::json!([
+            "remote_pairing_batch_open",
+            identity(peer),
+            self.class.as_str(),
+            self.summary(),
+            self.targets.iter().map(identity).collect::<Vec<_>>()
+        ])
+        .to_string()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Coordinator {
+    batches: Mutex<HashMap<BatchId, Arc<Batch>>>,
+    requests: Mutex<HashSet<RequestId>>,
+    offers: watch::Sender<u64>,
+}
+
+struct Child {
+    control: Control,
+    name: String,
+    state: TargetState,
+    code: Option<TargetCode>,
+    lease: Option<arbiter::TargetLease>,
+    deadline: Option<Instant>,
+    cancel_pending: bool,
+    window: Option<wire::Window>,
+    proof: Option<wire::Attempt>,
+    report: Option<TranscriptHash>,
+    verdict: Option<Verdict>,
+    refusal: Option<RefusalCode>,
+}
+
+impl Child {
+    fn new(control: Control) -> Self {
+        Self {
+            name: safe_name(&control.name, control.key),
+            control,
+            state: TargetState::Waiting,
+            code: None,
+            lease: None,
+            deadline: None,
+            cancel_pending: false,
+            window: None,
+            proof: None,
+            report: None,
+            verdict: None,
+            refusal: None,
+        }
+    }
+
+    fn finish(&mut self, state: TargetState, code: Option<TargetCode>) {
+        self.state = state;
+        self.code = code;
+        self.deadline = None;
+        if self.lease.is_some() && self.control.unanswered_open.load(Ordering::Acquire) {
+            // A response without a window ID cannot safely answer the next open.
+            self.control.ambiguous_open.store(true, Ordering::Release);
+        }
+        self.lease.take();
+    }
+
+    fn live(&self) -> bool {
+        self.lease.is_some()
+            && !self.control.ended.is_cancelled()
+            && !self.control.handle.is_closed()
+            && self
+                .deadline
+                .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    fn record_match(&mut self, window: wire::Window, digest: TranscriptHash) {
+        self.state = TargetState::Matched;
+        self.verdict = Some(Verdict {
+            result: VerdictResult::Matched,
+            window_id: LowerHex(window.id),
+            generation: Generation(window.generation),
+            transcript_hash: digest,
+        });
+    }
+
+    fn local(&self) -> LocalTarget {
+        LocalTarget {
+            fingerprint: fingerprint(self.control.key),
+            name: self.name.clone(),
+            target_key: LowerHex(*self.control.key.as_bytes()),
+            state: self.state,
+            code: self.code,
+        }
+    }
+
+    fn device(&self) -> DeviceTarget {
+        let local = self.local();
+        DeviceTarget {
+            fingerprint: local.fingerprint,
+            name: local.name,
+            target_key: local.target_key,
+            state: local.state,
+            code: local.code,
+            window_id: self.window.map(|w| LowerHex(w.id)),
+            generation: self.window.map(|w| Generation(w.generation)),
+            verdict: self.verdict.clone(),
+        }
+    }
+
+    fn offered(&self) -> OfferedTarget {
+        let local = self.local();
+        OfferedTarget {
+            target_key: local.target_key,
+            name: local.name,
+            short_fp: LowerHex(
+                local.fingerprint.0[..4]
+                    .try_into()
+                    .expect("short fingerprint"),
+            ),
+        }
+    }
+}
+
+struct Progress {
+    children: Vec<Child>,
+    phase: BatchState,
+    offered: Option<Instant>,
+    accepted: bool,
+    exiting: BatchOutcome,
+    lease: Option<arbiter::DeviceLease>,
+}
+
+pub(crate) struct Batch {
+    id: BatchId,
+    device: Device,
+    device_key: PublicKey,
+    class: wire::Class,
+    owner: Owner,
+    progress: AsyncMutex<Progress>,
+    pub(crate) prompt_ended: CancellationToken,
+    started: Instant,
+    local: watch::Sender<BatchWatchReply>,
+    remote: watch::Sender<Option<OfferWatchReply>>,
+    reply: BatchOpenReply,
+}
+
+fn fingerprint(key: PublicKey) -> Fingerprint {
+    let mut bytes = [0; 16];
+    hex::decode_to_slice(key.fingerprint(), &mut bytes).expect("public-key fingerprint");
+    LowerHex(bytes)
+}
+
+impl Batch {
+    pub(crate) fn reply(&self) -> BatchOpenReply {
+        self.reply.clone()
+    }
+
+    fn publish(&self, state: &Progress) {
+        let outcome = (state.phase == BatchState::Ended).then_some(state.exiting);
+        self.local.send_replace(BatchWatchReply {
+            batch_id: self.id,
+            state: state.phase,
+            outcome,
+            device: self.device.clone(),
+            targets: state.children.iter().map(Child::local).collect(),
+        });
+        if state.offered.is_some() {
+            self.remote.send_replace(Some(OfferWatchReply {
+                batch_id: self.id,
+                state: state.phase,
+                outcome,
+                device: self.device.clone(),
+                targets: state.children.iter().map(Child::device).collect(),
+            }));
+        }
+    }
+
+    fn settle(&self, state: &mut Progress) {
+        if state.children.iter().all(|c| {
+            !c.cancel_pending
+                && !matches!(
+                    c.state,
+                    TargetState::Waiting | TargetState::Opened | TargetState::Matched
+                )
+        }) {
+            state.phase = BatchState::Ended;
+            state.lease.take();
+            self.prompt_ended.cancel();
+        }
+        self.publish(state);
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<BatchWatchReply> {
+        self.local.subscribe()
+    }
+
+    pub(crate) fn subscribe_offer(&self) -> watch::Receiver<Option<OfferWatchReply>> {
+        self.remote.subscribe()
+    }
+}
+
+impl Coordinator {
+    pub(crate) fn get(&self, id: BatchId) -> Option<Arc<Batch>> {
+        self.batches.lock().unwrap().get(&id).cloned()
+    }
+
+    pub(crate) fn offers(&self) -> watch::Receiver<u64> {
+        self.offers.subscribe()
+    }
+
+    pub(crate) fn next_offer(&self, caller: &Caller) -> Option<Arc<Batch>> {
+        self.batches
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|batch| batch.owner.admits(caller))
+            .filter(|batch| {
+                batch.remote.borrow().as_ref().is_some_and(|view| {
+                    view.state != BatchState::Ended || matches!(caller, Caller::App(_))
+                })
+            })
+            .max_by_key(|batch| batch.started)
+            .cloned()
+    }
+}
+
+fn device_class(class: Option<DeviceClass>) -> Option<wire::Class> {
+    match class {
+        Some(DeviceClass::Phone) => Some(wire::Class::Phone),
+        Some(DeviceClass::App) => Some(wire::Class::App),
+        _ => None,
+    }
+}
+
+fn approved(row: &crate::store::PairedDeviceState) -> bool {
+    !row.tombstoned
+        && !row.entry.resync_required
+        && row.entry.provenance == Provenance::Local(LocalTrust::Verified)
+}
+
+impl RemotePairHub {
+    pub(crate) async fn select_batch(
+        &self,
+        params: &BatchOpenParams,
+        app_route: Option<CancellationToken>,
+    ) -> Result<Selection, &'static str> {
+        let config = self.config().ok_or("fed_not_paired")?;
+        let own = config.keypair.public();
+        let store = self.store.clone();
+        let (rows, registry) = run_blocking("remote pairing batch selection", move || {
+            Ok::<_, cortexkit_store::StoreError>((
+                store.paired_devices_snapshot()?,
+                store.remote_pair_devices(own)?,
+            ))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("fed_not_paired")?;
+        let mut controls: Vec<_> = self
+            .controls
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|c| !c.ended.is_cancelled() && !c.handle.is_closed())
+            .cloned()
+            .collect();
+        controls.sort_unstable_by_key(|c| *c.key.as_bytes());
+        let (key, name, class, owner, app) = match params {
+            BatchOpenParams::PairedDevice(params) => {
+                let row = rows
+                    .iter()
+                    .find(|row| approved(row) && fingerprint(row.key) == params.device)
+                    .ok_or("fed_not_paired")?;
+                let class = device_class(row.entry.device_class).ok_or("fed_class_not_allowed")?;
+                // A migrated trust bit has no ceremony and does not qualify as
+                // the device's prior verified pairing to this computer.
+                if row.ceremony_counter == 0 {
+                    return Err("fed_not_paired");
+                }
+                let control = controls
+                    .iter()
+                    .find(|c| {
+                        c.key == row.key
+                            && c.generation == row.ceremony_counter
+                            && c.batch_device.is_some_and(|(actual, _)| actual == class)
+                    })
+                    .ok_or("fed_device_unavailable")?;
+                if control.batch_device != Some((class, true)) {
+                    return Err("fed_limits_unsupported");
+                }
+                (
+                    row.key,
+                    safe_name(&control.name, row.key),
+                    class,
+                    Owner::Paired(control.clone()),
+                    None,
+                )
+            }
+            BatchOpenParams::LocalApp(params) => {
+                let ended = app_route
+                    .filter(|token| !token.is_cancelled())
+                    .ok_or("fed_not_authorized")?;
+                let row = registry
+                    .iter()
+                    .find(|row| *row.key.as_bytes() == params.device_key.0)
+                    .ok_or("fed_not_account_device")?;
+                if row.class != Some(wire::Class::App) {
+                    return Err("fed_class_not_allowed");
+                }
+                let mut secret = [0; 32];
+                rand::rngs::OsRng
+                    .try_fill_bytes(&mut secret)
+                    .map_err(|_| "fed_pairing_busy")?;
+                (
+                    row.key,
+                    safe_name(row.name.as_deref().unwrap_or_default(), row.key),
+                    wire::Class::App,
+                    Owner::App(Capability(LowerHex(secret)), ended),
+                    Some((params.request_id, LowerHex(*own.as_bytes()))),
+                )
+            }
+        };
+        let targets = controls
+            .into_iter()
+            .filter(|c| {
+                c.key != key
+                    && c.batch_device.is_none()
+                    && rows.iter().any(|row| {
+                        row.key == c.key
+                            && row.ceremony_counter == c.generation
+                            && approved(row)
+                            && row.entry.device_class == Some(DeviceClass::Computer)
+                    })
+            })
+            .take(MAX_TARGETS)
+            .collect();
+        let class_label = match class {
+            wire::Class::Phone => b::Class::Phone,
+            wire::Class::App => b::Class::App,
+        };
+        let platform = registry
+            .iter()
+            .find(|row| row.key == key)
+            .map_or_else(|| "unknown platform".into(), |row| row.platform.clone());
+        Ok(Selection {
+            key,
+            class,
+            owner,
+            app,
+            targets,
+            platform,
+            device: Device {
+                fingerprint: fingerprint(key),
+                name,
+                class: class_label,
+            },
+        })
+    }
+
+    pub(crate) fn begin_batch(
+        self: &Arc<Self>,
+        selection: Selection,
+        count_prompt: bool,
+    ) -> Result<Arc<Batch>, &'static str> {
+        let mut id = [0; 16];
+        rand::rngs::OsRng
+            .try_fill_bytes(&mut id)
+            .map_err(|_| "fed_pairing_busy")?;
+        self.begin_batch_with_id(selection, count_prompt, LowerHex(id))
+    }
+
+    fn begin_batch_with_id(
+        self: &Arc<Self>,
+        selection: Selection,
+        count_prompt: bool,
+        id: BatchId,
+    ) -> Result<Arc<Batch>, &'static str> {
+        let mut requests = self.batches.requests.lock().unwrap();
+        if selection
+            .app
+            .is_some_and(|(request, _)| requests.contains(&request))
+        {
+            return Err("fed_bad_request");
+        }
+        let lease = self
+            .arbiter
+            .device(selection.key)
+            .ok_or("fed_pairing_busy")?;
+        if count_prompt && !self.arbiter.prompt(&lease) {
+            return Err("fed_pairing_busy");
+        }
+        let Selection {
+            key,
+            class,
+            device,
+            targets,
+            owner,
+            app,
+            ..
+        } = selection;
+        let children: Vec<_> = targets.into_iter().map(Child::new).collect();
+        let targets = children.iter().map(Child::offered).collect();
+        let reply = match (&owner, app) {
+            (Owner::App(capability, _), Some((request_id, confirmer_key))) => {
+                BatchOpenReply::LocalApp(LocalAppOpenReply {
+                    batch_id: id,
+                    device: device.clone(),
+                    targets,
+                    request_id,
+                    capability: capability.clone(),
+                    confirmer_key,
+                })
+            }
+            _ => BatchOpenReply::PairedDevice(PairedDeviceOpenReply {
+                batch_id: id,
+                device: device.clone(),
+                targets,
+            }),
+        };
+        let batch = Arc::new(Batch {
+            id,
+            device: device.clone(),
+            device_key: key,
+            class,
+            owner,
+            reply,
+            started: Instant::now(),
+            prompt_ended: CancellationToken::new(),
+            progress: AsyncMutex::new(Progress {
+                children,
+                phase: BatchState::Confirming,
+                offered: None,
+                accepted: false,
+                exiting: BatchOutcome::Completed,
+                lease: Some(lease),
+            }),
+            local: watch::channel(BatchWatchReply {
+                batch_id: id,
+                state: BatchState::Confirming,
+                outcome: None,
+                device,
+                targets: Vec::new(),
+            })
+            .0,
+            remote: watch::channel(None).0,
+        });
+        // The batch is not discoverable until its first immutable snapshot exists.
+        batch.publish(&batch.progress.try_lock().expect("new batch"));
+        self.batches
+            .batches
+            .lock()
+            .unwrap()
+            .insert(id, batch.clone());
+        let hub = self.clone();
+        let monitored = batch.clone();
+        if !self.spawn_tracked(async move {
+            hub.monitor_batch(monitored).await;
+        }) {
+            self.batches.batches.lock().unwrap().remove(&id);
+            return Err("fed_pairing_busy");
+        }
+        if let Some((request, _)) = app {
+            requests.insert(request);
+        }
+        Ok(batch)
+    }
+
+    pub(crate) async fn answer_batch(&self, batch: &Batch, approved: bool) {
+        let mut state = batch.progress.lock().await;
+        if state.phase != BatchState::Confirming {
+            return;
+        }
+        if !approved || !self.owner_live(batch).await {
+            batch
+                .end_unconfirmed(&mut state, BatchOutcome::Declined)
+                .await;
+        } else {
+            state.phase = BatchState::Offered;
+            state.offered = Some(Instant::now());
+            batch.publish(&state);
+            self.batches
+                .offers
+                .send_modify(|count| *count = count.wrapping_add(1));
+        }
+    }
+
+    pub(crate) async fn cancel_batch(&self, batch: &Batch) {
+        let mut state = batch.progress.lock().await;
+        batch
+            .end_unconfirmed(&mut state, BatchOutcome::Cancelled)
+            .await;
+    }
+
+    pub(crate) async fn paired_offer_caller(
+        &self,
+        key: PublicKey,
+        session: [u8; 32],
+    ) -> Option<Caller> {
+        let control = self
+            .controls
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|c| c.session == session)
+            .cloned()?;
+        self.device_live(&control)
+            .await
+            .then_some(Caller::Paired(control))
+    }
+
+    async fn device_live(&self, control: &Control) -> bool {
+        let Some((class, true)) = control.batch_device else {
+            return false;
+        };
+        if control.generation == 0 || control.ended.is_cancelled() || control.handle.is_closed() {
+            return false;
+        }
+        let store = self.store.clone();
+        let key = control.key;
+        let result = run_blocking("remote pairing batch owner", move || {
+            store.remote_pair_verified_generation(key, class.as_str())
+        })
+        .await;
+        !control.ended.is_cancelled()
+            && !control.handle.is_closed()
+            && matches!(result, Ok(Ok(Some(gen))) if gen == control.generation)
+    }
+
+    async fn owner_live(&self, batch: &Batch) -> bool {
+        match &batch.owner {
+            Owner::Paired(control) => self.device_live(control).await,
+            Owner::App(_, ended) => !ended.is_cancelled(),
+        }
+    }
+
+    pub(crate) async fn offer_admits(&self, batch: &Batch, caller: &Caller) -> bool {
+        batch.owner.admits(caller) && self.owner_live(batch).await
+    }
+
+    fn named_offer(&self, id: BatchId, caller: &Caller) -> Result<Arc<Batch>, &'static str> {
+        let batch = self.batches.get(id).ok_or("fed_pairing_not_found")?;
+        if batch.owner.admits(caller) && batch.remote.borrow().is_some() {
+            Ok(batch)
+        } else {
+            Err("fed_pairing_not_found")
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn check_batch_vectors(hub: &Arc<RemotePairHub>, mut control: Control) {
+    use crate::remote_pairing_batch::encode;
+    use serde_json::Value;
+
+    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/remote-pairing-batch-v1");
+    let read = |name| -> Value {
+        serde_json::from_slice(&std::fs::read(vectors.join(name)).unwrap()).unwrap()
+    };
+    let id = LowerHex([0x42; 16]);
+    let key = PublicKey::try_from_bytes([0x80; 32]).unwrap();
+    control.key = PublicKey::try_from_bytes([0x10; 32]).unwrap();
+    control.name = "Relay-only VM".into();
+    let operations = read("operations.json");
+    let selection = |class, name: &str, owner, app| Selection {
+        key,
+        class,
+        owner,
+        app,
+        platform: "ios".into(),
+        targets: vec![control.clone()],
+        device: Device {
+            fingerprint: fingerprint(key),
+            name: name.into(),
+            class: match class {
+                wire::Class::Phone => b::Class::Phone,
+                wire::Class::App => b::Class::App,
+            },
+        },
+    };
+    let mut device_control = control.clone();
+    device_control.key = key;
+    let paired = hub
+        .begin_batch_with_id(
+            selection(
+                wire::Class::Phone,
+                "Example phone",
+                Owner::Paired(device_control),
+                None,
+            ),
+            true,
+            id,
+        )
+        .unwrap();
+    assert_eq!(
+        encode(&paired.reply()),
+        encode(&operations["callosum.remote_pairing_batch_open"]["replies"][1]["payload"])
+    );
+    let compare = |batch: &Batch, name| {
+        let vector = read(name);
+        assert_eq!(encode(&*batch.local.borrow()), encode(&vector["c_watch"]));
+        assert_eq!(
+            batch.remote.borrow().as_ref().map(encode),
+            vector.get("d_watch").map(encode)
+        );
+    };
+    compare(&paired, "prompt-01-confirming.json");
+    // Transport behaviors are tested with scripted sessions; the published
+    // example keys do not have private keys usable by those sessions.
+    {
+        let mut state = paired.progress.lock().await;
+        state.phase = BatchState::Offered;
+        state.offered = Some(Instant::now());
+        paired.publish(&state);
+        compare(&paired, "relay-01-offered.json");
+        state.phase = BatchState::Pairing;
+        let child = &mut state.children[0];
+        let report: OfferReportParams =
+            serde_json::from_value(read("relay-04-matched.json")["report"].clone()).unwrap();
+        let window = wire::Window {
+            id: report.window_id.0,
+            generation: report.generation.0,
+        };
+        child.window = Some(window);
+        child.record_match(window, report.transcript_hash);
+        paired.publish(&state);
+        compare(&paired, "relay-04-matched.json");
+        state.children[0].finish(TargetState::Granted, None);
+        paired.settle(&mut state);
+        compare(&paired, "relay-05-granted.json");
+    }
+    let app = hub
+        .begin_batch_with_id(
+            selection(
+                wire::Class::App,
+                "Example desktop app",
+                Owner::App(Capability(LowerHex([0xca; 32])), CancellationToken::new()),
+                Some((LowerHex([0x23; 16]), LowerHex([0x61; 32]))),
+            ),
+            true,
+            id,
+        )
+        .unwrap();
+    assert_eq!(
+        encode(&app.reply()),
+        encode(&operations["callosum.remote_pairing_batch_open"]["replies"][0]["payload"])
+    );
+    assert_eq!(
+        encode(&EmptyReply {}),
+        encode(&operations["callosum.remote_pairing_batch_cancel"]["replies"][0]["payload"])
+    );
+}

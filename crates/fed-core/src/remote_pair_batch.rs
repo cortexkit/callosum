@@ -38,6 +38,7 @@ impl<'de, const N: usize> Deserialize<'de> for LowerHex<N> {
 
 pub type BatchId = LowerHex<16>;
 pub type RequestId = LowerHex<16>;
+pub type ConfirmationToken = LowerHex<16>;
 pub type WindowId = LowerHex<16>;
 pub type Fingerprint = LowerHex<16>;
 pub type ShortFingerprint = LowerHex<4>;
@@ -168,7 +169,7 @@ words!(TargetState {
     Waiting => "waiting", Skipped => "skipped", Opened => "opened", Matched => "matched",
     Granted => "granted", NotGranted => "not_granted", Expired => "expired",
     Mismatch => "mismatch", KeyDisagrees => "key_disagrees", AlreadyPaired => "already_paired",
-    ResultUnknown => "result_unknown",
+    ResultUnknown => "result_unknown", Declined => "declined",
 });
 words!(TargetCode {
     Declined => "fed_pairing_declined", Expired => "fed_pairing_expired",
@@ -177,7 +178,7 @@ words!(TargetCode {
     NotAccountDevice => "fed_not_account_device", ClassNotAllowed => "fed_class_not_allowed",
     Failed => "fed_pairing_failed",
 });
-words!(ExclusionReason { KeyDisagrees => "key_disagrees", AlreadyPaired => "already_paired" });
+words!(ExclusionReason { KeyDisagrees => "key_disagrees", AlreadyPaired => "already_paired", Declined => "declined" });
 words!(VerdictResult { Matched => "matched" });
 
 words!(BatchOpenRefusal {
@@ -185,6 +186,9 @@ words!(BatchOpenRefusal {
     NotAccountDevice => "fed_not_account_device", NotPaired => "fed_not_paired",
     ClassNotAllowed => "fed_class_not_allowed", DeviceUnavailable => "fed_device_unavailable",
     LimitsUnsupported => "fed_limits_unsupported", Busy => "fed_pairing_busy",
+    TypedConfirmationRequired => "fed_operator_typed_confirmation_required",
+    ConfirmationStale => "fed_operator_confirmation_stale",
+    PromptTooLong => "fed_prompt_too_long",
 });
 words!(NamedBatchRefusal {
     BadRequest => "fed_bad_request", NotAuthorized => "fed_not_authorized",
@@ -216,7 +220,16 @@ wire_object!(LocalAppOpenParams, "LocalAppOpenParams" {
     request_id: RequestId,
 });
 
-wire_object!(PairedDeviceOpenParams, "PairedDeviceOpenParams" { device: Fingerprint });
+wire_object!(PairedDeviceOpenParams, "PairedDeviceOpenParams" {
+    device: Fingerprint,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    confirm: Option<ConfirmationToken>,
+});
+
+wire_object!(TypedConfirmationDetail, "TypedConfirmationDetail" {
+    summary: String,
+    confirm: ConfirmationToken,
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -361,7 +374,7 @@ impl DeviceTarget {
             return Err("window_id and generation must occur together");
         }
         match self.state {
-            Waiting | Skipped | KeyDisagrees | AlreadyPaired if binding.is_some() => {
+            Waiting | Skipped | KeyDisagrees | AlreadyPaired | Declined if binding.is_some() => {
                 return Err("target state cannot carry a window binding");
             }
             Opened | Matched | Granted | NotGranted | Mismatch | ResultUnknown
@@ -424,8 +437,15 @@ impl OfferWatchReply {
         if self.state == BatchState::Confirming {
             return Err("the D watch cannot show confirming");
         }
-        if self.outcome == Some(BatchOutcome::Declined) {
-            return Err("the D watch cannot show a declined prompt");
+        if self.outcome == Some(BatchOutcome::Declined)
+            && self.targets.iter().any(|target| {
+                !matches!(
+                    target.state,
+                    TargetState::Declined | TargetState::KeyDisagrees | TargetState::AlreadyPaired
+                )
+            })
+        {
+            return Err("a declined offer can only contain excluded targets");
         }
         validate_outcome(self.state, self.outcome)?;
         unique_keys(self.targets.iter().map(|target| target.target_key))

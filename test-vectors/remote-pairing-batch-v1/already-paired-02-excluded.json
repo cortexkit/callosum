@@ -20,7 +20,7 @@
       "fingerprint": "bd75a82b9957d6d043076dea52262635",
       "name": "Example phone"
     },
-    "outcome": "completed",
+    "outcome": "declined",
     "state": "ended",
     "targets": [
       {
@@ -44,7 +44,7 @@
       "fingerprint": "bd75a82b9957d6d043076dea52262635",
       "name": "Example phone"
     },
-    "outcome": "completed",
+    "outcome": "declined",
     "state": "ended",
     "targets": [
       {

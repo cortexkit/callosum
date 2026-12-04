@@ -204,7 +204,17 @@ fn operations() -> Value {
     }));
     let paired_open = BatchOpenParams::PairedDevice(PairedDeviceOpenParams {
         device: fingerprint(DEVICE_KEY),
+        confirm: None,
     });
+    let confirmed_open = BatchOpenParams::PairedDevice(PairedDeviceOpenParams {
+        device: fingerprint(DEVICE_KEY),
+        confirm: Some(LowerHex([0x61; 16])),
+    });
+    let typed_detail = TypedConfirmationDetail {
+        summary: format!("Pair \"Example phone\" (ios, key {}) with these computers, each with its standard phone access? \"Relay-only VM\" (key {}). Its vault actions wait for confirmation on each computer.",
+            &hex::encode(fingerprint(DEVICE_KEY).0)[..8], hex::encode(offered(RELAY).short_fp.0)),
+        confirm: LowerHex([0x61; 16]),
+    };
     let local_reply = val(BatchOpenReply::LocalApp(LocalAppOpenReply {
         batch_id: BATCH,
         device: device(Class::App),
@@ -254,7 +264,7 @@ fn operations() -> Value {
 
     json!({
         "callosum.remote_pairing_batch_open": {
-            "requests": [valid(&local_open), valid(paired_open),
+            "requests": [valid(&local_open), valid(paired_open), valid(confirmed_open),
                 invalid(altered(&local_open, "/request_id", "bad"), "did not match any variant"),
                 invalid(altered(&local_open, "/operator_app", "alfonso-desktop"), "did not match any variant")],
             "replies": [valid(&local_reply), valid(paired_reply),
@@ -263,7 +273,11 @@ fn operations() -> Value {
             "refusals": [BatchOpenRefusal::BadRequest, BatchOpenRefusal::NotAuthorized,
                 BatchOpenRefusal::NotAccountDevice, BatchOpenRefusal::NotPaired,
                 BatchOpenRefusal::ClassNotAllowed, BatchOpenRefusal::DeviceUnavailable,
-                BatchOpenRefusal::LimitsUnsupported, BatchOpenRefusal::Busy]
+                BatchOpenRefusal::LimitsUnsupported, BatchOpenRefusal::Busy,
+                BatchOpenRefusal::TypedConfirmationRequired, BatchOpenRefusal::ConfirmationStale,
+                BatchOpenRefusal::PromptTooLong],
+            "typed_confirmation_required": {"code": BatchOpenRefusal::TypedConfirmationRequired,
+                "detail": typed_detail}
         },
         "callosum.remote_pairing_batch_watch": {
             "requests": [valid(&by_id),
@@ -342,7 +356,7 @@ fn granted(key_byte: u8) -> Value {
 }
 
 fn sequences() -> BTreeMap<&'static str, Value> {
-    use BatchOutcome::*;
+    use BatchOutcome::{Cancelled, Completed};
     use BatchState::*;
     use TargetState::*;
 
@@ -367,7 +381,7 @@ fn sequences() -> BTreeMap<&'static str, Value> {
         step(
             "The prompt is declined. No offer was published and no child was opened.",
             Ended,
-            Some(Declined),
+            Some(BatchOutcome::Declined),
             vec![skipped],
             false,
         ),
@@ -555,7 +569,7 @@ fn sequences() -> BTreeMap<&'static str, Value> {
     cases.insert("result-unknown.json", step("C lost a confirmed T session before a terminal result, but D's watch channel is still live.", Ended, Some(Completed), vec![target(RELAY, ResultUnknown)], true));
 
     cases.insert("already-paired-01-offered.json", step("C offers two targets; D already pins one and has a Check status receipt for the other.", Offered, None, vec![pending, target(DESKTOP, Waiting)], true));
-    let mut excluded = step("D accepts no starts and accounts for both exclusions. Neither an existing pin nor a stored receipt is changed.", Ended, Some(Completed), vec![target(RELAY, AlreadyPaired), target(DESKTOP, AlreadyPaired)], true);
+    let mut excluded = step("D accepts no starts and accounts for both exclusions. Neither an existing pin nor a stored receipt is changed.", Ended, Some(BatchOutcome::Declined), vec![target(RELAY, AlreadyPaired), target(DESKTOP, AlreadyPaired)], true);
     excluded["accept"] = val(accept(
         &[],
         &[
@@ -566,6 +580,20 @@ fn sequences() -> BTreeMap<&'static str, Value> {
     excluded["pinned"] = val([opened.target_key]);
     excluded["receipts"] = val([LowerHex([DESKTOP; 32])]);
     cases.insert("already-paired-02-excluded.json", excluded);
+
+    let mut partial = step("The person unticks one otherwise eligible computer. Only the accepted computer gets a pending start.", Pairing, None, vec![target(RELAY, Waiting), target(DESKTOP, TargetState::Declined)], true);
+    partial["accept"] = val(accept(&[RELAY], &[(DESKTOP, ExclusionReason::Declined)]));
+    partial["pending"] = val([LowerHex([RELAY; 32])]);
+    cases.insert("declined-01-partial.json", partial);
+    let mut full = step("The person chooses Not now. Both keys were eligible, so neither gets a pending start and the batch ends immediately.", Ended, Some(BatchOutcome::Declined), vec![target(RELAY, TargetState::Declined), target(DESKTOP, TargetState::Declined)], true);
+    full["accept"] = val(accept(
+        &[],
+        &[
+            (RELAY, ExclusionReason::Declined),
+            (DESKTOP, ExclusionReason::Declined),
+        ],
+    ));
+    cases.insert("declined-02-not-now.json", full);
 
     let mut lost_grant = step("C saw T's done: granted, but D lost its separate grant result after matching. D stays unpinned and offers Check status instead of restarting.", Ended, Some(Completed), vec![target(RELAY, Granted)], true);
     lost_grant["pinned"] = json!([]);
@@ -628,6 +656,9 @@ fn check_operations(vector: &Value) {
         BatchOpenReply,
         BatchOpenRefusal
     );
+    let typed = &vector["callosum.remote_pairing_batch_open"]["typed_confirmation_required"];
+    assert_round_trip::<BatchOpenRefusal>(&typed["code"], "typed confirmation code");
+    assert_round_trip::<TypedConfirmationDetail>(&typed["detail"], "typed confirmation detail");
     op!(
         "batch_watch",
         BatchWatchParams,
@@ -742,6 +773,20 @@ fn remote_pair_batch_rejects_duplicate_members_and_non_objects() {
         serde_json::from_str::<Device>(r#"["00000000000000000000000000000000","name","app"]"#)
             .is_err()
     );
+}
+
+#[test]
+fn remote_pair_batch_declined_device_watch_cannot_show_a_match() {
+    let (_, mut watch) = watch_states(
+        BatchState::Ended,
+        Some(BatchOutcome::Completed),
+        vec![target(RELAY, TargetState::Matched)],
+    );
+    let mut wire = val(&watch);
+    wire["outcome"] = json!("declined");
+    assert!(serde_json::from_value::<OfferWatchReply>(wire).is_err());
+    watch.outcome = Some(BatchOutcome::Declined);
+    assert!(serde_json::to_vec(&watch).is_err());
 }
 
 #[test]

@@ -550,20 +550,28 @@ push-wire's **Local remote pairing** section are never federated.
 **Selection, prompt and readiness.** Instead of starting one ceremony on D
 with a T chosen from the account list, start with C's frozen list of at most
 16 candidates: current verified `computer` peers with a pinned session that
-negotiated `remote-pair-v1`, excluding any pairings C already knows D holds.
+negotiated `remote-pair-v1`. C does not track D's pins on other computers:
+C offers the eligible computers up to the cap, and D excludes what it
+already holds when accepting.
 Bind each child to the batch, D's key and class, T's key and pairing generation,
 and the exact C↔T session. C uses one arbiter for single and batch attempts:
 at most one open attempt (single or batch) for D, and at most three batch
 prompts per D per hour.
 
 Before offering the batch or sending anything to a T, C MUST obtain one
-system-prompt approval. Build the prompt from C's own records, not caller
+system-prompt approval or, in case (b) on a platform without a system prompt,
+the typed confirmation specified in push-wire's **Local batch management on C**.
+Build the prompt from C's own records, not caller
 text. Name D and every T with their short fingerprints and say each T gives
 its standard access for D's class. Say phone vault actions wait for a
 confirmation on each T, or that a desktop app gets no vault access. An
-unavailable, cancelled, lost or timed-out prompt declines the batch without
+unavailable, cancelled, lost or timed-out prompt outside that typed-confirmation
+flow declines the batch without
 opening any child. Approval covers only the named list or a subset, never
 additions or substitutions.
+If the complete summary exceeds the daemon's 200 Unicode scalar limit, C
+refuses `batch_open` with `fed_prompt_too_long` without prompting, offering a
+batch, or opening any child. C does not truncate or split the summary.
 
 After approval, C offers the frozen list. In (a), the app MUST accept only the
 batch tied to the fresh one-use `request_id` from the user's press; `batch_open`
@@ -576,6 +584,11 @@ D identifies the failed key by its fingerprint, not C's name for it. An offered
 key not in the intersection ends `key_disagrees`; both D and C raise a
 security alert. This requires both C's introduction and the registry's key
 even though D trusts C as an introducer.
+
+An offer expires 120 seconds after approval if D has not accepted. The batch
+ends `cancelled`; unopened children are `skipped` with `fed_pairing_expired`.
+C retains ended batches in memory for 10 minutes for late local watchers.
+Cleanup does not interrupt an attached watch.
 
 At pending-start allocation, D MUST exclude any target it already pins or
 for which it holds a half-pair receipt awaiting Check status. Both are
@@ -663,9 +676,15 @@ The local `batch_*` operations remain on the never-federate list.
 
 Accept MUST account for every offered key exactly once across `targets` and
 `excluded`, which are both required arrays. An empty `targets` is valid.
-`reason` is exactly `key_disagrees` or `already_paired`; that is also the
-excluded child's state in both watches. No child is opened on a malformed
-accept. Accept and report are idempotent; the first valid answer wins. A
+`reason` is exactly `key_disagrees`, `already_paired` or `declined`; that is
+also the excluded child's state in both watches. Apply `key_disagrees` and
+`already_paired` before considering the person's choice. Use `declined` only
+for otherwise eligible computers the person unticked or when the person
+declines the whole offer. A declined child does not raise an alert, and a
+decline never suppresses a `key_disagrees` alert. If the partition
+leaves no target to open, the batch ends immediately with outcome `declined`.
+No child is opened on a malformed accept. Accept and report are idempotent;
+the first valid answer wins. A
 well-formed report for an owned batch with a nonmatching or non-live child is
 ignored with `{}` and cannot poison the latch. A watch exposes only its own
 batch and no pre-consent state or private refusal details.
@@ -683,15 +702,16 @@ case-(b) watch can wait for an offer without emitting a state.
 `{fingerprint, name, class}`; `class` is `phone` or `app`. `state` is
 `confirming`, `offered`, `pairing` or `ended`. `confirming` is local to C.
 `outcome` is required on `ended` only, and is exactly `completed`, `declined`
-or `cancelled`. D's watch never shows an outcome of `declined` because it
-cannot see a batch whose prompt was declined. A prompt decline leaves unopened
-children `skipped` with `fed_pairing_declined`; a cancellation before open
+or `cancelled`. D's watch shows `declined` only when there were no targets to
+open after acceptance; it cannot see a batch whose prompt was declined. A
+prompt decline leaves unopened children `skipped` with `fed_pairing_declined`;
+a cancellation before open
 leaves them `skipped` with `fed_pairing_expired`. `completed` does not mean
 every child granted.
 
 Each target has required `{fingerprint, name, target_key, state}`. Its state
 is exactly `waiting`, `skipped`, `opened`, `matched`, `granted`, `not_granted`,
-`expired`, `mismatch`, `key_disagrees`, `already_paired` or `result_unknown`.
+`expired`, `mismatch`, `key_disagrees`, `already_paired`, `declined` or `result_unknown`.
 `code` is required on `skipped`, `not_granted` and `expired` only. It is one
 of the eight §3.10 refusal codes above or `fed_pairing_failed` when the
 ceremony failed without a more specific code; `expired` uses
@@ -699,8 +719,8 @@ ceremony failed without a more specific code; `expired` uses
 
 In the D view, `window_id` and `generation` appear together from `opened`
 onward and remain on a child that opened. They are absent on `waiting`,
-`skipped`, `key_disagrees` and `already_paired`, and on `expired` if the child
-never opened. `verdict` is exactly
+`skipped`, `key_disagrees`, `already_paired` and `declined`, and on `expired`
+if the child never opened. `verdict` is exactly
 `{result: "matched", window_id, generation, transcript_hash}`; its window
 members MUST equal the enclosing target's. It is required for `matched`,
 `granted` and `result_unknown`, and retained on `not_granted` if equality

@@ -30,6 +30,9 @@ enum Command<'a> {
         device: &'a str,
         class: Option<Class>,
     },
+    AddAll {
+        device: &'a str,
+    },
     Devices,
     Clear {
         phone: &'a str,
@@ -108,6 +111,11 @@ fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
         "devices" => {
             no_extra_arguments(word(1))?;
             Ok(Command::Devices)
+        }
+        "add-all" => {
+            let device = required_argument(word(1), "device")?;
+            no_extra_arguments(word(2))?;
+            Ok(Command::AddAll { device })
         }
         other => Err(unexpected_argument(other)),
     }
@@ -350,6 +358,7 @@ async fn execute(
             .await
             .map_err(ops_error)?;
         }
+        Command::AddAll { device } => add_all(ops, device, output).await?,
         Command::Add { .. } => unreachable!("add uses the interactive ceremony"),
     }
     Ok(())
@@ -408,6 +417,75 @@ struct Selection {
     device_name: String,
     confirmer: String,
     class: Class,
+}
+
+async fn add_all(ops: &DaemonOps, device: &str, output: &mut impl Write) -> Result<(), CliError> {
+    use crate::remote_pairing_batch::{BATCH_OPEN, BATCH_WATCH};
+    use fed_core::remote_pair_batch::{
+        BatchState, BatchWatchReply, PairedDeviceOpenReply, TargetState,
+    };
+    let inventory = ops
+        .call_management(DEVICES_READ_OPERATION, json!({}))
+        .await
+        .map_err(ops_error)?;
+    let devices = device_list(&inventory)?
+        .iter()
+        .filter(|row| matches!(row["device_class"].as_str(), Some("phone" | "app")))
+        .cloned()
+        .collect::<Vec<_>>();
+    let selected = resolve_device(&devices, device, "paired phone or app")?;
+    let opened =
+        confirm_trust_op(ops, BATCH_OPEN, json!({"device": fingerprint(selected)?})).await?;
+    let opened: PairedDeviceOpenReply =
+        serde_json::from_value(opened).map_err(|_| unreadable("batch open reply"))?;
+    let mut watch = ops
+        .subscribe_management(BATCH_WATCH, json!({"batch_id": opened.batch_id}))
+        .await
+        .map_err(ops_error)?;
+    while let Some(body) = watch.events().recv().await {
+        let state: BatchWatchReply =
+            serde_json::from_slice(&body).map_err(|_| unreadable("batch state"))?;
+        if state.batch_id != opened.batch_id {
+            return Err(unreadable("batch id in watch"));
+        }
+        if state.state != BatchState::Ended {
+            continue;
+        }
+        for computer in state.targets {
+            let fingerprint = hex::encode(computer.fingerprint.0);
+            let result = match computer.state {
+                TargetState::Granted => "grant reported by computer",
+                TargetState::ResultUnknown => "result not observed",
+                state => state.as_str(),
+            };
+            let name = display_safe(&computer.name);
+            if let Some(code) = computer.code {
+                writeln!(
+                    output,
+                    "{name} ({}): {result} ({})",
+                    &fingerprint[..8],
+                    code.as_str()
+                )
+                .map_err(output_error)?;
+            } else {
+                writeln!(output, "{name} ({}): {result}", &fingerprint[..8])
+                    .map_err(output_error)?;
+            }
+        }
+        writeln!(
+            output,
+            "Batch {}.",
+            state.outcome.expect("ended batch has an outcome").as_str()
+        )
+        .map_err(output_error)?;
+        return Ok(());
+    }
+    watch
+        .closed()
+        .await
+        .map_err(call_error)
+        .map_err(ops_error)?;
+    Err(unreadable("final batch result"))
 }
 
 impl Selection {

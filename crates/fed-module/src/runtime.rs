@@ -2517,6 +2517,9 @@ source_files!(
         "runtime/remote_pair.rs",
         "runtime/remote_pair/ceremony.rs",
         "runtime/remote_pair/confirmer.rs",
+        "runtime/remote_pair/arbiter.rs",
+        "runtime/remote_pair/batch.rs",
+        "runtime/remote_pair/batch_ceremony.rs",
         "runtime/rendezvous.rs",
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
@@ -2524,6 +2527,7 @@ source_files!(
     ],
     tests: [
         "runtime/remote_pair/tests.rs",
+        "runtime/remote_pair/batch_tests.rs",
         "runtime/away_tests.rs",
         "runtime/remote_providers_tests.rs",
         "runtime/federated_tests.rs",

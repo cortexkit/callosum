@@ -2196,16 +2196,30 @@ not admit a caller as D.
 - `callosum.remote_pairing_batch_open` (mutate) takes exactly one of two
   shapes. `{device_key, request_id}` is for the local trusted desktop app
   on its daemon-stamped `operator_app: alfonso-desktop` route. `device_key`
-  is the app's static key; `request_id` is its fresh one-use 32-lowercase-hex
-  id. `{device}` is for a direct caller or the trusted app operating C; it
-  selects an already paired D by its full 32-lowercase-hex fingerprint.
-  Neither shape takes a class, target list or prompt text.
+   is the app's static key; `request_id` is its fresh one-use 32-lowercase-hex
+   id. `{device}` is for a direct caller or the trusted app operating C; it
+   selects an already paired D by its full 32-lowercase-hex fingerprint.
+   On platforms without a system prompt, the paired-device request first
+   refuses with `fed_operator_typed_confirmation_required` and detail
+   `{summary, confirm}`. Show `summary` to the person; after typed approval,
+   retry with `{device, confirm}`. The 32-lowercase-hex token is single-use,
+   expires after two minutes, and binds the exact device, class and frozen
+   targets. An expired, reused or changed binding refuses with
+   `fed_operator_confirmation_stale`. The stamped shape cannot use a token.
+   Neither shape takes a class, target list or prompt text.
+   C builds the system prompt and typed `summary` from its own records, with
+   display-safe names:
+   `Pair "<D name>" (<D platform>, key <8 hex>) with these computers, each with its standard <phone|desktop app> access? "<T name>" (key <8 hex>), "<T name>" (key <8 hex>). <access line>`
+   The last sentence is `Its vault actions wait for confirmation on each computer.`
+   for a phone, or `It gets no vault access on any of them.` for an app.
   The reply follows the system prompt's answer, including a decline. It has
   `{batch_id, device, targets}`; `device` is `{fingerprint, name, class}`
   and each frozen target is `{target_key, name, short_fp}`. The stamped
   shape's reply additionally has `request_id` (echoed), `capability` and
   `confirmer_key` (C's static key); the `{device}` reply has none of these.
-  A declined batch is observable on the local watch but not offered to D.
+   A batch whose local prompt was declined is observable on the local watch
+   but not offered to D. After an offer, D can exclude a target with reason
+   `declined`; if D accepts no targets, both watches end with outcome `declined`.
 - `callosum.remote_pairing_batch_watch` takes `{batch_id}` and streams C's
   watch objects defined in fed-wire §3.10, ending on `ended` with one result
   per target. It never includes a child window id, generation or verdict.
@@ -2228,6 +2242,9 @@ refuses with exactly these codes:
 | `fed_device_unavailable` | The selected paired D has no live pinned session. |
 | `fed_limits_unsupported` | The pinned D↔C session did not negotiate `subscribe-v1`; refuse before showing the prompt. |
 | `fed_pairing_busy` | D already has a single or batch attempt in progress, or D's batch prompt cap is full. |
+| `fed_operator_typed_confirmation_required` | This platform needs the direct caller to obtain typed approval. |
+| `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection. |
+| `fed_prompt_too_long` | The complete summary exceeds the daemon's 200 Unicode scalar prompt limit. No prompt or offer was sent. |
 
 ## Local target discovery: `callosum.push_targets_read`
 
@@ -2327,6 +2344,12 @@ it.
 | `callosum.pairing_computer_watch` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.remote_pairing_open` | Direct caller | Never federated |
+| `callosum.remote_pairing_batch_open` | Direct caller or stamped trusted app; stamped trusted app only for `{device_key, request_id}` | Never federated |
+| `callosum.remote_pairing_batch_watch` | Direct caller or stamped trusted app | Never federated |
+| `callosum.remote_pairing_batch_cancel` | Direct caller or stamped trusted app | Never federated |
+| `callosum.remote_pairing_offer_watch` | Stamped trusted app with a batch capability | Owned phone/app peer session only; see fed-wire §3.10 |
+| `callosum.remote_pairing_offer_accept` | Stamped trusted app with a batch capability | Owned phone/app peer session only; see fed-wire §3.10 |
+| `callosum.remote_pairing_offer_report` | Stamped trusted app with a batch capability | Owned phone/app peer session only; see fed-wire §3.10 |
 | `callosum.remote_pairing_watch` | Direct caller | Never federated |
 | `callosum.remote_pairing_confirm` | Direct caller | Never federated |
 | `callosum.remote_pairing_cancel` | Direct caller | Never federated |

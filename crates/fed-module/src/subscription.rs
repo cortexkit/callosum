@@ -1157,6 +1157,7 @@ pub(crate) struct SubscriptionRelay {
     health: Arc<HealthState>,
     routes: Arc<dyn WatchRoutes>,
     own_declared_operations: Option<declared_operations::OwnDeclaredOperations>,
+    batch_offers: std::sync::OnceLock<crate::remote_pairing_batch::PeerOffers>,
     entries: StdMutex<HashMap<u64, Entry>>,
     /// Set when every subscription of the session was ended together (key
     /// rotation, the daemon's drain, or the session closing). No subscription
@@ -1196,6 +1197,7 @@ impl SubscriptionRelay {
             health: parts.health,
             routes: parts.routes,
             own_declared_operations,
+            batch_offers: std::sync::OnceLock::new(),
             entries: StdMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             lane: StdMutex::new(LaneState::default()),
@@ -1239,6 +1241,14 @@ impl SubscriptionRelay {
         } else {
             None
         }
+    }
+
+    pub(crate) fn set_batch_offers(&self, offers: crate::remote_pairing_batch::PeerOffers) {
+        let _ = self.batch_offers.set(offers);
+    }
+
+    fn is_batch_watch(module: &str, op: &str) -> bool {
+        module == "callosum" && op == crate::remote_pairing_batch::OFFER_WATCH
     }
 
     /// Handle an inbound `subscribe`. The session codec has already checked
@@ -1364,6 +1374,14 @@ impl SubscriptionRelay {
             return Err(FED_NOT_EXPOSED);
         }
         let own_watch = self.own_declared_watch(module, op).is_some();
+        let batch_watch = Self::is_batch_watch(module, op);
+        if crate::remote_pairing_batch::offer_operation(module, CallSurfaceKind::Management, op)
+            && (!batch_watch
+                || self.batch_offers.get().is_none()
+                || !crate::remote_pairing_batch::class_admits(snapshot.device_class))
+        {
+            return Err("fed_not_authorized");
+        }
         if declared_operations::is_own_declared_operation_call(
             module,
             CallSurfaceKind::Management,
@@ -1373,6 +1391,7 @@ impl SubscriptionRelay {
             return Err(FED_NOT_EXPOSED);
         }
         if !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
+            && !batch_watch
             && (snapshot.module_unavailable(module)
                 || (!own_watch && snapshot.device_access_pending))
         {
@@ -1387,6 +1406,7 @@ impl SubscriptionRelay {
         // configured. An org grant of `Some([])` therefore leaves a statically
         // exposed module configured, and the exposure check refuses it.
         if !own_watch
+            && !batch_watch
             && !declared
             && !self
                 .peer
@@ -1395,7 +1415,7 @@ impl SubscriptionRelay {
         {
             return Err(FED_UNKNOWN_MODULE);
         }
-        let (concurrency, is_watch) = if own_watch {
+        let (concurrency, is_watch) = if own_watch || batch_watch {
             (WireConcurrency::ModuleManaged, true)
         } else {
             let catalog = self.catalog.borrow();
@@ -1422,11 +1442,12 @@ impl SubscriptionRelay {
             };
             (local.management_concurrency, local.is_watch_operation(op))
         };
-        if snapshot.exposure_indeterminate {
+        if snapshot.exposure_indeterminate && !batch_watch {
             return Err(FED_TARGET_UNAVAILABLE);
         }
         if NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
             || (!own_watch
+                && !batch_watch
                 && !declared
                 && !snapshot.profile_grants(&self.peer, CallSurfaceKind::Management, module, op))
         {
@@ -1440,6 +1461,9 @@ impl SubscriptionRelay {
             return Err(FED_NOT_EXPOSED);
         }
         let request = module_request(op, body).ok_or(FED_BAD_CALL)?;
+        if batch_watch {
+            crate::remote_pairing_batch::PeerOffers::watch_params(&request)?;
+        }
         if own_watch {
             let request: serde_json::Value =
                 serde_json::from_slice(&request).map_err(|_| FED_BAD_CALL)?;
@@ -1496,7 +1520,8 @@ impl SubscriptionRelay {
             cancelled,
         } = pending;
         let own_watch = self.own_declared_watch(&module, &op);
-        let declaration_fence = if own_watch.is_some() {
+        let batch_watch = Self::is_batch_watch(&module, &op);
+        let declaration_fence = if own_watch.is_some() || batch_watch {
             None
         } else {
             snapshot.declaration_only_fence(
@@ -1522,6 +1547,15 @@ impl SubscriptionRelay {
             let device_class = self.authority.device_class();
             if let Some(operations) = own_watch {
                 Ok((operations.watch(), device_class))
+            } else if batch_watch {
+                match self.batch_offers.get() {
+                    Some(offers) => offers
+                        .watch(&request)
+                        .await
+                        .map(|watch| (watch, device_class))
+                        .map_err(str::to_owned),
+                    None => Err("fed_not_authorized".into()),
+                }
             } else if declaration_fence.is_some()
                 && self
                     .authority
@@ -1549,7 +1583,11 @@ impl SubscriptionRelay {
                 // The module's own refusal is not relayed, only that the
                 // target could not take the subscription.
                 if self.take_pending(id) {
-                    let code = if error == FED_NOT_EXPOSED {
+                    let code = if batch_watch && error == "fed_not_authorized" {
+                        "fed_not_authorized"
+                    } else if batch_watch && error == "fed_bad_request" {
+                        "fed_bad_request"
+                    } else if error == FED_NOT_EXPOSED {
                         FED_NOT_EXPOSED
                     } else {
                         FED_TARGET_UNAVAILABLE
@@ -1981,6 +2019,10 @@ impl SubscriptionRelay {
                         return snapshot
                             .exposure_indeterminate
                             .then_some((id, END_NOT_EXPOSED));
+                    }
+                    if Self::is_batch_watch(&served.module, &served.op) {
+                        return (!crate::remote_pairing_batch::class_admits(snapshot.device_class))
+                            .then_some((id, END_REVOKED));
                     }
                     let still_watch = match catalog.as_ref() {
                         // A module missing from the catalog has gone away, and

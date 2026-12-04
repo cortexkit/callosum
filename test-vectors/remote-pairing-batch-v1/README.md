@@ -12,7 +12,8 @@ the operation payload, not a local route or fed-frame wrapper. An
 expected codec diagnostic substring. `refusals` contains the operation-level
 error codes, not the generic transport envelope. Both owner routes are
 represented where the payloads differ. Invalid examples start with a typed
-example and alter it after serialization.
+example and alter it after serialization. The batch open examples include a
+typed confirmation refusal detail and the request that redeems its token.
 
 The other JSON files illustrate state sequences; their outer objects are
 fixture metadata, not operation payloads. `c_watch` and `d_watch` are exact
@@ -51,6 +52,8 @@ coordinator or prove that a live session will follow the sequence.
 | `channel-loss-03-ended.json` | C does not observe the confirmed child's result; no watch resumes. |
 | `already-paired-01-offered.json` | Two offered keys: one pinned, one with a pending status receipt. |
 | `already-paired-02-excluded.json` | Neither gets a new pending start; the previous pin and receipt survive. |
+| `declined-01-partial.json` | The person excludes one otherwise eligible computer and accepts another. |
+| `declined-02-not-now.json` | The person declines both eligible computers; no children open. |
 | `result-unknown.json` | Both watches report C's unobserved terminal result. |
 | `not-granted.json` | An opened child fails without a more specific typed refusal. |
 | `lost-grant.json` | C saw a grant; D did not, so D keeps its receipt without pinning. |
