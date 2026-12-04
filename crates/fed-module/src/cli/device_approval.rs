@@ -465,8 +465,6 @@ fn self_revoke(
     unreachable!()
 }
 
-const USAGE: &str = "usage: ck callosum devices <remove <x25519-hex> [--rotate-token] [--account-file <owner-only-human-token-file>] [--store <daemon-store>]|remove --removal <removal-id>|removal-cancel <removal-id>> --credential <credential-path> --key <device-key-path> --control-url <https-base>. For other-device removal, sign in and save the human account JWT to an owner-only file, as for enroll --account-file; let the daemon sync the account device list first.";
-
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     if args
         .first()
@@ -474,7 +472,9 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     {
         return super::device_approval_ops::run(args);
     }
-    let (command, rest) = args.split_first().ok_or_else(|| CliError::usage(USAGE))?;
+    let (command, rest) = args
+        .split_first()
+        .ok_or_else(|| missing_argument("action"))?;
     super::secret_ops::run(&string_arg(command, "device action")?, rest)
 }
 

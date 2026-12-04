@@ -1,5 +1,6 @@
 //! Device-approval CLI: the daemon owns credentials, signatures and operator consent.
-use super::computer_pair::{DaemonOps, PairOps};
+use super::computer_pair::PairOps;
+use super::secret_ops::LazyDaemonOps;
 use super::*;
 use serde_json::json;
 use std::io::{BufRead, Write};
@@ -7,7 +8,6 @@ use std::io::{BufRead, Write};
 fn ops_error((code, message): (String, String)) -> CliError {
     CliError::new(EXIT_FAILURE, format!("{code}: {message}"))
 }
-const USAGE: &str = "usage: ck callosum devices list | approve [join|removal] <id> | cancel [join|removal] <id> (through the local daemon; no key or credential flags)";
 
 async fn execute(
     ops: &impl PairOps,
@@ -19,23 +19,27 @@ async fn execute(
         .iter()
         .map(|v| string_arg(v, "device approval argument"))
         .collect::<Result<Vec<_>, _>>()?;
-    let (decision, kind, id) = match words.as_slice() {
-        [action] if action == "list" => (None, None, None),
-        [action, id] if matches!(action.as_str(), "approve" | "cancel") => {
-            (Some(action), None, Some(id))
+    let action = required_argument(words.first(), "action")?;
+    let (decision, kind, id) = match action.as_str() {
+        "list" => {
+            no_extra_arguments(words.get(1))?;
+            (None, None, None)
         }
-        [action, kind, id]
-            if matches!(action.as_str(), "approve" | "cancel")
-                && matches!(kind.as_str(), "join" | "removal") =>
-        {
-            (Some(action), Some(kind), Some(id))
+        "approve" | "cancel" => {
+            let first = required_argument(words.get(1), "approval")?;
+            let (kind, id, consumed) = match first.as_str() {
+                "join" | "removal" => {
+                    (Some(first), required_argument(words.get(2), "approval")?, 3)
+                }
+                _ => (None, first, 2),
+            };
+            no_extra_arguments(words.get(consumed))?;
+            id.parse::<fed_core::rdv::device_approval::Ulid>()
+                .map_err(|_| CliError::usage("invalid approval reference; see devices list"))?;
+            (Some(action), kind, Some(id))
         }
-        _ => return Err(CliError::usage(USAGE)),
+        _ => return Err(unexpected_argument(action)),
     };
-    if let Some(id) = id {
-        id.parse::<fed_core::rdv::device_approval::Ulid>()
-            .map_err(|_| CliError::usage(USAGE))?;
-    }
     let reply = ops
         .call(crate::device_approvals::READ, json!({}))
         .await
@@ -163,27 +167,12 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         .enable_all()
         .build()
         .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
-    runtime.block_on(async {
-        let consumer = subc_client_rs::SubcConsumer::connect_default(
-            subc_client_rs::ConsumerOptions::default(),
-        )
-        .await
-        .map_err(|e| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!("could not reach the subc daemon: {e}"),
-            )
-        })?;
-        execute(
-            &DaemonOps {
-                consumer: consumer.into(),
-            },
-            args,
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-        )
-        .await
-    })
+    runtime.block_on(execute(
+        &LazyDaemonOps::default(),
+        args,
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+    ))
 }
 
 #[cfg(test)]

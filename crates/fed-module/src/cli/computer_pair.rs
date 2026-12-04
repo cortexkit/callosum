@@ -392,13 +392,11 @@ impl PairOps for DaemonOps {
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum pair --computer <name or fingerprint>";
-    let [flag, wanted] = args else {
-        return Err(CliError::usage(usage));
-    };
-    if flag != "--computer" {
-        return Err(CliError::usage(usage));
+    if let Some(flag) = args.first().filter(|flag| *flag != "--computer") {
+        return Err(unexpected_argument(flag));
     }
+    let wanted = required_argument(args.get(1), "computer for --computer")?;
+    no_extra_arguments(args.get(2))?;
     let wanted = string_arg(wanted, "--computer")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -617,17 +615,18 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
 }
 
 pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
-    let (action, wanted) = match args {
-        [action] => (string_arg(action, "hub action")?, None),
-        [action, wanted] => (
-            string_arg(action, "hub action")?,
-            Some(string_arg(wanted, "computer")?),
-        ),
-        _ => {
-            return Err(CliError::usage(
-                "usage: ck callosum hub show|set <name or fingerprint|self>|clear",
-            ))
+    let action = string_arg(required_argument(args.first(), "action")?, "hub action")?;
+    let wanted = match action.as_str() {
+        "show" | "clear" => {
+            no_extra_arguments(args.get(1))?;
+            None
         }
+        "set" => {
+            let wanted = string_arg(required_argument(args.get(1), "computer")?, "computer")?;
+            no_extra_arguments(args.get(2))?;
+            Some(wanted)
+        }
+        _ => return Err(unexpected_argument(&action)),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -670,17 +669,18 @@ pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
 }
 
 pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum share <fingerprint> <module>/<share> on|off\n       a unique paired device name is accepted as a convenience";
-    let [wanted, share, enabled] = args else {
-        return Err(CliError::usage(usage));
-    };
-    let wanted = string_arg(wanted, "device")?;
-    let share = string_arg(share, "share")?;
-    let enabled = match string_arg(enabled, "on|off")?.as_str() {
+    let wanted = string_arg(required_argument(args.first(), "fingerprint")?, "device")?;
+    let share = string_arg(required_argument(args.get(1), "module/share")?, "share")?;
+    let enabled = match string_arg(required_argument(args.get(2), "on|off")?, "on|off")?.as_str() {
         "on" => true,
         "off" => false,
-        _ => return Err(CliError::usage(usage)),
+        other => {
+            return Err(CliError::usage(format!(
+                "expected on or off, got {other:?}"
+            )))
+        }
     };
+    no_extra_arguments(args.get(3))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
