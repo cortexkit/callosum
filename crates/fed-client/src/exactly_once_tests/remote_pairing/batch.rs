@@ -408,6 +408,79 @@ async fn batch_registry_intersection_alerts_and_uses_local_names() {
 }
 
 #[tokio::test]
+async fn batch_key_disagrees_shows_only_safe_name_claims_with_local_fingerprint() {
+    let fixture = Fixture::new();
+    let known = fixture.peer.public();
+    let keys = [
+        known,
+        keypair().public(),
+        keypair().public(),
+        keypair().public(),
+    ];
+    seed(&fixture, known, None, false);
+    let mut script = Script::new(&fixture, &fixture.client(None), &keys);
+    let names = [
+        "Desk according to confirmer",
+        "Café Lab",
+        "Hidden\u{202e} text",
+        "Room \"Blue\"",
+    ];
+    for (target, name) in script.offer.targets.iter_mut().zip(names) {
+        target.name = name.into();
+        target.fingerprint = LowerHex([0xff; 16]);
+    }
+    script.publish(script.offer.clone());
+    let (card, consent) = guarded(script.prompts.recv()).await.unwrap();
+    assert_eq!(
+        card[0].name,
+        Some(format!("D's {}", &known.fingerprint()[..8]))
+    );
+    assert_eq!(card[0].offered_name, None);
+    for (target, (key, claim)) in
+        card[1..]
+            .iter()
+            .zip(keys[1..].iter().zip([Some(names[1]), None, None]))
+    {
+        assert_eq!(target.name, None);
+        assert_eq!(target.offered_name.as_deref(), claim);
+        assert_eq!(target.short_fingerprint, key.fingerprint()[..8]);
+        assert_eq!(
+            guarded(script.alerts.recv()).await.unwrap(),
+            (target.clone(), BatchAlert::KeyDisagrees)
+        );
+    }
+
+    // The registry row disappeared after the card was shown but before the person confirmed.
+    fixture
+        .store
+        .state
+        .lock()
+        .unwrap()
+        .registry
+        .remove(&(ACCOUNT.into(), known))
+        .unwrap();
+    consent.send(BatchDecision::AcceptAll).unwrap();
+    let (accept, ack) = guarded(script.accepts.recv()).await.unwrap();
+    assert!(accept.targets.is_empty());
+    assert!(accept
+        .excluded
+        .iter()
+        .all(|target| target.reason == ExclusionReason::KeyDisagrees));
+    let (alert, kind) = guarded(script.alerts.recv()).await.unwrap();
+    assert_eq!(kind, BatchAlert::KeyDisagrees);
+    assert_eq!(alert.name, None);
+    assert_eq!(alert.offered_name.as_deref(), Some(names[0]));
+    assert_eq!(alert.short_fingerprint, known.fingerprint()[..8]);
+    ack.send(()).unwrap();
+    let mut notice = script.pairing();
+    for target in &mut notice.targets {
+        target.state = TargetState::KeyDisagrees;
+    }
+    script.publish(finish(notice, BatchOutcome::Declined));
+    assert_eq!(done(&script.handle).await.targets[0].computer, alert);
+}
+
+#[tokio::test]
 async fn batch_excludes_pin_and_allocation_race_receipt_without_deleting_it() {
     let fixture = Fixture::new();
     let with_receipt = fixture.peer.public();

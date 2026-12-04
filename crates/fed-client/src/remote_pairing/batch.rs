@@ -17,13 +17,16 @@ use crate::{control::RegistryStore, OriginSession};
 
 const FINAL_NOTICE_WAIT: Duration = Duration::from_secs(30);
 
-/// A computer on the batch consent card. No identity text comes from the confirmer.
+/// A computer on the batch consent card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchConsentTarget {
     /// The offered key, including for excluded targets.
     pub target_key: wire::Key,
     /// The name from the local signed registry, absent on a key disagreement.
     pub name: Option<String>,
+    /// The confirming computer's name claim, only on `key_disagrees`. Never verified.
+    /// If shown, present it as that computer's claim alongside the local short fingerprint.
+    pub offered_name: Option<String>,
     /// The first eight characters of the fingerprint derived from the key.
     pub short_fingerprint: String,
     /// Why the target won't get a new ceremony, if excluded before consent.
@@ -134,7 +137,7 @@ pub enum BatchEnd {
 pub struct BatchProgress {
     /// Absent until the expected offer arrives.
     pub batch_id: Option<BatchId>,
-    /// In offered order. Names and fingerprints come from the device, not the confirmer.
+    /// In offered order. Verified names and fingerprints come from the device.
     pub targets: Vec<BatchTarget>,
     /// Absent while children or the watch are still live.
     pub end: Option<BatchEnd>,
@@ -563,6 +566,11 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             let target = BatchConsentTarget {
                 target_key: key,
                 name,
+                offered_name: if excluded == Some(ExclusionReason::KeyDisagrees) {
+                    displayable_offer_name(&offered.name)
+                } else {
+                    None
+                },
                 short_fingerprint: hex::encode(&Sha256::digest(key.0)[..4]),
                 excluded,
             };
@@ -593,7 +601,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             capability: self.route.capability(),
         };
         let mut children = Vec::new();
-        for mut computer in targets {
+        for (mut computer, offered) in targets.into_iter().zip(&offer.targets) {
             let target_key = computer.target_key;
             if computer.excluded.is_none() {
                 let accepted = match &decision {
@@ -606,7 +614,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
                 }
             }
             if computer.excluded.is_none() {
-                if let Some(child) = self.allocate(&mut computer).await? {
+                if let Some(child) = self.allocate(&mut computer, &offered.name).await? {
                     params.targets.push(target_key);
                     update_target(&self.progress, target_key, |target| {
                         target.attempt_ref = Some(child.guard.active.start);
@@ -626,12 +634,17 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
         Ok((params, children))
     }
 
-    async fn allocate(&self, computer: &mut BatchConsentTarget) -> Result<Option<Child>, BatchEnd> {
+    async fn allocate(
+        &self,
+        computer: &mut BatchConsentTarget,
+        offered_name: &str,
+    ) -> Result<Option<Child>, BatchEnd> {
         // A registry removal during the consent card cannot add or substitute
         // a key. Re-read candidates for the same key before installing it.
         let (target, _) = self.registry(computer.target_key).await?;
         let Some(target) = target else {
             computer.name = None;
+            computer.offered_name = displayable_offer_name(offered_name);
             computer.excluded = Some(ExclusionReason::KeyDisagrees);
             self.hooks.alert(computer, BatchAlert::KeyDisagrees);
             return Ok(None);
@@ -732,6 +745,10 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             };
         });
     }
+}
+
+fn displayable_offer_name(name: &str) -> Option<String> {
+    (!name.contains('"') && fed_core::pairing::display_safe(name) == name).then(|| name.to_owned())
 }
 
 fn store_end(error: CoordinatorError) -> BatchEnd {
