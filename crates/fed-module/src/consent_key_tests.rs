@@ -436,8 +436,8 @@ fn the_caller_rule_needs_a_phone_harness_and_a_verified_release_build() {
 }
 
 /// The forwarder is the one place a peer call can skip the exposure check.
-/// Only the two fixed lists of built-in phone operations and a module's
-/// declaration grant for a release-proven phone may stand in for exposure.
+/// Only the fixed lists of built-in operations and a module's declaration
+/// grant for a release-proven phone may stand in for exposure.
 #[test]
 fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     let source = include_str!("forwarder.rs");
@@ -456,11 +456,17 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
             .count(),
         1
     );
+    assert_eq!(
+        production
+            .matches("let batch_offer = crate::remote_pairing_batch::offer_operation(")
+            .count(),
+        1
+    );
     for guarded in [
-        "!consent_key_call\n            && !own_declared_operation_call\n            && !declared\n            && !peer.configured_module(",
-        "!consent_key_call\n            && !own_declared_operation_call\n            && !declared\n            && !surface.exposed(",
-        "if call.authority_snapshot.device_access_pending\n            && call.authority_snapshot.effective_verified\n            && !consent_key_call\n            && !own_declared_operation_call",
-        "if !consent_key_call\n            && !own_declared_operation_call\n            && !call\n                .authority_snapshot\n                .device_selects(",
+        "!consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !peer.configured_module(",
+        "!consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !surface.exposed(",
+        "if call.authority_snapshot.device_access_pending\n            && call.authority_snapshot.effective_verified\n            && !consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer",
+        "if !consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !call\n                .authority_snapshot\n                .device_selects(",
     ] {
         assert_eq!(production.matches(guarded).count(), 1, "{guarded}");
     }
@@ -485,4 +491,5 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
         2
     );
     assert_eq!(production.matches("own_declared_operation_call").count(), 9);
+    assert_eq!(production.matches("batch_offer").count(), 11);
 }

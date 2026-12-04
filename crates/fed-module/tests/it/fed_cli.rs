@@ -168,9 +168,16 @@ fn help_at_every_command_level_without_a_store() {
         ),
         ("peer", &["set-profile"]),
         ("peer set-profile", &["--peer", "--profile"]),
-        ("remote-pair", &["allow", "add", "devices", "set-profile"]),
+        (
+            "remote-pair",
+            &["allow", "add", "add-all", "devices", "set-profile"],
+        ),
         ("remote-pair allow", &["--classes", "--off"]),
         ("remote-pair add", &["--class"]),
+        (
+            "remote-pair add-all",
+            &["<device>", "full fingerprint", "result each computer"],
+        ),
         ("remote-pair devices", &["devices"]),
         (
             "remote-pair set-profile",

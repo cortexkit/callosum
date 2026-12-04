@@ -127,6 +127,11 @@ impl PeerAdmission {
             return Err("fed_unknown_module");
         }
         if crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&method)
+            || crate::remote_pairing_batch::offer_operation(
+                module,
+                CallSurfaceKind::Management,
+                method,
+            )
             || !state.share_operations.iter().any(|entry| {
                 matches!(entry,
                 ExposeEntry::Operation { module: m, operation: op } if m == module && op == method)

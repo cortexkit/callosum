@@ -2230,16 +2230,23 @@ impl ConnectionManager {
             .admission
             .bind_session(handle.clone(), &negotiated, poisoned)?;
         drop(prepared.settled_hello_log);
+        let class = self
+            .link
+            .admission
+            .roster_entry()
+            .and_then(|entry| entry.device_class);
+        let batch_device = match class {
+            Some(DeviceClass::Phone) => Some(fed_core::remote_pair::Class::Phone),
+            Some(DeviceClass::App) => Some(fed_core::remote_pair::Class::App),
+            _ => None,
+        }
+        .map(|class| (class, negotiated.peer_supports_subscriptions()));
         let remote_pairing = prepared
             .remote_pairing_generation
-            .filter(|_| {
-                negotiated.peer_supports_remote_pairing()
-                    && self
-                        .link
-                        .admission
-                        .roster_entry()
-                        .and_then(|entry| entry.device_class)
-                        == Some(DeviceClass::Computer)
+            .filter(|generation| {
+                (batch_device.is_some() && *generation > 0)
+                    || (class == Some(DeviceClass::Computer)
+                        && negotiated.peer_supports_remote_pairing())
             })
             .map(|generation| {
                 let control = crate::remote_pair_runtime::Control {
@@ -2252,6 +2259,7 @@ impl ConnectionManager {
                     unanswered_open: Arc::new(AtomicBool::new(false)),
                     ambiguous_open: Arc::new(AtomicBool::new(false)),
                     last_opened: Arc::new(AtomicU64::new(0)),
+                    batch_device,
                 };
                 control.observe_driver(&mut driver);
                 self.link

@@ -89,8 +89,30 @@ pub(super) async fn start_computer(
     script: &str,
     configure_profile: impl FnOnce(&mut Value),
 ) -> (DaemonRig, PathBuf, String) {
+    start_computer_with_roster(
+        binary,
+        key,
+        peer,
+        peer_address,
+        script,
+        configure_profile,
+        |_| {},
+    )
+    .await
+}
+
+async fn start_computer_with_roster(
+    binary: &Path,
+    key: &DeviceKeypair,
+    peer: PublicKey,
+    peer_address: Option<&str>,
+    script: &str,
+    configure_profile: impl FnOnce(&mut Value),
+    configure_store: impl FnOnce(&Path),
+) -> (DaemonRig, PathBuf, String) {
     let rig = unique_temp_dir("remote-pairing-computer");
     let store = seed_computer_roster(&rig, peer);
+    configure_store(&store);
     let key_path = rig.join("key");
     key.save(&key_path).unwrap();
     let credential = rig.join("account.json");
@@ -262,4 +284,314 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
         .find(|row| row["fingerprint"] == d.public().fingerprint())
         .unwrap();
     assert!(phone["vault_held"].is_null());
+}
+
+#[tokio::test]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn remote_pairing_batch_two_daemons_grant_only_after_d_reports() {
+    use crate::common::conformance_peer::ReadOutcome;
+    use fed_core::frame::{subscription_header, CallFrameKind, CallSurface, FedHeader};
+    use fed_core::remote_pair_batch as b;
+    use fed_module::remote_pairing_batch::*;
+
+    let daemon_path = std::env::var_os("CALLOSUM_OPERATOR_TEST_DAEMON")
+        .expect("set CALLOSUM_OPERATOR_TEST_DAEMON");
+    let binary = ckdev_binary(PathBuf::from(daemon_path));
+    let (c, t, d) = (
+        DeviceKeypair::generate().unwrap(),
+        DeviceKeypair::generate().unwrap(),
+        DeviceKeypair::generate().unwrap(),
+    );
+    let (target, target_store, target_addr) =
+        daemon(&binary, &t, c.public(), None, "approve\n").await;
+    let (confirmer, confirmer_store, confirmer_addr) = start_computer_with_roster(&binary, &c, t.public(), Some(&target_addr), "approve\n", |settings| {
+        settings["peers"][0]["name"] = json!("T");
+        settings["peers"].as_array_mut().unwrap().push(json!({"name":"D","public_key_hex":d.public().to_hex(),"bind_identity":{"session":"batch-phone"}}));
+    }, |store| {
+        crate::common::seed_roster_class(store, d.public(), Some("phone"), None);
+        rusqlite::Connection::open(store).unwrap().execute("UPDATE roster SET ceremony_counter = 1 WHERE peer_pubkey_hex = ?1", [d.public().to_hex()]).unwrap();
+    }).await;
+    seed_registry(
+        &target_store,
+        &[
+            (c.public(), "Confirmer", "linux", r#"["fed-serve"]"#),
+            (d.public(), "Phone", "ios", "[]"),
+        ],
+    );
+    seed_registry(&confirmer_store, &[(d.public(), "Phone", "ios", "[]")]);
+    let t_client = SubcConsumer::connect(&target.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let c_client = SubcConsumer::connect(&confirmer.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    call(
+        &t_client,
+        REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+        json!({"fingerprint":c.public().fingerprint(),"phone":true,"app":false}),
+    )
+    .await
+    .unwrap();
+
+    let phone_key = confirmer.rig.join("phone.key");
+    d.save(&phone_key).unwrap();
+    let params = crate::common::conformance::serving::hello_params(
+        "a2a2a2a2-a2a2-42a2-82a2-a2a2a2a2a2a2",
+        &["mgmt-v1", "subscribe-v1"],
+        "e2e2e2e2-e2e2-42e2-82e2-e2e2e2e2e2e2",
+    );
+    let mut device =
+        ConformancePeer::dial(&confirmer_addr, &phone_key, &c.public().to_hex(), params).await;
+    assert!(device.hello().await.peer_supports_subscriptions());
+    device.keepalives_during_hold(true);
+    let subscribe = subscription_header(&FedHeader::Subscribe {
+        id: 1,
+        module: "callosum".into(),
+        op: OFFER_WATCH.into(),
+    })
+    .unwrap();
+    device.send_frame(&subscribe, b"{}").await;
+    batch_peer_frame(&mut device, |header| {
+        matches!(header, FedHeader::Open { id: 1 })
+    })
+    .await;
+
+    for (seq, op, params) in [
+        (1, BATCH_OPEN, json!({"device": d.public().fingerprint()})),
+        (2, BATCH_CANCEL, json!({"batch_id": "42".repeat(16)})),
+    ] {
+        device
+            .call(
+                seq,
+                "callosum",
+                Some(&CallSurface::Management),
+                Some(true),
+                None,
+                10_000,
+                &json!({"method":op, "params":params}),
+            )
+            .await;
+        let frame = batch_peer_frame(&mut device, |header| matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == seq)).await;
+        assert!(
+            matches!(
+                frame.header,
+                FedHeader::CallFrame {
+                    kind: CallFrameKind::Error,
+                    ..
+                }
+            ),
+            "peer reached a local batch operation: {frame:?}"
+        );
+    }
+
+    // A single open blocks the batch until cancellation settles. It also
+    // waits for the confirmer-to-target session without spending an operator prompt.
+    let single = tokio::time::timeout(WAIT, async {
+        loop {
+            match call(&c_client, REMOTE_PAIRING_OPEN_OPERATION, json!({"target":t.public().fingerprint(),"device":d.public().fingerprint(),"class":"phone"})).await {
+                Ok(reply) => break reply["attempt_id"].clone(),
+                Err(CallError::Module(error)) if error.code == "fed_target_unavailable" => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(other) => panic!("could not open single: {other:?}"),
+            }
+        }
+    }).await.unwrap();
+    let batch_params = json!({"device":d.public().fingerprint()});
+    assert!(
+        matches!(call(&c_client, BATCH_OPEN, batch_params.clone()).await, Err(CallError::Module(error)) if error.code == "fed_pairing_busy")
+    );
+    let mut single_watch = c_client
+        .subscribe(
+            route(),
+            identity(),
+            request(REMOTE_PAIRING_WATCH_OPERATION, json!({})),
+            SubscribeOptions::default(),
+        )
+        .await
+        .unwrap();
+    call(
+        &c_client,
+        REMOTE_PAIRING_CANCEL_OPERATION,
+        json!({"attempt_id":single}),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let value: Value =
+                serde_json::from_slice(&single_watch.events().recv().await.unwrap()).unwrap();
+            if value["state"] == "expired" {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let open: b::PairedDeviceOpenReply =
+        serde_json::from_value(call(&c_client, BATCH_OPEN, batch_params).await.unwrap()).unwrap();
+    let mut local = c_client
+        .subscribe(
+            route(),
+            identity(),
+            request(BATCH_WATCH, json!({"batch_id":open.batch_id})),
+            SubscribeOptions::default(),
+        )
+        .await
+        .unwrap();
+    let first = batch_device_notice(&mut device).await;
+    assert_eq!(
+        (first.batch_id, first.state),
+        (open.batch_id, b::BatchState::Offered)
+    );
+    assert_eq!(open.targets.len(), 1);
+    let accepted_key = b::LowerHex(*t.public().as_bytes());
+    assert_eq!(first.targets[0].target_key, accepted_key);
+    let accept = b::OfferAcceptParams {
+        batch_id: open.batch_id,
+        targets: vec![accepted_key],
+        excluded: vec![],
+        capability: None,
+    };
+    device
+        .call(
+            3,
+            "callosum",
+            Some(&CallSurface::Management),
+            Some(true),
+            None,
+            10_000,
+            &json!({"method":OFFER_ACCEPT,"params":accept}),
+        )
+        .await;
+    let opened = loop {
+        let notice = batch_device_notice(&mut device).await;
+        if notice.targets[0].state == b::TargetState::Opened {
+            break notice.targets[0].clone();
+        }
+    };
+    let mut stream = TcpStream::connect(&target_addr).await.unwrap();
+    let mut noise = initiate_remote_pairing(
+        &mut stream,
+        std::sync::Arc::new(d.clone()),
+        t.public(),
+        Purpose::Pair,
+        Mode::Direct,
+    )
+    .await
+    .unwrap();
+    let Frame::Window(binding) = receive(&mut noise, &mut stream).await else {
+        panic!("missing remote pairing window");
+    };
+    assert_eq!(binding.confirmer_key, *c.public().as_bytes());
+    assert_eq!(opened.window_id.unwrap().0, binding.window.id);
+    let dh = noise.handshake_hash();
+    let device_key = d.public();
+    let target_key = t.public();
+    let exchange = wire::Exchange {
+        binding: &binding,
+        device_key: device_key.as_bytes(),
+        target_key: target_key.as_bytes(),
+        mode: Mode::Direct,
+        handshake_hash: &dh,
+    };
+    let nonce = [37; 32];
+    let commit = exchange.commitment(&nonce);
+    noise
+        .send_all(&mut stream, &Frame::Commit(commit).encode())
+        .await
+        .unwrap();
+    let Frame::Nonce(other) = receive(&mut noise, &mut stream).await else {
+        panic!("missing nonce");
+    };
+    noise
+        .send_all(&mut stream, &Frame::Reveal(nonce).encode())
+        .await
+        .unwrap();
+    let digest = b::LowerHex(exchange.transcript_hash(&commit, &other, &nonce));
+    let report = b::OfferReportParams {
+        batch_id: open.batch_id,
+        target_key: accepted_key,
+        window_id: b::LowerHex(binding.window.id),
+        generation: b::Generation(binding.window.generation),
+        transcript_hash: digest,
+        capability: None,
+    };
+    device
+        .call(
+            4,
+            "callosum",
+            Some(&CallSurface::Management),
+            Some(true),
+            None,
+            10_000,
+            &json!({"method":OFFER_REPORT,"params":report}),
+        )
+        .await;
+    let verdict = loop {
+        let notice = batch_device_notice(&mut device).await;
+        if let Some(verdict) = notice.targets[0].verdict.clone() {
+            break verdict;
+        }
+    };
+    assert_eq!(verdict.transcript_hash, digest);
+    assert_eq!(
+        (verdict.window_id, verdict.generation),
+        (report.window_id, report.generation)
+    );
+    noise
+        .send_all(&mut stream, &Frame::Match(true).encode())
+        .await
+        .unwrap();
+    assert!(
+        matches!(receive(&mut noise, &mut stream).await, Frame::Result(Outcome::Granted { target_key, .. }) if target_key == accepted_key.0)
+    );
+    let end: b::BatchWatchReply = tokio::time::timeout(WAIT, async {
+        loop {
+            let state: b::BatchWatchReply =
+                serde_json::from_slice(&local.events().recv().await.unwrap()).unwrap();
+            if state.state == b::BatchState::Ended {
+                break state;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end.targets[0].state, b::TargetState::Granted);
+    let ended = batch_device_notice(&mut device).await;
+    assert_eq!(ended.targets[0].state, b::TargetState::Granted);
+
+    async fn batch_peer_frame(
+        peer: &mut ConformancePeer,
+        wanted: impl Fn(&FedHeader) -> bool,
+    ) -> fed_core::frame::FedFrame {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match peer.read(WAIT).await {
+                    ReadOutcome::Frame(frame) if wanted(&frame.header) => return *frame,
+                    ReadOutcome::Frame(frame)
+                        if matches!(
+                            frame.header,
+                            FedHeader::SubscriptionRefused { .. }
+                                | FedHeader::CallFrame {
+                                    kind: CallFrameKind::Error,
+                                    ..
+                                }
+                        ) =>
+                    {
+                        panic!("batch operation refused: {frame:?}")
+                    }
+                    ReadOutcome::Frame(_) => {}
+                    other => panic!("batch session ended: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("expected batch frame")
+    }
+
+    async fn batch_device_notice(peer: &mut ConformancePeer) -> b::OfferWatchReply {
+        let frame =
+            batch_peer_frame(peer, |header| matches!(header, FedHeader::Notice { id: 1 })).await;
+        serde_json::from_slice(&frame.body).unwrap()
+    }
 }

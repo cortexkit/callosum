@@ -341,7 +341,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
                 "scope-on-behalf-of/v1".into(), "flow-scopes/v1".into(),
                 "flow-identity-scopes/v1".into(), "agent-run-scopes/v1".into(),
-                subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into()],
+                subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
+                subc_protocol::peer::OPERATOR_APP_CAPABILITY.into()],
             requires: Vec::new(),
             must_never_reach: Vec::new(),
         }))
@@ -580,7 +581,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Cancels a QR or computer pairing window; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
-            ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().map(|&(name, description, mutate)| ManagementOperation {
+            ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
                 name: name.into(), description: Some(description.into()),
                 kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
             })).collect(),
@@ -613,6 +614,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         PEER_KEYS_WATCH_OPERATION,
         REMOTE_PROVIDERS_WATCH_OPERATION,
         PAIRING_COMPUTER_WATCH_OPERATION,
+        fed_module::remote_pairing_batch::BATCH_WATCH,
+        fed_module::remote_pairing_batch::OFFER_WATCH,
     ] {
         manifest.operation_delivery.insert(
             watch.into(),
@@ -755,6 +758,7 @@ async fn run_module(
         push_device_reader: std::sync::Mutex::new(None),
         account_source: std::sync::Mutex::new(None),
         push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        batch_app_routes: Default::default(),
         candidate_updates: std::sync::OnceLock::new(),
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
@@ -1470,6 +1474,7 @@ struct FedModuleHandlerState {
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     account_source: std::sync::Mutex<Option<Arc<fed_module::secret_source::SecretSource>>>,
     push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
+    batch_app_routes: std::sync::Mutex<std::collections::HashMap<(u16, u32), CancellationToken>>,
     candidate_updates:
         std::sync::OnceLock<tokio::sync::watch::Receiver<fed_module::rdv_control::CandidateSet>>,
     device_keypair: std::sync::Mutex<Option<Arc<DeviceKeypair>>>,
@@ -2010,6 +2015,34 @@ impl ModuleHandler for FedModuleHandler {
                 computer_pairing::cancel(self.state.cpair.get(), caller.as_ref(), &request.value)
                     .await
             }
+            fed_module::remote_pairing_batch::BATCH_OPEN
+            | fed_module::remote_pairing_batch::BATCH_WATCH
+            | fed_module::remote_pairing_batch::BATCH_CANCEL
+            | fed_module::remote_pairing_batch::OFFER_WATCH
+            | fed_module::remote_pairing_batch::OFFER_ACCEPT
+            | fed_module::remote_pairing_batch::OFFER_REPORT => {
+                let app_route = self
+                    .state
+                    .batch_app_routes
+                    .lock()
+                    .unwrap()
+                    .get(&(route.channel, route.epoch))
+                    .cloned();
+                let hub =
+                    self.state.peer_keys.lock().ok().and_then(|runtime| {
+                        runtime.as_ref().map(|runtime| runtime.remote_pairing())
+                    });
+                fed_module::remote_pairing_batch::handle(
+                    hub.as_ref(),
+                    caller.as_ref(),
+                    app_route,
+                    &request.method,
+                    &body,
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
             REMOTE_PAIRING_OPEN_OPERATION
             | REMOTE_PAIRING_WATCH_OPERATION
             | REMOTE_PAIRING_CONFIRM_OPERATION
@@ -2185,6 +2218,21 @@ impl ModuleHandler for FedModuleHandler {
         &self,
         req: &subc_client_rs::RouteBindRequest,
     ) -> subc_client_rs::BindDecision {
+        let route = (req.handle.channel, req.handle.epoch);
+        {
+            let mut apps = self.state.batch_app_routes.lock().unwrap();
+            if let Some(old) = apps.remove(&route) {
+                old.cancel();
+            }
+            if req
+                .peer
+                .operator_app
+                .as_ref()
+                .is_some_and(|stamp| stamp.app == "alfonso-desktop")
+            {
+                apps.insert(route, CancellationToken::new());
+            }
+        }
         self.state
             .push_callers
             .lock()
@@ -2201,6 +2249,15 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        if let Some(ended) = self
+            .state
+            .batch_app_routes
+            .lock()
+            .unwrap()
+            .remove(&(handle.channel, handle.epoch))
+        {
+            ended.cancel();
+        }
         self.state
             .push_callers
             .lock()
@@ -2209,6 +2266,9 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn on_connection_end(&self, end: ConnectionEnd) {
+        for (_, ended) in self.state.batch_app_routes.lock().unwrap().drain() {
+            ended.cancel();
+        }
         self.state
             .push_callers
             .lock()
@@ -3593,6 +3653,39 @@ mod tests {
         assert!(handler.state.push_callers.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn remote_pairing_batch_app_stamp_is_bound_to_the_route() {
+        let handler = test_handler();
+        let handle = subc_client_rs::RouteHandle::detached(7, 3);
+        let mut req = subc_client_rs::RouteBindRequest::new(
+            handle,
+            subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            subc_protocol::BindIdentity::new("test", "test"),
+        )
+        .with_principal(subc_protocol::Principal::Direct);
+        handler.on_bind(&req).await;
+        assert!(handler.state.batch_app_routes.lock().unwrap().is_empty());
+        req.peer.operator_app = Some(subc_protocol::peer::OperatorApp::new("another-app", 42));
+        handler.on_bind(&req).await;
+        assert!(handler.state.batch_app_routes.lock().unwrap().is_empty());
+        req.peer.operator_app = Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42));
+        handler.on_bind(&req).await;
+        let token = handler
+            .state
+            .batch_app_routes
+            .lock()
+            .unwrap()
+            .get(&(7, 3))
+            .unwrap()
+            .clone();
+        assert!(!token.is_cancelled());
+        handler.on_route_gone(&handle).await;
+        assert!(token.is_cancelled());
+        assert!(handler.state.batch_app_routes.lock().unwrap().is_empty());
+    }
+
     /// Every local management call leaves one `callosum` DEBUG line starting
     /// `local ` with
     /// the operation, the caller, the outcome and the elapsed time, and never
@@ -3617,6 +3710,7 @@ mod tests {
             push_device_reader: std::sync::Mutex::new(None),
             account_source: std::sync::Mutex::new(None),
             push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            batch_app_routes: Default::default(),
             candidate_updates: std::sync::OnceLock::new(),
             device_keypair: std::sync::Mutex::new(None),
             peer_keys: std::sync::Mutex::new(None),
@@ -3856,6 +3950,7 @@ mod tests {
                 push_device_reader: std::sync::Mutex::new(None),
                 account_source: std::sync::Mutex::new(None),
                 push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                batch_app_routes: Default::default(),
                 candidate_updates: std::sync::OnceLock::new(),
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),

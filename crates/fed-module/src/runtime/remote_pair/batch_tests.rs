@@ -1,0 +1,846 @@
+use super::*;
+use crate::{
+    forwarder::DispatchOutcome,
+    remote_pairing_batch::{PeerOffers, OFFER_ACCEPT, OFFER_REPORT, OFFER_WATCH},
+};
+use fed_core::remote_pair_batch as b;
+use serde_json::json;
+
+struct NoticeRecorder(mpsc::UnboundedSender<serde_json::Value>);
+
+#[async_trait::async_trait]
+impl crate::config_consent::ModuleService for NoticeRecorder {
+    async fn call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        _: Duration,
+    ) -> Result<serde_json::Value, crate::config_consent::ServiceError> {
+        assert_eq!(method, "notice.post");
+        self.0.send(params).unwrap();
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn remote_pair_batch_production_builders_match_v1_samples() {
+    let rig = Rig::new();
+    let link = rig.control().await;
+    batch::check_batch_vectors(&rig.hub, link.control.clone()).await;
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+fn request(op: &str, params: impl serde::Serialize) -> Vec<u8> {
+    serde_json::to_vec(&json!({"method": op, "params": params})).unwrap()
+}
+
+fn class(rig: &Rig, key: PublicKey, class: &str) -> u64 {
+    rig.db().execute(
+        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter)
+         VALUES (?1, 'local_verified', 1, 0, ?2, 1)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET device_class = excluded.device_class",
+        rusqlite::params![key.to_hex(), class],
+    ).unwrap();
+    rig.fixture
+        .store
+        .remote_pair_verified_generation(key, class)
+        .unwrap()
+        .unwrap()
+}
+
+async fn d_peer(rig: &Rig, key: &DeviceKeypair, subscriptions: bool) -> Link {
+    let generation = class(rig, key.public(), "phone");
+    let link = rig
+        .control_for(
+            key,
+            generation,
+            "Example phone",
+            Some((Class::Phone, subscriptions)),
+        )
+        .await;
+    assert!(rig.hub.register(link.control.clone()));
+    link
+}
+
+async fn t_peer(rig: &Rig, key: &DeviceKeypair, name: &str) -> Link {
+    let generation = class(rig, key.public(), "computer");
+    let link = rig.control_for(key, generation, name, None).await;
+    assert!(rig.hub.register(link.control.clone()));
+    link
+}
+
+fn params(d: &Link) -> b::BatchOpenParams {
+    serde_json::from_value(json!({"device": d.control.key.fingerprint()})).unwrap()
+}
+
+fn peer(rig: &Rig, d: &Link) -> PeerOffers {
+    PeerOffers::new(rig.hub.clone(), d.control.key, d.control.session)
+}
+
+fn open_reply(batch: &batch::Batch) -> b::PairedDeviceOpenReply {
+    let bytes = serde_json::to_vec(&batch.reply()).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn offer_watch(watch: &mut dyn crate::subscription::ModuleWatch) -> b::OfferWatchReply {
+    serde_json::from_slice(&timeout(WAIT, watch.next()).await.unwrap().unwrap()).unwrap()
+}
+
+fn key(t: &Link) -> b::Key {
+    b::LowerHex(*t.control.key.as_bytes())
+}
+
+fn report(
+    id: b::BatchId,
+    t: &Link,
+    attempt: wire::Attempt,
+    digest: [u8; 32],
+) -> b::OfferReportParams {
+    b::OfferReportParams {
+        batch_id: id,
+        target_key: key(t),
+        window_id: b::LowerHex(attempt.window.id),
+        generation: b::Generation(attempt.window.generation),
+        transcript_hash: b::LowerHex(digest),
+        capability: None,
+    }
+}
+
+fn ok(outcome: DispatchOutcome) {
+    let DispatchOutcome::Response {
+        body,
+        binary: false,
+    } = outcome
+    else {
+        panic!("expected a JSON response: {outcome:?}")
+    };
+    assert_eq!(
+        serde_json::from_slice::<b::EmptyReply>(&body).unwrap(),
+        b::EmptyReply {}
+    );
+}
+
+async fn start(rig: &Rig, d: &Link, approved: bool) -> Arc<batch::Batch> {
+    let picked = rig.hub.select_batch(&params(d), None).await.unwrap();
+    let batch = rig.hub.begin_batch(picked, true).unwrap();
+    rig.hub.answer_batch(&batch, approved).await;
+    batch
+}
+
+fn attempt(n: u8) -> wire::Attempt {
+    wire::Attempt {
+        window: wire::Window {
+            id: [n; 16],
+            generation: std::num::NonZeroU64::new(n.into()).unwrap(),
+        },
+        transcript_hash: [n; 32],
+    }
+}
+
+async fn opened(rig: &Rig, d: &Link, t: &mut Link, proof: wire::Attempt) {
+    assert!(
+        matches!(t.next().await, FedHeader::RemotePairOpen { device_key, class: Class::Phone } if device_key == *d.control.key.as_bytes())
+    );
+    rig.hub
+        .control_frame(&t.control, Frame::Opened(proof.window))
+        .await;
+}
+
+async fn code(rig: &Rig, t: &Link, proof: wire::Attempt) {
+    rig.hub
+        .control_frame(
+            &t.control,
+            Frame::Code {
+                attempt: proof,
+                code: wire::code(&proof.transcript_hash),
+            },
+        )
+        .await;
+}
+
+async fn no_frame(t: &mut Link) {
+    assert!(timeout(Duration::from_millis(40), t.next()).await.is_err());
+}
+
+async fn target_relay_exchange(
+    c: &Rig,
+    t: &DeviceKeypair,
+    pending: &[b::Key],
+    window: wire::Window,
+) -> wire::Hash {
+    let d_key = c.device.public();
+    let t_key = t.public();
+    assert!(t_key.as_bytes() < d_key.as_bytes());
+    let (mut t_io, mut d_io) = tokio::io::duplex(4096);
+    let (initiator, responder) = tokio::join!(
+        initiate_remote_pairing(
+            &mut t_io,
+            Arc::new(t.clone()),
+            d_key,
+            wire::Purpose::Pair,
+            wire::Mode::TargetRelay
+        ),
+        async {
+            let msg1 = read_handshake_record::<96>(&mut d_io).await.unwrap();
+            let hello = fed_core::pairing::remote_pairing_trial(
+                &msg1,
+                Arc::new(c.device.clone()),
+                wire::Purpose::Pair,
+                wire::Mode::TargetRelay,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                pending.contains(&b::LowerHex(*hello.initiator_static.as_bytes())),
+                "D rejects an unprepared target relay"
+            );
+            hello
+                .finish()
+                .unwrap()
+                .send_message2(&mut d_io)
+                .await
+                .unwrap()
+        }
+    );
+    let mut t = DeviceLeg {
+        client: t_io,
+        noise: initiator.unwrap(),
+    };
+    let mut d = DeviceLeg {
+        client: d_io,
+        noise: responder,
+    };
+    let binding = wire::Binding {
+        window,
+        class: Class::Phone,
+        confirmer_key: *c.fixture.local.public().as_bytes(),
+        confirmer_name: wire::ConfirmerName::new("Confirmer".into()).unwrap(),
+    };
+    t.send(Frame::Window(binding.clone())).await;
+    assert_eq!(d.next().await, Frame::Window(binding.clone()));
+    let t_hash = t.noise.handshake_hash();
+    let d_hash = d.noise.handshake_hash();
+    let d_exchange = wire::Exchange {
+        binding: &binding,
+        device_key: d_key.as_bytes(),
+        target_key: t_key.as_bytes(),
+        mode: wire::Mode::TargetRelay,
+        handshake_hash: &d_hash,
+    };
+    let t_exchange = wire::Exchange {
+        handshake_hash: &t_hash,
+        ..d_exchange
+    };
+    let (d_nonce, t_nonce) = ([1; 32], [2; 32]);
+    let commit = d_exchange.commitment(&d_nonce);
+    d.send(Frame::Commit(commit)).await;
+    assert_eq!(
+        t.next().await,
+        Frame::Commit(t_exchange.commitment(&d_nonce))
+    );
+    t.send(Frame::Nonce(t_nonce)).await;
+    assert_eq!(d.next().await, Frame::Nonce(t_nonce));
+    d.send(Frame::Reveal(d_nonce)).await;
+    assert_eq!(t.next().await, Frame::Reveal(d_nonce));
+    let digest = d_exchange.transcript_hash(&commit, &t_nonce, &d_nonce);
+    assert_eq!(
+        digest,
+        t_exchange.transcript_hash(&commit, &t_nonce, &d_nonce)
+    );
+    digest
+}
+
+#[tokio::test]
+async fn remote_pair_batch_declined_prompt_does_not_offer_or_open() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+    let mut watch = peer(&rig, &d)
+        .watch(&request(OFFER_WATCH, json!({})))
+        .await
+        .unwrap();
+    let batch = start(&rig, &d, false).await;
+    assert!(timeout(Duration::from_millis(40), watch.next())
+        .await
+        .is_err());
+    no_frame(&mut t).await;
+    let state: b::BatchWatchReply =
+        serde_json::from_slice(&serde_json::to_vec(&*batch.subscribe().borrow()).unwrap()).unwrap();
+    assert_eq!(state.outcome, Some(b::BatchOutcome::Declined));
+    assert_eq!(state.targets[0].state, b::TargetState::Skipped);
+    assert_eq!(state.targets[0].code, Some(b::TargetCode::Declined));
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+#[tokio::test]
+async fn remote_pair_batch_accept_partition_and_non_owner() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let foreign = d_peer(&rig, &DeviceKeypair::generate().unwrap(), true).await;
+    let mut t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+    let b = start(&rig, &d, true).await;
+    let id = open_reply(&b).batch_id;
+    let requester = peer(&rig, &d);
+    let intruder = peer(&rig, &foreign);
+    let mut only_own = intruder
+        .watch(&request(OFFER_WATCH, json!({})))
+        .await
+        .unwrap();
+    assert!(timeout(Duration::from_millis(40), only_own.next())
+        .await
+        .is_err());
+    let decline = b::OfferAcceptParams {
+        batch_id: id,
+        targets: vec![],
+        excluded: vec![b::ExcludedTarget {
+            target_key: key(&t),
+            reason: b::ExclusionReason::Declined,
+        }],
+        capability: None,
+    };
+    assert!(matches!(
+        intruder
+            .serve(OFFER_ACCEPT, &request(OFFER_ACCEPT, &decline))
+            .await,
+        DispatchOutcome::BuiltinError {
+            code: "fed_pairing_not_found",
+            ..
+        }
+    ));
+    assert!(matches!(
+        intruder
+            .serve(
+                OFFER_REPORT,
+                &request(OFFER_REPORT, report(id, &t, attempt(9), [0; 32]))
+            )
+            .await,
+        DispatchOutcome::BuiltinError {
+            code: "fed_pairing_not_found",
+            ..
+        }
+    ));
+    assert!(matches!(
+        requester
+            .serve(
+                OFFER_ACCEPT,
+                &request(
+                    OFFER_ACCEPT,
+                    json!({"batch_id":id,"targets":[],"excluded":[]})
+                )
+            )
+            .await,
+        DispatchOutcome::BuiltinError {
+            code: "fed_bad_request",
+            ..
+        }
+    ));
+    no_frame(&mut t).await;
+    let mut watch = requester
+        .watch(&request(OFFER_WATCH, json!({})))
+        .await
+        .unwrap();
+    assert_eq!(offer_watch(&mut *watch).await.state, b::BatchState::Offered);
+    ok(requester
+        .serve(OFFER_ACCEPT, &request(OFFER_ACCEPT, &decline))
+        .await);
+    let end = offer_watch(&mut *watch).await;
+    assert_eq!(end.outcome, Some(b::BatchOutcome::Declined));
+    assert_eq!(end.targets[0].state, b::TargetState::Declined);
+    ok(requester
+        .serve(
+            OFFER_ACCEPT,
+            &request(
+                OFFER_ACCEPT,
+                b::OfferAcceptParams {
+                    targets: vec![key(&t)],
+                    excluded: vec![],
+                    ..decline
+                },
+            ),
+        )
+        .await);
+    no_frame(&mut t).await;
+    assert_eq!(
+        start(&rig, &d, true).await.subscribe().borrow().state,
+        b::BatchState::Offered
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+#[tokio::test]
+async fn remote_pair_batch_waits_for_d_and_isolates_a_mismatch_and_stale_frames() {
+    let mut keys = [
+        DeviceKeypair::generate().unwrap(),
+        DeviceKeypair::generate().unwrap(),
+    ];
+    keys.sort_by_key(|key| *key.public().as_bytes());
+    let [lower, device] = keys;
+    let c = Rig::with_keys(DeviceKeypair::generate().unwrap(), device);
+    let (notices, mut alert) = mpsc::unbounded_channel();
+    assert!(c.hub.notices.set(Arc::new(NoticeRecorder(notices))).is_ok());
+    let d = d_peer(&c, &c.device, true).await;
+    let mut relay = t_peer(&c, &lower, "Relay-only VM").await;
+    let mut mismatch = t_peer(&c, &c.confirmer, "Mismatching computer").await;
+    let mut other = t_peer(&c, &DeviceKeypair::generate().unwrap(), "Other computer").await;
+    let batch = start(&c, &d, true).await;
+    let requester = peer(&c, &d);
+    let mut watch = requester
+        .watch(&request(OFFER_WATCH, json!({})))
+        .await
+        .unwrap();
+    let offered = offer_watch(&mut *watch).await;
+    no_frame(&mut relay).await;
+    // The device prepares to accept a relay initiated by the target before
+    // acknowledging the confirming computer's offer.
+    let pending = [key(&relay), key(&mismatch), key(&other)];
+    ok(requester
+        .serve(
+            OFFER_ACCEPT,
+            &request(
+                OFFER_ACCEPT,
+                b::OfferAcceptParams {
+                    batch_id: offered.batch_id,
+                    targets: pending.into(),
+                    excluded: vec![],
+                    capability: None,
+                },
+            ),
+        )
+        .await);
+    let (mut a, bad, z) = (attempt(16), attempt(32), attempt(48));
+    opened(&c, &d, &mut relay, a).await;
+    opened(&c, &d, &mut mismatch, bad).await;
+    opened(&c, &d, &mut other, z).await;
+    a.transcript_hash = target_relay_exchange(&c, &lower, &pending, a.window).await;
+
+    // A code from another target and a stale device report cannot supply
+    // either digest for this relay attempt.
+    code(
+        &c,
+        &other,
+        wire::Attempt {
+            transcript_hash: [99; 32],
+            ..a
+        },
+    )
+    .await;
+    let stale = wire::Attempt {
+        window: wire::Window {
+            generation: std::num::NonZeroU64::MIN,
+            ..a.window
+        },
+        ..a
+    };
+    code(&c, &relay, stale).await;
+    ok(requester
+        .serve(
+            OFFER_REPORT,
+            &request(
+                OFFER_REPORT,
+                report(offered.batch_id, &relay, stale, [99; 32]),
+            ),
+        )
+        .await);
+    ok(requester
+        .serve(
+            OFFER_REPORT,
+            &request(
+                OFFER_REPORT,
+                report(offered.batch_id, &relay, a, a.transcript_hash),
+            ),
+        )
+        .await);
+    no_frame(&mut relay).await;
+    code(&c, &relay, a).await;
+    assert!(
+        matches!(relay.next().await, FedHeader::RemotePairConfirm { attempt, decision: Decision::Confirm } if attempt == a)
+    );
+    code(&c, &mismatch, bad).await;
+    ok(requester
+        .serve(
+            OFFER_REPORT,
+            &request(
+                OFFER_REPORT,
+                report(offered.batch_id, &mismatch, bad, [99; 32]),
+            ),
+        )
+        .await);
+    assert!(
+        matches!(mismatch.next().await, FedHeader::RemotePairCancel(window) if window == bad.window)
+    );
+    code(&c, &other, z).await;
+    ok(requester
+        .serve(
+            OFFER_REPORT,
+            &request(
+                OFFER_REPORT,
+                report(offered.batch_id, &other, z, z.transcript_hash),
+            ),
+        )
+        .await);
+    assert!(
+        matches!(other.next().await, FedHeader::RemotePairConfirm { attempt, decision: Decision::Confirm } if attempt == z)
+    );
+    for (t, proof) in [(&relay, a), (&other, z)] {
+        c.hub
+            .control_frame(
+                &t.control,
+                Frame::Done {
+                    window: proof.window,
+                    outcome: wire::DoneOutcome::Granted,
+                },
+            )
+            .await;
+    }
+    let end = offer_watch(&mut *watch).await;
+    assert_eq!(end.outcome, Some(b::BatchOutcome::Completed));
+    for (t, proof) in [(&relay, a), (&other, z)] {
+        let target = end
+            .targets
+            .iter()
+            .find(|row| row.target_key == key(t))
+            .unwrap();
+        assert_eq!(target.state, b::TargetState::Granted);
+        assert_eq!(
+            target.verdict.as_ref().unwrap().transcript_hash,
+            b::LowerHex(proof.transcript_hash)
+        );
+    }
+    let target = end
+        .targets
+        .iter()
+        .find(|row| row.target_key == key(&mismatch))
+        .unwrap();
+    assert_eq!(target.state, b::TargetState::Mismatch);
+    assert!(target.verdict.is_none());
+    let posted = timeout(WAIT, alert.recv()).await.unwrap().unwrap();
+    assert!(posted["title"]
+        .as_str()
+        .unwrap()
+        .contains("Mismatching computer"));
+    assert!(!posted
+        .to_string()
+        .contains(&hex::encode(bad.transcript_hash)));
+    assert!(!posted.to_string().contains(&hex::encode([99; 32])));
+    assert!(alert.try_recv().is_err());
+    let local = serde_json::to_value(&*batch.subscribe().borrow()).unwrap();
+    assert!(local["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|target| target.get("verdict").is_none() && target.get("window_id").is_none()));
+    c.shutdown.cancel();
+    assert!(c.hub.drain(WAIT).await);
+}
+
+#[tokio::test]
+async fn remote_pair_batch_alerts_for_key_disagreement_even_when_nothing_opens() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut t = t_peer(&rig, &rig.confirmer, "Different key").await;
+    let (send, mut notices) = mpsc::unbounded_channel();
+    assert!(rig.hub.notices.set(Arc::new(NoticeRecorder(send))).is_ok());
+    let batch = start(&rig, &d, true).await;
+    let requestor = peer(&rig, &d);
+    let accept = request(
+        OFFER_ACCEPT,
+        b::OfferAcceptParams {
+            batch_id: open_reply(&batch).batch_id,
+            targets: vec![],
+            excluded: vec![b::ExcludedTarget {
+                target_key: key(&t),
+                reason: b::ExclusionReason::KeyDisagrees,
+            }],
+            capability: None,
+        },
+    );
+    ok(requestor.serve(OFFER_ACCEPT, &accept).await);
+    ok(requestor.serve(OFFER_ACCEPT, &accept).await);
+    no_frame(&mut t).await;
+    let notice = timeout(WAIT, notices.recv()).await.unwrap().unwrap();
+    assert!(notice["title"].as_str().unwrap().contains("Different key"));
+    assert!(notices.try_recv().is_err());
+    let state = batch.subscribe().borrow().clone();
+    assert_eq!(state.outcome, Some(b::BatchOutcome::Declined));
+    assert_eq!(state.targets[0].state, b::TargetState::KeyDisagrees);
+}
+
+#[tokio::test]
+async fn remote_pair_batch_d_loss_cancels_only_unconfirmed() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut t = t_peer(&rig, &rig.confirmer, "Unconfirmed").await;
+    let mut matched = t_peer(&rig, &DeviceKeypair::generate().unwrap(), "Matched").await;
+    let batch = start(&rig, &d, true).await;
+    let id = open_reply(&batch).batch_id;
+    let requester = peer(&rig, &d);
+    ok(requester
+        .serve(
+            OFFER_ACCEPT,
+            &request(
+                OFFER_ACCEPT,
+                b::OfferAcceptParams {
+                    batch_id: id,
+                    targets: vec![key(&t), key(&matched)],
+                    excluded: vec![],
+                    capability: None,
+                },
+            ),
+        )
+        .await);
+    let (a, m) = (attempt(10), attempt(20));
+    opened(&rig, &d, &mut t, a).await;
+    opened(&rig, &d, &mut matched, m).await;
+    code(&rig, &matched, m).await;
+    ok(requester
+        .serve(
+            OFFER_REPORT,
+            &request(OFFER_REPORT, report(id, &matched, m, m.transcript_hash)),
+        )
+        .await);
+    assert!(matches!(
+        matched.next().await,
+        FedHeader::RemotePairConfirm { .. }
+    ));
+    drop(d);
+    assert!(matches!(t.next().await, FedHeader::RemotePairCancel(window) if window == a.window));
+    no_frame(&mut matched).await;
+    drop(matched);
+    let mut view = batch.subscribe();
+    timeout(
+        WAIT,
+        view.wait_for(|reply| reply.state == b::BatchState::Ended),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = view.borrow();
+    assert_eq!(result.outcome, Some(b::BatchOutcome::Cancelled));
+    assert!(result
+        .targets
+        .iter()
+        .any(|target| target.state == b::TargetState::ResultUnknown));
+    assert!(result
+        .targets
+        .iter()
+        .any(|target| target.state == b::TargetState::Expired));
+}
+
+#[tokio::test]
+async fn remote_pair_batch_missing_report_expires_and_cancels() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut target = t_peer(&rig, &rig.confirmer, "Test computer").await;
+    let batch = start(&rig, &d, true).await;
+    let id = open_reply(&batch).batch_id;
+    ok(peer(&rig, &d)
+        .serve(
+            OFFER_ACCEPT,
+            &request(
+                OFFER_ACCEPT,
+                b::OfferAcceptParams {
+                    batch_id: id,
+                    targets: vec![key(&target)],
+                    excluded: vec![],
+                    capability: None,
+                },
+            ),
+        )
+        .await);
+    let proof = attempt(9);
+    opened(&rig, &d, &mut target, proof).await;
+    code(&rig, &target, proof).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(wire::WINDOW_LIFETIME_S)).await;
+    assert!(
+        matches!(target.next().await, FedHeader::RemotePairCancel(window) if window == proof.window)
+    );
+    let mut view = batch.subscribe();
+    timeout(
+        WAIT,
+        view.wait_for(|reply| reply.state == b::BatchState::Ended),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(view.borrow().targets[0].state, b::TargetState::Expired);
+    assert_eq!(view.borrow().targets[0].code, Some(b::TargetCode::Expired));
+}
+
+#[tokio::test]
+async fn remote_pair_batch_caps_and_subscribe_negotiation() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, false).await;
+    assert_eq!(
+        rig.hub.select_batch(&params(&d), None).await.err(),
+        Some("fed_limits_unsupported")
+    );
+    drop(d);
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut targets = Vec::new();
+    for _ in 0..17 {
+        targets.push(t_peer(&rig, &DeviceKeypair::generate().unwrap(), "Test computer").await);
+    }
+    for _ in 0..3 {
+        let batch = start(&rig, &d, true).await;
+        assert_eq!(open_reply(&batch).targets.len(), 16);
+        let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+        assert_eq!(
+            rig.hub.begin_batch(selection, true).err(),
+            Some("fed_pairing_busy")
+        );
+        rig.hub.cancel_batch(&batch).await;
+    }
+    let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+    assert_eq!(
+        rig.hub.begin_batch(selection, true).err(),
+        Some("fed_pairing_busy")
+    );
+}
+
+#[tokio::test]
+async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+    let select = rig.hub.select_batch(&params(&d), None).await.unwrap();
+    let phone_summary = format!("Pair \"Example phone\" (ios, key {}) with these computers, each with its standard phone access? \"Test computer\" (key {}). Its vault actions wait for confirmation on each computer.", &d.control.key.fingerprint()[..8], &t.control.key.fingerprint()[..8]);
+    assert_eq!(select.summary(), phone_summary);
+    let (typed_code, detail) = match crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&d),
+        false,
+        |summary| {
+            assert_eq!(summary, phone_summary);
+            std::future::ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform))
+        },
+        std::future::pending(),
+    )
+    .await
+    {
+        HandlerOutcome::ErrorWithDetail { code, detail, .. } => (code, detail),
+        other => panic!("expected a typed challenge: {other:?}"),
+    };
+    assert_eq!(typed_code, "fed_operator_typed_confirmation_required");
+    let detail: b::TypedConfirmationDetail = serde_json::from_value(detail).unwrap();
+    assert_eq!(detail.summary, phone_summary);
+    let confirmed = serde_json::from_value(
+        json!({"device": d.control.key.fingerprint(), "confirm": detail.confirm}),
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::remote_pairing_batch::open(
+            &rig.hub,
+            None,
+            confirmed,
+            false,
+            |_| std::future::ready(Ok(())),
+            std::future::pending()
+        )
+        .await,
+        HandlerOutcome::Response(_)
+    ));
+    let active = rig
+        .hub
+        .batches
+        .next_offer(
+            &rig.hub
+                .paired_offer_caller(d.control.key, d.control.session)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    rig.hub.cancel_batch(&active).await;
+    rig.db()
+        .execute(
+            "UPDATE rdv_registry_platform SET platform='macos' WHERE peer_pubkey_hex=?1",
+            [rig.device.public().to_hex()],
+        )
+        .unwrap();
+    let params = b::BatchOpenParams::LocalApp(b::LocalAppOpenParams {
+        device_key: b::LowerHex(*d.control.key.as_bytes()),
+        request_id: b::LowerHex([9; 16]),
+    });
+    let route = CancellationToken::new();
+    for (enabled, stamp) in [(false, Some(route.clone())), (true, None)] {
+        assert!(
+            matches!(crate::remote_pairing_batch::open(&rig.hub, stamp, params.clone(), enabled,
+            |_| -> std::future::Ready<Result<(), OperatorConfirmError>> { panic!("gate runs before the prompt") }, std::future::pending()).await,
+            HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+        );
+    }
+    let summary = format!("Pair \"Test phone\" (macos, key {}) with these computers, each with its standard desktop app access? \"Test computer\" (key {}). It gets no vault access on any of them.", &d.control.key.fingerprint()[..8], &t.control.key.fingerprint()[..8]);
+    let HandlerOutcome::Response(reply) = crate::remote_pairing_batch::open(
+        &rig.hub,
+        Some(route),
+        params,
+        true,
+        |text| {
+            assert_eq!(text, summary);
+            std::future::ready(Ok(()))
+        },
+        std::future::pending(),
+    )
+    .await
+    else {
+        panic!("stamped app open")
+    };
+    let open: b::LocalAppOpenReply = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(open.request_id, b::LowerHex([9; 16]));
+    assert_eq!(
+        open.confirmer_key,
+        b::LowerHex(*rig.fixture.local.public().as_bytes())
+    );
+}
+
+#[tokio::test]
+async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let first = t_peer(&rig, &rig.confirmer, "T").await;
+    let sample = rig
+        .hub
+        .select_batch(&params(&d), None)
+        .await
+        .unwrap()
+        .summary();
+    let room_for_name = 201 - sample.chars().count();
+    assert!(room_for_name > 1);
+    let mut at_limit = t_peer(&rig, &rig.confirmer, &"é".repeat(room_for_name)).await;
+    drop(first);
+    let response = crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&d),
+        false,
+        |summary| {
+            assert_eq!(summary.chars().count(), 200);
+            assert!(summary.len() > 200);
+            std::future::ready(Err(OperatorConfirmError::OperationInvalid))
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert!(matches!(response, HandlerOutcome::Response(_)));
+    no_frame(&mut at_limit).await;
+    let mut too_long = t_peer(&rig, &rig.confirmer, &"é".repeat(room_for_name + 1)).await;
+    let response = crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&d),
+        false,
+        |_| -> std::future::Ready<Result<(), OperatorConfirmError>> {
+            panic!("oversized summary reached the prompt")
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(response, HandlerOutcome::Error { code, .. } if code == "fed_prompt_too_long")
+    );
+    no_frame(&mut too_long).await;
+}

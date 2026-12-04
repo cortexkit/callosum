@@ -25,6 +25,7 @@ struct Outgoing {
     cancelled: bool,
     finished: bool,
     prompt_ended: CancellationToken,
+    leases: Option<(arbiter::DeviceLease, arbiter::TargetLease)>,
 }
 
 pub(crate) struct Answer {
@@ -63,6 +64,7 @@ impl Confirmer {
 
     fn finish(&self, attempt: &mut Outgoing, state: &str, code: Option<RefusalCode>) {
         attempt.finished = true;
+        attempt.leases.take();
         attempt.prompt_ended.cancel();
         let fields = code
             .map(|code| json!({"reason": code.as_str()}))
@@ -132,6 +134,7 @@ impl Confirmer {
                             }
                             wire::OpenRefusal::HourlyLimit(retry) => {
                                 attempt.finished = true;
+                                attempt.leases.take();
                                 attempt.prompt_ended.cancel();
                                 self.publish(attempt, "failed", json!({"reason": RefusalCode::Busy.as_str(), "retry_after_s": retry.seconds()}));
                             }
@@ -341,6 +344,7 @@ impl RemotePairHub {
                 .values()
                 .find(|control| {
                     control.key.fingerprint() == target
+                        && control.batch_device.is_none()
                         && !control.ended.is_cancelled()
                         && !control.handle.is_closed()
                 })
@@ -380,11 +384,12 @@ impl RemotePairHub {
             if current.as_ref().is_some_and(|attempt| !attempt.finished) {
                 return Err("fed_pairing_busy");
             }
-            if control.ambiguous_open.load(Ordering::Acquire)
-                || control.unanswered_open.swap(true, Ordering::AcqRel)
-            {
-                return Err("fed_pairing_busy");
-            }
+            let leases = (
+                self.arbiter.device(device.key).ok_or("fed_pairing_busy")?,
+                self.arbiter
+                    .target(&control, None)
+                    .ok_or("fed_pairing_busy")?,
+            );
             let attempt = Outgoing {
                 id: id.clone(),
                 target: control.clone(),
@@ -401,6 +406,7 @@ impl RemotePairHub {
                 cancelled: false,
                 finished: false,
                 prompt_ended: CancellationToken::new(),
+                leases: Some(leases),
             };
             self.confirmer.publish(&attempt, "open", Value::Null);
             *current = Some(attempt);

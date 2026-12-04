@@ -23,6 +23,10 @@ use tokio_util::task::TaskTracker;
 #[path = "remote_pair/ceremony.rs"]
 mod ceremony;
 pub(crate) use ceremony::Accepted;
+#[path = "remote_pair/arbiter.rs"]
+mod arbiter;
+#[path = "remote_pair/batch.rs"]
+pub(crate) mod batch;
 #[path = "remote_pair/confirmer.rs"]
 pub(crate) mod confirmer;
 #[cfg(test)]
@@ -42,6 +46,7 @@ pub(crate) struct Control {
     pub unanswered_open: Arc<std::sync::atomic::AtomicBool>,
     pub ambiguous_open: Arc<std::sync::atomic::AtomicBool>,
     pub last_opened: Arc<std::sync::atomic::AtomicU64>,
+    pub batch_device: Option<(Class, bool)>,
 }
 
 impl Control {
@@ -248,6 +253,8 @@ pub struct RemotePairHub {
     relay_half_open: tokio::sync::Semaphore,
     relay_openers: Mutex<std::collections::HashSet<PublicKey>>,
     pub(crate) confirmer: confirmer::Confirmer,
+    arbiter: arbiter::Arbiter,
+    pub(crate) batches: batch::Coordinator,
     tasks: TaskTracker,
     task_admission: Mutex<()>,
     #[cfg(test)]
@@ -315,6 +322,8 @@ impl RemotePairHub {
             relay_half_open: tokio::sync::Semaphore::new(crate::runtime::LISTENER_HALF_OPEN_CAP),
             relay_openers: Mutex::default(),
             confirmer: confirmer::Confirmer::default(),
+            arbiter: arbiter::Arbiter::default(),
+            batches: batch::Coordinator::default(),
             tasks: TaskTracker::new(),
             task_admission: Mutex::new(()),
             #[cfg(test)]
@@ -404,6 +413,7 @@ impl RemotePairHub {
                 }
             }
             hub.confirmer.lost(&retired);
+            hub.batch_control_lost(&retired).await;
         }) {
             controls.remove(&control.key);
             return false;
@@ -442,6 +452,9 @@ impl RemotePairHub {
         {
             return;
         }
+        if control.batch_device.is_some() {
+            return;
+        }
         match frame {
             Frame::Open { device_key, class } => match PublicKey::try_from_bytes(device_key) {
                 Ok(key) => self.open_target(control, key, class).await,
@@ -463,10 +476,17 @@ impl RemotePairHub {
                     self.end_target(&window, RefusalCode::Expired.into()).await;
                 }
             }
-            Frame::Code { .. } if !self.current_computer(control).await => {
-                self.confirmer.lost(control)
+            frame => {
+                if let Some(id) = self.arbiter.batch(control) {
+                    self.batch_frame(id, control, frame).await;
+                } else if matches!(frame, Frame::Code { .. })
+                    && !self.current_computer(control).await
+                {
+                    self.confirmer.lost(control);
+                } else {
+                    self.confirmer.control_frame(control, frame).await;
+                }
             }
-            _ => self.confirmer.control_frame(control, frame).await,
         }
     }
 

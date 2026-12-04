@@ -296,6 +296,11 @@ fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
                 CallSurfaceKind::Management,
                 name,
             )
+            && !crate::remote_pairing_batch::offer_operation(
+                module,
+                CallSurfaceKind::Management,
+                name,
+            )
             && !matches!(
                 name,
                 declared_operations::OWN_READ | declared_operations::OWN_WATCH

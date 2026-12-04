@@ -1,0 +1,458 @@
+//! Local batch management and the separately authenticated device operations.
+use crate::{
+    forwarder::{CallSurfaceKind, DispatchOutcome},
+    remote_pair_runtime::{
+        batch::{Batch, Caller},
+        RemotePairHub,
+    },
+    roster::DeviceClass,
+    subscription::{ModuleWatch, ModuleWatchEnd},
+    trust_confirmation,
+};
+use fed_core::{identity::PublicKey, remote_pair_batch::*};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::sync::Arc;
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use subc_protocol::Principal;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+pub const BATCH_OPEN: &str = "callosum.remote_pairing_batch_open";
+pub const BATCH_WATCH: &str = "callosum.remote_pairing_batch_watch";
+pub const BATCH_CANCEL: &str = "callosum.remote_pairing_batch_cancel";
+pub const OFFER_WATCH: &str = "callosum.remote_pairing_offer_watch";
+pub const OFFER_ACCEPT: &str = "callosum.remote_pairing_offer_accept";
+pub const OFFER_REPORT: &str = "callosum.remote_pairing_offer_report";
+
+pub const OPERATIONS: &[(&str, &str, bool)] = &[
+    (
+        BATCH_OPEN,
+        "Requests approval to pair a device with this computer's paired computers.",
+        true,
+    ),
+    (
+        BATCH_WATCH,
+        "Watches the local results of batch remote pairing.",
+        false,
+    ),
+    (
+        BATCH_CANCEL,
+        "Cancels unconfirmed children in a local pairing batch.",
+        true,
+    ),
+    (
+        OFFER_WATCH,
+        "Watches batch remote pairing offers for this device.",
+        false,
+    ),
+    (
+        OFFER_ACCEPT,
+        "Accepts or excludes the offered computers, once per batch.",
+        true,
+    ),
+    (
+        OFFER_REPORT,
+        "Reports this device's transcript for an accepted window.",
+        true,
+    ),
+];
+
+const LOCAL_APP_ENABLED: bool = false;
+// Match the daemon's operator.confirm limit; every offered name must fit.
+const MAX_PROMPT_CHARS: usize = 200;
+const BAD: &str = "fed_bad_request";
+const DENIED: &str = "fed_not_authorized";
+
+pub(crate) fn offer_operation(module: &str, surface: CallSurfaceKind, op: &str) -> bool {
+    module == "callosum"
+        && surface == CallSurfaceKind::Management
+        && matches!(op, OFFER_WATCH | OFFER_ACCEPT | OFFER_REPORT)
+}
+
+pub(crate) fn class_admits(class: Option<DeviceClass>) -> bool {
+    matches!(class, Some(DeviceClass::Phone | DeviceClass::App))
+}
+
+#[derive(Deserialize)]
+struct Request<T> {
+    #[serde(rename = "method")]
+    _method: String,
+    params: T,
+}
+
+fn params<T: DeserializeOwned>(body: &[u8]) -> Result<T, &'static str> {
+    serde_json::from_slice::<Request<T>>(body)
+        .map(|request| request.params)
+        .map_err(|_| BAD)
+}
+
+pub(crate) fn encode(value: &impl Serialize) -> Vec<u8> {
+    // Keep response member order consistent with the published v1 vectors.
+    let value = serde_json::to_value(value).expect("closed pairing response");
+    serde_json::to_vec(&value).expect("JSON response")
+}
+
+fn error(code: &'static str) -> HandlerOutcome {
+    crate::sharing::error(code, "batch remote pairing request refused")
+}
+
+fn reply<T: Serialize>(result: Result<T, &'static str>) -> HandlerOutcome {
+    match result {
+        Ok(value) => HandlerOutcome::Response(encode(&value)),
+        Err(code) => error(code),
+    }
+}
+
+fn stamped(
+    enabled: bool,
+    route: Option<CancellationToken>,
+) -> Result<CancellationToken, &'static str> {
+    if !enabled {
+        return Err(DENIED);
+    }
+    route.filter(|route| !route.is_cancelled()).ok_or(DENIED)
+}
+
+pub async fn handle(
+    hub: Option<&Arc<RemotePairHub>>,
+    principal: Option<&Principal>,
+    app_route: Option<CancellationToken>,
+    op: &str,
+    body: &[u8],
+    handle: Option<&ModuleHandle>,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let direct = matches!(principal, Some(Principal::Direct));
+    let trusted = app_route
+        .as_ref()
+        .is_some_and(|route| !route.is_cancelled());
+    if !direct && !trusted {
+        return error(DENIED);
+    }
+    macro_rules! read {
+        () => {
+            match params(body) {
+                Ok(value) => value,
+                Err(code) => return error(code),
+            }
+        };
+    }
+    let Some(hub) = hub else {
+        return error("fed_not_paired");
+    };
+    match op {
+        BATCH_OPEN => {
+            open(
+                hub,
+                app_route,
+                read!(),
+                LOCAL_APP_ENABLED,
+                |summary| async move {
+                    let Some(handle) = handle else {
+                        return Err(OperatorConfirmError::OperationInvalid);
+                    };
+                    handle
+                        .confirm_enrollment(&summary, &ctx.route_handle())
+                        .await
+                },
+                ctx.cancelled(),
+            )
+            .await
+        }
+        BATCH_WATCH => {
+            let BatchIdParams { batch_id } = read!();
+            let Some(batch) = hub.batches.get(batch_id) else {
+                return error("fed_pairing_not_found");
+            };
+            let mut view = batch.subscribe();
+            loop {
+                let state = view.borrow_and_update().clone();
+                tokio::select! { biased; () = ctx.cancelled() => break, sent = ctx.emit(encode(&state)) => if sent.is_err() { break; } }
+                if state.state == BatchState::Ended {
+                    break;
+                }
+                tokio::select! { biased; () = ctx.cancelled() => break, changed = view.changed() => if changed.is_err() { break; } }
+            }
+            HandlerOutcome::Streamed
+        }
+        BATCH_CANCEL => {
+            let BatchIdParams { batch_id } = read!();
+            let Some(batch) = hub.batches.get(batch_id) else {
+                return error("fed_pairing_not_found");
+            };
+            hub.cancel_batch(&batch).await;
+            reply(Ok(EmptyReply {}))
+        }
+        OFFER_WATCH | OFFER_ACCEPT | OFFER_REPORT => {
+            let Ok(route) = stamped(LOCAL_APP_ENABLED, app_route) else {
+                return error(DENIED);
+            };
+            if op == OFFER_WATCH {
+                let request: OfferWatchParams = read!();
+                let Some(cap) = request.capability else {
+                    return error(DENIED);
+                };
+                let caller = Caller::App(cap);
+                let Some(batch) = hub.batches.next_offer(&caller) else {
+                    return error(DENIED);
+                };
+                let mut stream = OfferWatch::new(hub.clone(), caller, Some(batch));
+                loop {
+                    tokio::select! { biased; () = ctx.cancelled() => break, () = route.cancelled() => break,
+                        notice = stream.next() => match notice {
+                            Some(bytes) => if ctx.emit(bytes).await.is_err() { break; },
+                            None => break,
+                        }
+                    }
+                }
+                HandlerOutcome::Streamed
+            } else {
+                reply(mutate(hub, op, body, None).await)
+            }
+        }
+        _ => error(BAD),
+    }
+}
+
+pub(crate) async fn open<F, Fut>(
+    hub: &Arc<RemotePairHub>,
+    app_route: Option<CancellationToken>,
+    params: BatchOpenParams,
+    enabled: bool,
+    prompt: F,
+    ended: impl std::future::Future<Output = ()>,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    let (app_route, typed) = match &params {
+        BatchOpenParams::LocalApp(_) => match stamped(enabled, app_route) {
+            Ok(route) => (Some(route), None),
+            Err(code) => return error(code),
+        },
+        BatchOpenParams::PairedDevice(params) => {
+            let typed = if let Some(token) = params.confirm {
+                match trust_confirmation::claim(&hex::encode(token.0)) {
+                    Ok(ticket) => Some(ticket),
+                    Err(error) => return error,
+                }
+            } else {
+                None
+            };
+            (None, typed)
+        }
+    };
+    let selection = match hub.select_batch(&params, app_route).await {
+        Ok(selection) => selection,
+        Err(_) if typed.is_some() => return trust_confirmation::stale(),
+        Err(code) => return error(code),
+    };
+    let summary = selection.summary();
+    let paired = matches!(params, BatchOpenParams::PairedDevice(_));
+    let binding = paired.then(|| selection.typed_binding());
+    if typed
+        .as_ref()
+        .is_some_and(|ticket| !ticket.matches(binding.as_deref().expect("paired approval")))
+    {
+        return trust_confirmation::stale();
+    }
+    if summary.chars().count() > MAX_PROMPT_CHARS {
+        return crate::sharing::error(
+            "fed_prompt_too_long",
+            "the complete pairing summary exceeds the system prompt limit; no offer was sent",
+        );
+    }
+    let batch = match hub.begin_batch(selection, typed.is_none()) {
+        Ok(batch) => batch,
+        Err(code) => return error(code),
+    };
+    let answer = tokio::select! { biased;
+        () = ended => Err(OperatorConfirmError::OperationInvalid),
+        () = batch.prompt_ended.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+        answer = async { if typed.is_some() { Ok(()) } else { prompt(summary.clone()).await } } => answer,
+    };
+    if let (Err(refusal), Some(binding)) = (&answer, binding) {
+        if crate::cpair_runtime::presence_unavailable_is_platform_absence(refusal) {
+            hub.answer_batch(&batch, false).await;
+            return match trust_confirmation::authorize(answer, &summary, binding, None) {
+                Err(HandlerOutcome::Error { code, .. })
+                    if code == "fed_operator_confirmation_backoff" =>
+                {
+                    error("fed_pairing_busy")
+                }
+                Err(challenge) => challenge,
+                Ok(()) => unreachable!("platform absence requests typed approval"),
+            };
+        }
+    }
+    hub.answer_batch(&batch, answer.is_ok()).await;
+    reply(Ok(batch.reply()))
+}
+
+fn offer_caller(
+    paired: Option<Caller>,
+    capability: Option<Capability>,
+) -> Result<Caller, &'static str> {
+    match (paired, capability) {
+        (Some(caller), None) => Ok(caller),
+        (Some(_), Some(_)) => Err(BAD),
+        (None, Some(capability)) => Ok(Caller::App(capability)),
+        (None, None) => Err(DENIED),
+    }
+}
+
+async fn mutate(
+    hub: &Arc<RemotePairHub>,
+    op: &str,
+    body: &[u8],
+    paired: Option<Caller>,
+) -> Result<EmptyReply, &'static str> {
+    match op {
+        OFFER_ACCEPT => {
+            let request: OfferAcceptParams = params(body)?;
+            let caller = offer_caller(paired, request.capability.clone())?;
+            hub.accept_batch(&caller, request).await?;
+        }
+        OFFER_REPORT => {
+            let request: OfferReportParams = params(body)?;
+            let caller = offer_caller(paired, request.capability.clone())?;
+            hub.report_batch(&caller, request).await?;
+        }
+        _ => return Err(BAD),
+    }
+    Ok(EmptyReply {})
+}
+
+pub(crate) struct PeerOffers {
+    hub: Arc<RemotePairHub>,
+    key: PublicKey,
+    session: [u8; 32],
+}
+
+impl PeerOffers {
+    pub(crate) fn new(hub: Arc<RemotePairHub>, key: PublicKey, session: [u8; 32]) -> Self {
+        Self { hub, key, session }
+    }
+
+    pub(crate) async fn serve(&self, op: &str, body: &[u8]) -> DispatchOutcome {
+        let result =
+            if let Some(caller) = self.hub.paired_offer_caller(self.key, self.session).await {
+                mutate(&self.hub, op, body, Some(caller)).await
+            } else {
+                Err(DENIED)
+            };
+        match result {
+            Ok(value) => DispatchOutcome::Response {
+                body: encode(&value),
+                binary: false,
+            },
+            Err(code) => DispatchOutcome::BuiltinError {
+                code,
+                message: "batch remote pairing request refused".into(),
+            },
+        }
+    }
+
+    pub(crate) async fn watch(&self, body: &[u8]) -> Result<Box<dyn ModuleWatch>, &'static str> {
+        Self::watch_params(body)?;
+        let caller = self
+            .hub
+            .paired_offer_caller(self.key, self.session)
+            .await
+            .ok_or(DENIED)?;
+        Ok(Box::new(OfferWatch::new(self.hub.clone(), caller, None)))
+    }
+
+    pub(crate) fn watch_params(body: &[u8]) -> Result<(), &'static str> {
+        let request: OfferWatchParams = params(body)?;
+        if request.capability.is_some() {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mutation_params(op: &str, body: &[u8]) -> Result<(), &'static str> {
+        let capability = match op {
+            OFFER_ACCEPT => params::<OfferAcceptParams>(body)?.capability,
+            OFFER_REPORT => params::<OfferReportParams>(body)?.capability,
+            _ => return Err(BAD),
+        };
+        if capability.is_some() {
+            return Err(BAD);
+        }
+        Ok(())
+    }
+}
+
+struct OfferWatch {
+    hub: Arc<RemotePairHub>,
+    caller: Caller,
+    offers: watch::Receiver<u64>,
+    batch: Option<Arc<Batch>>,
+    view: Option<watch::Receiver<Option<OfferWatchReply>>>,
+    previous: Option<OfferWatchReply>,
+    ended: bool,
+}
+
+impl OfferWatch {
+    fn new(hub: Arc<RemotePairHub>, caller: Caller, batch: Option<Arc<Batch>>) -> Self {
+        Self {
+            offers: hub.batches.offers(),
+            view: batch.as_ref().map(|batch| batch.subscribe_offer()),
+            hub,
+            caller,
+            batch,
+            previous: None,
+            ended: false,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModuleWatch for OfferWatch {
+    fn unsubscribe(&mut self) {
+        self.ended = true;
+    }
+
+    async fn next(&mut self) -> Option<Vec<u8>> {
+        while !self.ended {
+            self.offers.borrow_and_update();
+            if self.batch.is_none() {
+                self.batch = self.hub.batches.next_offer(&self.caller);
+                self.view = self.batch.as_ref().map(|batch| batch.subscribe_offer());
+            }
+            if let Some((batch, view)) = self.batch.as_ref().zip(self.view.as_mut()) {
+                if !self.hub.offer_admits(batch, &self.caller).await {
+                    break;
+                }
+                let state = view.borrow_and_update().clone();
+                if let Some(state) = state.filter(|state| self.previous.as_ref() != Some(state)) {
+                    self.ended = state.state == BatchState::Ended;
+                    let body = encode(&state);
+                    self.previous = Some(state);
+                    return Some(body);
+                }
+            }
+            let owner = match &self.caller {
+                Caller::Paired(control) => Some(control.ended.clone()),
+                Caller::App(_) => None,
+            };
+            let changed = tokio::select! {
+                biased;
+                () = async { if let Some(owner) = owner { owner.cancelled().await; } else { std::future::pending().await } } => false,
+                changed = async { if let Some(view) = &mut self.view { view.changed().await } else { std::future::pending().await } } => changed.is_ok(),
+                changed = self.offers.changed() => changed.is_ok(),
+            };
+            if !changed {
+                break;
+            }
+        }
+        self.ended = true;
+        None
+    }
+
+    async fn closed(&mut self) -> ModuleWatchEnd {
+        ModuleWatchEnd::Completed
+    }
+}

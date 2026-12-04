@@ -52,6 +52,7 @@ pub const REMOTE_PAIRING_CANDIDATES_READ_OPERATION: &str =
 pub const REMOTE_PAIRING_PERMISSION_SET_OPERATION: &str = "callosum.remote_pairing_permission_set";
 pub const VAULT_HOLD_CLEAR_OPERATION: &str = "callosum.vault_hold_clear";
 pub mod remote_pairing;
+pub mod remote_pairing_batch;
 
 /// Local management operation that reads a same-account device's push address.
 pub const PUSH_DEVICE_READ_OPERATION: &str = "callosum.push_device_read";

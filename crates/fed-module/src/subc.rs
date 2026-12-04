@@ -1354,6 +1354,7 @@ pub struct PeerDispatch {
     /// posts.
     peer_name: String,
     own_declared_operations: Option<crate::runtime::declared_operations::OwnDeclaredOperations>,
+    batch_offers: Option<crate::remote_pairing_batch::PeerOffers>,
 }
 
 /// The shared consumer connection behind every [`PeerDispatch`].
@@ -2252,6 +2253,7 @@ impl PeerDispatch {
             federated_peer: None,
             peer_name: String::new(),
             own_declared_operations: None,
+            batch_offers: None,
         }
     }
 
@@ -2270,6 +2272,14 @@ impl PeerDispatch {
         operations: crate::runtime::declared_operations::OwnDeclaredOperations,
     ) -> Self {
         self.own_declared_operations = Some(operations);
+        self
+    }
+
+    pub(crate) fn with_batch_offers(
+        mut self,
+        offers: Option<crate::remote_pairing_batch::PeerOffers>,
+    ) -> Self {
+        self.batch_offers = offers;
         self
     }
 
@@ -3188,6 +3198,21 @@ impl LocalDispatch for PeerDispatch {
             }};
         }
         let identity = (self.identity)();
+        if crate::remote_pairing_batch::offer_operation(module, surface, op) {
+            if framed {
+                finish!(DispatchOutcome::BuiltinError {
+                    code: "fed_bad_request",
+                    message: "batch offers take JSON params".into()
+                });
+            }
+            let Some(offers) = &self.batch_offers else {
+                finish!(DispatchOutcome::BuiltinError {
+                    code: "fed_not_authorized",
+                    message: "not an eligible remote pairing device".into()
+                });
+            };
+            finish!(offers.serve(op, &body).await);
+        }
         let name = if module == "claustrum" || module == crate::consent_key::MODULE {
             let canonical = if framed {
                 crate::forwarder::canonicalize_framed_management_body(&body)
@@ -3534,6 +3559,11 @@ fn peer_route_permits_call(
     }
     if crate::runtime::declared_operations::is_own_declared_operation_call(module, surface, name) {
         return crate::runtime::declared_operations::identity_admits_own_call(identity, name);
+    }
+    if crate::remote_pairing_batch::offer_operation(module, surface, name) {
+        return name != crate::remote_pairing_batch::OFFER_WATCH
+            && (identity.harness.starts_with("fed-phone:")
+                || identity.harness.starts_with("fed-app:"));
     }
     if module == "claustrum" {
         if surface != CallSurfaceKind::Management {

@@ -1797,6 +1797,7 @@ impl PeerAdmission {
         let mut state = self.lock_state();
         // Recheck absolute management ceilings here as well as at the route
         // boundary; a named switch cannot override class or local-only rules.
+        let batch_offer = crate::remote_pairing_batch::offer_operation(module, surface, name);
         if (matches!(surface, CallSurfaceKind::Management)
             && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
             || (matches!(surface, CallSurfaceKind::Management)
@@ -1824,16 +1825,18 @@ impl PeerAdmission {
         // when the verdict appeared after the call's snapshot was taken.
         if matches!(surface, CallSurfaceKind::Management)
             && state.unavailable_modules.contains(module)
+            && !batch_offer
         {
             return Err("fed_not_ready");
         }
         if Self::device_access_pending_locked(&state)
             && !crate::consent_key::is_phone_consent_key_call(module, surface, name)
             && !declared_operations::is_own_declared_operation_call(module, surface, name)
+            && !batch_offer
         {
             return Err("fed_not_ready");
         }
-        if snapshot.exposure_indeterminate
+        if (!batch_offer && snapshot.exposure_indeterminate)
             || state.capability_generation != snapshot.capability_generation
         {
             return Err("fed_admission_fenced");
@@ -1841,7 +1844,14 @@ impl PeerAdmission {
         let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
         // These built-ins use the live roster class instead of an exposure
         // entry. Unary dispatch checks the release proof on the bind identity.
-        let exposed = if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
+        let exposed = if batch_offer {
+            crate::remote_pairing_batch::class_admits(
+                state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class),
+            )
+        } else if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
             state
                 .roster_entry
                 .as_ref()
@@ -1872,9 +1882,10 @@ impl PeerAdmission {
                     ),
                 }
         };
-        let declaration_only = snapshot
-            .declaration_only_fence(peer, module, surface, name)
-            .is_some()
+        let declaration_only = !batch_offer
+            && snapshot
+                .declaration_only_fence(peer, module, surface, name)
+                .is_some()
             && (snapshot.device_class == Some(DeviceClass::App)
                 || Self::release_phone_locked(&state));
         if !exposed && !declaration_only {

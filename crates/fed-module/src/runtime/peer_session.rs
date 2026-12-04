@@ -847,6 +847,18 @@ impl PeerSession {
             .subscribe_remote_pairing();
         let peer = self.peer();
         let fingerprint = peer.public_key.fingerprint();
+        let batch_offers = || {
+            self.shared.remote_pairing.get().map(|hub| {
+                crate::remote_pairing_batch::PeerOffers::new(
+                    hub.clone(),
+                    peer.public_key,
+                    self.handshake_hash,
+                )
+            })
+        };
+        if let Some(offers) = batch_offers() {
+            self.subscriptions.set_batch_offers(offers);
+        }
         let mut close_reason: CloseReason;
 
         // Serving side: the forwarder for this peer's inbound calls.
@@ -861,6 +873,7 @@ impl PeerSession {
                 ),
             )
             .with_federated_peer(peer.public_key)
+            .with_batch_offers(batch_offers())
             .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
                 &self.shared,
                 peer.public_key,
@@ -1721,6 +1734,13 @@ impl PeerSession {
                     !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
                 }
                 ExposeEntry::Operation { module, operation } => {
+                    if crate::remote_pairing_batch::offer_operation(
+                        module,
+                        CallSurfaceKind::Management,
+                        operation,
+                    ) {
+                        return false;
+                    }
                     if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()) {
                         class == Some(DeviceClass::Phone) && !catalog_key.2
                     } else {
@@ -1731,8 +1751,13 @@ impl PeerSession {
             })
             .cloned()
             .collect();
-        let declared = authority.declaration_entries(local);
+        let declared = authority.declaration_entries(local).filter(|entry| {
+            !matches!(entry, ExposeEntry::Operation { module, operation } if crate::remote_pairing_batch::offer_operation(module, CallSurfaceKind::Management, operation))
+        });
         let mut org_grant = authority.org_grant_exposure.as_deref().map(<[_]>::to_vec);
+        if let Some(org_grant) = &mut org_grant {
+            org_grant.retain(|entry| !matches!(entry, ExposeEntry::Operation { module, operation } if crate::remote_pairing_batch::offer_operation(module, CallSurfaceKind::Management, operation)));
+        }
         if let Some(enabled) = &authority.device_enabled {
             static_expose = device_access::filtered_profile(&static_expose, enabled);
             if let Some(org_grant) = &mut org_grant {
@@ -1764,6 +1789,30 @@ impl PeerSession {
             authority.device_class == Some(DeviceClass::Computer),
         );
         let mut body_value = body_value;
+        if authority.effective_verified
+            && self.negotiated.peer_supports_mgmt()
+            && self
+                .remote_pairing
+                .as_ref()
+                .is_some_and(|control| control.batch_device.is_some())
+            && crate::remote_pairing_batch::class_admits(class)
+        {
+            let mut rows = vec![
+                serde_json::json!({"name": crate::remote_pairing_batch::OFFER_ACCEPT, "kind": "mutate"}),
+                serde_json::json!({"name": crate::remote_pairing_batch::OFFER_REPORT, "kind": "mutate"}),
+            ];
+            if self.negotiated.peer_supports_subscriptions() {
+                rows.push(serde_json::json!({"name": crate::remote_pairing_batch::OFFER_WATCH, "kind": "query", "delivery": "watch"}));
+            }
+            let version = local
+                .modules
+                .iter()
+                .find(|module| module.module_id == "callosum")
+                .map_or(env!("CARGO_PKG_VERSION"), |module| {
+                    module.module_version.as_str()
+                });
+            crate::consent_key::add_management_operations(&mut body_value, version, rows);
+        }
         if catalog_key.1 {
             let version = local
                 .modules
@@ -2398,6 +2447,9 @@ impl PeerSession {
                 else {
                     return self.begin_protocol_close().await;
                 };
+                if control.batch_device.is_some() {
+                    return self.begin_protocol_close().await;
+                }
                 let frame = match header {
                     FedHeader::RemotePairOpen { device_key, class } => {
                         Frame::Open { device_key, class }
