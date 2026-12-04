@@ -13,6 +13,7 @@ mod ceremony;
 pub(crate) use b::BatchId;
 const OFFER_LIFETIME: Duration = Duration::from_secs(120);
 const RESULT_RETENTION: Duration = Duration::from_secs(600);
+const MAX_BATCHES: usize = 32;
 const PROMPT_LIFETIME: Duration = Duration::from_secs(290);
 const WINDOW_LIFETIME: Duration = Duration::from_secs(wire::WINDOW_LIFETIME_S);
 
@@ -58,7 +59,7 @@ pub(crate) struct Selection {
     key: PublicKey,
     class: wire::Class,
     device: Device,
-    platform: String,
+    platform: &'static str,
     targets: Vec<Control>,
     owner: Owner,
     app: Option<(RequestId, Key)>,
@@ -72,7 +73,7 @@ impl Selection {
             .map(|t| {
                 format!(
                     "\"{}\" (key {})",
-                    safe_name(&t.name, t.key),
+                    prompt_name(&t.name, t.key),
                     &t.key.fingerprint()[..8]
                 )
             })
@@ -89,7 +90,7 @@ impl Selection {
             ),
             wire::Class::App => ("desktop app", "It gets no vault access on any of them."),
         };
-        format!("Pair \"{}\" ({}, key {}) with these computers, each with its standard {category} access? {names}. {access}", self.device.name, self.platform, &self.key.fingerprint()[..8])
+        format!("Pair \"{}\" ({}, key {}) with these computers, each with its standard {category} access? {names}. {access}", prompt_name(&self.device.name, self.key), self.platform, &self.key.fingerprint()[..8])
     }
 
     pub(crate) fn typed_binding(&self) -> String {
@@ -299,6 +300,17 @@ impl Coordinator {
         self.batches.lock().unwrap().get(&id).cloned()
     }
 
+    fn remove(&self, id: BatchId) {
+        // Admission also locks requests before batches; keep the two removals atomic.
+        let mut requests = self.requests.lock().unwrap();
+        let Some(batch) = self.batches.lock().unwrap().remove(&id) else {
+            return;
+        };
+        if let BatchOpenReply::LocalApp(reply) = &batch.reply {
+            requests.remove(&reply.request_id);
+        }
+    }
+
     pub(crate) fn offers(&self) -> watch::Receiver<u64> {
         self.offers.subscribe()
     }
@@ -437,14 +449,15 @@ impl RemotePairHub {
         let platform = registry
             .iter()
             .find(|row| row.key == key)
-            .map_or_else(|| "unknown platform".into(), |row| row.platform.clone());
+            .map(|row| row.platform.as_str())
+            .unwrap_or_default();
         Ok(Selection {
             key,
             class,
             owner,
             app,
             targets,
-            platform,
+            platform: prompt_platform(platform),
             device: Device {
                 fingerprint: fingerprint(key),
                 name,
@@ -477,6 +490,10 @@ impl RemotePairHub {
             .is_some_and(|(request, _)| requests.contains(&request))
         {
             return Err("fed_bad_request");
+        }
+        let mut batches = self.batches.batches.lock().unwrap();
+        if batches.len() >= MAX_BATCHES {
+            return Err("fed_pairing_busy");
         }
         let lease = self
             .arbiter
@@ -542,17 +559,13 @@ impl RemotePairHub {
         });
         // The batch is not discoverable until its first immutable snapshot exists.
         batch.publish(&batch.progress.try_lock().expect("new batch"));
-        self.batches
-            .batches
-            .lock()
-            .unwrap()
-            .insert(id, batch.clone());
+        batches.insert(id, batch.clone());
         let hub = self.clone();
         let monitored = batch.clone();
         if !self.spawn_tracked(async move {
             hub.monitor_batch(monitored).await;
         }) {
-            self.batches.batches.lock().unwrap().remove(&id);
+            batches.remove(&id);
             return Err("fed_pairing_busy");
         }
         if let Some((request, _)) = app {
@@ -663,7 +676,7 @@ pub(super) async fn check_batch_vectors(hub: &Arc<RemotePairHub>, mut control: C
         class,
         owner,
         app,
-        platform: "ios".into(),
+        platform: "ios",
         targets: vec![control.clone()],
         device: Device {
             fingerprint: fingerprint(key),

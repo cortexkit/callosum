@@ -690,6 +690,22 @@ impl RemotePairHub {
     }
 }
 
+fn prompt_platform(platform: &str) -> &'static str {
+    ["ios", "android", "macos", "windows", "linux"]
+        .into_iter()
+        .find(|&known| known == platform)
+        .unwrap_or("unknown platform")
+}
+
+fn prompt_name(name: &str, key: PublicKey) -> String {
+    // Quotes delimit names in the prompt, so a literal quote must not reach it.
+    if name.contains('"') {
+        key.fingerprint()[..8].to_owned()
+    } else {
+        safe_name(name, key)
+    }
+}
+
 pub(crate) fn safe_name(name: &str, key: PublicKey) -> String {
     if name.trim().is_empty()
         || name.chars().count() > wire::CONFIRMER_NAME_MAX_CHARS

@@ -6,6 +6,159 @@ use crate::{
 use fed_core::remote_pair_batch as b;
 use serde_json::json;
 
+#[tokio::test]
+async fn remote_pair_audit_platform_is_a_prompt_label_not_free_text() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    for (platform, expected) in [
+        ("ios", "ios"),
+        ("android", "android"),
+        ("macos", "macos"),
+        ("windows", "windows"),
+        ("linux", "linux"),
+        ("ios), open another grant (", "unknown platform"),
+    ] {
+        rig.db()
+            .execute(
+                "UPDATE rdv_registry_platform SET platform = ?1 WHERE peer_pubkey_hex = ?2",
+                rusqlite::params![platform, rig.device.public().to_hex()],
+            )
+            .unwrap();
+        let summary = rig
+            .hub
+            .select_batch(&params(&d), None)
+            .await
+            .unwrap()
+            .summary();
+        assert!(summary.contains(&format!("({expected}, key ")), "{summary}");
+    }
+}
+
+#[tokio::test]
+async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
+    let rig = Rig::new();
+    let d_key = rig.device.public();
+    let t_key = rig.confirmer.public();
+    let deceptive = "Mac\" (key 1a2b3c4d), \"Spare";
+    rig.db()
+        .execute(
+            "UPDATE qr_account_devices SET name = ?1 WHERE peer_pubkey_hex = ?2",
+            rusqlite::params![deceptive, d_key.to_hex()],
+        )
+        .unwrap();
+    let d = rig
+        .control_for(
+            &rig.device,
+            class(&rig, d_key, "phone"),
+            deceptive,
+            Some((Class::Phone, true)),
+        )
+        .await;
+    assert!(rig.hub.register(d.control.clone()));
+    let mut t = t_peer(&rig, &rig.confirmer, deceptive).await;
+    let batch = rig
+        .hub
+        .select_batch(&params(&d), None)
+        .await
+        .unwrap()
+        .summary();
+    let id = rig
+        .hub
+        .open_confirmer(&t_key.fingerprint(), &d_key.fingerprint(), Class::Phone)
+        .await
+        .unwrap();
+    let proof = attempt(9);
+    opened(&rig, &d, &mut t, proof).await;
+    code(&rig, &t, proof).await;
+    let single = rig.hub.confirmer.take_answer(&id).unwrap().summary;
+    let d_fp = d_key.fingerprint();
+    let t_fp = t_key.fingerprint();
+    let (d_fp, t_fp) = (&d_fp[..8], &t_fp[..8]);
+    assert_eq!([batch, single], [
+        format!("Pair \"{d_fp}\" (ios, key {d_fp}) with these computers, each with its standard phone access? \"{t_fp}\" (key {t_fp}). Its vault actions wait for confirmation on each computer."),
+        format!("Does \"{d_fp}\" (ios, key {d_fp}) show {}? Pair it with \"{t_fp}\" with {t_fp}'s standard phone access? Its vault actions wait for confirmation on \"{t_fp}\".", wire::code(&proof.transcript_hash).render()),
+    ]);
+}
+
+#[tokio::test]
+async fn remote_pair_audit_request_id_is_retained_only_with_its_batch() {
+    let rig = Rig::new();
+    rig.db()
+        .execute(
+            "UPDATE rdv_registry_platform SET platform = 'macos' WHERE peer_pubkey_hex = ?1",
+            [rig.device.public().to_hex()],
+        )
+        .unwrap();
+    let params = b::BatchOpenParams::LocalApp(b::LocalAppOpenParams {
+        device_key: b::LowerHex(*rig.device.public().as_bytes()),
+        request_id: b::LowerHex([8; 16]),
+    });
+    let route = CancellationToken::new();
+    let select = || rig.hub.select_batch(&params, Some(route.clone()));
+    let first = rig.hub.begin_batch(select().await.unwrap(), true).unwrap();
+    let b::BatchOpenReply::LocalApp(reply) = first.reply() else {
+        panic!("expected a stamped app batch");
+    };
+    rig.hub.answer_batch(&first, false).await;
+    assert_eq!(
+        rig.hub.begin_batch(select().await.unwrap(), true).err(),
+        Some("fed_bad_request")
+    );
+    let retry = select().await.unwrap();
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(601)).await;
+    assert!(
+        rig.hub.batches.get(reply.batch_id).is_none(),
+        "ended batch must be gone before its request ID is reusable"
+    );
+    assert!(
+        rig.hub.begin_batch(retry, true).is_ok(),
+        "request ID should have been removed with the batch"
+    );
+}
+
+#[tokio::test]
+async fn remote_pair_audit_total_capacity_includes_live_and_retained_batches() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let other = d_peer(&rig, &DeviceKeypair::generate().unwrap(), true).await;
+    let mut retained = Vec::new();
+    for _ in 0..31 {
+        let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+        let batch = rig.hub.begin_batch(selection, false).unwrap();
+        rig.hub.answer_batch(&batch, false).await;
+        retained.push(open_reply(&batch).batch_id);
+    }
+    let live = start(&rig, &d, true).await;
+    let live_id = open_reply(&live).batch_id;
+    assert_eq!(live.subscribe().borrow().state, b::BatchState::Offered);
+    let result = crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&other),
+        false,
+        |_| -> std::future::Ready<Result<(), OperatorConfirmError>> {
+            panic!("over capacity reached the prompt")
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert!(matches!(result, HandlerOutcome::Error { code, .. } if code == "fed_pairing_busy"));
+    assert_eq!(
+        rig.hub
+            .batches
+            .get(live_id)
+            .unwrap()
+            .subscribe()
+            .borrow()
+            .state,
+        b::BatchState::Offered
+    );
+    assert!(retained
+        .into_iter()
+        .all(|id| rig.hub.batches.get(id).is_some()));
+}
+
 struct NoticeRecorder(mpsc::UnboundedSender<serde_json::Value>);
 
 #[async_trait::async_trait]

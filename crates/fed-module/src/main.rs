@@ -331,6 +331,17 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         );
     }
 
+    let mut provided_capabilities = vec![
+        subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
+        "scope-on-behalf-of/v1".into(),
+        "flow-scopes/v1".into(),
+        "flow-identity-scopes/v1".into(),
+        "agent-run-scopes/v1".into(),
+        subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
+    ];
+    if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
+        provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
+    }
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
         .display_name(Some("Connected Devices".to_owned()))
         .expect("the Connected Devices display name is valid")
@@ -338,11 +349,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         .expect("the Callosum module name is valid")
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
-            provides: vec![subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
-                "scope-on-behalf-of/v1".into(), "flow-scopes/v1".into(),
-                "flow-identity-scopes/v1".into(), "agent-run-scopes/v1".into(),
-                subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
-                subc_protocol::peer::OPERATOR_APP_CAPABILITY.into()],
+            provides: provided_capabilities,
             requires: Vec::new(),
             must_never_reach: Vec::new(),
         }))
@@ -3321,16 +3328,26 @@ mod tests {
     #[test]
     fn local_manifest_declares_bind_no_project() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let mut expected = vec![
+            "bind-no-project/v1",
+            "scope-on-behalf-of/v1",
+            "flow-scopes/v1",
+            "flow-identity-scopes/v1",
+            "agent-run-scopes/v1",
+            "scope-workdir/v1",
+        ];
+        if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
+            expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
+        }
+        let provides = &wire["capabilities"]["provides"];
+        assert_eq!(provides, &json!(expected));
         assert_eq!(
-            wire["capabilities"]["provides"],
-            json!([
-                "bind-no-project/v1",
-                "scope-on-behalf-of/v1",
-                "flow-scopes/v1",
-                "flow-identity-scopes/v1",
-                "agent-run-scopes/v1",
-                "scope-workdir/v1"
-            ])
+            provides
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry == subc_protocol::peer::OPERATOR_APP_CAPABILITY),
+            fed_module::remote_pairing_batch::LOCAL_APP_ENABLED
         );
         assert_eq!(wire["capabilities"]["requires"], json!([]));
         assert_eq!(wire["capabilities"]["must_never_reach"], json!([]));

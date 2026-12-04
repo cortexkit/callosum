@@ -449,7 +449,7 @@ impl RemotePairHub {
             () = config.shutdown.cancelled() => {},
             () = tokio::time::sleep(RESULT_RETENTION) => {},
         }
-        self.batches.batches.lock().unwrap().remove(&batch.id);
+        self.batches.remove(batch.id);
     }
 }
 
