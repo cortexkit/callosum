@@ -80,6 +80,43 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     ]);
 }
 
+#[tokio::test]
+async fn remote_pair_audit_request_id_is_retained_only_with_its_batch() {
+    let rig = Rig::new();
+    rig.db()
+        .execute(
+            "UPDATE rdv_registry_platform SET platform = 'macos' WHERE peer_pubkey_hex = ?1",
+            [rig.device.public().to_hex()],
+        )
+        .unwrap();
+    let params = b::BatchOpenParams::LocalApp(b::LocalAppOpenParams {
+        device_key: b::LowerHex(*rig.device.public().as_bytes()),
+        request_id: b::LowerHex([8; 16]),
+    });
+    let route = CancellationToken::new();
+    let select = || rig.hub.select_batch(&params, Some(route.clone()));
+    let first = rig.hub.begin_batch(select().await.unwrap(), true).unwrap();
+    let b::BatchOpenReply::LocalApp(reply) = first.reply() else {
+        panic!("expected a stamped app batch");
+    };
+    rig.hub.answer_batch(&first, false).await;
+    assert_eq!(
+        rig.hub.begin_batch(select().await.unwrap(), true).err(),
+        Some("fed_bad_request")
+    );
+    let retry = select().await.unwrap();
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(601)).await;
+    assert!(
+        rig.hub.batches.get(reply.batch_id).is_none(),
+        "ended batch must be gone before its request ID is reusable"
+    );
+    assert!(
+        rig.hub.begin_batch(retry, true).is_ok(),
+        "request ID should have been removed with the batch"
+    );
+}
+
 struct NoticeRecorder(mpsc::UnboundedSender<serde_json::Value>);
 
 #[async_trait::async_trait]

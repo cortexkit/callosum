@@ -2229,10 +2229,10 @@ not admit a caller as D.
   This operation needs no prompt.
 
 All three refuse invalid params with `fed_bad_request`, or an ineligible
-route with `fed_not_authorized`. A reused local `request_id` is invalid
-params. Watch and cancel require a direct or stamped trusted-app route and
-refuse an unknown batch id with `fed_pairing_not_found`. Open additionally
-refuses with exactly these codes:
+route with `fed_not_authorized`. The confirming computer refuses reuse of a
+local `request_id` while its batch is live or retained. Watch and cancel
+require a direct or stamped trusted-app route and refuse an unknown batch id
+with `fed_pairing_not_found`. Open additionally refuses with exactly these codes:
 
 | Code | Reason |
 |---|---|

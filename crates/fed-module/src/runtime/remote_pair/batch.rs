@@ -299,6 +299,17 @@ impl Coordinator {
         self.batches.lock().unwrap().get(&id).cloned()
     }
 
+    fn remove(&self, id: BatchId) {
+        // Admission also locks requests before batches; keep the two removals atomic.
+        let mut requests = self.requests.lock().unwrap();
+        let Some(batch) = self.batches.lock().unwrap().remove(&id) else {
+            return;
+        };
+        if let BatchOpenReply::LocalApp(reply) = &batch.reply {
+            requests.remove(&reply.request_id);
+        }
+    }
+
     pub(crate) fn offers(&self) -> watch::Receiver<u64> {
         self.offers.subscribe()
     }
