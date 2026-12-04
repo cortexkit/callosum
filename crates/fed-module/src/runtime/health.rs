@@ -729,6 +729,7 @@ impl HealthState {
             status,
             RendezvousHealth::Connected
                 | RendezvousHealth::Disabled
+                | RendezvousHealth::NotEnrolled
                 | RendezvousHealth::WaitingForApproval
         ) {
             self.set_rendezvous_credential_error(false);
@@ -1118,6 +1119,7 @@ impl HealthState {
             "peers": peers,
             "profile": profile,
             "audit": audit,
+            "account": (rendezvous == RendezvousHealth::NotEnrolled).then_some("not_enrolled"),
             "rendezvous": rendezvous,
             "rendezvous_credential_error": rendezvous_credential_error,
             "bus_unreachable": bus_unreachable,

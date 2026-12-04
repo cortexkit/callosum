@@ -187,7 +187,9 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         &approval_pending(&shared.keypair),
     )
     .unwrap();
-    assert!(rdv_pending::waiting_for_fixture(&root.join("device-token.json"), &shared.keypair).unwrap());
+    assert!(
+        rdv_pending::waiting_for_fixture(&root.join("device-token.json"), &shared.keypair).unwrap()
+    );
     let other = DeviceKeypair::generate().unwrap();
     let mut old_credential = credential.clone();
     old_credential.device_token = token(&other, real_now_ms() + 60 * 86_400_000);
@@ -284,7 +286,8 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
     let mark = install_test_logger();
     for _ in 0..2 {
         assert!(
-            !rdv_pending::waiting_for_fixture(&root.join("device-token.json"), &shared.keypair).unwrap(),
+            !rdv_pending::waiting_for_fixture(&root.join("device-token.json"), &shared.keypair)
+                .unwrap(),
             "a stale companion-key sidecar must not disable this active computer"
         );
     }
@@ -483,6 +486,187 @@ async fn unusable_local_credential_counts_towards_refused_health() {
     );
     shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
+}
+
+async fn start_unenrolled_control(
+    tag: &str,
+) -> (
+    TcpListener,
+    PathBuf,
+    Arc<Shared>,
+    Arc<Renewal>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, shared, runtime) = test_runtime_with_control(tag, listener.local_addr().unwrap());
+    let renewal = Arc::new(crate::rdv_renew::with_transport(
+        shared.secrets().unwrap(),
+        &shared.profile.rendezvous.as_ref().unwrap().control_url,
+        Arc::new(crate::rdv_renew::tests::FakeHttp::new()),
+        Arc::new(RealClock),
+    ));
+    let (_relay, requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, updates) = watch::channel(CandidateSet::empty());
+    let task = spawn_control_client_with_renewal(
+        Arc::clone(&shared),
+        runtime,
+        requests,
+        updates,
+        Arc::clone(&renewal),
+    )
+    .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while shared.health.snapshot()["rendezvous"] == "disabled" {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("control did not report its initial state");
+    (listener, root, shared, renewal, task)
+}
+
+#[tokio::test(start_paused = true)]
+async fn unenrolled_control_parks_without_refusals() {
+    let (listener, root, shared, _renewal, task) =
+        start_unenrolled_control("unenrolled-park").await;
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(75)).await;
+    }
+    assert_eq!(
+        crate::secret_source::files::credential_load_threads(&root.join("device-token.json")).len(),
+        1,
+        "a parked client must only read credentials once"
+    );
+    assert!(listener.accept().now_or_never().is_none());
+    assert_eq!(shared.health.snapshot()["rendezvous"], "not_enrolled");
+    assert!(shared.health.snapshot()["rendezvous_credential_error"].is_null());
+    shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn unenrolled_control_reports_healthy_with_account_state() {
+    let (_listener, root, shared, _renewal, task) =
+        start_unenrolled_control("unenrolled-health").await;
+    let (status, summary, metrics) = shared.health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(summary, None);
+    assert_eq!(metrics["account"], "not_enrolled");
+    shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unenrolled_control_logs_once_at_info_and_renewal_stays_quiet() {
+    let (_guard, records) = super::super::test_log::scoped_test_logger();
+    let (_listener, root, shared, _renewal, task) =
+        start_unenrolled_control("unenrolled-logs").await;
+    // A pending-enrollment update may wake control without changing the account state.
+    cortexkit_fed_client::enrollment::EnrollmentStore::delete_pending(
+        shared.secrets().unwrap().as_ref(),
+    )
+    .unwrap();
+    timeout(Duration::from_secs(30), async {
+        let token_path = root.join("device-token.json");
+        while crate::secret_source::files::credential_load_threads(&token_path).len() < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("control did not recheck after the journal update");
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(75)).await;
+    }
+    shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let records = records.lock().unwrap();
+    let account_records: Vec<_> = records
+        .iter()
+        .filter(|record| record.target == "rdv-control")
+        .collect();
+    assert_eq!(account_records.len(), 1, "{account_records:?}");
+    assert_eq!(account_records[0].level, tracing::Level::INFO);
+    assert!(account_records[0]
+        .message
+        .contains("Not joined to a CortexKit account yet"));
+    let device = shared.keypair.public().fingerprint();
+    assert!(!records
+        .iter()
+        .any(|record| { record.target == "rdv-renew" && record.message.contains(&device) }));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn unenrolled_control_wakes_on_managed_sign_in_without_waiting_for_retry() {
+    let (listener, root, shared, renewal, task) = start_unenrolled_control("unenrolled-wake").await;
+    let context = Arc::new(
+        crate::secret_ops::Context::new(
+            shared.secrets().unwrap(),
+            root.join("device.key"),
+            &shared.profile.rendezvous.as_ref().unwrap().control_url,
+            false,
+            root.join("store.db"),
+            renewal,
+        )
+        .unwrap(),
+    );
+    let key = AccountSigningKeyPair::from_seed("account-test", [22; 32]);
+    let token = crate::rdv_renew::tests::token(&shared.keypair, real_now_ms() + 60 * 86_400_000);
+    context
+        .handle(
+            crate::secret_ops::LOGIN,
+            Some(&subc_protocol::Principal::Direct),
+            serde_json::json!({"device_token": token, "account_signing_key": key.pin()}),
+        )
+        .await;
+    assert_eq!(shared.secrets().unwrap().token().unwrap(), token);
+    // The paused-clock deadline is shorter than even the first reconnect backoff.
+    let (stream, _) = timeout(Duration::from_millis(500), listener.accept())
+        .await
+        .expect("sign-in must wake the parked control client without a retry timer")
+        .unwrap();
+    drop(stream);
+    shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unenrolled_control_does_not_hide_a_previously_enrolled_devices_lost_token() {
+    let address = "127.0.0.1:9".parse().unwrap();
+    let (root, shared, _runtime) = test_runtime_with_control("enrolled-lost-token", address);
+    let secrets = shared.secrets().unwrap();
+    let key = AccountSigningKeyPair::from_seed("account-test", [23; 32]);
+    let token = crate::rdv_renew::tests::token(&shared.keypair, real_now_ms() + 60 * 86_400_000);
+    secrets.publish_sign_in(token, key.pin()).unwrap();
+    let path = root.join("device-token.json");
+    std::fs::remove_file(&path).unwrap();
+    // Reload from the same store as on restart, after the bearer disappears.
+    secrets.initialize_credential(&path).unwrap();
+    let error = super::super::CallosumCredentials(shared)
+        .credential()
+        .err()
+        .expect("the missing bearer cannot authenticate");
+    assert!(
+        matches!(&error, ControlError::LocalCredential(message) if message.contains("device token is missing")),
+        "{error}"
+    );
+    assert_counts_towards_refused(&error, "previously enrolled device with no token");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

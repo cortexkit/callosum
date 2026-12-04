@@ -3,6 +3,8 @@ use super::*;
 #[derive(Debug)]
 /// Why a rendezvous control session stopped.
 pub enum ControlError {
+    /// There is no local enrollment yet, rather than a broken credential.
+    NotEnrolled,
     /// The local credential file or the token in it cannot be used. Retrying
     /// cannot fix it, so it counts as a deterministic refusal.
     LocalCredential(String),
@@ -110,6 +112,7 @@ impl fmt::Display for ControlError {
                 f,
                 "rendezvous device credential expired; replace the credential"
             ),
+            Self::NotEnrolled => write!(f, "this computer is not enrolled"),
             Self::LocalCredential(e) => write!(f, "{e}"),
             Self::ServerRefused(label) => write!(f, "rendezvous refused this device: {label}"),
             Self::BadSignature(e) => write!(f, "bad signed rendezvous message: {e}"),

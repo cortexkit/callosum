@@ -1012,7 +1012,24 @@ impl Renewal {
 
     /// Run startup and periodic checks until cancellation or engine shutdown.
     pub async fn run(&self, shutdown: &CancellationToken) {
+        self.run_scheduled(shutdown, None).await;
+    }
+
+    pub(crate) async fn run_scheduled(
+        &self,
+        shutdown: &CancellationToken,
+        mut enabled: Option<watch::Receiver<bool>>,
+    ) {
         loop {
+            // Starting a scheduled check can read the vault. When control is
+            // parked, wait for enrollment rather than waking on a timer.
+            if let Some(enabled) = &mut enabled {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = self.work.stopping() => return,
+                    result = enabled.wait_for(|enabled| *enabled) => if result.is_err() { return; },
+                }
+            }
             let result = tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = self.work.stopping() => return,

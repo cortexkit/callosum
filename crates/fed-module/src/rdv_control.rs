@@ -119,6 +119,8 @@ pub(crate) use test_log::{install_test_logger, test_records_since};
 /// the DEBUG lines under test are all emitted with explicit short targets.
 #[cfg(any(test, feature = "fault-hooks"))]
 pub mod test_log {
+    use std::sync::{Arc, LazyLock, Mutex};
+
     /// One captured `tracing` event: its target, severity and rendered message.
     #[derive(Clone, Debug)]
     pub struct TestLogRecord {
@@ -131,9 +133,9 @@ pub mod test_log {
     /// can assert on what the control path SAYS. It is installed as the GLOBAL
     /// subscriber because the lines under test may be emitted from spawned
     /// tasks on other threads, which a thread-scoped subscriber would miss.
-    static TEST_LOG: std::sync::Mutex<Vec<TestLogRecord>> = std::sync::Mutex::new(Vec::new());
+    static TEST_LOG: LazyLock<Arc<Mutex<Vec<TestLogRecord>>>> = LazyLock::new(Arc::default);
 
-    struct TestLogLayer;
+    struct TestLogLayer(Arc<Mutex<Vec<TestLogRecord>>>);
 
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TestLogLayer {
         fn enabled(
@@ -157,7 +159,7 @@ pub mod test_log {
         ) {
             let mut message = MessageVisitor(String::new());
             event.record(&mut message);
-            TEST_LOG.lock().unwrap().push(TestLogRecord {
+            self.0.lock().unwrap().push(TestLogRecord {
                 target: event.metadata().target().to_owned(),
                 level: *event.metadata().level(),
                 message: message.0,
@@ -185,7 +187,8 @@ pub mod test_log {
         // Only the first caller installs; every later caller shares the same
         // static sink, so parallel tests all capture into TEST_LOG.
         INSTALL.call_once(|| {
-            let subscriber = tracing_subscriber::Registry::default().with(TestLogLayer);
+            let subscriber =
+                tracing_subscriber::Registry::default().with(TestLogLayer(TEST_LOG.clone()));
             tracing::subscriber::set_global_default(subscriber)
                 .expect("no other global subscriber in the unit-test binary");
         });
@@ -194,6 +197,19 @@ pub mod test_log {
 
     pub fn test_records_since(mark: usize) -> Vec<TestLogRecord> {
         TEST_LOG.lock().unwrap()[mark..].to_vec()
+    }
+
+    #[cfg(test)]
+    pub(super) fn scoped_test_logger() -> (
+        tracing::subscriber::DefaultGuard,
+        Arc<Mutex<Vec<TestLogRecord>>>,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let records = Arc::default();
+        let layer = TestLogLayer(Arc::clone(&records));
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::Registry::default().with(layer));
+        (guard, records)
     }
 
     #[cfg(test)]
@@ -243,9 +259,17 @@ impl ControlCredentials for CallosumCredentials {
         let credential = self
             .0
             .secrets()
-            .and_then(|secrets| secrets.authentication_credential())
-            .map_err(ControlError::LocalCredential)?;
+            .and_then(|secrets| secrets.optional_authentication_credential())
+            .map_err(ControlError::LocalCredential)?
+            .ok_or(ControlError::NotEnrolled)?;
         Ok(control_credential(credential))
+    }
+
+    fn enrollment_changes(&self) -> Option<watch::Receiver<()>> {
+        self.0
+            .secrets()
+            .ok()
+            .map(|secrets| secrets.enrollment_changes())
     }
 
     fn current_token(&self) -> Result<String, ControlError> {
@@ -291,6 +315,7 @@ impl ControlHooks for CallosumControl<'_> {
 
     fn status(&self, status: ControlStatus) {
         self.shared.health.set_rendezvous(match status {
+            ControlStatus::NotEnrolled => RendezvousHealth::NotEnrolled,
             ControlStatus::WaitingForApproval => RendezvousHealth::WaitingForApproval,
             ControlStatus::Connected => RendezvousHealth::Connected,
             ControlStatus::Unreachable => RendezvousHealth::Unreachable,

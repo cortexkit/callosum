@@ -15,7 +15,19 @@ pub struct ControlCredential {
 pub trait ControlCredentials: Send + Sync + 'static {
     /// Read the active bearer and its pin together. A login must not be able to
     /// change one without changing the other in this snapshot.
+    ///
+    /// To park control and scheduled renewal before the device joins an account,
+    /// return [`ControlError::NotEnrolled`] and implement `enrollment_changes`.
+    /// Return a credential error instead if a previously installed bearer is
+    /// missing or unreadable. Report pending approval via `waiting_for_approval`.
     fn credential(&self) -> Result<ControlCredential, ControlError>;
+
+    /// Subscribe to changes that can end the unenrolled state. Notify after
+    /// publishing enrollment or pending-approval state. Without a receiver,
+    /// an unenrolled engine stays parked until shutdown.
+    fn enrollment_changes(&self) -> Option<watch::Receiver<()>> {
+        None
+    }
 
     /// Read the current device bearer when watching for an interactive login.
     fn current_token(&self) -> Result<String, ControlError> {
@@ -33,6 +45,8 @@ pub trait ControlCredentials: Send + Sync + 'static {
 /// receive and apply its signed snapshot before sequenced updates can proceed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlStatus {
+    /// This device has not joined an account and is not waiting for approval.
+    NotEnrolled,
     /// The local enrollment is still pending.
     WaitingForApproval,
     /// Hello was sent and reconnect preparation finished.
@@ -196,11 +210,12 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             credentials: Arc::clone(&self.credentials),
             ..*self
         };
-        let control = client.reconnect(renewal, relay_requests, candidates);
+        let (renewal_enabled, enabled) = watch::channel(false);
+        let control = client.reconnect(renewal, relay_requests, candidates, &renewal_enabled);
         tokio::pin!(control);
         tokio::select! {
             () = &mut control => {},
-            () = renewal.run(&stop) => {
+            () = renewal.run_scheduled(&stop, Some(enabled)) => {
                 stop.cancel();
                 control.await;
             }
@@ -212,13 +227,20 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         renewal: &Renewal,
         relay_requests: &mut RelayControlReceiver,
         mut candidates: Option<&mut watch::Receiver<H::Candidates>>,
+        renewal_enabled: &watch::Sender<bool>,
     ) {
         {
             let mut backoff = CONTROL_BACKOFF_INITIAL;
             let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
+            let mut enrollment_changes = self.credentials.enrollment_changes();
+            let mut not_enrolled = false;
             loop {
                 if self.shutdown.is_cancelled() {
                     return;
+                }
+                // A write that races the credential read must wake the engine.
+                if let Some(changes) = &mut enrollment_changes {
+                    changes.borrow_and_update();
                 }
                 let credentials = Arc::clone(&self.credentials);
                 let waiting = blocking_control_unit(move || credentials.waiting_for_approval())
@@ -226,8 +248,10 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     .and_then(std::convert::identity);
                 let mut healthy_since = None;
                 let mut rejected_bearer = None;
-                let outcome = match waiting {
+                let prepared = match waiting {
                     Ok(true) => {
+                        not_enrolled = false;
+                        renewal_enabled.send_replace(false);
                         self.host.status(ControlStatus::WaitingForApproval);
                         deterministic_refusal.reset();
                         tokio::select! {
@@ -235,14 +259,45 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                             () = self.shutdown.cancelled() => return,
                         }
                     }
-                    Ok(false) => {
-                        self.run_session(
-                            relay_requests,
-                            candidates.as_deref_mut(),
-                            &mut healthy_since,
-                            &mut rejected_bearer,
-                        )
-                        .await
+                    Ok(false) => self.prepare_session().await,
+                    Err(error) => Err(error),
+                };
+                if matches!(prepared, Err(ControlError::NotEnrolled)) {
+                    renewal_enabled.send_replace(false);
+                    if !not_enrolled {
+                        not_enrolled = true;
+                        tracing::info!(target: "rdv-control", "Not joined to a CortexKit account yet; cloud discovery and relay stay off until this computer joins one.");
+                        self.host.credential_error(false);
+                        self.host.status(ControlStatus::NotEnrolled);
+                    }
+                    deterministic_refusal.reset();
+                    backoff = CONTROL_BACKOFF_INITIAL;
+                    if let Some(changes) = &mut enrollment_changes {
+                        tokio::select! {
+                            change = changes.changed() => if change.is_ok() { continue; },
+                            () = self.shutdown.cancelled() => return,
+                        }
+                    }
+                    self.shutdown.cancelled().await;
+                    return;
+                }
+                not_enrolled = false;
+                renewal_enabled.send_replace(true);
+                let outcome = match prepared {
+                    Ok((generation, credential)) => {
+                        let result = self
+                            .run_session_with_credential(
+                                &credential,
+                                generation,
+                                relay_requests,
+                                candidates.as_deref_mut(),
+                                &mut healthy_since,
+                            )
+                            .await;
+                        if matches!(result, Err(ControlError::CredentialExpired)) {
+                            rejected_bearer = Some(credential.device_token);
+                        }
+                        result
                     }
                     Err(error) => Err(error),
                 };
@@ -309,35 +364,24 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         relay_requests: &mut RelayControlReceiver,
         candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
     ) -> Result<(), ControlError> {
-        self.run_session(relay_requests, candidate_updates, &mut None, &mut None)
-            .await
+        let (generation, credential) = self.prepare_session().await?;
+        self.run_session_with_credential(
+            &credential,
+            generation,
+            relay_requests,
+            candidate_updates,
+            &mut None,
+        )
+        .await
     }
 
-    async fn run_session(
-        &self,
-        relay_requests: &mut RelayControlReceiver,
-        candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
-        healthy_since: &mut Option<Instant>,
-        rejected_bearer: &mut Option<String>,
-    ) -> Result<(), ControlError> {
+    async fn prepare_session(&self) -> Result<(u64, ControlCredential), ControlError> {
         let reconnect_generation = self.host.begin_reconnect();
         let credentials = Arc::clone(&self.credentials);
         let credential = blocking_control_unit(move || credentials.credential())
             .await
             .map_err(|error| ControlError::LocalCredential(error.to_string()))??;
-        let result = self
-            .run_session_with_credential(
-                &credential,
-                reconnect_generation,
-                relay_requests,
-                candidate_updates,
-                healthy_since,
-            )
-            .await;
-        if matches!(result, Err(ControlError::CredentialExpired)) {
-            *rejected_bearer = Some(credential.device_token);
-        }
-        result
+        Ok((reconnect_generation, credential))
     }
 
     async fn run_session_with_credential(

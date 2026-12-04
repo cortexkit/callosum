@@ -27,6 +27,7 @@ use fed_core::{
     rdv::AccountSigningKeyPin,
 };
 use serde_json::{json, Value};
+use tokio::sync::watch;
 
 use crate::{rdv_control::RendezvousCredential, store::FedStore};
 
@@ -80,6 +81,7 @@ pub struct SecretSource {
     keypair: Arc<DeviceKeypair>,
     store: Arc<FedStore>,
     token: Mutex<TokenState>,
+    enrollment_changes: watch::Sender<()>,
     backend: Option<Arc<vault::Backend>>,
     boot_waiting_for_approval: Result<bool, String>,
     boot_transition_present: bool,
@@ -127,6 +129,7 @@ impl SecretSource {
                 backend: None,
                 legacy_unimportable: Vec::new(),
             }),
+            enrollment_changes: watch::Sender::new(()),
             backend: None,
             boot_waiting_for_approval: Ok(false),
             boot_transition_present: false,
@@ -339,15 +342,30 @@ impl SecretSource {
     /// Authentication needs the current token and public pin, not a scan of
     /// revocation history on every bearer request.
     pub fn authentication_credential(&self) -> Result<RendezvousCredential, String> {
+        self.optional_authentication_credential()?
+            .ok_or_else(|| "this computer is not enrolled".into())
+    }
+
+    pub(crate) fn enrollment_changes(&self) -> watch::Receiver<()> {
+        self.enrollment_changes.subscribe()
+    }
+
+    pub(crate) fn optional_authentication_credential(
+        &self,
+    ) -> Result<Option<RendezvousCredential>, String> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(test)]
         if let Some(path) = &state.path {
             files::record_credential_load_thread(path);
         }
-        let device_token = state
-            .token
-            .clone()?
-            .ok_or("this computer is not enrolled")?;
+        let Some(device_token) = state.token.clone()? else {
+            // A sign-in leaves public account metadata even if its secret is
+            // later lost. That computer needs repair, not a first enrollment.
+            if self.read_pin()?.is_some() || self.stored_account()?.is_some() {
+                return Err("device token is missing; repair with ck callosum login".into());
+            }
+            return Ok(None);
+        };
         let pin = self.read_pin().map_err(|error| {
             if state.pin_digest.is_some() {
                 CREDENTIAL_BINDING_ERROR.to_owned()
@@ -358,13 +376,13 @@ impl SecretSource {
         self.check_binding(&state, pin.as_ref())?;
         let account_signing_key =
             pin.ok_or("account signing pin is missing; run ck callosum login")?;
-        Ok(RendezvousCredential {
+        Ok(Some(RendezvousCredential {
             device_token,
             account_signing_key,
             tombstones: Vec::new(),
             device_joined: Vec::new(),
             acked_device_fingerprints: Vec::new(),
-        })
+        }))
     }
 
     /// One writer updates memory first, then persists the exact current token.
@@ -429,9 +447,11 @@ impl SecretSource {
         state.pin_digest = Some(digest);
         if let Err(error) = written {
             state.token = Err(CREDENTIAL_BINDING_ERROR.into());
+            self.enrollment_changes.send_replace(());
             return Err(error);
         }
         state.token = Ok(Some(token));
+        self.enrollment_changes.send_replace(());
         if state.backend.is_some() {
             self.store
                 .qr_select_vault_credential(account.is_some(), crate::qr_pairing::now_ms())
@@ -592,20 +612,26 @@ impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
     }
 
     fn write_pending(&self, bytes: &[u8]) -> Result<(), cortexkit_fed_client::StoreError> {
-        self.write_secret(
-            vault::PENDING,
-            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
-            bytes,
-        )
-        .map_err(client_store_error)
+        let result = self
+            .write_secret(
+                vault::PENDING,
+                &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+                bytes,
+            )
+            .map_err(client_store_error);
+        self.enrollment_changes.send_replace(());
+        result
     }
 
     fn delete_pending(&self) -> Result<(), cortexkit_fed_client::StoreError> {
-        self.delete_secret(
-            vault::PENDING,
-            &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
-        )
-        .map_err(client_store_error)
+        let result = self
+            .delete_secret(
+                vault::PENDING,
+                &crate::rdv_pending::pending_path(&self.credential_path().unwrap_or_default()),
+            )
+            .map_err(client_store_error);
+        self.enrollment_changes.send_replace(());
+        result
     }
 
     fn read_transition(&self) -> Result<Option<Vec<u8>>, cortexkit_fed_client::StoreError> {
