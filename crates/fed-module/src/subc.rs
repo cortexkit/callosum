@@ -25,7 +25,7 @@ use subc_client_rs::{
 };
 use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse, NotReadyReason};
 use subc_protocol::{
-    manifest::{Concurrency, ExecutionMode, ManagementOperationKind, ProviderRole},
+    manifest::{Concurrency, ExecutionMode, ManagementOperationKind, OperationGroup, ProviderRole},
     BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget,
 };
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -180,6 +180,15 @@ pub struct LocalCatalog {
     pub sharing: crate::sharing::Declarations,
     /// Effective declarations paired with the registration they authorize.
     pub phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
+    /// Catalog metadata used by local device access, not by the peer wire catalog.
+    pub(crate) operation_metadata: BTreeMap<String, CatalogOperationMetadata>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CatalogOperationMetadata {
+    pub titles: BTreeMap<String, String>,
+    pub groups: BTreeMap<String, OperationGroup>,
+    pub requires: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -611,14 +620,31 @@ impl CatalogClient {
             .federated_providers
             .write()
             .unwrap_or_else(|p| p.into_inner()) = federated_provider_principals(&modules);
+        let mut operation_metadata = BTreeMap::new();
+        let modules = modules
+            .into_iter()
+            .filter_map(|mut entry| {
+                let metadata = CatalogOperationMetadata {
+                    titles: std::mem::take(&mut entry.operation_titles),
+                    groups: std::mem::take(&mut entry.operation_groups),
+                    requires: std::mem::take(&mut entry.operation_requires),
+                };
+                let module = local_module_from_catalog_entry(entry)?;
+                if !(metadata.titles.is_empty()
+                    && metadata.groups.is_empty()
+                    && metadata.requires.is_empty())
+                {
+                    operation_metadata.insert(module.module_id.clone(), metadata);
+                }
+                Some(module)
+            })
+            .collect();
         Ok(LocalCatalog {
             generation,
-            modules: modules
-                .into_iter()
-                .filter_map(local_module_from_catalog_entry)
-                .collect(),
+            modules,
             sharing,
             phone_declarations,
+            operation_metadata,
         })
     }
 

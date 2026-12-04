@@ -24,10 +24,10 @@ members = ["crates/fed-core", "crates/fed-module", "crates/fed-client"]
 # cortexkit-store provides the managed sqlite (incarnation uuid, seq/generation
 # block reservation, audit log) delivered via the HELLO_ACK storage descriptor.
 [workspace.dependencies]
-subc-protocol = "=0.39.0"
+subc-protocol = "=0.39.1"
 subc-transport = "=0.19.0"
-subc-control = "=0.47.1"
-subc-client-rs = "=0.47.2"
+subc-control = "=0.47.2"
+subc-client-rs = "=0.47.3"
 # Commons crates come from crates.io, not the ../commons checkout: a path
 # dependency puts the sibling's exact version in Cargo.lock, so every commons
 # release would break `--locked` gates here until the lock is refreshed. Move

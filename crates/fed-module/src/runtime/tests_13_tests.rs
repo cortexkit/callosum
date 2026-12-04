@@ -373,6 +373,7 @@
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
         let local = LocalCatalog {
             phone_declarations: Default::default(),
+            operation_metadata: Default::default(),
             sharing: Default::default(),
             generation: 41,
             modules: vec![exposure_catalog_module()],

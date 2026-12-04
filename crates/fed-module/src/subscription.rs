@@ -2909,6 +2909,7 @@ mod tests {
         Some(Ok(Arc::new(LocalCatalog {
             sharing: Default::default(),
             phone_declarations: Default::default(),
+            operation_metadata: Default::default(),
             generation: 1,
             modules,
         })))

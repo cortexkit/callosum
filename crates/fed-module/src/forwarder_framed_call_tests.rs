@@ -51,6 +51,7 @@ fn framed_body(head: &[u8], payload: &[u8]) -> Vec<u8> {
 fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
     LocalCatalog {
         phone_declarations: Default::default(),
+        operation_metadata: Default::default(),
             sharing: Default::default(),
         generation: 1,
         modules: vec![LocalModule {

@@ -494,6 +494,7 @@ fn an_orphan_fence_survives_restart_before_admission_opens() {
 fn local_catalog(generation: u64) -> LocalCatalog {
     LocalCatalog {
         phone_declarations: Default::default(),
+        operation_metadata: Default::default(),
         sharing: Default::default(),
         generation,
         modules: Vec::new(),

@@ -5990,6 +5990,7 @@ mod tests {
         LocalCatalog {
             sharing: Default::default(),
             phone_declarations: Default::default(),
+            operation_metadata: Default::default(),
             generation,
             modules: vec![LocalModule {
                 module_id: "stub".to_string(),
@@ -6014,6 +6015,7 @@ mod tests {
         LocalCatalog {
             sharing: Default::default(),
             phone_declarations: Default::default(),
+            operation_metadata: Default::default(),
             generation,
             modules: vec![LocalModule {
                 module_id: "quota".to_string(),

@@ -1,0 +1,273 @@
+{
+  "cases": [
+    {
+      "case": "catalog_without_operation_metadata",
+      "reply": {
+        "body": {
+          "class": "phone",
+          "customized": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "modules": [
+            {
+              "display_name": "Media",
+              "groups": [],
+              "module": "media",
+              "operations": [
+                {
+                  "description": "Management operation: upload.begin",
+                  "kind": "change",
+                  "name": "upload.begin",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                }
+              ],
+              "state": "on",
+              "view_only": false
+            },
+            {
+              "display_name": "Notes",
+              "groups": [],
+              "module": "remote",
+              "operations": [
+                {
+                  "description": "Management operation: ambiguous",
+                  "kind": "change",
+                  "name": "ambiguous",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                },
+                {
+                  "description": "Management operation: draft.open",
+                  "kind": "change",
+                  "name": "draft.open",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                },
+                {
+                  "description": "Management operation: missing",
+                  "kind": "change",
+                  "name": "missing",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                },
+                {
+                  "description": "Management operation: shadow",
+                  "kind": "change",
+                  "name": "shadow",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                },
+                {
+                  "description": "Management operation: write",
+                  "kind": "change",
+                  "name": "write",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                },
+                {
+                  "description": "Tool: read",
+                  "kind": "read",
+                  "name": "read",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "on",
+                  "surface": "tool"
+                },
+                {
+                  "description": "Tool: write",
+                  "kind": "change",
+                  "name": "write",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "on",
+                  "surface": "tool"
+                }
+              ],
+              "state": "on",
+              "view_only": false
+            }
+          ],
+          "name": "phone",
+          "profile": "mobile",
+          "revision": 1
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        }
+      }
+    },
+    {
+      "case": "catalog_with_operation_metadata",
+      "reply": {
+        "body": {
+          "class": "phone",
+          "customized": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "modules": [
+            {
+              "display_name": "Media",
+              "groups": [],
+              "module": "media",
+              "operations": [
+                {
+                  "description": "Management operation: upload.begin",
+                  "kind": "change",
+                  "name": "upload.begin",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                }
+              ],
+              "state": "on",
+              "view_only": false
+            },
+            {
+              "display_name": "Notes",
+              "groups": [
+                {
+                  "description": "Make changes to notes on this computer.",
+                  "id": "editing",
+                  "operations": [
+                    {
+                      "description": "Management operation: write",
+                      "kind": "change",
+                      "name": "write",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "read",
+                          "surface": "tool"
+                        },
+                        {
+                          "module": "media",
+                          "name": "upload.begin",
+                          "surface": "management"
+                        }
+                      ],
+                      "source": "declared",
+                      "state": "on",
+                      "surface": "management",
+                      "title": "Write notes"
+                    },
+                    {
+                      "description": "Tool: write",
+                      "kind": "change",
+                      "name": "write",
+                      "requires": [
+                        {
+                          "module": "remote",
+                          "name": "read",
+                          "surface": "tool"
+                        },
+                        {
+                          "module": "media",
+                          "name": "upload.begin",
+                          "surface": "management"
+                        }
+                      ],
+                      "source": "profile",
+                      "state": "on",
+                      "surface": "tool",
+                      "title": "Write notes"
+                    }
+                  ],
+                  "state": "on",
+                  "title": "Edit notes"
+                }
+              ],
+              "module": "remote",
+              "operations": [
+                {
+                  "description": "Management operation: ambiguous",
+                  "kind": "change",
+                  "name": "ambiguous",
+                  "reason": "requires_unavailable",
+                  "requires": [
+                    {
+                      "module": "remote",
+                      "name": "shadow",
+                      "surface": null
+                    }
+                  ],
+                  "source": "declared",
+                  "state": "unavailable",
+                  "surface": "management"
+                },
+                {
+                  "description": "Management operation: draft.open",
+                  "kind": "change",
+                  "name": "draft.open",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                },
+                {
+                  "description": "Management operation: missing",
+                  "kind": "change",
+                  "name": "missing",
+                  "reason": "requires_unavailable",
+                  "requires": [
+                    {
+                      "module": "remote",
+                      "name": "unknown",
+                      "surface": null
+                    }
+                  ],
+                  "source": "declared",
+                  "state": "unavailable",
+                  "surface": "management"
+                },
+                {
+                  "description": "Management operation: shadow",
+                  "kind": "change",
+                  "name": "shadow",
+                  "requires": [],
+                  "source": "declared",
+                  "state": "on",
+                  "surface": "management"
+                },
+                {
+                  "description": "Tool: read",
+                  "kind": "read",
+                  "name": "read",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "on",
+                  "surface": "tool"
+                }
+              ],
+              "state": "on",
+              "view_only": false
+            }
+          ],
+          "name": "phone",
+          "profile": "mobile",
+          "revision": 1
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        }
+      }
+    }
+  ]
+}

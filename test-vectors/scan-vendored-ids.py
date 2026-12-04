@@ -1051,6 +1051,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "watch.json": "81f389a1a26a13f1992f71d076866ecea8b13373cbd6b632c5fe8865157a1c0e",
         }.items()
     },
+    **{
+        f"test-vectors/device-access-v1.1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated device access vectors v1.1)",
+            "source_path": (
+                "crates/fed-module/src/runtime/device_access_tests.rs"
+                if name.endswith(".json")
+                else f"test-vectors/device-access-v1.1/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "1bd305465d6373a4213dfb31d39bc0114978687536d8653b6981d97309189c5d",
+            "SHA256SUMS": "ff3ace8cb78808d17f4b9942b58b7913ad571345532b41d7295a0eb335c6b4b1",
+            "catalog-metadata.json": "90b7a2e3e715e1f826c46946e4a9c8a960e46ac512245f99f6ead2d3863c11a7",
+        }.items()
+    },
     "test-vectors/device-approval/rendezvous.json": {
         "sha256": "931da5aefc104993d21d66f674caf1b41fa62c0c97c6f7a49bf783c942e2ddf0",
         "source_repo": "callosum (production-generated device-approval vectors v1.1, CLOUD design r3.2 §14)",
@@ -1472,6 +1488,8 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/device-access-v1/watch.json": {"remote", "missing"},
     "test-vectors/device-access-v1/own-release-phone.json": {"remote"},
     "test-vectors/device-access-v1/own-watch.json": {"remote"},
+    # The catalog metadata fixture pairs a synthetic notes and media module.
+    "test-vectors/device-access-v1.1/catalog-metadata.json": {"remote", "media"},
 }
 
 

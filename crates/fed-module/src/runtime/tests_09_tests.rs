@@ -1045,6 +1045,7 @@
     fn install_mutating_test_catalog(session: &PeerSession) {
         let catalog = LocalCatalog {
             phone_declarations: Default::default(),
+            operation_metadata: Default::default(),
             sharing: Default::default(),
             generation: 1,
             modules: vec![fed_core::catalog::LocalModule {

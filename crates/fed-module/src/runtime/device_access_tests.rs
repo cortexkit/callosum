@@ -1,7 +1,11 @@
 use super::*;
 use crate::devices_read::fixture::InventoryFixture;
-use crate::subc::{ModulePhoneDeclaration, PhoneOperation};
-use model::{GroupFacts, Requirement};
+use crate::subc::{tests::phone_catalog_script_modules, ModulePhoneDeclaration, PhoneOperation};
+use subc_control::CatalogEntry;
+use subc_protocol::manifest::{
+    Concurrency, ExecutionMode, ManagementOperation, ManagementOperationKind, OperationGroup,
+    ProviderRole, Tool,
+};
 use tokio::time::timeout;
 
 struct Fixture {
@@ -50,6 +54,7 @@ impl Fixture {
             generation: 1,
             sharing: Default::default(),
             phone_declarations: Default::default(),
+            operation_metadata: Default::default(),
             modules: vec![LocalModule {
                 module_id: "remote".into(),
                 module_version: "1".into(),
@@ -244,8 +249,17 @@ fn operation_ref(name: &str) -> Value {
     json!({"module":"remote","surface":"tool","name":name})
 }
 
+fn module_row<'a>(access: &'a Value, module: &str) -> &'a Value {
+    access["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["module"] == module)
+        .unwrap_or_else(|| panic!("missing {module}: {access}"))
+}
+
 fn row<'a>(access: &'a Value, name: &str) -> &'a Value {
-    let remote = &access["modules"][0];
+    let remote = module_row(access, "remote");
     remote["operations"]
         .as_array()
         .unwrap()
@@ -261,14 +275,208 @@ fn row<'a>(access: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {name}: {access}"))
 }
 
-fn vector_file(name: &str, cases: Vec<Value>) {
-    let path = format!("../../test-vectors/device-access-v1/{name}.json");
+fn vector_file(version: &str, name: &str, cases: Vec<Value>) {
+    let path = format!("../../test-vectors/device-access-v{version}/{name}.json");
     let body = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
     if std::env::var_os("WRITE_DEVICE_ACCESS_VECTORS").is_some() {
         std::fs::write(path, body).unwrap();
     } else {
         assert_eq!(std::fs::read_to_string(path).unwrap(), body);
     }
+}
+
+fn catalog_entry(
+    module: &str,
+    display_name: &str,
+    tools: &[&str],
+    operations: &[&str],
+) -> (CatalogEntry, CatalogEntry) {
+    let mut roles = vec![ProviderRole::ManagementSurface {
+        operations: operations
+            .iter()
+            .map(|&name| ManagementOperation {
+                name: name.into(),
+                kind: ManagementOperationKind::Mutate,
+                description: Some(format!("Management operation: {name}")),
+            })
+            .collect(),
+        config_schema: json!({"type":"object"}),
+        concurrency: Concurrency::Serial,
+        identity_scope: vec![],
+        observability: vec![],
+    }];
+    if !tools.is_empty() {
+        roles.push(ProviderRole::ToolProvider {
+            tools: tools
+                .iter()
+                .map(|&name| Tool {
+                    name: name.into(),
+                    execution_mode: if name == "write" {
+                        ExecutionMode::Mutating
+                    } else {
+                        ExecutionMode::Pure
+                    },
+                    description: Some(format!("Tool: {name}")),
+                    schema: json!({"type":"object"}),
+                })
+                .collect(),
+            concurrency: Concurrency::StatelessParallel,
+            identity_scope: vec![],
+            emits_push: false,
+            sub_supervises: false,
+        });
+    }
+    let mut plain = CatalogEntry::new(module, roles, vec![]);
+    plain.display_name = Some(display_name.into());
+    plain.incarnation = Some("fixture-daemon".into());
+    plain.spawn = Some(7);
+    plain.effective_declarations_digest = Some("b".repeat(64));
+    let mut filtered = plain.clone();
+    let phone_operations: Vec<_> = operations
+        .iter()
+        .map(|name| json!({"surface":"management","name":name,"audience":["phone"]}))
+        .collect();
+    let declaration = json!({"version":1,"phone_operations":phone_operations});
+    filtered.effective_declarations = Some(BTreeMap::from([(
+        "callosum".into(),
+        declaration.as_object().unwrap().clone(),
+    )]));
+    (plain, filtered)
+}
+
+#[tokio::test]
+async fn device_access_catalog_metadata_drives_read_and_save() {
+    let mut f = Fixture::new();
+    f.proof.store(true, Ordering::Release);
+    let (legacy, remote_filtered) = catalog_entry(
+        "remote",
+        "Notes",
+        &["read", "write", "shadow"],
+        &["write", "ambiguous", "missing", "draft.open", "shadow"],
+    );
+    let (media, media_filtered) = catalog_entry("media", "Media", &[], &["upload.begin"]);
+    let mut modern = legacy.clone();
+    modern.operation_titles = BTreeMap::from([("write".into(), "Write notes".into())]);
+    modern.operation_groups = BTreeMap::from([
+        (
+            "later".into(),
+            OperationGroup::new("Other actions", None, vec!["write".into()]),
+        ),
+        (
+            "editing".into(),
+            OperationGroup::new(
+                "Edit notes",
+                Some("Make changes to notes on this computer.".into()),
+                vec!["write".into(), "unknown".into()],
+            ),
+        ),
+    ]);
+    modern.operation_requires = BTreeMap::from([
+        (
+            "write".into(),
+            vec!["read".into(), "media/upload.begin".into()],
+        ),
+        ("ambiguous".into(), vec!["shadow".into()]),
+        ("missing".into(), vec!["unknown".into()]),
+    ]);
+    let mut updated = modern.clone();
+    updated
+        .operation_requires
+        .get_mut("write")
+        .unwrap()
+        .push("draft.open".into());
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![legacy, media.clone()], Duration::ZERO),
+        (Some("remote"), 1, vec![remote_filtered], Duration::ZERO),
+        (Some("media"), 1, vec![media_filtered], Duration::ZERO),
+        (None, 2, vec![modern, media.clone()], Duration::ZERO),
+        (None, 3, vec![updated, media], Duration::ZERO),
+    ])
+    .await;
+    f.inventory
+        .shared
+        .sharing
+        .install_access_catalog(&catalog.list().await.unwrap());
+    let legacy = f.read("catalog_without_operation_metadata").await;
+    let notes = module_row(&legacy, "remote");
+    assert_eq!(notes["display_name"], "Notes");
+    assert_eq!(notes["groups"], json!([]));
+    for row in notes["operations"].as_array().unwrap() {
+        assert!(row.get("title").is_none());
+        assert_eq!(row["requires"], json!([]));
+        assert_eq!(row["state"], "on");
+    }
+
+    f.inventory
+        .shared
+        .sharing
+        .install_access_catalog(&catalog.list().await.unwrap());
+    let access = f.read("catalog_with_operation_metadata").await;
+    let notes = module_row(&access, "remote");
+    assert_eq!(notes["groups"].as_array().unwrap().len(), 1);
+    let group = &notes["groups"][0];
+    assert_eq!(group["id"], "editing");
+    assert_eq!(group["title"], "Edit notes");
+    assert_eq!(
+        group["description"],
+        "Make changes to notes on this computer."
+    );
+    let members = group["operations"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let upload = json!({"module":"media","surface":"management","name":"upload.begin"});
+    for (member, surface, description) in [
+        (&members[0], "management", "Management operation: write"),
+        (&members[1], "tool", "Tool: write"),
+    ] {
+        assert_eq!(member["name"], "write");
+        assert_eq!(member["surface"], surface);
+        assert_eq!(member["title"], "Write notes");
+        assert_eq!(member["description"], description);
+        assert_eq!(member["requires"], json!([operation_ref("read"), upload]));
+        assert_eq!(member["state"], "on");
+    }
+    assert_eq!(row(&access, "shadow")["surface"], "management");
+    for (operation, requirement) in [("ambiguous", "shadow"), ("missing", "unknown")] {
+        let row = row(&access, operation);
+        assert_eq!(row["state"], "unavailable");
+        assert_eq!(row["reason"], "requires_unavailable");
+        assert_eq!(
+            row["requires"],
+            json!([{"module":"remote","surface":null,"name":requirement}])
+        );
+    }
+    vector_file("1.1", "catalog-metadata", std::mem::take(&mut f.cases));
+
+    let mut upload_off = upload.clone();
+    upload_off["enabled"] = json!(false);
+    let draft_off =
+        json!({"module":"remote","surface":"management","name":"draft.open","enabled":false});
+    let off = f
+        .save(
+            "turn_off_requirements",
+            vec![upload_off, draft_off, operation("read", false)],
+        )
+        .await;
+    assert_eq!(row(&off["access"], "write")["state"], "off");
+    let changes = vec![operation("write", true)];
+    let preview = f.preview("expand_on_save", changes.clone()).await;
+    assert_eq!(preview["also_on"], json!([upload, operation_ref("read")]));
+    let on = f.save("saved_expansion", changes).await;
+    assert_eq!(
+        module_row(&on["access"], "media")["operations"][0]["state"],
+        "on"
+    );
+    assert_eq!(row(&on["access"], "read")["state"], "on");
+    assert_eq!(row(&on["access"], "draft.open")["state"], "off");
+
+    f.inventory
+        .shared
+        .sharing
+        .install_access_catalog(&catalog.list().await.unwrap());
+    let closed = f.read("new_metadata_never_enables_a_requirement").await;
+    assert_eq!(row(&closed, "draft.open")["state"], "off");
+    assert_eq!(module_row(&closed, "remote")["groups"][0]["state"], "off");
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -392,7 +600,7 @@ async fn device_access_layers_conflict_replay_and_reset_vectors() {
         )
         .await;
     assert_eq!(replay["body"], reset);
-    vector_file("operations", f.cases);
+    vector_file("1", "operations", f.cases);
 }
 
 #[tokio::test]
@@ -436,7 +644,7 @@ async fn device_access_watch_emits_full_bodies_on_catalog_and_choice_changes() {
     }
     ended.cancel();
     assert!(matches!(session.await.unwrap(), HandlerOutcome::Streamed));
-    vector_file("watch", cases);
+    vector_file("1", "watch", cases);
 }
 
 #[tokio::test]

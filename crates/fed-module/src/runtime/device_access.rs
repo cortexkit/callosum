@@ -1,6 +1,7 @@
 use super::*;
 use crate::device_access::{
-    self as model, Facts, Kind, Member, ModuleFacts, Operation, Reason, Source, Surface,
+    self as model, Facts, GroupFacts, Kind, Member, ModuleFacts, Operation, Reason, Requirement,
+    Source, Surface,
 };
 use crate::sharing::error;
 use crate::store::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite};
@@ -37,14 +38,14 @@ pub(super) fn layered(class: Option<DeviceClass>) -> bool {
     matches!(class, Some(DeviceClass::Phone | DeviceClass::App))
 }
 
-/// Adapt the facts from catalog.list at the boundary. The installed control
-/// SDK does not yet carry operation groups, titles or requirements.
+/// Adapt catalog.list before applying any device's profile or declarations.
 pub(super) fn catalog_facts(local: &LocalCatalog) -> model::Catalog {
     let mut facts = model::Catalog::new();
     for (module, declaration) in local.phone_declarations.iter() {
         facts.insert(
             module.clone(),
             ModuleFacts {
+                // Ingestion already takes this name from the catalog entry.
                 display_name: declaration.module_name.clone(),
                 ..ModuleFacts::default()
             },
@@ -110,7 +111,67 @@ pub(super) fn catalog_facts(local: &LocalCatalog) -> model::Catalog {
             );
         }
     }
+    // Resolve against all catalog surfaces, not just the device's universe:
+    // requirements can cross modules or name an operation the device cannot use.
+    for (module, metadata) in &local.operation_metadata {
+        let requirements: BTreeMap<_, Vec<_>> = metadata
+            .requires
+            .iter()
+            .map(|(name, refs)| {
+                let resolved = refs
+                    .iter()
+                    .map(|reference| resolve_requirement(&facts, module, reference))
+                    .collect();
+                (name, resolved)
+            })
+            .collect();
+        let Some(entry) = facts.get_mut(module) else {
+            continue;
+        };
+        let mut group_by_name = BTreeMap::new();
+        for (id, group) in &metadata.groups {
+            entry.groups.insert(
+                id.clone(),
+                GroupFacts {
+                    title: group.title.clone(),
+                    description: group.description.clone(),
+                },
+            );
+            for name in &group.operations {
+                // If invalid metadata assigns two groups, the lowest group ID wins.
+                group_by_name.entry(name).or_insert(id);
+            }
+        }
+        for ((_, name), operation) in &mut entry.operations {
+            operation.title = metadata.titles.get(name).cloned();
+            operation.group = group_by_name.get(name).map(|id| (*id).clone());
+            operation.requires = requirements.get(name).cloned().unwrap_or_default();
+        }
+    }
     facts
+}
+
+fn resolve_requirement(catalog: &model::Catalog, module: &str, reference: &str) -> Requirement {
+    let (module, name) = reference.split_once('/').unwrap_or((module, reference));
+    let name = name.to_owned();
+    let surface = catalog.get(module).and_then(|entry| {
+        let management = entry
+            .operations
+            .contains_key(&(Surface::Management, name.clone()));
+        let tool = entry
+            .operations
+            .contains_key(&(Surface::Tool, name.clone()));
+        match (management, tool) {
+            (true, false) => Some(Surface::Management),
+            (false, true) => Some(Surface::Tool),
+            _ => None,
+        }
+    });
+    Requirement {
+        module: module.to_owned(),
+        surface,
+        name,
+    }
 }
 
 impl Operation {

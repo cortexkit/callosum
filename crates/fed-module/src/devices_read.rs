@@ -354,6 +354,7 @@ pub(crate) mod fixture {
             catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
                 sharing: Default::default(),
                 phone_declarations: Default::default(),
+                operation_metadata: Default::default(),
                 generation: 1,
                 modules: vec![LocalModule {
                     module_id: "inventory".into(),
