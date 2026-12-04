@@ -973,8 +973,8 @@ async fn exchange_before_watch_open(
     let binding = script.binding(0);
     let (target, attempt) = exchange(fixture, &listener, &fixture.peer, &binding).await;
 
-    // The target read the reveal and the device consumed its start, but the
-    // confirmer's watch still lists this target as waiting.
+    // The target read the device's nonce reveal and the device consumed the
+    // pending pairing start. The confirmer's watch still lists the target as waiting.
     assert!(
         matches!(fixture.record(), Some(PairingRecord::Consumed(claim)) if claim.binding == binding)
     );

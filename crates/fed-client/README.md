@@ -41,13 +41,15 @@ takes the exact saved start reference. Exhaustive matches on `PairingStartError`
 must handle `NotAdmitted` for an ineligible batch route.
 
 Batch pairing also needs a `RegistryStore` on the same backend and the
-account binding for the signed registry mirror. For a pinned computer, call
+account binding, the account value that selects which signed registry mirror
+the device checks keys against. For a pinned computer, call
 `RemotePairing::run_batch` with the live `OriginSession` from the leaf client
 and the local device class. Don't restart the batch on a replacement session.
-For a desktop app's stamped local route, implement `BatchChannel`, validate
-that the `LocalAppOpenReply` echoes the fresh request ID for the user's press,
-and pass that reply to `run_local_batch`. Forward the capability supplied in
-each operation's parameters over the same local route.
+For a local route the daemon has verified comes from the installed desktop
+app, implement `BatchChannel`, validate that the `LocalAppOpenReply` echoes
+the fresh request ID for the user's press, and pass that reply to
+`run_local_batch`. Forward the capability supplied in each operation's
+parameters over the same local route.
 
 Implement `BatchHooks` to present names from the device's registry and local short fingerprints, mark
 automatic exclusions as unavailable for selection, and return a `BatchDecision`

@@ -210,7 +210,7 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
         )
     }
 
-    /// Run the batch named by the app's stamped local `batch_open` reply.
+    /// Run the batch named by the app's local `batch_open` reply.
     /// Supply a channel on that same authenticated local route. The app must
     /// check the echoed request ID against the fresh one-use ID for its press.
     pub fn run_local_batch(
