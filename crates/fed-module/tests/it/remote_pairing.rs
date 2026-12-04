@@ -595,3 +595,247 @@ async fn remote_pairing_batch_two_daemons_grant_only_after_d_reports() {
         serde_json::from_slice(&frame.body).unwrap()
     }
 }
+
+#[tokio::test]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn remote_pairing_batch_reference_leaf_declines_then_accepts() {
+    use cortexkit_fed_client::remote_pairing::{
+        BatchAlert, BatchConsentTarget, BatchDecision, BatchEnd, BatchHooks, BatchTargetState,
+    };
+    use fed_core::rdv::{
+        Candidate, CandidateKind, CandidateProvenance, RegistryRow, FED_SERVE_CAPABILITY,
+    };
+    use fed_core::remote_pair_batch::{BatchOutcome, PairedDeviceOpenReply, TargetState};
+    use fed_module::remote_pairing_batch::BATCH_OPEN;
+    use rusqlite::OptionalExtension;
+    use std::sync::Arc;
+
+    struct Consent {
+        target: PublicKey,
+        answer: BatchDecision,
+    }
+
+    #[async_trait::async_trait]
+    impl BatchHooks for Consent {
+        async fn accept(&self, targets: Vec<BatchConsentTarget>) -> BatchDecision {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(&targets[0].target_key.0, self.target.as_bytes());
+            assert_eq!(
+                targets[0].name.as_deref(),
+                Some("Target from device registry")
+            );
+            assert_eq!(targets[0].short_fingerprint, self.target.fingerprint()[..8]);
+            assert_eq!(targets[0].excluded, None);
+            self.answer.clone()
+        }
+
+        fn alert(&self, target: &BatchConsentTarget, kind: BatchAlert) {
+            panic!("unexpected pairing alert {kind:?} for {target:?}");
+        }
+    }
+
+    let daemon_path = std::env::var_os("CALLOSUM_OPERATOR_TEST_DAEMON")
+        .expect("set CALLOSUM_OPERATOR_TEST_DAEMON");
+    let binary = ckdev_binary(PathBuf::from(daemon_path));
+    let (c, t, d) = (
+        DeviceKeypair::generate().unwrap(),
+        DeviceKeypair::generate().unwrap(),
+        Arc::new(DeviceKeypair::generate().unwrap()),
+    );
+    let (target, target_store, target_addr) =
+        daemon(&binary, &t, c.public(), None, "approve\n").await;
+    let (confirmer, confirmer_store, confirmer_addr) = start_computer_with_roster(
+        &binary,
+        &c,
+        t.public(),
+        Some(&target_addr),
+        "approve\napprove\n",
+        |settings| {
+            settings["peers"][0]["name"] = json!("Target at confirmer");
+            settings["peers"].as_array_mut().unwrap().push(json!({
+                "name":"Reference phone","public_key_hex":d.public().to_hex(),
+                "bind_identity":{"session":"batch-reference-phone"}
+            }));
+        },
+        |store| {
+            crate::common::seed_roster_class(store, d.public(), Some("phone"), None);
+            rusqlite::Connection::open(store)
+                .unwrap()
+                .execute(
+                    "UPDATE roster SET ceremony_counter = 1 WHERE peer_pubkey_hex = ?1",
+                    [d.public().to_hex()],
+                )
+                .unwrap();
+        },
+    )
+    .await;
+    seed_registry(
+        &target_store,
+        &[
+            (c.public(), "Confirmer", "linux", r#"["fed-serve"]"#),
+            (d.public(), "Reference phone", "ios", "[]"),
+        ],
+    );
+    seed_registry(
+        &confirmer_store,
+        &[(d.public(), "Reference phone", "ios", "[]")],
+    );
+    let target_api = SubcConsumer::connect(&target.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let confirmer_api =
+        SubcConsumer::connect(&confirmer.connection_file, ConsumerOptions::default())
+            .await
+            .unwrap();
+    call(
+        &target_api,
+        REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+        json!({"fingerprint":c.public().fingerprint(),"phone":true,"app":false}),
+    )
+    .await
+    .unwrap();
+
+    wait_for_reference_batch_target(&confirmer_api, t.public(), d.public()).await;
+    let leaf = super::reference_leaf::BatchLeaf::connect(
+        d.clone(),
+        c.public(),
+        confirmer_addr,
+        RegistryRow {
+            x25519_pubkey_hex: t.public().to_hex(),
+            ed25519_pubkey_hex: "11".repeat(32),
+            name: "Target from device registry".into(),
+            platform: "linux".into(),
+            capabilities: vec![FED_SERVE_CAPABILITY.into()],
+            candidates: vec![Candidate {
+                kind: CandidateKind::Lan,
+                provenance: CandidateProvenance::SelfReported,
+                addr: Some(target_addr),
+                generation: 1u64.into(),
+                observed_at_ms: 1u64.into(),
+                expires_at_ms: u64::MAX.into(),
+            }],
+            last_seen_ms: 1u64.into(),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: "target-test-enrollment".into(),
+            supersession_generation: None,
+        },
+    )
+    .await;
+    let roster = rusqlite::Connection::open(&target_store).unwrap();
+    for (answer, outcome, expected, observed) in [
+        (
+            BatchDecision::Decline,
+            BatchOutcome::Declined,
+            BatchTargetState::Declined,
+            TargetState::Declined,
+        ),
+        (
+            BatchDecision::AcceptAll,
+            BatchOutcome::Completed,
+            BatchTargetState::Granted,
+            TargetState::Granted,
+        ),
+    ] {
+        let run = leaf.run(Arc::new(Consent {
+            target: t.public(),
+            answer,
+        }));
+        let open: PairedDeviceOpenReply = serde_json::from_value(
+            call(
+                &confirmer_api,
+                BATCH_OPEN,
+                json!({"device":d.public().fingerprint()}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(open.targets.len(), 1);
+        assert_eq!(&open.targets[0].target_key.0, t.public().as_bytes());
+
+        let mut states = run.states();
+        let state = tokio::time::timeout(WAIT, states.wait_for(|state| state.end.is_some()))
+            .await
+            .expect("the reference leaf never received a terminal batch state")
+            .unwrap()
+            .clone();
+        assert_eq!(state.batch_id, Some(open.batch_id));
+        assert_eq!(state.end, Some(BatchEnd::Finished(outcome)));
+        assert_eq!(state.targets[0].state, expected);
+        assert_eq!(state.targets[0].confirmer_state, observed);
+        let granted = expected == BatchTargetState::Granted;
+        assert_eq!(state.targets[0].attempt_ref.is_some(), granted);
+        assert_eq!(leaf.pinned(t.public()), granted);
+        assert!(leaf.pinned(c.public()));
+        let target_pairing: Option<(String, i64)> = roster
+            .query_row(
+                "SELECT device_class, ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+                [d.public().to_hex()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(target_pairing, granted.then(|| ("phone".to_owned(), 1)));
+        // The next open uses the same device session, so it also checks that
+        // a decline releases the confirmer's reservation without an expiry.
+    }
+    leaf.shutdown().await;
+}
+
+async fn wait_for_reference_batch_target(
+    confirmer: &SubcConsumer,
+    target: PublicKey,
+    device: PublicKey,
+) {
+    // A single open is refused until the computer session is ready. Cancelling
+    // the unused window avoids consuming either of the batch approval prompts.
+    let attempt = tokio::time::timeout(WAIT, async {
+        loop {
+            match call(
+                confirmer,
+                REMOTE_PAIRING_OPEN_OPERATION,
+                json!({
+                    "target":target.fingerprint(),"device":device.fingerprint(),"class":"phone"
+                }),
+            )
+            .await
+            {
+                Ok(reply) => break reply["attempt_id"].clone(),
+                Err(CallError::Module(error)) if error.code == "fed_target_unavailable" => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("could not check target session: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("target computer session never became ready");
+    let mut watch = confirmer
+        .subscribe(
+            route(),
+            identity(),
+            request(REMOTE_PAIRING_WATCH_OPERATION, json!({})),
+            SubscribeOptions::default(),
+        )
+        .await
+        .unwrap();
+    call(
+        confirmer,
+        REMOTE_PAIRING_CANCEL_OPERATION,
+        json!({"attempt_id":attempt}),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let value: Value =
+                serde_json::from_slice(&watch.events().recv().await.unwrap()).unwrap();
+            if value["state"] == "expired" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("readiness probe did not release its pairing reservation");
+}

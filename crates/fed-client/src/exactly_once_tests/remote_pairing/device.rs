@@ -58,11 +58,19 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
         {
             return Ok(false);
         }
+        let matched = matches!(next, Some(PairingRecord::Matched(_)));
         if let Some(next) = next {
             assert_eq!(next.start().target, target);
             state.pairing.insert(target, next);
         } else {
             state.pairing.remove(&target);
+        }
+        drop(state);
+        if matched {
+            if let Some(pause) = self.next_pair_match_pause.lock().unwrap().take() {
+                pause.entered.send(()).unwrap();
+                self.runtime.block_on(pause.resume).unwrap();
+            }
         }
         Ok(true)
     }

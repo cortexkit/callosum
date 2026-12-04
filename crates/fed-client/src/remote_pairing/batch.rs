@@ -15,13 +15,18 @@ use sha2::{Digest, Sha256};
 use super::{batch_channel::PairedChannel, *};
 use crate::{control::RegistryStore, OriginSession};
 
-/// A computer on the batch consent card. No identity text comes from the confirmer.
+const FINAL_NOTICE_WAIT: Duration = Duration::from_secs(30);
+
+/// A computer on the batch consent card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchConsentTarget {
     /// The offered key, including for excluded targets.
     pub target_key: wire::Key,
     /// The name from the local signed registry, absent on a key disagreement.
     pub name: Option<String>,
+    /// The confirming computer's name claim, only on `key_disagrees`. Never verified.
+    /// If shown, present it as that computer's claim alongside the local short fingerprint.
+    pub offered_name: Option<String>,
     /// The first eight characters of the fingerprint derived from the key.
     pub short_fingerprint: String,
     /// Why the target won't get a new ceremony, if excluded before consent.
@@ -90,8 +95,8 @@ pub enum BatchTargetState {
     Mismatch,
     /// This child failed without a local pin.
     NotGranted(PairingFailure),
-    /// No grant result reached the device after recording its match. Check status can
-    /// use the saved receipt even if the confirmer's watch said `granted`.
+    /// The device stopped or lost the grant result after recording its match.
+    /// Check status can use the receipt even if the confirmer saw a grant.
     ResultNotReceived,
     /// The caller stopped the run or did not consent.
     Cancelled,
@@ -117,6 +122,8 @@ pub struct BatchTarget {
 pub enum BatchEnd {
     /// The confirmer's watch ended with this outcome.
     Finished(BatchOutcome),
+    /// Local work ended, but the confirmer's final notice never arrived.
+    FinalStateUnknown,
     /// The caller cancelled or the pairing engine stopped.
     Cancelled,
     /// Local allocation or preparation failed.
@@ -130,7 +137,7 @@ pub enum BatchEnd {
 pub struct BatchProgress {
     /// Absent until the expected offer arrives.
     pub batch_id: Option<BatchId>,
-    /// In offered order. Names and fingerprints come from the device, not the confirmer.
+    /// In offered order. Verified names and fingerprints come from the device.
     pub targets: Vec<BatchTarget>,
     /// Absent while children or the watch are still live.
     pub end: Option<BatchEnd>,
@@ -167,6 +174,41 @@ struct Route {
     local: Option<LocalAppOpenReply>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum BatchRouteKey {
+    Paired(PublicKey, u64),
+    Local(PublicKey, BatchId),
+}
+
+struct RouteReservation {
+    pairing: Arc<ActivePairing>,
+    key: BatchRouteKey,
+}
+
+impl ActivePairing {
+    fn reserve_batch_route(
+        self: &Arc<Self>,
+        key: BatchRouteKey,
+    ) -> Result<RouteReservation, PairingStartError> {
+        let mut slots = self.slots.lock().map_err(|_| PairingStartError::Store)?;
+        if !slots.batch_routes.insert(key) {
+            return Err(PairingStartError::Busy);
+        }
+        Ok(RouteReservation {
+            pairing: Arc::clone(self),
+            key,
+        })
+    }
+}
+
+impl Drop for RouteReservation {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.pairing.slots.lock() {
+            slots.batch_routes.remove(&self.key);
+        }
+    }
+}
+
 impl Route {
     fn capability(&self) -> Option<Capability> {
         self.local.as_ref().map(|reply| reply.capability.clone())
@@ -194,11 +236,13 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
             .check_session_owner(&session)
             .map_err(|_| PairingStartError::NotAdmitted)?;
         let confirmer = session.leaf_peer.ok_or(PairingStartError::NotAdmitted)?;
+        let key = BatchRouteKey::Paired(confirmer, session.installation_generation());
         let channel = Arc::new(PairedChannel {
             engine: Arc::clone(&self.engine),
             session,
         });
         self.start_batch(
+            key,
             Route {
                 channel,
                 confirmer,
@@ -210,7 +254,7 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
         )
     }
 
-    /// Run the batch named by the app's stamped local `batch_open` reply.
+    /// Run the batch named by the app's local `batch_open` reply.
     /// Supply a channel on that same authenticated local route. The app must
     /// check the echoed request ID against the fresh one-use ID for its press.
     pub fn run_local_batch(
@@ -230,6 +274,7 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
             return Err(PairingStartError::NotAdmitted);
         }
         self.start_batch(
+            BatchRouteKey::Local(confirmer, reply.batch_id),
             Route {
                 channel,
                 confirmer,
@@ -243,10 +288,14 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
 
     fn start_batch(
         &self,
+        key: BatchRouteKey,
         route: Route,
         account_binding: String,
         hooks: Arc<dyn BatchHooks>,
     ) -> Result<BatchHandle, PairingStartError> {
+        // An idle watch reserves only its route. The ceremony reservation starts
+        // when an offer arrives, so waiting for an offer doesn't block pairing.
+        let reservation = self.context.active.reserve_batch_route(key)?;
         let (progress, states) = watch::channel(BatchProgress::default());
         let cancel = CancellationToken::new();
         let run = Run {
@@ -260,7 +309,7 @@ impl<S: RemotePairingStore + RegistryStore> RemotePairing<S> {
         self.context
             .work
             .spawn(async move {
-                let end = run.run().await;
+                let end = run.run(reservation).await;
                 run.progress.send_modify(|progress| {
                     for target in &mut progress.targets {
                         if matches!(
@@ -301,7 +350,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
         }
     }
 
-    async fn run(&self) -> BatchEnd {
+    async fn run(&self, route_reservation: RouteReservation) -> BatchEnd {
         let (offer, stream) = tokio::select! {
             biased;
             () = self.stopped() => return BatchEnd::Cancelled,
@@ -323,12 +372,16 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
         tokio::pin!(pump, local);
         tokio::select! {
             biased;
-            end = &mut pump => local.await.err().unwrap_or(end),
+            end = &mut pump => {
+                drop(route_reservation);
+                local.await.err().unwrap_or(end)
+            },
             res = &mut local => match res {
                 Ok(()) => tokio::select! {
                     biased;
                     () = self.stopped() => BatchEnd::Cancelled,
                     end = &mut pump => end,
+                    () = tokio::time::sleep(FINAL_NOTICE_WAIT) => BatchEnd::FinalStateUnknown,
                 },
                 Err(end) => end,
             },
@@ -513,6 +566,11 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             let target = BatchConsentTarget {
                 target_key: key,
                 name,
+                offered_name: if excluded == Some(ExclusionReason::KeyDisagrees) {
+                    displayable_offer_name(&offered.name)
+                } else {
+                    None
+                },
                 short_fingerprint: hex::encode(&Sha256::digest(key.0)[..4]),
                 excluded,
             };
@@ -543,7 +601,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             capability: self.route.capability(),
         };
         let mut children = Vec::new();
-        for mut computer in targets {
+        for (mut computer, offered) in targets.into_iter().zip(&offer.targets) {
             let target_key = computer.target_key;
             if computer.excluded.is_none() {
                 let accepted = match &decision {
@@ -556,7 +614,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
                 }
             }
             if computer.excluded.is_none() {
-                if let Some(child) = self.allocate(&mut computer).await? {
+                if let Some(child) = self.allocate(&mut computer, &offered.name).await? {
                     params.targets.push(target_key);
                     update_target(&self.progress, target_key, |target| {
                         target.attempt_ref = Some(child.guard.active.start);
@@ -576,12 +634,17 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
         Ok((params, children))
     }
 
-    async fn allocate(&self, computer: &mut BatchConsentTarget) -> Result<Option<Child>, BatchEnd> {
+    async fn allocate(
+        &self,
+        computer: &mut BatchConsentTarget,
+        offered_name: &str,
+    ) -> Result<Option<Child>, BatchEnd> {
         // A registry removal during the consent card cannot add or substitute
         // a key. Re-read candidates for the same key before installing it.
         let (target, _) = self.registry(computer.target_key).await?;
         let Some(target) = target else {
             computer.name = None;
+            computer.offered_name = displayable_offer_name(offered_name);
             computer.excluded = Some(ExclusionReason::KeyDisagrees);
             self.hooks.alert(computer, BatchAlert::KeyDisagrees);
             return Ok(None);
@@ -661,8 +724,8 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             .await;
         drop(child.guard);
         let local = match state {
+            _ if lost => BatchTargetState::ResultNotReceived,
             PairingState::Granted => BatchTargetState::Granted,
-            PairingState::NotGranted { .. } if lost => BatchTargetState::ResultNotReceived,
             PairingState::NotGranted {
                 reason: PairingFailure::Expired,
                 ..
@@ -682,6 +745,10 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             };
         });
     }
+}
+
+fn displayable_offer_name(name: &str) -> Option<String> {
+    (!name.contains('"') && fed_core::pairing::display_safe(name) == name).then(|| name.to_owned())
 }
 
 fn store_end(error: CoordinatorError) -> BatchEnd {

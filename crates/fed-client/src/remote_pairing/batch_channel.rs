@@ -13,9 +13,9 @@ use serde::Serialize;
 use crate::{ClientCoordinator, ClientStore, OriginRequest, OriginSession};
 
 const MODULE: &str = "callosum";
-const WATCH: &str = "remote_pairing_offer_watch";
-const ACCEPT: &str = "remote_pairing_offer_accept";
-const REPORT: &str = "remote_pairing_offer_report";
+const WATCH: &str = "callosum.remote_pairing_offer_watch";
+const ACCEPT: &str = "callosum.remote_pairing_offer_accept";
+const REPORT: &str = "callosum.remote_pairing_offer_report";
 const CALL_DEADLINE_MS: u64 = 10_000;
 
 /// A batch operation failed on the device's authenticated route to the confirmer.
@@ -43,12 +43,13 @@ pub type BatchWatch =
     Pin<Box<dyn Stream<Item = Result<OfferWatchReply, BatchChannelError>> + Send>>;
 
 /// Transport for the device-facing operations on an authenticated confirmer.
-/// Desktop apps implement this for their stamped local daemon route. The runner
+/// Desktop apps implement this for their local route to the daemon. The runner
 /// supplies the capability from the local open reply in all three params types.
 /// Implementations must reject invalid wire payloads before yielding typed notices.
 #[async_trait]
 pub trait BatchChannel: Send + Sync {
-    /// Open the offer watch. The first state may arrive later, after consent on C.
+    /// Open the offer watch. The first state may arrive later, after the person
+    /// approves on the confirming computer.
     async fn watch(&self, params: OfferWatchParams) -> Result<BatchWatch, BatchChannelError>;
 
     /// Send the complete accept partition; success is the empty-object reply.

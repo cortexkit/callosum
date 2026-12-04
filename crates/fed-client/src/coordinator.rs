@@ -184,6 +184,10 @@ impl OriginSession {
     pub fn peer_epoch(&self) -> &PeerEpoch {
         &self.peer
     }
+
+    pub(crate) fn installation_generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 impl<S: ClientStore> ClientCoordinator<S> {

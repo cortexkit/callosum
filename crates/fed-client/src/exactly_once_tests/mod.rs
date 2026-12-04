@@ -80,6 +80,7 @@ struct MemoryStore<const MACHINE_IDS: bool = true> {
     next_settlement_pause: Mutex<Option<CommitPause>>,
     next_intent_pause: Mutex<Option<CommitPause>>,
     next_pair_consume_pause: Mutex<Option<CommitPause>>,
+    next_pair_match_pause: Mutex<Option<CommitPause>>,
     next_pair_commit_pause: Mutex<Option<CommitPause>>,
 }
 
@@ -110,6 +111,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             next_settlement_pause: Mutex::default(),
             next_intent_pause: Mutex::default(),
             next_pair_consume_pause: Mutex::default(),
+            next_pair_match_pause: Mutex::default(),
             next_pair_commit_pause: Mutex::default(),
         })
     }

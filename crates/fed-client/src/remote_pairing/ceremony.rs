@@ -13,6 +13,13 @@ struct Closed {
     discard_receipt: bool,
 }
 
+impl Closed {
+    fn before_match_write(mut self) -> Self {
+        self.discard_receipt = true;
+        self
+    }
+}
+
 struct Completed {
     wire: Wire,
     claim: PairingClaim,
@@ -39,10 +46,13 @@ impl<S: RemotePairingStore> Context<S> {
         let mut matched = None;
         let result = tokio::select! {
             biased;
-            () = self.work.stopping() => return (PairingState::Cancelled, false),
-            () = active.cancel.cancelled() => return (PairingState::Cancelled, false),
-            () = sleep_until(active.deadline) => Err(PairingFailure::Expired.into()),
-            result = self.ceremony(active, &target, incoming, &mut matched, batch) => result,
+            () = self.work.stopping() => None,
+            () = active.cancel.cancelled() => None,
+            () = sleep_until(active.deadline) => Some(Err(PairingFailure::Expired.into())),
+            result = self.ceremony(active, &target, incoming, &mut matched, batch) => Some(result),
+        };
+        let Some(result) = result else {
+            return (PairingState::Cancelled, matched.is_some());
         };
         let state = match result {
             Ok((receipt, machine_id)) => {
@@ -75,7 +85,8 @@ impl<S: RemotePairingStore> Context<S> {
                 return (refused(closed.reason), lost);
             }
         };
-        (state, false)
+        let lost = state == PairingState::Cancelled && matched.is_some();
+        (state, lost)
     }
 
     /// Check cancellation when the durable operation begins. Once the backend
@@ -271,13 +282,15 @@ impl<S: RemotePairingStore> Context<S> {
         )
         .await?;
         *matched = Some(receipt);
+        // These failures occur before the match write was attempted. The target
+        // cannot have granted this match, so there is nothing to recover.
         tokio::select! {
             biased;
-            frame = wire.receive() => return Err(unexpected(frame)),
+            frame = wire.receive() => return Err(unexpected(frame).before_match_write()),
             () = ready(()) => {},
         }
         if wire.has_buffered_frame_bytes() {
-            return Err(PairingFailure::Protocol.into());
+            return Err(Closed::from(PairingFailure::Protocol).before_match_write());
         }
         wire.send(Frame::Match(true), deadline).await?;
         active.states.send_replace(PairingState::AwaitingGrant);

@@ -7,8 +7,8 @@ use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use cortexkit_fed_client::{
     remote_pairing::{
-        PairingDetails, PairingHooks, PairingRecord, PairingState, PairingTarget, RemotePairing,
-        RemotePairingStore,
+        BatchHandle, BatchHooks, PairingDetails, PairingHooks, PairingRecord, PairingState,
+        PairingTarget, RemotePairing, RemotePairingStore,
     },
     ClientCoordinator, ClientStore, LeafDialConfig, LeafSessionError, OriginCallError,
     OriginRequest, OriginSession, ReconnectingSession, SendLogState, Terminal, Watch, WatchError,
@@ -16,9 +16,11 @@ use cortexkit_fed_client::{
 use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef},
     identity::{DeviceKeypair, PublicKey},
+    rdv::RegistryRow,
     remote_pair::{Class, Decision},
 };
 use fed_module::{
+    remote_pairing_batch::{OFFER_ACCEPT, OFFER_REPORT, OFFER_WATCH},
     REMOTE_PAIRING_CONFIRM_OPERATION, REMOTE_PAIRING_OPEN_OPERATION,
     REMOTE_PAIRING_PERMISSION_SET_OPERATION, REMOTE_PAIRING_WATCH_OPERATION,
 };
@@ -40,6 +42,93 @@ const WATCH_EVENT: &[u8] = br#"{"event":"daemon-watch"}"#;
 const MUTATION_BODY: &[u8] = b"mode-flip-ok";
 
 type Leaf = ClientCoordinator<MemoryStore>;
+
+pub(super) struct BatchLeaf {
+    leaf: Arc<Leaf>,
+    store: Arc<MemoryStore>,
+    pairing: RemotePairing<MemoryStore>,
+    session: OriginSession,
+}
+
+impl BatchLeaf {
+    const ACCOUNT: &str = "reference-leaf-account";
+
+    pub(super) async fn connect(
+        device: Arc<DeviceKeypair>,
+        confirmer: PublicKey,
+        confirmer_addr: String,
+        target: RegistryRow,
+    ) -> Self {
+        let store = Arc::new(MemoryStore::new());
+        store.seed_batch(confirmer, Self::ACCOUNT, target);
+        let leaf = Arc::new(Leaf::new(store.clone()));
+        let session = timeout(
+            WAIT,
+            leaf.dial_leaf(&LeafDialConfig {
+                identity: device.clone(),
+                device_name: "Reference phone".into(),
+                peer: confirmer,
+                direct: vec![confirmer_addr],
+                relay: None,
+            }),
+        )
+        .await
+        .expect("reference leaf dial stalled")
+        .unwrap();
+        timeout(WAIT, async {
+            let mut after = None;
+            loop {
+                let catalog = session.wait_for_catalog_change(after).await.unwrap();
+                if catalog.modules.iter().any(|module| {
+                    module.module_id == "callosum"
+                        && [OFFER_WATCH, OFFER_ACCEPT, OFFER_REPORT]
+                            .iter()
+                            .all(|name| module.operations.iter().any(|op| &op.name == name))
+                }) {
+                    break;
+                }
+                after = Some(catalog.generation);
+            }
+        })
+        .await
+        .expect("live Callosum catalog never advertised the batch operations");
+        let pairing = RemotePairing::new(leaf.clone(), device, None, Arc::new(NoBatchCodePrompt));
+        Self {
+            leaf,
+            store,
+            pairing,
+            session,
+        }
+    }
+
+    pub(super) fn run(&self, hooks: Arc<dyn BatchHooks>) -> BatchHandle {
+        self.pairing
+            .run_batch(
+                self.session.clone(),
+                Self::ACCOUNT.into(),
+                Class::Phone,
+                hooks,
+            )
+            .unwrap()
+    }
+
+    pub(super) fn pinned(&self, peer: PublicKey) -> bool {
+        self.store.is_pinned(peer).unwrap()
+    }
+
+    pub(super) async fn shutdown(&self) {
+        timeout(WAIT, self.leaf.shutdown()).await.unwrap();
+    }
+}
+
+struct NoBatchCodePrompt;
+
+#[async_trait::async_trait]
+impl PairingHooks for NoBatchCodePrompt {
+    async fn confirm(&self, _: PairingDetails) -> Decision {
+        panic!("batch pairing must not show a comparison code")
+    }
+}
 
 struct MatchCodes(Semaphore);
 

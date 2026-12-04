@@ -4,6 +4,7 @@ use std::{
 };
 
 use cortexkit_fed_client::{
+    control::{RegistryStore, RegistryUpdate},
     remote_pairing::{PairingReceipt, PairingRecord, PairingStart, RemotePairingStore},
     ClientStore, PeerEpoch, SendLogRow, SendLogState, SettlementTransition, StoreError,
     StoreIdentity, UnrecordedSettlement,
@@ -11,6 +12,7 @@ use cortexkit_fed_client::{
 use fed_core::{
     frame::{CallFrameKind, EffectRef},
     identity::PublicKey,
+    rdv::RegistryRow,
 };
 
 pub(super) struct MemoryStore {
@@ -24,8 +26,9 @@ struct State {
     generation: u64,
     rows: BTreeMap<u64, (String, SendLogRow)>,
     poisons: HashSet<(String, String)>,
-    pin: Option<PublicKey>,
+    pins: HashSet<PublicKey>,
     pairing: HashMap<PublicKey, PairingRecord>,
+    registry: HashMap<(String, PublicKey), RegistryRow>,
     next_intent_saw_predecessor_settled: Option<bool>,
 }
 
@@ -38,6 +41,13 @@ impl MemoryStore {
             },
             state: Mutex::default(),
         }
+    }
+
+    pub(super) fn seed_batch(&self, confirmer: PublicKey, account: &str, target: RegistryRow) {
+        let mut state = self.state.lock().unwrap();
+        state.pins.insert(confirmer);
+        let key = PublicKey::from_hex(&target.x25519_pubkey_hex).unwrap();
+        state.registry.insert((account.to_owned(), key), target);
     }
 
     pub(super) fn next_intent_saw_predecessor_settled(&self) -> Option<bool> {
@@ -246,7 +256,7 @@ impl ClientStore for MemoryStore {
     }
 
     fn is_pinned(&self, peer: PublicKey) -> Result<bool, StoreError> {
-        Ok(self.state.lock().unwrap().pin == Some(peer))
+        Ok(self.state.lock().unwrap().pins.contains(&peer))
     }
 
     fn is_tombstoned(&self, _: PublicKey) -> Result<bool, StoreError> {
@@ -270,7 +280,7 @@ impl RemotePairingStore for MemoryStore {
 
     fn begin_batch_pairing(&self, start: PairingStart) -> Result<bool, StoreError> {
         let mut state = self.state.lock().unwrap();
-        if state.pin == Some(start.target)
+        if state.pins.contains(&start.target)
             || matches!(
                 state.pairing.get(&start.target),
                 Some(PairingRecord::Matched(_))
@@ -314,8 +324,28 @@ impl RemotePairingStore for MemoryStore {
         {
             return Ok(false);
         }
-        state.pin = Some(expected.start.target);
+        state.pins.insert(expected.start.target);
         state.pairing.remove(&expected.start.target);
         Ok(true)
+    }
+}
+
+impl RegistryStore for MemoryStore {
+    fn apply_registry(&self, _: &str, _: PublicKey, _: RegistryUpdate) -> Result<(), StoreError> {
+        Err(StoreError::Unsupported)
+    }
+
+    fn registry_row(
+        &self,
+        account: &str,
+        peer: PublicKey,
+    ) -> Result<Option<RegistryRow>, StoreError> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .registry
+            .get(&(account.to_owned(), peer))
+            .cloned())
     }
 }

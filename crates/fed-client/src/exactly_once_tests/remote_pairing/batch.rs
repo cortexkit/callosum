@@ -408,6 +408,79 @@ async fn batch_registry_intersection_alerts_and_uses_local_names() {
 }
 
 #[tokio::test]
+async fn batch_key_disagrees_shows_only_safe_name_claims_with_local_fingerprint() {
+    let fixture = Fixture::new();
+    let known = fixture.peer.public();
+    let keys = [
+        known,
+        keypair().public(),
+        keypair().public(),
+        keypair().public(),
+    ];
+    seed(&fixture, known, None, false);
+    let mut script = Script::new(&fixture, &fixture.client(None), &keys);
+    let names = [
+        "Desk according to confirmer",
+        "Café Lab",
+        "Hidden\u{202e} text",
+        "Room \"Blue\"",
+    ];
+    for (target, name) in script.offer.targets.iter_mut().zip(names) {
+        target.name = name.into();
+        target.fingerprint = LowerHex([0xff; 16]);
+    }
+    script.publish(script.offer.clone());
+    let (card, consent) = guarded(script.prompts.recv()).await.unwrap();
+    assert_eq!(
+        card[0].name,
+        Some(format!("D's {}", &known.fingerprint()[..8]))
+    );
+    assert_eq!(card[0].offered_name, None);
+    for (target, (key, claim)) in
+        card[1..]
+            .iter()
+            .zip(keys[1..].iter().zip([Some(names[1]), None, None]))
+    {
+        assert_eq!(target.name, None);
+        assert_eq!(target.offered_name.as_deref(), claim);
+        assert_eq!(target.short_fingerprint, key.fingerprint()[..8]);
+        assert_eq!(
+            guarded(script.alerts.recv()).await.unwrap(),
+            (target.clone(), BatchAlert::KeyDisagrees)
+        );
+    }
+
+    // The registry row disappeared after the card was shown but before the person confirmed.
+    fixture
+        .store
+        .state
+        .lock()
+        .unwrap()
+        .registry
+        .remove(&(ACCOUNT.into(), known))
+        .unwrap();
+    consent.send(BatchDecision::AcceptAll).unwrap();
+    let (accept, ack) = guarded(script.accepts.recv()).await.unwrap();
+    assert!(accept.targets.is_empty());
+    assert!(accept
+        .excluded
+        .iter()
+        .all(|target| target.reason == ExclusionReason::KeyDisagrees));
+    let (alert, kind) = guarded(script.alerts.recv()).await.unwrap();
+    assert_eq!(kind, BatchAlert::KeyDisagrees);
+    assert_eq!(alert.name, None);
+    assert_eq!(alert.offered_name.as_deref(), Some(names[0]));
+    assert_eq!(alert.short_fingerprint, known.fingerprint()[..8]);
+    ack.send(()).unwrap();
+    let mut notice = script.pairing();
+    for target in &mut notice.targets {
+        target.state = TargetState::KeyDisagrees;
+    }
+    script.publish(finish(notice, BatchOutcome::Declined));
+    assert_eq!(done(&script.handle).await.targets[0].computer, alert);
+}
+
+#[tokio::test]
 async fn batch_excludes_pin_and_allocation_race_receipt_without_deleting_it() {
     let fixture = Fixture::new();
     let with_receipt = fixture.peer.public();
@@ -973,8 +1046,8 @@ async fn exchange_before_watch_open(
     let binding = script.binding(0);
     let (target, attempt) = exchange(fixture, &listener, &fixture.peer, &binding).await;
 
-    // The target read the reveal and the device consumed its start, but the
-    // confirmer's watch still lists this target as waiting.
+    // The target read the device's nonce reveal and the device consumed the
+    // pending pairing start. The confirmer's watch still lists the target as waiting.
     assert!(
         matches!(fixture.record(), Some(PairingRecord::Consumed(claim)) if claim.binding == binding)
     );
@@ -1049,6 +1122,216 @@ async fn batch_report_never_sent_if_window_expires_before_first_opened_notice() 
 }
 
 #[tokio::test]
+async fn batch_cancel_or_shutdown_after_match_reports_result_not_received() {
+    for stop_engine in [false, true] {
+        let fixture = Fixture::new();
+        let (mut script, mut target, binding, attempt) = exchange_before_watch_open(&fixture).await;
+        let mut notice = script.pairing();
+        opened(&mut notice.targets[0], &binding);
+        script.publish(notice.clone());
+        let report = guarded(script.reports.recv()).await.unwrap();
+        matched(&mut notice.targets[0], &report);
+        script.publish(notice);
+        assert_eq!(target.read().await, Frame::Match(true));
+
+        if stop_engine {
+            guarded(fixture.engine.shutdown()).await;
+        } else {
+            script.handle.cancel();
+        }
+        let end = done(&script.handle).await;
+        assert_eq!(end.end, Some(BatchEnd::Cancelled));
+        assert_eq!(end.targets[0].state, BatchTargetState::ResultNotReceived);
+        let Some(PairingRecord::Matched(receipt)) = fixture.record() else {
+            panic!("a match that reached the target must remain recoverable");
+        };
+        assert_eq!(receipt.attempt, attempt);
+        assert_eq!(end.targets[0].attempt_ref, Some(receipt.start));
+        assert!(!fixture.pinned());
+        target.expect_closed().await;
+    }
+}
+
+#[tokio::test]
+async fn batch_final_notice_timeout_releases_reservation_and_preserves_receipt() {
+    let fixture = Fixture::new();
+    let receipt = saved_receipt(&fixture);
+    let pending = receipt.start.target;
+    let eligible = keypair().public();
+    for key in [pending, eligible] {
+        seed(&fixture, key, None, false);
+    }
+    fixture
+        .store
+        .state
+        .lock()
+        .unwrap()
+        .pairing
+        .insert(pending, PairingRecord::Matched(receipt));
+    let client = fixture.client(None);
+    let mut script = Script::new(&fixture, &client, &[pending, eligible]);
+    let (_, (accept, ack)) = script.choose(BatchDecision::Decline).await;
+    assert!(accept.targets.is_empty());
+
+    // The confirmer acknowledges the empty accept but leaves its watch open.
+    tokio::time::pause();
+    ack.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert!(script.handle.states().borrow().end.is_none());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let end = done(&script.handle).await;
+    tokio::time::resume();
+    assert_eq!(end.end, Some(BatchEnd::FinalStateUnknown));
+    assert_eq!(end.targets[0].state, BatchTargetState::AlreadyPaired);
+    assert_eq!(end.targets[1].state, BatchTargetState::Declined);
+    assert_eq!(client.receipt(pending).await.unwrap(), Some(receipt));
+    assert!(!fixture.store.is_pinned(eligible).unwrap());
+    assert!(script.reports.try_recv().is_err());
+
+    let next = client
+        .start(
+            PairingTarget {
+                key: eligible,
+                ..fixture.target(None)
+            },
+            Class::App,
+        )
+        .await
+        .unwrap();
+    next.cancel();
+    assert_eq!(terminal(&next).await, PairingState::Cancelled);
+}
+
+#[tokio::test]
+async fn batch_early_frame_before_match_write_discards_only_its_receipt() {
+    for incomplete in [false, true] {
+        let fixture = Fixture::new();
+        let key = fixture.peer.public();
+        let mut unrelated = saved_receipt(&fixture);
+        unrelated.start.target = keypair().public();
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .pairing
+            .insert(unrelated.start.target, PairingRecord::Matched(unrelated));
+
+        let (mut script, mut target, binding, attempt) = exchange_before_watch_open(&fixture).await;
+        let mut notice = script.pairing();
+        opened(&mut notice.targets[0], &binding);
+        script.publish(notice.clone());
+        let report = guarded(script.reports.recv()).await.unwrap();
+        let (persisted, resume) = MemoryStore::pause_commit(&fixture.store.next_pair_match_pause);
+        matched(&mut notice.targets[0], &report);
+        script.publish(notice.clone());
+        guarded(persisted).await.unwrap();
+        assert!(
+            matches!(fixture.record(), Some(PairingRecord::Matched(receipt)) if receipt.attempt == attempt)
+        );
+
+        // The receipt is durable, but the device has not tried to write its match.
+        let grant = Frame::Result(Outcome::Granted {
+            target_key: *key.as_bytes(),
+            machine_id: Some(TARGET_MACHINE_ID),
+        })
+        .encode();
+        let len = if incomplete {
+            grant.len() - 1
+        } else {
+            grant.len()
+        };
+        target.stream.set_nodelay(true).unwrap();
+        target.send_bytes(&grant[..len]).await;
+        target.expect_no_frame_yet().await;
+        resume.send(()).unwrap();
+        target.expect_closed().await;
+        notice.targets[0].state = TargetState::NotGranted;
+        notice.targets[0].code = Some(TargetCode::Failed);
+        script.publish(finish(notice, BatchOutcome::Completed));
+        assert_eq!(
+            done(&script.handle).await.targets[0].state,
+            BatchTargetState::NotGranted(PairingFailure::Protocol)
+        );
+
+        let client = fixture.client(None);
+        assert!(
+            client.receipt(key).await.unwrap().is_none(),
+            "kept a receipt for a match that could not have reached the target"
+        );
+        assert_eq!(
+            client.receipt(unrelated.start.target).await.unwrap(),
+            Some(unrelated)
+        );
+        assert!(!fixture.pinned());
+    }
+}
+
+#[tokio::test]
+async fn batch_reserves_only_its_route_before_spawn_and_drop_releases_it() {
+    let fixture = Fixture::new();
+    let client = fixture.client(None);
+    let (session, mut computer) = paired_idle_session(&fixture).await;
+    let (other_session, mut other_computer) = paired_idle_session(&fixture).await;
+    let (prompt, _) = mpsc::unbounded_channel();
+    let (alerts, _) = mpsc::unbounded_channel();
+    let hooks = Arc::new(Card { prompt, alerts });
+    let run = |session| client.run_batch(session, ACCOUNT.into(), Class::Phone, hooks.clone());
+
+    let first = run(session.clone()).unwrap();
+    // Neither run has polled the watch yet on this current-thread test runtime.
+    assert!(matches!(run(session.clone()), Err(PairingStartError::Busy)));
+    let other = run(other_session).unwrap();
+    assert!(matches!(
+        computer.next_frame().await.header,
+        FedHeader::Subscribe { id: 1, .. }
+    ));
+    assert!(matches!(
+        other_computer.next_frame().await.header,
+        FedHeader::Subscribe { id: 1, .. }
+    ));
+    computer
+        .send(serde_json::json!({"type":"open","id":1}), b"")
+        .await;
+
+    let mut states = first.states();
+    drop(first);
+    let ended = guarded(states.wait_for(|state| state.end.is_some()))
+        .await
+        .unwrap();
+    assert_eq!(ended.end, Some(BatchEnd::Cancelled));
+    assert!(matches!(
+        computer.next_frame().await.header,
+        FedHeader::Unsubscribe { id: 1 }
+    ));
+    computer
+        .send(
+            serde_json::json!({"type":"end","id":1,"reason":"unsubscribed"}),
+            b"",
+        )
+        .await;
+
+    let replacement = run(session).unwrap();
+    assert!(matches!(
+        computer.next_frame().await.header,
+        FedHeader::Subscribe { id: 2, .. }
+    ));
+    drop((replacement, other));
+    guarded(fixture.engine.shutdown()).await;
+}
+
+async fn paired_idle_session(fixture: &Fixture) -> (OriginSession, LeafPeer) {
+    let (local, remote) =
+        leaf_transport_with_keys(Arc::new(fixture.leaf.clone()), Arc::new(keypair())).await;
+    let mut hello = serving_hello();
+    hello.max_subscriptions = 2;
+    let (install, mut computer) =
+        LeafPeer::connect_transport(&fixture.engine, local, remote, hello).await;
+    computer.empty_catalog().await;
+    (guarded(install).await.unwrap().unwrap(), computer)
+}
+
+#[tokio::test]
 async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capability() {
     let fixture = Fixture::new();
     let t = fixture.peer.public();
@@ -1067,9 +1350,9 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
             br#"{
         "modules":[{"module_id":"callosum","module_version":"1","concurrency":"serial","tools":[],
         "management":{"operations":[
-            {"name":"remote_pairing_offer_watch","kind":"query","delivery":"watch"},
-            {"name":"remote_pairing_offer_accept","kind":"mutate"},
-            {"name":"remote_pairing_offer_report","kind":"mutate"}
+            {"name":"callosum.remote_pairing_offer_watch","kind":"query","delivery":"watch"},
+            {"name":"callosum.remote_pairing_offer_accept","kind":"mutate"},
+            {"name":"callosum.remote_pairing_offer_report","kind":"mutate"}
         ]}}]}"#,
         )
         .await;
@@ -1096,7 +1379,7 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
         panic!("expected a single subscription on the pinned session");
     };
     assert_eq!(module, "callosum");
-    assert_eq!(op, "remote_pairing_offer_watch");
+    assert_eq!(op, "callosum.remote_pairing_offer_watch");
     assert_eq!(body, b"{}");
     computer
         .send(serde_json::json!({"type":"open","id":id}), b"")
@@ -1110,7 +1393,7 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
     computer.send(notice.clone(), &send(&watch)).await;
     let (_, consent) = guarded(prompts.recv()).await.unwrap();
     consent.send(BatchDecision::AcceptAll).unwrap();
-    let accept = acknowledge_mutation(&mut computer, "remote_pairing_offer_accept").await;
+    let accept = acknowledge_mutation(&mut computer, "callosum.remote_pairing_offer_accept").await;
     assert_eq!(accept["targets"], serde_json::json!([wire_key(t)]));
     assert!(matches!(fixture.record(), Some(PairingRecord::Pending(_))));
 
@@ -1121,7 +1404,7 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
     computer.send(notice.clone(), &send(&watch)).await;
     let (mut target, attempt) = exchange(&fixture, &listener, &fixture.peer, &binding).await;
     let report: OfferReportParams = serde_json::from_value(
-        acknowledge_mutation(&mut computer, "remote_pairing_offer_report").await,
+        acknowledge_mutation(&mut computer, "callosum.remote_pairing_offer_report").await,
     )
     .unwrap();
     assert_report(&report, watch.batch_id, t, attempt);
