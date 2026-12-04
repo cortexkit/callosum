@@ -642,7 +642,8 @@ required; `subc-probe --health-probe <id>` alone does not run.
 
 A device-removal bus outage also degrades health, with reason
 `bus_unreachable`, once publishes have failed continuously for 60 s. The next
-successful publish clears it.
+successful publish clears it. If the bus reports that no hub is configured,
+the metrics show `bus: "not_set_up"` instead; that state does not degrade health.
 
 Refused inbound handshakes are silent on the wire (zero bytes, no log line per
 refusal) and never degrade health, but they are counted. At most once a minute

@@ -10,8 +10,10 @@ struct FailingBus;
 
 #[async_trait::async_trait]
 impl RemovalPublisher for FailingBus {
-    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), String> {
-        Err("bus down for test".to_string())
+    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), BusError> {
+        Err(BusError::HubUnavailable(
+            cortexkit_bus_client::HubUnavailableReason::Unreachable,
+        ))
     }
 }
 
@@ -26,10 +28,10 @@ struct CountingFailingBus {
 
 #[async_trait::async_trait]
 impl RemovalPublisher for CountingFailingBus {
-    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), String> {
+    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), BusError> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         self.attempted.notify_one();
-        Err("bus down for test".to_string())
+        Err(BusError::Transport("bus down for test".into()))
     }
 }
 
@@ -37,8 +39,31 @@ struct SucceedingBus;
 
 #[async_trait::async_trait]
 impl RemovalPublisher for SucceedingBus {
-    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), String> {
+    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), BusError> {
         Ok(())
+    }
+}
+
+struct HubNotSetUp;
+
+#[async_trait::async_trait]
+impl RemovalPublisher for HubNotSetUp {
+    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), BusError> {
+        Err(BusError::HubUnavailable(
+            cortexkit_bus_client::HubUnavailableReason::NotSetUp,
+        ))
+    }
+}
+
+struct UnknownModuleRoute;
+
+#[async_trait::async_trait]
+impl RemovalPublisher for UnknownModuleRoute {
+    async fn publish(&mut self, _event: &DeviceRemovedEvent) -> Result<(), BusError> {
+        Err(BusError::RouteRefused {
+            code: "unknown_module".into(),
+            expected_back: Some(false),
+        })
     }
 }
 
@@ -164,6 +189,63 @@ async fn bus_unreachable_failed_drain_starts_the_run() {
         "bus_unreachable",
         "the failed drain reports the fixed reason, never the bus error text"
     );
+    drop(store);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn bus_unreachable_no_hub_is_reported_only_as_a_metric() {
+    let (root, store) = store_with_one_removal("hub-not-set-up");
+    let health = Arc::new(HealthState::default());
+    assert!(drain(&store, &mut noting(HubNotSetUp, &health))
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(75)).await;
+    let (status, summary, metrics) = health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(summary, None);
+    assert!(metrics["bus_unreachable"].is_null());
+    assert_eq!(metrics["bus"], "not_set_up");
+    assert_eq!(store.device_removed_outbox().unwrap().len(), 1);
+
+    assert!(drain(&store, &mut noting(FailingBus, &health))
+        .await
+        .is_err());
+    let (status, _, metrics) = health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert!(metrics["bus"].is_null());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let (status, _, _) = health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+
+    assert!(drain(&store, &mut noting(HubNotSetUp, &health))
+        .await
+        .is_err());
+    let (status, summary, _) = health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(summary, None);
+    drop(store);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn bus_unreachable_unknown_module_degrades_after_sixty_seconds() {
+    let (root, store) = store_with_one_removal("hub-unknown-module");
+    let health = Arc::new(HealthState::default());
+    assert!(drain(&store, &mut noting(UnknownModuleRoute, &health))
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(health.status(), (false, false));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let (status, summary, metrics) = health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+    assert_eq!(
+        summary.as_deref(),
+        Some("Message bus unreachable for 1 minute")
+    );
+    assert_eq!(metrics["bus_unreachable"], "bus_unreachable");
+    assert!(metrics["bus"].is_null());
     drop(store);
     std::fs::remove_dir_all(&root).ok();
 }

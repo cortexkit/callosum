@@ -392,12 +392,7 @@ pub struct HealthState {
     rendezvous_credential_error: AtomicBool,
     identity_error: std::sync::Mutex<Option<&'static str>>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
-    /// When the device-removal bus publisher's current run of consecutive
-    /// failures started. The first failing publish starts the run, later
-    /// failures keep its start, and the first success clears it; an empty
-    /// outbox attempts nothing, so it neither starts nor clears a run.
-    /// Tokio time, so paused-clock tests can drive the 60 s rule in health.
-    bus_first_failure: std::sync::Mutex<Option<tokio::time::Instant>>,
+    bus_publish: std::sync::Mutex<BusPublishHealth>,
     /// The mapping state and the last reachability verdict, written together
     /// from the same mapping-controller step.
     wan_port_mapping: std::sync::Mutex<(
@@ -562,6 +557,14 @@ pub enum RendezvousHealth {
     WaitingForApproval,
     #[serde(rename = "account_key_mismatch")]
     AccountKeyMismatch,
+}
+
+#[derive(Clone, Copy, Default)]
+enum BusPublishHealth {
+    #[default]
+    NoFailure,
+    NotSetUp,
+    FailingSince(tokio::time::Instant),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

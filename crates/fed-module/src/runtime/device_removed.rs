@@ -2,13 +2,13 @@
 
 use super::{HealthState, RendezvousRuntime};
 use crate::{blocking::run_blocking, paired_devices_read::DeviceRemovedEvent, store::FedStore};
-use cortexkit_bus_client::{BusClient, BusClientOptions};
+use cortexkit_bus_client::{BusClient, BusClientOptions, Error as BusError, HubUnavailableReason};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 #[async_trait::async_trait]
 pub(crate) trait RemovalPublisher: Send {
-    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String>;
+    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), BusError>;
 }
 
 struct LocalBus {
@@ -25,21 +25,21 @@ pub(crate) fn event_message(event: &DeviceRemovedEvent) -> (String, Vec<u8>) {
 
 #[async_trait::async_trait]
 impl RemovalPublisher for LocalBus {
-    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), BusError> {
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             if self.bus.is_none() {
                 self.bus = Some(BusClient::connect(
                     Arc::clone(&self.consumer),
-                    BusClientOptions::new("callosum").map_err(|error| error.to_string())?,
-                ).await.map_err(|error| error.to_string())?);
+                    BusClientOptions::new("callosum")?,
+                ).await?);
             }
             let (msg_id, body) = event_message(event);
             let receipt = self.bus.as_ref().unwrap()
                 .publish_event("device_removed", 1, None, &msg_id, body)
-                .await.map_err(|error| error.to_string())?;
+                .await?;
             tracing::debug!(target: "runtime", duplicate = receipt.duplicate(), "device removal acknowledged by local bus");
             Ok(())
-        }).await.unwrap_or_else(|_| Err("local bus publish timed out".into()));
+        }).await.unwrap_or_else(|_| Err(BusError::Transport("local bus publish timed out".into())));
         if result.is_err() {
             // A terminal credential refusal stops the SDK's maintenance task.
             // Reconnect rather than reusing a client whose credential is stale.
@@ -75,9 +75,8 @@ impl RendezvousRuntime {
 }
 
 /// Notes every bus attempt in health, without changing what the publisher
-/// does. A success clears the failure run; a failure starts it (or keeps its
-/// start); an empty outbox attempts nothing, so it notes nothing. The error
-/// text stays in the publisher's log: health carries only the fixed reason.
+/// does. An empty outbox attempts nothing, so it notes nothing. The error
+/// text stays in the publisher's log; health carries only fixed codes.
 struct HealthNotingPublisher<P> {
     inner: P,
     health: Arc<HealthState>,
@@ -88,10 +87,13 @@ impl<P> RemovalPublisher for HealthNotingPublisher<P>
 where
     P: RemovalPublisher + Send,
 {
-    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+    async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), BusError> {
         let outcome = self.inner.publish(event).await;
         match outcome {
             Ok(()) => self.health.note_bus_publish_succeeded(),
+            Err(BusError::HubUnavailable(HubUnavailableReason::NotSetUp)) => {
+                self.health.note_bus_not_set_up();
+            }
             Err(_) => self.health.note_bus_publish_failed(),
         }
         outcome
@@ -111,7 +113,10 @@ pub(crate) async fn drain(
     .map_err(|error| error.to_string())?;
     let count = rows.len();
     for event in rows {
-        publisher.publish(&event).await?;
+        publisher
+            .publish(&event)
+            .await
+            .map_err(|error| error.to_string())?;
         let writing = Arc::clone(store);
         run_blocking("device removal outbox ack", move || {
             writing.device_removed_acked(&event)

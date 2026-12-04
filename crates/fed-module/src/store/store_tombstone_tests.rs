@@ -15,7 +15,10 @@ async fn device_removed_outbox_pre_box_id_migration_publishes_old_shape() {
     struct Bus(Vec<(String, Vec<u8>)>);
     #[async_trait::async_trait]
     impl RemovalPublisher for Bus {
-        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+        async fn publish(
+            &mut self,
+            event: &DeviceRemovedEvent,
+        ) -> Result<(), cortexkit_bus_client::Error> {
             assert_eq!(event.box_id, None);
             self.0.push(event_message(event));
             Ok(())

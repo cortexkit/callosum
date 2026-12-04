@@ -1726,7 +1726,10 @@ async fn device_removed_outbox_preserves_pairing_box_id_and_publishes_optional_m
     struct Bus(Vec<(String, Vec<u8>)>);
     #[async_trait::async_trait]
     impl RemovalPublisher for Bus {
-        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+        async fn publish(
+            &mut self,
+            event: &DeviceRemovedEvent,
+        ) -> Result<(), cortexkit_bus_client::Error> {
             self.0.push(event_message(event));
             Ok(())
         }
@@ -1916,9 +1919,14 @@ async fn device_removed_outbox_survives_outage_and_restart_then_publishes_once()
     }
     #[async_trait::async_trait]
     impl RemovalPublisher for Bus {
-        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+        async fn publish(
+            &mut self,
+            event: &DeviceRemovedEvent,
+        ) -> Result<(), cortexkit_bus_client::Error> {
             if self.offline {
-                return Err("bus unavailable".into());
+                return Err(cortexkit_bus_client::Error::Transport(
+                    "bus unavailable".into(),
+                ));
             }
             self.published.push(event.clone());
             Ok(())
@@ -1952,9 +1960,14 @@ async fn device_removed_publisher_retries_one_to_sixty_seconds_and_cancels() {
     struct OfflineBus(tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>);
     #[async_trait::async_trait]
     impl RemovalPublisher for OfflineBus {
-        async fn publish(&mut self, _: &DeviceRemovedEvent) -> Result<(), String> {
+        async fn publish(
+            &mut self,
+            _: &DeviceRemovedEvent,
+        ) -> Result<(), cortexkit_bus_client::Error> {
             self.0.send(tokio::time::Instant::now()).unwrap();
-            Err("bus unavailable".into())
+            Err(cortexkit_bus_client::Error::Transport(
+                "bus unavailable".into(),
+            ))
         }
     }
     let fixture = Fixture::new();
@@ -2097,7 +2110,10 @@ async fn device_removed_commit_wakes_publisher_before_backstop() {
     }
     #[async_trait::async_trait]
     impl RemovalPublisher for Bus {
-        async fn publish(&mut self, event: &DeviceRemovedEvent) -> Result<(), String> {
+        async fn publish(
+            &mut self,
+            event: &DeviceRemovedEvent,
+        ) -> Result<(), cortexkit_bus_client::Error> {
             self.published
                 .send((event.clone(), tokio::time::Instant::now()))
                 .unwrap();

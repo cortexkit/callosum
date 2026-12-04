@@ -16,7 +16,7 @@ impl Default for HealthState {
             rendezvous_credential_error: AtomicBool::new(false),
             identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
-            bus_first_failure: std::sync::Mutex::new(None),
+            bus_publish: StdMutex::default(),
             wan_port_mapping: std::sync::Mutex::new((
                 crate::wan_mapping::MappingState::Unsupported,
                 None,
@@ -95,6 +95,18 @@ pub(super) fn serialize_last_seen<S: serde::Serializer>(
 /// goes Degraded. The window rides out a bus restart without flapping, and
 /// the first success after it clears the failure run at once.
 const BUS_UNREACHABLE_AFTER: Duration = Duration::from_secs(60);
+
+impl BusPublishHealth {
+    fn unreachable_duration(self) -> Option<Duration> {
+        match self {
+            Self::FailingSince(started) => {
+                let elapsed = started.elapsed();
+                (elapsed >= BUS_UNREACHABLE_AFTER).then_some(elapsed)
+            }
+            Self::NoFailure | Self::NotSetUp => None,
+        }
+    }
+}
 
 #[derive(Default)]
 struct HealthIssues {
@@ -769,39 +781,25 @@ impl HealthState {
     /// publisher's log: health carries only the fixed `bus_unreachable`
     /// reason, never the error.
     pub(crate) fn note_bus_publish_failed(&self) {
-        let mut first_failure = self
-            .bus_first_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if first_failure.is_none() {
-            *first_failure = Some(tokio::time::Instant::now());
+        let mut bus = crate::lock_poison::lock(&self.bus_publish);
+        if !matches!(*bus, BusPublishHealth::FailingSince(_)) {
+            *bus = BusPublishHealth::FailingSince(tokio::time::Instant::now());
         }
     }
 
     /// Record a successful device-removal bus publish. Success ends the
     /// failure run, so health goes back to ok on the next check.
     pub(crate) fn note_bus_publish_succeeded(&self) {
-        *self
-            .bus_first_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *crate::lock_poison::lock(&self.bus_publish) = BusPublishHealth::NoFailure;
     }
 
-    /// Whether the bus failure run is old enough to degrade health. The run
-    /// ages while attempts keep failing; an outbox that drains empty attempts
-    /// nothing, so it leaves the run alone either way.
-    fn bus_unreachable(&self) -> bool {
-        self.bus_unreachable_duration().is_some()
+    /// An unconfigured hub is normal and ends any previous outage run.
+    pub(crate) fn note_bus_not_set_up(&self) {
+        *crate::lock_poison::lock(&self.bus_publish) = BusPublishHealth::NotSetUp;
     }
 
     fn bus_unreachable_duration(&self) -> Option<Duration> {
-        let first_failure = self
-            .bus_first_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        first_failure
-            .map(|started| tokio::time::Instant::now().saturating_duration_since(started))
-            .filter(|&elapsed| elapsed >= BUS_UNREACHABLE_AFTER)
+        crate::lock_poison::lock(&self.bus_publish).unreachable_duration()
     }
 
     pub fn set_wan_port_mapping(
@@ -1085,10 +1083,8 @@ impl HealthState {
             .rendezvous_credential_error
             .load(Ordering::Relaxed)
             .then_some("local_device_credential_invalid");
-        // Fixed diagnostic code, like the credential error above: the bus
-        // error text stays in the publisher's log and never becomes a health
-        // payload. Null while publishes succeed (or are never attempted).
-        let bus_unreachable = self.bus_unreachable().then_some("bus_unreachable");
+        let bus = *crate::lock_poison::lock(&self.bus_publish);
+        let bus_unreachable = bus.unreachable_duration().map(|_| "bus_unreachable");
         let candidate_publication = *self
             .candidate_publication
             .lock()
@@ -1122,6 +1118,7 @@ impl HealthState {
             "account": (rendezvous == RendezvousHealth::NotEnrolled).then_some("not_enrolled"),
             "rendezvous": rendezvous,
             "rendezvous_credential_error": rendezvous_credential_error,
+            "bus": matches!(bus, BusPublishHealth::NotSetUp).then_some("not_set_up"),
             "bus_unreachable": bus_unreachable,
             "identity_error": *crate::lock_poison::lock(&self.identity_error),
             "candidate_publication": candidate_publication,
