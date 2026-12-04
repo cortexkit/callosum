@@ -337,12 +337,14 @@ async fn remote_pairing_batch_two_daemons_grant_only_after_d_reports() {
     d.save(&phone_key).unwrap();
     let params = crate::common::conformance::serving::hello_params(
         "a2a2a2a2-a2a2-42a2-82a2-a2a2a2a2a2a2",
-        &["mgmt-v1", "subscribe-v1"],
+        &["mgmt-v1", "subscribe-v1", "effects-v1", "effects-v2"],
         "e2e2e2e2-e2e2-42e2-82e2-e2e2e2e2e2e2",
     );
     let mut device =
         ConformancePeer::dial(&confirmer_addr, &phone_key, &c.public().to_hex(), params).await;
-    assert!(device.hello().await.peer_supports_subscriptions());
+    let negotiated = device.hello().await;
+    assert!(negotiated.peer_supports_subscriptions());
+    assert!(negotiated.peer_supports_effects_v2());
     device.keepalives_during_hold(true);
     let subscribe = subscription_header(&FedHeader::Subscribe {
         id: 1,
