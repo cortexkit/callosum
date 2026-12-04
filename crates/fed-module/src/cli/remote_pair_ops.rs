@@ -14,19 +14,6 @@ use std::time::Duration;
 use subc_protocol::ErrorBody;
 use tokio::{sync::mpsc, time};
 
-const REMOTE_USAGE: &str =
-    "usage: ck callosum remote-pair allow <computer> (--classes phone,app | --off)
-       ck callosum remote-pair add <target-computer> <device> [--class phone|app]
-       ck callosum remote-pair set-profile --class phone|app (--profile NAME | --clear) [--store <store-path>]
-       ck callosum remote-pair devices
-
-Allow or revoke remote pairing on the target computer. Run add and devices on
-the confirming computer. If --class is omitted, add uses the listed device class.
-Computers and devices can be named by name or full fingerprint.";
-const VAULT_USAGE: &str = "usage: ck callosum vault-hold clear <phone>
-
-On the target computer, confirm vault access for a remotely paired phone.
-Use the phone's name or full fingerprint.";
 const CANCEL_WAIT: Duration = Duration::from_secs(10);
 const CANCEL_UNKNOWN: &str =
     "Cancellation requested; the result isn't known yet. Check the target computer's devices.";
@@ -58,23 +45,39 @@ fn parse_class(text: &str) -> Option<Class> {
 }
 
 fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
-    let usage = || CliError::usage(REMOTE_USAGE);
-    match *words {
-        ["allow", computer, "--off"] => Ok(Command::Allow {
-            computer,
-            phone: false,
-            app: false,
-        }),
-        ["allow", computer, "--classes", classes] => {
+    let word = |i| words.get(i).copied();
+    match required_argument(word(0), "action")? {
+        "allow" => {
+            let computer = required_argument(word(1), "computer")?;
+            let classes = match word(2) {
+                Some("--off") => {
+                    no_extra_arguments(word(3))?;
+                    return Ok(Command::Allow {
+                        computer,
+                        phone: false,
+                        app: false,
+                    });
+                }
+                Some("--classes") => required_argument(word(3), "classes for --classes")?,
+                Some(other) => return Err(unexpected_argument(other)),
+                None => return Err(CliError::usage("specify --classes or --off")),
+            };
+            no_extra_arguments(word(4))?;
             let (mut phone, mut app) = (false, false);
             for class in classes.split(',') {
                 let flag = match parse_class(class) {
                     Some(Class::Phone) => &mut phone,
                     Some(Class::App) => &mut app,
-                    None => return Err(usage()),
+                    None => {
+                        return Err(CliError::usage(format!(
+                            "invalid class {class:?} in --classes; use phone or app"
+                        )))
+                    }
                 };
                 if *flag {
-                    return Err(usage());
+                    return Err(CliError::usage(format!(
+                        "duplicate class {class:?} in --classes"
+                    )));
                 }
                 *flag = true;
             }
@@ -84,38 +87,52 @@ fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
                 app,
             })
         }
-        ["add", target, device] => Ok(Command::Add {
-            target,
-            device,
-            class: None,
-        }),
-        ["add", target, device, "--class", class] => Ok(Command::Add {
-            target,
-            device,
-            class: Some(parse_class(class).ok_or_else(usage)?),
-        }),
-        ["devices"] => Ok(Command::Devices),
-        _ => Err(usage()),
+        "add" => {
+            let target = required_argument(word(1), "target-computer")?;
+            let device = required_argument(word(2), "device")?;
+            let class = match word(3) {
+                None => None,
+                Some("--class") => {
+                    let value = required_argument(word(4), "class for --class")?;
+                    no_extra_arguments(word(5))?;
+                    Some(class_flag(value)?)
+                }
+                Some(other) => return Err(unexpected_argument(other)),
+            };
+            Ok(Command::Add {
+                target,
+                device,
+                class,
+            })
+        }
+        "devices" => {
+            no_extra_arguments(word(1))?;
+            Ok(Command::Devices)
+        }
+        other => Err(unexpected_argument(other)),
     }
 }
 
+fn class_flag(value: &str) -> Result<Class, CliError> {
+    parse_class(value)
+        .ok_or_else(|| CliError::usage(format!("--class must be phone or app, got {value:?}")))
+}
+
 fn parse_vault_hold<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
-    match *words {
-        ["clear", phone] => Ok(Command::Clear { phone }),
-        _ => Err(CliError::usage(VAULT_USAGE)),
+    let action = required_argument(words.first().copied(), "action")?;
+    if action != "clear" {
+        return Err(unexpected_argument(action));
     }
+    let phone = required_argument(words.get(1).copied(), "phone")?;
+    no_extra_arguments(words.get(2).copied())?;
+    Ok(Command::Clear { phone })
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     if args.first().is_some_and(|action| action == "set-profile") {
         return set_profile(&args[1..]);
     }
-    run_command(
-        args,
-        REMOTE_USAGE,
-        &["allow", "add", "devices"],
-        parse_remote,
-    )?;
+    run_command(args, parse_remote)?;
     if args == [OsString::from("devices")] {
         let store = require_device_store(None)?;
         let configuration =
@@ -150,19 +167,14 @@ fn set_profile(args: &[OsString]) -> Result<(), CliError> {
                 i += 1;
             }
             "--store" if store.is_none() => store = Some(parse_path_flag(args, &mut i, "--store")?),
-            "-h" | "--help" if args.len() == 1 => {
-                println!("{REMOTE_USAGE}");
-                return Ok(());
-            }
-            _ => return Err(CliError::usage(REMOTE_USAGE)),
+            other => return Err(unexpected_argument(other)),
         }
     }
-    let class = class
-        .as_deref()
-        .and_then(parse_class)
-        .ok_or_else(|| CliError::usage(REMOTE_USAGE))?;
+    let class = class_flag(&require_flag(class, "--class")?)?;
     if clear == profile.is_some() {
-        return Err(CliError::usage(REMOTE_USAGE));
+        return Err(CliError::usage(
+            "specify exactly one of --profile and --clear",
+        ));
     }
     let path = require_device_store(store)?;
     let own = load_own_public_key(Some(path.clone()))?;
@@ -171,13 +183,11 @@ fn set_profile(args: &[OsString]) -> Result<(), CliError> {
 }
 
 pub(super) fn run_vault_hold(args: &[OsString]) -> Result<(), CliError> {
-    run_command(args, VAULT_USAGE, &["clear"], parse_vault_hold)
+    run_command(args, parse_vault_hold)
 }
 
 fn run_command(
     args: &[OsString],
-    usage: &str,
-    actions: &[&str],
     parse: for<'a> fn(&[&'a str]) -> Result<Command<'a>, CliError>,
 ) -> Result<(), CliError> {
     let words = args
@@ -185,12 +195,6 @@ fn run_command(
         .map(|arg| string_arg(arg, "command argument"))
         .collect::<Result<Vec<_>, _>>()?;
     let words = words.iter().map(String::as_str).collect::<Vec<_>>();
-    if matches!(words.as_slice(), ["help" | "-h" | "--help"])
-        || matches!(words.as_slice(), [action, "-h" | "--help"] if actions.contains(action))
-    {
-        println!("{usage}");
-        return Ok(());
-    }
     let command = parse(&words)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

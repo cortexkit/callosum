@@ -64,6 +64,234 @@ fn help_lists_the_commands_and_exits_zero() {
 }
 
 #[test]
+fn help_at_every_command_level_without_a_store() {
+    let dir = TempDir::new("all-cli-help");
+    let store = dir.path.join("store.db");
+    let mut failures = Vec::new();
+    // Keep this list independent of the CLI's help definitions so a missing
+    // page or option doesn't disappear from both the CLI and the test.
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "",
+            &[
+                "--version",
+                "add-peer",
+                "audit",
+                "devices",
+                "enroll",
+                "expose",
+                "fingerprint",
+                "hub",
+                "login",
+                "pair",
+                "peer",
+                "remote-pair",
+                "roster",
+                "share",
+                "trust",
+                "vault-hold",
+                "withdraw",
+                "paired computers and phones",
+            ],
+        ),
+        ("add-peer", &["--name", "--pubkey", "--address", "--store"]),
+        ("audit", &["--store"]),
+        (
+            "devices",
+            &[
+                "--store",
+                "ack",
+                "list",
+                "approve",
+                "cancel",
+                "remove",
+                "removal-cancel",
+            ],
+        ),
+        ("devices ack", &["<fingerprint>", "--store"]),
+        ("devices list", &["--json"]),
+        ("devices approve", &["join|removal", "<approval>"]),
+        ("devices cancel", &["join|removal", "<approval>"]),
+        (
+            "devices remove",
+            &["--rotate-token", "--account-file", "--store", "--removal"],
+        ),
+        ("devices removal-cancel", &["<removal>", "--store"]),
+        (
+            "enroll",
+            &[
+                "--resume",
+                "--account-file",
+                "--signin-context-file",
+                "--control-url",
+                "--device-name",
+                "--platform",
+                "--dev-operator-secret",
+                "--fake-verifier",
+            ],
+        ),
+        ("expose", &["show", "add", "remove"]),
+        ("expose show", &["--store"]),
+        (
+            "expose add",
+            &["--profile", "--module", "--tool", "--operation"],
+        ),
+        (
+            "expose remove",
+            &["--profile", "--module", "--tool", "--operation"],
+        ),
+        ("fingerprint", &["--store"]),
+        ("hub", &["show", "set", "clear"]),
+        ("hub show", &["--json"]),
+        ("hub set", &["self", "--json"]),
+        ("hub clear", &["--json"]),
+        (
+            "login",
+            &[
+                "--token",
+                "--token-file",
+                "--account-key-id",
+                "--account-key-pubkey",
+                "--json",
+            ],
+        ),
+        (
+            "pair",
+            &[
+                "--qr",
+                "--class",
+                "--expose-profile",
+                "--attest",
+                "--computer",
+            ],
+        ),
+        ("peer", &["set-profile"]),
+        ("peer set-profile", &["--peer", "--profile"]),
+        ("remote-pair", &["allow", "add", "devices", "set-profile"]),
+        ("remote-pair allow", &["--classes", "--off"]),
+        ("remote-pair add", &["--class"]),
+        ("remote-pair devices", &["devices"]),
+        (
+            "remote-pair set-profile",
+            &["--class", "--profile", "--clear", "--store"],
+        ),
+        ("roster", &["list", "retire", "set-class"]),
+        ("roster list", &["--store"]),
+        (
+            "roster retire",
+            &["--pubkey", "--expect-version", "--store"],
+        ),
+        ("roster set-class", &["phone|sim|app|computer"]),
+        (
+            "share",
+            &[
+                "share <fingerprint> <module>/<share> on|off",
+                "A unique paired device name",
+            ],
+        ),
+        ("trust", &["export", "import"]),
+        ("trust export", &["<out.json>"]),
+        ("trust import", &["<in.json>", "--into"]),
+        ("vault-hold", &["clear"]),
+        ("vault-hold clear", &["<phone>"]),
+        ("withdraw", &["--json"]),
+    ];
+    for (path, expected) in cases {
+        let usage = if path.is_empty() {
+            "usage: ck callosum ".to_owned()
+        } else {
+            format!("usage: ck callosum {path}")
+        };
+        for flag in ["--help", "-h"] {
+            for tail in [vec![flag], vec!["--not-an-option", flag, "unexpected"]] {
+                let args: Vec<_> = path.split_whitespace().chain(tail).collect();
+                let output = run_with_store(&args, &store);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if !output.status.success()
+                    || !output.stderr.is_empty()
+                    || !stdout.starts_with(&usage)
+                    || !stdout.contains("--help, -h")
+                    || expected.iter().any(|text| !stdout.contains(text))
+                    || store.exists()
+                {
+                    failures.push(format!(
+                        "{args:?}: {} (store exists: {})\nstdout: {stdout:?}\nstderr: {:?}",
+                        output.status,
+                        store.exists(),
+                        String::from_utf8_lossy(&output.stderr)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    for flag in ["--help", "-h"] {
+        for (args, usage) in [
+            (
+                vec![
+                    "devices",
+                    "--store",
+                    store.to_str().unwrap(),
+                    "ack",
+                    "--store",
+                    flag,
+                ],
+                "devices ack",
+            ),
+            (vec!["devices", "--store", "ack", flag], "devices [--store"),
+            (vec!["pair", "--qr", "--class", flag], "pair --qr"),
+            (vec!["pair", "--computer", flag], "pair --qr"),
+            (
+                vec![
+                    "enroll",
+                    "--account-file",
+                    "unreadable-token",
+                    "--json",
+                    flag,
+                ],
+                "enroll",
+            ),
+        ] {
+            let output = run_with_store(&args, &store);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{args:?}: {output:?}"
+            );
+            assert!(
+                stdout.starts_with(&format!("usage: ck callosum {usage}")),
+                "{args:?}: {stdout}"
+            );
+        }
+    }
+
+    // JSON paths should parse the remaining arguments exactly as before. Use
+    // a missing argument to distinguish this from reaching a daemon.
+    let without_json = run_with_store(&["hub", "set"], &store);
+    assert_eq!(without_json.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&without_json.stderr)
+        .contains("missing required argument <computer>"));
+    for args in [["--json", "hub", "set"], ["hub", "set", "--json"]] {
+        let output = run_with_store(&args, &store);
+        assert_eq!(output.status, without_json.status, "{args:?}: {output:?}");
+        assert_eq!(output.stderr, without_json.stderr, "{args:?}: {output:?}");
+    }
+    let refused = run_with_store(&["fingerprint", "--json"], &store);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("--json isn't supported by `ck callosum fingerprint`"),
+        "{refused:?}"
+    );
+    assert!(
+        stderr.contains("ck callosum fingerprint --help"),
+        "{refused:?}"
+    );
+    assert!(!store.exists());
+}
+
+#[test]
 fn retired_pairing_commands_do_not_dispatch() {
     let output = run(&["verify-code", "--peer", "phone"]);
     assert!(!output.status.success());
@@ -99,15 +327,22 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
     let top = cli_command().arg("--help").output().unwrap();
     assert!(top.status.success(), "{top:?}");
     let stdout = String::from_utf8(top.stdout).unwrap();
-    assert!(stdout.contains("remote-pair|vault-hold"), "{stdout}");
+    assert!(
+        stdout.contains("remote-pair   Manage pairing through another computer."),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("vault-hold    Manage vault access for a remotely paired phone."),
+        "{stdout}"
+    );
 
     for (args, expected) in [
         (
             &["remote-pair", "--help"][..],
             &[
-                "remote-pair allow <computer> (--classes phone,app | --off)",
-                "remote-pair add <target-computer> <device> [--class phone|app]",
-                "remote-pair devices",
+                "allow         Allow or revoke remote pairing on the target computer.",
+                "add           Start remote pairing from the confirming computer.",
+                "devices       Show paired devices and remote pairing profiles.",
             ][..],
         ),
         (
@@ -163,11 +398,84 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
         assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
-            stderr.contains(&format!("usage: ck callosum {}", args[0])),
+            stderr.contains(&format!("ck callosum {} {} --help", args[0], args[1])),
             "{args:?}: {stderr}"
         );
         assert!(
             !stderr.contains("could not reach the subc daemon"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn argument_errors_name_the_problem_and_point_to_level_help() {
+    for (args, problem, path) in [
+        (&["--bogus"][..], "--bogus", ""),
+        (
+            &["add-peer", "--name"],
+            "missing value for --name",
+            " add-peer",
+        ),
+        (&["audit", "--bogus"], "--bogus", " audit"),
+        (&["devices", "ack"], "<fingerprint>", " devices ack"),
+        (
+            &["devices", "approve", "join"],
+            "<approval>",
+            " devices approve",
+        ),
+        (&["devices", "list", "--bogus"], "--bogus", " devices list"),
+        (
+            &["devices", "remove", "--bogus"],
+            "--bogus",
+            " devices remove",
+        ),
+        (&["enroll", "--bogus"], "--bogus", " enroll"),
+        (&["expose", "show", "--bogus"], "--bogus", " expose show"),
+        (&["fingerprint", "--bogus"], "--bogus", " fingerprint"),
+        (&["hub", "set"], "<computer>", " hub set"),
+        (&["hub", "clear", "--bogus"], "--bogus", " hub clear"),
+        (&["login", "--bogus"], "--bogus", " login"),
+        (&["pair", "--computer"], "--computer", " pair"),
+        (&["peer", "set-profile"], "--peer", " peer set-profile"),
+        (
+            &["remote-pair", "allow", "Box", "--bogus"],
+            "--bogus",
+            " remote-pair allow",
+        ),
+        (
+            &["remote-pair", "add", "Box"],
+            "<device>",
+            " remote-pair add",
+        ),
+        (
+            &["remote-pair", "set-profile"],
+            "--class",
+            " remote-pair set-profile",
+        ),
+        (
+            &["roster", "set-class", "Pocket"],
+            "<class>",
+            " roster set-class",
+        ),
+        (&["roster", "--bogus"], "--bogus", " roster"),
+        (&["share"], "<fingerprint>", " share"),
+        (&["trust", "export", "--bogus"], "--bogus", " trust export"),
+        (
+            &["trust", "import", "trust.json"],
+            "--into",
+            " trust import",
+        ),
+        (&["vault-hold", "clear"], "<phone>", " vault-hold clear"),
+        (&["withdraw", "--bogus"], "--bogus", " withdraw"),
+    ] {
+        let output = run(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert!(stderr.contains(problem), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("ck callosum{path} --help")),
             "{args:?}: {stderr}"
         );
     }

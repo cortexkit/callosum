@@ -309,12 +309,11 @@ async fn share_fingerprint_selects_one_of_same_named_peers_and_wins_over_names()
 }
 
 #[test]
-fn share_usage_leads_with_fingerprint_and_mentions_name_convenience() {
+fn share_without_arguments_names_the_missing_fingerprint() {
     let error = run_share(&[]).unwrap_err();
     assert!(error
         .message
-        .starts_with("usage: ck callosum share <fingerprint> <module>/<share> on|off"));
-    assert!(error.message.contains("name is accepted as a convenience"));
+        .contains("missing required argument <fingerprint>"));
 }
 
 /// Closed input (Ctrl-D, or stdin redirected from nothing) is not a bad

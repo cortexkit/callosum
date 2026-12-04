@@ -1,0 +1,287 @@
+use std::ffi::OsString;
+
+use super::CliError;
+
+pub(super) struct Help {
+    path: &'static str,
+    body: &'static str,
+}
+
+impl Help {
+    pub(super) fn command(&self) -> String {
+        if self.path.is_empty() {
+            "ck callosum".to_owned()
+        } else {
+            format!("ck callosum {}", self.path)
+        }
+    }
+
+    pub(super) fn supports_json(&self) -> bool {
+        matches!(
+            self.path,
+            "devices list" | "hub show" | "hub set" | "hub clear" | "login" | "withdraw"
+        )
+    }
+
+    pub(super) fn print(&self) {
+        println!("usage: {}{}", self.command(), self.body);
+        println!("\n  --help, -h              Show this help.");
+        if self.supports_json() {
+            println!("  --json                  Print JSON (already the default).");
+        }
+    }
+
+    pub(super) fn hint(&self, mut error: CliError) -> CliError {
+        use std::fmt::Write as _;
+        if error.kind == super::CliErrorKind::Usage {
+            let _ = write!(
+                error.message,
+                "\nRun '{} --help' for usage.",
+                self.command()
+            );
+        }
+        error
+    }
+}
+
+pub(super) fn for_args(args: &[OsString]) -> Help {
+    let word = |i: usize| args.get(i).and_then(|arg| arg.to_str()).unwrap_or("");
+    let command = word(0);
+    let first = word(1);
+    // Only `devices ack` accepts a leading option before its action. Skip
+    // store paths so a path named `ack` does not select the acknowledgment page.
+    let action = if command == "devices" && first == "--store" {
+        let mut i = 1;
+        while word(i) == "--store" {
+            i += 2;
+        }
+        if word(i) == "ack" {
+            "ack"
+        } else {
+            ""
+        }
+    } else {
+        first
+    };
+
+    let (path, body) = match (command, action) {
+        ("add-peer", _) => ("add-peer", " --name <name> --pubkey <hex> [--address <host:port>] [--store <store-path>]
+
+  --name <name>           Name to display for the new device.
+  --pubkey <hex>          The device's public key in hexadecimal.
+  --address <host:port>   Address to use when connecting to the device.
+  --store <store-path>    Use this store instead of the default."),
+        ("audit", _) => ("audit", " [--store <store-path>]
+
+Show the latest 100 audit records.
+
+  --store <store-path>    Use this store instead of the default."),
+        ("fingerprint", _) => ("fingerprint", " [--store <store-path>]
+
+Show this computer's public key fingerprint.
+
+  --store <store-path>    Use this store instead of the default."),
+        ("enroll", _) => ("enroll", " [--account-file <file>] [--resume] [options]
+
+Enroll this computer through the running daemon. Use --account-file to start a new enrollment.
+
+  --account-file <file>          Read the account token from an owner-only file.
+  --resume                       Continue an enrollment that is already pending.
+  --signin-context-file <file>   Read the sign-in context from an owner-only file.
+  --control-url <https-base>     Use this enrollment service URL.
+  --device-name <name>           Set the name shown to other devices.
+  --platform <platform>          Set the platform shown to other devices.
+  --dev-operator-secret <value>  Supply a development enrollment secret, or use @file to read it.
+  --fake-verifier                Use a test verifier for enrollment."),
+        ("login", _) => ("login", " (--token <token> | --token-file <file>) --account-key-id <key-label> --account-key-pubkey <hex>
+
+Import or repair an existing device token through the running daemon.
+
+  --token <token>                  Supply the device token directly.
+  --token-file <file>              Read the device token from an owner-only file.
+  --account-key-id <key-label>     Use this label for the account signing key.
+  --account-key-pubkey <hex>       Use this account signing public key in hexadecimal."),
+        ("withdraw", _) => ("withdraw", "\n\nWithdraw this computer's pending enrollment through the running daemon."),
+        ("pair", _) => ("pair", " --qr --class <phone|sim|app> --expose-profile <group>
+       ck callosum pair --qr --attest <fingerprint>
+       ck callosum pair --computer <name-or-fingerprint>
+
+Approve QR pairing through the local daemon after entering the four words.
+
+  --qr                        Start a QR pairing or verification session.
+  --class <phone|sim|app>      Choose a phone, simulator, or app.
+  --expose-profile <group>     Choose which tools and operations the device can access.
+  --attest <fingerprint>       Verify the release build on an already paired phone.
+  --computer <name-or-fingerprint>  Pair with another computer by name or fingerprint."),
+        ("share", _) => ("share", " <fingerprint> <module>/<share> on|off
+
+Turn access to a named share on or off for a paired device.
+A unique paired device name can be used instead of the fingerprint."),
+        ("peer", "set-profile") => ("peer set-profile", " --peer <name> --profile <name>
+
+Widening a paired device's access requires approval through the local daemon.
+
+  --peer <name>           Choose the paired device.
+  --profile <name>        Choose which tools and operations it can access."),
+        ("peer", _) => ("peer", " <command>\n\n  set-profile   Change a paired device's access profile."),
+        ("expose", "show") => ("expose show", " [--store <store-path>]
+
+Show which tools and operations paired devices can access.
+
+  --store <store-path>    Use this store instead of the default."),
+        ("expose", "add" | "remove") => (
+            if action == "add" { "expose add" } else { "expose remove" },
+            " --profile <name> --module <module> (--tool <tool> | --operation <operation>)
+
+Widening a paired device's access requires approval through the local daemon.
+
+  --profile <name>           Choose the access profile to edit.
+  --module <module>          Choose the module that provides the tool or operation.
+  --tool <tool>              Change access to this tool.
+  --operation <operation>    Change access to this operation.",
+        ),
+        ("expose", _) => ("expose", " <command>
+
+  show     Show what paired devices can access.
+  add      Allow access to a tool or operation in a profile.
+  remove   Remove access to a tool or operation from a profile."),
+        ("hub", "show") => ("hub show", "\n\nShow the selected hub computer and report any conflicts."),
+        ("hub", "set") => ("hub set", " <computer|self>
+
+Choose a hub by computer name or fingerprint, or use self for this computer."),
+        ("hub", "clear") => ("hub clear", "\n\nClear the hub selection."),
+        ("hub", _) => ("hub", " <command>
+
+  show    Show the selected hub computer.
+  set     Choose a hub computer.
+  clear   Clear the hub selection."),
+        ("roster", "list") => ("roster list", " [--store <store-path>]
+
+Show devices on the trust roster and whether they are configured here.
+
+  --store <store-path>    Use this store instead of the default."),
+        ("roster", "retire") => ("roster retire", " --pubkey <hex> --expect-version <n> [--store <store-path>]
+
+Retire a device that is no longer configured here.
+
+  --pubkey <hex>          Select the device by its public key in hexadecimal.
+  --expect-version <n>   Require the roster version shown by roster list.
+  --store <store-path>    Use this store instead of the default."),
+        ("roster", "set-class") => ("roster set-class", " <peer> <phone|sim|app|computer>
+
+Set a missing device class with approval through the local daemon.
+Select the device by fingerprint or name."),
+        ("roster", _) => ("roster", " <command>
+
+  list        Show devices on the trust roster.
+  retire      Retire a device that is no longer configured here.
+  set-class   Set the class of a device that does not have one yet."),
+        ("trust", "export") => ("trust export", " <out.json>
+
+Save trust settings from the store selected by FED_STORE_PATH to a JSON file."),
+        ("trust", "import") => ("trust import", " <in.json> --into <store-dir>
+
+Restore trust as recorded in a trust export. Stop the daemon before importing.
+
+  --into <store-dir>      Choose the directory for the restored store."),
+        ("trust", _) => ("trust", " <command>
+
+  export   Save trust settings to a JSON file.
+  import   Restore trust settings from an export with the daemon stopped."),
+        ("vault-hold", "clear") => ("vault-hold clear", " <phone>
+
+On the target computer, confirm vault access for a remotely paired phone.
+Use the phone's name or full fingerprint."),
+        ("vault-hold", _) => ("vault-hold", " <command>
+
+  clear   Confirm vault access for a remotely paired phone."),
+        ("devices", "ack") => ("devices ack", " <fingerprint> [--store <store-path>]
+
+Acknowledge a device's join notice by fingerprint.
+
+  --store <store-path>    Use this store instead of the default."),
+        ("devices", "list") => ("devices list", "\n\nList pending join and removal requests through the local daemon."),
+        ("devices", "approve" | "cancel") => (
+            if action == "approve" { "devices approve" } else { "devices cancel" },
+            " [join|removal] <approval>
+
+Use the approval reference shown by devices list. Specify join or removal
+if the reference is ambiguous. Follow the confirmation prompt.",
+        ),
+        ("devices", "remove") => ("devices remove", " <public-key-hex> [--rotate-token] [--account-file <file>] [--store <store-path>]
+       ck callosum devices remove --removal <removal>
+
+Start a removal or continue one that is already pending. Let the daemon sync
+the account device list before removing another device.
+
+  --rotate-token         Replace the target device's sign-in token instead of removing it.
+  --account-file <file>  Read the account token from an owner-only file when removing another device.
+  --store <store-path>   Use this store instead of the default for a new removal.
+  --removal <removal>    Continue a removal using its reference from devices list."),
+        ("devices", "removal-cancel") => ("devices removal-cancel", " <removal> [--store <store-path>]
+
+Cancel a pending removal using its reference from devices list.
+
+  --store <store-path>   Accepted for compatibility; pending removals use the local daemon."),
+        ("devices", _) => ("devices", " [--store <store-path>] | <command>
+
+With no command, show device join notices.
+
+  ack              Acknowledge a device's join notice.
+  list             List pending join and removal requests.
+  approve          Approve a pending join or removal request.
+  cancel           Cancel a pending join or removal request.
+  remove           Start or continue removing a device.
+  removal-cancel   Cancel a pending device removal.
+
+  --store <store-path>   Use this store instead of the default for join notices."),
+        ("remote-pair", "allow") => ("remote-pair allow", " <computer> (--classes phone,app | --off)
+
+Run on the target computer. Choose the confirming computer by name or full fingerprint.
+
+  --classes <phone,app>   Allow pairing with the classes listed, separated by commas.
+  --off                   Revoke remote pairing permission for the chosen computer."),
+        ("remote-pair", "add") => ("remote-pair add", " <target-computer> <device> [--class phone|app]
+
+Run on the confirming computer. Use names or full fingerprints for the target computer and device.
+
+  --class <phone|app>     Set the device class instead of using the listed class."),
+        ("remote-pair", "devices") => ("remote-pair devices", "\n\nList phones and apps available for remote pairing, and this computer's remote pairing profiles."),
+        ("remote-pair", "set-profile") => ("remote-pair set-profile", " --class phone|app (--profile <name> | --clear) [--store <store-path>]
+
+  --class <phone|app>     Choose which device class the profile applies to.
+  --profile <name>        Choose the access profile for future pairings in that class.
+  --clear                 Clear the profile for that class.
+  --store <store-path>    Use this store instead of the default."),
+        ("remote-pair", _) => ("remote-pair", " <command>
+
+  allow         Allow or revoke remote pairing on the target computer.
+  add           Start remote pairing from the confirming computer.
+  devices       Show paired devices and remote pairing profiles.
+  set-profile   Set or clear the profile for a device class."),
+        _ => ("", " <command>\n       ck callosum --version
+
+Manage access between paired computers and phones.
+
+Commands:
+  add-peer      Record an unverified device by public key without granting access.
+  audit         Show recent audit records.
+  devices       Show join notices or manage pending device requests.
+  enroll        Enroll this computer or resume a pending enrollment.
+  expose        View or change which tools and operations paired devices can access.
+  fingerprint   Show this computer's public key fingerprint.
+  hub           View or change the hub computer.
+  login         Sign in this computer with an existing device token.
+  pair          Pair a device or verify the release build on a paired phone.
+  peer          Manage a paired device's access profile.
+  remote-pair   Manage pairing through another computer.
+  roster        View or update the device trust roster.
+  share         Turn a named share on or off for a paired device.
+  trust         Save or restore trust settings.
+  vault-hold    Manage vault access for a remotely paired phone.
+  withdraw      Withdraw this computer's pending enrollment.
+
+  --version, -V           Print the version and build commit."),
+    };
+    Help { path, body }
+}

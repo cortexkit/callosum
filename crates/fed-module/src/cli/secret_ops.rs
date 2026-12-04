@@ -19,7 +19,6 @@ fn print_reply(mut output: impl Write, reply: &Value) -> Result<(), CliError> {
 }
 
 fn enroll_params(args: &[OsString]) -> Result<EnrollParams, CliError> {
-    let usage = "usage: ck callosum enroll [--resume] [--account-file <owner-only-human-token-file>] [--signin-context-file <owner-only-context-file>] [--control-url <https-base>] [--device-name <name>] [--platform <platform>] [--dev-operator-secret <secret-or-@file>] [--fake-verifier] (through the running daemon; no key or credential path)";
     let mut params = EnrollParams::default();
     let mut account_file = None;
     let mut context_file = None;
@@ -51,11 +50,11 @@ fn enroll_params(args: &[OsString]) -> Result<EnrollParams, CliError> {
                 params.fake_verifier = true;
                 i += 1;
             }
-            _ => return Err(CliError::usage(usage)),
+            other => return Err(unexpected_argument(other)),
         }
     }
     if !params.resume && account_file.is_none() {
-        return Err(CliError::usage(usage));
+        return Err(CliError::usage("specify --account-file or use --resume"));
     }
     params.account_token = account_file.as_deref().map(read_account_file).transpose()?;
     params.signin_context = context_file
@@ -67,7 +66,6 @@ fn enroll_params(args: &[OsString]) -> Result<EnrollParams, CliError> {
 }
 
 pub(super) fn login_params(args: &[OsString]) -> Result<LoginParams, CliError> {
-    let usage = "usage: ck callosum login (--token <device-token> | --token-file <owner-only-token-file>) --account-key-id <id> --account-key-pubkey <ed25519-hex> (through the running daemon; no key or credential path)";
     let (mut token, mut file, mut key_id, mut public) = (None, None, None, None);
     let mut i = 0;
     while i < args.len() {
@@ -81,13 +79,18 @@ pub(super) fn login_params(args: &[OsString]) -> Result<LoginParams, CliError> {
                 public = Some(parse_string_flag(args, &mut i, "--account-key-pubkey")?)
             }
             "--dev-operator-secret" => return Err(CliError::usage("--dev-operator-secret is not supported by login; use enroll for operator-authorized enrollment")),
-            _ => return Err(CliError::usage(usage)),
+            other => return Err(unexpected_argument(other)),
         }
     }
     let device_token = match (token, file) {
         (Some(token), None) if !token.trim().is_empty() => token.trim().to_owned(),
         (None, Some(file)) => read_login_token_file(&file)?,
-        _ => return Err(CliError::usage(usage)),
+        (Some(_), None) => return Err(CliError::usage("--token must not be empty")),
+        _ => {
+            return Err(CliError::usage(
+                "specify exactly one of --token and --token-file",
+            ))
+        }
     };
     let pin = AccountSigningKeyPin {
         key_id: require_flag(key_id, "--account-key-id")?,
@@ -188,9 +191,7 @@ async fn execute(
             print_reply(output, &reply)
         }
         "withdraw" => {
-            if !args.is_empty() {
-                return Err(CliError::usage("usage: ck callosum withdraw (through the running daemon; no key or credential path)"));
-            }
+            no_extra_arguments(args.first())?;
             let reply = ops
                 .call(crate::secret_ops::WITHDRAW, json!({}))
                 .await
@@ -203,7 +204,7 @@ async fn execute(
 }
 
 #[derive(Default)]
-struct LazyDaemonOps {
+pub(super) struct LazyDaemonOps {
     connection: tokio::sync::OnceCell<DaemonOps>,
 }
 
@@ -260,7 +261,6 @@ async fn removal(
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<(), CliError> {
-    let usage = "usage: ck callosum devices remove <x25519-hex> [--rotate-token] [--account-file <owner-only-human-token-file>] [--store <daemon-store>] | remove --removal <id> | removal-cancel <id> (through the running daemon; no key or credential flags)";
     let mut params = RemovalParams::default();
     let mut account_file = None;
     let mut store = None;
@@ -280,21 +280,23 @@ async fn removal(
                 params.target = Some(word.into());
                 i += 1;
             }
-            _ => return Err(CliError::usage(usage)),
+            other => return Err(unexpected_argument(other)),
         }
     }
     if command == "removal-cancel" {
         if params.removal_id.is_some() {
-            return Err(CliError::usage(usage));
+            return Err(unexpected_argument("--removal"));
         }
         params.removal_id = params.target.take();
     }
     if let Some(id) = &params.removal_id {
         if params.target.is_some() || params.rotate_token || account_file.is_some() {
-            return Err(CliError::usage(usage));
+            return Err(CliError::usage(
+                "--removal cannot be combined with a device key, --rotate-token, or --account-file",
+            ));
         }
         id.parse::<fed_core::rdv::device_approval::Ulid>()
-            .map_err(|_| CliError::usage(usage))?;
+            .map_err(|_| CliError::usage("invalid removal reference; see devices list"))?;
         let reply = ops
             .call(crate::device_approvals::READ, json!({}))
             .await
@@ -322,12 +324,12 @@ async fn removal(
         )?;
     } else {
         if command != "remove" {
-            return Err(CliError::usage(usage));
+            return Err(missing_argument("removal"));
         }
         let target = params
             .target
             .as_deref()
-            .ok_or_else(|| CliError::usage(usage))?;
+            .ok_or_else(|| missing_argument("public-key-hex or --removal"))?;
         let public =
             PublicKey::from_hex(target).map_err(|error| CliError::usage(error.to_string()))?;
         let store = daemon_store_path(store).ok_or_else(|| {

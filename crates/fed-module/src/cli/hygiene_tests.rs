@@ -167,10 +167,9 @@ fn daemon_login_repairs_a_missing_or_legacy_credential() {
     fs::remove_dir_all(root).unwrap();
 }
 
-/// `ack` is the subcommand wherever it stands among the flags, and a stray
-/// word that does not match an older release's shape gets the usage line.
+/// A leading store flag does not change the `ack` action or its help path.
 #[test]
-fn devices_reads_the_subcommand_after_flags_and_reports_real_usage() {
+fn devices_reads_the_subcommand_after_flags_and_points_to_its_help() {
     let root = temp_root("devices-usage");
     let store = root.join("store.db");
     drop(open_store(&store));
@@ -182,9 +181,12 @@ fn devices_reads_the_subcommand_after_flags_and_reports_real_usage() {
     ]))
     .unwrap_err();
     assert!(
-        error.message.starts_with("usage: ck callosum devices"),
-        "{}",
-        error.message
+        error.message.contains("unexpected argument \"b\""),
+        "{error}"
+    );
+    assert!(
+        error.message.contains("ck callosum devices ack --help"),
+        "{error}"
     );
     run(args(&[
         "devices",
@@ -195,16 +197,21 @@ fn devices_reads_the_subcommand_after_flags_and_reports_real_usage() {
     ]))
     .unwrap_or_else(|error| panic!("an ack after --store was refused: {}", error.message));
 
-    for words in [
-        vec!["devices", "one", "two", "--store", store_text],
-        vec!["devices", "ack", "--store", store_text],
+    for (words, problem, help) in [
+        (
+            vec!["devices", "one", "two", "--store", store_text],
+            "unexpected argument \"one\"",
+            "ck callosum devices --help",
+        ),
+        (
+            vec!["devices", "ack", "--store", store_text],
+            "missing required argument <fingerprint>",
+            "ck callosum devices ack --help",
+        ),
     ] {
         let error = run(args(&words)).unwrap_err();
-        assert!(
-            error.message.starts_with("usage: ck callosum devices"),
-            "a stray word must get the usage line: {words:?}: {}",
-            error.message
-        );
+        assert!(error.message.contains(problem), "{words:?}: {error}");
+        assert!(error.message.contains(help), "{words:?}: {error}");
     }
     // The two legacy shapes still point at the replacement flag.
     for words in [

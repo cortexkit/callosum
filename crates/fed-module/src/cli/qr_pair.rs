@@ -70,12 +70,6 @@ fn failure(error: impl std::fmt::Display) -> CliError {
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!(
-            "{USAGE}\nApprove the pairing through the local daemon after entering the four words."
-        );
-        return Ok(());
-    }
     let purpose = parse(args)?;
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(CliError::usage("QR pairing requires a terminal"));

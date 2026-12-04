@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ pub(crate) mod computer_pair;
 pub(crate) mod device_approval;
 mod device_approval_ops;
 pub(crate) mod enrollment;
+mod help;
 pub(crate) mod remote_pair;
 mod remote_pair_ops;
 mod secret_ops;
@@ -61,9 +62,7 @@ pub fn run_from_env() -> ExitCode {
 /// The one line `ck` lists for this domain. `ck` runs `ck-callosum --ck-domain`
 /// and hands `ck callosum <args>` to this binary only when that exits 0 and
 /// prints exactly one non-empty line.
-const CK_DOMAIN_HEADLINE: &str = "federation with paired machines and phones";
-
-const TOP_LEVEL_USAGE: &str = "usage: ck callosum <fingerprint|add-peer|peer|expose|enroll|withdraw|login|devices|pair|remote-pair|vault-hold|share|hub|roster|trust|audit> ...";
+const CK_DOMAIN_HEADLINE: &str = "federation with paired computers and phones";
 
 /// The one line `ck-callosum --version` prints: the crate version and the
 /// first 12 hex digits of the commit `build.rs` stamped into the binary. A copy
@@ -78,44 +77,63 @@ fn version_line() -> String {
     format!("ck-callosum {} ({short_sha})", env!("CARGO_PKG_VERSION"))
 }
 
-fn run(args: Vec<OsString>) -> Result<(), CliError> {
+fn run(mut args: Vec<OsString>) -> Result<(), CliError> {
     if args.len() == 1 && args[0] == "--ck-domain" {
         println!("{CK_DOMAIN_HEADLINE}");
         return Ok(());
     }
-    let Some(command) = args.first() else {
-        return Err(CliError::usage(TOP_LEVEL_USAGE));
-    };
+    let json = args.iter().any(|arg| arg == "--json");
+    if json {
+        args.retain(|arg| arg != "--json");
+    }
+    let help = help::for_args(&args);
+    // Help wins even over malformed arguments, including flags without values.
+    // The daemon launches this binary with --subc <connection-file>, which
+    // selects serve mode in main and does not enter the operator CLI.
+    if args.iter().any(|arg| arg == "--help" || arg == "-h")
+        || args.first().is_some_and(|arg| arg == "help")
+        || matches!(args.as_slice(), [command, alias]
+            if (command == "remote-pair" || command == "vault-hold") && alias == "help")
+    {
+        help.print();
+        return Ok(());
+    }
+    if json && !help.supports_json() {
+        return Err(help.hint(CliError::usage(format!(
+            "--json isn't supported by `{}`",
+            help.command()
+        ))));
+    }
+    dispatch(&args).map_err(|error| help.hint(error))
+}
+
+fn dispatch(args: &[OsString]) -> Result<(), CliError> {
+    let (command, args) = args
+        .split_first()
+        .ok_or_else(|| missing_argument("command"))?;
     match string_arg(command, "command")?.as_str() {
-        "--help" | "-h" | "help" => {
-            println!(
-                "ck callosum — {CK_DOMAIN_HEADLINE}\n\n{TOP_LEVEL_USAGE}\n       ck callosum --version | -V   (print the version and build commit)"
-            );
-            Ok(())
-        }
         "--version" | "-V" => {
+            no_extra_arguments(args.first())?;
             println!("{}", version_line());
             Ok(())
         }
-        "audit" => cmd_audit(&args[1..]),
-        "fingerprint" => cmd_fingerprint(&args[1..]),
-        "add-peer" => cmd_add_peer(&args[1..]),
-        "peer" => cmd_peer(&args[1..]),
-        "expose" => cmd_expose(&args[1..]),
-        "enroll" => cmd_enroll(&args[1..]),
-        "withdraw" => device_approval::withdraw(&args[1..]),
-        "login" => cmd_login(&args[1..]),
-        "devices" => cmd_devices(&args[1..]),
-        "pair" => cmd_pair(&args[1..]),
-        "remote-pair" => remote_pair_ops::run(&args[1..]),
-        "vault-hold" => remote_pair_ops::run_vault_hold(&args[1..]),
-        "share" => computer_pair::run_share(&args[1..]),
-        "hub" => computer_pair::run_hub(&args[1..]),
-        "roster" => cmd_roster(&args[1..]),
-        "trust" => cmd_trust(&args[1..]),
-        other => Err(CliError::usage(format!(
-            "unknown command '{other}' (expected fingerprint, add-peer, peer, expose, enroll, login, devices, pair, remote-pair, vault-hold, share, hub, roster, or trust)"
-        ))),
+        "audit" => cmd_audit(args),
+        "fingerprint" => cmd_fingerprint(args),
+        "add-peer" => cmd_add_peer(args),
+        "peer" => cmd_peer(args),
+        "expose" => cmd_expose(args),
+        "enroll" => cmd_enroll(args),
+        "withdraw" => device_approval::withdraw(args),
+        "login" => cmd_login(args),
+        "devices" => cmd_devices(args),
+        "pair" => cmd_pair(args),
+        "remote-pair" => remote_pair_ops::run(args),
+        "vault-hold" => remote_pair_ops::run_vault_hold(args),
+        "share" => computer_pair::run_share(args),
+        "hub" => computer_pair::run_hub(args),
+        "roster" => cmd_roster(args),
+        "trust" => cmd_trust(args),
+        other => Err(CliError::usage(format!("unknown command '{other}'"))),
     }
 }
 
@@ -126,7 +144,12 @@ fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
     while i < args.len() {
         match string_arg(&args[i], "fingerprint argument")?.as_str() {
             "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
-            _ => return Err(CliError::usage(usage)),
+            other if other.starts_with('-') => return Err(unexpected_argument(other)),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unexpected argument {other:?}; {usage}"
+                )))
+            }
         }
     }
     println!("{}", load_own_public_key(store)?.fingerprint());
@@ -134,7 +157,6 @@ fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>] [--store <store-path>]";
     let mut name = None;
     let mut pubkey = None;
     let mut address = None;
@@ -152,11 +174,7 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
                 address = Some(parse_string_flag(args, &mut i, "--address")?);
             }
             "--store" => store = Some(parse_path_flag(args, &mut i, "--store")?),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' ({USAGE})"
-                )));
-            }
+            other => return Err(unexpected_argument(other)),
         }
     }
 
@@ -185,26 +203,26 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum expose show [--store <store-path>] | ck callosum expose <add|remove> --profile <name> --module <module> (--tool <tool> | --operation <operation>)\nWidening a paired device's access requires approval through the local daemon.";
-    let Some(action) = args.first() else {
-        return Err(CliError::usage(USAGE));
-    };
+    let (action, args) = args
+        .split_first()
+        .ok_or_else(|| missing_argument("action"))?;
     match string_arg(action, "expose action")?.as_str() {
-        "--help" | "-h" => {
-            println!("{USAGE}");
-            Ok(())
-        }
         "show" => {
-            let store = match &args[1..] {
-                [] => None,
-                [flag, path] if flag == "--store" => Some(PathBuf::from(path)),
-                _ => return Err(CliError::usage(USAGE)),
+            let store = match args.first() {
+                None => None,
+                Some(flag) if flag == "--store" => {
+                    let mut i = 0;
+                    let store = parse_path_flag(args, &mut i, "--store")?;
+                    no_extra_arguments(args.get(i))?;
+                    Some(store)
+                }
+                Some(other) => return Err(unexpected_argument(other)),
             };
             let store = require_device_store(store)?;
             print!("{}", render_exposures(&read_device_policy(&store)?));
             Ok(())
         }
-        action @ ("add" | "remove") => cmd_expose_edit(&args[1..], action),
+        action @ ("add" | "remove") => cmd_expose_edit(args, action),
         other => Err(CliError::usage(format!(
             "unknown expose action '{other}' (expected show, add, or remove)"
         ))),
@@ -242,7 +260,6 @@ fn render_exposures(profile: &Profile) -> String {
 }
 
 fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum expose <add|remove> --profile <name> --module <module> (--tool <tool> | --operation <operation>)";
     reject_edit_store(args)?;
     let (mut group, mut module, mut tool, mut operation) = (None, None, None, None);
     let mut i = 0;
@@ -252,15 +269,13 @@ fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
             "--module" => module = Some(parse_string_flag(args, &mut i, "--module")?),
             "--tool" => tool = Some(parse_string_flag(args, &mut i, "--tool")?),
             "--operation" => operation = Some(parse_string_flag(args, &mut i, "--operation")?),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' ({USAGE})"
-                )))
-            }
+            other => return Err(unexpected_argument(other)),
         }
     }
     if tool.is_some() == operation.is_some() {
-        return Err(CliError::usage(USAGE));
+        return Err(CliError::usage(
+            "specify exactly one of --tool and --operation",
+        ));
     }
     let reply = trust_ops(
         crate::trust_management::EXPOSE_EDIT,
@@ -280,14 +295,10 @@ fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
 }
 
 fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum peer set-profile --peer <name> --profile <name>\nWidening a paired device's access requires approval through the local daemon.";
     reject_edit_store(args)?;
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    if args.first().and_then(|s| s.to_str()) != Some("set-profile") {
-        return Err(CliError::usage(USAGE));
+    let action = required_argument(args.first(), "action")?;
+    if action != "set-profile" {
+        return Err(unexpected_argument(action));
     }
     let (mut peer, mut group) = (None, None);
     let mut i = 1;
@@ -295,11 +306,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer = Some(parse_string_flag(args, &mut i, "--peer")?),
             "--profile" => group = Some(parse_string_flag(args, &mut i, "--profile")?),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' ({USAGE})"
-                )))
-            }
+            other => return Err(unexpected_argument(other)),
         }
     }
     trust_ops(
@@ -483,21 +490,18 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
     }) {
         return device_approval::run(args);
     }
-    let usage = "usage: ck callosum devices [--store <store-path>] | ck callosum devices ack <fingerprint> [--store <store-path>]";
     let mut store_path = None;
     let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if string_arg(&args[i], "devices argument")? == "--store" {
-            i += 1;
-            if i >= args.len() {
-                return Err(CliError::usage("--store requires a path"));
+        match string_arg(&args[i], "devices argument")?.as_str() {
+            "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
+            other if other.starts_with('-') => return Err(unexpected_argument(other)),
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
             }
-            store_path = Some(PathBuf::from(&args[i]));
-        } else {
-            positional.push(args[i].clone());
         }
-        i += 1;
     }
     // The subcommand is the first word that is not a flag, so
     // `devices --store <path> ack <fingerprint>` is an ack like the flag-last form.
@@ -514,13 +518,15 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         positional.len() == 1
     };
     if legacy_shape {
-        return Err(CliError::usage(
-            "devices no longer accepts a credential path; use --store <store-path>",
-        ));
+        return Err(CliError::usage(format!(
+            "devices no longer accepts a credential path; use --store <store-path> instead of {:?}",
+            positional[0]
+        )));
     }
-    if (!is_ack && !positional.is_empty()) || (is_ack && positional.len() != 1) {
-        return Err(CliError::usage(usage));
+    if is_ack && positional.is_empty() {
+        return Err(missing_argument("fingerprint"));
     }
+    no_extra_arguments(positional.get(usize::from(is_ack)))?;
     let store_path = resolve_store_path(store_path);
     if is_ack {
         let fingerprint = string_arg(
@@ -528,10 +534,9 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
             "fingerprint",
         )?;
         let path = store_path.ok_or_else(|| {
-            CliError::new(
-                EXIT_FAILURE,
-                format!("devices ack requires --store <store-path> or {FED_STORE_PATH_ENV}"),
-            )
+            CliError::usage(format!(
+                "devices ack requires --store <store-path> or {FED_STORE_PATH_ENV}"
+            ))
         })?;
         let count = rdv_cli_request_join_acks(&path, &fingerprint, unix_now_ms())
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices ack failed: {e}")))?;
@@ -540,10 +545,9 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
     }
 
     let Some(path) = store_path else {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            format!("devices listing requires --store <store-path> or {FED_STORE_PATH_ENV}"),
-        ));
+        return Err(CliError::usage(format!(
+            "devices listing requires --store <store-path> or {FED_STORE_PATH_ENV}"
+        )));
     };
     let notices = rdv_cli_join_notices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
@@ -590,11 +594,7 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_trust(args: &[OsString]) -> Result<(), CliError> {
-    let Some(subcommand) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum trust export <out.json> | ck callosum trust import <in.json> --into <store-dir>",
-        ));
-    };
+    let subcommand = required_argument(args.first(), "subcommand")?;
     match string_arg(subcommand, "trust subcommand")?.as_str() {
         "export" => cmd_trust_export(&args[1..]),
         "import" => cmd_trust_import(&args[1..]),
@@ -605,11 +605,8 @@ fn cmd_trust(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum trust export <out.json>";
-    if args.len() != 1 {
-        return Err(CliError::usage(usage));
-    }
-    let output_path = PathBuf::from(&args[0]);
+    let output_path = PathBuf::from(required_argument(args.first(), "out.json")?);
+    no_extra_arguments(args.get(1))?;
     let store_path = resolve_store_path(None).ok_or_else(|| {
         CliError::new(
             EXIT_FAILURE,
@@ -644,17 +641,8 @@ fn write_trust_export(output_path: &Path, bytes: &[u8]) -> Result<(), CliError> 
 }
 
 fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum trust import <in.json> --into <store-dir>\nRestores trust as recorded in the export. Stop the daemon before importing.";
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{usage}");
-        return Ok(());
-    }
-    let Some(input) = args.first() else {
-        return Err(CliError::usage(usage));
-    };
-    if string_arg(input, "trust import document")?.starts_with('-') {
-        return Err(CliError::usage(usage));
-    }
+    let input = required_argument(args.first(), "in.json")?;
+    string_arg(input, "trust import document")?;
     let input_path = PathBuf::from(input);
     let mut store_directory = None;
     let mut index = 1;
@@ -663,11 +651,7 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
             "--into" => {
                 store_directory = Some(parse_path_flag(args, &mut index, "--into")?);
             }
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' ({usage})"
-                )))
-            }
+            other => return Err(unexpected_argument(other)),
         }
     }
     let store_directory = require_flag(store_directory, "--into")?;
@@ -688,11 +672,7 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
-    let Some(subcommand) = args.first() else {
-        return Err(CliError::usage(
-            "usage: ck callosum roster list [--store <store-path>] | ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>] | ck callosum roster set-class <peer> phone|sim|app|computer [--store <store-path>] (store defaults to FED_STORE_PATH, then the daemon store)",
-        ));
-    };
+    let subcommand = required_argument(args.first(), "subcommand")?;
     match string_arg(subcommand, "roster subcommand")?.as_str() {
         "list" => cmd_roster_list(&args[1..]),
         "retire" => cmd_roster_retire(&args[1..]),
@@ -704,16 +684,15 @@ fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_audit(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum audit [--store <store-path>] (latest 100 rows)";
     let mut explicit = None;
     let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "audit flag")?.as_str() {
             "--store" => explicit = Some(parse_path_flag(args, &mut i, "--store")?),
-            _ => return Err(CliError::usage(usage)),
+            other => return Err(unexpected_argument(other)),
         }
     }
-    let path = daemon_store_path(explicit).ok_or_else(|| CliError::usage(usage))?;
+    let path = require_device_store(explicit)?;
     for row in crate::store::audit_cli_rows(&path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("audit read failed: {error}")))?
     {
@@ -781,17 +760,10 @@ pub(crate) fn validate_declared_exposure(
 }
 
 fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
-    const USAGE: &str = "usage: ck callosum roster set-class <peer fingerprint or name> phone|sim|app|computer\nSets a missing class with approval through the local daemon.";
     reject_edit_store(args)?;
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{USAGE}");
-        return Ok(());
-    }
-    if args.len() != 2 {
-        return Err(CliError::usage(USAGE));
-    }
-    let target = string_arg(&args[0], "peer")?;
-    let class = string_arg(&args[1], "class")?;
+    let target = string_arg(required_argument(args.first(), "peer")?, "peer")?;
+    let class = string_arg(required_argument(args.get(1), "class")?, "class")?;
+    no_extra_arguments(args.get(2))?;
     declared_class(&class)?;
     let reply = trust_ops(
         crate::trust_management::SET_CLASS,
@@ -806,17 +778,12 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster list [--store <store-path>]";
     let mut store_path = None;
     let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "roster list flag")?.as_str() {
             "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' ({usage})"
-                )))
-            }
+            other => return Err(unexpected_argument(other)),
         }
     }
     let store_path = daemon_store_path(store_path).ok_or_else(|| {
@@ -850,7 +817,6 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
-    let usage = "usage: ck callosum roster retire --pubkey <hex> --expect-version <n> [--store <store-path>]";
     let mut pubkey = None;
     let mut expect_version = None;
     let mut store_path = None;
@@ -862,11 +828,7 @@ fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
                 expect_version = Some(parse_string_flag(args, &mut i, "--expect-version")?)
             }
             "--store" => store_path = Some(parse_path_flag(args, &mut i, "--store")?),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected argument '{other}' ({usage})"
-                )))
-            }
+            other => return Err(unexpected_argument(other)),
         }
     }
     let peer = PublicKey::from_hex(&require_flag(pubkey, "--pubkey")?).map_err(|error| {
@@ -931,18 +893,19 @@ fn roster_provenance_name(provenance: Provenance) -> &'static str {
 }
 
 fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
-    const HELP: &str = "ck callosum pair --qr --class <phone|sim|app> --expose-profile <group>\nck callosum pair --qr --attest <fingerprint>\nck callosum pair --computer [<fingerprint>]\nQR pairing requires approval through the local daemon.";
     if args.iter().any(|arg| arg == "--computer") {
         return computer_pair::run(args);
     }
     if args.iter().any(|arg| arg == "--qr") {
         return qr_pair::run(args);
     }
-    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{HELP}");
-        return Ok(());
-    }
-    Err(CliError::usage(HELP))
+    let reason = match args.first() {
+        Some(arg) => unexpected_argument(arg).message,
+        None => "missing required option --qr or --computer".to_owned(),
+    };
+    Err(CliError::usage(format!(
+        "{reason}; use pair --qr or pair --computer"
+    )))
 }
 
 fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
@@ -1363,6 +1326,32 @@ fn parse_path_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<P
     Ok(value)
 }
 
+fn unexpected_argument(arg: impl AsRef<OsStr>) -> CliError {
+    CliError::usage(format!("unexpected argument {:?}", arg.as_ref()))
+}
+
+fn missing_argument(name: &str) -> CliError {
+    CliError::usage(format!("missing required argument <{name}>"))
+}
+
+fn required_argument<'a, T: AsRef<OsStr> + ?Sized>(
+    arg: Option<&'a T>,
+    name: &str,
+) -> Result<&'a T, CliError> {
+    let arg = arg.ok_or_else(|| missing_argument(name))?;
+    if arg.as_ref().as_encoded_bytes().starts_with(b"-") {
+        return Err(unexpected_argument(arg));
+    }
+    Ok(arg)
+}
+
+fn no_extra_arguments<T: AsRef<OsStr> + ?Sized>(arg: Option<&T>) -> Result<(), CliError> {
+    match arg {
+        Some(other) => Err(unexpected_argument(other)),
+        None => Ok(()),
+    }
+}
+
 fn require_flag<T>(value: Option<T>, flag: &str) -> Result<T, CliError> {
     value.ok_or_else(|| CliError::usage(format!("missing required flag {flag}")))
 }
@@ -1370,7 +1359,7 @@ fn require_flag<T>(value: Option<T>, flag: &str) -> Result<T, CliError> {
 fn string_arg(arg: &OsString, label: &str) -> Result<String, CliError> {
     arg.clone()
         .into_string()
-        .map_err(|_| CliError::new(EXIT_FAILURE, format!("{label} must be valid UTF-8")))
+        .map_err(|_| CliError::usage(format!("{label} must be valid UTF-8")))
 }
 
 /// Default enrollment device name, from the OS rather than `$HOSTNAME` /
@@ -1518,6 +1507,7 @@ pub struct CliError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliErrorKind {
     General,
+    Usage,
     UnknownExposeProfile,
     InvalidAppExposeProfile,
     AccountKeyMismatch,
@@ -1539,7 +1529,10 @@ impl CliError {
     }
 
     fn usage(message: impl Into<String>) -> Self {
-        Self::new(EXIT_FAILURE, message)
+        Self {
+            kind: CliErrorKind::Usage,
+            ..Self::new(EXIT_FAILURE, message)
+        }
     }
 
     fn account_key_mismatch(expected: &str, actual: &str) -> Self {
@@ -2019,7 +2012,8 @@ mod tests {
     fn peer_add_is_not_an_alias_for_add_peer() {
         let error = run(vec!["peer".into(), "add".into()]).err().unwrap();
         assert_eq!(error.exit_code, EXIT_FAILURE);
-        assert!(error.message.contains("peer set-profile"));
+        assert!(error.message.contains("unexpected argument \"add\""));
+        assert!(error.message.contains("ck callosum peer --help"));
     }
 
     #[test]
