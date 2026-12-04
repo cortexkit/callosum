@@ -138,7 +138,7 @@ fn parse_vault_hold<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     if args.first().is_some_and(|action| action == "set-profile") {
-        return set_profile(&args[1..]);
+        return set_profile(&args[1..], &mut std::io::stdout().lock());
     }
     run_command(args, parse_remote)?;
     if args == [OsString::from("devices")] {
@@ -156,7 +156,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn set_profile(args: &[OsString]) -> Result<(), CliError> {
+fn set_profile(args: &[OsString], output: &mut impl std::io::Write) -> Result<(), CliError> {
     let mut class = None;
     let mut profile = None;
     let mut store = None;
@@ -186,8 +186,47 @@ fn set_profile(args: &[OsString]) -> Result<(), CliError> {
     }
     let path = require_device_store(store)?;
     let own = load_own_public_key(Some(path.clone()))?;
-    crate::store::set_future_remote_pair_group(&path, own, class.as_str(), profile)
-        .map_err(device_store_error)
+    let before = crate::store::device_configuration_cli_read(&path)
+        .map_err(device_store_error)?
+        .remote_pair_groups
+        .get(class.as_str())
+        .cloned();
+    if before == profile {
+        if let Some(group) = profile {
+            writeln!(
+                output,
+                "Nothing changed: {} permission group is already {group}.",
+                class.as_str()
+            )
+            .map_err(output_error)?;
+        } else {
+            writeln!(
+                output,
+                "Nothing changed: {} permission group is already not set.",
+                class.as_str()
+            )
+            .map_err(output_error)?;
+        }
+        return Ok(());
+    }
+    crate::store::set_future_remote_pair_group(&path, own, class.as_str(), profile.clone())
+        .map_err(device_store_error)?;
+    if let Some(group) = profile {
+        writeln!(
+            output,
+            "{} permission group is now {group}.",
+            class.as_str()
+        )
+        .map_err(output_error)?;
+    } else {
+        writeln!(
+            output,
+            "{} permission group is now not set.",
+            class.as_str()
+        )
+        .map_err(output_error)?;
+    }
+    Ok(())
 }
 
 pub(super) fn run_vault_hold(args: &[OsString]) -> Result<(), CliError> {
@@ -288,6 +327,36 @@ fn paired<'a>(inventory: &'a Value, wanted: &str, class: &str) -> Result<&'a Val
     Ok(row)
 }
 
+fn confirm_classes(device: &Value) -> (bool, bool) {
+    let classes = device
+        .get("remote_pairing")
+        .and_then(|remote| remote.get("confirm_classes"))
+        .and_then(Value::as_array);
+    let Some(classes) = classes else {
+        return (false, false);
+    };
+    let has = |wanted: &str| classes.iter().any(|class| class.as_str() == Some(wanted));
+    (has("phone"), has("app"))
+}
+
+fn describe_allowed(phone: bool, app: bool) -> Option<String> {
+    match (phone, app) {
+        (true, true) => Some("phones and desktops".to_owned()),
+        (true, false) => Some("phones".to_owned()),
+        (false, true) => Some("desktops".to_owned()),
+        (false, false) => None,
+    }
+}
+
+fn describe_removed(phone: bool, app: bool) -> String {
+    match (phone, app) {
+        (true, true) => "phones or desktops".to_owned(),
+        (true, false) => "phones".to_owned(),
+        (false, true) => "desktops".to_owned(),
+        (false, false) => "phones or desktops".to_owned(),
+    }
+}
+
 fn label(device: &Value) -> String {
     display_safe(
         device["name"]
@@ -338,12 +407,46 @@ async fn execute(
                 .await
                 .map_err(ops_error)?;
             let computer = paired(&inventory, computer, "computer")?;
+            let (before_phone, before_app) = confirm_classes(computer);
+            let name = label(computer);
+            let full = fingerprint(computer)?.to_owned();
+            let short = full[..8].to_owned();
+            if before_phone == phone && before_app == app {
+                if let Some(classes) = describe_allowed(phone, app) {
+                    writeln!(
+                        output,
+                        "Nothing changed: {name} ({short}) may already confirm new {classes} for this computer."
+                    )
+                    .map_err(output_error)?;
+                } else {
+                    writeln!(
+                        output,
+                        "Nothing changed: {name} ({short}) already may not confirm new phones or desktops for this computer."
+                    )
+                    .map_err(output_error)?;
+                }
+                return Ok(());
+            }
             ops.call_management(
                 REMOTE_PAIRING_PERMISSION_SET_OPERATION,
-                json!({"fingerprint": fingerprint(computer)?, "phone": phone, "app": app}),
+                json!({"fingerprint": full, "phone": phone, "app": app}),
             )
             .await
             .map_err(ops_error)?;
+            if let Some(classes) = describe_allowed(phone, app) {
+                writeln!(
+                    output,
+                    "{name} ({short}) may now confirm new {classes} for this computer."
+                )
+                .map_err(output_error)?;
+            } else {
+                let removed = describe_removed(before_phone, before_app);
+                writeln!(
+                    output,
+                    "{name} ({short}) may no longer confirm new {removed} for this computer."
+                )
+                .map_err(output_error)?;
+            }
         }
         Command::Clear { phone } => {
             let inventory = ops
@@ -351,12 +454,32 @@ async fn execute(
                 .await
                 .map_err(ops_error)?;
             let phone = paired(&inventory, phone, "phone")?;
+            let name = label(phone);
+            let full = fingerprint(phone)?.to_owned();
+            let short = full[..8].to_owned();
+            let held = phone
+                .get("vault_held")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !held {
+                writeln!(
+                    output,
+                    "Nothing changed: {name} ({short}) may already use vault actions on this computer."
+                )
+                .map_err(output_error)?;
+                return Ok(());
+            }
             ops.call_management(
                 VAULT_HOLD_CLEAR_OPERATION,
-                json!({"fingerprint": fingerprint(phone)?, "clear": true}),
+                json!({"fingerprint": full, "clear": true}),
             )
             .await
             .map_err(ops_error)?;
+            writeln!(
+                output,
+                "{name} ({short}) may now use vault actions on this computer."
+            )
+            .map_err(output_error)?;
         }
         Command::AddAll { device } => add_all(ops, device, output).await?,
         Command::Add { .. } => unreachable!("add uses the interactive ceremony"),

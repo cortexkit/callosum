@@ -88,6 +88,31 @@ fn paired_inventory() -> Value {
     ]})
 }
 
+fn inventory_with_confirm(phone: bool, app: bool) -> Value {
+    let mut classes = Vec::new();
+    if phone {
+        classes.push("phone");
+    }
+    if app {
+        classes.push("app");
+    }
+    json!({"self": {"fingerprint":CONFIRMER}, "devices": [
+        {"fingerprint":TARGET,"name":"Build box","device_class":"computer","remote_pairing":{"confirm_classes":classes,"confirmed_devices":[]}},
+        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer"},
+        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone"},
+        {"fingerprint":APP,"name":"Desk app","device_class":"app"}
+    ]})
+}
+
+fn inventory_with_vault_held() -> Value {
+    json!({"self": {"fingerprint":CONFIRMER}, "devices": [
+        {"fingerprint":TARGET,"name":"Build box","device_class":"computer"},
+        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer"},
+        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone","vault_held":true},
+        {"fingerprint":APP,"name":"Desk app","device_class":"app"}
+    ]})
+}
+
 fn candidates() -> Value {
     json!({"devices": [
         {"fingerprint":PHONE,"short_fingerprint":"22222222","name":"Pocket","platform":"android","class":"phone"},
@@ -114,13 +139,29 @@ fn channels(wait: Duration) -> (Input, mpsc::Sender<String>, mpsc::Sender<io::Re
 async fn allow_off_clear_and_devices_send_daemon_requests() {
     let (ops, mut daemon) = daemon("remote-cli-one-shot").await;
     let client = async {
+        let mut output = Vec::new();
         for command in [
             parse_remote(&["allow", TARGET, "--classes", "phone,app"]).unwrap(),
             parse_remote(&["allow", "Build box", "--off"]).unwrap(),
             parse_vault_hold(&["clear", "Pocket"]).unwrap(),
         ] {
-            execute(&ops, command, &mut Vec::new()).await.unwrap();
+            execute(&ops, command, &mut output).await.unwrap();
         }
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(
+                "Build box (11111111) may now confirm new phones and desktops for this computer."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Build box (11111111) may no longer confirm new phones or desktops for this computer."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Pocket (22222222) may now use vault actions on this computer."),
+            "{text}"
+        );
         let mut output = Vec::new();
         execute(&ops, Command::Devices, &mut output).await.unwrap();
         let output = String::from_utf8(output).unwrap();
@@ -135,27 +176,39 @@ async fn allow_off_clear_and_devices_send_daemon_requests() {
         assert!(!output.contains(PHONE), "{output}");
     };
     let script = async {
-        for (phone, app) in [(true, true), (false, false)] {
-            respond(
-                &mut daemon,
-                "callosum.devices_read",
-                json!({}),
-                paired_inventory(),
-            )
-            .await;
-            respond(
-                &mut daemon,
-                "callosum.remote_pairing_permission_set",
-                json!({"fingerprint":TARGET,"phone":phone,"app":app}),
-                json!({}),
-            )
-            .await;
-        }
         respond(
             &mut daemon,
             "callosum.devices_read",
             json!({}),
             paired_inventory(),
+        )
+        .await;
+        respond(
+            &mut daemon,
+            "callosum.remote_pairing_permission_set",
+            json!({"fingerprint":TARGET,"phone":true,"app":true}),
+            json!({}),
+        )
+        .await;
+        respond(
+            &mut daemon,
+            "callosum.devices_read",
+            json!({}),
+            inventory_with_confirm(true, true),
+        )
+        .await;
+        respond(
+            &mut daemon,
+            "callosum.remote_pairing_permission_set",
+            json!({"fingerprint":TARGET,"phone":false,"app":false}),
+            json!({}),
+        )
+        .await;
+        respond(
+            &mut daemon,
+            "callosum.devices_read",
+            json!({}),
+            inventory_with_vault_held(),
         )
         .await;
         respond(
@@ -174,6 +227,119 @@ async fn allow_off_clear_and_devices_send_daemon_requests() {
         .await;
     };
     tokio::join!(client, script);
+}
+
+#[tokio::test]
+async fn allow_reports_changed_and_nothing_changed_lines() {
+    for (before, command, changed) in [
+        (
+            inventory_with_confirm(false, false),
+            parse_remote(&["allow", "Build box", "--classes", "app"]).unwrap(),
+            "Build box (11111111) may now confirm new desktops for this computer.",
+        ),
+        (
+            inventory_with_confirm(false, true),
+            parse_remote(&["allow", "Build box", "--classes", "app"]).unwrap(),
+            "Nothing changed: Build box (11111111) may already confirm new desktops for this computer.",
+        ),
+    ] {
+        let (ops, mut daemon) = daemon("remote-cli-allow-lines").await;
+        let mut output = Vec::new();
+        let client = execute(&ops, command, &mut output);
+        let script = async {
+            respond(&mut daemon, "callosum.devices_read", json!({}), before).await;
+            if !changed.starts_with("Nothing changed") {
+                respond(
+                    &mut daemon,
+                    "callosum.remote_pairing_permission_set",
+                    json!({"fingerprint":TARGET,"phone":false,"app":true}),
+                    json!({}),
+                )
+                .await;
+            }
+        };
+        let (result, ()) = tokio::join!(client, script);
+        result.unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains(changed), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn allow_off_reports_changed_and_nothing_changed_lines() {
+    for (before, changed, expect_mutation) in [
+        (
+            inventory_with_confirm(true, true),
+            "Build box (11111111) may no longer confirm new phones or desktops for this computer.",
+            true,
+        ),
+        (
+            paired_inventory(),
+            "Nothing changed: Build box (11111111) already may not confirm new phones or desktops for this computer.",
+            false,
+        ),
+    ] {
+        let (ops, mut daemon) = daemon("remote-cli-off-lines").await;
+        let mut output = Vec::new();
+        let command = parse_remote(&["allow", "Build box", "--off"]).unwrap();
+        let client = execute(&ops, command, &mut output);
+        let script = async {
+            respond(&mut daemon, "callosum.devices_read", json!({}), before).await;
+            if expect_mutation {
+                respond(
+                    &mut daemon,
+                    "callosum.remote_pairing_permission_set",
+                    json!({"fingerprint":TARGET,"phone":false,"app":false}),
+                    json!({}),
+                )
+                .await;
+            }
+        };
+        let (result, ()) = tokio::join!(client, script);
+        result.unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains(changed), "{text}");
+        if !expect_mutation {
+            // No mutation follows the inventory read when nothing changed.
+        }
+    }
+}
+
+#[tokio::test]
+async fn clear_reports_changed_and_nothing_changed_lines() {
+    for (before, changed, expect_mutation) in [
+        (
+            inventory_with_vault_held(),
+            "Pocket (22222222) may now use vault actions on this computer.",
+            true,
+        ),
+        (
+            paired_inventory(),
+            "Nothing changed: Pocket (22222222) may already use vault actions on this computer.",
+            false,
+        ),
+    ] {
+        let (ops, mut daemon) = daemon("remote-cli-clear-lines").await;
+        let mut output = Vec::new();
+        let command = parse_vault_hold(&["clear", "Pocket"]).unwrap();
+        let client = execute(&ops, command, &mut output);
+        let script = async {
+            respond(&mut daemon, "callosum.devices_read", json!({}), before).await;
+            if expect_mutation {
+                respond(
+                    &mut daemon,
+                    "callosum.vault_hold_clear",
+                    json!({"fingerprint":PHONE,"clear":true}),
+                    json!({}),
+                )
+                .await;
+            }
+        };
+        let (result, ()) = tokio::join!(client, script);
+        result.unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains(changed), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -561,4 +727,78 @@ async fn a_second_interrupt_exits_with_an_unknown_result() {
     let (result, output) = interrupt_pairing(Settlement::SecondInterrupt).await;
     assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
     assert!(output.contains(CANCEL_UNKNOWN), "{output}");
+}
+
+#[test]
+fn set_profile_reports_changed_and_nothing_changed_lines() {
+    let root = std::env::temp_dir().join(format!("remote-set-profile-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = root.join("store.db");
+    let identity = fed_core::identity::DeviceKeypair::generate().unwrap();
+    let fed = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
+        module_id: "cli-remote-profile-tests".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: store.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    fed.record_public_key(identity.public(), identity.cloud_signing_public_hex())
+        .unwrap();
+    crate::store::device_configuration_cli_write(&store, |state| {
+        state
+            .groups
+            .insert("mobile".into(), crate::store::PermissionGroup::default());
+        Ok(())
+    })
+    .unwrap();
+    let set_args = vec![
+        std::ffi::OsString::from("--class"),
+        std::ffi::OsString::from("phone"),
+        std::ffi::OsString::from("--profile"),
+        std::ffi::OsString::from("mobile"),
+        std::ffi::OsString::from("--store"),
+        std::ffi::OsString::from(store.clone()),
+    ];
+    let mut output = Vec::new();
+    set_profile(&set_args, &mut output).unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("phone permission group is now mobile."),
+        "set"
+    );
+    let mut output = Vec::new();
+    set_profile(&set_args, &mut output).unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("Nothing changed: phone permission group is already mobile."),
+        "set again"
+    );
+    let clear_args = vec![
+        std::ffi::OsString::from("--class"),
+        std::ffi::OsString::from("phone"),
+        std::ffi::OsString::from("--clear"),
+        std::ffi::OsString::from("--store"),
+        std::ffi::OsString::from(store.clone()),
+    ];
+    let mut output = Vec::new();
+    set_profile(&clear_args, &mut output).unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("phone permission group is now not set."),
+        "clear"
+    );
+    let mut output = Vec::new();
+    set_profile(&clear_args, &mut output).unwrap();
+    assert!(
+        String::from_utf8(output)
+            .unwrap()
+            .contains("Nothing changed: phone permission group is already not set."),
+        "clear again"
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

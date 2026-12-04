@@ -216,7 +216,8 @@ async fn pair_computer_refuses_a_paired_computer_before_opening_a_window() {
 async fn share_resolves_inventory_and_calls_the_daemon_for_on_and_off() {
     for enabled in [true, false] {
         let ops = FakeOps::new(vec![]);
-        set_share(&ops, "Office Mac", "claustrum/vault", enabled)
+        let mut output = Vec::new();
+        set_share(&ops, "Office Mac", "claustrum/vault", enabled, &mut output)
             .await
             .unwrap();
         assert_eq!(
@@ -233,14 +234,57 @@ async fn share_resolves_inventory_and_calls_the_daemon_for_on_and_off() {
 }
 
 #[tokio::test]
+async fn share_reports_changed_and_nothing_changed_lines() {
+    for enabled in [true, false] {
+        let state = if enabled { "on" } else { "off" };
+        let ops = FakeOps::new(vec![]);
+        let mut output = Vec::new();
+        set_share(&ops, "Office Mac", "claustrum/vault", enabled, &mut output)
+            .await
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(&format!(
+                "Office Mac (9f72ea0c) sharing claustrum/vault is now {state}."
+            )),
+            "{text}"
+        );
+        assert_eq!(ops.calls.lock().unwrap().len(), 2);
+        let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+            {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac",
+             "shares": [{"module": "claustrum", "share": "vault", "enabled": enabled}]},
+        ]));
+        let mut output = Vec::new();
+        set_share(&ops, "Office Mac", "claustrum/vault", enabled, &mut output)
+            .await
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(&format!(
+                "Nothing changed: Office Mac (9f72ea0c) sharing claustrum/vault is already {state}."
+            )),
+            "{text}"
+        );
+        assert_eq!(
+            *ops.calls.lock().unwrap(),
+            vec![("callosum.devices_read".into(), serde_json::json!({}))]
+        );
+    }
+}
+
+#[tokio::test]
 async fn share_rejects_unknown_device_and_invalid_switch_paths() {
     let ops = FakeOps::new(vec![]);
-    assert!(set_share(&ops, "unknown", "claustrum/vault", true)
-        .await
-        .is_err());
+    assert!(
+        set_share(&ops, "unknown", "claustrum/vault", true, &mut Vec::new())
+            .await
+            .is_err()
+    );
     assert_eq!(ops.calls.lock().unwrap().len(), 1);
     for path in ["vault", "/vault", "claustrum/", "claustrum/vault/other"] {
-        assert!(set_share(&ops, "Office Mac", path, true).await.is_err());
+        assert!(set_share(&ops, "Office Mac", path, true, &mut Vec::new())
+            .await
+            .is_err());
     }
     assert_eq!(ops.calls.lock().unwrap().len(), 1);
     assert!(run_share(&["Office Mac".into(), "claustrum/vault".into(), "yes".into()]).is_err());
@@ -253,9 +297,15 @@ async fn share_ambiguous_name_lists_fingerprints_without_writing() {
             {"fingerprint": "02d449a31fbb267c8f352e9968a79e3e", "name": "Office Mac", "state": "paired"},
             {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac", "state": "paired"},
         ]));
-        let error = set_share(&ops, "Office Mac", "claustrum/vault", enabled)
-            .await
-            .unwrap_err();
+        let error = set_share(
+            &ops,
+            "Office Mac",
+            "claustrum/vault",
+            enabled,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             error
                 .message
@@ -291,9 +341,15 @@ async fn share_fingerprint_selects_one_of_same_named_peers_and_wins_over_names()
                 {"fingerprint": "02d449a31fbb267c8f352e9968a79e3e", "name": other_name, "state": "paired"},
                 {"fingerprint": fingerprint, "name": "Office Mac", "state": "paired"},
             ]));
-            set_share(&ops, fingerprint, "claustrum/vault", enabled)
-                .await
-                .unwrap();
+            set_share(
+                &ops,
+                fingerprint,
+                "claustrum/vault",
+                enabled,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
                 *ops.calls.lock().unwrap(),
                 vec![

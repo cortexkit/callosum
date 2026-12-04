@@ -119,7 +119,7 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         }
         "audit" => cmd_audit(args),
         "fingerprint" => cmd_fingerprint(args),
-        "add-peer" => cmd_add_peer(args),
+        "add-peer" => cmd_add_peer(args, &mut std::io::stdout().lock()),
         "peer" => cmd_peer(args),
         "expose" => cmd_expose(args),
         "enroll" => cmd_enroll(args),
@@ -156,7 +156,7 @@ fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
+fn cmd_add_peer(args: &[OsString], output: &mut impl Write) -> Result<(), CliError> {
     let mut name = None;
     let mut pubkey = None;
     let mut address = None;
@@ -188,18 +188,45 @@ fn cmd_add_peer(args: &[OsString]) -> Result<(), CliError> {
 
     let path = require_device_store(store)?;
     let own = load_own_public_key(Some(path.clone()))?;
+    let before = crate::store::device_configuration_cli_read(&path).map_err(device_store_error)?;
+    if let Some(existing) = before
+        .devices
+        .iter()
+        .find(|device| device.public_key == public_key)
+    {
+        if existing.name == name && existing.address == address {
+            let short = public_key.fingerprint();
+            let short = short.get(..8).unwrap_or(&short);
+            writeln!(
+                output,
+                "Nothing changed: {} ({short}) is already recorded as an unpaired device.",
+                fed_core::pairing::display_safe(&name)
+            )
+            .map_err(device_store_error)?;
+            return Ok(());
+        }
+    }
     crate::store::add_unpaired_device(
         &path,
         own,
         crate::store::PairedDevice {
             public_key,
             bind_session: format!("fed-peer-{name}"),
-            name,
+            name: name.clone(),
             address,
             permission_group: None,
         },
     )
-    .map_err(device_store_error)
+    .map_err(device_store_error)?;
+    let short = public_key.fingerprint();
+    let short = short.get(..8).unwrap_or(&short);
+    writeln!(
+        output,
+        "{} ({short}) recorded as an unpaired device.",
+        fed_core::pairing::display_safe(&name)
+    )
+    .map_err(device_store_error)?;
+    Ok(())
 }
 
 fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
@@ -294,6 +321,68 @@ fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+async fn peer_set_profile_with_ops(
+    ops: &computer_pair::DaemonOps,
+    peer: &str,
+    group: &str,
+    store_path: Option<&Path>,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    if let Some(store_path) = store_path {
+        if let Ok(configuration) = crate::store::device_configuration_cli_read(store_path) {
+            if let Some(device) = configuration
+                .devices
+                .iter()
+                .find(|device| device.name == peer)
+            {
+                if device.permission_group.as_deref() == Some(group) {
+                    let short = device.public_key.fingerprint();
+                    let short = short.get(..8).unwrap_or(&short);
+                    writeln!(
+                        output,
+                        "Nothing changed: {} ({short}) profile is already {group}.",
+                        fed_core::pairing::display_safe(&device.name)
+                    )
+                    .map_err(device_store_error)?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    confirm_trust_op(
+        ops,
+        crate::trust_management::SET_PROFILE,
+        serde_json::json!({"peer": peer, "group": group}),
+    )
+    .await?;
+    if let Some(store_path) = store_path {
+        if let Ok(configuration) = crate::store::device_configuration_cli_read(store_path) {
+            if let Some(device) = configuration
+                .devices
+                .iter()
+                .find(|device| device.name == peer)
+            {
+                let short = device.public_key.fingerprint();
+                let short = short.get(..8).unwrap_or(&short);
+                writeln!(
+                    output,
+                    "{} ({short}) profile is now {group}.",
+                    fed_core::pairing::display_safe(&device.name)
+                )
+                .map_err(device_store_error)?;
+                return Ok(());
+            }
+        }
+    }
+    writeln!(
+        output,
+        "{} profile is now {group}.",
+        fed_core::pairing::display_safe(peer)
+    )
+    .map_err(device_store_error)?;
+    Ok(())
+}
+
 fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     reject_edit_store(args)?;
     let action = required_argument(args.first(), "action")?;
@@ -309,11 +398,37 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
             other => return Err(unexpected_argument(other)),
         }
     }
-    trust_ops(
-        crate::trust_management::SET_PROFILE,
-        serde_json::json!({"peer": require_flag(peer, "--peer")?, "group": require_flag(group, "--profile")?}),
-    )?;
-    Ok(())
+    let peer = require_flag(peer, "--peer")?;
+    let group = require_flag(group, "--profile")?;
+    let store_path = daemon_store_path(None);
+    if let Some(path) = store_path.as_deref() {
+        if let Ok(configuration) = crate::store::device_configuration_cli_read(path) {
+            if let Some(device) = configuration
+                .devices
+                .iter()
+                .find(|device| device.name == peer)
+            {
+                if device.permission_group.as_deref() == Some(group.as_str()) {
+                    let short = device.public_key.fingerprint();
+                    let short = short.get(..8).unwrap_or(&short);
+                    println!(
+                        "Nothing changed: {} ({short}) profile is already {group}.",
+                        fed_core::pairing::display_safe(&device.name)
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(device_store_error)?;
+    runtime.block_on(async {
+        let ops = connect_daemon().await?;
+        let mut output = std::io::stdout().lock();
+        peer_set_profile_with_ops(&ops, &peer, &group, store_path.as_deref(), &mut output).await
+    })
 }
 
 fn require_device_store(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
@@ -1691,14 +1806,17 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let missing_store = root.join("not-yet-created.db");
         let peer = DeviceKeypair::generate().unwrap().public();
-        let error = cmd_add_peer(&[
-            "--name".into(),
-            "peer".into(),
-            "--pubkey".into(),
-            peer.to_hex().into(),
-            "--store".into(),
-            missing_store.clone().into_os_string(),
-        ])
+        let error = cmd_add_peer(
+            &[
+                "--name".into(),
+                "peer".into(),
+                "--pubkey".into(),
+                peer.to_hex().into(),
+                "--store".into(),
+                missing_store.clone().into_os_string(),
+            ],
+            &mut Vec::new(),
+        )
         .unwrap_err();
         assert!(error.to_string().contains("start the daemon once"));
         assert!(!missing_store.exists());
@@ -1713,14 +1831,17 @@ mod tests {
         let store = root.join("store.db");
         let identity = DeviceKeypair::generate().unwrap();
         record_test_public_identity(&store, &identity);
-        let error = cmd_add_peer(&[
-            "--name".into(),
-            "self".into(),
-            "--pubkey".into(),
-            identity.public().to_hex().into(),
-            "--store".into(),
-            store.clone().into_os_string(),
-        ])
+        let error = cmd_add_peer(
+            &[
+                "--name".into(),
+                "self".into(),
+                "--pubkey".into(),
+                identity.public().to_hex().into(),
+                "--store".into(),
+                store.clone().into_os_string(),
+            ],
+            &mut Vec::new(),
+        )
         .unwrap_err();
         assert!(
             error
@@ -1741,14 +1862,17 @@ mod tests {
             std::env::temp_dir().join(format!("cli-bootstrap-invalid-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         let store = root.join("missing.db");
-        let error = cmd_add_peer(&[
-            "--name".into(),
-            "peer".into(),
-            "--pubkey".into(),
-            "not-a-public-key".into(),
-            "--store".into(),
-            store.clone().into_os_string(),
-        ])
+        let error = cmd_add_peer(
+            &[
+                "--name".into(),
+                "peer".into(),
+                "--pubkey".into(),
+                "not-a-public-key".into(),
+                "--store".into(),
+                store.clone().into_os_string(),
+            ],
+            &mut Vec::new(),
+        )
         .unwrap_err();
         assert!(
             error
@@ -1772,16 +1896,19 @@ mod tests {
         record_test_public_identity(&store, &identity);
         let absent_key = root.join("not-a-private-key-file.json");
         let peer = DeviceKeypair::generate().unwrap().public();
-        cmd_add_peer(&[
-            "--name".into(),
-            "peer".into(),
-            "--pubkey".into(),
-            peer.to_hex().into(),
-            "--address".into(),
-            "127.0.0.1:7841".into(),
-            "--store".into(),
-            store.clone().into_os_string(),
-        ])
+        cmd_add_peer(
+            &[
+                "--name".into(),
+                "peer".into(),
+                "--pubkey".into(),
+                peer.to_hex().into(),
+                "--address".into(),
+                "127.0.0.1:7841".into(),
+                "--store".into(),
+                store.clone().into_os_string(),
+            ],
+            &mut Vec::new(),
+        )
         .unwrap();
         assert!(
             !absent_key.exists(),
@@ -1802,6 +1929,140 @@ mod tests {
         assert!(error
             .to_string()
             .contains("fingerprint [--store <store-path>]"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn add_peer_reports_changed_and_nothing_changed_lines() {
+        let root = std::env::temp_dir().join(format!("cli-add-peer-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let store = root.join("store.db");
+        let identity = DeviceKeypair::generate().unwrap();
+        record_test_public_identity(&store, &identity);
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let args = vec![
+            "--name".into(),
+            "Office Mac".into(),
+            "--pubkey".into(),
+            peer.to_hex().into(),
+            "--store".into(),
+            store.clone().into_os_string(),
+        ];
+        let short = peer.fingerprint();
+        let short = short.get(..8).unwrap_or(&short);
+        let mut output = Vec::new();
+        cmd_add_peer(&args, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(&format!(
+                "Office Mac ({short}) recorded as an unpaired device."
+            )),
+            "{text}"
+        );
+        let mut output = Vec::new();
+        cmd_add_peer(&args, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(&format!(
+                "Nothing changed: Office Mac ({short}) is already recorded as an unpaired device."
+            )),
+            "{text}"
+        );
+        let persisted = crate::store::device_configuration_cli_read(&store).unwrap();
+        assert_eq!(persisted.devices.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_set_profile_reports_changed_and_nothing_changed_lines() {
+        use crate::subc::scripted_daemon;
+        async fn fixture_store(
+            group: Option<&str>,
+        ) -> (std::path::PathBuf, PublicKey, std::path::PathBuf) {
+            let root =
+                std::env::temp_dir().join(format!("cli-peer-profile-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            let store = root.join("store.db");
+            let identity = DeviceKeypair::generate().unwrap();
+            record_test_public_identity(&store, &identity);
+            let peer = DeviceKeypair::generate().unwrap().public();
+            crate::store::device_configuration_cli_write(&store, |state| {
+                state
+                    .groups
+                    .insert("basic".into(), crate::store::PermissionGroup::default());
+                state
+                    .groups
+                    .insert("expanded".into(), crate::store::PermissionGroup::default());
+                state.devices.push(crate::store::PairedDevice {
+                    public_key: peer,
+                    name: "Office Mac".into(),
+                    address: None,
+                    bind_session: "fed-peer-Office Mac".into(),
+                    permission_group: group.map(str::to_owned),
+                });
+                Ok(())
+            })
+            .unwrap();
+            (root, peer, store)
+        }
+        // Nothing changed needs no daemon call.
+        let (root, peer, store) = fixture_store(Some("expanded")).await;
+        // Build ops without expecting any daemon request: the helper returns
+        // before contacting the daemon when the profile already matches.
+        let (dispatch, _daemon) = scripted_daemon::start("peer-profile-unchanged-ops").await;
+        let ops = computer_pair::DaemonOps {
+            consumer: dispatch.bus_consumer().unwrap(),
+        };
+        let mut output = Vec::new();
+        peer_set_profile_with_ops(&ops, "Office Mac", "expanded", Some(&store), &mut output)
+            .await
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let short = peer.fingerprint();
+        let short = short.get(..8).unwrap_or(&short);
+        assert!(
+            text.contains(&format!(
+                "Nothing changed: Office Mac ({short}) profile is already expanded."
+            )),
+            "{text}"
+        );
+        fs::remove_dir_all(root).unwrap();
+        // Changed calls the daemon once, then reports the new profile.
+        let (root, peer, store) = fixture_store(Some("basic")).await;
+        let (dispatch, mut daemon) = scripted_daemon::start("peer-profile-changed").await;
+        let ops = computer_pair::DaemonOps {
+            consumer: dispatch.bus_consumer().unwrap(),
+        };
+        let mut output = Vec::new();
+        let client =
+            peer_set_profile_with_ops(&ops, "Office Mac", "expanded", Some(&store), &mut output);
+        let script = async {
+            use subc_protocol::FrameType;
+            let frame = daemon.next_of(FrameType::Request).await;
+            let body: Value = serde_json::from_slice(&frame.body).expect("daemon request");
+            assert_eq!(body["method"], "callosum.peer_set_profile");
+            assert_eq!(
+                body["params"],
+                serde_json::json!({"peer": "Office Mac", "group": "expanded"})
+            );
+            let header = frame.header;
+            daemon.send(scripted_daemon::reply(
+                FrameType::Response,
+                header.channel,
+                header.epoch,
+                header.corr,
+                serde_json::to_vec(&serde_json::json!({})).unwrap(),
+            ));
+        };
+        let (result, ()) = tokio::join!(client, script);
+        result.unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let short = peer.fingerprint();
+        let short = short.get(..8).unwrap_or(&short);
+        assert!(
+            text.contains(&format!("Office Mac ({short}) profile is now expanded.")),
+            "{text}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

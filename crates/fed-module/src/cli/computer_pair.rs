@@ -440,6 +440,7 @@ pub(crate) async fn set_share(
     wanted: &str,
     share: &str,
     enabled: bool,
+    output: &mut impl Write,
 ) -> Result<(), CliError> {
     let (module, share) = share
         .split_once('/')
@@ -451,9 +452,37 @@ pub(crate) async fn set_share(
         .map_err(ops_error)?;
     let devices = inventory["devices"].as_array().cloned().unwrap_or_default();
     let device = resolve_paired_device(&devices, wanted)?;
+    let fingerprint = device["fingerprint"]
+        .as_str()
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no valid fingerprint"))?;
+    let short = fingerprint.get(..8).unwrap_or(fingerprint);
+    let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(fingerprint));
+    let state = if enabled { "on" } else { "off" };
+    let before = device
+        .get("shares")
+        .and_then(Value::as_array)
+        .and_then(|shares| {
+            shares.iter().find(|entry| {
+                entry["module"].as_str() == Some(module) && entry["share"].as_str() == Some(share)
+            })
+        })
+        .and_then(|entry| entry.get("enabled").and_then(Value::as_bool));
+    if before == Some(enabled) {
+        writeln!(
+            output,
+            "Nothing changed: {name} ({short}) sharing {module}/{share} is already {state}."
+        )
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))?;
+        return Ok(());
+    }
     ops.call("callosum.sharing_set", serde_json::json!({
         "fingerprint": device["fingerprint"], "module": module, "share": share, "enabled": enabled
     })).await.map_err(ops_error)?;
+    writeln!(
+        output,
+        "{name} ({short}) sharing {module}/{share} is now {state}."
+    )
+    .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))?;
     Ok(())
 }
 
@@ -703,6 +732,7 @@ pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {
             &wanted,
             &share,
             enabled,
+            &mut io::stdout().lock(),
         )
         .await
     })
