@@ -2149,10 +2149,6 @@ mod login_token_file;
 mod hygiene_tests;
 
 #[cfg(test)]
-#[path = "cli_pairing_key_tests.rs"]
-mod pairing_key_tests;
-
-#[cfg(test)]
 mod audit_tests {
     use super::*;
 

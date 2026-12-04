@@ -126,7 +126,7 @@ fn qr_attestation_production_grant_then_plain_cli_repair_clears_all_proof() {
         .roster_version;
     roster_cli_set_class(&f.path, f.phone, version, None, "phone").unwrap();
     assert_eq!(f.store.roster_attestation(f.phone).unwrap().unwrap(), proof);
-    // Both pair --confirm-code and verify-code --confirm consume this ceremony.
+    // Re-pairing without release proof must clear the previous proof.
     rdv_cli_begin_pairing_ceremony(&f.path, f.phone, now_ms() + 60_000).unwrap();
     assert!(matches!(
         rdv_cli_confirm_pairing_ceremony(&f.path, f.phone).unwrap(),

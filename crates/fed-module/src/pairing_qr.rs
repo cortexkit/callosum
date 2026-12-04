@@ -862,6 +862,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn malformed_stored_peer_key_cannot_open_a_qr_window() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let missing = f.dir.join("missing.db");
+        assert!(open_managed(&missing, "phone", "mobile", None, "192.168.1.20:43123").is_err());
+        assert!(!missing.exists(), "QR open must not create its own store");
+
+        let conn = rusqlite::Connection::open(&f.path).unwrap();
+        let insert = |hex: String| {
+            conn.execute(
+                "INSERT INTO paired_devices (name, public_key_hex, bind_session)
+                 VALUES ('corrupt peer', ?1, 'fed-peer-corrupt')",
+                [hex],
+            )
+        };
+        assert!(
+            insert("ab".repeat(30)).is_err(),
+            "the schema rejects short keys"
+        );
+        assert_eq!(insert("zz".repeat(32)).unwrap(), 1);
+        let outcome = service
+            .open(
+                Some(&Principal::Direct),
+                &json!({"params":{"class":"phone","expose_profile":"mobile"}}),
+            )
+            .await;
+        assert!(
+            matches!(outcome, HandlerOutcome::Error { ref code, ref message }
+            if code == "fed_target_unavailable" && message.contains("device configuration")),
+            "{outcome:?}"
+        );
+        let windows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM qr_pairing_windows", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            windows, 0,
+            "invalid stored keys must not permit a new window"
+        );
+    }
+
+    #[tokio::test]
+    async fn qr_claim_stores_the_peer_under_its_own_lowercase_hex() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let opened = reply(
+            service
+                .open(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"class":"phone","expose_profile":"mobile"}}),
+                )
+                .await,
+        );
+        let id = opened["window_id"].as_i64().unwrap();
+        let canonical = f.phone.to_hex();
+        let uppercase = canonical.to_ascii_uppercase();
+        assert_ne!(uppercase, canonical);
+        let peer = PublicKey::from_hex(&uppercase).unwrap();
+        assert!(f
+            .store
+            .qr_claim(id, peer, "192.0.2.1:80", now_ms())
+            .unwrap());
+
+        let conn = rusqlite::Connection::open(&f.path).unwrap();
+        let stored: String = conn
+            .query_row(
+                "SELECT peer_pubkey_hex FROM qr_pairing_windows WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, canonical);
+    }
+
+    #[tokio::test]
     async fn open_unknown_expose_profile_is_bad_request() {
         let f = Fixture::new();
         let service = setup(&f);

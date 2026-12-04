@@ -2513,11 +2513,12 @@ fn failed_reenrollment_preserves_active_push_seal_key() {
 
 #[cfg(unix)]
 #[test]
-fn cli_device_edit_preserves_private_store_mode() {
+fn cli_add_peer_preserves_private_store_mode() {
     use std::os::unix::fs::PermissionsExt;
     let temp = TempDir::new("private-profile");
     let key = temp.path.join("device.key");
     let (_, _) = keygen(&key);
+    let peer = DeviceKeypair::generate().unwrap().public();
     let store = temp.path.join("store.db");
     seed_cli_identity(&store, &key);
     std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -2525,14 +2526,11 @@ fn cli_device_edit_preserves_private_store_mode() {
         .args(["-c", "umask 022; exec \"$@\"", "sh"])
         .arg(fed_cli())
         .args([
-            "expose",
-            "add",
-            "--profile",
-            "private",
-            "--module",
-            "module",
-            "--tool",
-            "read",
+            "add-peer",
+            "--name",
+            "new-peer",
+            "--pubkey",
+            &peer.to_hex(),
             "--store",
             store.to_str().unwrap(),
         ])
@@ -2543,6 +2541,11 @@ fn cli_device_edit_preserves_private_store_mode() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let devices = fed_module::store::device_configuration_cli_read(&store)
+        .unwrap()
+        .devices;
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].public_key, peer);
     assert_eq!(
         std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
         0o600,
