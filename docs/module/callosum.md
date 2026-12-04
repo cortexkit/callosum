@@ -91,22 +91,9 @@ ck callosum pair --qr --class phone --expose-profile <group>
 4. On the phone, answer **Yes, it accepted them**.
 
 `--expose-profile` names the permission group the phone gets. Use `--class app`
-for the desktop app. QR pairing needs an enrolled computer that the phone can
-reach on your local network. If it can't, use the typed-code flow below.
-
-### Pair a phone from your account's list
-
-1. On the phone, open **Add a computer** and pick the computer from the
-   **On your account** list.
-2. On that computer, run `ck callosum pair`. It lists your account's unpaired
-   devices by number. Pick the phone.
-3. Choose its type (`phone`) and its permission group. The platform the list
-   shows never chooses the type.
-4. Compare the six groups of five digits on both screens. Type the code shown
-   on the phone into the computer.
-
-If the codes don't match, the command prints `That code doesn't match. Nothing
-was paired.` and nothing is added.
+for the desktop app or `--class sim` for a simulator. QR pairing needs an
+enrolled computer that the device can reach on your local network. If the
+device has no camera, copy and paste the printed `ckpair:` text instead.
 
 ### Pair two computers
 
@@ -201,6 +188,7 @@ To change a permission group, edit it with
 `ck callosum expose add|remove --profile <group> --module <module> --tool <tool>`
 (or `--operation <operation>`), and assign a group to a device with
 `ck callosum peer set-profile --peer <name> --profile <group>`.
+The daemon asks you before either command adds access for a paired device.
 
 ### Choose the message hub
 
@@ -279,7 +267,8 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 - **Approval prompts.** The CortexKit daemon shows the prompt. On macOS, it's
   Touch ID or your account password. On Windows, it's Windows Hello, or your
   account credentials when Windows Hello isn't set up. On Linux, it's the
-  system authentication prompt (polkit).
+  system authentication prompt (polkit), or typed confirmation in the CLI if
+  the daemon says no system prompt is supported.
 - **Sign-in files.** On Linux and macOS, `enroll`, `login` and `devices remove`
   refuse a sign-in or token file that other users can read. Windows has no
   such check, so keep those files private yourself.
@@ -327,6 +316,9 @@ before they take effect:
 
 - pairing a phone or desktop app with a QR code, pairing two computers with
   `pair --computer`, and confirming a remote pairing;
+- recording a verified phone release build with `pair --qr --attest`;
+- setting a missing device class with `roster set-class`;
+- adding access for a verified device with `expose add` or `peer set-profile`;
 - turning a sharing switch on;
 - approving a new device joining your account;
 - letting another computer add phones or desktop apps to this one
@@ -341,8 +333,14 @@ in the desktop app and then approved with the same prompt, or on a paired phone,
 which signs your answer after a biometric or passcode check. Connected Devices
 checks that signature before it accepts the answer.
 
-Turning a switch off, unpairing, and cancelling a join request don't need a
-prompt.
+Removing access, preparing a group for an unpaired device, turning a switch
+off, unpairing, and cancelling a join request don't need a prompt.
+On Linux, if the daemon reports there is no system prompt, the CLI asks for
+typed confirmation instead.
+
+These prompts protect the supported commands. They do not prevent a process
+with the same file access as you from editing the store outside Connected
+Devices.
 
 ### Known limits
 
@@ -483,32 +481,24 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum withdraw`: withdraws this computer's pending enrollment.
 - `ck callosum login (--token <token> | --token-file <token path>) --account-key-id <id> --account-key-pubkey <hex>`:
   repairs or imports a device token that your account already issued.
-- `ck callosum pair`: pairs a device from your account's list, comparing a
-  typed code.
-- `ck callosum pair --device <fingerprint> --class <phone|sim|app|computer> --expose-profile <group>`,
-  then `ck callosum pair --device <fingerprint> --confirm-code <code>`: the
-  same pairing in two steps, for scripts.
 - `ck callosum pair --qr --class <phone|sim|app> --expose-profile <group>`:
-  pairs a phone, simulator or desktop app with a QR code.
+  pairs a phone, simulator or desktop app by scanning or pasting the QR text,
+  entering four words, and approving the pairing through the daemon.
 - `ck callosum pair --qr --attest <fingerprint>`: records that an already
-  paired phone runs a verified release build.
+  paired phone runs a verified release build, with your approval.
 - `ck callosum pair --computer <name or fingerprint>`: pairs two computers in
   your account.
-- `ck callosum pair --peer <name> (--window <seconds> [--peer-machine-id <id>] | --confirm-code <code>) [--class <type>]`:
-  pairs a device you added by hand with `add-peer`.
-- `ck callosum verify-code --peer <name> [--confirm [--class <type>]]`:
-  prints the code to compare for a device added by hand, and with `--confirm`
-  confirms it.
 - `ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>]`:
-  adds a device by its public key to the local store. Start Connected Devices
-  first, then compare and confirm the key with `pair --peer`.
+  records an unverified device by public key. This does not grant trust or access.
 - `ck callosum peer set-profile --peer <name> --profile <group>`:
-  gives a paired device a permission group.
+  assigns a permission group. If this adds access for a verified device, the
+  daemon asks for your approval.
 - `ck callosum expose show`: lists each device and the tools and
   operations it may call.
 - `ck callosum expose add|remove --profile <group> --module <module> (--tool <tool> | --operation <operation>)`:
   adds an entry to a permission group, or removes one. `add` creates a group
-  if it doesn't exist. Removing the last entry leaves the group empty.
+  if it doesn't exist. The daemon asks before adding access for verified
+  devices. Removing the last entry leaves the group empty.
 - `ck callosum remote-pair allow <computer> (--classes phone,app | --off)`:
   lets a paired computer add phones or desktop apps to this one, or stops it.
 - `ck callosum remote-pair devices`: lists the phones and desktop apps you can
@@ -544,11 +534,11 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum roster retire --pubkey <hex> --expect-version <n>`:
   removes trust from an old key that's no longer a configured device.
 - `ck callosum roster set-class <device> phone|sim|app|computer`:
-  gives a type to a device paired by an older release that has none.
+  gives a type to a device that has none, with your approval.
 - `ck callosum trust export <backup path>`: saves the trusted-device records from the
   store named by `FED_STORE_PATH`, for example from a backup copy.
 - `ck callosum trust import <backup path> --into <store folder>`: restores
-  trusted-device records into a new store. Stop Connected Devices first
+  trust as recorded in the backup into a new store. Stop Connected Devices first
   (`ck module stop callosum`).
 - `ck callosum audit`: prints the latest 100 records of
   device calls.

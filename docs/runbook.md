@@ -99,7 +99,7 @@ managed store. Credential Vault must support module secrets. An older vault
 leaves every legacy file unchanged and Connected Devices serves only its failing
 health report. Update Credential Vault and restart Connected Devices to import.
 
-## 3. Paired devices and manual verification
+## 3. Paired devices and permission groups
 
 `ck callosum` validates device and permission-group edits before committing them
 to the managed store.
@@ -116,63 +116,24 @@ is created. If the store already records an Ed25519 public companion, a
 differing or missing private companion stops startup instead of generating a
 replacement.
 
-`add-peer` refuses the daemon's own public key. After startup, `fingerprint`,
-edits to device state (`add-peer`,
-`expose`, `peer set-profile`), `verify-code`, pairing and roster lookups use
-public store state, never the private identity item. For a non-default store,
-pass `--store` where the command supports it, or set `FED_STORE_PATH` to the
-daemon's managed `store.db`. The CLI does not create or migrate the store.
+`add-peer` records an unverified key without giving it any access. It refuses
+this computer's own key and keys that are already verified. For store reads
+and commands such as `add-peer` and `roster retire`, pass `--store` where
+supported, or set `FED_STORE_PATH` to the daemon's managed `store.db`. The CLI
+does not create or migrate the store.
+
+QR pairing and attestation, `roster set-class`, `peer set-profile`, and
+`expose add` and `expose remove` use the running local daemon's store. They no
+longer accept `--store`: remove it from old scripts and use the daemon that
+owns the store you mean to edit. Where an edit needs approval, follow the
+daemon's operator prompt: Touch ID or password on macOS, Windows Hello on
+Windows, and polkit or a typed confirmation in the terminal on Linux.
 
 Sharing (`share-v1`) currently refuses peers with `OrgGrant` roster provenance
 or a required organization transport gate. The share hello is refused with
 `bye fed_share_unavailable`, and a call is refused at authorization with
 `fed_not_exposed`. Organization transport admission for share sessions is not
 implemented yet.
-
-### Pair an account device (recommended)
-
-On the phone, open **Add a computer** and select the computer running the
-pairing command. On that computer, run:
-
-```sh
-ck callosum pair
-```
-
-The computer lists this account's unpaired registry devices by number, device
-name, platform and short fingerprint. Revoked and tombstoned devices, existing
-peers and this computer are hidden. Choose the phone's number. Then choose its
-type explicitly (`phone`, `sim`, `app` or `computer`) and one of the stored
-permission groups. The platform is only a display hint and
-never chooses the type. Compare the six groups of five digits on both screens,
-and type the code shown on the phone into the computer. Whitespace, hyphens and
-letter case are ignored; no other characters are substituted. A registry row
-only suggests a key: the interactive flow adds or trusts no peer before the
-code matches. On a mismatch it prints `That code doesn't match. Nothing was
-paired.` and leaves no peer, roster grant or pairing window behind.
-
-For scripts, compare the pairing codes in two steps, without a terminal:
-
-```sh
-ck callosum pair --device <fingerprint> --class phone --expose-profile <name>
-# Compare the printed code with the other device, then type its code:
-ck callosum pair --device <fingerprint> --confirm-code <code>
-```
-
-Use the full fingerprint, which `ck callosum fingerprint` prints on the other
-device. The first step opens a ten-minute window. Only a matching typed code
-adds a paired device and commits its trust. A mismatch closes the window.
-The registry name becomes the peer name, with `-2`, `-3` and so on appended
-when needed.
-
-The store is `--store` or
-`FED_STORE_PATH`, else the daemon's data-home path `cortexkit/callosum/store.db`.
-On Windows, the default is `%LOCALAPPDATA%\cortexkit\callosum\store.db`.
-Start the daemon once to migrate the store and sync the account registry,
-including device names. The CLI never migrates a store. Registry rows carry no
-machine ids, so these forms use the v1 pairing code, also for phones. Selecting
-`computer` declares the type but does not bind the computer's machine id. Use
-`pair --computer` (below) or the explicit v2 ceremony when that binding is
-needed.
 
 ### Pair two computers
 
@@ -197,18 +158,18 @@ ck callosum pair --qr --class <phone|sim|app> --expose-profile <group>
 ```
 
 The command needs a terminal. It prints a QR code that expires after five
-minutes; scan it on the phone. When the phone connects, the command shows the
-device and asks you to type the four words shown on the phone. A blank answer
-declines. `--expose-profile` names an existing permission group. QR pairing
-needs an enrolled account and a LAN IPv4 listener
-that the phone can reach; otherwise use the typed-code flows above.
+minutes. Scan it on the device, or copy the `ckpair:` text and use **Paste** on
+the device (including on a simulator without a camera). When the device
+connects, type the four words it shows and approve the pairing with the daemon.
+A blank answer declines. `--expose-profile` names an existing permission group.
+QR pairing needs an enrolled account and a LAN IPv4 listener that the device
+can reach.
 
 `ck callosum pair --qr --attest <fingerprint>` takes the full fingerprint of an
 already paired, verified phone and cannot be combined with `--class` or
 `--expose-profile`. It records that the phone runs a verified release build:
-after the scan it asks `Record a verified release build for ...?`, then asks for
-the same four words. Nothing else about the phone changes. Both QR forms accept
-`--store`, with the same defaults as the other pairing commands.
+after the scan or paste, enter the four words and approve `Record a verified
+release build for ...?` through the daemon. Nothing else about the phone changes.
 
 ### Pair a phone or app with another computer
 
@@ -245,117 +206,10 @@ Each name must identify one device. If a name is ambiguous, use the full
 display hint. These commands talk to the local daemon and do not edit the
 store.
 
-### Pair a manually configured peer (`--peer` form)
+### Edit permission groups
 
-1. Start the daemon on both computers. In desktop Settings, give the serving
-   computer a listen address, for example `0.0.0.0:7841`. Then add the other
-   computer by its public key:
-
-```sh
-ck callosum add-peer \
-  --name laptop \
-  --pubkey <laptop public_key_hex>
-```
-
-2. Add the serving computer on the dialing computer. Supply its address to
-   dial it directly.
-
-```sh
-ck callosum add-peer \
-  --name box \
-  --pubkey <box public_key_hex> \
-  --address <box public IPv4>:7841
-```
-
-`add-peer` refuses a peer whose public key matches this computer's identity.
-
-3. Compare the verification code out of band on both computers. The two
-   commands must print the same code of six groups of five digits.
-
-```sh
-ck callosum verify-code --peer laptop
-ck callosum verify-code --peer box
-```
-
-If either store pins the wrong public key, the codes differ. Do not confirm
-or expose anything until the mismatch is resolved.
-
-4. After the people at both computers have compared matching codes, open a
-   pairing ceremony on each computer before confirming. Every confirmation is
-   bound to the enrollment ID and roster version that its ceremony captured. If
-   the peer re-enrolls in the meantime, the confirmation becomes stale instead
-   of granting trust to the replacement enrollment. These commands use the
-   daemon's usual store unless you select another one with `--store` or
-   `FED_STORE_PATH`.
-
-   **The daemon must have run once on each computer first.** Only the daemon
-   creates and migrates the store. `pair`, `verify-code --confirm` and
-   `roster retire` refuse a store path that does not exist. They also refuse a
-   file the daemon never migrated (one with no `fed` record in its
-   `cortexkit_schema_version` table), with "start the daemon once so it creates
-   and migrates the store, then re-run the command". They never create the file
-   or any table. A store that the CLI created first could not be opened by the
-   daemon afterwards, because its migrations would fail with "table ... already
-   exists".
-
-   These v1 examples declare simulated peers, whatever their profile names.
-   Use `--class phone` only for an actual phone. Real computers must use the
-   v2 ceremony below. Pairing never infers a class from a name, key or
-   platform.
-
-```sh
-ck callosum pair --peer laptop --class sim --window 600
-ck callosum pair --peer box --class sim --window 600
-ck callosum verify-code --peer laptop --class sim --confirm
-ck callosum verify-code --peer box --class sim --confirm
-```
-
-Alternatively, run each `ck callosum pair` command again with the displayed
-code in `--confirm-code`. It consumes the same pinned ceremony.
-
-**Binding the peer's machine id (pairing two computers).** Each computer's id is
-in its daemon's `<data home>/cortexkit/machine-id` file, where the data home is
-`$XDG_DATA_HOME`, else `~/.local/share`. To bind the peer's id to its roster
-row, give it when the window opens, on both computers:
-
-```sh
-ck callosum pair --peer laptop --window 600 \
-  --peer-machine-id <laptop's machine id> --class computer
-ck callosum pair --peer box --window 600 \
-  --peer-machine-id <box's machine id> --class computer
-```
-
-When both computers have an id, the printed code is v2. It covers both keys and
-both ids, so matching codes mean the people compared both. Confirm with
-`--confirm-code` or `verify-code --confirm`. Confirmation uses the id pinned
-when the window opened, so you need not repeat it; a different id at
-confirmation is refused. Notes:
-
-- v2 forces `device_class=computer`. You may omit `--class`, but any explicit
-  class other than `computer` is refused. v1 requires `--class phone`,
-  `--class sim` or `--class app` on both the window-open and the confirmation
-  command; a missing class and `--class computer` are refused with a message
-  that names the problem. `verify-code --confirm` follows the same rules.
-- The class `computer` was once spelled `mac`. `--class mac` is refused
-  everywhere with a message that names `computer`, and the store migration
-  rewrites rows stored as `mac` to `computer`.
-- Without `--peer-machine-id` (a phone never has one) the code is v1 and
-  nothing is bound. A re-pair without it clears a previous binding and
-  rewrites the class from the new declaration.
-- `--peer-machine-id` is refused on a computer that has no machine-id file.
-  Start its daemon once so it writes its id.
-- The ceremony refuses an id that another roster row already holds, and names
-  both fingerprints. If a re-keyed computer's old row was never retired, retire
-  the old row (see "Retire the old key after re-keying"). If two live computers
-  share one id, one is a clone and needs a new machine id.
-- On a store that the current daemon has not migrated yet, the ceremony refuses
-  and says so. Start the daemon once, then pair.
-- Plain `verify-code` without `--confirm` always prints the v1 code. When ids
-  are bound, use the code that `pair` printed.
-
-5. Grant exposure only after both peers are verified. Add an entry to a
-   named permission group in the store, then assign it to the peer. The first
-   entry creates the group if it does not exist:
+Add an entry to a named permission group in the store, then assign that group
+to the peer. The first entry creates the group if it does not exist:
 
 ```sh
 ck callosum expose add \
@@ -369,9 +223,11 @@ ck callosum peer set-profile \
 To expose a management operation, use `--operation <name>` (for example
 `--operation usage.get`) instead of `--tool`. `expose remove` takes the same
 flags. `expose add` and `expose remove` print `<peer> verified=<true|false>`
-for every peer that uses the group. `peer set-profile` refuses an unverified
-peer and exits 2. Both use the managed store. `ck callosum expose show` lists each peer with its exposed
-tools and operations.
+for every device that uses the group. Adding access for any verified device
+asks for approval. Removing an entry or moving a device to a group that adds
+no access does not. You can assign a group to an unverified device without
+approval; that assignment grants nothing until pairing. `ck callosum expose
+show` lists each device with its exposed tools and operations.
 
 Consumed services stay unexposable, with one exception: ten `claustrum`
 management operations, `secret.home`, `secret.phone_keys_register`,
@@ -511,22 +367,16 @@ these calls reach exactly the module process whose declaration granted them.
 ### Backfill a legacy peer's device class
 
 Only a peer with no recorded class can be backfilled. Changing an existing
-declaration requires re-pairing. The daemon must first migrate the store;
-neither this command nor `pair` migrates it. The store is `--store`, else
-`FED_STORE_PATH`, else the daemon store. A peer name resolves through the
-paired-device list in that store.
-The command shows the resolved name with the fingerprint and bound machine id.
+declaration requires re-pairing. A peer name resolves through the running
+daemon's paired-device list; a fingerprint can identify a roster row without
+a stored name.
 
 ```sh
-ck callosum roster set-class <peer-name-or-fingerprint> phone --store <store.db>
+ck callosum roster set-class <peer-name-or-fingerprint> phone
 ```
 
-Check the printed name, fingerprint and machine id, then answer `yes` on
-stdin. End of input, a blank answer or any other answer refuses without
-writing. `--yes` is not accepted. A fingerprint also resolves a roster row that
-is not in the profile; its name is reported as unavailable. The existing
-15-second roster poller publishes backfills and re-pairs into admission's live
-roster cache, so no daemon restart is needed. Use `app` instead of `phone` for
+Check the name and class in the daemon's operator prompt and approve the
+change. No daemon restart is needed. Use `app` instead of `phone` for
 a calling-only app. Trust export and import keep the recorded class; a document
 from an older release imports with no class. Only verified `computer` peers'
 catalogs register `fed:<fingerprint>:*` providers. If a legacy computer still
@@ -1032,24 +882,12 @@ and the peer receives `fed_suspended`.
 
 ### Do this
 
-```
-# 1. Unpair the old device. Add the new key as a separate device.
-ck callosum add-peer --name <name> --pubkey <new-key> --store <store.db>
-
-# 2. Open a pairing window; it prints the verify code for the new key. For a
-#    computer peer, replace --class phone with --class computer and add
-#    --peer-machine-id <its id> to bind its id as well. A re-pair without it
-#    clears any id bound before. If the old key's row holds that same id, the
-#    confirmation is refused until the old row is retired (below), so retire
-#    it first when you bind the id.
-ck callosum pair --peer <name> --class phone --window 300 --store <store.db>
-
-# 3. Confirm by typing the code back. A bare yes or no is refused.
-ck callosum pair --peer <name> --class phone --window 300 \
-    --confirm-code <code-from-step-2> --store <store.db>
-```
-
-You can set the `FED_STORE_PATH` environment variable instead of `--store`.
+1. Unpair the old device. If its machine ID is still bound to an old roster
+   row, retire that row before pairing the new computer.
+2. Pair the new device: use `ck callosum pair --computer <name or fingerprint>`
+   for another computer, or `ck callosum pair --qr --class phone --expose-profile <group>`
+   for a phone. Compare what both devices show and approve the pairing through
+   the daemon.
 
 No restart is required. The roster poller re-reads durable rows every 15
 seconds (the default keepalive interval, `DEFAULT_KEEPALIVE_MS`) and publishes
