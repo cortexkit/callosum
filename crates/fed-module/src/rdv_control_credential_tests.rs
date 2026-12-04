@@ -308,9 +308,12 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
         .expect("a stale sidecar must leave ordinary active-credential control usable")
         .unwrap();
     drop(stream);
+    // A hard abort cannot join an already started spawn_blocking closure.
     shared.shutdown.cancel();
-    task.abort();
-    let _ = task.await;
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
     let warnings = test_records_since(mark)
         .into_iter()
         .filter(|r| {
@@ -527,8 +530,7 @@ async fn start_unenrolled_control(
 
 #[tokio::test(start_paused = true)]
 async fn unenrolled_control_parks_without_refusals() {
-    let (listener, root, shared, _renewal, task) =
-        start_unenrolled_control("unenrolled-park").await;
+    let (listener, root, shared, renewal, task) = start_unenrolled_control("unenrolled-park").await;
     for _ in 0..5 {
         tokio::time::advance(Duration::from_secs(75)).await;
     }
@@ -545,12 +547,13 @@ async fn unenrolled_control_parks_without_refusals() {
         .await
         .unwrap()
         .unwrap();
+    drop((listener, shared, renewal));
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn unenrolled_control_reports_healthy_with_account_state() {
-    let (_listener, root, shared, _renewal, task) =
+    let (listener, root, shared, renewal, task) =
         start_unenrolled_control("unenrolled-health").await;
     let (status, summary, metrics) = shared.health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
@@ -561,14 +564,14 @@ async fn unenrolled_control_reports_healthy_with_account_state() {
         .await
         .unwrap()
         .unwrap();
+    drop((listener, shared, renewal));
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn unenrolled_control_logs_once_at_info_and_renewal_stays_quiet() {
     let (_guard, records) = super::super::test_log::scoped_test_logger();
-    let (_listener, root, shared, _renewal, task) =
-        start_unenrolled_control("unenrolled-logs").await;
+    let (listener, root, shared, renewal, task) = start_unenrolled_control("unenrolled-logs").await;
     // A pending-enrollment update may wake control without changing the account state.
     cortexkit_fed_client::enrollment::EnrollmentStore::delete_pending(
         shared.secrets().unwrap().as_ref(),
@@ -604,6 +607,7 @@ async fn unenrolled_control_logs_once_at_info_and_renewal_stays_quiet() {
     assert!(!records
         .iter()
         .any(|record| { record.target == "rdv-renew" && record.message.contains(&device) }));
+    drop((listener, shared, renewal));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -642,13 +646,14 @@ async fn unenrolled_control_wakes_on_managed_sign_in_without_waiting_for_retry()
         .await
         .unwrap()
         .unwrap();
+    drop((context, listener, shared));
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn unenrolled_control_does_not_hide_a_previously_enrolled_devices_lost_token() {
     let address = "127.0.0.1:9".parse().unwrap();
-    let (root, shared, _runtime) = test_runtime_with_control("enrolled-lost-token", address);
+    let (root, shared, runtime) = test_runtime_with_control("enrolled-lost-token", address);
     let secrets = shared.secrets().unwrap();
     let key = AccountSigningKeyPair::from_seed("account-test", [23; 32]);
     let token = crate::rdv_renew::tests::token(&shared.keypair, real_now_ms() + 60 * 86_400_000);
@@ -666,6 +671,7 @@ fn unenrolled_control_does_not_hide_a_previously_enrolled_devices_lost_token() {
         "{error}"
     );
     assert_counts_towards_refused(&error, "previously enrolled device with no token");
+    drop((runtime, secrets));
     std::fs::remove_dir_all(root).unwrap();
 }
 

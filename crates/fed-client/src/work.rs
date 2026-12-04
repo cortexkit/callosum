@@ -69,9 +69,23 @@ impl Work {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        self.blocking_tracked_by(None, work).await
+    }
+
+    pub(crate) async fn blocking_tracked_by<T, F>(
+        self: &Arc<Self>,
+        scope: Option<&Arc<Self>>,
+        work: F,
+    ) -> Result<T, CoordinatorError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let registration = self.register()?;
+        let scoped_registration = scope.map(Self::register).transpose()?;
         tokio::task::spawn_blocking(move || {
             let _registration = registration;
+            let _scoped_registration = scoped_registration;
             work()
         })
         .await

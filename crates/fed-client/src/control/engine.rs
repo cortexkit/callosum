@@ -198,6 +198,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
     /// send candidate exchange requests. Cancel and await this future to let
     /// in-progress registry commits finish before reopening the store. Dropping
     /// it stops the socket but does not wait for a running store operation.
+    /// On normal exit, started blocking work from scheduled renewal is drained.
     pub async fn run(
         &self,
         renewal: &Renewal,
@@ -212,10 +213,15 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         };
         let (renewal_enabled, enabled) = watch::channel(false);
         let control = client.reconnect(renewal, relay_requests, candidates, &renewal_enabled);
+        let scheduled = renewal.run_scheduled(&stop, Some(enabled));
         tokio::pin!(control);
+        tokio::pin!(scheduled);
         tokio::select! {
-            () = &mut control => {},
-            () = renewal.run_scheduled(&stop, Some(enabled)) => {
+            () = &mut control => {
+                stop.cancel();
+                scheduled.await;
+            }
+            () = &mut scheduled => {
                 stop.cancel();
                 control.await;
             }

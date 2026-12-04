@@ -22,7 +22,7 @@ use fed_core::{
         SignedEnvelope, SignedPayload, Tombstone,
     },
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
@@ -107,7 +107,16 @@ impl ControlCredentials for Credentials {
     }
 }
 
-struct RenewingCredentials(Mutex<String>, AccountSigningKeyPin);
+struct RenewalReadPause {
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+struct RenewingCredentials(
+    Mutex<String>,
+    AccountSigningKeyPin,
+    Mutex<Option<RenewalReadPause>>,
+);
 
 impl ControlCredentials for RenewingCredentials {
     fn credential(&self) -> Result<ControlCredential, ControlError> {
@@ -120,6 +129,11 @@ impl ControlCredentials for RenewingCredentials {
 
 impl CredentialStore for RenewingCredentials {
     fn renewal_token(&self) -> Result<String, StoreError> {
+        let pause = self.2.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(());
+            let _ = pause.resume.recv();
+        }
         Ok(self.0.lock().unwrap().clone())
     }
     fn account_pin(&self) -> Result<Option<(String, AccountSigningKeyPin)>, StoreError> {
@@ -189,7 +203,7 @@ async fn control_renews_the_same_bearer_again_if_the_service_rejects_it() {
             "token_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q", "token_version":"1", "expires_at_ms":expiry.to_string(),
         })).unwrap()));
         let (t0, t1, t2) = (bearer("first", RENEW_NOW), bearer("second", LONG_EXPIRY), bearer("third", LONG_EXPIRY + 1));
-        let credentials = Arc::new(RenewingCredentials(Mutex::new(t0.clone()), cloud.account_key.pin()));
+        let credentials = Arc::new(RenewingCredentials(Mutex::new(t0.clone()), cloud.account_key.pin(), Mutex::default()));
         let renewal = Renewal::new(credentials.clone(), Arc::new(cloud.identity.clone()), Arc::new(cloud.identity.clone()),
             &cloud.config.control_url, Arc::new(TwoRenewalExchanges([(t0, t1.clone(), LONG_EXPIRY), (t1.clone(), t2.clone(), LONG_EXPIRY + 1)])), Arc::new(FixedRenewalClock));
         assert_eq!(renewal.check(false).await, CheckOutcome::Usable);
@@ -214,6 +228,59 @@ async fn control_renews_the_same_bearer_again_if_the_service_rejects_it() {
         };
         tokio::join!(client.run(&renewal, &mut requests, None), server);
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_shutdown_joins_a_started_scheduled_renewal_read() {
+    let mut cloud = CloudScript::new().await;
+    // Refuse the control attempt locally so the credential read is the only
+    // operation that could delay shutdown.
+    cloud.config.control_url = "not a URL".into();
+    let body = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&serde_json::json!({
+            "account_id": RENEW_ACCOUNT, "x25519_pubkey_hex": cloud.identity.public().to_hex(),
+            "token_id": "01J4K9M3T2D0RZ1P1A9P7D6V5Q", "token_version": "1",
+            "expires_at_ms": LONG_EXPIRY.to_string(),
+        }))
+        .unwrap(),
+    );
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let credentials = Arc::new(RenewingCredentials(
+        Mutex::new(format!("{body}.signature")),
+        cloud.account_key.pin(),
+        Mutex::new(Some(RenewalReadPause {
+            entered,
+            resume: paused,
+        })),
+    ));
+    let renewal = Renewal::new(
+        credentials,
+        Arc::new(cloud.identity.clone()),
+        Arc::new(cloud.identity.clone()),
+        &cloud.config.control_url,
+        Arc::new(TwoRenewalExchanges(Default::default())),
+        Arc::new(FixedRenewalClock),
+    );
+    let stop = CancellationToken::new();
+    let mirror = RegistryMirror::new(MemoryStore::new());
+    let client = cloud.client(&mirror, &stop);
+    let (_relay, mut requests) = relay_control_channel();
+    let control = client.run(&renewal, &mut requests, None);
+    tokio::pin!(control);
+    tokio::select! {
+        () = &mut control => panic!("control exited before the scheduled read"),
+        started = timeout(GUARD, reading) => started.unwrap().unwrap(),
+    }
+    stop.cancel();
+    assert!(
+        control.as_mut().now_or_never().is_none(),
+        "control ended with scheduled credential work still holding the store"
+    );
+    resume.send(()).unwrap();
+    timeout(GUARD, control).await.unwrap();
+
+    assert_eq!(renewal.check(false).await, CheckOutcome::Usable);
 }
 
 pub(super) struct CloudScript {

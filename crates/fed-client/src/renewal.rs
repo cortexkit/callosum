@@ -768,12 +768,12 @@ impl Renewal {
     /// already been renewed by this instance.
     pub async fn check(&self, force: bool) -> CheckOutcome {
         let mut state = self.state.lock().await;
-        self.check_locked(force, None, &mut state).await
+        self.check_locked(force, None, &mut state, None).await
     }
 
     pub(crate) async fn check_after_rejection(&self, rejected: Option<&str>) -> CheckOutcome {
         let mut state = self.state.lock().await;
-        self.check_locked(true, rejected, &mut state).await
+        self.check_locked(true, rejected, &mut state, None).await
     }
 
     /// Force a check and translate a failure into a service-facing refusal.
@@ -791,7 +791,7 @@ impl Renewal {
 
     async fn check_approval(&self, rejected: Option<&str>) -> Result<(), ApprovalRenewalRefusal> {
         let mut state = self.state.lock().await;
-        let outcome = self.check_locked(true, rejected, &mut state).await;
+        let outcome = self.check_locked(true, rejected, &mut state, None).await;
         if outcome == CheckOutcome::Usable {
             return Ok(());
         }
@@ -823,11 +823,12 @@ impl Renewal {
         force: bool,
         rejected: Option<&str>,
         state: &mut State,
+        scheduled_work: Option<&Arc<Work>>,
     ) -> CheckOutcome {
         let store = Arc::clone(&self.store);
         let credential = self
             .work
-            .blocking(move || {
+            .blocking_tracked_by(scheduled_work, move || {
                 if store.renewal_blocked()? {
                     return Ok(None);
                 }
@@ -898,7 +899,7 @@ impl Renewal {
                 state.pending_replacement = Some(new_token.clone());
                 let write = self
                     .work
-                    .blocking(move || store.renew(&token, replacement))
+                    .blocking_tracked_by(scheduled_work, move || store.renew(&token, replacement))
                     .await;
                 match write {
                     Ok(Ok(true)) => self.record_success(state, new_token, Some(expiry)),
@@ -1010,7 +1011,8 @@ impl Renewal {
         CheckOutcome::RetryAt(deadline)
     }
 
-    /// Run startup and periodic checks until cancellation or engine shutdown.
+    /// Run startup and periodic checks until cancellation or engine shutdown,
+    /// then wait for this runner's started blocking calls to finish.
     pub async fn run(&self, shutdown: &CancellationToken) {
         self.run_scheduled(shutdown, None).await;
     }
@@ -1018,7 +1020,20 @@ impl Renewal {
     pub(crate) async fn run_scheduled(
         &self,
         shutdown: &CancellationToken,
+        enabled: Option<watch::Receiver<bool>>,
+    ) {
+        // A cancelled check can leave a blocking call holding the credential
+        // store. Drain those calls without stopping renewal for other callers.
+        let scheduled_work = Arc::new(Work::default());
+        self.schedule(shutdown, enabled, &scheduled_work).await;
+        scheduled_work.drain().await;
+    }
+
+    async fn schedule(
+        &self,
+        shutdown: &CancellationToken,
         mut enabled: Option<watch::Receiver<bool>>,
+        scheduled_work: &Arc<Work>,
     ) {
         loop {
             // Starting a scheduled check can read the vault. When control is
@@ -1033,7 +1048,10 @@ impl Renewal {
             let result = tokio::select! {
                 () = shutdown.cancelled() => return,
                 () = self.work.stopping() => return,
-                result = self.check(false) => result,
+                result = async {
+                    let mut state = self.state.lock().await;
+                    self.check_locked(false, None, &mut state, Some(scheduled_work)).await
+                } => result,
             };
             let deadline = match result {
                 CheckOutcome::RetryAt(deadline) => deadline.min(Instant::now() + CHECK_INTERVAL),
