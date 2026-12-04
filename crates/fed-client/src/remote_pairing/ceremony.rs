@@ -39,10 +39,13 @@ impl<S: RemotePairingStore> Context<S> {
         let mut matched = None;
         let result = tokio::select! {
             biased;
-            () = self.work.stopping() => return (PairingState::Cancelled, false),
-            () = active.cancel.cancelled() => return (PairingState::Cancelled, false),
-            () = sleep_until(active.deadline) => Err(PairingFailure::Expired.into()),
-            result = self.ceremony(active, &target, incoming, &mut matched, batch) => result,
+            () = self.work.stopping() => None,
+            () = active.cancel.cancelled() => None,
+            () = sleep_until(active.deadline) => Some(Err(PairingFailure::Expired.into())),
+            result = self.ceremony(active, &target, incoming, &mut matched, batch) => Some(result),
+        };
+        let Some(result) = result else {
+            return (PairingState::Cancelled, matched.is_some());
         };
         let state = match result {
             Ok((receipt, machine_id)) => {
@@ -75,7 +78,8 @@ impl<S: RemotePairingStore> Context<S> {
                 return (refused(closed.reason), lost);
             }
         };
-        (state, false)
+        let lost = state == PairingState::Cancelled && matched.is_some();
+        (state, lost)
     }
 
     /// Check cancellation when the durable operation begins. Once the backend

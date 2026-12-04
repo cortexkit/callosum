@@ -90,8 +90,8 @@ pub enum BatchTargetState {
     Mismatch,
     /// This child failed without a local pin.
     NotGranted(PairingFailure),
-    /// No grant result reached the device after recording its match. Check status can
-    /// use the saved receipt even if the confirmer's watch said `granted`.
+    /// The device stopped or lost the grant result after recording its match.
+    /// Check status can use the receipt even if the confirmer saw a grant.
     ResultNotReceived,
     /// The caller stopped the run or did not consent.
     Cancelled,
@@ -661,8 +661,8 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             .await;
         drop(child.guard);
         let local = match state {
+            _ if lost => BatchTargetState::ResultNotReceived,
             PairingState::Granted => BatchTargetState::Granted,
-            PairingState::NotGranted { .. } if lost => BatchTargetState::ResultNotReceived,
             PairingState::NotGranted {
                 reason: PairingFailure::Expired,
                 ..

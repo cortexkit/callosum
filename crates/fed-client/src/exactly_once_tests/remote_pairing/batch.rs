@@ -1049,6 +1049,37 @@ async fn batch_report_never_sent_if_window_expires_before_first_opened_notice() 
 }
 
 #[tokio::test]
+async fn batch_cancel_or_shutdown_after_match_reports_result_not_received() {
+    for stop_engine in [false, true] {
+        let fixture = Fixture::new();
+        let (mut script, mut target, binding, attempt) = exchange_before_watch_open(&fixture).await;
+        let mut notice = script.pairing();
+        opened(&mut notice.targets[0], &binding);
+        script.publish(notice.clone());
+        let report = guarded(script.reports.recv()).await.unwrap();
+        matched(&mut notice.targets[0], &report);
+        script.publish(notice);
+        assert_eq!(target.read().await, Frame::Match(true));
+
+        if stop_engine {
+            guarded(fixture.engine.shutdown()).await;
+        } else {
+            script.handle.cancel();
+        }
+        let end = done(&script.handle).await;
+        assert_eq!(end.end, Some(BatchEnd::Cancelled));
+        assert_eq!(end.targets[0].state, BatchTargetState::ResultNotReceived);
+        let Some(PairingRecord::Matched(receipt)) = fixture.record() else {
+            panic!("a match that reached the target must remain recoverable");
+        };
+        assert_eq!(receipt.attempt, attempt);
+        assert_eq!(end.targets[0].attempt_ref, Some(receipt.start));
+        assert!(!fixture.pinned());
+        target.expect_closed().await;
+    }
+}
+
+#[tokio::test]
 async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capability() {
     let fixture = Fixture::new();
     let t = fixture.peer.public();
