@@ -163,6 +163,11 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
     let d = DeviceKeypair::generate().unwrap();
     let (target, target_store, address) =
         daemon(&binary, &t, c.public(), None, "approve\napprove\n").await;
+    let machine_id_text = std::fs::read_to_string(target.rig.join("data/cortexkit/machine-id"))
+        .expect("read the target daemon's machine ID");
+    let mut target_machine_id = fed_core::cpair::MachineId::default();
+    hex::decode_to_slice(machine_id_text.trim(), &mut target_machine_id)
+        .expect("the target daemon's machine ID is hex");
     let (confirmer, confirmer_store, _) = daemon(
         &binary,
         &c,
@@ -239,7 +244,7 @@ async fn remote_pairing_direct_grant_decline_mismatch_and_vault_hold() {
                     assert!(matches!(response, Err(CallError::Module(error)) if error.code == "fed_operator_confirmation_refused"));
                 } else { assert_eq!(response.unwrap(), json!({})); }
             }
-            let expected = if case == "grant" { Outcome::Granted { target_key: *t.public().as_bytes(), machine_id: None } } else { Outcome::NotGranted };
+            let expected = if case == "grant" { Outcome::Granted { target_key: *t.public().as_bytes(), machine_id: Some(target_machine_id) } } else { Outcome::NotGranted };
             assert_eq!(receive(&mut noise, &mut stream).await, Frame::Result(expected));
             if case == "grant" {
                 let params = crate::common::conformance::serving::hello_params(
