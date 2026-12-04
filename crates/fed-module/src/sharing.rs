@@ -111,20 +111,13 @@ impl Approval {
         }
     }
 }
-pub const VAULT_OPERATIONS: &[&str] = &[
-    "federation.remote_token",
-    "federation.report_auth_failure",
-    "federation.transfer_deliver",
-    "federation.secret_use",
-    "federation.secret_request_flow_approval",
-    "federation.secret_revoke_flow_grants",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Share {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub operations: BTreeSet<String>,
     pub peer_classes: BTreeSet<String>,
 }
@@ -152,11 +145,18 @@ struct Declaration {
     shares: Vec<Share>,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct AutomaticShareDisplay {
+    module: String,
+    share: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Declarations {
     pub shares: BTreeMap<(String, String), Share>,
-    pub claustrum_declared: bool,
-    pub builtin: Option<Share>,
     /// Every module this catalog lists unambiguously and verified, declaring or
     /// not. A module absent here has no known switches yet, which is not the
     /// same as switches that are off.
@@ -197,23 +197,8 @@ impl Declarations {
                 .map(|op| op.name.clone())
                 .collect();
             let Some(raw) = entry.role_declarations.get(ROLE) else {
-                if entry.module_id == "claustrum" {
-                    result.builtin = Some(Share {
-                        id: "vault".into(),
-                        label: "Use this computer's vault".into(),
-                        operations: VAULT_OPERATIONS
-                            .iter()
-                            .filter(|op| management.contains(**op))
-                            .map(|op| (*op).into())
-                            .collect(),
-                        peer_classes: BTreeSet::from(["computer".into()]),
-                    });
-                }
                 continue;
             };
-            if entry.module_id == "claustrum" {
-                result.claustrum_declared = true;
-            }
             let Ok(mut declaration) =
                 serde_json::from_value::<Declaration>(serde_json::Value::Object(raw.clone()))
             else {
@@ -243,14 +228,17 @@ impl Declarations {
         result
     }
 
-    pub fn live(&self, retired: bool) -> BTreeMap<(String, String), Share> {
-        let mut shares = self.shares.clone();
-        if !retired && !self.claustrum_declared {
-            if let Some(builtin) = &self.builtin {
-                shares.insert(("claustrum".into(), "vault".into()), builtin.clone());
-            }
-        }
-        shares
+    pub(crate) fn automatic_share_display(&self) -> Vec<AutomaticShareDisplay> {
+        self.shares
+            .iter()
+            .filter(|((module, id), _)| automatic_share(module, id).is_some())
+            .map(|((module, id), share)| AutomaticShareDisplay {
+                module: module.clone(),
+                share: id.clone(),
+                label: share.label.clone(),
+                description: share.description.clone(),
+            })
+            .collect()
     }
 }
 

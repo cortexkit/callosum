@@ -1449,7 +1449,8 @@ under `peer-sharing/v1` (relayed by `catalog.list` since subc-protocol 0.33):
 ```
 
 `id` is a module-local identifier; ids must be unique within the declaration.
-`label` is nonempty operator-facing text. `operations` is a set of management
+`label` is nonempty operator-facing text. `description` is optional operator-facing
+text. `operations` is a set of management
 operation names owned by that same catalog entry, not module-qualified paths,
 tools or another module's operations. Unknown operations are ignored.
 `peer_classes` is a nonempty set drawn from `computer`, `phone` and `sim`. Unknown fields,
@@ -1457,16 +1458,6 @@ wrong types, invalid ids, duplicate share ids or invalid classes invalidate the
 whole declaration, granting nothing. Only a nonce-verified entry for the owning
 module is accepted; re-export entries and ambiguous duplicate module entries
 cannot define switches.
-
-Until claustrum declares, its nonce-verified management entry supplies a built-in
-`claustrum/vault`, label `Use this computer's vault`, for `computer` peers only.
-It contains the live intersection of these six operations:
-`federation.remote_token`, `federation.report_auth_failure`,
-`federation.transfer_deliver`, `federation.secret_use`,
-`federation.secret_request_flow_approval`, `federation.secret_revoke_flow_grants`.
-The first verified claustrum declaration, even malformed, durably retires this
-built-in. Missing declarations and downgrades never restore it, and the built-in
-and module declaration are never combined.
 
 Automatic shares carry an explicit automatic approval policy. For `claustrum/vault`,
 an enabled switch persists an **all-declared** approval:
@@ -1486,8 +1477,8 @@ The fixed automatic set for `ckbus/hub` is `ckbus.hub_leaf_issue`, which issues 
 leaf credential for this computer's hub, and the read-only `ckbus.hub_status`.
 The fixed automatic set for `entorhinal/hub-move` is just the read-only
 `hub.move_status`. These reads let a paired computer check hub move progress.
-The switches appear with their modules' `peer-sharing/v1` labels; neither has
-a built-in declaration. An undeclared switch is not listed, and an undeclared
+The switches appear with their modules' `peer-sharing/v1` labels. An undeclared
+switch is not listed, and an undeclared
 operation is neither advertised nor callable through these shares.
 
 An enabled fixed share approves its current fixed set, including a newly added
@@ -2023,10 +2014,10 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v1/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v6/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
-`{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}]}`.
+`{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.
 The rows are the account registry names the `ck callosum pair` picker lists,
 limited to computer platforms (`macos`, `windows`, `linux`), without this
 computer's own key, ordered by name. `name` passes through
@@ -2037,17 +2028,25 @@ pending one), `paired` (effectively verified on the roster) or `unavailable`
 list for its selected credential. Other params receive `fed_bad_request`; a
 store failure receives `fed_target_unavailable`.
 
+`automatic_shares` lists what computer pairing turns on by itself right now, in
+each module's own words. It is the same for every candidate. Only switches
+declared in the live catalog appear, ordered by module and then share. Each row
+uses the switch's declared `label` and includes `description` only if declared.
+If no automatic switches are currently declared, the list is empty.
+An automatic share turns anything on only while its module declares it.
+
 `callosum.pairing_candidates_watch` is the same query with `delivery: "watch"`
 and `{}` params. The first notice is exactly the read's full snapshot; later
 notices are fresh full snapshots only when their body changes, at most once per
-second. Committed signed-registry, roster and tombstone changes wake the watch;
-it does not periodically reread the candidate list. To notice CLI writes from
-another process, an open watch additionally compares SQLite `data_version`
+second. Committed signed-registry, roster and tombstone changes and live catalog
+declaration changes wake the watch; it does not periodically reread the candidate
+list. To notice CLI writes from another process, an open watch additionally
+compares SQLite `data_version`
 every 10 seconds on the blocking pool, rereading only when that revision moves.
 This local backstop makes no cloud request and stops when the watch closes.
 Store errors use the read's typed refusal. Cancellation, route teardown, module
 draining and process shutdown end the watch with `StreamEnd`. Notice sequences
-are pinned in `test-vectors/local-management-watches-v1/`.
+are pinned in `test-vectors/local-management-watches-v2/`.
 
 `callosum.unpair` (mutate) takes `{"fingerprint": <32 lowercase hex>}` and
 replies `{}`. It removes that peer's entry from the live profile, written

@@ -94,10 +94,7 @@ pub(super) async fn publish_catalog_if_changed(
         &*shared.catalog_tx.borrow(),
         Some(Ok(current)) if current.generation == local.generation
     );
-    // A failed declaration install left every named share closed. Retry it on
-    // this poll rather than waiting for the daemon catalog to change.
-    let reinstall = catalog_changed || shared.sharing.needs_reinstall();
-    let changed = reinstall
+    let changed = catalog_changed
         || !matches!(
             &*shared.catalog_tx.borrow(),
             Some(Ok(current)) if current.phone_declarations == local.phone_declarations
@@ -109,13 +106,10 @@ pub(super) async fn publish_catalog_if_changed(
         crate::blocking::run_blocking("sharing catalog publication", move || {
             // A filtered-read retry can complete without a new generation.
             // In that case only the phone declaration projection is new.
-            if reinstall {
-                if let Err(error) = sharing.catalog(&store, &local.sharing) {
-                    tracing::error!(target: "runtime", "sharing declarations could not be installed: {error}");
-                }
+            if catalog_changed {
+                sharing.catalog(&store, &local.sharing);
             }
-            // The sharing projection, including a fail-closed empty projection
-            // on store error, must be installed before any peer sees this catalog.
+            // Install the sharing projection before any peer sees this catalog.
             if changed {
                 sharing.install_access_catalog(&local);
             }
@@ -125,7 +119,13 @@ pub(super) async fn publish_catalog_if_changed(
             }
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            shared
+                .store
+                .management_signals
+                .set_automatic_shares(Vec::new());
+            error.to_string()
+        })?;
     }
     Ok(())
 }
@@ -335,6 +335,7 @@ pub(super) async fn run_catalog_hub_loop(
                     }
                     Err(CatalogClientError::IncompatibleDaemon(message)) => {
                         tracing::error!(target: "runtime", "catalog daemon wire-version incompatibility; refusing to retry: {message}");
+                        shared.store.management_signals.set_automatic_shares(Vec::new());
                         shared.catalog_tx.send_replace(Some(Err(IncompatibleTerminal { message })));
                         if let Some(hook) = before_incompatible_cancel.take() {
                             let _ = hook.published.send(());

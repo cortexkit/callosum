@@ -5,7 +5,7 @@ use super::*;
 use crate::devices_read::fixture::InventoryFixture;
 use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
 use crate::runtime::qr_pairing_tests::Fixture;
-use crate::sharing;
+use crate::sharing::{self, tests::VAULT_OPERATIONS};
 use crate::DEVICES_WATCH_OPERATION;
 use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
 use serde::Serialize;
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v5";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v6";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -132,6 +132,44 @@ fn paired_peer(f: &Fixture, peer: PublicKey) -> Arc<LocalPairing> {
 
 fn candidates_request() -> Value {
     json!({"method": PAIRING_CANDIDATES_READ_OPERATION, "params": {}})
+}
+
+fn declare_automatic_shares(f: &Fixture, entorhinal: bool) {
+    use sharing::tests::entry;
+    let vault = "federation.remote_token";
+    let hub = "ckbus.hub_status";
+    let hub_move = "hub.move_status";
+    let mut entries = vec![
+        entry(
+            "claustrum",
+            &[vault],
+            Some(json!({"shares":[
+                {"id":"vault","label":"Use sign-ins and secrets saved here","operations":[vault],"peer_classes":["computer"]},
+                {"id":"manual","label":"Manual share","operations":[vault],"peer_classes":["computer"]}
+            ]})),
+            true,
+        ),
+        entry(
+            "ckbus",
+            &[hub],
+            Some(
+                json!({"shares":[{"id":"hub","label":"Join this message hub","description":"Read its status","operations":[hub],"peer_classes":["computer"]}]}),
+            ),
+            true,
+        ),
+    ];
+    if entorhinal {
+        entries.push(entry(
+            "entorhinal",
+            &[hub_move],
+            Some(json!({"shares":[{"id":"hub-move","label":"Check this computer during a hub move","operations":[hub_move],"peer_classes":["computer"]}]})),
+            true,
+        ));
+    } else {
+        entries.push(entry("entorhinal", &[hub_move], None, true));
+    }
+    crate::runtime::SharingRegistry::default()
+        .catalog(&f.store, &sharing::Declarations::from_catalog(&entries));
 }
 
 fn unpair_request(peer: PublicKey) -> Value {
@@ -410,7 +448,12 @@ async fn inventory_pairing_cases() -> Vec<Case> {
     crate::sharing::tests::install(
         &f,
         &[
-            crate::sharing::tests::entry("claustrum", sharing::VAULT_OPERATIONS, None, true),
+            crate::sharing::tests::entry(
+                "claustrum",
+                VAULT_OPERATIONS,
+                Some(crate::sharing::tests::declaration(VAULT_OPERATIONS)),
+                true,
+            ),
             crate::sharing::tests::entry(
                 "ckbus",
                 &["ckbus.hub_leaf_issue", "ckbus.hub_status"],
@@ -1024,7 +1067,12 @@ async fn sharing_cases() -> Vec<Case> {
     install(
         &f,
         &[
-            entry("claustrum", sharing::VAULT_OPERATIONS, None, true),
+            entry(
+                "claustrum",
+                VAULT_OPERATIONS,
+                Some(declaration(VAULT_OPERATIONS)),
+                true,
+            ),
             entry(
                 "ckbus",
                 &["ckbus.hub_leaf_issue"],
@@ -1082,7 +1130,7 @@ async fn sharing_cases() -> Vec<Case> {
         )
         .await,
     );
-    let mut operations = sharing::VAULT_OPERATIONS.to_vec();
+    let mut operations = VAULT_OPERATIONS.to_vec();
     operations.push("federation.new_operation");
     install(
         &f,
@@ -1128,7 +1176,9 @@ async fn generated_cases() -> String {
     let mut cases = Vec::new();
 
     let f = Fixture::new();
-    let pairing = synced_registry(&f);
+    synced_registry(&f);
+    let pairing = LocalPairing::from_store(f.path.clone(), Arc::clone(&f.store), f.local.public());
+    declare_automatic_shares(&f, true);
     cases.push(
         run(
             "candidates_synced",
@@ -1150,7 +1200,8 @@ async fn generated_cases() -> String {
 
     let f = Fixture::new();
     f.store.qr_select_credential(None, now_ms()).unwrap();
-    let pairing = LocalPairing::new(f.dir.join("profile.json"), f.path.clone(), f.local.public());
+    let pairing = LocalPairing::from_store(f.path.clone(), Arc::clone(&f.store), f.local.public());
+    declare_automatic_shares(&f, true);
     cases.push(
         run(
             "candidates_waiting",
@@ -1274,10 +1325,33 @@ async fn generated_cases() -> String {
         version: &'static str,
         cases: Vec<Case>,
     }
+    let f = Fixture::new();
+    synced_registry(&f);
+    let pairing = LocalPairing::from_store(f.path.clone(), Arc::clone(&f.store), f.local.public());
+    cases.push(
+        run(
+            "candidates_no_automatic_shares",
+            &pairing,
+            &direct(),
+            candidates_request(),
+        )
+        .await,
+    );
+    declare_automatic_shares(&f, false);
+    cases.push(
+        run(
+            "candidates_dormant_share_omitted",
+            &pairing,
+            &direct(),
+            candidates_request(),
+        )
+        .await,
+    );
+
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v5",
+            version: "computer-pairing-ops-v6",
             cases,
         })
         .unwrap()
@@ -1344,30 +1418,31 @@ async fn vectors_match_production() {
         )),
         "98a4f20c00b6f47283f8e3482b7229b0b408f5cffdaa1131d7068d4f19150035"
     );
-    let v4: Value = serde_json::from_slice(
+    let v5: Value = serde_json::from_slice(
         &std::fs::read(
             Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../test-vectors/computer-pairing-ops-v4/cases.json"),
+                .join("../../test-vectors/computer-pairing-ops-v5/cases.json"),
         )
         .unwrap(),
     )
     .unwrap();
-    let v4 = v4["cases"].as_array().unwrap();
-    // Only the unknown-device diagnostic and atomic rollback replace earlier
-    // unpair replies. All other inventory and pairing replies stay identical.
-    for (index, (now, before)) in cases.iter().zip(v4).enumerate() {
-        if !matches!(index, 5 | 6) {
-            assert_eq!(now, before, "case {index}");
+    let v5 = v5["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), v5.len() + 2);
+    for (now, before) in cases.iter().zip(v5) {
+        let mut previous_shape = now.clone();
+        if matches!(
+            now["id"].as_str(),
+            Some("candidates_synced" | "candidates_waiting")
+        ) {
+            assert!(previous_shape["reply"]
+                .as_object_mut()
+                .unwrap()
+                .remove("automatic_shares")
+                .unwrap()
+                .is_array());
         }
+        assert_eq!(&previous_shape, before, "case {}", now["id"]);
     }
-    assert_eq!(cases.len(), 10 + 8 + 1 + TERMINAL_SAMPLES.len() + 4 + 9 + 3);
-    // The last three cases declare all automatic shares, including hub move status.
-    assert_eq!(
-        hex::encode(Sha256::digest(
-            serde_json::to_vec(&cases[cases.len() - 3..]).unwrap()
-        )),
-        "b5a1cfa3d6beea876b5be95b6db87f646e0876e7afc51ac18292ea45ce4d737f"
-    );
     // Published cases never change: the ten published through
     // computer-pairing-ops-v1.1 come first, in their published order.
     let first: Vec<&str> = cases[..10]
@@ -1451,6 +1526,43 @@ async fn candidates_classify_states_and_leave_out_phones_and_this_computer() {
 }
 
 #[tokio::test]
+async fn automatic_candidates_read_lists_module_labels_and_optional_descriptions() {
+    let f = Fixture::new();
+    declare_automatic_shares(&f, true);
+    let pairing = LocalPairing::from_store(f.path.clone(), Arc::clone(&f.store), f.local.public());
+    let reply = run("declared", &pairing, &direct(), candidates_request())
+        .await
+        .reply
+        .unwrap();
+    assert_eq!(
+        reply["automatic_shares"],
+        json!([
+            {"module":"ckbus","share":"hub","label":"Join this message hub","description":"Read its status"},
+            {"module":"claustrum","share":"vault","label":"Use sign-ins and secrets saved here"},
+            {"module":"entorhinal","share":"hub-move","label":"Check this computer during a hub move"}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn automatic_candidates_read_omits_dormant_share() {
+    let f = Fixture::new();
+    declare_automatic_shares(&f, false);
+    let pairing = LocalPairing::from_store(f.path.clone(), Arc::clone(&f.store), f.local.public());
+    let reply = run("dormant", &pairing, &direct(), candidates_request())
+        .await
+        .reply
+        .unwrap();
+    assert_eq!(
+        reply["automatic_shares"],
+        json!([
+            {"module":"ckbus","share":"hub","label":"Join this message hub","description":"Read its status"},
+            {"module":"claustrum","share":"vault","label":"Use sign-ins and secrets saved here"}
+        ])
+    );
+}
+
+#[tokio::test]
 async fn candidates_wait_without_a_signed_device_list() {
     let f = Fixture::new();
     synced_registry(&f);
@@ -1459,7 +1571,7 @@ async fn candidates_wait_without_a_signed_device_list() {
     let case = run("waiting", &pairing, &direct(), candidates_request()).await;
     assert_eq!(
         case.reply.unwrap(),
-        json!({"registry": "waiting", "devices": []})
+        json!({"registry": "waiting", "devices": [], "automatic_shares": []})
     );
 }
 

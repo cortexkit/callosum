@@ -1,8 +1,7 @@
 use super::*;
 use crate::sharing::{
     self,
-    tests::{declaration, entry, install, request, setup, share},
-    VAULT_OPERATIONS,
+    tests::{declaration, entry, install, request, setup, share, VAULT_OPERATIONS},
 };
 use subc_protocol::Principal;
 
@@ -947,9 +946,8 @@ async fn approved_switch_without_a_known_declaration_is_unavailable_not_withdraw
         Some(crate::subscription::FED_NOT_EXPOSED),
     );
 
-    // The live built-in vault declaration is a usable declaration.
     toggle(&f, peer, true).await;
-    assert_eq!(check(), ready, "built-in declaration");
+    assert_eq!(check(), ready, "live vault declaration");
 
     // A registry with no catalog installed yet, as at startup, then a first
     // catalog that predates the module's registration.
@@ -958,16 +956,12 @@ async fn approved_switch_without_a_known_declaration_is_unavailable_not_withdraw
         .register(&f.shared.store, peer, &harness.admission)
         .unwrap();
     assert_eq!(check(), unavailable, "no catalog installed yet");
-    fresh
-        .catalog(&f.shared.store, &sharing::Declarations::from_catalog(&[]))
-        .unwrap();
+    fresh.catalog(&f.shared.store, &sharing::Declarations::from_catalog(&[]));
     assert_eq!(check(), unavailable, "catalog without the module");
-    fresh
-        .catalog(
-            &f.shared.store,
-            &sharing::Declarations::from_catalog(&[declared()]),
-        )
-        .unwrap();
+    fresh.catalog(
+        &f.shared.store,
+        &sharing::Declarations::from_catalog(&[declared()]),
+    );
     assert_eq!(check(), ready, "first catalog with the declaration");
 
     // The module disappears, then comes back.
@@ -986,10 +980,9 @@ async fn approved_switch_without_a_known_declaration_is_unavailable_not_withdraw
     install(&f, &[declared()]);
     assert_eq!(check(), ready, "module back");
 
-    // Listed without a usable declaration: no role once the built-in has
-    // retired, or a malformed role.
+    // Listed without a usable declaration: no role, or a malformed role.
     install(&f, &[entry("claustrum", VAULT_OPERATIONS, None, true)]);
-    assert_eq!(check(), unavailable, "no role, built-in retired");
+    assert_eq!(check(), unavailable, "no role");
     install(
         &f,
         &[entry(

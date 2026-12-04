@@ -9,18 +9,10 @@ async fn vault_default_pairing_refreshes_an_existing_peers_live_grants() {
     let (root, shared, registry) = test_registry("vault-default-live-pair");
     let (peer, runtime) = idle_peer(&registry);
     let op = "federation.remote_token";
-    shared
-        .sharing
-        .catalog(
-            &shared.store,
-            &Declarations::from_catalog(&[entry(
-                "claustrum",
-                &[op],
-                Some(declaration(&[op])),
-                true,
-            )]),
-        )
-        .unwrap();
+    shared.sharing.catalog(
+        &shared.store,
+        &Declarations::from_catalog(&[entry("claustrum", &[op], Some(declaration(&[op])), true)]),
+    );
     let path = shared.store.data_dir().join("store.db");
     let mid = subc_protocol::MachineId::from_bytes([0x81; 16]);
     let pair = || {

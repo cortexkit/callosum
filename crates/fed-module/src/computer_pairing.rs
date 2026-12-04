@@ -144,12 +144,21 @@ pub(crate) async fn candidates(
     let Some(pairing) = pairing.cloned() else {
         return error("fed_not_ready", "computer pairing is not ready yet");
     };
+    let path = pairing.store.clone();
+    let own = pairing.own;
     match crate::blocking::run_blocking("pairing candidates", move || {
-        rdv_cli_pairing_candidates(&pairing.store, pairing.own)
+        rdv_cli_pairing_candidates(&path, own)
     })
     .await
     {
-        Ok(Ok(candidates)) => response(candidates_reply(&candidates)),
+        Ok(Ok(candidates)) => {
+            let automatic_shares = pairing
+                .managed_store
+                .as_ref()
+                .map(|store| store.management_signals.automatic_shares())
+                .unwrap_or_default();
+            response(candidates_reply(&candidates, &automatic_shares))
+        }
         Ok(Err(failure)) => {
             tracing::warn!(target: "callosum", "callosum.pairing_candidates_read store read failed: {failure}");
             error(
@@ -167,7 +176,10 @@ pub(crate) async fn candidates(
     }
 }
 
-fn candidates_reply(candidates: &PairingCandidates) -> Value {
+fn candidates_reply(
+    candidates: &PairingCandidates,
+    automatic_shares: &[crate::sharing::AutomaticShareDisplay],
+) -> Value {
     json!({
         "registry": if candidates.registry_synced { "synced" } else { "waiting" },
         "devices": candidates.devices.iter().map(|device| json!({
@@ -176,6 +188,7 @@ fn candidates_reply(candidates: &PairingCandidates) -> Value {
             "platform": device.platform,
             "state": device.state.as_str(),
         })).collect::<Vec<_>>(),
+        "automatic_shares": automatic_shares,
     })
 }
 
