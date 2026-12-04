@@ -10,13 +10,12 @@ use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::identity::{DeviceKeypair, PublicKey, PushSealKeypair};
-use fed_core::profile::Profile;
 use fed_core::rdv::{
     parse_enroll_challenge_request, parse_enroll_request, prove_enroll_context,
     AccountSigningKeyPair, ChallengeBody, DecimalString, EnrollPopContext, EnrollmentResponse,
     LocalTombstoneRecord, RawSignedEnvelope,
 };
-use fed_module::roster::{LocalTrust, Provenance, RosterEntry};
+use fed_module::roster::{LocalTrust, RosterEntry};
 use fed_module::store::FedStore;
 use serde_json::Value;
 
@@ -61,6 +60,37 @@ fn help_lists_the_commands_and_exits_zero() {
                 && stdout.contains("--version"),
             "{flag} must print the usage: {stdout:?}"
         );
+    }
+}
+
+#[test]
+fn retired_pairing_commands_do_not_dispatch() {
+    let output = run(&["verify-code", "--peer", "phone"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command 'verify-code'"));
+    for args in [
+        &["pair", "--peer", "phone", "--window", "300"][..],
+        &["pair", "--device", "phone", "--confirm-code", "old-code"][..],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("pair --qr"));
+    }
+}
+
+#[test]
+fn daemon_trust_commands_refuse_old_store_override() {
+    for args in [
+        &["pair", "--qr", "--store", "offline.db"][..],
+        &["peer", "set-profile", "--store", "offline.db"][..],
+        &["expose", "add", "--store", "offline.db"][..],
+        &["expose", "remove", "--store", "offline.db"][..],
+        &["roster", "set-class", "--store", "offline.db"][..],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("omit it and run against the local daemon's store"));
     }
 }
 
@@ -769,28 +799,25 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         ])
         .unwrap();
     let computer = PublicKey::from_hex(&"33".repeat(32)).unwrap();
-    source
-        .edit_device_configuration(|state| {
-            state.groups.insert(
-                "reader".into(),
-                fed_module::store::PermissionGroup {
-                    expose: vec![serde_json::json!({"module":"notes","operation":"read"})],
-                    share_operations: Vec::new(),
-                },
-            );
-            state.devices.push(fed_module::store::PairedDevice {
-                public_key: computer,
-                name: "My computer".into(),
-                address: Some("localhost:7841".into()),
-                bind_session: "personal".into(),
-                permission_group: Some("reader".into()),
-            });
-            state
-                .remote_pair_groups
-                .insert("phone".into(), "reader".into());
-            Ok(())
-        })
-        .unwrap();
+    crate::common::edit_device_fixture(&source_path, |state| {
+        state.groups.insert(
+            "reader".into(),
+            fed_module::store::PermissionGroup {
+                expose: vec![serde_json::json!({"module":"notes","operation":"read"})],
+                share_operations: Vec::new(),
+            },
+        );
+        state.devices.push(fed_module::store::PairedDevice {
+            public_key: computer,
+            name: "My computer".into(),
+            address: Some("localhost:7841".into()),
+            bind_session: "personal".into(),
+            permission_group: Some("reader".into()),
+        });
+        state
+            .remote_pair_groups
+            .insert("phone".into(), "reader".into());
+    });
     source
         .record_session_facts(
             computer,
@@ -2064,36 +2091,16 @@ fn trust_re_pair_clears_retirement() {
         source_path.to_str().unwrap(),
     ]);
 
-    let opened = stdout(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        source_path.to_str().unwrap(),
-    ]);
-    let code = opened.lines().next().unwrap().to_string();
-    let confirmed = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        &code,
-        "--store",
-        source_path.to_str().unwrap(),
-    ]);
-    assert!(
-        confirmed.status.success(),
-        "pairing confirmation failed: {}",
-        String::from_utf8_lossy(&confirmed.stderr)
-    );
+    // The restore test starts from a repaired source store. Pairing's journal
+    // write is tested at the daemon confirmation handler.
+    let peer = PublicKey::from_hex(&fixture.compromise_peer).unwrap();
+    crate::common::seed_roster_class(&source_path, peer, Some("sim"), None);
+    let repair = serde_json::json!({"peer_pubkey_hex":fixture.compromise_peer,"at_ms":fed_core::time::now_ms(),"repaired":true});
+    std::fs::write(
+        &journal_src,
+        format!("{}\n{repair}\n", lines_after_retire[0]),
+    )
+    .unwrap();
 
     let lines_after_repair: Vec<String> = std::fs::read_to_string(&journal_src)
         .unwrap()
@@ -2210,567 +2217,6 @@ fn trust_import_refuses_malformed_roster_retirement_journal_line_by_number() {
 }
 
 #[test]
-fn registry_pair_command_resolves_default_store_and_confirms_into_it() {
-    let temp = TempDir::new("registry-pair-command");
-    let local_key = temp.path.join("local.key");
-    let (local_hex, _) = keygen(&local_key);
-    let (phone_hex, phone_fingerprint) = keygen(&temp.path.join("phone.key"));
-    let store_path = temp.path.join("data/cortexkit/callosum/store.db");
-    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-    let phone = PublicKey::from_hex(&phone_hex).unwrap();
-    {
-        let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-        let own = DeviceKeypair::load(&local_key).unwrap();
-        store
-            .record_public_key(own.public(), own.cloud_signing_public_hex())
-            .unwrap();
-        store
-            .edit_device_configuration(|state| {
-                state.groups.insert(
-                    "reader".into(),
-                    fed_module::store::PermissionGroup::default(),
-                );
-                Ok(())
-            })
-            .unwrap();
-        store
-            .rdv_apply_authoritative_registry_row_with_name(
-                (phone, &[], Some(1), Some("phone-enrollment"), false),
-                1,
-                Some("ios"),
-                Some("My phone"),
-            )
-            .unwrap();
-    }
-    let command = || {
-        let mut command = cli_command();
-        command
-            .env("HOME", &temp.path)
-            .env("XDG_DATA_HOME", temp.path.join("data"))
-            .env_remove("FED_STORE_PATH");
-        command
-    };
-    let no_terminal = command()
-        .arg("pair")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert!(!no_terminal.status.success());
-    assert!(String::from_utf8_lossy(&no_terminal.stderr).contains("--device <fingerprint>"));
-    let opened = command()
-        .args([
-            "pair",
-            "--device",
-            &phone_fingerprint,
-            "--class",
-            "phone",
-            "--expose-profile",
-            "reader",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        opened.status.success(),
-        "{}",
-        String::from_utf8_lossy(&opened.stderr)
-    );
-    let code =
-        fed_core::identity::verification_code(PublicKey::from_hex(&local_hex).unwrap(), phone);
-    assert_eq!(
-        String::from_utf8_lossy(&opened.stdout).lines().next(),
-        Some(code.as_str())
-    );
-    let mismatch = command()
-        .args([
-            "pair",
-            "--device",
-            &phone_fingerprint,
-            "--confirm-code",
-            "wrong",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(mismatch.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8_lossy(&mismatch.stdout),
-        "That code doesn't match. Nothing was paired.\n"
-    );
-    assert!(mismatch.stderr.is_empty());
-    assert!(
-        fed_module::store::device_configuration_cli_read(&store_path)
-            .unwrap()
-            .devices
-            .is_empty()
-    );
-    assert!(!pairing_window_open(&store_path, &phone_hex));
-    let opened = command()
-        .args([
-            "pair",
-            "--device",
-            &phone_fingerprint,
-            "--class",
-            "phone",
-            "--expose-profile",
-            "reader",
-        ])
-        .output()
-        .unwrap();
-    assert!(opened.status.success());
-    let confirmed = command()
-        .env("FED_STORE_PATH", &store_path)
-        .env("XDG_DATA_HOME", temp.path.join("absent-data-home"))
-        .args([
-            "pair",
-            "--device",
-            &phone_fingerprint,
-            "--confirm-code",
-            &code.replace('-', " "),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        confirmed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&confirmed.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&confirmed.stdout),
-        "Paired My phone.\n"
-    );
-    let paired = fed_module::store::device_configuration_cli_read(&store_path).unwrap();
-    assert_eq!(paired.devices[0].public_key, phone);
-    assert_eq!(
-        paired.devices[0].permission_group.as_deref(),
-        Some("reader")
-    );
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    assert_eq!(
-        store.roster_entry(phone).unwrap().unwrap().provenance,
-        Provenance::Local(LocalTrust::Verified)
-    );
-}
-
-#[test]
-fn fed_cli_pairs_and_gates_exposure_end_to_end() {
-    let temp = TempDir::new("pair");
-    let a_key = temp.path.join("a.key");
-    let b_key = temp.path.join("b.key");
-    let a_store = temp.path.join("a-store.db");
-    let b_store = temp.path.join("b-store.db");
-
-    let (a_pub, a_fp) = keygen(&a_key);
-    let (b_pub, _b_fp) = keygen(&b_key);
-    seed_cli_identity(&a_store, &a_key);
-    seed_cli_identity(&b_store, &b_key);
-
-    let refused = run(&["fingerprint", a_key.to_str().unwrap()]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("fingerprint [--store <store-path>]"));
-
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "box-b",
-        "--pubkey",
-        &b_pub,
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "box-a",
-        "--pubkey",
-        &a_pub,
-        "--address",
-        "127.0.0.1:7841",
-        "--store",
-        b_store.to_str().unwrap(),
-    ]);
-
-    assert_eq!(
-        stdout(&["fingerprint", "--store", a_store.to_str().unwrap()]).trim(),
-        a_fp
-    );
-    for path in [&a_store, &b_store] {
-        fed_module::store::device_configuration_cli_write(path, |state| {
-            state.groups.insert(
-                "shared".into(),
-                fed_module::store::PermissionGroup::default(),
-            );
-            state.devices[0].permission_group = Some("shared".into());
-            Ok(())
-        })
-        .unwrap();
-    }
-
-    let code_a = stdout(&[
-        "verify-code",
-        "--peer",
-        "box-b",
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    let code_b = stdout(&[
-        "verify-code",
-        "--peer",
-        "box-a",
-        "--store",
-        b_store.to_str().unwrap(),
-    ]);
-    assert_eq!(code_a, code_b);
-
-    run_ok(&[
-        "expose",
-        "add",
-        "--profile",
-        "shared",
-        "--module",
-        "stub",
-        "--tool",
-        "stub_echo",
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    let unverified = load_stored_policy(&a_store);
-    assert!(!unverified.peers[0].exposes_tool(
-        "stub",
-        "stub_echo",
-        false,
-        &unverified.peers[0].expose,
-        None
-    ));
-
-    run_ok(&[
-        "pair",
-        "--peer",
-        "box-b",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "pair",
-        "--peer",
-        "box-a",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        b_store.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "pair",
-        "--peer",
-        "box-b",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        &code_a,
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "pair",
-        "--peer",
-        "box-a",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        &code_b,
-        "--store",
-        b_store.to_str().unwrap(),
-    ]);
-
-    run_ok(&[
-        "expose",
-        "add",
-        "--profile",
-        "shared",
-        "--module",
-        "stub",
-        "--tool",
-        "stub_echo",
-        "--store",
-        b_store.to_str().unwrap(),
-    ]);
-
-    let a_profile = load_stored_policy(&a_store);
-    let a_peer = &a_profile.peers[0];
-    assert!(a_peer.exposes_tool("stub", "stub_echo", true, &a_peer.expose, None));
-
-    let b_profile = load_stored_policy(&b_store);
-    let b_peer = &b_profile.peers[0];
-    assert!(b_peer.exposes_tool("stub", "stub_echo", true, &b_peer.expose, None));
-}
-
-#[test]
-fn fed_cli_pair_window_opens_and_clears_for_both_comparison_outcomes() {
-    let temp = TempDir::new("pair-window");
-    let local_key = temp.path.join("local.key");
-    let peer_key = temp.path.join("peer.key");
-    let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_pub, _) = keygen(&peer_key);
-    seed_cli_identity(&store_path, &local_key);
-
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer_pub,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let peer = PublicKey::from_hex(&peer_pub).unwrap();
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    assert!(store.roster_entry(peer).unwrap().is_none());
-    drop(store);
-
-    let initial = stdout(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let code = initial.lines().next().unwrap().to_string();
-    assert!(pairing_window_open(&store_path, &peer_pub));
-
-    let mismatch = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        "00000 00000 00000 00000 00000 00000",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert_eq!(mismatch.status.code(), Some(2));
-    assert!(!pairing_window_open(&store_path, &peer_pub));
-
-    run_ok(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert!(pairing_window_open(&store_path, &peer_pub));
-
-    let confirmed = stdout(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        &code,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert!(confirmed.contains("paired peer"));
-    assert!(!pairing_window_open(&store_path, &peer_pub));
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    let first_pairing = store.roster_entry(peer).unwrap().unwrap();
-    assert!(first_pairing.effective_verified());
-    assert_eq!(first_pairing.roster_version, 1);
-    assert!(first_pairing.reenrollment_enrollment_id.is_none());
-}
-
-fn open_pairing_fixture(tag: &str) -> (TempDir, PathBuf, String, String) {
-    let temp = TempDir::new(tag);
-    let key = temp.path.join("local.key");
-    keygen(&key);
-    let (peer, _) = keygen(&temp.path.join("peer.key"));
-    let store = temp.path.join("store.db");
-    seed_cli_identity(&store, &key);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer,
-        "--store",
-        store.to_str().unwrap(),
-    ]);
-    let opened = stdout(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--window",
-        "600",
-        "--class",
-        "sim",
-        "--store",
-        store.to_str().unwrap(),
-    ]);
-    let code = opened.lines().next().unwrap().to_owned();
-    (temp, store, peer, code)
-}
-
-#[test]
-fn pair_confirmation_does_not_require_window() {
-    let (_temp, store, peer, code) = open_pairing_fixture("confirm-without-window");
-    let output = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--confirm-code",
-        &code,
-        "--class",
-        "sim",
-        "--store",
-        store.to_str().unwrap(),
-    ]);
-    assert!(
-        output.status.success(),
-        "confirmation must not require --window: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let db = FedStore::open(&store_descriptor(&store)).unwrap();
-    assert!(db
-        .roster_entry(PublicKey::from_hex(&peer).unwrap())
-        .unwrap()
-        .unwrap()
-        .effective_verified());
-    drop(db);
-    assert!(!pairing_window_open(&store, &peer));
-}
-
-#[test]
-fn pair_mismatch_reports_window_closed_and_reopen_required() {
-    let (_temp, store, peer, _) = open_pairing_fixture("mismatch-message");
-    let output = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--window",
-        "600",
-        "--confirm-code",
-        "wrong",
-        "--class",
-        "sim",
-        "--store",
-        store.to_str().unwrap(),
-    ]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(!pairing_window_open(&store, &peer));
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("pairing window closed") && error.contains("open a new window"),
-        "mismatch must explain closure and reopening: {error}"
-    );
-}
-
-#[test]
-fn verify_code_confirm_accepts_explicit_store() {
-    let (temp, store, peer, _) = open_pairing_fixture("verify-explicit-store");
-    let output = cli_command()
-        .env_remove("FED_STORE_PATH")
-        .args([
-            "verify-code",
-            "--peer",
-            "peer",
-            "--confirm",
-            "--class",
-            "sim",
-            "--store",
-            store.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "verify-code must accept explicit store: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!pairing_window_open(&store, &peer));
-    for path in [
-        temp.path.join("missing.db"),
-        temp.path.join("unmigrated.db"),
-    ] {
-        if path.file_name().unwrap() == "unmigrated.db" {
-            rusqlite::Connection::open(&path).unwrap();
-        }
-        let existed = path.exists();
-        let output = cli_command()
-            .env_remove("FED_STORE_PATH")
-            .args([
-                "verify-code",
-                "--peer",
-                "peer",
-                "--confirm",
-                "--class",
-                "sim",
-                "--store",
-                path.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert_eq!(
-            path.exists(),
-            existed,
-            "confirmation must not create a store"
-        );
-        assert!(String::from_utf8_lossy(&output.stderr).contains("start callosum once"));
-    }
-}
-
-#[test]
-fn set_profile_repair_hint_names_pairing_window_code() {
-    let (_temp, store, _, _) = open_pairing_fixture("pairing-hint");
-    fed_module::store::device_configuration_cli_write(&store, |state| {
-        state.groups.insert(
-            "shared".into(),
-            fed_module::store::PermissionGroup::default(),
-        );
-        Ok(())
-    })
-    .unwrap();
-    let output = run(&[
-        "peer",
-        "set-profile",
-        "--peer",
-        "peer",
-        "--profile",
-        "shared",
-        "--store",
-        store.to_str().unwrap(),
-    ]);
-    assert_eq!(output.status.code(), Some(2));
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        error.contains("code printed") && error.contains("pairing window"),
-        "repair hint must name the pinned window code: {error}"
-    );
-}
-
-#[test]
 fn public_device_identity_remains_available_from_another_cwd() {
     let temp = TempDir::new("relative-key");
     let key = temp.path.join("device.key");
@@ -2799,341 +2245,6 @@ fn public_device_identity_remains_available_from_another_cwd() {
         PublicKey::from_hex(&public).unwrap().fingerprint(),
     );
 }
-
-#[test]
-fn fed_cli_expired_pairing_ceremony_cannot_grant_trust() {
-    let temp = TempDir::new("expired-pairing-ceremony");
-    let local_key = temp.path.join("local.key");
-    let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
-    seed_cli_identity(&store_path, &local_key);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer_pub,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-
-    let opened = stdout(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "0",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let code = opened.lines().next().unwrap();
-    assert!(!pairing_window_open(&store_path, &peer_pub));
-
-    let expired = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "0",
-        "--confirm-code",
-        code,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert_eq!(expired.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&expired.stderr).contains("expired"));
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    assert!(store
-        .roster_entry(PublicKey::from_hex(&peer_pub).unwrap())
-        .unwrap()
-        .is_none());
-}
-
-#[test]
-fn fed_cli_modern_first_contact_pairs_after_registry_sync() {
-    let temp = TempDir::new("modern-first-contact");
-    let local_key = temp.path.join("local.key");
-    let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
-    seed_cli_identity(&store_path, &local_key);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer_pub,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let peer = PublicKey::from_hex(&peer_pub).unwrap();
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    store
-        .rdv_apply_authoritative_registry_row(
-            peer,
-            &[],
-            Some(1),
-            Some("first-enrollment"),
-            1,
-            false,
-        )
-        .unwrap();
-    assert!(store.roster_entry(peer).unwrap().is_none());
-    drop(store);
-
-    let opened = stdout(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let code = opened.lines().next().unwrap();
-    let confirmed = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        code,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert!(
-        confirmed.status.success(),
-        "modern first-contact confirmation failed: {}",
-        String::from_utf8_lossy(&confirmed.stderr)
-    );
-
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    let granted = store.roster_entry(peer).unwrap().unwrap();
-    assert_eq!(granted.provenance, Provenance::Local(LocalTrust::Verified));
-    assert_eq!(granted.roster_version, 1);
-    assert_eq!(
-        granted.reenrollment_enrollment_id.as_deref(),
-        Some("first-enrollment")
-    );
-}
-
-#[test]
-fn fed_cli_first_contact_refuses_a_moved_registry_lineage() {
-    let temp = TempDir::new("first-contact-moved-lineage");
-    let local_key = temp.path.join("local.key");
-    let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
-    seed_cli_identity(&store_path, &local_key);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer_pub,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let peer = PublicKey::from_hex(&peer_pub).unwrap();
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    store
-        .rdv_apply_authoritative_registry_row(peer, &[], Some(1), Some("enrollment-a"), 1, false)
-        .unwrap();
-    drop(store);
-
-    let opened = stdout(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let code = opened.lines().next().unwrap();
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    store
-        .rdv_apply_authoritative_registry_row(peer, &[], Some(2), Some("enrollment-b"), 2, false)
-        .unwrap();
-    drop(store);
-
-    let stale = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        code,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert_eq!(stale.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    assert!(store.roster_entry(peer).unwrap().is_none());
-}
-
-#[test]
-fn fed_cli_stale_null_ceremony_cannot_verify_a_reenrollment() {
-    let temp = TempDir::new("stale-null-ceremony");
-    let local_key = temp.path.join("local.key");
-    let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
-    seed_cli_identity(&store_path, &local_key);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer_pub,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let peer = PublicKey::from_hex(&peer_pub).unwrap();
-    let code = stdout(&[
-        "verify-code",
-        "--peer",
-        "peer",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-
-    run_ok(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    assert!(store.roster_entry(peer).unwrap().is_none());
-    store
-        .rdv_append_tombstone(&LocalTombstoneRecord {
-            x25519_pubkey_hex: peer_pub.clone(),
-            enrollment_id: "enrollment-old".into(),
-            generation: DecimalString::from(1),
-            supersession_generation: Some(DecimalString::from(3)),
-            issued_at_ms: DecimalString::from(1),
-        })
-        .unwrap();
-    let mut replacement = RosterEntry::local(LocalTrust::Pending, 0);
-    replacement.reenrollment_enrollment_id = Some("enrollment-replacement".into());
-    let replacement = store.roster_commit(peer, replacement).unwrap();
-    assert_eq!(replacement.roster_version, 1);
-    store
-        .rdv_record_supersession(peer, 5, "enrollment-replacement", 10)
-        .unwrap();
-    drop(store);
-
-    let stale = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        &code,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert_eq!(stale.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    let current = store.roster_entry(peer).unwrap().unwrap();
-    assert!(!current.effective_verified());
-    assert_eq!(current.roster_version, 1);
-    assert_eq!(
-        current.reenrollment_enrollment_id.as_deref(),
-        Some("enrollment-replacement")
-    );
-}
-
-#[test]
-fn verify_code_confirm_requires_and_consumes_a_pairing_ceremony() {
-    let temp = TempDir::new("verify-code-ceremony");
-    let local_key = temp.path.join("local.key");
-    let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
-    seed_cli_identity(&store_path, &local_key);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer_pub,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-
-    let missing = run_with_store(
-        &[
-            "verify-code",
-            "--peer",
-            "peer",
-            "--confirm",
-            "--class",
-            "sim",
-        ],
-        &store_path,
-    );
-    assert_eq!(missing.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("ceremony"));
-
-    run_ok(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let confirmed = run_with_store(
-        &[
-            "verify-code",
-            "--peer",
-            "peer",
-            "--confirm",
-            "--class",
-            "sim",
-        ],
-        &store_path,
-    );
-    assert!(confirmed.status.success());
-    assert!(!pairing_window_open(&store_path, &peer_pub));
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    assert!(store
-        .roster_entry(PublicKey::from_hex(&peer_pub).unwrap())
-        .unwrap()
-        .unwrap()
-        .effective_verified());
-}
-
 fn signed_enrollment_response(key_id: &str, device: PublicKey) -> EnrollmentResponse {
     let key = AccountSigningKeyPair::from_seed(key_id, [7; 32]);
     let payload = serde_json::json!({"type":"registry_snapshot","devices":[]});
@@ -3460,60 +2571,6 @@ fn fed_cli_removed_key_commands_cannot_write_identity() {
 }
 
 #[test]
-fn fed_cli_verify_code_detects_swapped_keys() {
-    let temp = TempDir::new("mitm");
-    let a_key = temp.path.join("a.key");
-    let b_key = temp.path.join("b.key");
-    let c_key = temp.path.join("c.key");
-    let a_store = temp.path.join("a-store.db");
-    let b_store = temp.path.join("b-store.db");
-
-    let (a_pub, _) = keygen(&a_key);
-    let (b_pub, _) = keygen(&b_key);
-    let (c_pub, _) = keygen(&c_key);
-    seed_cli_identity(&a_store, &a_key);
-    seed_cli_identity(&b_store, &b_key);
-
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "box-b",
-        "--pubkey",
-        &c_pub,
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "box-a",
-        "--pubkey",
-        &a_pub,
-        "--address",
-        "127.0.0.1:7841",
-        "--store",
-        b_store.to_str().unwrap(),
-    ]);
-
-    let code_a = stdout(&[
-        "verify-code",
-        "--peer",
-        "box-b",
-        "--store",
-        a_store.to_str().unwrap(),
-    ]);
-    let code_b = stdout(&[
-        "verify-code",
-        "--peer",
-        "box-a",
-        "--store",
-        b_store.to_str().unwrap(),
-    ]);
-    assert_ne!(code_a, code_b);
-    assert_ne!(a_pub, b_pub);
-}
-
-#[test]
 fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     let temp = TempDir::new("roster");
     let local_key = temp.path.join("local.key");
@@ -3607,133 +2664,6 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     assert!(String::from_utf8_lossy(&unavailable.stdout).contains("profile_peer=yes"));
 }
 
-#[test]
-fn fed_cli_reenrollment_pairing_is_conditional_and_devices_surface_pending() {
-    let temp = TempDir::new("reenrollment-pair");
-    let local_key = temp.path.join("local.key");
-    let store_path = temp.path.join("store.db");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_pub, _) = keygen(&temp.path.join("peer.key"));
-    seed_cli_identity(&store_path, &local_key);
-    run_ok(&[
-        "add-peer",
-        "--name",
-        "peer",
-        "--pubkey",
-        &peer_pub,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let peer = PublicKey::from_hex(&peer_pub).unwrap();
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
-    pending.reenrollment_enrollment_id = Some("enrollment-a".into());
-    store.roster_commit(peer, pending).unwrap();
-    store
-        .rdv_append_tombstone(&LocalTombstoneRecord {
-            x25519_pubkey_hex: peer_pub.clone(),
-            enrollment_id: "enrollment-old".into(),
-            generation: DecimalString::from(1),
-            supersession_generation: Some(DecimalString::from(3)),
-            issued_at_ms: DecimalString::from(1),
-        })
-        .unwrap();
-    store
-        .rdv_record_supersession(peer, 5, "enrollment-a", 10)
-        .unwrap();
-    drop(store);
-
-    let devices = run_ok(&["devices", "--store", store_path.to_str().unwrap()]);
-    assert!(String::from_utf8_lossy(&devices.stdout)
-        .contains("previously removed device re-enrolling — re-pair required"));
-    let code = stdout(&[
-        "verify-code",
-        "--peer",
-        "peer",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    run_ok(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        &code,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    assert!(store
-        .roster_entry(peer)
-        .unwrap()
-        .unwrap()
-        .effective_verified());
-    let mut second = RosterEntry::local(LocalTrust::Pending, 0);
-    second.reenrollment_enrollment_id = Some("enrollment-b".into());
-    store.roster_commit(peer, second).unwrap();
-    store
-        .rdv_record_supersession(peer, 7, "enrollment-b", 11)
-        .unwrap();
-    drop(store);
-
-    run_ok(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    let mut third = RosterEntry::local(LocalTrust::Pending, 0);
-    third.reenrollment_enrollment_id = Some("enrollment-c".into());
-    store.roster_commit(peer, third).unwrap();
-    store
-        .rdv_record_supersession(peer, 9, "enrollment-c", 12)
-        .unwrap();
-    drop(store);
-    let stale = run(&[
-        "pair",
-        "--peer",
-        "peer",
-        "--class",
-        "sim",
-        "--window",
-        "600",
-        "--confirm-code",
-        &code,
-        "--store",
-        store_path.to_str().unwrap(),
-    ]);
-    assert_eq!(stale.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    let current = store.roster_entry(peer).unwrap().unwrap();
-    assert!(!current.effective_verified());
-    assert_eq!(
-        current.reenrollment_enrollment_id.as_deref(),
-        Some("enrollment-c")
-    );
-}
-
 fn keygen(path: &Path) -> (String, String) {
     let key = DeviceKeypair::generate().unwrap();
     key.save(path).unwrap();
@@ -3760,7 +2690,7 @@ fn seed_cli_identity(store: &Path, key: &Path) {
 
 fn seed_stored_peer(store: &Path, own_path: &Path, name: &str, peer_hex: &str) {
     seed_cli_identity(store, own_path);
-    fed_module::store::device_configuration_cli_write(store, |state| {
+    crate::common::edit_device_fixture(store, |state| {
         state.devices.push(fed_module::store::PairedDevice {
             name: name.into(),
             public_key: PublicKey::from_hex(peer_hex).unwrap(),
@@ -3768,40 +2698,7 @@ fn seed_stored_peer(store: &Path, own_path: &Path, name: &str, peer_hex: &str) {
             bind_session: "s".into(),
             permission_group: None,
         });
-        Ok(())
-    })
-    .unwrap();
-}
-
-fn load_stored_policy(store: &Path) -> Profile {
-    let own = fed_module::store::identity_cli_public_key(store).unwrap();
-    fed_module::store::device_configuration_cli_read(store)
-        .unwrap()
-        .policy(own, |_| Default::default())
-        .unwrap()
-}
-
-fn pairing_window_open(path: &Path, peer_pubkey_hex: &str) -> bool {
-    let store = FedStore::open(&store_descriptor(path)).unwrap();
-    store
-        .rdv_pairing_window_open(
-            peer_pubkey_hex,
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis(),
-            )
-            .unwrap(),
-        )
-        .unwrap()
-}
-
-fn stdout(args: &[&str]) -> String {
-    String::from_utf8(run_ok(args).stdout)
-        .unwrap()
-        .trim()
-        .to_string()
+    });
 }
 
 fn daemon_enroll(
@@ -4077,7 +2974,7 @@ fn cli_defaults_roster_list_accepts_vault_exposure_for_a_default_store_computer(
     let (_local_pub, _) = keygen(&local_key);
     let (computer_hex, _) = keygen(&temp.path.join("computer.key"));
     seed_stored_peer(&store_path, &local_key, "computer", &computer_hex);
-    fed_module::store::device_configuration_cli_write(&store_path, |state| {
+    crate::common::edit_device_fixture(&store_path, |state| {
         state.groups.insert(
             "computer-vault".into(),
             fed_module::store::PermissionGroup {
@@ -4088,25 +2985,9 @@ fn cli_defaults_roster_list_accepts_vault_exposure_for_a_default_store_computer(
             },
         );
         state.devices[0].permission_group = Some("computer-vault".into());
-        Ok(())
-    })
-    .unwrap();
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
+    });
     let computer = PublicKey::from_hex(&computer_hex).unwrap();
-    let committed = store
-        .roster_commit(computer, RosterEntry::local(LocalTrust::Verified, 0))
-        .unwrap();
-    drop(store);
-    // Ordinary roster writes never set a class; the class comes only from the
-    // operator's class write, as `roster set-class` does.
-    fed_module::store::roster_cli_set_class(
-        &store_path,
-        computer,
-        committed.roster_version,
-        None,
-        "computer",
-    )
-    .unwrap();
+    crate::common::seed_roster_class(&store_path, computer, Some("computer"), None);
     let output = cli_command()
         .env("HOME", &home)
         .env("XDG_DATA_HOME", &data)
@@ -4406,57 +3287,4 @@ fn cli_defaults_roster_retire_uses_daemon_paths() {
         !missing_default.exists(),
         "refusing a missing default store must not create it"
     );
-}
-
-/// `roster set-class <name>` without variables resolves the name via the
-/// default store and the daemon store default.
-#[test]
-fn cli_defaults_set_class_resolves_stored_device_name() {
-    use std::io::Write as _;
-    let temp = TempDir::new("cli-defaults-set-class");
-    let home = temp.path.join("home");
-    let data = temp.path.join("data");
-    let store_path = data.join("cortexkit/callosum/store.db");
-    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-    let local_key = temp.path.join("local.key");
-    let (_local_pub, _) = keygen(&local_key);
-    let (peer_hex, _) = keygen(&temp.path.join("peer.key"));
-    seed_stored_peer(&store_path, &local_key, "peer", &peer_hex);
-    let store = FedStore::open(&store_descriptor(&store_path)).unwrap();
-    let peer = PublicKey::from_hex(&peer_hex).unwrap();
-    store
-        .roster_upsert(peer, RosterEntry::local(LocalTrust::Verified, 1))
-        .unwrap();
-    drop(store);
-    let mut child = cli_command()
-        .env("HOME", &home)
-        .env("XDG_DATA_HOME", &data)
-        .env_remove("FED_STORE_PATH")
-        .args(["roster", "set-class", "peer", "phone"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "set-class with defaults failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        stdout.contains("name: peer") && stdout.contains(&peer.fingerprint()),
-        "default store name not resolved: {stdout}"
-    );
-    let stored: Option<String> = rusqlite::Connection::open(&store_path)
-        .unwrap()
-        .query_row(
-            "SELECT device_class FROM roster WHERE peer_pubkey_hex = ?1",
-            [&peer_hex],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(stored.as_deref(), Some("phone"));
 }

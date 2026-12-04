@@ -151,25 +151,12 @@ fn seed_machine_pairing(
     peer: fed_core::identity::PublicKey,
     peer_id: &subc_protocol::MachineId,
 ) {
-    use fed_module::store::{
-        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
-        RdvPairingConfirmationOutcome,
-    };
     std::fs::write(
         rig.join("data/cortexkit/machine-id"),
         format!("{}\n", local_id.as_str()),
     )
     .unwrap();
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    rdv_cli_begin_pairing_ceremony_for_machine(store, peer, now_ms + 60_000, Some(peer_id))
-        .unwrap();
-    assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_machine(store, peer, Some(peer_id)).unwrap(),
-        RdvPairingConfirmationOutcome::Granted
-    );
+    crate::common::seed_roster_class(store, peer, Some("computer"), Some(peer_id.as_str()));
 }
 
 async fn start_fed_rig_with_grace(

@@ -417,11 +417,15 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    fed_module::store::device_configuration_cli_write(&rig.store_path(), |state| {
-        state.devices[0].name = "Renamed locally".into();
-        Ok(())
-    })
-    .unwrap();
+    let connection = rusqlite::Connection::open(rig.store_path()).unwrap();
+    connection
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+        UPDATE paired_devices SET name = 'Renamed locally';
+        UPDATE device_configuration_state SET revision = revision + 1 WHERE id = 0;
+        COMMIT;",
+        )
+        .unwrap();
     // Absence is intentionally a short observation; the positive wait below
     // proves the rename was applied after the mutation finished.
     tokio::time::sleep(Duration::from_millis(200)).await;

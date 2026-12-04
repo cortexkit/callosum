@@ -4,6 +4,7 @@ use super::*;
 /// opens. The confirmation command later consumes this exact ceremony snapshot.
 ///
 /// Pins no peer machine id: the code is v1 and confirmation binds none.
+#[cfg(test)]
 pub fn rdv_cli_begin_pairing_ceremony(
     path: &Path,
     peer: PublicKey,
@@ -16,32 +17,22 @@ pub fn rdv_cli_begin_pairing_ceremony(
 /// the peer machine id the verification code is computed over (`None` for a
 /// v1 code). Confirmation must present the same id, so it can never bind a
 /// different id from the one the operator compared.
+#[cfg(test)]
 pub fn rdv_cli_begin_pairing_ceremony_for_machine(
     path: &Path,
     peer: PublicKey,
     expires_at_ms: u64,
     expected_machine_id: Option<&MachineId>,
 ) -> Result<(), StoreError> {
-    begin_pairing(path, peer, expires_at_ms, expected_machine_id, None)
+    begin_pairing(path, peer, expires_at_ms, expected_machine_id)
 }
 
-pub(crate) fn rdv_cli_begin_registry_pair(
-    path: &Path,
-    peer: PublicKey,
-    expires: u64,
-    name: &str,
-    group: &str,
-    class: &str,
-) -> Result<(), StoreError> {
-    begin_pairing(path, peer, expires, None, Some((name, group, class)))
-}
-
+#[cfg(test)]
 fn begin_pairing(
     path: &Path,
     peer: PublicKey,
     expires_at_ms: u64,
     expected_machine_id: Option<&MachineId>,
-    device: Option<(&str, &str, &str)>,
 ) -> Result<(), StoreError> {
     let expires_at_ms = i64::try_from(expires_at_ms)
         .map_err(|_| StoreError::Backend("pairing-window expiry exceeds SQLite INTEGER".into()))?;
@@ -103,19 +94,6 @@ fn begin_pairing(
             ],
         )
         .map_err(|error| StoreError::Backend(format!("write pairing ceremony: {error}")))?;
-    if table_has_column(&transaction, "rdv_pairing_ceremonies", "device_name")
-        .map_err(|error| StoreError::Backend(error.to_string()))?
-    {
-        let (name, group, class) = device.map_or((None, None, None), |(name, group, class)| {
-            (Some(name), Some(group), Some(class))
-        });
-        transaction.execute("UPDATE rdv_pairing_ceremonies SET device_name = ?2, device_group = ?3, device_class = ?4 WHERE peer_pubkey_hex = ?1",
-            rusqlite::params![peer.to_hex(), name, group, class]).map_err(|error| StoreError::Backend(error.to_string()))?;
-    } else if device.is_some() {
-        return Err(StoreError::Backend(
-            "start the current daemon to migrate the device store".into(),
-        ));
-    }
     transaction
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit pairing ceremony: {error}")))
@@ -214,6 +192,7 @@ fn open_daemon_migrated_store_with(
 /// schema v34: the ceremony has nowhere to pin what the code covered. The
 /// probes are the columns themselves rather than a version number, so they
 /// test exactly what the ceremony is about to use.
+#[cfg(test)]
 pub(super) fn refuse_pre_ceremony_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     if !table_has_column(conn, "roster", "peer_machine_id")? {
         return Err(StoreError::Backend(
@@ -235,6 +214,7 @@ pub(super) fn refuse_pre_ceremony_schema(conn: &rusqlite::Connection) -> Result<
     refuse_pre_device_class_schema(conn)
 }
 
+#[cfg(test)]
 fn refuse_pre_device_class_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     if !table_has_column(conn, "roster", "device_class")? {
         return Err(StoreError::Backend(
@@ -244,31 +224,9 @@ fn refuse_pre_device_class_schema(conn: &rusqlite::Connection) -> Result<(), Sto
     Ok(())
 }
 
-/// Resolve fingerprints from durable rows without requiring a profile name.
-pub fn roster_cli_class_peers(path: &Path) -> Result<Vec<PublicKey>, StoreError> {
-    let conn = open_daemon_migrated_store_read_only(path)?;
-    refuse_pre_device_class_schema(&conn)?;
-    roster_entries_conn(&conn)
-        .map(|rows| rows.into_iter().map(|(peer, _)| peer).collect())
-        .map_err(|error| StoreError::Backend(format!("read roster class peers: {error}")))
-}
-
-/// Read the binding shown to the operator before a NULL-only backfill.
-pub fn roster_cli_class_binding(
-    path: &Path,
-    peer: PublicKey,
-) -> Result<(Option<String>, Option<String>, u64), StoreError> {
-    let conn = open_daemon_migrated_store_read_only(path)?;
-    refuse_pre_device_class_schema(&conn)?;
-    conn.query_row(
-        "SELECT device_class, peer_machine_id, roster_version FROM roster WHERE peer_pubkey_hex = ?1",
-        [peer.to_hex()],
-        |row| Ok((row.get(0)?, row.get(1)?, sql_unsigned(row, 2)?)),
-    ).map_err(|error| StoreError::Backend(format!("read roster class binding: {error}")))
-}
-
 /// Fill only the row and binding the operator inspected. A re-pair or another
 /// backfill during the prompt must not change the subject of the confirmation.
+#[cfg(test)]
 pub fn roster_cli_set_class(
     path: &Path,
     peer: PublicKey,
@@ -295,6 +253,7 @@ pub fn roster_cli_set_class(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn rdv_cli_pairing_ceremony(
     path: &Path,
     peer: PublicKey,
@@ -304,6 +263,7 @@ pub fn rdv_cli_pairing_ceremony(
     read_pairing_ceremony(&conn, &peer.to_hex())
 }
 
+#[cfg(test)]
 fn read_pairing_ceremony(
     conn: &rusqlite::Connection,
     peer_pubkey_hex: &str,
@@ -330,6 +290,7 @@ fn read_pairing_ceremony(
 ///
 /// Confirms a v1 code: binds no peer machine id, and a ceremony that pinned
 /// one is stale.
+#[cfg(test)]
 pub fn rdv_cli_confirm_pairing_ceremony(
     path: &Path,
     peer: PublicKey,
@@ -341,6 +302,7 @@ pub fn rdv_cli_confirm_pairing_ceremony(
 /// peer's id under a v2 code, `None` under v1. It must equal the id pinned
 /// when the window opened, or the ceremony is stale. On success the row's
 /// binding is set to exactly this value, NULL included.
+#[cfg(test)]
 pub fn rdv_cli_confirm_pairing_ceremony_for_machine(
     path: &Path,
     peer: PublicKey,
@@ -350,6 +312,7 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_machine(
 }
 
 /// Confirm with the operator's declared class in the same transaction as trust.
+#[cfg(test)]
 pub fn rdv_cli_confirm_pairing_ceremony_for_device(
     path: &Path,
     peer: PublicKey,
@@ -378,6 +341,7 @@ pub fn rdv_cli_confirm_pairing_ceremony_for_device(
 /// The shared confirmation. `device_class` is the class the operator
 /// declared; only the older wrappers that predate classes pass `None`, which
 /// leaves the stored class as it is.
+#[cfg(test)]
 pub(super) fn rdv_cli_confirm_pairing_ceremony_with_clock(
     path: &Path,
     peer: PublicKey,
@@ -385,23 +349,15 @@ pub(super) fn rdv_cli_confirm_pairing_ceremony_with_clock(
     device_class: Option<&str>,
     now: impl FnOnce() -> u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    confirm_pairing(path, peer, machine_id, device_class, None, now)
+    confirm_pairing(path, peer, machine_id, device_class, now)
 }
 
-pub(crate) fn rdv_cli_confirm_registry_pair(
-    path: &Path,
-    peer: PublicKey,
-    own: PublicKey,
-) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    confirm_pairing(path, peer, None, None, Some(own), now_unix_ms)
-}
-
+#[cfg(test)]
 fn confirm_pairing(
     path: &Path,
     peer: PublicKey,
     machine_id: Option<&MachineId>,
     device_class: Option<&str>,
-    registry_owner: Option<PublicKey>,
     now: impl FnOnce() -> u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
     let peer_pubkey_hex = peer.to_hex();
@@ -415,20 +371,6 @@ fn confirm_pairing(
     let transaction = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(format!("begin pairing confirmation: {error}")))?;
-    let registry_device = if registry_owner.is_some() {
-        transaction.query_row(
-            "SELECT device_name, device_group, device_class FROM rdv_pairing_ceremonies
-              WHERE peer_pubkey_hex = ?1 AND device_name IS NOT NULL AND device_group IS NOT NULL AND device_class IS NOT NULL",
-            [peer_pubkey_hex], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
-        ).optional().map_err(|error| StoreError::Backend(format!("read registry pairing intent: {error}")))?
-    } else {
-        None
-    };
-    if registry_owner.is_some() && registry_device.is_none() {
-        return Ok(RdvPairingConfirmationOutcome::Missing);
-    }
-    let device_class =
-        device_class.or_else(|| registry_device.as_ref().map(|(_, _, class)| class.as_str()));
     let expires_at_ms: Option<i64> = transaction
         .query_row(
             "SELECT expires_at_ms FROM rdv_pairing_windows WHERE peer_pubkey_hex = ?1",
@@ -498,24 +440,6 @@ fn confirm_pairing(
                             .map_err(|error| {
                             StoreError::Backend(format!("enable paired automatic shares: {error}"))
                         })?;
-                    }
-                    if let (Some(own), Some((name, group, _))) = (registry_owner, &registry_device)
-                    {
-                        if transaction.query_row("SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)", [peer_pubkey_hex], |row| row.get::<_, bool>(0)).map_err(|error| StoreError::Backend(error.to_string()))? {
-                            return Ok(RdvPairingConfirmationOutcome::Stale);
-                        }
-                        super::paired_devices::record_paired_device(
-                            &transaction,
-                            own,
-                            PairedDevice {
-                                public_key: peer,
-                                name: name.clone(),
-                                address: None,
-                                bind_session: String::new(),
-                                permission_group: Some(group.clone()),
-                            },
-                        )
-                        .map_err(|error| StoreError::Backend(error.to_string()))?;
                     }
                     RdvPairingConfirmationOutcome::Granted
                 } else {
@@ -791,6 +715,7 @@ fn retire_roster_entry(
     Ok(outcome)
 }
 
+#[cfg(test)]
 fn consume_pairing_ceremony_tx(
     transaction: &rusqlite::Transaction<'_>,
     peer_pubkey_hex: &str,

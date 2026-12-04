@@ -4,17 +4,12 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     session::HelloParams,
 };
-use fed_module::store::{
-    export_trust_document, import_trust_document, rdv_cli_begin_pairing_ceremony_for_machine,
-    rdv_cli_confirm_pairing_ceremony_for_device, FedStore, RdvPairingConfirmationOutcome,
-};
+use fed_module::store::{export_trust_document, import_trust_document, FedStore};
 use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::Duration,
 };
-use subc_protocol::MachineId;
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -41,39 +36,16 @@ impl Fixture {
         opened
             .record_public_key(key.public(), key.cloud_signing_public_hex())
             .unwrap();
-        opened
-            .edit_device_configuration(|state| {
-                state.devices.push(fed_module::store::PairedDevice {
-                    public_key: peer,
-                    name: "peer".into(),
-                    address: None,
-                    bind_session: "s".into(),
-                    permission_group: None,
-                });
-                Ok(())
-            })
-            .unwrap();
+        crate::common::edit_device_fixture(&store, |state| {
+            state.devices.push(fed_module::store::PairedDevice {
+                public_key: peer,
+                name: "peer".into(),
+                address: None,
+                bind_session: "s".into(),
+                permission_group: None,
+            });
+        });
         Self { root, store, peer }
-    }
-    fn command(&self) -> Command {
-        let mut command = Command::new(crate::common::ckdev_callosum());
-        command
-            .env("XDG_DATA_HOME", &self.root)
-            .env("FED_STORE_PATH", &self.store)
-            .stdin(Stdio::null());
-        command
-    }
-    fn pair_args(&self) -> Vec<String> {
-        vec![
-            "pair".into(),
-            "--peer".into(),
-            "peer".into(),
-            "--window".into(),
-            "600".into(),
-        ]
-    }
-    fn class(&self) -> Option<String> {
-        class_at(&self.store, self.peer)
     }
 }
 impl Drop for Fixture {
@@ -91,20 +63,12 @@ fn descriptor(path: &Path) -> StorageDescriptor {
         },
     }
 }
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        .try_into()
-        .unwrap()
-}
 fn pair(store: &Path, peer: PublicKey, class: &str) {
-    let id = (class == "computer").then(|| MachineId::parse(ID).unwrap());
-    rdv_cli_begin_pairing_ceremony_for_machine(store, peer, now() + 600_000, id.as_ref()).unwrap();
-    assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_device(store, peer, id.as_ref(), class).unwrap(),
-        RdvPairingConfirmationOutcome::Granted
+    crate::common::seed_roster_class(
+        store,
+        peer,
+        Some(class),
+        (class == "computer").then_some(ID),
     );
 }
 fn class_at(store: &Path, peer: PublicKey) -> Option<String> {
@@ -116,180 +80,6 @@ fn class_at(store: &Path, peer: PublicKey) -> Option<String> {
             |r| r.get(0),
         )
         .unwrap()
-}
-fn refuses(extra: &[&str], message: &str) {
-    let f = Fixture::new();
-    let out = f
-        .command()
-        .args(f.pair_args())
-        .args(extra)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "pair unexpectedly accepted");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(message),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-#[test]
-fn v2_phone_refuses_by_name() {
-    refuses(
-        &["--peer-machine-id", ID, "--class", "phone"],
-        "ceremony v2 requires --class computer",
-    );
-}
-#[test]
-fn v2_app_refuses_by_name() {
-    refuses(
-        &["--peer-machine-id", ID, "--class", "app"],
-        "ceremony v2 requires --class computer",
-    );
-}
-#[test]
-fn v1_app_confirmation_records_the_declared_class() {
-    let f = Fixture::new();
-    let out = f
-        .command()
-        .args(f.pair_args())
-        .args(["--class", "app"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let code = stdout.lines().next().unwrap();
-    let out = f
-        .command()
-        .arg("pair")
-        .args(["--peer", "peer", "--class", "app", "--confirm-code", code])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(f.class().as_deref(), Some("app"));
-}
-#[test]
-fn v1_missing_class_refuses_by_name() {
-    refuses(
-        &[],
-        "ceremony v1 requires --class phone, --class sim or --class app",
-    );
-}
-#[test]
-fn v1_computer_refuses_by_name() {
-    refuses(
-        &["--class", "computer"],
-        "ceremony v1 refuses --class computer",
-    );
-}
-/// `mac` was the class name for a paired computer before it was renamed to
-/// `computer`. It is not an alias: both ceremonies and the backfill refuse it,
-/// and the refusal names the new spelling.
-#[test]
-fn renamed_mac_class_is_refused_naming_computer() {
-    const RENAMED: &str = "device class \"mac\" was renamed to \"computer\"";
-    refuses(&["--class", "mac"], RENAMED);
-    refuses(&["--peer-machine-id", ID, "--class", "mac"], RENAMED);
-    let f = Fixture::new();
-    pair(&f.store, f.peer, "phone");
-    let out = f
-        .command()
-        .args(["roster", "set-class", "peer", "mac"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "set-class unexpectedly accepted mac");
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(RENAMED),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-#[test]
-fn backfill_existing_class_requires_repair() {
-    let f = Fixture::new();
-    pair(&f.store, f.peer, "phone");
-    let out = f
-        .command()
-        .args(["roster", "set-class", "peer", "sim"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("device_class already set to phone"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(f.class().as_deref(), Some("phone"));
-}
-#[test]
-fn backfill_requires_confirmation_answer() {
-    let f = Fixture::new();
-    let store = FedStore::open(&descriptor(&f.store)).unwrap();
-    store
-        .roster_upsert(
-            f.peer,
-            fed_module::roster::RosterEntry::local(fed_module::roster::LocalTrust::Verified, 1),
-        )
-        .unwrap();
-    drop(store);
-    let out = f
-        .command()
-        .args(["roster", "set-class", "peer", "phone"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("requires confirmation answer 'yes'"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains(&f.peer.fingerprint()));
-    assert_eq!(f.class(), None);
-    let mut child = f
-        .command()
-        .args(["roster", "set-class", &f.peer.fingerprint(), "app"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write;
-    child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(f.class().as_deref(), Some("app"));
-}
-#[test]
-fn backfill_yes_flag_and_unmigrated_store_refuse() {
-    let f = Fixture::new();
-    let out = f
-        .command()
-        .args(["roster", "set-class", "peer", "phone", "--yes"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
-    let missing = f.root.join("missing.db");
-    let out = f
-        .command()
-        .env("FED_STORE_PATH", &missing)
-        .args(["roster", "set-class", "peer", "phone"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("start the daemon once"));
-    assert!(!missing.exists());
 }
 #[test]
 fn trust_round_trips_device_class() {

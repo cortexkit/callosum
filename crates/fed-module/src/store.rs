@@ -2118,40 +2118,86 @@ mod migrations;
 use migrations::*;
 
 mod pairing_cli;
+#[cfg(test)]
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony;
+#[cfg(test)]
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony_for_machine;
+#[cfg(test)]
 pub use pairing_cli::rdv_cli_confirm_pairing_ceremony;
+#[cfg(test)]
 pub use pairing_cli::rdv_cli_confirm_pairing_ceremony_for_device;
+#[cfg(test)]
 pub use pairing_cli::rdv_cli_confirm_pairing_ceremony_for_machine;
+#[cfg(test)]
 pub use pairing_cli::rdv_cli_pairing_ceremony;
 pub use pairing_cli::rdv_cli_retire_roster_entry;
 pub use pairing_cli::rdv_cli_unpair_device;
-pub use pairing_cli::roster_cli_class_binding;
-pub use pairing_cli::roster_cli_class_peers;
 #[cfg(test)]
 pub use pairing_cli::roster_cli_compare_and_grant;
 pub use pairing_cli::roster_cli_reenrolled_pending;
+#[cfg(test)]
 pub use pairing_cli::roster_cli_set_class;
 use pairing_cli::*;
-pub(crate) use pairing_cli::{rdv_cli_begin_registry_pair, rdv_cli_confirm_registry_pair};
+
+#[cfg(test)]
+mod n1_ceremony_binding_tests;
+#[cfg(test)]
+mod n1_session_facts_tests;
+
+#[cfg(test)]
+struct TestDir {
+    path: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self { path }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
 
 mod paired_devices;
 #[cfg(test)]
+pub use paired_devices::device_configuration_cli_write;
+#[cfg(test)]
 use paired_devices::undo_paired_device_schema_fixture;
+pub(crate) use paired_devices::{add_unpaired_device, set_future_remote_pair_group};
 pub use paired_devices::{
-    device_configuration_cli_read, device_configuration_cli_write, DeviceConfiguration,
-    PairedDevice, PermissionGroup,
+    device_configuration_cli_read, DeviceConfiguration, PairedDevice, PermissionGroup,
 };
 
 mod rdv_cli;
+#[cfg(test)]
 pub use rdv_cli::rdv_cli_delete_pairing_window;
 pub use rdv_cli::rdv_cli_join_notices;
 pub use rdv_cli::rdv_cli_pairing_candidates;
 pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
+#[cfg(test)]
 pub use rdv_cli::rdv_cli_registry_pairing_devices;
 pub use rdv_cli::rdv_cli_registry_removal_card;
 pub use rdv_cli::rdv_cli_request_join_acks;
 pub use rdv_cli::rdv_cli_roster_list;
+#[cfg(test)]
 pub use rdv_cli::rdv_cli_upsert_pairing_window;
 use rdv_cli::*;
 pub use rdv_cli::{PairingCandidate, PairingCandidateState, PairingCandidates, COMPUTER_PLATFORMS};
@@ -2235,6 +2281,8 @@ source_files!(
         "store/store_retention_tests.rs",
         "store/store_schema_index_tests.rs",
         "store/remote_pair_tests.rs",
+        "store/n1_ceremony_binding_tests.rs",
+        "store/n1_session_facts_tests.rs",
         "store/store_tombstone_tests.rs",
         "store/store_tombstoned_many_tests.rs",
         "store/store_trust_tests.rs",

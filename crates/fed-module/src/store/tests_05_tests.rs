@@ -237,6 +237,109 @@
              before editing the expected list"
         );
     }
+    #[test]
+    fn production_cli_cannot_write_trust_or_widen_access() {
+        const DIRECT_WRITERS: &[&str] = &[
+            "roster_commit",
+            "roster_upsert",
+            "roster_commit_with_exposure",
+            "roster_commit_if_current_with_exposure",
+            "roster_commit_retry_with_exposure",
+            "roster_cli_compare_and_grant",
+            "roster_cli_compare_and_grant_tx",
+            "migrate_profile_verified",
+            "commit_legacy_device_import",
+            "roster_cli_set_class",
+            "roster_set_attestation",
+            "roster_set_attestation_conn",
+            "rdv_cli_begin_pairing_ceremony",
+            "rdv_cli_begin_pairing_ceremony_for_machine",
+            "rdv_cli_confirm_pairing_ceremony",
+            "rdv_cli_confirm_pairing_ceremony_for_machine",
+            "rdv_cli_confirm_pairing_ceremony_for_device",
+            "qr_cli_confirm",
+            "qr_cli_confirm_attest",
+            "qr_cli_confirm_managed",
+            "confirm_managed",
+            "device_configuration_cli_write",
+            "edit_device_configuration",
+            "commit_trust_edit",
+            "device_configuration_cli_write_with_roster",
+            "record_paired_device",
+        ];
+        fn violations(source: &str) -> Vec<&'static str> {
+            let production = store_trust_source(source);
+            let code = crate::source_scan::code(&production);
+            let identifiers: std::collections::BTreeSet<_> = code
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .collect();
+            let mut found: Vec<_> = DIRECT_WRITERS
+                .iter()
+                .copied()
+                .filter(|writer| identifiers.contains(writer))
+                .collect();
+            // Catch a direct SQL writer as well as a call to a store helper.
+            let sql: Vec<_> = production
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| !word.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            if sql.windows(2).any(|words| {
+                matches!(words[0].as_str(), "update" | "into")
+                    && matches!(
+                        words[1].as_str(),
+                        "roster"
+                            | "paired_devices"
+                            | "permission_groups"
+                            | "device_configuration_state"
+                    )
+            }) {
+                found.push("direct trust SQL");
+            }
+            found
+        }
+        assert_eq!(
+            violations("fn grant() { db.roster_commit(key, row); }"),
+            ["roster_commit"]
+        );
+        assert_eq!(
+            violations(
+                "fn widen() { tx.execute(\"UPDATE permission_groups SET expose = ?1\", args); }"
+            ),
+            ["direct trust SQL"]
+        );
+        assert!(violations("#[cfg(test)]\nfn seed() { roster_cli_set_class(); }\nfn restore() { import_trust_document(); }").is_empty());
+
+        // Scan children as well as the dispatcher so moving a write to a new
+        // CLI module cannot bypass the check. Import is the only offline trust
+        // writer; add-peer and the future remote-pair group command cannot add
+        // access to an existing verified device.
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut paths = vec![src.join("cli.rs"), src.join("cli")];
+        while let Some(path) = paths.pop() {
+            if path.is_dir() {
+                paths.extend(
+                    std::fs::read_dir(path)
+                        .unwrap()
+                        .map(|dir| dir.unwrap().path()),
+                );
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !path
+                    .file_stem()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with("_tests")
+            {
+                let source = std::fs::read_to_string(&path).unwrap();
+                assert!(
+                    violations(&source).is_empty(),
+                    "{} writes trust or access directly: {:?}",
+                    path.display(),
+                    violations(&source)
+                );
+            }
+        }
+    }
     #[cfg(test)]
     #[test]
     fn attested_lower_generation_releases_serving_quota() {

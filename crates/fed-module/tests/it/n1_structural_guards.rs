@@ -38,13 +38,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ("roster.rs", "record_session_facts_with_barrier"),
     // Schema: the migration that creates the column and the table.
     ("migrations.rs", "MIGRATIONS"),
-    // The pairing ceremony: its column probe for a store migrated before the
-    // column existed, the clone check, and the grant that writes the binding
-    // and clears the facts.
-    ("pairing_cli.rs", "refuse_pre_ceremony_schema"),
-    // Operator backfill displays the binding and compares it at the write.
-    ("pairing_cli.rs", "roster_cli_class_binding"),
-    ("pairing_cli.rs", "roster_cli_set_class"),
+    // Pairing checks for a clone, writes the binding and clears the facts.
     ("pairing_cli.rs", "refuse_machine_id_clone_tx"),
     ("pairing_cli.rs", "roster_cli_compare_and_grant_tx"),
     // The computer pairing ceremony (fed-wire 3.8): the window row carries the

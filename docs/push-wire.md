@@ -1785,10 +1785,46 @@ are not evidence that the vault is old: a successful module-secret list is
 required before any put, and a recorded public identity with neither a vault
 identity nor an import file refuses startup rather than silently replacing it.
 
+## Local roster and permission-group edits
+
+These mutations require the daemon-stamped direct caller. They are never
+federated, even if a permission group lists them.
+
+- `callosum.roster_set_class`: pass `peer` (stored name or fingerprint) and
+  `class` (`phone`, `sim`, `app` or `computer`). Returns `name`, `fingerprint`
+  and `class`.
+- `callosum.peer_set_profile`: pass `peer` (stored name) and `group` (existing
+  group name). Returns `{}`.
+- `callosum.expose_edit`: pass `add` (boolean), `group`, `module`, and one of
+  `tool` or `operation`. Returns `devices: [{name, verified}]`.
+
+Setting a class is NULL-only and asks `Set "<name>" as a <class>?`. Moving a
+verified device to a group that adds operations asks `Give "<name>" access to
+<n> more operations?`. Exposure and sharing are counted separately. Adding an
+entry to a group used by verified devices asks `Give the "<group>" group <n>
+more operations (used by <devices>)?`. Removing operations, changing groups
+without adding access, and configuring a group for an unpaired device do not
+ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
+the change at commit; a refusal or a change to the approved snapshot leaves
+the store unchanged.
+
+### Typed operator confirmation when no system prompt exists
+
+For the trust edits above and `pairing_qr_confirm`, omit `confirm` on the first
+request. Only if the daemon reports `unsupported_platform`, callosum returns
+`fed_operator_typed_confirmation_required` with `detail.summary` (the prompt
+text) and `detail.confirm` (an opaque token). Show the summary and obtain the
+person's typed approval before repeating the same request with that token in
+`params.confirm`. It is single-use, expires after two minutes, and binds the
+requested change and the store revision. An expired token or changed snapshot
+returns `fed_operator_confirmation_stale`; discard the token and start over.
+The second request still checks operator presence. A timeout, decline, or other
+prompt error is not permission to use typed confirmation.
+
 ## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
 
-These operations let the `ck` terminal pair a phone without spawning the
-interactive CLI. All three require the daemon-stamped `Principal::Direct`;
+The `ck` terminal and `ck callosum pair --qr` use these operations.
+All three require the daemon-stamped `Principal::Direct`;
 module, unverified and absent principals receive `fed_not_authorized`. A JSON
 `principal` is not authority. All three are never federated (`fed_not_exposed`),
 even when explicitly exposed. Params are objects with exactly the fields below;
@@ -1816,6 +1852,11 @@ envelope. It contains a fresh pairing secret: render it locally, never log it.
 Opening expires any existing open, claimed or pending window. Invalid options
 do not replace the existing window. The QR expires after five minutes; a
 claimed handshake has the existing two-minute confirmation deadline.
+
+For `pair --qr --attest`, pass `attest` (the fingerprint of a verified paired
+phone) instead of `class` and `expose_profile`. Only that phone can claim the
+window. The confirmation records a verified release-build proof without
+changing the phone's class or group.
 
 No project parameter is accepted. New peer entries store only the existing
 session identity; a legacy `bind_identity.project_root` is ignored. Every peer
@@ -1894,8 +1935,9 @@ See that directory's README for regeneration and reader rules.
 {"result":"granted"}
 ```
 
-The window must first be pending. Before checking the words, callosum requests
-per-call operator approval via `ModuleHandle::confirm_enrollment` (an
+The window must first be pending. A blank answer declines it; for an
+attest-only window callosum checks the four words before asking the operator.
+Callosum requests per-call approval via `ModuleHandle::confirm_enrollment` (an
 `operator.confirm` with kind `"enrollment"`, which the daemon always prompts
 for) on the original caller route. The prompt is
 `Pair "Phone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
@@ -1909,10 +1951,10 @@ Decline, unavailable presence, unsupported confirmation and other confirmation
 errors return `fed_operator_confirmation_refused` without consuming the window
 or granting trust. Its existing expiry still applies. Cancellation before approval
 also refuses without consuming the window. Once approved, cancellation does not
-race the commit: callosum reports the actual result. Profile commits are serialized
-and retain that lock even if the request future is dropped. On approval, callosum
-rechecks pending state and uses the CLI's profile publication and transactional
-word/roster checks. Matching words return `{"result":"granted"}` once; a
+race the commit: callosum reports the actual result. On approval, callosum
+rechecks the pending transcript and configuration revision and then checks
+the words and commits the pairing or proof in the store. Matching words return
+`{"result":"granted"}` once; a
 mismatch returns `{"result":"mismatch"}` and declines the window. The store
 also refuses stale/revoked transcripts; these use the same mismatch result as
 the CLI's failed comparison and grant nothing. Repeating confirmation on a
@@ -2224,6 +2266,9 @@ it.
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.roster_set_class` | Direct caller (`ck` commands) | Never federated |
+| `callosum.peer_set_profile` | Direct caller (`ck` commands) | Never federated |
+| `callosum.expose_edit` | Direct caller (`ck` commands) | Never federated |
 | `callosum.device_access_read` | Direct caller | Never federated |
 | `callosum.device_access_watch` | Direct caller | Never federated |
 | `callosum.device_access_preview` | Direct caller | Never federated |

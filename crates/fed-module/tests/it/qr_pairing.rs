@@ -1,15 +1,10 @@
-use crate::common::{
-    ckdev_callosum, ckdev_subc, rig_profile, start_daemon, unique_temp_dir,
-    wait_for_callosum_listener,
-};
+use crate::common::{ckdev_callosum, rig_profile, unique_temp_dir, wait_for_callosum_listener};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     pairing::{confirmation_words, derive_psk, granted_frame, PAIRING_PATTERN},
 };
-use fed_module::store::{
-    enrollment_cli_account_binding, qr_cli_confirm, qr_cli_open, RdvPairingConfirmationOutcome,
-};
+use fed_module::store::enrollment_cli_account_binding;
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -25,6 +20,15 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+fn seed_window(conn: &rusqlite::Connection, psk: &[u8; 32]) -> i64 {
+    let now = i64::try_from(now_ms()).unwrap();
+    conn.execute(
+        "INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state) VALUES (?1, 'phone', 'mobile', ?2, ?3, 'open')",
+        rusqlite::params![psk.as_slice(), now, now + 300_000],
+    ).unwrap();
+    conn.last_insert_rowid()
 }
 
 fn daemon_store(root: &Path) -> Option<PathBuf> {
@@ -47,8 +51,11 @@ fn daemon_store(root: &Path) -> Option<PathBuf> {
 }
 
 #[tokio::test]
-#[ignore = "builds sibling ck-subc and starts a real daemon"]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
 async fn seeded_account_phone_pairs_through_daemon_accept_path() {
+    use crate::common::{binary_cache::ckdev_binary, start_daemon_in_with_env};
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+    use subc_protocol::{BindIdentity, RouteTarget};
     let keys = unique_temp_dir("qr-daemon-keys");
     std::fs::create_dir_all(&keys).unwrap();
     let local = DeviceKeypair::generate().unwrap();
@@ -61,8 +68,18 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
     let fixture = rig_profile(
         json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}),
     );
-    let subc = ckdev_subc();
-    let mut daemon=start_daemon(&subc,"qr-pairing",json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]}}}),Duration::from_secs(90)).await;
+    let subc = ckdev_binary(PathBuf::from(
+        std::env::var_os("CALLOSUM_OPERATOR_TEST_DAEMON")
+            .expect("set CALLOSUM_OPERATOR_TEST_DAEMON"),
+    ));
+    let script = keys.join("operator-script");
+    std::fs::write(&script, "approve\n").unwrap();
+    let events = keys.join("operator-events");
+    let _events_on_failure = OperatorEventsOnFailure(events.clone());
+    let mut daemon=start_daemon_in_with_env(&subc, unique_temp_dir("qr-pairing"), None, json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]}}}), Duration::from_secs(90), &[
+        ("SUBC_TEST_OPERATOR_SCRIPT", script.into_os_string()),
+        ("SUBC_TEST_OPERATOR_EVENTS", events.clone().into_os_string()),
+    ]).await;
     let address = wait_for_callosum_listener(&daemon, Duration::from_secs(90)).await;
     let store = daemon_store(&daemon.rig.join("data")).expect("daemon migrated its QR store");
     let phone =
@@ -85,7 +102,7 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
     tx.commit().unwrap();
     let secret = [0x83; 32];
     let psk = derive_psk(local.public(), &secret);
-    let id = qr_cli_open(&store, &psk, "phone", "mobile", &credential, now_ms()).unwrap();
+    let id = seed_window(&conn, &psk);
     let private: [u8; 32] = std::array::from_fn(|i| i as u8);
     let mut hs = snow::Builder::new(PAIRING_PATTERN.parse().unwrap())
         .prologue(b"subc-fed/1")
@@ -123,10 +140,18 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
             .is_err(),
         "pending pairing sends no hello or dispatch response"
     );
+    let consumer = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    let reply = consumer.call(RouteTarget::ManagementSurface { module_id: "callosum".into() },
+        BindIdentity::new("qr-accept-e2e", "session"),
+        json!({"method":fed_module::PAIRING_QR_CONFIRM_OPERATION,"params":{"window_id":id,"words":words}}).to_string().into_bytes(),
+        CallOptions::default()).await.unwrap();
     assert_eq!(
-        qr_cli_confirm(&store, id, &words, now_ms()).unwrap(),
-        RdvPairingConfirmationOutcome::Granted
+        serde_json::from_slice::<serde_json::Value>(&reply).unwrap(),
+        json!({"result":"granted"})
     );
+    expect_operator_result(&events, 1, "approved").await;
     let len = tokio::time::timeout(Duration::from_secs(30), socket.read_u32_le())
         .await
         .unwrap()
@@ -231,7 +256,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     for grant in [false, true] {
         // Seeding the window avoids depending on a LAN interface in a loopback
         // rig. The open operation's payload and validation have unit coverage.
-        let id = qr_cli_open(&store, &psk, "phone", "mobile", &credential, now_ms()).unwrap();
+        let id = seed_window(&conn, &psk);
         let watch_request = json!({"method":PAIRING_QR_WATCH_OPERATION,"params":{"window_id":id}})
             .to_string()
             .into_bytes();

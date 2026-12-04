@@ -150,6 +150,7 @@ pub fn rdv_cli_pairing_fingerprint_unavailable(
 
 /// Registry labels select a key to compare, not a key to trust. Only names
 /// present in the latest verified registry snapshot or delta are listed.
+#[cfg(test)]
 pub fn rdv_cli_registry_pairing_devices(
     path: &Path,
 ) -> Result<Vec<RegistryPairingDevice>, StoreError> {
@@ -440,6 +441,7 @@ pub fn rdv_cli_request_join_acks(
 }
 
 /// Open or replace one peer's pairing window from the separate CLI process.
+#[cfg(test)]
 pub fn rdv_cli_upsert_pairing_window(
     path: &Path,
     peer: PublicKey,
@@ -470,6 +472,7 @@ pub fn rdv_cli_roster_list(path: &Path) -> Result<Vec<(PublicKey, RosterEntry)>,
 /// Delete one peer's pairing window from the separate CLI process. The window
 /// and its ceremony go together in one transaction: a window left without its
 /// ceremony, or a ceremony without its window, is never visible.
+#[cfg(test)]
 pub fn rdv_cli_delete_pairing_window(path: &Path, peer: PublicKey) -> Result<(), StoreError> {
     let peer_pubkey_hex = peer.to_hex();
     let mut conn = open_daemon_migrated_store(path)?;

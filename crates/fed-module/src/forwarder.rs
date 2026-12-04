@@ -84,6 +84,9 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::HUB_SET_OPERATION,
     crate::LEAF_BRIDGE_OPEN_OPERATION,
     crate::SHARING_SET_OPERATION,
+    crate::trust_management::SET_CLASS,
+    crate::trust_management::SET_PROFILE,
+    crate::trust_management::EXPOSE_EDIT,
     crate::runtime::device_access::READ,
     crate::runtime::device_access::WATCH,
     crate::runtime::device_access::PREVIEW,
@@ -10372,6 +10375,9 @@ mod tests {
     async fn federated_computer_pairing_operations_are_refused_even_when_exposed() {
         for op in [
             crate::SHARING_SET_OPERATION,
+            crate::trust_management::SET_CLASS,
+            crate::trust_management::SET_PROFILE,
+            crate::trust_management::EXPOSE_EDIT,
             crate::PAIRING_CANDIDATES_READ_OPERATION,
             crate::UNPAIR_OPERATION,
             crate::PAIRING_COMPUTER_OPEN_OPERATION,

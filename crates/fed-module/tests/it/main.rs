@@ -28,8 +28,6 @@ mod fed_wire_conformance_surface;
 mod federated_scopes;
 mod launch_nonce_readers;
 mod ledger_confirmations;
-mod n1_ceremony_binding;
-mod n1_session_facts;
 mod n1_structural_guards;
 mod qr_pairing;
 mod quota_federation_e2e;

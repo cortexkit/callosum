@@ -1378,23 +1378,15 @@ but are never the authority.
 
 ### 6.2 Offer handling at the target
 
-- An offer from an unverified pubkey outside the local pairing window is
+- An offer from an unverified pubkey outside an authorized pairing attempt is
   dropped quietly and counted locally.
 - Otherwise the target answers `{type:"connect_accept", seq, offer_nonce,
   candidates:[…]}`. There is no `to` field: the DO resolves the offer by
   `(offer_nonce, proven sender)`, and a claimed addressee would violate R6.
 
-**Pairing-window lifecycle (normative).** The window is per peer, keyed by the
-peer's full X25519 pubkey, and held durably in the device's local store, not in
-the cloud.
-
-- `ck callosum pair --peer <fp> --window <secs>` opens or replaces that peer's
-  window, expiring at `now + secs`. Running it again replaces the expiry.
-- A failed verify-code comparison deletes the window.
-- A successful confirmation deletes it too. The peer is then verified in the
-  device's local roster, which bypasses the window permanently; the window
-  exists only for the unverified interval of the ceremony.
-- Expiry is the sole authority, and stale rows are inert.
+An unverified peer cannot open a regular rendezvous session. The retired
+per-peer manual pairing windows cannot be created by supported clients. Phone
+QR and computer pairing use the separate handshakes in fed-wire §3.6 and §3.8.
 
 ### 6.3 Accept validation (anti-poisoning)
 

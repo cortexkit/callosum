@@ -57,7 +57,7 @@ use fed_module::{
     PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION, REMOTE_PROVIDERS_READ_OPERATION,
     REMOTE_PROVIDERS_WATCH_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
-use fed_module::{device_approvals, devices_read};
+use fed_module::{device_approvals, devices_read, trust_management};
 use fed_module::{
     REMOTE_PAIRING_CANCEL_OPERATION, REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
     REMOTE_PAIRING_CONFIRM_OPERATION, REMOTE_PAIRING_OPEN_OPERATION,
@@ -348,6 +348,21 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: SHARING_SET_OPERATION.to_string(),
                     description: Some("Sets a named sharing switch for one paired device after operator approval; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::trust_management::SET_CLASS.into(),
+                    description: Some("Set a missing roster class with operator approval; direct caller only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::trust_management::SET_PROFILE.into(),
+                    description: Some("Assign a permission group; widening a paired device's access requires operator approval.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::trust_management::EXPOSE_EDIT.into(),
+                    description: Some("Edit a permission group's exposure; widening paired devices' access requires operator approval.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -1724,6 +1739,34 @@ impl ModuleHandler for FedModuleHandler {
                 };
                 fed_module::sharing::handle(runtime, caller.as_ref(), &request.value, handle, &ctx)
                     .await
+            }
+            trust_management::SET_CLASS
+            | trust_management::SET_PROFILE
+            | trust_management::EXPOSE_EDIT => {
+                let key = self
+                    .state
+                    .device_keypair
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .map(|key| key.public());
+                match (key, self.state.module_handle.get()) {
+                    (Some(key), Some(handle)) => {
+                        trust_management::handle(
+                            store,
+                            key,
+                            caller.as_ref(),
+                            &request.value,
+                            handle,
+                            &ctx,
+                        )
+                        .await
+                    }
+                    _ => HandlerOutcome::Error {
+                        code: "fed_not_ready".into(),
+                        message: "operator confirmation is not ready".into(),
+                    },
+                }
             }
             device_access::READ
             | device_access::PREVIEW

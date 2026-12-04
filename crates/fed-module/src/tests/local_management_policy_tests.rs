@@ -79,6 +79,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.devices_read", "direct caller"),
         ("callosum.devices_watch", "direct caller"),
         ("callosum.sharing_set", "direct caller"),
+        ("callosum.roster_set_class", "direct caller"),
+        ("callosum.peer_set_profile", "direct caller"),
+        ("callosum.expose_edit", "direct caller"),
         ("callosum.device_access_read", "direct caller"),
         ("callosum.device_access_watch", "direct caller"),
         ("callosum.device_access_preview", "direct caller"),
@@ -168,6 +171,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("devices_watch::handle_value(")
                 || body.contains("management_watch::handle_value(")
                 || body.contains("sharing::handle(")
+                || body.contains("trust_management::handle(")
                 || body.contains("device_access::handle_value(")
                 || body.contains("device_access::handle_watch(")
                 || body.contains("hub::read(")
@@ -225,6 +229,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "DEVICES_READ_OPERATION" => "callosum.devices_read",
                 "DEVICES_WATCH_OPERATION" => "callosum.devices_watch",
                 "SHARING_SET_OPERATION" => "callosum.sharing_set",
+                "trust_management::SET_CLASS" => "callosum.roster_set_class",
+                "trust_management::SET_PROFILE" => "callosum.peer_set_profile",
+                "trust_management::EXPOSE_EDIT" => "callosum.expose_edit",
                 "device_access::READ" => "callosum.device_access_read",
                 "device_access::WATCH" => "callosum.device_access_watch",
                 "device_access::PREVIEW" => "callosum.device_access_preview",

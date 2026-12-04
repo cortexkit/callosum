@@ -280,8 +280,11 @@ async fn attest_confirm_records_only_the_proof() {
         .store
         .qr_record_attestation(id, Some(&key), now_ms())
         .unwrap());
-    let row = f.row(id);
-    assert!(crate::cli::qr_pair::confirm_window(&profile, &f.path, &row, &phone.words).unwrap());
+    let (row, approval) = qr_pending_approval(&f.path, id).unwrap().unwrap();
+    assert_eq!(
+        crate::pairing_qr::confirm_managed(&f.path, &row, &phone.words, &approval).unwrap(),
+        Some(true)
+    );
     phone.result(&granted_frame()).await;
     assert_eq!(f.row(id).state, "granted");
     let proof = f.store.roster_attestation(f.phone).unwrap().unwrap();

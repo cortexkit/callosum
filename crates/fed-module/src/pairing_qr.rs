@@ -1,18 +1,28 @@
-//! QR pairing for direct callers, reusing the CLI's store and profile-pairing flow.
+//! QR pairing for direct callers of the local daemon.
 
 use crate::{
-    cli::qr_pair,
+    cli::{
+        load_own_public_key, qr_pair::OpenedWindow, read_device_policy, validate_declared_exposure,
+        CliError,
+    },
     qr_pairing::now_ms,
-    store::{qr_cli_check_words, qr_cli_window, QrWindow, QrWindowWatch},
+    store::{
+        qr_cli_check_words, qr_pending_approval, QrApproval, QrWindow, QrWindowWatch,
+        RdvPairingConfirmationOutcome, QR_WINDOW_MS,
+    },
+    trust_confirmation as confirmation,
 };
-use fed_core::pairing::display_safe;
+use fed_core::{
+    identity::PublicKey,
+    pairing::{derive_psk, display_safe, QrPayload},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     future::Future,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx, RouteHandle};
@@ -20,13 +30,10 @@ use subc_protocol::Principal;
 use tokio::sync::Mutex;
 
 pub struct PairingQr {
-    profile: PathBuf,
     store: PathBuf,
     listen_addr: SocketAddr,
-    // Profile updates are not transactional with the store. Serialize local
-    // confirmations so competing requests cannot publish duplicate peers.
     confirms: Arc<Mutex<()>>,
-    managed_store: Option<Arc<crate::store::FedStore>>,
+    managed_store: Arc<crate::store::FedStore>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +55,7 @@ struct WindowParams {
 struct ConfirmParams {
     window_id: i64,
     words: String,
+    confirm: Option<String>,
 }
 
 fn error(code: &str, message: &str) -> HandlerOutcome {
@@ -104,6 +112,119 @@ fn watch_id(caller: Option<&Principal>, value: &Value) -> Result<i64, HandlerOut
     Ok(params::<WindowParams>(value)?.window_id)
 }
 
+fn failure(error: impl std::fmt::Display) -> CliError {
+    CliError::new(1, format!("QR pairing: {error}"))
+}
+
+fn open_managed(
+    store: &Path,
+    class: &str,
+    group: &str,
+    attest: Option<&str>,
+    listen_addr: &str,
+) -> Result<OpenedWindow, CliError> {
+    let own = load_own_public_key(Some(store.to_path_buf()))?;
+    if attest.is_none() {
+        let profile = read_device_policy(store)?;
+        if !profile.expose_profiles.contains_key(group) {
+            return Err(CliError::unknown_expose_profile(group));
+        }
+        validate_declared_exposure(&profile, Some(group), class)?;
+    }
+    let hints = crate::rdv_control::qr_lan_hints(Some(listen_addr)).map_err(failure)?;
+    if hints.is_empty() {
+        return Err(failure(
+            "no LAN IPv4 listener address is available; check the listener",
+        ));
+    }
+    let secret: [u8; 32] = rand::random();
+    let now = now_ms();
+    let payload = QrPayload {
+        computer_key: own,
+        secret,
+        expiry_unix: u32::try_from((now + QR_WINDOW_MS) / 1000).map_err(failure)?,
+        name: computer_name(),
+        hints,
+    }
+    .encode()
+    .map_err(failure)?;
+    qrcode::QrCode::new(payload.as_bytes()).map_err(failure)?;
+    let window_id = crate::store::qr_cli_open_managed(
+        store,
+        &derive_psk(own, &secret),
+        class,
+        group,
+        attest,
+        now,
+    )
+    .map_err(failure)?;
+    Ok(OpenedWindow {
+        window_id,
+        qr_payload: payload,
+        expires_at_ms: now + QR_WINDOW_MS,
+    })
+}
+
+pub(crate) fn confirm_managed(
+    store: &Path,
+    row: &QrWindow,
+    typed: &str,
+    approval: &QrApproval,
+) -> Result<Option<bool>, CliError> {
+    let own = load_own_public_key(Some(store.to_path_buf()))?;
+    let Some(outcome) = crate::store::qr_cli_confirm_managed(
+        store,
+        row.id,
+        typed,
+        now_ms(),
+        Some(own),
+        Some(approval),
+    )
+    .map_err(failure)?
+    else {
+        return Ok(None);
+    };
+    if let RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason } = &outcome {
+        eprintln!("ck-callosum: warning: trust granted; journal repair failed: {reason} — a future trust import will retire this peer; re-pair after fixing the journal");
+    }
+    Ok(Some(matches!(
+        outcome,
+        RdvPairingConfirmationOutcome::Granted
+            | RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { .. }
+    )))
+}
+
+// Device and computer names come from the account registry or the hostname;
+// show them through the same filter the QR codec uses.
+fn safe_label(label: &str) -> String {
+    fed_core::pairing::display_safe(label)
+}
+
+/// The operator's question for an attest-only window, which names the
+/// already-paired phone `key`. The computer's operator confirmation prompt shows it as is.
+pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
+    let fingerprint = key.fingerprint();
+    format!(
+        "Record a verified release build for \"{}\" (key {} {})?",
+        safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
+        &fingerprint[..4],
+        &fingerprint[4..8]
+    )
+}
+
+fn computer_name() -> String {
+    let mut name = safe_label(
+        &hostname::get()
+            .ok()
+            .and_then(|name| name.into_string().ok())
+            .unwrap_or_else(|| "Computer".into()),
+    );
+    while name.len() > 64 {
+        name.pop();
+    }
+    name
+}
+
 impl PairingQr {
     pub fn from_store(
         store: PathBuf,
@@ -111,32 +232,10 @@ impl PairingQr {
         listen_addr: SocketAddr,
     ) -> Arc<Self> {
         Arc::new(Self {
-            profile: PathBuf::new(),
             store,
             listen_addr,
             confirms: Arc::default(),
-            managed_store: Some(managed_store),
-        })
-    }
-    pub fn new(profile: PathBuf, store: PathBuf, listen_addr: SocketAddr) -> Arc<Self> {
-        Self::with_profile_lock(profile, store, listen_addr, Arc::new(Mutex::new(())))
-    }
-
-    /// [`Self::new`] sharing `profile_lock` with the process's other profile
-    /// writers, so a confirmation and an unpair never overwrite each other's
-    /// profile edit.
-    pub fn with_profile_lock(
-        profile: PathBuf,
-        store: PathBuf,
-        listen_addr: SocketAddr,
-        profile_lock: Arc<Mutex<()>>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            profile,
-            store,
-            listen_addr,
-            confirms: profile_lock,
-            managed_store: None,
+            managed_store,
         })
     }
 
@@ -160,8 +259,7 @@ impl PairingQr {
                     (class, group, None)
                 }
                 (None, None, Some(fingerprint))
-                    if self.managed_store.is_some()
-                        && fingerprint.len() == 32
+                    if fingerprint.len() == 32
                         && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
                 {
                     (
@@ -177,23 +275,13 @@ impl PairingQr {
             };
         let this = self.clone();
         match crate::blocking::run_blocking("QR window open", move || {
-            if this.managed_store.is_some() {
-                qr_pair::open_managed(
-                    &this.store,
-                    &class,
-                    &group,
-                    attest.as_deref(),
-                    &this.listen_addr.to_string(),
-                )
-            } else {
-                qr_pair::open_window(
-                    &this.profile,
-                    &this.store,
-                    &class,
-                    &group,
-                    Some(&this.listen_addr.to_string()),
-                )
-            }
+            open_managed(
+                &this.store,
+                &class,
+                &group,
+                attest.as_deref(),
+                &this.listen_addr.to_string(),
+            )
         })
         .await
         {
@@ -204,14 +292,14 @@ impl PairingQr {
         }
     }
 
-    async fn pending(&self, id: i64) -> Result<QrWindow, HandlerOutcome> {
+    async fn pending(&self, id: i64) -> Result<(QrWindow, QrApproval), HandlerOutcome> {
         let store = self.store.clone();
         match crate::blocking::run_blocking("QR pending read", move || {
-            qr_cli_window(&store, id, now_ms())
+            qr_pending_approval(&store, id)
         })
         .await
         {
-            Ok(Ok(Some(row))) if row.state == "pending" => Ok(row),
+            Ok(Ok(Some(snapshot))) => Ok(snapshot),
             Ok(Ok(_)) => Err(error(
                 "fed_pairing_not_pending",
                 "QR window is not pending confirmation",
@@ -339,17 +427,33 @@ impl PairingQr {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let row = match self.pending(p.window_id).await {
-            Ok(row) => row,
+        let ticket = match p.confirm.as_deref().map(confirmation::claim).transpose() {
+            Ok(ticket) => ticket,
+            Err(refusal) => return refusal,
+        };
+        let (row, approved) = match self.pending(p.window_id).await {
+            Ok(snapshot) => snapshot,
+            Err(_) if ticket.is_some() => return confirmation::stale(),
             Err(e) => return e,
         };
         let Some(key) = row.peer else {
             return error("fed_target_unavailable", "pending device missing");
         };
         let fingerprint = key.fingerprint();
-        let summary = if row.attest_target.is_some() {
-            // An attest-only window compares the words before it asks the
-            // operator anything; a mismatch declines it as usual.
+        let binding = format!(
+            "QR {:?} {approved:?} {:?}",
+            self.store,
+            fed_core::pairing::typed_words_audit_hash(&p.words)
+        );
+        if ticket
+            .as_ref()
+            .is_some_and(|ticket| !ticket.matches(&binding))
+        {
+            return confirmation::stale();
+        }
+        if row.attest_target.is_some() || p.words.trim().is_empty() {
+            // Check attest-only words before asking whether to record a proof.
+            // A blank terminal answer closes either window without prompting.
             let store = self.store.clone();
             let words = p.words.clone();
             match crate::blocking::run_blocking("QR confirmation words", move || {
@@ -367,7 +471,9 @@ impl PairingQr {
                 }
                 _ => return error("fed_target_unavailable", "could not read QR window"),
             }
-            qr_pair::attest_prompt(&row, key)
+        }
+        let summary = if row.attest_target.is_some() {
+            attest_prompt(&row, key)
         } else {
             format!(
                 "Pair \"{}\" (key {} {}) as a {} with \"{}\" access{}?",
@@ -384,44 +490,46 @@ impl PairingQr {
             biased;
             _ = &mut cancelled => return error(
                 "fed_operator_confirmation_refused", "confirmation request was cancelled"),
-            result = operator(summary) => result,
+            result = operator(summary.clone()) => result,
         };
-        if let Err(refusal) = approval {
-            return operator_refusal(refusal);
+        if let Err(refusal) = &approval {
+            if !crate::cpair_runtime::presence_unavailable_is_platform_absence(refusal) {
+                return operator_refusal(approval.unwrap_err());
+            }
+        }
+        if let Err(refusal) = confirmation::authorize(approval, &summary, binding, ticket.as_ref())
+        {
+            return refusal;
         }
         let guard = self.confirms.clone().lock_owned().await;
-        // Approval may outlive this window or race another confirmation. Read
-        // again before publishing a profile entry or consuming the transcript.
-        let row = match self.pending(p.window_id).await {
-            Ok(row) => row,
+        // Approval may outlive this window or race another configuration edit.
+        let (row, current) = match self.pending(p.window_id).await {
+            Ok(snapshot) => snapshot,
+            Err(_) if ticket.is_some() => return confirmation::stale(),
             Err(e) => return e,
         };
         // The operator approved the device named in the prompt; commit only
         // if the window still holds that same key.
-        if row.peer.as_ref().map(|peer| peer.fingerprint()) != Some(fingerprint) {
-            return error(
-                "fed_pairing_not_pending",
-                "QR window no longer holds the approved device",
-            );
+        if current != approved {
+            return confirmation::stale();
         }
         let this = self.clone();
-        // A blocking commit survives a dropped request future. Keep its profile
-        // lock until the work really ends, and never race approval against cancel.
+        // A blocking commit survives a dropped request future. Keep its lock
+        // until the work really ends.
         match commit_confirmation(guard, move || {
-            if let Some(store) = &this.managed_store {
-                let granted = qr_pair::confirm_managed(&this.store, &row, &p.words)?;
-                if granted {
-                    store.management_signals.notify_device_configuration();
-                }
-                Ok(granted)
-            } else {
-                qr_pair::confirm_window(&this.profile, &this.store, &row, &p.words)
+            let granted = confirm_managed(&this.store, &row, &p.words, &approved)?;
+            if granted == Some(true) {
+                this.managed_store
+                    .management_signals
+                    .notify_device_configuration();
             }
+            Ok::<_, crate::cli::CliError>(granted)
         })
         .await
         {
-            Ok(Ok(true)) => response(json!({"result":"granted"})),
-            Ok(Ok(false)) => response(json!({"result":"mismatch"})),
+            Ok(Ok(Some(true))) => response(json!({"result":"granted"})),
+            Ok(Ok(Some(false))) => response(json!({"result":"mismatch"})),
+            Ok(Ok(None)) => confirmation::stale(),
             _ => error("fed_target_unavailable", "could not commit QR confirmation"),
         }
     }
@@ -551,21 +659,15 @@ mod tests {
     use fed_core::pairing::{derive_psk, typed_words_audit_hash, QrPayload};
 
     fn setup(f: &Fixture) -> Arc<PairingQr> {
-        let profile = f.dir.join("profile.json");
-        std::fs::write(
-            &profile,
-            json!({
-                "device_key_path":f.dir.join("key.json"), "listen_addr":"192.168.1.20:43123",
-                "peers":[], "expose_profiles":{"mobile":{"expose":[]}},
-                "rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9",
-                    "relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":f.credential}
+        f.store
+            .edit_device_configuration(|state| {
+                state.groups.entry("mobile".into()).or_default();
+                Ok(())
             })
-            .to_string(),
-        )
-        .unwrap();
-        PairingQr::new(
-            profile,
+            .unwrap();
+        PairingQr::from_store(
             f.path.clone(),
+            f.store.clone(),
             "192.168.1.20:43123".parse().unwrap(),
         )
     }
@@ -866,6 +968,74 @@ mod tests {
         assert_eq!(grants, 1);
     }
 
+    #[tokio::test]
+    async fn qr_typed_confirmation_pins_the_window_and_permission_group_revision() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let mut request = json!({"params":{"window_id":id,"words":WORDS}});
+        let typed = |_| async { Err(OperatorConfirmError::PresenceUnsupportedPlatform) };
+        let offer = |outcome| match outcome {
+            HandlerOutcome::ErrorWithDetail { code, detail, .. } => {
+                assert_eq!(code, confirmation::TYPED_REQUIRED);
+                assert!(detail["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("with \"mobile\" access"));
+                detail["confirm"].clone()
+            }
+            other => panic!("expected typed confirmation, got {other:?}"),
+        };
+        request["params"]["confirm"] = offer(
+            service
+                .confirm_with(Some(&Principal::Direct), &request, typed)
+                .await,
+        );
+        f.store
+            .edit_device_configuration(|state| {
+                state
+                    .groups
+                    .get_mut("mobile")
+                    .unwrap()
+                    .expose
+                    .push(json!({"module":"notes","tool":"read"}));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            code(
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, typed)
+                    .await
+            ),
+            confirmation::STALE
+        );
+        assert_eq!(f.row(id).state, "pending");
+        assert!(f.store.roster_entry(f.phone).unwrap().is_none());
+        request["params"].as_object_mut().unwrap().remove("confirm");
+        request["params"]["confirm"] = offer(
+            service
+                .confirm_with(Some(&Principal::Direct), &request, typed)
+                .await,
+        );
+        assert_eq!(
+            reply(
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, typed)
+                    .await
+            ),
+            json!({"result":"granted"})
+        );
+        assert_eq!(
+            code(
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, typed)
+                    .await
+            ),
+            confirmation::STALE
+        );
+    }
+
     /// Pairing a device must reach the daemon as an `operator.confirm` with
     /// kind "enrollment", the kind the daemon always prompts for, rather than
     /// an untyped confirmation. Driven through the real `confirm` and the
@@ -963,9 +1133,7 @@ mod tests {
             }
             assert_eq!(f.row(id).state, "pending");
             assert!(f.store.roster_entry(f.phone).unwrap().is_none());
-            let document: Value =
-                serde_json::from_str(&std::fs::read_to_string(&service.profile).unwrap()).unwrap();
-            assert!(document["peers"].as_array().unwrap().is_empty());
+            assert!(f.store.device_configuration().unwrap().devices.is_empty());
         }
         assert_eq!(
             reply(

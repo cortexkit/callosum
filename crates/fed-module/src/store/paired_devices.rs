@@ -135,7 +135,7 @@ fn decode_error(column: usize, error: impl std::fmt::Display) -> rusqlite::Error
     )
 }
 
-fn revision(conn: &rusqlite::Connection) -> rusqlite::Result<u64> {
+pub(super) fn revision(conn: &rusqlite::Connection) -> rusqlite::Result<u64> {
     conn.query_row(
         "SELECT revision FROM device_configuration_state WHERE id = 0",
         [],
@@ -281,9 +281,17 @@ pub fn device_configuration_cli_read(path: &Path) -> Result<DeviceConfiguration,
     read(&tx).map_err(|error| StoreError::Backend(error.to_string()))
 }
 
+#[cfg(test)]
 pub fn device_configuration_cli_write<T>(
     path: &Path,
     edit: impl FnOnce(&mut DeviceConfiguration) -> Result<T, String>,
+) -> Result<T, StoreError> {
+    device_configuration_cli_write_with_roster(path, |_, state| edit(state))
+}
+
+fn device_configuration_cli_write_with_roster<T>(
+    path: &Path,
+    edit: impl FnOnce(&rusqlite::Connection, &mut DeviceConfiguration) -> Result<T, String>,
 ) -> Result<T, StoreError> {
     let mut conn = open_daemon_migrated_store(path)?;
     require_schema(&conn)?;
@@ -292,11 +300,86 @@ pub fn device_configuration_cli_write<T>(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| StoreError::Backend(error.to_string()))?;
-    let result =
-        edit_transaction(&tx, edit).map_err(|error| StoreError::Backend(error.to_string()))?;
+    let result = edit_transaction(&tx, |state| edit(&tx, state))
+        .map_err(|error| StoreError::Backend(error.to_string()))?;
     tx.commit()
         .map_err(|error| StoreError::Backend(error.to_string()))?;
     Ok(result)
+}
+
+pub(crate) fn add_unpaired_device(
+    path: &Path,
+    own: PublicKey,
+    device: PairedDevice,
+) -> Result<(), StoreError> {
+    device_configuration_cli_write_with_roster(path, |tx, state| {
+        let rows = super::roster::roster_entries_conn(tx).map_err(|error| error.to_string())?;
+        if rows
+            .iter()
+            .any(|(key, row)| *key == device.public_key && row.effective_verified())
+        {
+            return Err(
+                "that key is already verified; use a pairing command to update a trusted device"
+                    .into(),
+            );
+        }
+        if state.devices.iter().any(|peer| peer.name == device.name) {
+            return Err(format!("already has a peer named '{}'", device.name));
+        }
+        if state
+            .devices
+            .iter()
+            .any(|peer| peer.public_key == device.public_key)
+        {
+            return Err(format!(
+                "already has a peer pinned to public key {}",
+                device.public_key.to_hex()
+            ));
+        }
+        state.devices.push(PairedDevice {
+            permission_group: None,
+            ..device
+        });
+        state.policy(own, |key| {
+            rows.iter()
+                .find(|(peer, _)| *peer == key)
+                .and_then(|(_, row)| row.device_class)
+                .map(DeviceClass::exposure_class)
+                .unwrap_or_default()
+        })?;
+        Ok(())
+    })
+}
+
+/// Select the group for future remote pairings, without changing any device's
+/// current group or any group's operations.
+pub(crate) fn set_future_remote_pair_group(
+    path: &Path,
+    own: PublicKey,
+    class: &str,
+    profile: Option<String>,
+) -> Result<(), StoreError> {
+    device_configuration_cli_write_with_roster(path, |tx, state| {
+        let rows = super::roster::roster_entries_conn(tx).map_err(|error| error.to_string())?;
+        let exposure_class = |key| {
+            rows.iter()
+                .find(|(peer, _)| *peer == key)
+                .and_then(|(_, row)| row.device_class)
+                .map(DeviceClass::exposure_class)
+                .unwrap_or_default()
+        };
+        state.policy(own, exposure_class)?;
+        if let Some(profile) = profile {
+            if !state.groups.contains_key(&profile) {
+                return Err(format!("unknown permission group '{profile}'"));
+            }
+            state.remote_pair_groups.insert(class.to_owned(), profile);
+        } else {
+            state.remote_pair_groups.remove(class);
+        }
+        state.policy(own, exposure_class)?;
+        Ok(())
+    })
 }
 
 fn edit_transaction<T>(
@@ -313,6 +396,58 @@ fn edit_transaction<T>(
 }
 
 impl FedStore {
+    pub(crate) fn inspect_trust_edit<T>(
+        &self,
+        inspect: impl FnOnce(DeviceConfiguration, Vec<(PublicKey, RosterEntry)>) -> T,
+    ) -> Result<T, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            Ok(inspect(
+                read(&tx)?,
+                super::roster::roster_entries_conn(&tx)?,
+            ))
+        })
+    }
+
+    pub(crate) fn commit_trust_edit<T, E>(
+        &self,
+        edit: impl FnOnce(
+            &mut DeviceConfiguration,
+            Vec<(PublicKey, RosterEntry)>,
+        ) -> Result<(T, Option<(PublicKey, DeviceClass)>), E>,
+    ) -> Result<Result<T, E>, StoreError> {
+        let result = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let mut state = read(&tx)?;
+            let before = state.clone();
+            let (result, class) = match edit(&mut state, super::roster::roster_entries_conn(&tx)?) {
+                Ok(edit) => edit,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if let Some((peer, class)) = class {
+                let version: i64 = tx.query_row(
+                    "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1 AND device_class IS NULL",
+                    [peer.to_hex()], |row| row.get(0),
+                )?;
+                let next = version.checked_add(1).ok_or_else(|| decode_error(0, "roster version overflow"))?;
+                tx.execute(
+                    "UPDATE roster SET device_class = ?2, roster_version = ?3 WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![peer.to_hex(), class.as_str(), next],
+                )?;
+            }
+            if state != before {
+                write(&tx, &state)?;
+            }
+            tx.commit()?;
+            Ok(Ok(result))
+        })?;
+        if result.is_ok() {
+            self.management_signals.pairing_changed();
+            self.management_signals.notify_device_configuration();
+        }
+        Ok(result)
+    }
+
     pub fn legacy_device_import(&self) -> Result<Option<serde_json::Value>, StoreError> {
         self.store.with_conn(|conn| {
             let record: Option<String> = conn.query_row(
@@ -375,6 +510,7 @@ impl FedStore {
         self.store.with_conn(revision)
     }
 
+    #[cfg(test)]
     pub fn edit_device_configuration<T>(
         &self,
         edit: impl FnOnce(&mut DeviceConfiguration) -> Result<T, String>,

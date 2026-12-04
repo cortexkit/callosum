@@ -267,10 +267,72 @@ pub(crate) fn seed_computer_roster(rig: &Path, peer: fed_core::identity::PublicK
     };
     let store = fed_module::store::FedStore::open(&descriptor).unwrap();
     store.migrate_profile_verified(&[(peer, true)]).unwrap();
-    let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
     drop(store);
-    fed_module::store::roster_cli_set_class(&path, peer, version, None, "computer").unwrap();
+    seed_roster_class(&path, peer, Some("computer"), None);
     path
+}
+
+/// Stage the result of a pairing in rigs that exercise the resulting session,
+/// not the enrollment ceremony itself.
+pub(crate) fn seed_roster_class(
+    path: &Path,
+    peer: fed_core::identity::PublicKey,
+    class: Option<&str>,
+    machine_id: Option<&str>,
+) {
+    rusqlite::Connection::open(path).unwrap().execute(
+        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, peer_machine_id)
+         VALUES (?1, 'local_verified', 1, 0, ?2, ?3)
+         ON CONFLICT(peer_pubkey_hex) DO UPDATE SET provenance = excluded.provenance,
+             roster_version = roster.roster_version + 1, device_class = excluded.device_class,
+             peer_machine_id = excluded.peer_machine_id",
+        rusqlite::params![peer.to_hex(), class, machine_id],
+    ).unwrap();
+}
+
+/// Stage permission groups and device rows in integration fixtures without an
+/// operator session. The production CLI must use the daemon for access edits.
+pub(crate) fn edit_device_fixture(
+    path: &Path,
+    edit: impl FnOnce(&mut fed_module::store::DeviceConfiguration),
+) {
+    let before = fed_module::store::device_configuration_cli_read(path).unwrap();
+    let mut state = before.clone();
+    edit(&mut state);
+    if state == before {
+        return;
+    }
+    let mut conn = rusqlite::Connection::open(path).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch("DELETE FROM remote_pair_groups; DELETE FROM paired_devices; DELETE FROM permission_groups;").unwrap();
+    for (name, group) in state.groups {
+        tx.execute(
+            "INSERT INTO permission_groups (name, expose, share_operations) VALUES (?1, ?2, ?3)",
+            rusqlite::params![
+                name,
+                serde_json::to_string(&group.expose).unwrap(),
+                serde_json::to_string(&group.share_operations).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    for device in state.devices {
+        tx.execute("INSERT INTO paired_devices (public_key_hex, name, address, bind_session, permission_group) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![device.public_key.to_hex(), device.name, device.address, device.bind_session, device.permission_group]).unwrap();
+    }
+    for (class, group) in state.remote_pair_groups {
+        tx.execute(
+            "INSERT INTO remote_pair_groups (class, permission_group) VALUES (?1, ?2)",
+            (class, group),
+        )
+        .unwrap();
+    }
+    tx.execute(
+        "UPDATE device_configuration_state SET revision = revision + 1 WHERE id = 0",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
 }
 
 /// Translate rig input into the three resources the serving process uses:
@@ -418,14 +480,11 @@ fn prepare_callosum_fixture(config: &mut Value, rig: &Path) {
         })
         .unwrap();
     let seeded = DeviceConfiguration::from_profile(&profile);
-    store
-        .edit_device_configuration(|state| {
-            state.devices = seeded.devices;
-            state.groups = seeded.groups;
-            state.remote_pair_groups = seeded.remote_pair_groups;
-            Ok(())
-        })
-        .unwrap();
+    edit_device_fixture(&path, |state| {
+        state.devices = seeded.devices;
+        state.groups = seeded.groups;
+        state.remote_pair_groups = seeded.remote_pair_groups;
+    });
 }
 
 pub(crate) async fn start_daemon_with_computer_peer(

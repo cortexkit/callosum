@@ -164,21 +164,10 @@ fn set_profile(args: &[OsString]) -> Result<(), CliError> {
     if clear == profile.is_some() {
         return Err(CliError::usage(REMOTE_USAGE));
     }
-    with_device_edit(store, |state, _, _| {
-        if let Some(profile) = profile {
-            if !state.groups.contains_key(&profile) {
-                return Err(CliError::usage(format!(
-                    "unknown permission group '{profile}'"
-                )));
-            }
-            state
-                .remote_pair_groups
-                .insert(class.as_str().to_owned(), profile);
-        } else {
-            state.remote_pair_groups.remove(class.as_str());
-        }
-        Ok(())
-    })
+    let path = require_device_store(store)?;
+    let own = load_own_public_key(Some(path.clone()))?;
+    crate::store::set_future_remote_pair_group(&path, own, class.as_str(), profile)
+        .map_err(device_store_error)
 }
 
 pub(super) fn run_vault_hold(args: &[OsString]) -> Result<(), CliError> {

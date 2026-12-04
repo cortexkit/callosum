@@ -232,7 +232,7 @@ Headers (bodies in §5.1):
 
 ### 3.8 Computer pairing sessions
 
-Two computers pair by comparing a six-digit code, one screen each. The §13.1 code can't be shortened to six digits: it hashes the two static keys, which come from the account's device list, and a cloud that swaps a key can grind fresh keys offline until a short code matches. Nor can the handshake hash alone carry it: a man in the middle chooses its own ephemeral in each of the two handshakes it relays, after seeing the honest side's, and can grind until the codes agree. A computer pairing session therefore derives the code from a commit/reveal exchange: the dialer commits to a random nonce before it sees the acceptor's, so a man in the middle must commit before it learns what it would need to match, and gets one blind guess (10^-6) per run.
+Two computers pair by comparing a six-digit code, one screen each. A code derived only from the static keys would let a cloud that swaps a key grind fresh keys offline until it finds a match. Nor can the handshake hash alone carry it: a man in the middle chooses its own ephemeral in each of the two handshakes it relays, after seeing the honest side's, and can grind until the codes agree. A computer pairing session therefore derives the code from a commit/reveal exchange: the dialer commits to a random nonce before it sees the acceptor's, so a man in the middle must commit before it learns what it would need to match, and gets one blind guess (10^-6) per run.
 
 The `computer-pairing-v1` vectors (`test-vectors/computer-pairing-v1/`) are normative for the bytes of the derivations, the role rule and the frames below. Their state-machine cases describe the window rules for implementations to replay. A computer pairing session exists only to pin keys: it carries no `hello`, no catalog and no calls. Only computers run it; a phone pairs by §3.6.
 
@@ -1967,47 +1967,12 @@ Validation and semantics:
   Callosum applies exposure-only edits without reconnecting: existing sessions and unrelated subscriptions remain open, the next catalog and call use current effective exposure, and withdrawn watches end `not_exposed`. A call captured before an effective exposure edit but not yet through the final authorization check that marks it running is refused, even if the capability is subsequently re-exposed; work already past that check may finish. Trust and membership changes can still invalidate an established transport, even after membership is restored.
 - **Peer removal / key change is immediate revocation:** when a reload removes a peer or changes its pinned key, callosum MUST immediately close all sessions for the old key (no `bye` owed — the peer is no longer trusted), tear down every `fed:<fp>:*` loopback provider connection (consumers get GOODBYE), cancel serving-side in-flight effects from that peer, and forget its catalog/generation state. The old key never completes another handshake.
 
-### 13.1 Verification code derivation
+### 13.1 Retired manual verification codes
 
-Given the two long-term device static public keys, both operators compute the
-same short manual verification code as follows:
-
-1. Sort the two 32-byte public keys byte-wise ascending.
-2. Compute `SHA-256("fed-verify-v1" || lower_key || higher_key)`.
-3. Take the first 20 digest bytes, interpret them as a big-endian integer, and
-   reduce it modulo `10^30`.
-4. Render the result as a zero-padded 30-digit decimal string, grouped as `6 ×
-   5` digits.
-
-Test vector:
-
-```
-pubkey A (hex): 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20
-pubkey B (hex): 808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
-sha256:         a66f6c12ca873029c17723848479d3f32e649ff8ce1c6bd0bc1ec4ce88f2e0a2
-verify_code:    96328 80093 81453 53119 85971 44568
-```
-
-Sorting makes the code order-independent by construction: both machines print
-the same value for the same pinned-key pair. Swapping either pinned key changes
-the code.
-
-**v2: binding the machine ids.** When both sides of a pairing know each
-other's machine id (16 bytes, carried as 32 lowercase hex characters), the code
-also binds those ids, so matching codes mean the operators compared key and
-machine together:
-
-1. Sort the two public keys byte-wise ascending, as in v1. Each machine id
-   travels with its own key: it is ordered by its key, never by its own value.
-2. Compute `SHA-256("fed-verify-v2" || lower_key || higher_key ||
-   id_of_lower_key || id_of_higher_key)`, where each id is its 16 raw bytes
-   (the 32 hex characters decoded).
-3. Render the digest exactly as v1 steps 3 and 4.
-
-If either side has no machine id (a phone has none), the code is v1,
-unchanged. Vectors for both versions are in
-`test-vectors/fed-wire/verification-code.jsonl`; callosum's tests check them
-against its production function.
+`fed-verify-v1` and `fed-verify-v2` were used by the retired manual pairing
+ceremony. They are not supported. The historical vectors remain in
+`test-vectors/fed-wire/verification-code.jsonl`. Phones pair by §3.6 and
+computers by §3.8.
 
 ## 14. Conformance checklist (core)
 

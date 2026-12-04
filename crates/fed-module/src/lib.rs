@@ -85,6 +85,8 @@ mod hybrid_tls;
 #[path = "runtime/remote_pair.rs"]
 pub mod remote_pair_runtime;
 pub mod sharing;
+mod trust_confirmation;
+pub mod trust_management;
 pub const SHARING_SET_OPERATION: &str = sharing::OPERATION;
 pub mod devices_watch;
 pub mod effect_status_list;

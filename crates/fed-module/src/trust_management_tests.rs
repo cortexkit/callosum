@@ -1,0 +1,277 @@
+use super::*;
+use crate::{roster::LocalTrust, runtime::qr_pairing_tests::Fixture, store::PermissionGroup};
+use std::future::ready;
+
+fn fixture() -> Fixture {
+    let f = Fixture::new();
+    f.store
+        .roster_upsert(f.phone, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    f.store
+        .edit_device_configuration(|state| {
+            state.groups.insert(
+                "basic".into(),
+                PermissionGroup {
+                    expose: vec![json!({"module":"notes","operation":"list"})],
+                    share_operations: Vec::new(),
+                },
+            );
+            state.groups.insert(
+                "expanded".into(),
+                PermissionGroup {
+                    expose: vec![
+                        json!({"module":"notes","operation":"list"}),
+                        json!({"module":"notes","tool":"read"}),
+                    ],
+                    share_operations: vec![json!({"module":"notes","operation":"list"})],
+                },
+            );
+            state.devices.push(PairedDevice {
+                public_key: f.phone,
+                name: "My device".into(),
+                address: None,
+                bind_session: "fed-peer-test".into(),
+                permission_group: Some("basic".into()),
+            });
+            Ok(())
+        })
+        .unwrap();
+    f
+}
+
+fn requests() -> [(Value, &'static str); 3] {
+    [
+        (
+            json!({"method":SET_CLASS,"params":{"peer":"My device","class":"phone"}}),
+            "Set \"My device\" as a phone?",
+        ),
+        (
+            json!({"method":SET_PROFILE,"params":{"peer":"My device","group":"expanded"}}),
+            "Give \"My device\" access to 2 more operations?",
+        ),
+        (
+            json!({"method":EXPOSE_EDIT,"params":{"add":true,"group":"basic","module":"notes","tool":"read"}}),
+            "Give the \"basic\" group 1 more operations (used by My device)?",
+        ),
+    ]
+}
+
+async fn call(
+    f: &Fixture,
+    request: &Value,
+    confirm: impl FnOnce(String) -> std::future::Ready<Result<(), OperatorConfirmError>>,
+) -> HandlerOutcome {
+    handle_with(
+        f.store.clone(),
+        f.local.public(),
+        Some(&Principal::Direct),
+        request,
+        confirm,
+    )
+    .await
+}
+
+fn code(outcome: HandlerOutcome) -> String {
+    match outcome {
+        HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn snapshot(f: &Fixture) -> (DeviceConfiguration, RosterEntry) {
+    (
+        f.store.device_configuration().unwrap(),
+        f.store.roster_entry(f.phone).unwrap().unwrap(),
+    )
+}
+
+#[test]
+fn add_peer_does_not_configure_an_already_verified_key() {
+    let f = fixture();
+    f.store
+        .edit_device_configuration(|state| {
+            state.devices.clear();
+            Ok(())
+        })
+        .unwrap();
+    let add = |public_key| {
+        crate::store::add_unpaired_device(
+            &f.path,
+            f.local.public(),
+            PairedDevice {
+                public_key,
+                name: "Declared device".into(),
+                address: None,
+                bind_session: "fed-peer-test".into(),
+                permission_group: None,
+            },
+        )
+    };
+    assert!(add(f.phone)
+        .unwrap_err()
+        .to_string()
+        .contains("already verified"));
+    assert!(f.store.device_configuration().unwrap().devices.is_empty());
+    let unpaired = fed_core::identity::DeviceKeypair::generate()
+        .unwrap()
+        .public();
+    add(unpaired).unwrap();
+    assert!(f.store.roster_entry(unpaired).unwrap().is_none());
+    assert_eq!(
+        f.store.device_configuration().unwrap().devices[0].permission_group,
+        None
+    );
+}
+
+#[tokio::test]
+async fn trust_management_grants_require_approval_and_leave_state_unchanged_on_failure() {
+    let expected = [
+        OperatorConfirmError::Declined,
+        OperatorConfirmError::PresenceUnavailable,
+        OperatorConfirmError::OperationInvalid,
+    ];
+    for (index, (request, text)) in requests().into_iter().enumerate() {
+        let f = fixture();
+        let before = snapshot(&f);
+        for refusal in &expected {
+            let result = call(&f, &request, |summary| {
+                assert_eq!(summary, text);
+                ready(Err(*refusal))
+            })
+            .await;
+            assert_eq!(code(result), "fed_operator_confirmation_refused");
+            assert_eq!(snapshot(&f), before);
+        }
+        let result = call(&f, &request, |summary| {
+            assert_eq!(summary, text);
+            ready(Ok(()))
+        })
+        .await;
+        assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+        let (state, row) = snapshot(&f);
+        match index {
+            0 => {
+                assert_eq!(row.device_class, Some(DeviceClass::Phone));
+                assert_eq!(state, before.0);
+                let result = call(&f, &request, |_| {
+                    panic!("an existing class cannot be edited")
+                })
+                .await;
+                assert_eq!(code(result), "fed_bad_request");
+            }
+            1 => assert_eq!(
+                state.devices[0].permission_group.as_deref(),
+                Some("expanded")
+            ),
+            2 => assert_eq!(
+                state.groups["basic"].expose,
+                vec![
+                    json!({"module":"notes","operation":"list"}),
+                    json!({"module":"notes","tool":"read"})
+                ]
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn trust_management_refuses_non_direct_callers() {
+    let f = fixture();
+    let before = snapshot(&f);
+    for (mut request, _) in requests() {
+        request["principal"] = json!("direct");
+        for caller in [
+            None,
+            Some(Principal::Unverified),
+            Some(Principal::Reserved {
+                module_id: "callosum".into(),
+            }),
+        ] {
+            let result = handle_with(
+                f.store.clone(),
+                f.local.public(),
+                caller.as_ref(),
+                &request,
+                |_| ready(Err(OperatorConfirmError::Declined)),
+            )
+            .await;
+            assert_eq!(code(result), "fed_not_authorized");
+        }
+    }
+    assert_eq!(snapshot(&f), before);
+}
+
+#[tokio::test]
+async fn trust_management_no_prompt_for_narrowing_or_preparing_an_unpaired_device() {
+    let f = fixture();
+    f.store
+        .edit_device_configuration(|state| {
+            state.devices[0].permission_group = Some("expanded".into());
+            Ok(())
+        })
+        .unwrap();
+    for request in [
+        json!({"method":SET_PROFILE,"params":{"peer":"My device","group":"basic"}}),
+        json!({"method":EXPOSE_EDIT,"params":{"add":false,"group":"basic","module":"notes","operation":"list"}}),
+        json!({"method":EXPOSE_EDIT,"params":{"add":true,"group":"unused","module":"notes","tool":"read"}}),
+    ] {
+        let result = call(&f, &request, |_| panic!("edit grants no access")).await;
+        assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+    }
+    f.store
+        .roster_upsert(f.phone, RosterEntry::local(LocalTrust::Pending, 2))
+        .unwrap();
+    let (request, _) = &requests()[1];
+    let outcome = call(&f, request, |_| {
+        panic!("unverified device is not granted access")
+    })
+    .await;
+    assert!(
+        matches!(outcome, HandlerOutcome::Response(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        snapshot(&f).0.devices[0].permission_group.as_deref(),
+        Some("expanded")
+    );
+}
+
+#[tokio::test]
+async fn trust_management_typed_confirmation_is_single_use_and_bound_to_the_revision() {
+    let f = fixture();
+    let (mut request, text) = requests()[1].clone();
+    let unsupported = |_| ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform));
+    let offer = |outcome| match outcome {
+        HandlerOutcome::ErrorWithDetail { code, detail, .. } => {
+            assert_eq!(code, confirmation::TYPED_REQUIRED);
+            assert_eq!(detail["summary"], text);
+            detail["confirm"].clone()
+        }
+        other => panic!("expected a typed confirmation offer, got {other:?}"),
+    };
+    let before = snapshot(&f);
+    let old = offer(call(&f, &request, unsupported).await);
+    assert_eq!(snapshot(&f), before);
+    f.store
+        .edit_device_configuration(|state| {
+            state.groups.entry("other".into()).or_default();
+            Ok(())
+        })
+        .unwrap();
+    request["params"]["confirm"] = old;
+    assert_eq!(
+        code(call(&f, &request, unsupported).await),
+        confirmation::STALE
+    );
+    request["params"].as_object_mut().unwrap().remove("confirm");
+    request["params"]["confirm"] = offer(call(&f, &request, unsupported).await);
+    assert!(matches!(
+        call(&f, &request, unsupported).await,
+        HandlerOutcome::Response(_)
+    ));
+    assert_eq!(
+        code(call(&f, &request, unsupported).await),
+        confirmation::STALE
+    );
+}

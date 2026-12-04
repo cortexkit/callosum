@@ -227,6 +227,7 @@ impl FedStore {
 
     /// Replace or clear proof at enrollment. QR grants share the transactional
     /// implementation below so trust and its proof become visible together.
+    #[cfg(test)]
     pub fn roster_set_attestation(
         &self,
         peer: PublicKey,

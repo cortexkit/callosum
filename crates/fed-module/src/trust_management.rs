@@ -1,0 +1,371 @@
+//! Operator-approved edits to the local roster and permission groups.
+
+use std::{future::Future, sync::Arc};
+
+use fed_core::{identity::PublicKey, pairing::display_safe, profile::ExposeEntry};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use subc_protocol::Principal;
+
+use crate::{
+    blocking::run_blocking,
+    roster::{DeviceClass, RosterEntry},
+    sharing::error,
+    store::{DeviceConfiguration, FedStore, PairedDevice},
+    trust_confirmation as confirmation,
+};
+
+pub const SET_CLASS: &str = "callosum.roster_set_class";
+pub const SET_PROFILE: &str = "callosum.peer_set_profile";
+pub const EXPOSE_EDIT: &str = "callosum.expose_edit";
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "method", content = "params")]
+enum Request {
+    #[serde(rename = "callosum.roster_set_class")]
+    Class(ClassParams),
+    #[serde(rename = "callosum.peer_set_profile")]
+    Profile(ProfileParams),
+    #[serde(rename = "callosum.expose_edit")]
+    Expose(ExposeParams),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassParams {
+    peer: String,
+    class: String,
+    confirm: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileParams {
+    peer: String,
+    group: String,
+    confirm: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposeParams {
+    add: bool,
+    group: String,
+    module: String,
+    tool: Option<String>,
+    operation: Option<String>,
+    confirm: Option<String>,
+}
+
+impl Request {
+    fn take_confirmation(&mut self) -> Option<String> {
+        match self {
+            Self::Class(p) => p.confirm.take(),
+            Self::Profile(p) => p.confirm.take(),
+            Self::Expose(p) => p.confirm.take(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Change {
+    revision: u64,
+    subjects: Vec<(PublicKey, Option<RosterEntry>)>,
+    summary: Option<String>,
+    class: Option<(PublicKey, DeviceClass)>,
+    reply: Value,
+}
+
+fn bad_request(message: impl AsRef<str>) -> HandlerOutcome {
+    error("fed_bad_request", message.as_ref())
+}
+
+fn class_from_str(class: &str) -> Result<DeviceClass, HandlerOutcome> {
+    match class {
+        "phone" => Ok(DeviceClass::Phone),
+        "sim" => Ok(DeviceClass::Sim),
+        "app" => Ok(DeviceClass::App),
+        "computer" => Ok(DeviceClass::Computer),
+        _ => Err(bad_request("class must be phone, sim, app or computer")),
+    }
+}
+
+fn added_entries(before: &[ExposeEntry], after: &[ExposeEntry]) -> usize {
+    let mut added = Vec::new();
+    for entry in after {
+        if !before.contains(entry) && !added.contains(&entry) {
+            added.push(entry);
+        }
+    }
+    added.len()
+}
+
+fn prepare(
+    state: &mut DeviceConfiguration,
+    roster: &[(PublicKey, RosterEntry)],
+    own: PublicKey,
+    request: &Request,
+) -> Result<Change, HandlerOutcome> {
+    let lookup = |key| {
+        roster
+            .iter()
+            .find(|(peer, _)| *peer == key)
+            .map(|(_, row)| row)
+    };
+    let name = |device: &PairedDevice| display_safe(&device.name);
+    let subject = |key| (key, lookup(key).cloned());
+    let verified = |key| lookup(key).is_some_and(RosterEntry::effective_verified);
+    let class = |key| {
+        lookup(key)
+            .and_then(|row| row.device_class)
+            .map(DeviceClass::exposure_class)
+            .unwrap_or_default()
+    };
+    let mut edit = Change {
+        revision: state.revision,
+        subjects: Vec::new(),
+        summary: None,
+        class: None,
+        reply: json!({}),
+    };
+    match request {
+        Request::Class(p) => {
+            let class = class_from_str(&p.class)?;
+            let mut candidates = roster.iter().filter(|(key, _)| {
+                key.fingerprint() == p.peer
+                    || state
+                        .devices
+                        .iter()
+                        .any(|d| d.public_key == *key && d.name == p.peer)
+            });
+            let (key, row) = candidates.next().filter(|_| candidates.next().is_none())
+                .ok_or_else(|| bad_request("peer must identify exactly one roster row by fingerprint or stored device name"))?;
+            if let Some(current) = row.device_class {
+                return Err(bad_request(format!(
+                    "device_class already set to {}; changing a class requires a re-pair",
+                    current.as_str()
+                )));
+            }
+            let fingerprint = key.fingerprint();
+            let label = state
+                .devices
+                .iter()
+                .find(|d| d.public_key == *key)
+                .map_or_else(|| fingerprint.clone(), name);
+            edit.summary = Some(format!("Set \"{label}\" as a {}?", class.as_str()));
+            edit.subjects.push(subject(*key));
+            edit.class = Some((*key, class));
+            edit.reply =
+                json!({"name": label, "fingerprint": fingerprint, "class": class.as_str()});
+        }
+        Request::Profile(p) => {
+            if !state.groups.contains_key(&p.group) {
+                return Err(bad_request(format!(
+                    "undefined expose profile '{}'",
+                    p.group
+                )));
+            }
+            let current = state.policy(own, class).map_err(bad_request)?;
+            let device = state
+                .devices
+                .iter_mut()
+                .find(|d| d.name == p.peer)
+                .ok_or_else(|| bad_request(format!("unknown peer '{}'", p.peer)))?;
+            let entries = |groups: &std::collections::BTreeMap<String, Vec<ExposeEntry>>,
+                           group: Option<&str>| {
+                group
+                    .and_then(|group| groups.get(group))
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let before = device.permission_group.as_deref();
+            let after = Some(p.group.as_str());
+            // Sharing and exposure are separate grants even if both name the
+            // same operation. Count configured grants even while a module is down.
+            let count = [&current.expose_profiles, &current.share_operations]
+                .into_iter()
+                .map(|groups| added_entries(&entries(groups, before), &entries(groups, after)))
+                .sum::<usize>();
+            if count > 0 && verified(device.public_key) {
+                edit.summary = Some(format!(
+                    "Give \"{}\" access to {count} more operations?",
+                    name(device)
+                ));
+            }
+            edit.subjects.push(subject(device.public_key));
+            device.permission_group = Some(p.group.clone());
+        }
+        Request::Expose(p) => {
+            let entry = match (&p.tool, &p.operation) {
+                (Some(tool), None) => json!({"module":p.module,"tool":tool}),
+                (None, Some(op)) => json!({"module":p.module,"operation":op}),
+                _ => {
+                    return Err(bad_request(
+                        "supply either a tool or a management operation",
+                    ))
+                }
+            };
+            let mut devices: Vec<_> = state
+                .devices
+                .iter()
+                .filter(|d| d.permission_group.as_deref() == Some(p.group.as_str()))
+                .collect();
+            devices.sort_by(|a, b| a.name.cmp(&b.name));
+            edit.subjects
+                .extend(devices.iter().map(|d| subject(d.public_key)));
+            let affected: Vec<_> = devices
+                .iter()
+                .filter(|d| verified(d.public_key))
+                .map(|d| name(d))
+                .collect();
+            edit.reply = json!({"devices": devices.iter().map(|d| json!({"name": name(d), "verified": verified(d.public_key)})).collect::<Vec<_>>()});
+            if p.add {
+                let expose = &mut state.groups.entry(p.group.clone()).or_default().expose;
+                if expose.contains(&entry) {
+                    return Err(bad_request("group already exposes the requested operation"));
+                }
+                expose.push(entry);
+                if !affected.is_empty() {
+                    edit.summary = Some(format!(
+                        "Give the \"{}\" group 1 more operations (used by {})?",
+                        display_safe(&p.group),
+                        affected.join(", ")
+                    ));
+                }
+            } else {
+                let group = state
+                    .groups
+                    .get_mut(&p.group)
+                    .ok_or_else(|| bad_request("undefined expose profile"))?;
+                let before = group.expose.len();
+                group.expose.retain(|item| item != &entry);
+                if group.expose.len() == before {
+                    return Err(bad_request("group does not expose the requested operation"));
+                }
+            }
+        }
+    }
+    state
+        .policy(own, |key| {
+            edit.class
+                .filter(|(target, _)| *target == key)
+                .map_or_else(|| class(key), |(_, class)| class.exposure_class())
+        })
+        .map_err(bad_request)?;
+    Ok(edit)
+}
+
+pub async fn handle(
+    store: Arc<FedStore>,
+    own: PublicKey,
+    caller: Option<&Principal>,
+    value: &Value,
+    handle: &ModuleHandle,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let route = ctx.route_handle();
+    handle_with(store, own, caller, value, |summary| async move {
+        tokio::select! {
+            biased;
+            _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+            answer = handle.confirm_enrollment(&summary, &route) => answer,
+        }
+    })
+    .await
+}
+
+pub(crate) async fn handle_with<F, Fut>(
+    store: Arc<FedStore>,
+    own: PublicKey,
+    caller: Option<&Principal>,
+    value: &Value,
+    operator: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if !matches!(caller, Some(Principal::Direct)) {
+        return error(
+            "fed_not_authorized",
+            "trust changes require a direct caller",
+        );
+    }
+    let Ok(mut request) = serde_json::from_value::<Request>(value.clone()) else {
+        return bad_request("invalid trust edit params");
+    };
+    let ticket = match request
+        .take_confirmation()
+        .as_deref()
+        .map(confirmation::claim)
+        .transpose()
+    {
+        Ok(ticket) => ticket,
+        Err(refusal) => return refusal,
+    };
+    let request = Arc::new(request);
+    let expected = match run_blocking("trust edit preview", {
+        let store = store.clone();
+        let request = request.clone();
+        move || {
+            store
+                .inspect_trust_edit(|mut state, roster| prepare(&mut state, &roster, own, &request))
+        }
+    })
+    .await
+    {
+        Ok(Ok(Ok(expected))) => expected,
+        Ok(Ok(Err(_))) if ticket.is_some() => return confirmation::stale(),
+        Ok(Ok(Err(refusal))) => return refusal,
+        _ => return error("fed_target_unavailable", "could not inspect trust change"),
+    };
+    if let Some(summary) = &expected.summary {
+        let subject_keys: Vec<_> = expected
+            .subjects
+            .iter()
+            .map(|(key, _)| key.to_hex())
+            .collect();
+        let binding = format!("{} {subject_keys:?} {request:?} {expected:?}", own.to_hex());
+        if ticket
+            .as_ref()
+            .is_some_and(|ticket| !ticket.matches(&binding))
+        {
+            return confirmation::stale();
+        }
+        if let Err(refusal) = confirmation::authorize(
+            operator(summary.clone()).await,
+            summary,
+            binding,
+            ticket.as_ref(),
+        ) {
+            return refusal;
+        }
+    } else if ticket.is_some() {
+        return confirmation::stale();
+    }
+    // Recompute the decision under the writer lock. In particular, a device
+    // that became verified during a no-prompt edit must not gain access.
+    match run_blocking("trust edit commit", move || {
+        store.commit_trust_edit(|state, roster| {
+            let actual =
+                prepare(state, &roster, own, &request).map_err(|_| confirmation::stale())?;
+            if actual != expected {
+                return Err(confirmation::stale());
+            }
+            Ok((actual.reply, actual.class))
+        })
+    })
+    .await
+    {
+        Ok(Ok(Ok(reply))) => {
+            HandlerOutcome::Response(serde_json::to_vec(&reply).expect("trust edit reply"))
+        }
+        Ok(Ok(Err(refusal))) => refusal,
+        _ => error("fed_target_unavailable", "could not commit trust change"),
+    }
+}
+
+#[cfg(test)]
+#[path = "trust_management_tests.rs"]
+mod tests;

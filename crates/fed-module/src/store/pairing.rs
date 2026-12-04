@@ -159,6 +159,64 @@ impl QrWindow {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct QrApproval {
+    revision: u64,
+    roster_version: Option<u64>,
+    window_id: i64,
+    peer: Option<String>,
+    name: Option<String>,
+    class: String,
+    group: String,
+    proof: Option<[u8; 65]>,
+    attest_target: Option<String>,
+}
+
+impl QrApproval {
+    fn read(conn: &rusqlite::Connection, row: &QrWindow) -> rusqlite::Result<Self> {
+        use rusqlite::OptionalExtension;
+        let roster_version = match row.peer {
+            Some(peer) => conn
+                .query_row(
+                    "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+                    [peer.to_hex()],
+                    |row| sql_unsigned(row, 0),
+                )
+                .optional()?,
+            None => None,
+        };
+        Ok(Self {
+            revision: super::paired_devices::revision(conn)?,
+            roster_version,
+            window_id: row.id,
+            peer: row.peer.map(|key| key.to_hex()),
+            name: row.name.clone(),
+            class: row.class.clone(),
+            group: row.group.clone(),
+            proof: row.attest_public_key,
+            attest_target: row.attest_target.map(|key| key.to_hex()),
+        })
+    }
+}
+
+pub(crate) fn qr_pending_approval(
+    path: &Path,
+    id: i64,
+) -> Result<Option<(QrWindow, QrApproval)>, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    let (window, approval) = db(settled_window(
+        &conn,
+        id,
+        crate::qr_pairing::now_ms(),
+        |conn, row| {
+            row.filter(|row| row.state == "pending")
+                .map(|row| QrApproval::read(conn, row))
+                .transpose()
+        },
+    ))?;
+    Ok(window.zip(approval))
+}
+
 pub struct QrClaimOutcome {
     pub claimed: bool,
     pub foreign_attempt_recorded: bool,
@@ -396,13 +454,13 @@ fn settled_window<T>(
     conn: &rusqlite::Connection,
     id: i64,
     now: u64,
-    then: impl Fn(&rusqlite::Connection) -> rusqlite::Result<T>,
+    then: impl Fn(&rusqlite::Connection, Option<&QrWindow>) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<(Option<QrWindow>, T)> {
     {
         let read = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
         if !retirement_due(&read, now)? {
             let row = window(&read, Some(id))?;
-            let extra = then(&read)?;
+            let extra = then(&read, row.as_ref())?;
             read.commit()?;
             return Ok((row, extra));
         }
@@ -411,7 +469,7 @@ fn settled_window<T>(
     invalidate(&tx, now)?;
     expire(&tx, now, false)?;
     let row = window(&tx, Some(id))?;
-    let extra = then(&tx)?;
+    let extra = then(&tx, row.as_ref())?;
     tx.commit()?;
     #[cfg(test)]
     SETTLING_WRITES.with(|writes| writes.set(writes.get() + 1));
@@ -429,6 +487,7 @@ pub(crate) fn settling_writes_for_test() -> usize {
     SETTLING_WRITES.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
 pub fn qr_cli_open(
     path: &Path,
     psk: &[u8; 32],
@@ -448,6 +507,7 @@ pub fn qr_cli_open(
 /// a release-build proof to its roster row and changes nothing else. The
 /// device must be eligible now; the open window, if any, stays open when it
 /// isn't.
+#[cfg(test)]
 pub fn qr_cli_open_attest(
     path: &Path,
     psk: &[u8; 32],
@@ -570,7 +630,7 @@ fn open_window_row(
             tx.commit()?;
             return Err(sql_error(QrPairingError::with_guidance(
                 "QR pairing needs the account's signed device list",
-                "enroll and let the daemon sync, or use ck callosum pair with the typed code",
+                "enroll and let the daemon sync the device list",
             )));
         }
         let (class, group, target) = kind(&tx)?;
@@ -587,7 +647,7 @@ fn open_window_row(
 /// read.
 pub fn qr_cli_window(path: &Path, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
     let conn = open_daemon_migrated_store(path)?;
-    db(settled_window(&conn, id, now, |_| Ok(()))).map(|(row, ())| row)
+    db(settled_window(&conn, id, now, |_, _| Ok(()))).map(|(row, ())| row)
 }
 
 /// A watched window and the sources of foreign devices that tried it.
@@ -615,7 +675,7 @@ impl QrWindowWatch {
 
     pub fn poll(&mut self, now: u64) -> Result<QrWindowPoll, StoreError> {
         let id = self.id;
-        let (window, foreign_sources) = db(settled_window(&self.conn, id, now, |conn| {
+        let (window, foreign_sources) = db(settled_window(&self.conn, id, now, |conn, _| {
             foreign_sources(conn, id)
         }))?;
         Ok(QrWindowPoll {
@@ -655,6 +715,8 @@ fn decline(
     audit(tx, row, outcome, digest, now)
 }
 
+#[cfg(test)]
+#[cfg(test)]
 pub fn qr_cli_decline(path: &Path, id: i64, now: u64) -> Result<(), StoreError> {
     let mut conn = open_daemon_migrated_store(path)?;
     db((|| {
@@ -668,17 +730,15 @@ pub fn qr_cli_decline(path: &Path, id: i64, now: u64) -> Result<(), StoreError> 
     })())
 }
 
-/// This is a separate ceremony from typed-code pairing: it consumes only a
-/// pending QR transcript, and grants through the same versioned roster writer.
-/// An attest-only window is never granted here: it goes to
-/// [`qr_cli_confirm_attest`], which writes only the proof.
+/// Confirm a staged QR transcript without the daemon in store tests.
+#[cfg(test)]
 pub fn qr_cli_confirm(
     path: &Path,
     id: i64,
     typed: &str,
     now: u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    qr_cli_confirm_managed(path, id, typed, now, None)
+    Ok(qr_cli_confirm_managed(path, id, typed, now, None, None)?.expect("no approval to compare"))
 }
 
 pub(crate) fn qr_cli_confirm_managed(
@@ -687,19 +747,22 @@ pub(crate) fn qr_cli_confirm_managed(
     typed: &str,
     now: u64,
     own: Option<PublicKey>,
-) -> Result<RdvPairingConfirmationOutcome, StoreError> {
+    approval: Option<&QrApproval>,
+) -> Result<Option<RdvPairingConfirmationOutcome>, StoreError> {
     // The attest target is fixed when the window is inserted, so reading it
     // outside the confirmation transaction can't race a change to it.
     let attest_only = qr_cli_window(path, id, now)?.is_some_and(|row| row.attest_target.is_some());
     if attest_only {
-        return Ok(match qr_cli_confirm_attest(path, id, typed, now)? {
-            QrAttestOutcome::Recorded => RdvPairingConfirmationOutcome::Granted,
-            _ => RdvPairingConfirmationOutcome::Stale,
+        return Ok(match qr_confirm_attest(path, id, typed, now, approval)? {
+            QrAttestOutcome::Recorded => Some(RdvPairingConfirmationOutcome::Granted),
+            QrAttestOutcome::ApprovalChanged => None,
+            _ => Some(RdvPairingConfirmationOutcome::Stale),
         });
     }
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
+    let mut approval_changed = false;
     let granted = db((|| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now.max(crate::qr_pairing::now_ms());
@@ -707,7 +770,16 @@ pub(crate) fn qr_cli_confirm_managed(
         expire(&tx, now, false)?;
         let row = window(&tx, Some(id))?.ok_or(rusqlite::Error::InvalidQuery)?;
         if row.state != "pending" {
+            approval_changed = approval.is_some();
             tx.commit()?;
+            return Ok(None);
+        }
+        if approval
+            .map(|approval| QrApproval::read(&tx, &row).map(|current| &current != approval))
+            .transpose()?
+            == Some(true)
+        {
+            approval_changed = true;
             return Ok(None);
         }
         let digest = typed_words_audit_hash(typed);
@@ -785,13 +857,17 @@ pub(crate) fn qr_cli_confirm_managed(
     })())?;
     if let Some(peer) = granted {
         if let Err(error) = pairing_roster_repair(&mut journal, store_dir, &peer.to_hex(), now) {
-            return Ok(RdvPairingConfirmationOutcome::GrantedJournalRepairFailed {
-                reason: error.to_string(),
-            });
+            return Ok(Some(
+                RdvPairingConfirmationOutcome::GrantedJournalRepairFailed {
+                    reason: error.to_string(),
+                },
+            ));
         }
-        Ok(RdvPairingConfirmationOutcome::Granted)
+        Ok(Some(RdvPairingConfirmationOutcome::Granted))
+    } else if approval_changed {
+        Ok(None)
     } else {
-        Ok(RdvPairingConfirmationOutcome::Stale)
+        Ok(Some(RdvPairingConfirmationOutcome::Stale))
     }
 }
 
@@ -802,6 +878,7 @@ fn words_match(row: &QrWindow, typed: &str, digest: &[u8; 32]) -> bool {
 /// How the confirmation of an attest-only window ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrAttestOutcome {
+    ApprovalChanged,
     /// The proof is on the phone's roster row and the window is granted.
     Recorded,
     /// The window was no longer pending, or isn't an attest-only window.
@@ -818,6 +895,7 @@ pub enum QrAttestOutcome {
 impl QrAttestOutcome {
     pub fn label(self) -> &'static str {
         match self {
+            Self::ApprovalChanged => "approval no longer matches",
             Self::Recorded => "release build recorded",
             Self::NotPending => "not pending",
             Self::WordsMismatch => "declined: the words didn't match",
@@ -862,11 +940,22 @@ pub fn qr_cli_check_words(
 /// pairing id or ceremony counter, the peer's keys, the retirements journal,
 /// nor the row's class or group. Without a staged proof, or when the phone is
 /// no longer eligible, nothing is recorded and the window is declined.
+#[cfg(test)]
 pub fn qr_cli_confirm_attest(
     path: &Path,
     id: i64,
     typed: &str,
     now: u64,
+) -> Result<QrAttestOutcome, StoreError> {
+    qr_confirm_attest(path, id, typed, now, None)
+}
+
+fn qr_confirm_attest(
+    path: &Path,
+    id: i64,
+    typed: &str,
+    now: u64,
+    approval: Option<&QrApproval>,
 ) -> Result<QrAttestOutcome, StoreError> {
     let mut conn = open_daemon_migrated_store(path)?;
     db((|| {
@@ -877,8 +966,19 @@ pub fn qr_cli_confirm_attest(
         let row = window(&tx, Some(id))?.ok_or(rusqlite::Error::InvalidQuery)?;
         let ("pending", Some(target)) = (row.state.as_str(), row.attest_target) else {
             tx.commit()?;
-            return Ok(QrAttestOutcome::NotPending);
+            return Ok(if approval.is_some() {
+                QrAttestOutcome::ApprovalChanged
+            } else {
+                QrAttestOutcome::NotPending
+            });
         };
+        if approval
+            .map(|approval| QrApproval::read(&tx, &row).map(|current| &current != approval))
+            .transpose()?
+            == Some(true)
+        {
+            return Ok(QrAttestOutcome::ApprovalChanged);
+        }
         let digest = typed_words_audit_hash(typed);
         if !words_match(&row, typed, &digest) {
             decline(&tx, &row, "words_mismatch", &digest, now)?;
@@ -1110,7 +1210,7 @@ impl FedStore {
 
     pub fn qr_session_window(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
         self.store
-            .with_conn(|conn| Ok(settled_window(conn, id, now, |_| Ok(()))?.0))
+            .with_conn(|conn| Ok(settled_window(conn, id, now, |_, _| Ok(()))?.0))
     }
 
     pub fn qr_select_credential(&self, path: Option<&Path>, now: u64) -> Result<(), StoreError> {
