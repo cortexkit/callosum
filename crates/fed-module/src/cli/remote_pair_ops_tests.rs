@@ -800,5 +800,7 @@ fn set_profile_reports_changed_and_nothing_changed_lines() {
             .contains("Nothing changed: phone permission group is already not set."),
         "clear again"
     );
+    // Windows refuses to delete a store file that is still open.
+    drop(fed);
     std::fs::remove_dir_all(root).unwrap();
 }
