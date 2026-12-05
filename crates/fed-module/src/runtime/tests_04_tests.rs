@@ -300,6 +300,7 @@
             body: Vec::new(),
             body_omitted: false,
             wire_handoff: None,
+            pending_audit: None,
         };
         for seq in 0..FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64 {
             tx.try_send(terminal(seq)).unwrap();

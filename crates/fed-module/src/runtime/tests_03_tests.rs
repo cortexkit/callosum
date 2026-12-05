@@ -589,9 +589,10 @@
                 .is_none());
             // This test drives individual session events rather than the run loop,
             // so it must also send any reply that the event queued for that loop.
-            while let Ok(output) = incoming.try_recv() {
-                session.send_forwarder_output(output).await;
-            }
+            // A replay waits on the audit queue for its row before it is queued.
+            session
+                .flush_audited_forwarder_outputs(&forwarder, &mut incoming)
+                .await;
             let reply = harness.next_peer_call_frame(Duration::from_secs(30)).await;
             assert!(
                 matches!(reply.header, FedHeader::CallFrame {

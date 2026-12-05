@@ -98,12 +98,27 @@ impl FedStore {
 
     /// Append an audit row, chaining its hash to the previous row's.
     pub fn append_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
+        self.append_audit_rows(std::slice::from_ref(event))
+    }
+
+    /// Append rows in order, chained, in one audit-only transaction: one
+    /// commit for the lot, left out of the test-only durable-commit counter
+    /// like [`FedStore::append_audit`]. The forwarder's audit queue uses it to
+    /// write a group of refusal, replay and call rows before their frames.
+    pub(crate) fn append_audit_rows(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
         let result = with_audit_write_transaction(self, |transaction| {
-            append_audit_rows_tx(transaction, std::slice::from_ref(event))?;
+            append_audit_rows_tx(transaction, events)?;
+            #[cfg(feature = "fault-hooks")]
+            if self.fault_hooks.fail(FaultPoint::BeforeAuditBatchCommit) {
+                return Err(fault_error(FaultPoint::BeforeAuditBatchCommit));
+            }
             Ok(())
         });
         if result.is_ok() {
-            self.notify_audit_append(1);
+            self.notify_audit_append(events.len() as u64);
         }
         result
     }
@@ -112,9 +127,6 @@ impl FedStore {
     /// other outcome first attempts its unchanged individual append. Failures are
     /// logged, as before, and its separate summary error count is still queued.
     pub(crate) async fn audit_pure(self: &Arc<Self>, event: AuditEvent) {
-        let summaries = self
-            .read_summaries
-            .get_or_init(|| read_summary::ReadSummaries::start(Arc::downgrade(self)));
         if event.outcome.as_deref() != Some("response") {
             let store = Arc::clone(self);
             let individual = event.clone();
@@ -130,6 +142,16 @@ impl FedStore {
                 Err(error) => tracing::error!(target: "store", "pure audit task failed: {error}"),
             }
         }
+        self.record_pure_summary(event).await;
+    }
+
+    /// Fold a completed pure call into the per-minute read summary only. A
+    /// caller that writes the call's individual row itself (the forwarder's
+    /// audit queue does, before the call's frame) uses this for the summary.
+    pub(crate) async fn record_pure_summary(self: &Arc<Self>, event: AuditEvent) {
+        let summaries = self
+            .read_summaries
+            .get_or_init(|| read_summary::ReadSummaries::start(Arc::downgrade(self)));
         summaries.record(event).await;
     }
 

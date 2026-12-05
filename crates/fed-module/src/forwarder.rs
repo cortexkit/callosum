@@ -49,8 +49,10 @@ use crate::{
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
 
+mod audit_queue;
 mod canonical;
 
+pub(crate) use audit_queue::AuditJob;
 pub use canonical::{canonicalize_call_body, CanonicalCall};
 pub(crate) use canonical::{canonicalize_framed_management_body, canonicalize_management_body};
 #[cfg(test)]
@@ -1021,6 +1023,10 @@ pub struct OutboundCallFrame {
     /// Keeps the inbound-dispatch guard alive until the session command is queued,
     /// so membership drain cannot finish before the terminal handoff.
     pub(crate) wire_handoff: Option<Arc<InboundDispatchGuard>>,
+    /// The audit row that must be durable before this frame is sent. Such a
+    /// frame goes through the session's audit queue, which writes the row and
+    /// then sends the frame; `None` for a frame with no row of its own.
+    pub(crate) pending_audit: Option<Box<AuditEvent>>,
 }
 
 impl std::fmt::Debug for OutboundCallFrame {
@@ -1061,12 +1067,23 @@ impl OutboundCallFrame {
             binary: false,
             body_omitted: false,
             wire_handoff: None,
+            pending_audit: None,
         }
     }
 
     pub(crate) fn with_wire_handoff(mut self, guard: Option<InboundDispatchGuard>) -> Self {
         self.wire_handoff = guard.map(Arc::new);
         self
+    }
+
+    fn with_pending_audit(mut self, event: AuditEvent) -> Self {
+        self.pending_audit = Some(Box::new(event));
+        self
+    }
+
+    /// Whether this frame carries an audit row that must be written first.
+    pub(crate) fn needs_audit(&self) -> bool {
+        self.pending_audit.is_some()
     }
 }
 
@@ -1568,6 +1585,10 @@ pub struct Forwarder<D> {
     /// peer-wide pure tracker are both needed, this lock is acquired first.
     state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
+    /// Writes the audit rows of refusals, replays and pure-call terminals
+    /// that keep a row of their own, then sends their frames (see
+    /// `audit_queue`). Started on first use, inside the session's runtime.
+    audit_queue: std::sync::OnceLock<mpsc::Sender<AuditJob>>,
     shutdown: CancellationToken,
     /// Present for production sessions. Unit-only constructors intentionally
     /// omit the runtime authority and use the supplied static snapshot.
@@ -1655,6 +1676,8 @@ struct DispatchTask<D> {
     admission: Arc<dyn EffectAdmission>,
     state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
+    /// Where the terminal goes when it carries an audit row of its own.
+    audit_queue: mpsc::Sender<AuditJob>,
     #[cfg(test)]
     output_attempt_order: Arc<StdMutex<Vec<u64>>>,
     shutdown: CancellationToken,
@@ -1831,6 +1854,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 in_flight: HashMap::new(),
             })),
             out,
+            audit_queue: std::sync::OnceLock::new(),
             shutdown: CancellationToken::new(),
             authority,
             drain: ServingDrain::new(),
@@ -1888,6 +1912,37 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     pub(crate) fn output_sender(&self) -> mpsc::Sender<OutboundCallFrame> {
         self.out.clone()
+    }
+
+    /// The session's audit queue, started on first use.
+    fn audit_queue(&self) -> mpsc::Sender<AuditJob> {
+        self.audit_queue
+            .get_or_init(|| audit_queue::start(Arc::clone(&self.store), self.out.clone()))
+            .clone()
+    }
+
+    /// Where the session queues a terminal that [`OutboundCallFrame::needs_audit`]:
+    /// the queue writes its row, then hands it to the output channel. The
+    /// session keeps draining that channel while it waits for room.
+    pub(crate) fn audited_output_sender(&self) -> mpsc::Sender<AuditJob> {
+        self.audit_queue()
+    }
+
+    /// The audit queue if it was ever started; nothing to flush otherwise.
+    pub(crate) fn started_audit_queue(&self) -> Option<mpsc::Sender<AuditJob>> {
+        self.audit_queue.get().cloned()
+    }
+
+    /// Test stand-in for the session's routing of an audited terminal: queue
+    /// it, then wait until its row is written and the frame is in the output
+    /// channel, as an inline send would have left it.
+    #[cfg(test)]
+    pub(crate) async fn send_audited(&self, frame: OutboundCallFrame) {
+        let queue = self.audit_queue();
+        let _ = queue.send(AuditJob::Terminal(frame)).await;
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        let _ = queue.send(AuditJob::Flush(done)).await;
+        let _ = flushed.await;
     }
 
     async fn final_start(
@@ -2007,7 +2062,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .lock()
                 .expect("output attempt order lock poisoned")
                 .push(frame.effect.seq);
-            let _ = self.out.send(frame).await;
+            if frame.needs_audit() {
+                self.send_audited(frame).await;
+            } else {
+                let _ = self.out.send(frame).await;
+            }
         }
     }
 
@@ -3402,6 +3461,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             admission: Arc::clone(&self.admission),
             state: Arc::clone(&self.state),
             out: self.out.clone(),
+            audit_queue: self.audit_queue(),
             #[cfg(test)]
             output_attempt_order: Arc::clone(&self.output_attempt_order),
             shutdown: self.shutdown.clone(),
@@ -3434,6 +3494,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             dispatch,
             prepared,
             out,
+            audit_queue,
             #[cfg(test)]
             output_attempt_order,
             shutdown,
@@ -3581,26 +3642,19 @@ impl<D: LocalDispatch> Forwarder<D> {
             duration_ms: Some(started.elapsed().as_millis() as u64),
             detail: payload_audit_detail(payload_len, detail),
         };
-        if payload_len.is_some() {
-            // A framed call keeps its own row, with its payload length, even
-            // when it succeeds: the per-minute read summary has no place for
-            // a length, and an upload is not a read.
-            let individual_store = Arc::clone(&store);
-            match crate::blocking::run_blocking("call audit append", move || {
-                individual_store.append_audit_batch(&[audit_event])
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::error!(target: "forwarder", "audit append failed: {error}")
-                }
-                Err(error) => {
-                    tracing::error!(target: "forwarder", "audit append task failed: {error}")
-                }
+        // A framed call keeps its own row, with its payload length, even when
+        // it succeeds: the per-minute read summary has no place for a length,
+        // and an upload is not a read. Any other outcome than a response
+        // keeps its row too. Those rows go through the session's audit queue,
+        // which writes them, grouped with any other queued rows, before the
+        // frame is sent.
+        let own_row = payload_len.is_some() || audit_event.outcome.as_deref() != Some("response");
+        if payload_len.is_none() {
+            if own_row {
+                store.record_pure_summary(audit_event.clone()).await;
+            } else {
+                store.audit_pure(audit_event.clone()).await;
             }
-        } else {
-            store.audit_pure(audit_event).await;
         }
         // A read admitted before drain may finish after the drain barrier.
         // Flush its partial bucket too rather than waiting for another minute.
@@ -3612,7 +3666,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             .lock()
             .expect("output attempt order lock poisoned")
             .push(effect.seq);
-        let _ = out.send(frame.with_wire_handoff(final_start_guard)).await;
+        let frame = frame.with_wire_handoff(final_start_guard);
+        if own_row {
+            let _ = audit_queue
+                .send(AuditJob::Terminal(frame.with_pending_audit(audit_event)))
+                .await;
+        } else {
+            let _ = out.send(frame).await;
+        }
     }
 
     /// Run an admitted ledgered call. Its outcome is recorded in the ledger
@@ -4104,6 +4165,10 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// Record a refusal without storing its body or message. A framed call's
     /// known payload length stays in the audit detail alongside the code.
+    ///
+    /// The frame carries its audit row: the session queues it on its audit
+    /// queue, which writes the row before the frame reaches the wire, so the
+    /// session's frame loop never waits for the store here.
     async fn refuse_with_payload_len(
         &self,
         peer: &Peer,
@@ -4118,23 +4183,24 @@ impl<D: LocalDispatch> Forwarder<D> {
             peer.public_key.fingerprint(), fed_core::pairing::display_safe(&peer.name), call.module,
             canonical_name.is_empty().then(|| call.operation_for_refusal_log()).flatten().as_deref().unwrap_or(canonical_name),
         );
-        self.audit(
+        let event = self.audit_event(
             &call.effect,
             &call.module,
             canonical_name,
             (code, Some(code)),
-            None,
             Some(AuditEvent::refusal_detail(code, payload_len)),
-        )
-        .await;
+        );
         cap_compliant_terminal(
             OutboundCallFrame::error(&call.effect, code, message),
             "fed_internal",
             self.peer_max_body_bytes,
         )
         .0
+        .with_pending_audit(event)
     }
 
+    /// A recorded effect's terminal, replayed. Like a refusal, it carries its
+    /// audit row for the session's audit queue to write first.
     async fn replay_recorded(
         &self,
         effect: &EffectRef,
@@ -4143,15 +4209,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         body: Vec<u8>,
         binary: bool,
     ) -> OutboundCallFrame {
-        self.audit(
-            effect,
-            &call.module,
-            "",
-            ("replayed", Some(kind)),
-            None,
-            None,
-        )
-        .await;
+        let event = self.audit_event(effect, &call.module, "", ("replayed", Some(kind)), None);
         let body_omitted = body.len() as u64 > self.peer_max_body_bytes;
         OutboundCallFrame {
             effect: effect.clone(),
@@ -4160,26 +4218,21 @@ impl<D: LocalDispatch> Forwarder<D> {
             binary: binary && kind == "response" && !body_omitted,
             body_omitted,
             wire_handoff: None,
+            pending_audit: None,
         }
+        .with_pending_audit(event)
     }
 
-    /// Appends one audit row for a refusal or a replay, and returns once it is
-    /// written, so the row exists before the frame reaches the wire.
-    ///
-    /// The append runs on a blocking thread, like the per-call audit in the
-    /// dispatch path. The store has one connection behind a mutex, and an
-    /// admission or settlement transaction (fsync included) may hold it: a
-    /// direct call here would park an async worker thread for that whole time.
-    async fn audit(
+    /// The audit row for a refusal or a replay of this session's peer.
+    fn audit_event(
         &self,
         effect: &EffectRef,
         module: &str,
         tool: &str,
         (decision, outcome): (&str, Option<&str>),
-        duration_ms: Option<u64>,
         detail: Option<String>,
-    ) {
-        let event = AuditEvent {
+    ) -> AuditEvent {
+        AuditEvent {
             ts_unix_ms: now_unix_ms(),
             peer_fingerprint: self.peer_fingerprint.clone(),
             incarnation: effect.incarnation.clone(),
@@ -4188,20 +4241,8 @@ impl<D: LocalDispatch> Forwarder<D> {
             tool: tool.to_string(),
             decision: decision.to_string(),
             outcome: outcome.map(str::to_string),
-            duration_ms,
+            duration_ms: None,
             detail,
-        };
-        let store = Arc::clone(&self.store);
-        // Audit failure must not take down the data plane, but it must scream:
-        // it means the tamper-evident record has a gap.
-        match crate::blocking::run_blocking("refusal audit append", move || {
-            store.append_audit(&event)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::error!(target: "forwarder", "audit append failed: {e}"),
-            Err(e) => tracing::error!(target: "forwarder", "audit append task failed: {e}"),
         }
     }
 }
@@ -4611,6 +4652,7 @@ fn dispatch_outcome_to_frame(
                 binary: false,
                 body_omitted: false,
                 wire_handoff: None,
+                pending_audit: None,
             };
             if ledgered {
                 return DispatchFrame::NotDispatched { frame };
@@ -4637,6 +4679,7 @@ fn dispatch_outcome_to_frame(
                 binary,
                 body_omitted: false,
                 wire_handoff: None,
+                pending_audit: None,
             },
             "response",
             None,
@@ -4663,6 +4706,7 @@ fn dispatch_outcome_to_frame(
                     body,
                     body_omitted: false,
                     wire_handoff: None,
+                    pending_audit: None,
                 },
                 "module_error",
                 detail,
@@ -4686,6 +4730,7 @@ fn dispatch_outcome_to_frame(
                     binary: false,
                     body_omitted: false,
                     wire_handoff: None,
+                    pending_audit: None,
                 },
                 "fed_target_unavailable",
                 None,
@@ -8098,6 +8143,116 @@ mod tests {
         assert_eq!(a.kind, "response");
         assert_eq!(b.kind, "response");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A refusal must not hold the session's frame loop while its audit row
+    /// waits for the store: the loop gets the refusal back at once, and the
+    /// refusal's frame still goes out only after its row is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_refusal_does_not_hold_the_frame_loop_on_its_audit_row() {
+        let profile = test_peer();
+        let peer = profile.peers[0].clone();
+        let dispatch = Arc::new(FakeDispatch::never());
+        let (store, dir) = temp_store("busy-refusal-off-loop");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+        let fwd = Arc::new(fwd);
+        // SQLite's write lock, taken from a second connection, makes every
+        // audit row wait. The store's busy timeout is 5 s, longer than the
+        // bound below, so a refusal that wrote its row inline would still be
+        // waiting.
+        let writer = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let returned = tokio::time::timeout(
+            Duration::from_secs(2),
+            fwd.on_session_call(&peer, call(1, "stub", "stub_echo")),
+        )
+        .await;
+        // The same refusal sent the way the session sends it must still wait
+        // for its row.
+        let queued = tokio::spawn({
+            let fwd = Arc::clone(&fwd);
+            let peer = peer.clone();
+            async move { fwd.on_call(&peer, call(2, "stub", "stub_echo")).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let early_frame = rx.try_recv().ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        let refusal = returned
+            .expect("the refusal held the frame loop while its row waited for the store")
+            .expect("an over-cap call is refused");
+        assert_eq!(error_code(&refusal), "fed_busy");
+        assert!(
+            early_frame.is_none(),
+            "a refusal frame went out before its row: {early_frame:?}"
+        );
+        tokio::time::timeout(TERMINAL_HANG_GUARD, queued)
+            .await
+            .expect("the queued refusal is sent once its row is written")
+            .unwrap();
+        let frame = recv_frame(&mut rx, "the queued refusal").await;
+        assert_eq!(frame.effect, effect(2));
+        assert_eq!(error_code(&frame), "fed_busy");
+        assert_eq!(
+            audit_decisions(&dir, &effect(2)),
+            vec!["fed_busy".to_string()]
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A burst of refusals keeps one audit row each, but the rows queued
+    /// together are written in one transaction instead of one commit apiece.
+    #[tokio::test]
+    async fn a_burst_of_refusals_writes_its_audit_rows_in_fewer_commits() {
+        const BURST: u64 = 16;
+        let profile = test_peer();
+        let peer = profile.peers[0].clone();
+        let dispatch = Arc::new(FakeDispatch::never());
+        let (store, dir) = temp_store("busy-refusal-burst");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+        let fwd = Arc::new(fwd);
+        let commits = store.count_writer_commits();
+        // Hold the write lock while the burst arrives, so every refusal is
+        // waiting on the store at once, as under load.
+        let writer = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let calls: Vec<_> = (1..=BURST)
+            .map(|seq| {
+                let fwd = Arc::clone(&fwd);
+                let peer = peer.clone();
+                tokio::spawn(
+                    async move { fwd.on_call(&peer, call(seq, "stub", "stub_echo")).await },
+                )
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        writer.execute_batch("ROLLBACK").unwrap();
+        for task in calls {
+            tokio::time::timeout(TERMINAL_HANG_GUARD, task)
+                .await
+                .expect("every refusal is sent")
+                .unwrap();
+        }
+        let mut refused = std::collections::BTreeSet::new();
+        for _ in 0..BURST {
+            let frame = recv_frame(&mut rx, "a burst refusal").await;
+            assert_eq!(error_code(&frame), "fed_busy");
+            refused.insert(frame.effect.seq);
+        }
+        assert_eq!(refused, (1..=BURST).collect());
+        for seq in 1..=BURST {
+            assert_eq!(
+                audit_decisions(&dir, &effect(seq)),
+                vec!["fed_busy".to_string()],
+                "refusal {seq} keeps its own audit row"
+            );
+        }
+        let commits = commits.load(Ordering::SeqCst);
+        assert!(
+            (1..BURST as usize).contains(&commits),
+            "{BURST} refusals took {commits} commits"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

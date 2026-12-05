@@ -1038,6 +1038,7 @@
                 body: Vec::new(),
                 body_omitted: false,
                 wire_handoff: None,
+                pending_audit: None,
             })
             .collect();
     }
@@ -1788,6 +1789,7 @@
             .unwrap(),
             body_omitted: false,
             wire_handoff: None,
+            pending_audit: None,
         }
         .with_wire_handoff(Some(dispatch_guard));
         assert!(!harness.admission.drain_quiescent());
@@ -2087,6 +2089,7 @@
                     body: Vec::new(),
                     body_omitted: false,
                     wire_handoff: None,
+                    pending_audit: None,
                 })
                 .unwrap();
 

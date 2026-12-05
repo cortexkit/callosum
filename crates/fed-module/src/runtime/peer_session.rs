@@ -1,4 +1,5 @@
 use super::*;
+use crate::forwarder::AuditJob;
 use cortexkit_fed_client::{route_status_reply, Watch, WatchError, WatchSession};
 use std::future::Future;
 use subc_client_rs::HandlerOutcome;
@@ -1119,6 +1120,11 @@ impl PeerSession {
         }
 
         self.retire_remote_pairing();
+        // Refusals and replays the loop already answered wait on the audit
+        // queue for their rows; write those and send their frames before the
+        // session winds down.
+        self.flush_audited_forwarder_outputs(&forwarder, &mut fwd_out_rx)
+            .await;
         // A soft membership close keeps admitted serving dispatches alive and
         // consumes their bounded output queue until each terminal reaches the
         // session command channel. Hard fences retain the immediate shutdown path.
@@ -1188,19 +1194,75 @@ impl PeerSession {
                 .try_send(queued)
                 .expect("inline output test prefill must fit the bounded queue");
         }
-        let reservation = output_sender.reserve_owned();
+        if output.needs_audit() {
+            self.queue_audited_forwarder_output(forwarder, outputs, output)
+                .await;
+            return;
+        }
+        self.reserve_while_draining(output_sender, outputs)
+            .await
+            .expect("forwarder output receiver is owned by the active session")
+            .send(output);
+    }
+
+    /// Queue a terminal whose audit row must be written first on the
+    /// forwarder's audit queue. The queue writes the row, then hands the frame
+    /// back through `outputs`, so the frame loop never waits for the store.
+    async fn queue_audited_forwarder_output(
+        &self,
+        forwarder: &Forwarder<PeerDispatch>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
+        output: OutboundCallFrame,
+    ) {
+        self.reserve_while_draining(forwarder.audited_output_sender(), outputs)
+            .await
+            .expect("the audit queue runs while the forwarder holds its sender")
+            .send(AuditJob::Terminal(output));
+    }
+
+    /// Wait for room on a bounded queue whose consumer may itself be waiting
+    /// for this task to drain `outputs`, sending queued outputs meanwhile.
+    async fn reserve_while_draining<T>(
+        &self,
+        sender: mpsc::Sender<T>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
+    ) -> Result<mpsc::OwnedPermit<T>, mpsc::error::SendError<()>> {
+        let reservation = sender.reserve_owned();
         tokio::pin!(reservation);
         loop {
             tokio::select! {
                 biased;
-                permit = &mut reservation => {
-                    permit
-                        .expect("forwarder output receiver is owned by the active session")
-                        .send(output);
-                    return;
-                }
+                permit = &mut reservation => return permit,
                 Some(queued) = outputs.recv() => self.send_forwarder_output(queued).await,
             }
+        }
+    }
+
+    /// Wait until every audited terminal queued so far has its row written
+    /// and its frame sent. The session runs this as it closes, so rows queued
+    /// by its last calls are written and their frames go out before the close.
+    pub(super) async fn flush_audited_forwarder_outputs(
+        &self,
+        forwarder: &Forwarder<PeerDispatch>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
+    ) {
+        let Some(queue) = forwarder.started_audit_queue() else {
+            return;
+        };
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if let Ok(permit) = self.reserve_while_draining(queue, outputs).await {
+            permit.send(AuditJob::Flush(done));
+            tokio::pin!(flushed);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut flushed => break,
+                    Some(queued) = outputs.recv() => self.send_forwarder_output(queued).await,
+                }
+            }
+        }
+        while let Ok(queued) = outputs.try_recv() {
+            self.send_forwarder_output(queued).await;
         }
     }
 
@@ -1225,7 +1287,28 @@ impl PeerSession {
             binary,
             body_omitted,
             wire_handoff,
+            pending_audit,
         } = out;
+        if let Some(event) = pending_audit {
+            // Every audited terminal should come through the forwarder's audit
+            // queue, which has written its row by now. A frame that reaches
+            // here still carrying one gets its row written first, so no path
+            // can send a terminal ahead of its audit row.
+            let store = Arc::clone(&self.shared.store);
+            match crate::blocking::run_blocking("forwarder audit append", move || {
+                store.append_audit(&event)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(target: "runtime", "audit append failed: {error}")
+                }
+                Err(error) => {
+                    tracing::error!(target: "runtime", "audit append task failed: {error}")
+                }
+            }
+        }
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
             tracing::error!(target: "runtime",
                 "forwarder emitted {} bytes above peer body cap {} for {}:{}",
@@ -2052,6 +2135,7 @@ impl PeerSession {
     async fn handle_replay_only_call(
         &self,
         forwarder: &Arc<Forwarder<PeerDispatch>>,
+        outputs: &mut mpsc::Receiver<OutboundCallFrame>,
         call: &InboundCall,
         guard: InboundDispatchGuard,
         already_authorized: bool,
@@ -2094,10 +2178,13 @@ impl PeerSession {
             .existing_call_frame(self.peer(), call, decision)
             .await
         {
-            self.send_forwarder_output(
-                output.with_wire_handoff(Some(authority_guard.unwrap_or(guard))),
-            )
-            .await;
+            let output = output.with_wire_handoff(Some(authority_guard.unwrap_or(guard)));
+            if output.needs_audit() {
+                self.queue_audited_forwarder_output(forwarder, outputs, output)
+                    .await;
+            } else {
+                self.send_forwarder_output(output).await;
+            }
         }
     }
 
@@ -2211,8 +2298,15 @@ impl PeerSession {
                     ("fed_busy", "session is rotating")
                 };
                 if let Some(hold) = self.link.admission.hold_rotating_inbound_dispatch() {
-                    self.handle_replay_only_call(forwarder, &call, hold, false, fresh_refusal)
-                        .await;
+                    self.handle_replay_only_call(
+                        forwarder,
+                        outputs,
+                        &call,
+                        hold,
+                        false,
+                        fresh_refusal,
+                    )
+                    .await;
                     return PeerSessionState::Active;
                 }
                 if self.negotiated.peer_supports_effects() && mutating.is_none() {
@@ -2263,6 +2357,7 @@ impl PeerSession {
                 if retired_marker || self.link.admission.is_rotating() {
                     self.handle_replay_only_call(
                         forwarder,
+                        outputs,
                         &call,
                         dispatch_guard,
                         true,
