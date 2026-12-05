@@ -1,5 +1,50 @@
 use super::*;
 
+#[tokio::test]
+async fn live_audit_cap_increase_stops_old_prune_between_batches() {
+    let root = temp_dir("retention-live-cap");
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    let initial_rows = 1_800;
+    append_audit_retention_rows(&store, initial_rows, unix_now_ms());
+    let mut settings = crate::settings::Settings::default();
+    settings.live.audit_max_rows = 1_000;
+    let (settings_tx, settings_rx) = watch::channel(Some(settings.clone()));
+    store.fault_hooks().arm_callback(
+        crate::store::FaultPoint::AfterAuditRetentionBatch,
+        move || {
+            settings.live.audit_max_rows = 2_000;
+            settings_tx.send_replace(Some(settings));
+        },
+    );
+
+    let health = Arc::new(HealthState::default());
+    let shutdown = CancellationToken::new();
+    let wake = Arc::new(Notify::new());
+    let worker = tokio::spawn(run_audit_retention_task(
+        Arc::clone(&store),
+        Arc::clone(&health),
+        2_592_000_000,
+        1_000,
+        shutdown.clone(),
+        Arc::clone(&wake),
+        Duration::from_secs(60),
+        8,
+        Some(settings_rx),
+    ));
+    wake.notify_one();
+    let ran = tokio::time::timeout(Duration::from_secs(30), async {
+        while health.audit_oldest_retained_ms.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    shutdown.cancel();
+    worker.await.unwrap();
+    ran.unwrap();
+    assert_eq!(store.audit_len().unwrap(), initial_rows as u64 - AUDIT_PRUNE_BATCH_ROWS);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
 
 #[tokio::test]
 async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {

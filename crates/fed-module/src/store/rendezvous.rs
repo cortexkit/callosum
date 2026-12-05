@@ -1122,8 +1122,9 @@ impl FedStore {
         })
     }
 
-    /// Remove at most `batch_rows` terminal diagnostics, oldest first.
-    /// Live attempts remain protected even under cap pressure. Audit-worker
+    /// Remove at most `batch_rows` terminal or expired prior-process diagnostics.
+    /// Attempts without an outcome are only eligible by age and only if they
+    /// predate this process. Live attempts remain protected even under cap pressure. Audit-worker
     /// wakeups issue no relay SQL while the cached count is within the cap and
     /// the oldest terminal receipt is within the age window. Inserting or
     /// completing an attempt invalidates that schedule; an advancing age cutoff
@@ -1153,6 +1154,9 @@ impl FedStore {
                 && !schedule
                     .oldest_terminal_ms
                     .is_some_and(|stamp| stamp < cutoff_unix_ms)
+                && !schedule
+                    .oldest_abandoned_ms
+                    .is_some_and(|stamp| stamp < cutoff_unix_ms)
             {
                 return Ok(0);
             }
@@ -1166,11 +1170,15 @@ impl FedStore {
             let age_due = schedule
                 .oldest_terminal_ms
                 .is_some_and(|stamp| stamp < cutoff_unix_ms);
+            let abandoned_due = schedule
+                .oldest_abandoned_ms
+                .is_some_and(|stamp| stamp < cutoff_unix_ms);
             if schedule.policy == Some((max_rows, low_water))
                 && !schedule.dirty
                 && schedule.row_count.is_some()
                 && !cap_due
                 && !age_due
+                && !abandoned_due
             {
                 return Ok(0);
             }
@@ -1183,8 +1191,45 @@ impl FedStore {
                     |row| row.get::<_, i64>(0),
                 )?,
             };
-            let cap_limit = if count > max_rows && count > low_water {
-                (count - low_water).min(batch_rows)
+            let oldest_abandoned = || -> rusqlite::Result<Option<i64>> {
+                if self.relay_attempt_boot_boundary == 0 {
+                    return Ok(None);
+                }
+                tx.query_row(
+                    counted_sql(
+                        "SELECT MIN(local_grant_received_at_ms) FROM rdv_relay_attempts
+                                  WHERE row_id <= ?1 AND outcome IS NULL",
+                    ),
+                    [self.relay_attempt_boot_boundary],
+                    |row| row.get(0),
+                )
+            };
+            let mut oldest_abandoned_ms = if schedule.policy.is_none() {
+                oldest_abandoned()?
+            } else {
+                schedule.oldest_abandoned_ms
+            };
+            let abandoned_deleted = if oldest_abandoned_ms
+                .is_some_and(|stamp| stamp < cutoff_unix_ms)
+            {
+                let deleted = tx.execute(
+                    "DELETE FROM rdv_relay_attempts WHERE row_id IN (
+                        SELECT row_id FROM rdv_relay_attempts WHERE row_id <= ?1
+                         AND outcome IS NULL AND local_grant_received_at_ms < ?2
+                         ORDER BY row_id LIMIT ?3)",
+                    rusqlite::params![self.relay_attempt_boot_boundary, cutoff_unix_ms, batch_rows],
+                )?;
+                oldest_abandoned_ms = oldest_abandoned()?;
+                deleted
+            } else {
+                0
+            };
+            let abandoned_rows =
+                i64::try_from(abandoned_deleted).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let terminal_batch = batch_rows - abandoned_rows;
+            let terminal_count = count - abandoned_rows;
+            let cap_limit = if terminal_count > max_rows && terminal_count > low_water {
+                (terminal_count - low_water).min(terminal_batch)
             } else {
                 0
             };
@@ -1208,8 +1253,8 @@ impl FedStore {
                  )
                  DELETE FROM rdv_relay_attempts WHERE row_id IN (SELECT row_id FROM batch)",
                 ),
-                rusqlite::params![cutoff_unix_ms, cap_limit, batch_rows],
-            )?;
+                rusqlite::params![cutoff_unix_ms, cap_limit, terminal_batch],
+            )? + abandoned_deleted;
             let oldest_terminal_ms = tx
                 .query_row(
                     counted_sql(
@@ -1239,6 +1284,7 @@ impl FedStore {
             *schedule = RelayRetentionSchedule {
                 row_count: Some(count - deleted_sql),
                 oldest_terminal_ms,
+                oldest_abandoned_ms,
                 policy: Some((max_rows, low_water)),
                 dirty: false,
             };

@@ -52,18 +52,25 @@ impl ShareSlot {
     }
 }
 
+pub fn spawn_share_maintenance(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(maintenance(shared))
+}
+
 pub(super) async fn maintenance(shared: Arc<Shared>) {
     let mut interval = tokio::time::interval(SHARE_SWEEP_RETRY);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            biased;
             () = shared.shutdown.cancelled() => return,
             _ = interval.tick() => {
                 let store = Arc::clone(&shared.store);
-                let _ = tokio::time::timeout(SHARE_STORE_BOUND, run_blocking("share maintenance", move || {
+                // Dropping the wait cannot stop a blocking SQLite transaction.
+                // Keep it attached to the task that serve mode joins on shutdown.
+                let _ = run_blocking("share maintenance", move || {
                     if !store.share_ready() { store.share_boot_sweep()?; }
                     store.share_prune(unix_now_ms())
-                })).await;
+                }).await;
             }
         }
     }

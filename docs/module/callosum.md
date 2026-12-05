@@ -384,9 +384,9 @@ with the rest of the pairing records.
 
 ### `/network/listen_address`
 
-Default: empty (dial out only). To accept connections, enter an address and
-port, for example `0.0.0.0:7841`, and allow inbound TCP on that port. Applies
-after Connected Devices restarts.
+Default: empty (dial out only). To accept connections, enter a numeric IP
+address and port, for example `0.0.0.0:7841` or `[::]:7841`, and allow inbound
+TCP on that port. Applies after Connected Devices restarts.
 
 ### `/network/announce_on_local_network`
 

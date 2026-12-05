@@ -74,6 +74,64 @@ async fn health_summary_is_absent_when_ok() {
     assert_eq!(report.detail, None);
 }
 
+#[test]
+fn provider_readiness_is_published_after_catalog_and_listener_setup() {
+    let manifest = serde_json::to_value(local_manifest(MODULE_ID)).unwrap();
+    assert_eq!(manifest["ready"], false, "provider must register unready");
+
+    let source = crate::source_scan::code(include_str!("main.rs"));
+    let startup = source
+        .split_once("async fn run_module(")
+        .unwrap()
+        .1
+        .split_once("let mut sigterm =")
+        .unwrap()
+        .0;
+    let after_catalog = startup
+        .split_once("seed_catalog_hub(&shared).await?")
+        .expect("catalog seed completes before advertising readiness")
+        .1;
+    let listener_branch = after_catalog
+        .split_once("let listener_task = if let Some(listener) = listener {")
+        .unwrap()
+        .1;
+    let after_dial_out = listener_branch
+        .split_once("} else {\n        None\n    };")
+        .expect("the listener path is optional for dial-out-only startup")
+        .1;
+    let after_both_listener_paths = after_dial_out
+        .split_once(
+            "spawn_local_candidate_advertiser(Arc::clone(&shared), listener_families).await",
+        )
+        .expect("candidate setup runs after either binding or selecting dial-out only")
+        .1;
+    assert!(
+        !startup[..startup.len() - after_both_listener_paths.len()].contains(".set_ready(true)")
+    );
+    assert!(after_both_listener_paths.contains(".set_ready(true)"));
+}
+
+#[tokio::test]
+async fn startup_health_can_explain_waiting_for_catalog_without_marking_it_unhealthy() {
+    let handler = tests::test_handler();
+    handler
+        .state
+        .set_startup_stage(Some(("catalog", "Waiting for the local module catalog")));
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Ok);
+    assert_eq!(report.metrics.unwrap()["startup_stage"], "catalog");
+    assert_eq!(
+        report.summary.as_deref(),
+        Some("Waiting for the local module catalog")
+    );
+
+    handler.state.set_startup_stage(None);
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Ok);
+    assert!(report.metrics.unwrap().get("startup_stage").is_none());
+    assert_eq!(report.summary, None);
+}
+
 #[tokio::test]
 async fn unsupported_vault_reports_a_failing_start_with_one_summary_line() {
     let handler = tests::test_handler();

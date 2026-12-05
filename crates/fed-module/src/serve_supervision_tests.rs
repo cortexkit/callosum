@@ -247,3 +247,25 @@ async fn sigterm_child() {
     finish_teardown_or_sigterm(&mut sigterm, std::future::pending()).await;
     panic!("signal handling returned without terminating");
 }
+
+#[test]
+fn serve_owns_the_share_upkeep_join_handle() {
+    let source = crate::source_scan::code(include_str!("main.rs"));
+    assert!(source.contains("let share_upkeep = spawn_share_maintenance("));
+    assert!(source.contains("await_share_upkeep(share_upkeep"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_share_upkeep_does_not_report_completed_teardown() {
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let (finished, observe_finish) = tokio::sync::oneshot::channel();
+    let upkeep = tokio::spawn(async move {
+        blocked.await.unwrap();
+        finished.send(()).unwrap();
+    });
+
+    assert!(!await_share_upkeep(upkeep, SERVE_SHUTDOWN_TIMEOUT).await);
+    release.send(()).unwrap();
+    observe_finish.await.unwrap();
+    assert!(await_share_upkeep(tokio::spawn(async {}), SERVE_SHUTDOWN_TIMEOUT).await);
+}

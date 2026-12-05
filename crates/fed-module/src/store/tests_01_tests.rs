@@ -477,6 +477,49 @@
     }
     #[cfg(test)]
     #[test]
+    fn serving_ledger_retention_bounds_each_transaction_across_watermark_and_ranges() {
+        let dir = temp_dir("retention-batch-limit");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let effect = |seq| EffectRef {
+            incarnation: "origin".into(),
+            seq,
+        };
+        for seq in 1..=527 {
+            store
+                .ledger_admit_typed("peer", &effect(seq), 10, 600, 10_000, 0, None, &mut || true)
+                .unwrap();
+            store
+                .ledger_record("peer", &effect(seq), "response", b"abc", false, 0)
+                .unwrap();
+        }
+        store.ledger_note_confirmed_watermark("peer", &effect(300)).unwrap();
+        store.ledger_apply_confirmed_ranges("peer", &[fed_core::frame::ConfirmedRange {
+            incarnation: effect(0).incarnation,
+            from: 302,
+            to: 526,
+        }]).unwrap();
+
+        let commits = store.durable_transaction_commit_count();
+        assert_eq!(store.ledger_prune_due("peer", 1, 0).unwrap(), LedgerRetentionResult::Committed {
+            accrued_ms: 1,
+            pruned_rows: 512,
+        });
+        assert_eq!(store.durable_transaction_commit_count(), commits + 1);
+        assert_eq!(store.ledger_prune_due("peer", 0, 0).unwrap(), LedgerRetentionResult::Committed {
+            accrued_ms: 0,
+            pruned_rows: 13,
+        });
+        assert_eq!(store.ledger_meta_get("peer", "origin").unwrap().unwrap().expired_floor_seq, Some(300));
+        let remaining = store.store.with_conn(|conn| {
+            let mut query = conn.prepare("SELECT seq FROM dedup_ledger ORDER BY seq")?;
+            let rows = query.query_map([], |row| row.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        }).unwrap();
+        assert_eq!(remaining, [301, 527]);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn retention_commit_enumerates_candidates_once_and_reads_usage_constant_times() {
         let dir = temp_dir("retention-select-counts");
         let store = FedStore::open(&descriptor(&dir)).unwrap();

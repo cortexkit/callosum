@@ -52,7 +52,7 @@ pub fn document() -> Value {
         "Connected Devices",
         json!({
             "network": group("Network", json!({
-                "listen_address": leaf(json!({"type":"string", "default":""}), "Listen address", "Address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
+                "listen_address": leaf(json!({"type":"string", "default":""}), "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
                 "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network.", "module_restart"),
                 "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), "Router port mapping", "Ask the router to map a port for incoming device connections.", "live"),
             })),
@@ -243,6 +243,10 @@ impl Default for Settings {
     }
 }
 
+pub(crate) fn valid_listen_address(address: &str) -> bool {
+    address.is_empty() || address.parse::<std::net::SocketAddr>().is_ok()
+}
+
 impl Settings {
     /// Validate the complete candidate before making it visible to any reader.
     pub fn validate(
@@ -264,25 +268,26 @@ impl Settings {
     fn from_effective(effective: &Value, flags: DeveloperFlags) -> Result<Self, String> {
         let string =
             |group: &str, key: &str| effective[group][key].as_str().expect("validated string");
-        let number =
-            |group: &str, key: &str| effective[group][key].as_u64().expect("validated integer");
+        let number = |group: &str, key: &str| {
+            let value = &effective[group][key];
+            // JSON Schema accepts integral decimal spellings (for example 64.0),
+            // but serde_json keeps their floating-point representation.
+            value
+                .as_u64()
+                .or_else(|| {
+                    let decimal = value.as_f64()?;
+                    (decimal >= 0.0 && decimal < u64::MAX as f64 && decimal.fract() == 0.0)
+                        .then_some(decimal as u64)
+                })
+                .ok_or_else(|| format!("/{group}/{key} must be a non-negative whole number"))
+        };
         let boolean =
             |group: &str, key: &str| effective[group][key].as_bool().expect("validated boolean");
         let listen = string("network", "listen_address");
-        if !listen.is_empty() {
-            let valid = listen.parse::<std::net::SocketAddr>().is_ok()
-                || listen.split_once(':').is_some_and(|(host, port)| {
-                    !host.is_empty()
-                        && host
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-                        && port.parse::<u16>().is_ok()
-                });
-            if !valid {
-                return Err(
-                    "/network/listen_address must be an address with a port, or empty".into(),
-                );
-            }
+        if !valid_listen_address(listen) {
+            return Err(
+                "/network/listen_address must be an IP address with a port, or empty".into(),
+            );
         }
         let control = string("cloud", "service_url");
         let control_url = normalize_control_url(control).map_err(|_| {
@@ -294,7 +299,7 @@ impl Settings {
             "/cloud/relay_url must be a secure WebSocket URL without a query or fragment"
         })?;
         reqwest::Url::parse(relay_url).map_err(|_| "/cloud/relay_url is not a valid URL")?;
-        let default_deadline_ms = number("devices", "call_time_limit_minutes") * MINUTE;
+        let default_deadline_ms = number("devices", "call_time_limit_minutes")? * MINUTE;
         let settings = Self {
             restart: RestartSettings {
                 listen_addr: (!listen.is_empty()).then(|| listen.into()),
@@ -303,21 +308,21 @@ impl Settings {
                 relay_url: relay_url.trim_end_matches('/').into(),
             },
             links: LinkLimits {
-                max_in_flight: number("devices", "calls_at_once"),
-                max_subscriptions: number("devices", "live_watches"),
-                max_body_bytes: number("devices", "max_message_mb") * MB,
+                max_in_flight: number("devices", "calls_at_once")?,
+                max_subscriptions: number("devices", "live_watches")?,
+                max_body_bytes: number("devices", "max_message_mb")? * MB,
                 default_deadline_ms,
-                reconnect_grace_ms: number("devices", "reconnect_grace_seconds") * SECOND,
+                reconnect_grace_ms: number("devices", "reconnect_grace_seconds")? * SECOND,
                 keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
                 ledger_dispatch_max_ms: derived_ledger_dispatch_max_ms(default_deadline_ms),
             },
             live: LiveSettings {
                 wan_port_mapping: boolean("network", "router_port_mapping"),
-                audit_retention_ms: number("audit", "keep_days") * DAY,
-                audit_max_rows: number("audit", "max_records"),
-                ledger_retention_grace_ms: number("devices", "change_records_keep_hours") * HOUR,
-                max_ledger_rows_per_peer: number("devices", "change_records_max"),
-                max_ledger_bytes_per_peer: number("devices", "change_records_max_mb") * MB,
+                audit_retention_ms: number("audit", "keep_days")? * DAY,
+                audit_max_rows: number("audit", "max_records")?,
+                ledger_retention_grace_ms: number("devices", "change_records_keep_hours")? * HOUR,
+                max_ledger_rows_per_peer: number("devices", "change_records_max")?,
+                max_ledger_bytes_per_peer: number("devices", "change_records_max_mb")? * MB,
             },
         };
         #[cfg(feature = "fault-hooks")]
@@ -677,6 +682,38 @@ mod tests {
             vec![],
             ConfigStatus::Active,
         )
+    }
+
+    #[test]
+    fn settings_integral_decimals_are_accepted_and_fractions_name_the_setting() {
+        let flags = DeveloperFlags::default();
+        let request = |body: &[u8]| {
+            ConfigReviewRequest::new(
+                1,
+                vec![ConfigLayerSnapshot::file(
+                    MODULE,
+                    ConfigLayer::User,
+                    "/settings/callosum.jsonc",
+                    Some(body.to_vec()),
+                )],
+                None,
+            )
+        };
+        let integral = br#"{"devices":{"calls_at_once":64.0}}"#;
+        let reply = review(MODULE, &request(integral), flags);
+        assert!(reply.refusals.is_empty());
+        let active = ActiveSettings::new(flags);
+        active
+            .apply(MODULE, view(parse_jsonc(integral).unwrap()))
+            .unwrap();
+        assert_eq!(active.startup_snapshot().links.max_in_flight, 64);
+
+        let fraction = request(br#"{"devices":{"calls_at_once":64.5}}"#);
+        let reply = review(MODULE, &fraction, flags);
+        assert_eq!(reply.refusals.len(), 1);
+        let refusal = serde_json::to_string(&reply.refusals[0]).unwrap();
+        assert!(refusal.contains("value_invalid"), "{refusal}");
+        assert!(refusal.contains("/devices/calls_at_once"), "{refusal}");
     }
 
     #[test]

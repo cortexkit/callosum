@@ -145,6 +145,15 @@ impl FedStore {
                 .collect::<rusqlite::Result<BTreeSet<_>>>()?;
             Ok(rows)
         })?;
+        // Only one process serves this store at a time. AUTOINCREMENT gives every
+        // relay attempt this process starts an id above this boundary.
+        let relay_attempt_boot_boundary = store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(MAX(row_id), 0) FROM rdv_relay_attempts",
+                [],
+                |row| row.get(0),
+            )
+        })?;
 
         let result = Self {
             store,
@@ -170,6 +179,7 @@ impl FedStore {
             audit_prune_wake: Mutex::new(None),
             audit_append_wake_rows: std::sync::atomic::AtomicU64::new(0),
             relay_retention: Mutex::new(RelayRetentionSchedule::default()),
+            relay_attempt_boot_boundary,
             #[cfg(feature = "fault-hooks")]
             fault_hooks: FaultHooks::default(),
             #[cfg(test)]

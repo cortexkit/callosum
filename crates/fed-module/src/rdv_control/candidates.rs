@@ -390,9 +390,11 @@ pub async fn spawn_local_candidate_advertiser(
         let mut candidate_publication = CandidatePublicationState::default();
         let mut consecutive_failures = 0;
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
-        let mut mapping = mapping_controller(&shared);
         let mut settings = shared.settings.clone();
-        let mut mapping_enabled = wants_port_mapping(&shared);
+        let (mut mapping_enabled, mut mapping) = initial_mapping(
+            || wants_port_mapping(&shared),
+            |enabled| mapping_controller(&shared, enabled),
+        );
         candidate_refresh.tick().await;
         // The caller waits for `ready` before starting the control client, so it
         // fires after the first enumeration pass has been handed to
@@ -428,7 +430,7 @@ pub async fn spawn_local_candidate_advertiser(
                 }
                 mapping_enabled = enabled;
                 if enabled {
-                    mapping = mapping_controller(&shared);
+                    mapping = mapping_controller(&shared, enabled);
                 } else if let Some(mut controller) = mapping.take() {
                     if let Some(candidate) = controller.candidate() {
                         if let Some(current) = &mut candidate_publication.last_published {
@@ -498,12 +500,41 @@ async fn advertiser_refresh(
     }
 }
 
+fn initial_mapping<T>(
+    wants_mapping: impl FnOnce() -> bool,
+    create_controller: impl FnOnce(bool) -> Option<T>,
+) -> (bool, Option<T>) {
+    let enabled = wants_mapping();
+    (enabled, create_controller(enabled))
+}
+
+#[cfg(test)]
+#[test]
+fn initial_port_mapping_flag_and_controller_use_one_settings_snapshot() {
+    for initial in [false, true] {
+        let reads = std::cell::Cell::new(0);
+        let (enabled, controller) = initial_mapping(
+            || {
+                if reads.replace(reads.get() + 1) == 0 {
+                    initial
+                } else {
+                    !initial
+                }
+            },
+            |enabled| enabled.then_some(()),
+        );
+        assert_eq!(controller.is_some(), enabled);
+        assert_eq!(reads.get(), 1);
+    }
+}
+
 fn mapping_controller(
     shared: &Shared,
+    enabled: bool,
 ) -> Option<
     PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho, StoredReachabilityMemory>,
 > {
-    let listen_port = wants_port_mapping(shared)
+    let listen_port = enabled
         .then(|| {
             shared
                 .profile

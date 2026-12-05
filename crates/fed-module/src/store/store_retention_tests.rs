@@ -25,6 +25,40 @@ fn idle_batch_avoids_target_selection_and_write_transaction() {
 }
 
 #[test]
+fn idle_pairing_diagnostics_retention_does_not_open_writer() {
+    use rusqlite::hooks::AuthAction;
+    let root = temp_dir("idle-pairing-diagnostics");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    store.store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state)
+             VALUES (zeroblob(32), 'phone', 'phone', 1000, 2000, 'expired')", [],
+        )?;
+        Ok(())
+    }).unwrap();
+    let transactions = prepared_actions(
+        &store,
+        |action| matches!(action, AuthAction::Transaction { .. }),
+        || assert_eq!(store.prune_pairing_diagnostics_batch(500, 500, 512).unwrap(), 0),
+    );
+    assert_eq!(transactions, 0, "fresh pairing rows must not take the writer slot");
+    let queries = capture_sql(&store, || {
+        assert_eq!(store.prune_pairing_diagnostics_batch(500, 500, 512).unwrap(), 0);
+    });
+    for (table, index) in [
+        ("rdv_join_notices", "rdv_join_notices_acknowledged_age"),
+        ("qr_pairing_windows", "qr_pairing_windows_terminal_age"),
+    ] {
+        let query = queries.iter().find(|query| query.contains(table)).unwrap();
+        let plan = store.store.with_conn(|conn| issued_query_plan(conn, query)).unwrap();
+        assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+    }
+    assert_eq!(store.prune_pairing_diagnostics_batch(999_999, 999_999, 512).unwrap(), 1);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn append_notifications_are_batched_and_failed_appends_do_not_wake() {
     let root = temp_dir("append-wakes");
     let store = FedStore::open(&descriptor(&root)).unwrap();
@@ -138,9 +172,9 @@ fn pairing_retention_preserves_obligations_and_recent_diagnostics() {
         }
         Ok(())
     }).unwrap();
-    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 2).unwrap(), 3);
-    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 2).unwrap(), 1);
-    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 2).unwrap(), 0);
+    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 200000, 2).unwrap(), 3);
+    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 200000, 2).unwrap(), 1);
+    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 200000, 2).unwrap(), 0);
     store
         .store
         .with_conn(|conn| {

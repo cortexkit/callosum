@@ -191,8 +191,12 @@ fn remote_pair_unassigned_window_cannot_grant_after_assignment_appears() {
 fn remote_pair_window_migration_preserves_profiles_slots_and_generation() {
     let fixture = Fixture::new();
     let legacy = open_sqlite(&trust_store_descriptor(&fixture.dir.join("legacy.db"))).unwrap();
-    let (migration, previous) = MIGRATIONS.split_last().unwrap();
-    assert_eq!(migration.version, 83);
+    let at = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 83)
+        .unwrap();
+    let (previous, rest) = MIGRATIONS.split_at(at);
+    let migration = &rest[0];
     legacy.migrate("fed", previous).unwrap();
     let insert = |conn: &rusqlite::Connection,
                   id: u8,

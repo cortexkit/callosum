@@ -709,10 +709,25 @@ fn trust_import_rechecks_emptiness_under_its_lease() {
     );
 }
 
-/// The import's commit is durable before the post-commit verification runs, so
-/// the sidecar is the only artefact that says what happened. A refused
-/// verification must therefore leave no sidecar: written first, a refused
-/// import would leave a file shaped exactly like a successful one.
+#[test]
+fn receipt_failure_says_trust_import_committed_and_retry_is_unsafe() {
+    let (target, document) = import_target("trust-receipt-failure");
+    let receipt_path = target.join("trust-import.json");
+    std::fs::create_dir(&receipt_path).unwrap();
+    let error = import_trust_document(&document, &target, None).unwrap_err();
+    let conn = rusqlite::Connection::open(target.join("store.db")).unwrap();
+    let committed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM fed_migration_markers WHERE name = ?1)",
+        [TRUST_IMPORT_MARKER], |row| row.get(0),
+    ).unwrap();
+    assert!(committed);
+    let message = error.to_string();
+    assert!(message.contains("trust import committed"), "{message}");
+    assert!(message.contains("write trust import sidecar"), "{message}");
+    assert!(message.contains("do not retry on this target"), "{message}");
+}
+
+/// A refused post-commit verification must not look like a verified import.
 #[test]
 fn a_refused_verification_leaves_no_success_shaped_sidecar() {
     let (target, document) = import_target("trust-post-verify");
@@ -739,6 +754,8 @@ fn a_refused_verification_leaves_no_success_shaped_sidecar() {
             .contains("post-import verification failed"),
         "the refusal must come from the verification: {refused}"
     );
+    assert!(refused.to_string().contains("trust import committed"));
+    assert!(refused.to_string().contains("do not retry on this target"));
     assert!(
         !target.join("trust-import.json").exists(),
         "a refused verification must leave no success-shaped sidecar"

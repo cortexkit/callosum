@@ -1,5 +1,7 @@
 use super::*;
 
+const SERVING_LEDGER_PRUNE_BATCH_ROWS: u64 = 512;
+
 impl LedgerApplyResult {
     pub fn committed(self) -> bool {
         matches!(self, Self::Committed)
@@ -1214,7 +1216,8 @@ impl FedStore {
         self.ledger_retention_maintenance(peer_fp, pending_ms, RetentionMaintenance::Flush)
     }
 
-    /// Accrue pending reachable time and prune every due incarnation in one commit.
+    /// Accrue pending reachable time and prune one bounded batch. Later ticks
+    /// continue draining due rows without holding SQLite's write lock across batches.
     pub fn ledger_prune_due(
         &self,
         peer_fp: &str,
@@ -1294,6 +1297,10 @@ impl FedStore {
             let usage = query_usage_row(&transaction, peer_fp)?;
             if let RetentionMaintenance::Prune { .. } = maintenance {
                 for candidate in candidates {
+                    let remaining = SERVING_LEDGER_PRUNE_BATCH_ROWS - totals.row_count;
+                    if remaining == 0 {
+                        break;
+                    }
                     let quota_exempt = match usage {
                         Some(usage) => incarnation_is_quota_exempt(
                             &transaction,
@@ -1311,6 +1318,7 @@ impl FedStore {
                             watermark,
                             candidate.cutoff_reachable_ms,
                             !quota_exempt,
+                            remaining,
                         )?;
                         if let Some(pruned_high) = pruned.high_seq {
                             let mut meta = candidate.meta.clone();
@@ -1333,15 +1341,19 @@ impl FedStore {
                         }
                         totals.merge(pruned)?;
                     }
-                    let range_pruned = delete_eligible_confirmed_rows(
-                        &transaction,
-                        peer_fp,
-                        &candidate.incarnation,
-                        candidate.meta.confirmed_watermark_seq,
-                        candidate.cutoff_reachable_ms,
-                        !quota_exempt,
-                    )?;
-                    totals.merge(range_pruned)?;
+                    let remaining = SERVING_LEDGER_PRUNE_BATCH_ROWS - totals.row_count;
+                    if remaining > 0 {
+                        let range_pruned = delete_eligible_confirmed_rows(
+                            &transaction,
+                            peer_fp,
+                            &candidate.incarnation,
+                            candidate.meta.confirmed_watermark_seq,
+                            candidate.cutoff_reachable_ms,
+                            !quota_exempt,
+                            remaining,
+                        )?;
+                        totals.merge(range_pruned)?;
+                    }
                 }
             }
 
@@ -1432,6 +1444,7 @@ impl FedStore {
                 up_to_seq,
                 cutoff_reachable_ms,
                 !quota_exempt,
+                i64::MAX as u64,
             )?;
 
             #[cfg(feature = "fault-hooks")]
@@ -1767,14 +1780,18 @@ fn delete_eligible_ledger_rows(
     up_to_seq: u64,
     cutoff_reachable_ms: u64,
     counts_toward_quota: bool,
+    batch_rows: u64,
 ) -> rusqlite::Result<PrunedLedgerRows> {
     let mut statement = conn.prepare_cached(
-        "DELETE FROM dedup_ledger
-         WHERE peer_fp = ?1
-           AND incarnation = ?2
-           AND seq <= ?3
-            AND state IN ('recorded', 'admitted', 'not_dispatched')
-           AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
+        "WITH eligible AS MATERIALIZED (
+           SELECT seq FROM dedup_ledger
+            WHERE peer_fp = ?1 AND incarnation = ?2 AND seq <= ?3
+              AND state IN ('recorded', 'admitted', 'not_dispatched')
+              AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
+            ORDER BY seq LIMIT ?5
+         )
+         DELETE FROM dedup_ledger
+          WHERE peer_fp = ?1 AND incarnation = ?2 AND seq IN (SELECT seq FROM eligible)
           RETURNING seq, state, reservation_bytes, LENGTH(outcome_body)",
     )?;
     let deleted = statement.query_map(
@@ -1786,6 +1803,7 @@ fn delete_eligible_ledger_rows(
             i64::try_from(cutoff_reachable_ms).map_err(|_| counter_error(
                 "reachable-time retention cutoff does not fit sqlite INTEGER"
             ))?,
+            sql_seq(batch_rows, "serving ledger prune batch size")?,
         ],
         |row| {
             Ok((
@@ -1852,16 +1870,22 @@ fn delete_eligible_confirmed_rows(
     watermark: Option<u64>,
     cutoff_reachable_ms: u64,
     counts_toward_quota: bool,
+    batch_rows: u64,
 ) -> rusqlite::Result<PrunedLedgerRows> {
     let mut statement = conn.prepare_cached(
-        "DELETE FROM dedup_ledger
-         WHERE peer_fp = ?1 AND incarnation = ?2 AND state IN ('recorded', 'not_dispatched')
-           AND seq > ?3
-           AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
-           AND EXISTS (SELECT 1 FROM ledger_confirmed_ranges AS r
-                       WHERE r.peer_fp = dedup_ledger.peer_fp
-                         AND r.incarnation = dedup_ledger.incarnation
-                         AND dedup_ledger.seq BETWEEN r.from_seq AND r.to_seq)
+        "WITH eligible AS MATERIALIZED (
+           SELECT seq FROM dedup_ledger
+            WHERE peer_fp = ?1 AND incarnation = ?2 AND state IN ('recorded', 'not_dispatched')
+              AND seq > ?3
+              AND COALESCE(recorded_reachable_ms, admitted_reachable_ms) <= ?4
+              AND EXISTS (SELECT 1 FROM ledger_confirmed_ranges AS r
+                          WHERE r.peer_fp = dedup_ledger.peer_fp
+                            AND r.incarnation = dedup_ledger.incarnation
+                            AND dedup_ledger.seq BETWEEN r.from_seq AND r.to_seq)
+            ORDER BY seq LIMIT ?5
+         )
+         DELETE FROM dedup_ledger
+          WHERE peer_fp = ?1 AND incarnation = ?2 AND seq IN (SELECT seq FROM eligible)
            RETURNING LENGTH(outcome_body), reservation_bytes, state",
     )?;
     let rows = statement.query_map(
@@ -1871,7 +1895,8 @@ fn delete_eligible_confirmed_rows(
             encode_seq_option(watermark)?,
             i64::try_from(cutoff_reachable_ms).map_err(|_| counter_error(
                 "reachable-time retention cutoff does not fit sqlite INTEGER"
-            ))?
+            ))?,
+            sql_seq(batch_rows, "serving ledger prune batch size")?,
         ],
         |row| {
             Ok((

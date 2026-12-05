@@ -994,9 +994,12 @@ The import mints a fresh incarnation, rebuilds the tombstone cache from
 history, applies every retirement in `roster-retirements.jsonl` beside the
 target again (see "Retire the old key after re-keying"), verifies the result,
 and writes `trust-import.json` with the source incarnation and the document
-digest. Every refusal names its cause and leaves the target untouched. A
-computer whose device key survived the loss of its store should re-enroll
-instead of importing.
+digest. A refusal before the trust transaction commits leaves trust state
+unchanged. If verification or writing the receipt fails after the commit, the
+command says that the trust import committed and names the failed step. Do not
+retry in the same directory: inspect the result or move the target aside and
+import into a fresh directory. A computer whose device key survived the loss
+of its store should re-enroll instead of importing.
 
 Step 2 records a machine id in the trust document: the one stored in the
 backed-up store (`fed_identity.machine_id`, written by the daemon that served

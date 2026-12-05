@@ -1,3 +1,26 @@
+    #[test]
+    fn pairing_upkeep_reclaims_old_computer_windows_and_expired_receipts() {
+        let dir = temp_dir("pairing-upkeep");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        store.store.with_conn(|conn| conn.execute_batch(
+            "INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+                opened_at_ms, expires_at_ms, state, ended_at_ms) VALUES
+                (1, lower(hex(zeroblob(32))), 'dialer', 0, 1, 200, 'granted', 150),
+                (2, lower(hex(zeroblob(32))), 'dialer', 0, 1, 1000, 'granted', 900),
+                (3, lower(hex(zeroblob(32))), 'dialer', 0, 1, 200, 'open', NULL);
+             INSERT INTO remote_pair_receipts (device, window_id, generation, expires_ms) VALUES
+                ('device', zeroblob(16), 1, 250), ('device', zeroblob(16), 2, 1000);",
+        )).unwrap();
+        // The receipt expires at its own deadline, not at the diagnostics cutoff.
+        assert_eq!(store.prune_pairing_diagnostics_batch(200, 250, 8).unwrap(), 2);
+        let survivors = store.store.with_conn(|conn| conn.query_row(
+            "SELECT (SELECT group_concat(generation, ',') FROM (SELECT generation FROM cpair_windows ORDER BY generation)),
+                    (SELECT group_concat(generation, ',') FROM (SELECT generation FROM remote_pair_receipts ORDER BY generation))",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )).unwrap();
+        assert_eq!(survivors, ("2,3".into(), "2".into()));
+    }
 
     #[cfg(test)]
     #[test]

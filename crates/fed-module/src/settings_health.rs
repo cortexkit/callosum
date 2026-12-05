@@ -13,9 +13,13 @@ pub(super) fn compose(
     first: Option<&Delivery>,
     latest: Option<&Delivery>,
     imported: Option<&str>,
+    legacy_notices: &[String],
 ) -> Option<String> {
     metrics["settings_first_delivery"] = json!(first.map(Delivery::as_str));
     metrics["settings_delivery"] = json!(latest.map(Delivery::as_str));
+    if !legacy_notices.is_empty() {
+        metrics["legacy_import_notices"] = json!(legacy_notices);
+    }
     let startup_failure = first.and_then(Delivery::failure);
     let failure = startup_failure.or_else(|| latest.and_then(Delivery::failure));
     if let Some(refusal) = failure {
@@ -51,11 +55,21 @@ pub(super) fn compose(
             .map_or(0, |(_, short)| chars(short) + chars(SEPARATOR));
         line = shorten(&settings, HEALTH_SUMMARY_MAX_CHARS - reserved);
     }
+    if let Some(notice) = legacy_notices.first() {
+        let notice = plain(notice);
+        if line.is_empty() {
+            line = shorten(&notice, HEALTH_SUMMARY_MAX_CHARS);
+        } else if fits(&line, &notice) {
+            append(&mut line, &notice);
+        }
+    }
     if let Some((details, short)) = import {
         let notice = details
             .filter(|details| !details.chars().any(unsupported) && fits(&line, details))
             .unwrap_or(short);
-        append(&mut line, &notice);
+        if fits(&line, &notice) {
+            append(&mut line, &notice);
+        }
     }
     if let Some(base) = base {
         let base = plain(&base);
