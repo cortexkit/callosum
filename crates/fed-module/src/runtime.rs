@@ -2240,7 +2240,7 @@ struct ReexportHandler {
 pub(crate) mod qr_pairing_tests;
 
 #[cfg(test)]
-pub(crate) use tests::held_vault_dispatch_case;
+pub(crate) use tests::{assert_group_free_pairing_access, held_vault_dispatch_case};
 
 #[cfg(test)]
 mod tests {
@@ -2288,6 +2288,7 @@ mod tests {
     mod own_declared_operations_tests {
         include!("runtime/own_declared_operations_tests.rs");
     }
+    pub(crate) use own_declared_operations_tests::assert_group_free_pairing_access;
 
     mod catalog_drop_tests {
         include!("runtime/catalog_drop_tests.rs");

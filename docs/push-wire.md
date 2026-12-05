@@ -1826,16 +1826,20 @@ missing fields, wrong types and unknown fields receive `fed_bad_request`.
 Request and reply bodies on callosum's local management surface:
 
 ```json
-{"method":"callosum.pairing_qr_open","params":{"class":"phone","expose_profile":"mobile"}}
+{"method":"callosum.pairing_qr_open","params":{"class":"phone"}}
 ```
 
 ```json
 {"window_id":42,"qr_payload":"<exact QR text>","expires_at_ms":1792500300000}
 ```
 
-`class` is `phone|sim|app`, and `expose_profile` must name an existing profile group,
-exactly as for `ck callosum pair --qr`; an unknown group returns `fed_bad_request`
-without replacing the current window. A signed, account-bound device snapshot
+`class` is `phone|sim|app`. Omit `expose_profile` to pair without a permission
+group. The device then gets only its eligible declared operations, subject to
+its device-access switches; simulators have no eligible declarations. If given,
+`expose_profile` must name an existing group, as with `ck callosum pair --qr
+--group <group>` (also `--expose-profile`). The group adds to the declarations;
+an unknown group returns `fed_bad_request` without replacing the current window.
+A signed, account-bound device snapshot
 and a LAN IPv4 listener are required. The payload is the exact encoded string
 the CLI renders, accepted by the existing QR decoder, not an image or a second
 envelope. It contains a fresh pairing secret: render it locally, never log it.
@@ -1843,6 +1847,9 @@ envelope. It contains a fresh pairing secret: render it locally, never log it.
 Opening expires any existing open, claimed or pending window. Invalid options
 do not replace the existing window. The QR expires after five minutes; a
 claimed handshake has the existing two-minute confirmation deadline.
+
+See [`pairing-qr-ops-v1`](../test-vectors/pairing-qr-ops-v1) for generated open
+requests and outcomes with and without a group.
 
 For `pair --qr --attest`, pass `attest` (the fingerprint of a verified paired
 phone) instead of `class` and `expose_profile`. Only that phone can claim the

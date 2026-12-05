@@ -1,0 +1,53 @@
+{
+  "cases": [
+    {
+      "id": "without-group",
+      "outcome": {
+        "response": {
+          "expires_at_ms": 1792500300000,
+          "qr_payload": "<exact QR text>",
+          "window_id": 42
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone"
+        }
+      }
+    },
+    {
+      "id": "named-group",
+      "outcome": {
+        "response": {
+          "expires_at_ms": 1792500300000,
+          "qr_payload": "<exact QR text>",
+          "window_id": 42
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "app",
+          "expose_profile": "mobile"
+        }
+      }
+    },
+    {
+      "id": "unknown-group",
+      "outcome": {
+        "error": {
+          "code": "fed_bad_request",
+          "message": "unknown expose profile \"missing\""
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone",
+          "expose_profile": "missing"
+        }
+      }
+    }
+  ]
+}

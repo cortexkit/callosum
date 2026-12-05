@@ -6,7 +6,7 @@ fn window() -> QrWindow {
         id: 42,
         psk: [0; 32],
         class: "phone".into(),
-        group: "mobile".into(),
+        group: Some("mobile".into()),
         expires_at_ms: 300_000,
         state: "pending".into(),
         peer: Some(fed_core::identity::PublicKey::try_from_bytes([7; 32]).unwrap()),

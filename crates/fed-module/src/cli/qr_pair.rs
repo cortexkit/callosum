@@ -4,14 +4,19 @@ use std::io::{self, IsTerminal};
 const CONSUMED: &str = "A device used this code but wasn't added. If your phone couldn't connect, someone may have photographed the code.";
 
 /// What the window is for: pairing a new phone, simulator or app under a class
-/// and group, or recording a release-build proof for an already-paired phone.
+/// and optional group, or recording a release-build proof for a paired phone.
 enum Purpose {
-    Pair { class: String, group: String },
-    Attest { fingerprint: String },
+    Pair {
+        class: String,
+        group: Option<String>,
+    },
+    Attest {
+        fingerprint: String,
+    },
 }
 
 const USAGE: &str =
-    "use pair --qr --class <phone|sim|app> --expose-profile <group>, or pair --qr --attest <fingerprint>";
+    "use pair --qr --class <phone|sim|app> [--group <group>], or pair --qr --attest <fingerprint>";
 
 fn parse(args: &[OsString]) -> Result<Purpose, CliError> {
     reject_edit_store(args)?;
@@ -25,8 +30,8 @@ fn parse(args: &[OsString]) -> Result<Purpose, CliError> {
                 i += 1;
             }
             "--class" => class = Some(parse_string_flag(args, &mut i, "--class")?),
-            "--expose-profile" => {
-                group = Some(parse_string_flag(args, &mut i, "--expose-profile")?)
+            "--group" | "--expose-profile" => {
+                group = Some(parse_string_flag(args, &mut i, "--group")?)
             }
             "--attest" => attest = Some(parse_string_flag(args, &mut i, "--attest")?),
             other => {
@@ -44,7 +49,7 @@ fn parse(args: &[OsString]) -> Result<Purpose, CliError> {
         // are, so neither may be chosen here.
         if class.is_some() || group.is_some() {
             return Err(CliError::usage(
-                "--attest records a proof for a paired phone and can't be combined with --class or --expose-profile",
+                "--attest records a proof for a paired phone and can't be combined with --class or a permission group",
             ));
         }
         let fingerprint = fingerprint.to_ascii_lowercase();
@@ -59,10 +64,7 @@ fn parse(args: &[OsString]) -> Result<Purpose, CliError> {
     if !matches!(class.as_str(), "phone" | "sim" | "app") {
         return Err(CliError::usage(USAGE));
     }
-    Ok(Purpose::Pair {
-        class,
-        group: require_flag(group, "--expose-profile")?,
-    })
+    Ok(Purpose::Pair { class, group })
 }
 
 fn failure(error: impl std::fmt::Display) -> CliError {
@@ -83,11 +85,25 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
 
 async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
     let ops = connect_daemon().await?;
-    let params = match purpose {
-        Purpose::Pair { class, group } => {
-            serde_json::json!({"class": class, "expose_profile": group})
+    let (params, success) = match purpose {
+        Purpose::Pair {
+            class,
+            group: Some(group),
+        } => (
+            serde_json::json!({"class": class, "expose_profile": group}),
+            "Confirmed.",
+        ),
+        Purpose::Pair { class, group: None } => {
+            let success = if class == "sim" {
+                "Confirmed. No actions are shared with the simulator."
+            } else {
+                "Confirmed. The device gets the actions its modules declare."
+            };
+            (serde_json::json!({"class": class}), success)
         }
-        Purpose::Attest { fingerprint } => serde_json::json!({"attest": fingerprint}),
+        Purpose::Attest { fingerprint } => {
+            (serde_json::json!({"attest": fingerprint}), "Confirmed.")
+        }
     };
     let opened = ops
         .call_management(crate::PAIRING_QR_OPEN_OPERATION, params)
@@ -154,10 +170,7 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                     )
                     .await?;
                     return match reply["result"].as_str() {
-                        Some("granted") => {
-                            println!("Confirmed.");
-                            Ok(())
-                        }
+                        Some("granted") => Ok(()),
                         Some("mismatch") => Err(failure(
                             "words did not match or pairing was declined; no change made",
                         )),
@@ -174,7 +187,9 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
         Err(failure("pairing watch ended"))
     })
     .await
-    .map_err(|_| failure("window expired"))?
+    .map_err(|_| failure("window expired"))??;
+    println!("{success}");
+    Ok(())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -192,7 +207,7 @@ mod tests {
         for args in [
             vec!["--qr", "--class", "computer", "--expose-profile", "mobile"],
             vec!["--qr", "--device", "phone", "--confirm-code", "code"],
-            vec!["--qr", "--class", "phone"],
+            vec!["--qr"],
         ] {
             assert!(parse(&args.into_iter().map(OsString::from).collect::<Vec<_>>()).is_err());
         }
@@ -200,6 +215,14 @@ mod tests {
             &["--qr", "--class", "phone", "--expose-profile", "mobile"].map(OsString::from)
         )
         .is_ok());
+        assert!(matches!(
+            parse(&["--qr", "--class", "phone"].map(OsString::from)).unwrap(),
+            Purpose::Pair { class, group: None } if class == "phone"
+        ));
+        assert!(matches!(
+            parse(&["--qr", "--class", "phone", "--group", "mobile"].map(OsString::from)).unwrap(),
+            Purpose::Pair { group: Some(group), .. } if group == "mobile"
+        ));
     }
 
     #[test]

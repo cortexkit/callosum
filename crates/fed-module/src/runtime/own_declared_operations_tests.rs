@@ -17,9 +17,9 @@ struct SwitchPeer {
 }
 
 impl SwitchPeer {
-    async fn new(class: DeviceClass, release: bool) -> Self {
+    async fn harness() -> Harness {
         let features = &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1];
-        let mut harness = Harness::new_with_phone_hello(
+        Harness::new_with_phone_hello(
             features,
             false,
             PhoneHello::Params(params(
@@ -33,7 +33,11 @@ impl SwitchPeer {
                 60_000,
             )),
         )
-        .await;
+        .await
+    }
+
+    async fn new(class: DeviceClass, release: bool) -> Self {
+        let harness = Self::harness().await;
         let entry = harness
             .store
             .roster_commit(
@@ -55,14 +59,23 @@ impl SwitchPeer {
             .unwrap()
             .unwrap();
         assert_eq!(entry.device_class, Some(class));
-        harness.admission.publish_roster_entry(entry.clone());
-        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let expose = [ExposeEntry::Tool {
             module: "remote".into(),
             tool: "write".into(),
         }];
+        Self::start(harness, entry, release, &expose).await
+    }
+
+    async fn start(
+        mut harness: Harness,
+        entry: RosterEntry,
+        release: bool,
+        expose: &[ExposeEntry],
+    ) -> Self {
+        harness.admission.publish_roster_entry(entry.clone());
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (session, events, dispatch, _) =
-            harness.peer_session_with_catalog_and_exposure(None, None, &expose, catalog);
+            harness.peer_session_with_catalog_and_exposure(None, None, expose, catalog);
         let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
         runtime.publish_roster_entry_startup(harness.peer_public, entry);
         let release_proof = harness
@@ -300,11 +313,11 @@ impl SwitchPeer {
     }
 
     async fn close(self) -> Vec<Value> {
-        assert_eq!(
-            self.dispatch.dispatched_calls(),
-            0,
-            "callosum serves these operations itself"
-        );
+        self.close_with_dispatches(0).await
+    }
+
+    async fn close_with_dispatches(self, count: usize) -> Vec<Value> {
+        assert_eq!(self.dispatch.dispatched_calls(), count);
         self.harness.handle.fence();
         timeout(Duration::from_secs(30), self.session_task)
             .await
@@ -324,6 +337,72 @@ impl SwitchPeer {
             assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
         }
     }
+}
+
+pub(crate) async fn assert_group_free_pairing_access<F>(
+    class: DeviceClass,
+    pair: impl FnOnce(PublicKey) -> F,
+) where
+    F: std::future::Future<Output = crate::runtime::qr_pairing_tests::Fixture>,
+{
+    let mut harness = SwitchPeer::harness().await;
+    let key = harness.peer_public;
+    // Serve from the actual store the ceremony committed, not a seeded roster.
+    let paired = pair(key).await;
+    harness.store = Arc::clone(&paired.store);
+    let config = harness.store.device_configuration().unwrap();
+    assert!(config.groups.is_empty());
+    let device = config
+        .devices
+        .iter()
+        .find(|peer| peer.public_key == key)
+        .unwrap();
+    assert_eq!(device.permission_group, None);
+    let entry = harness.store.roster_entry(key).unwrap().unwrap();
+    assert!(entry.effective_verified());
+    assert_eq!(entry.device_class, Some(class));
+
+    let mut peer = SwitchPeer::start(harness, entry, class == DeviceClass::Phone, &[]).await;
+    peer.dispatch
+        .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response {
+            body: br#"{"reached":true}"#.to_vec(),
+            binary: false,
+        });
+    let (own, other) = if class == DeviceClass::Phone {
+        ("search", "app_status")
+    } else {
+        ("app_status", "search")
+    };
+    for (seq, name, allowed) in [
+        (1, own, true),
+        (2, other, false),
+        (3, "outside", false),
+        (4, own, false),
+    ] {
+        if seq == 4 {
+            peer.set_tool(own, false).await;
+        }
+        peer.send(json!({"type":"call", "effect":{"incarnation":INC_B,"seq":seq}, "module":"remote", "surface":"tool", "mutating":false,"deadline_ms":30_000}),
+            &serde_json::from_slice(&call_body(name)).unwrap()).await;
+        let (kind, body) = loop {
+            let frame = peer.next().await;
+            let FedHeader::CallFrame { effect, kind, .. } = frame.header else {
+                panic!("expected a call frame, got {:?}", frame.header);
+            };
+            assert_eq!(effect.seq, seq);
+            if kind.is_terminal() {
+                break (kind, serde_json::from_slice::<Value>(&frame.body).unwrap());
+            }
+        };
+        if allowed {
+            assert_eq!(kind, fed_core::frame::CallFrameKind::Response, "{body}");
+            assert_eq!(body, json!({"reached":true}));
+        } else {
+            assert_eq!(kind, fed_core::frame::CallFrameKind::Error, "{body}");
+            assert!(matches!(body["code"].as_str(), Some("fed_not_exposed" | "fed_unknown_module")), "{body}");
+        }
+    }
+    peer.close_with_dispatches(1).await;
 }
 
 #[tokio::test]
