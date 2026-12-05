@@ -1131,6 +1131,18 @@ async fn unchanged_success_refreshes_health_and_transient_poll_retains_catalog()
         .as_u64()
         .unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
+    // Publishing even an unchanged catalog finishes on the blocking pool, which
+    // runs on real threads while this test's clock is paused. The hub starts
+    // its next poll only after that publish returns, so wait for the poll
+    // itself rather than for a fixed number of scheduler turns.
+    let started = std::time::Instant::now();
+    while shared.catalog.poll_count() < 3 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the hub must poll again once the unchanged publish returns"
+        );
+        tokio::task::yield_now().await;
+    }
     tokio::task::yield_now().await;
     assert_eq!(shared.catalog.poll_count(), 3);
     assert_eq!(
