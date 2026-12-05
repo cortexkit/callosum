@@ -706,7 +706,9 @@ impl EnrollmentClient {
             .public_key()
             .map(hex::encode)
             .map_err(EnrollmentError::Provider)?;
-        if pending.enrollment.roster != "rendezvous"
+        // A computer pair's Connected Devices half is this computer's own enrollment
+        // too: the account sign-in registers it and hands it over to be collected here.
+        if !matches!(pending.enrollment.roster.as_str(), "rendezvous" | "pair")
             || !pending.matches_keys(self.identity.public_key(), Some(&ed))
         {
             return Err(invalid("stored enrollment is not for this computer's keys"));

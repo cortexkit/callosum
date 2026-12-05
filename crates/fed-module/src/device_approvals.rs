@@ -102,6 +102,12 @@ impl Pending {
         card[due_field] = json!(due);
         if let Self::Join(v) = self {
             card["predecessor"] = json!(v.predecessor);
+            // A computer pair adds a whole computer (its account sign-in and its
+            // Connected Devices) under one code. The member is present only on
+            // those cards, so a reader that predates it never sees a changed join.
+            if v.is_computer_pair() {
+                card["computer_pair"] = json!(true);
+            }
         }
         Ok(card)
     }
@@ -338,7 +344,9 @@ where
     if approve {
         let name = card["device_name"].as_str().unwrap_or("");
         let platform = card["platform"].as_str().unwrap_or("");
-        let summary = if matches!(row, Pending::Join(_)) {
+        let summary = if matches!(&row, Pending::Join(v) if v.is_computer_pair()) {
+            format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?")
+        } else if matches!(row, Pending::Join(_)) {
             format!("Let \"{name}\" ({platform}) join your account?")
         } else {
             format!("Remove \"{name}\" ({platform}) from your account?")

@@ -344,6 +344,7 @@ fn view(device: &DeviceKeypair, state: &str) -> EnrollmentView {
         automatic_hold: Some("coverage_incomplete".into()),
         predecessor: None,
         projection_failure: None,
+        machine: None,
     }
 }
 
@@ -367,7 +368,7 @@ fn path(suffix: &str) -> String {
 fn p_challenge(v: &EnrollmentView, purpose: &str) -> PossessionChallenge {
     PossessionChallenge { purpose: purpose.into(), challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(),
         enrollment_id: v.enrollment_id.clone(), enrollment_version: v.state_version.clone(), target_approval_generation: "1".into(), owner_generation: "1".into(), target_roster: v.roster.clone(), target_device_id: v.device_id.clone(),
-        target_approval_fingerprint: v.fingerprint.clone(), ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(),
+        target_approval_fingerprint: v.fingerprint.clone(), ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), machine: v.machine.clone(),
         transcript: format!("ck-device-{purpose}-v1|account.cortexkit.io|{}|0|{}|{}|1|1|{}|{CHALLENGE}|{NONCE}|2000000000000", v.account, v.enrollment_id, v.state_version, v.fingerprint) }
 }
 
@@ -1043,7 +1044,7 @@ fn a_challenge(v: &EnrollmentView, actor: &DeviceKeypair, action: &str) -> Actio
     };
     ActionChallenge { challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(),
         enrollment_id: v.enrollment_id.clone(), enrollment_version: v.state_version.clone(), action: action.into(), target_roster: v.roster.clone(), target_device_id: v.device_id.clone(), target_approval_fingerprint: v.fingerprint.clone(),
-        ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), approver_roster: "rendezvous".into(), approver_device_id: actor.clone(), approver_generation: "1".into(), actor_key_id: "-".into(), predecessor: None,
+        ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), approver_roster: "rendezvous".into(), approver_device_id: actor.clone(), approver_generation: "1".into(), actor_key_id: "-".into(), predecessor: None, machine: v.machine.clone(),
         transcript: format!("ck-device-{tag}-v1|account.cortexkit.io|{}|0|{}|{}|{}|{}|{}|-|-|-|rendezvous|{actor}|1|-|{CHALLENGE}|{NONCE}|2000000000000", v.account, v.roster, v.enrollment_id, v.state_version, v.device_id, v.fingerprint) }
 }
 

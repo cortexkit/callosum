@@ -325,6 +325,7 @@ fn view(device: &DeviceKeypair, active: bool) -> EnrollmentView {
         automatic_hold: None,
         predecessor: None,
         projection_failure: None,
+        machine: None,
     }
 }
 
@@ -336,6 +337,7 @@ fn possession_challenge(enrollment: &EnrollmentView, purpose: &str) -> Possessio
         owner_generation: "1".into(), target_roster: enrollment.roster.clone(), target_device_id: enrollment.device_id.clone(),
         target_approval_fingerprint: enrollment.fingerprint.clone(), ed25519_pubkey_hex: enrollment.ed25519_pubkey_hex.clone(),
         x25519_pubkey_hex: enrollment.x25519_pubkey_hex.clone(),
+        machine: enrollment.machine.clone(),
         transcript: format!("ck-device-{purpose}-v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT}|{}|1|1|{}|{CHALLENGE}|{NONCE}|{EXPIRY}", enrollment.state_version, enrollment.fingerprint),
     }
 }

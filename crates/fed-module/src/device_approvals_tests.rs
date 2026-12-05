@@ -39,6 +39,53 @@ fn rows() -> Vec<Pending> {
     };
     vec![Pending::Join(v), Pending::Removal(removal)]
 }
+
+/// A computer pair card: the same Connected Devices keys as the plain join, an account
+/// machine key, and the pair F line over all three.
+fn pair_row() -> Pending {
+    let Pending::Join(mut v) = rows().remove(0) else {
+        unreachable!("the first fixture row is a join")
+    };
+    v.enrollment_id = "01ARZ3NDEKTSV4RRFFQ69G5FAY".into();
+    v.roster = "pair".into();
+    v.device_name = "Studio computer".into();
+    v.automatic_hold = None;
+    v.machine = Some(PairMachine {
+        key_id: "01ARZ3NDEKTSV4RRFFQ69G5FAZ".into(),
+        ed25519_pubkey_hex: "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+            .into(),
+    });
+    v.fingerprint = target_fingerprint_code(
+        &v.roster,
+        &v.device_id,
+        &v.ed25519_pubkey_hex,
+        v.x25519_pubkey_hex.as_deref(),
+        v.machine.as_ref(),
+    )
+    .unwrap()
+    .0;
+    Pending::Join(v)
+}
+
+/// A pair card whose fingerprint is the plain join's: it names three keys but its code
+/// covers two, so no card may render from it.
+fn pair_row_with_join_fingerprint() -> Pending {
+    let Pending::Join(mut v) = pair_row() else {
+        unreachable!()
+    };
+    let Pending::Join(join) = rows().remove(0) else {
+        unreachable!()
+    };
+    v.fingerprint = join.fingerprint;
+    Pending::Join(v)
+}
+
+fn pair_request(row: &Pending, approve: bool) -> Value {
+    let mut request = request(row, approve);
+    request["params"]["code"] = json!(row.expected_code().ok().unwrap());
+    request
+}
+
 #[derive(Default)]
 struct Fixture {
     reads: AtomicUsize,
@@ -47,6 +94,8 @@ struct Fixture {
     fail: bool,
     token_refusals: AtomicUsize,
     refusal_code: Option<&'static str>,
+    /// Cards the cloud lists after the fixed join and removal.
+    extra: Vec<Pending>,
 }
 impl Backend for Fixture {
     async fn renew(&self, rejected: &str) -> Result<(), HandlerOutcome> {
@@ -71,7 +120,7 @@ impl Backend for Fixture {
         } else {
             Ok(PendingList {
                 account: None,
-                rows: rows(),
+                rows: rows().into_iter().chain(self.extra.clone()).collect(),
             })
         }
     }
@@ -454,47 +503,102 @@ async fn vectors() -> Value {
         ),
         ("operator_refusal", &direct, request(&rows()[0], true), true),
     ] {
-        let backend = Fixture::default();
-        let prompts = AtomicUsize::new(0);
-        let result = if value["method"] == READ {
-            read_with(Some(&backend), Some(caller), &value).await
-        } else {
-            answer_with(
-                Some(&backend),
-                Some(caller),
-                &value,
-                |summary| {
-                    prompts.fetch_add(1, Ordering::SeqCst);
-                    assert!(
-                        summary.ends_with("join your account?")
-                            || summary.ends_with("from your account?"),
-                        "{summary}"
-                    );
-                    assert!(!summary.contains('\u{200b}'));
-                    async move {
-                        if refusal {
-                            Err(OperatorConfirmError::PresenceUnavailable)
-                        } else {
-                            Ok(())
-                        }
-                    }
-                },
-                std::future::pending(),
-            )
-            .await
-        };
-        let mut case = outcome(result);
-        case["id"] = json!(id);
-        case["caller"] = json!(if matches!(caller, Principal::Direct) {
-            "direct"
-        } else {
-            "reserved:ck"
-        });
-        case["request"] = value;
-        case["effects"] = json!({"cloud_reads":backend.reads.load(Ordering::SeqCst), "credential_renewals":backend.renewals.load(Ordering::SeqCst), "cloud_writes":backend.writes.lock().unwrap().len(), "operator_prompts":prompts.load(Ordering::SeqCst)});
-        cases.push(case);
+        cases.push(vector_case(id, caller, value, refusal, Vec::new()).await);
+    }
+    // Computer pair cards (device approval r4): the cloud lists one beside the plain
+    // join and the removal. Every earlier case lists none, so its bytes are unchanged.
+    let pair = pair_row();
+    for (id, value, extra) in [
+        (
+            "pair_read_marks_a_computer",
+            json!({"method":READ,"params":{}}),
+            vec![pair.clone()],
+        ),
+        (
+            "pair_bad_code_nothing_sent",
+            {
+                let mut r = pair_request(&pair, true);
+                r["params"]["code"] = json!("000000000000");
+                r
+            },
+            vec![pair.clone()],
+        ),
+        (
+            "pair_join_code_is_refused",
+            request(&pair, true),
+            vec![pair.clone()],
+        ),
+        (
+            "pair_approve_success",
+            pair_request(&pair, true),
+            vec![pair.clone()],
+        ),
+        (
+            "pair_cancel_success",
+            pair_request(&pair, false),
+            vec![pair.clone()],
+        ),
+        (
+            "pair_fingerprint_mismatch_refuses_the_read",
+            json!({"method":READ,"params":{}}),
+            vec![pair_row_with_join_fingerprint()],
+        ),
+    ] {
+        cases.push(vector_case(id, &direct, value, false, extra).await);
     }
     json!({"version":"device-approval-ops-v1","clock_ms":NOW,"cases":cases})
+}
+
+async fn vector_case(
+    id: &str,
+    caller: &Principal,
+    value: Value,
+    refusal: bool,
+    extra: Vec<Pending>,
+) -> Value {
+    let backend = Fixture {
+        extra,
+        ..Fixture::default()
+    };
+    let prompts = AtomicUsize::new(0);
+    let result = if value["method"] == READ {
+        read_with(Some(&backend), Some(caller), &value).await
+    } else {
+        answer_with(
+            Some(&backend),
+            Some(caller),
+            &value,
+            |summary| {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    summary.ends_with("join your account?")
+                        || summary.ends_with("from your account?")
+                        || summary.ends_with("connect to your other devices?"),
+                    "{summary}"
+                );
+                assert!(!summary.contains('\u{200b}'));
+                async move {
+                    if refusal {
+                        Err(OperatorConfirmError::PresenceUnavailable)
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            std::future::pending(),
+        )
+        .await
+    };
+    let mut case = outcome(result);
+    case["id"] = json!(id);
+    case["caller"] = json!(if matches!(caller, Principal::Direct) {
+        "direct"
+    } else {
+        "reserved:ck"
+    });
+    case["request"] = value;
+    case["effects"] = json!({"cloud_reads":backend.reads.load(Ordering::SeqCst), "credential_renewals":backend.renewals.load(Ordering::SeqCst), "cloud_writes":backend.writes.lock().unwrap().len(), "operator_prompts":prompts.load(Ordering::SeqCst)});
+    case
 }
 #[tokio::test]
 async fn vectors_match_production() {
@@ -552,6 +656,37 @@ async fn vectors_match_production() {
         cases[0]["reply"]["approvals"][0]["device_name"],
         "Office computer"
     );
+
+    // A pair card is a join marked as a whole computer, with no code; a plain join
+    // carries no marker.
+    let pair_read = cases
+        .iter()
+        .find(|c| c["id"] == "pair_read_marks_a_computer")
+        .unwrap();
+    let listed = pair_read["reply"]["approvals"].as_array().unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed[0].get("computer_pair").is_none());
+    assert_eq!(listed[2]["kind"], "join");
+    assert_eq!(listed[2]["computer_pair"], true);
+    assert!(listed[2].get("code").is_none());
+    // The plain join's code (over two keys) does not approve a pair.
+    for name in ["pair_bad_code_nothing_sent", "pair_join_code_is_refused"] {
+        let case = cases.iter().find(|c| c["id"] == name).unwrap();
+        assert_eq!(case["error"]["code"], "fed_bad_request", "{name}");
+        assert_eq!(case["effects"]["cloud_writes"], 0, "{name}");
+        assert_eq!(case["effects"]["operator_prompts"], 0, "{name}");
+    }
+    let approved = cases
+        .iter()
+        .find(|c| c["id"] == "pair_approve_success")
+        .unwrap();
+    assert_eq!(approved["effects"]["cloud_writes"], 1);
+    assert_eq!(approved["effects"]["operator_prompts"], 1);
+    let mismatch = cases
+        .iter()
+        .find(|c| c["id"] == "pair_fingerprint_mismatch_refuses_the_read")
+        .unwrap();
+    assert_eq!(mismatch["error"]["code"], "fed_target_unavailable");
 }
 #[test]
 fn vector_checksums() {

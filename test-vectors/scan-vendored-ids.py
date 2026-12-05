@@ -1036,8 +1036,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-approval-server/enroll-flow.json",
     },
     "test-vectors/device-approval-ops-v1/cases.json": {
-        "sha256": "3cf0319e3475dd86487137913e13476ffc65d2a21feeaccdbc2be905c15f7030",
-        "source_repo": "callosum (production-generated device-approval management operations v1.2)",
+        "sha256": "bf67bbe3d584966fc06728c5c684ef31a18201503031b7ce93b2861666c26a5f",
+        "source_repo": "callosum (production-generated device-approval management operations v1.3)",
         "source_path": "crates/fed-module/src/device_approvals_tests.rs",
     },
     "test-vectors/declared-operations-v1/cases.json": {

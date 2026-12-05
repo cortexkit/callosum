@@ -114,9 +114,14 @@ async fn execute(
     if kind == "join" {
         // The joining device shows the code on its own screen; this computer
         // must never display it, or the retype would prove nothing.
+        let joining = if card["computer_pair"] == true {
+            "computer"
+        } else {
+            "device"
+        };
         write!(
             output,
-            "Type the 12-digit code shown on the joining device: "
+            "Type the 12-digit code shown on the joining {joining}: "
         )
         .and_then(|_| output.flush())
         .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
