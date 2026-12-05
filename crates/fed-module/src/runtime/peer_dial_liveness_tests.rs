@@ -8,6 +8,164 @@
 
 use super::*;
 
+#[tokio::test]
+async fn later_direct_candidate_starts_before_slow_noise_leg_closes() {
+    let fixture = dormant_relay_test_manager("staggered-direct-dial");
+    let stalled = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let ready = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let candidates =
+        [stalled.local_addr().unwrap(), ready.local_addr().unwrap()].map(|addr| DirectCandidate {
+            source: CandidateSource::StaticProfile,
+            kind: DirectCandidateKind::StaticProfile,
+            provenance: None,
+            addr: Some(addr.to_string()),
+        });
+    let local = Arc::clone(&fixture.shared.keypair);
+    let local_key = local.public();
+    let peer = Arc::new(fixture.peer_key);
+    let peer_key = peer.public();
+    let store = Arc::clone(&fixture.shared.store);
+    let admission = Arc::clone(&fixture.manager.runtime.admission);
+    let dial = tokio::spawn(async move {
+        ConnectionManager::dial_candidates_with(
+            local,
+            store,
+            peer_key,
+            "staggered-direct-peer".into(),
+            &candidates,
+            None,
+            admission,
+        )
+        .await
+    });
+    let (mut first, _) = timeout(Duration::from_secs(30), stalled.accept())
+        .await
+        .expect("first candidate was not contacted")
+        .unwrap();
+    let _ = fed_core::transport::read_handshake_record::<96>(&mut first)
+        .await
+        .unwrap();
+    // Keep the first responder parked before it sends its Noise response. The
+    // second responder cannot win until the test answers its handshake below.
+    let (mut second, _) = timeout(Duration::from_secs(30), ready.accept())
+        .await
+        .expect("second candidate was not contacted")
+        .unwrap();
+    let mut byte = [0];
+    let first_was_open = first
+        .try_read(&mut byte)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+    let _noise = respond(&mut second, peer, &[local_key]).await.unwrap();
+    let winner = dial.await.unwrap().expect("second candidate must win");
+    assert!(
+        matches!(winner.remote_endpoint, RemoteEndpoint::Outbound(addr) if addr == ready.local_addr().unwrap())
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(30), first.read(&mut byte))
+            .await
+            .expect("losing leg was left open")
+            .unwrap(),
+        0
+    );
+    fixture.shared.shutdown.cancel();
+    std::fs::remove_dir_all(fixture.root).ok();
+    assert!(
+        first_was_open,
+        "the second candidate was not contacted until the stalled first candidate closed"
+    );
+}
+
+#[tokio::test]
+async fn failed_outbound_hello_tries_later_direct_candidate_before_backoff() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("fallback-after-hello");
+    shared
+        .store
+        .roster_commit(
+            peer_key.public(),
+            RosterEntry::local(LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    let bad = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let good = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addresses = [bad.local_addr().unwrap(), good.local_addr().unwrap()];
+    let candidates = CandidateSet {
+        direct: addresses
+            .into_iter()
+            .map(|addr| DirectCandidate {
+                source: CandidateSource::StaticProfile,
+                kind: DirectCandidateKind::StaticProfile,
+                provenance: None,
+                addr: Some(addr.to_string()),
+            })
+            .collect(),
+    };
+    let peer = Arc::new(peer_key);
+    let local = shared.keypair.public();
+    let bad_peer = peer.clone();
+    let close_at_hello = tokio::spawn(async move {
+        let (mut stream, _) = bad.accept().await.unwrap();
+        let _noise = respond(&mut stream, bad_peer, &[local]).await.unwrap();
+        // Keep listening so a manager that retries this address dials it again.
+        drop(stream);
+        bad
+    });
+    let first = timeout(
+        Duration::from_secs(30),
+        manager.next_connection(&candidates),
+    )
+    .await
+    .expect("first Noise leg stalled")
+    .connected()
+    .expect("first Noise leg failed");
+    assert!(
+        matches!(first.remote_endpoint, RemoteEndpoint::Outbound(addr) if addr == addresses[0])
+    );
+    let _bad = close_at_hello.await.unwrap();
+    manager.start_preparation(first);
+    let after_hello = timeout(
+        Duration::from_secs(30),
+        manager.next_connection(&candidates),
+    )
+    .await
+    .expect("failed hello did not release its preparation");
+    assert!(
+        matches!(after_hello, DialAttempt::Retry),
+        "backoff must not begin while another eligible candidate remains"
+    );
+    let later_noise = tokio::spawn(async move {
+        // The stagger timer may have opened a socket before the first leg won
+        // Noise. Skip its closed socket if it is still in the listener backlog.
+        for _ in 0..2 {
+            let (mut stream, _) = good.accept().await.unwrap();
+            if respond(&mut stream, peer.clone(), &[local]).await.is_ok() {
+                return;
+            }
+        }
+        panic!("later candidate did not complete Noise");
+    });
+    let later = timeout(
+        Duration::from_secs(30),
+        manager.next_connection(&candidates),
+    )
+    .await
+    .expect("later Noise leg stalled")
+    .connected()
+    .expect("later Noise leg failed");
+    assert!(
+        matches!(later.remote_endpoint, RemoteEndpoint::Outbound(addr) if addr == addresses[1])
+    );
+    later_noise.await.unwrap();
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// Commands that change what may be dialled. A relay grant is the one command
 /// the dial waits handle in place, and the relay preemption tests already cover
 /// that it does not end them.

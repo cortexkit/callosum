@@ -1736,6 +1736,10 @@ struct ConnectionManager {
     relay_refusal_logged: bool,
     preparations: tokio::task::JoinSet<Option<PreparedSession>>,
     outbound_preparations: HashSet<tokio::task::Id>,
+    /// Candidates that failed to connect, or supplied the hello now in flight.
+    /// Keep them excluded until the dial sweep ends so a failed hello cannot
+    /// repeatedly send the manager back to the same endpoint.
+    attempted_dial_endpoints: Vec<(DirectCandidateKind, Option<String>)>,
     #[cfg(test)]
     test_preparation_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]

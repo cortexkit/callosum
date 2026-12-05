@@ -1,4 +1,108 @@
 use super::*;
+use cortexkit_fed_client::dial::{
+    connect_direct_candidate, request_admitted_relay_grant, DialError,
+};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+
+const DIRECT_DIAL_STAGGER: Duration = Duration::from_millis(300);
+const MAX_IN_FLIGHT_DIRECT_DIALS: usize = 3;
+const DIRECT_DIAL_HEAD_START: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct DialSweep {
+    winner: Option<RawConnection>,
+    attempted: Vec<usize>,
+}
+
+struct DialLegs {
+    keypair: Arc<DeviceKeypair>,
+    store: Arc<FedStore>,
+    peer_key: PublicKey,
+    peer_name: String,
+    admission: Arc<PeerAdmission>,
+}
+
+impl DialLegs {
+    async fn direct(
+        &self,
+        index: usize,
+        candidate: &DirectCandidate,
+    ) -> (usize, Result<Option<RawConnection>, DialError>) {
+        let addr = candidate
+            .addr
+            .as_deref()
+            .expect("direct candidate has an address");
+        let attempt_id = mint_connection_attempt_id();
+        let connected = connect_direct_candidate(
+            self.keypair.clone(),
+            self.peer_key,
+            addr,
+            ConnectionManager::dial_admitted_async(&self.store, self.peer_key, &self.admission),
+        )
+        .await;
+        let peer_name = &self.peer_name;
+        let kind = candidate.kind;
+        let result = match connected {
+            Ok((stream, noise)) => {
+                tracing::info!(target: "runtime", "connected to {peer_name} via {kind:?} candidate {addr}");
+                let remote_endpoint = stream
+                    .peer_addr()
+                    .map(RemoteEndpoint::Outbound)
+                    .unwrap_or(RemoteEndpoint::Unknown);
+                Ok(Some(RawConnection {
+                    stream: Box::new(stream),
+                    noise,
+                    local_attempt_id: Some(attempt_id),
+                    source: candidate.source,
+                    carrier: CarrierKind::Tcp,
+                    remote_endpoint,
+                }))
+            }
+            Err(DialError::NotAdmitted) => Err(DialError::NotAdmitted),
+            Err(error) => {
+                tracing::debug!(target: "runtime", "direct dial to {peer_name} via {kind:?} candidate {addr} failed: {error}");
+                Ok(None)
+            }
+        };
+        (index, result)
+    }
+
+    async fn relay(
+        &self,
+        control: &RelayControlHandle,
+        source: CandidateSource,
+    ) -> Result<Option<RawConnection>, DialError> {
+        let attempt_id = mint_connection_attempt_id();
+        let peer_name = &self.peer_name;
+        let ticket = match request_admitted_relay_grant(control, self.peer_key, || {
+            ConnectionManager::dial_admitted_async(&self.store, self.peer_key, &self.admission)
+        })
+        .await
+        {
+            Ok(ticket) => ticket,
+            Err(DialError::NotAdmitted) => return Err(DialError::NotAdmitted),
+            Err(error) => {
+                tracing::warn!(target: "runtime", "relay grant for {peer_name} failed: {error}");
+                return Ok(None);
+            }
+        };
+        let pipe_id = ticket.grant().pipe_id.clone();
+        let raw = ConnectionManager::relay_ticket_to_raw_checked(
+            &self.keypair,
+            &self.store,
+            self.peer_key,
+            ticket,
+            (Some(attempt_id), source),
+            None,
+            &self.admission,
+        )
+        .await;
+        if raw.is_some() {
+            tracing::info!(target: "runtime", "connected to {peer_name} via relay websocket (pipe {pipe_id})");
+        }
+        Ok(raw)
+    }
+}
 
 impl CandidateSet {
     async fn refresh_async(shared: &Arc<Shared>, peer: &Peer, live_offers: &[LiveOffer]) -> Self {
@@ -398,6 +502,9 @@ impl ConnectionManager {
             Ok((_, prepared))
                 if !self.runtime.shared.shutdown.is_cancelled() && !self.withdrawn =>
             {
+                if prepared.is_some() {
+                    self.attempted_dial_endpoints.clear();
+                }
                 prepared
             }
             Ok(_) => None,
@@ -423,6 +530,7 @@ impl ConnectionManager {
             }
         }
         self.outbound_preparations.clear();
+        self.attempted_dial_endpoints.clear();
     }
 
     #[cfg(test)]
@@ -581,6 +689,7 @@ impl ConnectionManager {
             relay_refusal_logged: false,
             preparations: tokio::task::JoinSet::new(),
             outbound_preparations: HashSet::new(),
+            attempted_dial_endpoints: Vec::new(),
             #[cfg(test)]
             test_preparation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -1123,6 +1232,9 @@ impl ConnectionManager {
             CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
         let dialable = self.dialable_candidates(&candidates);
         if dialable.is_empty() {
+            if self.outbound_preparations.is_empty() && !self.attempted_dial_endpoints.is_empty() {
+                return self.sleep_dormant_after_failed_dial(dormant).await;
+            }
             return self.wait_dormant_without_candidates(dormant).await;
         }
 
@@ -1141,11 +1253,14 @@ impl ConnectionManager {
             if let Some(attempts) = test_dial {
                 let (result_tx, result_rx) = oneshot::channel();
                 if attempts.send(result_tx).is_err() {
-                    return None;
+                    return DialSweep::default();
                 }
-                return result_rx.await.unwrap_or(None);
+                return DialSweep {
+                    winner: result_rx.await.unwrap_or(None),
+                    attempted: Vec::new(),
+                };
             }
-            Self::dial_candidates_with(
+            Self::dial_sweep(
                 keypair,
                 store,
                 peer_key,
@@ -1159,7 +1274,7 @@ impl ConnectionManager {
         enum DialWait {
             Prepared(Box<PreparationResult>),
             RelayDialFinished(RelayDialResult),
-            Dialed(Option<RawConnection>),
+            Dialed(DialSweep),
             Accepted(Option<AcceptedConnection>),
             Control(Option<PeerControl>),
             GraceElapsed,
@@ -1209,8 +1324,10 @@ impl ConnectionManager {
                 Some(raw) => raw,
                 None => return DormantTransition::Remain(dormant),
             },
-            DialWait::Dialed(Some(raw)) => raw,
-            DialWait::Dialed(None) => return self.sleep_dormant_after_failed_dial(dormant).await,
+            DialWait::Dialed(sweep) => match self.finish_dial_sweep(sweep, dialable) {
+                Some(raw) => raw,
+                None => return self.sleep_dormant_after_failed_dial(dormant).await,
+            },
             DialWait::Accepted(Some((stream, noise, remote_endpoint))) => {
                 RawConnection::accepted_tcp(stream, noise, remote_endpoint)
             }
@@ -1282,6 +1399,7 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
+        self.attempted_dial_endpoints.clear();
         let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
         let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
         tokio::select! {
@@ -1510,12 +1628,19 @@ impl ConnectionManager {
         {
             return Vec::new();
         }
-        filter_dialable_candidates(
+        let mut candidates = filter_dialable_candidates(
             set,
             self.may_initiate_relay(self.peer())
                 && self.relay_pipes.len() < MAX_PENDING_RELAY_DIALS,
             self.winning_transport,
-        )
+        );
+        candidates.retain(|candidate| {
+            !self
+                .attempted_dial_endpoints
+                .iter()
+                .any(|(kind, addr)| *kind == candidate.kind && *addr == candidate.addr)
+        });
+        candidates
     }
 
     pub(super) async fn next_connection(&mut self, set: &CandidateSet) -> DialAttempt {
@@ -1524,6 +1649,9 @@ impl ConnectionManager {
         let peer_name = peer.name.clone();
         let peer_key = peer.public_key;
         if candidates.is_empty() {
+            if self.outbound_preparations.is_empty() && !self.attempted_dial_endpoints.is_empty() {
+                return DialAttempt::Backoff;
+            }
             self.runtime.shared.health.set_for_peer(
                 self.peer().public_key,
                 &peer_name,
@@ -1540,12 +1668,9 @@ impl ConnectionManager {
                         if let Some(prepared) = self.finish_preparation(joined) {
                             return DialAttempt::Prepared(Box::new(prepared));
                         }
-                        // Our own leg reached the peer but its hello failed: that
-                        // is a failed dial, and the next one waits out the
-                        // backoff, or a peer that refuses every hello would be
-                        // redialled in a tight loop. A failed inbound hello says
-                        // nothing about our dialling, so it only re-plans.
-                        return if outbound {
+                        // Failed outbound hellos exhaust their endpoint, not the
+                        // entire sweep. Back off only when no candidate remains.
+                        return if outbound && self.dialable_candidates(set).is_empty() {
                             DialAttempt::Backoff
                         } else {
                             DialAttempt::Retry
@@ -1603,7 +1728,7 @@ impl ConnectionManager {
             .set_for_peer(self.peer().public_key, &peer_name, "dialing");
         let keypair = Arc::clone(&self.runtime.shared.keypair);
         let relay_control = self.runtime.shared.relay_control.clone();
-        let dial = Self::dial_candidates_with(
+        let dial = Self::dial_sweep(
             keypair,
             Arc::clone(&self.runtime.shared.store),
             peer_key,
@@ -1635,8 +1760,8 @@ impl ConnectionManager {
                         return DialAttempt::Connected(Box::new(raw));
                     }
                 }
-                dialed = &mut dial => {
-                    return match dialed {
+                sweep = &mut dial => {
+                    return match self.finish_dial_sweep(sweep, &candidates) {
                         Some(raw) => DialAttempt::Connected(Box::new(raw)),
                         None => DialAttempt::Backoff,
                     };
@@ -1685,76 +1810,111 @@ impl ConnectionManager {
         relay_control: Option<RelayControlHandle>,
         admission: Arc<PeerAdmission>,
     ) -> Option<RawConnection> {
-        use cortexkit_fed_client::dial::{
-            connect_direct_candidate, request_admitted_relay_grant, DialError,
-        };
+        Self::dial_sweep(
+            keypair,
+            store,
+            peer_key,
+            peer_name,
+            candidates,
+            relay_control,
+            admission,
+        )
+        .await
+        .winner
+    }
 
-        let admitted = || Self::dial_admitted_async(&store, peer_key, &admission);
-        for candidate in candidates {
-            let attempt_id = mint_connection_attempt_id();
-            if matches!(
-                candidate.kind,
-                DirectCandidateKind::Rendezvous(CandidateKind::Relay)
-            ) {
-                let Some(control) = relay_control.as_ref() else {
-                    tracing::warn!(target: "runtime", "relay candidate for {peer_name} cannot dial without rendezvous control");
-                    continue;
-                };
-                let ticket = match request_admitted_relay_grant(control, peer_key, admitted).await {
-                    Ok(ticket) => ticket,
-                    Err(DialError::NotAdmitted) => return None,
-                    Err(error) => {
-                        tracing::warn!(target: "runtime", "relay grant for {peer_name} failed: {error}");
-                        return None;
-                    }
-                };
-                let pipe_id = ticket.grant().pipe_id.clone();
-                let raw = Self::relay_ticket_to_raw_checked(
-                    &keypair,
-                    &store,
-                    peer_key,
-                    ticket,
-                    (Some(attempt_id), candidate.source),
-                    None,
-                    &admission,
-                )
-                .await?;
-                tracing::info!(target: "runtime", "connected to {peer_name} via relay websocket (pipe {pipe_id})");
-                return Some(raw);
+    fn finish_dial_sweep(
+        &mut self,
+        sweep: DialSweep,
+        candidates: &[DirectCandidate],
+    ) -> Option<RawConnection> {
+        self.attempted_dial_endpoints
+            .extend(sweep.attempted.into_iter().map(|index| {
+                let candidate = &candidates[index];
+                (candidate.kind, candidate.addr.clone())
+            }));
+        sweep.winner
+    }
+
+    async fn dial_sweep(
+        keypair: Arc<DeviceKeypair>,
+        store: Arc<FedStore>,
+        peer_key: PublicKey,
+        peer_name: String,
+        candidates: &[DirectCandidate],
+        relay_control: Option<RelayControlHandle>,
+        admission: Arc<PeerAdmission>,
+    ) -> DialSweep {
+        let legs = DialLegs {
+            keypair,
+            store,
+            peer_key,
+            peer_name,
+            admission,
+        };
+        let mut next_direct = std::collections::VecDeque::new();
+        let mut relay_candidate = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if candidate.kind == DirectCandidateKind::Rendezvous(CandidateKind::Relay) {
+                relay_candidate = relay_candidate.or(Some((index, candidate.source)));
+            } else if candidate.addr.is_some() {
+                next_direct.push_back(index);
             }
-            let Some(addr) = candidate.addr.as_deref() else {
-                continue;
-            };
-            let (stream, noise) = match connect_direct_candidate(
-                keypair.clone(),
-                peer_key,
-                addr,
-                admitted(),
-            )
-            .await
-            {
-                Ok(connected) => connected,
-                Err(DialError::NotAdmitted) => return None,
-                Err(error) => {
-                    tracing::debug!(target: "runtime", "direct dial to {peer_name} via {:?} candidate {addr} failed: {error}; trying next candidate", candidate.kind);
+        }
+        let mut next_launch = tokio::time::Instant::now();
+        let relay_at = if next_direct.is_empty() {
+            next_launch
+        } else {
+            next_launch + DIRECT_DIAL_HEAD_START
+        };
+        let relay_target = relay_candidate.zip(relay_control.as_ref());
+        let mut relay_pending = relay_target.is_some();
+        let relay = async {
+            let ((index, source), control) = relay_target.expect("relay leg is enabled");
+            tokio::time::sleep_until(relay_at).await;
+            (index, legs.relay(control, source).await)
+        };
+        tokio::pin!(relay);
+
+        let mut direct = FuturesUnordered::new();
+        if let Some(first) = next_direct.pop_front() {
+            direct.push(legs.direct(first, &candidates[first]));
+            next_launch += DIRECT_DIAL_STAGGER;
+        }
+        let mut sweep = DialSweep::default();
+        loop {
+            let have_more_direct = !next_direct.is_empty();
+            if direct.is_empty() && !have_more_direct && !relay_pending {
+                if relay_candidate.is_some() && relay_target.is_none() {
+                    tracing::warn!(target: "runtime", "relay candidate for {} cannot dial without rendezvous control", legs.peer_name);
+                }
+                return sweep;
+            }
+            // These futures own their socket, rather than spawning tasks. When
+            // any one wins Noise, returning drops the other legs at once.
+            let (index, result) = tokio::select! {
+                biased;
+                Some(result) = direct.next(), if !direct.is_empty() => result,
+                result = &mut relay, if relay_pending => {
+                    relay_pending = false;
+                    result
+                }
+                () = tokio::time::sleep_until(next_launch),
+                    if have_more_direct && direct.len() < MAX_IN_FLIGHT_DIRECT_DIALS => {
+                    let index = next_direct.pop_front().expect("direct candidate is ready");
+                    direct.push(legs.direct(index, &candidates[index]));
+                    next_launch = tokio::time::Instant::now() + DIRECT_DIAL_STAGGER;
                     continue;
                 }
             };
-            tracing::info!(target: "runtime", "connected to {peer_name} via {:?} candidate {addr}", candidate.kind);
-            let remote_endpoint = stream
-                .peer_addr()
-                .map(RemoteEndpoint::Outbound)
-                .unwrap_or(RemoteEndpoint::Unknown);
-            return Some(RawConnection {
-                stream: Box::new(stream),
-                noise,
-                local_attempt_id: Some(attempt_id),
-                source: candidate.source,
-                carrier: CarrierKind::Tcp,
-                remote_endpoint,
-            });
+            sweep.attempted.push(index);
+            match result {
+                Ok(None) => continue,
+                Ok(Some(winner)) => sweep.winner = Some(winner),
+                Err(_) => {}
+            }
+            return sweep;
         }
-        None
     }
 
     fn relay_grant_to_raw(
@@ -3025,6 +3185,7 @@ impl ConnectionManager {
     /// to prepare, a hello that finished meanwhile, or a command that may
     /// change what is dialled; otherwise returns `Retry` at the deadline.
     pub(super) async fn sleep_after_failed_dial(&mut self) -> DialAttempt {
+        self.attempted_dial_endpoints.clear();
         let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
