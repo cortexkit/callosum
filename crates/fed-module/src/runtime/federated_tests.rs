@@ -1494,7 +1494,7 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
     };
     {
         let started = scopes
-            .begin_eviction(&mut *scopes.state.lock().unwrap(), &key)
+            .begin_eviction(&mut scopes.state.lock().unwrap(), &key)
             .unwrap();
         // Enabled after the close starts, so it fires when the close returns.
         let wake = scopes.close_notifier();
@@ -1518,11 +1518,12 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
             .unwrap()
             .unwrap();
     }
-    let state = scopes.state.lock().unwrap();
-    assert!(!state.claims.contains_key(&key));
-    assert!(state.routes.is_empty());
-    assert!(!control.live.lock().unwrap().contains_key(&reference));
-    drop(state);
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.claims.contains_key(&key));
+        assert!(state.routes.is_empty());
+        assert!(!control.live.lock().unwrap().contains_key(&reference));
+    }
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
@@ -1765,7 +1766,7 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     // Starting a close never waits for it, so the starter returning (or its
     // caller's deadline passing) cannot end the close or free its credit.
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |route| {
+        .close_matching_routes(&mut scopes.state.lock().unwrap(), |route| {
             route.module == "module-0"
         })
         .unwrap();
@@ -1789,7 +1790,7 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
         "the close has not returned despite the caller's deadline"
     );
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |_| false)
+        .close_matching_routes(&mut scopes.state.lock().unwrap(), |_| false)
         .unwrap();
     assert_eq!(scopes.state.lock().unwrap().routes.len(), 256);
     assert!(
@@ -1799,12 +1800,12 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     assert!(task.wait().await.closed);
     tokio::time::advance(Duration::from_secs(29)).await;
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |_| false)
+        .close_matching_routes(&mut scopes.state.lock().unwrap(), |_| false)
         .unwrap();
     assert_eq!(scopes.state.lock().unwrap().routes.len(), 256);
     tokio::time::advance(Duration::from_secs(1)).await;
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |_| false)
+        .close_matching_routes(&mut scopes.state.lock().unwrap(), |_| false)
         .unwrap();
     assert_eq!(scopes.state.lock().unwrap().routes.len(), 255);
     drop(scopes);
