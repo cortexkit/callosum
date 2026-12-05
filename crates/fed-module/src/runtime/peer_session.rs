@@ -969,6 +969,7 @@ impl PeerSession {
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
             .await
         {
+            Self::await_driver_closed(&mut events).await;
             self.retire_remote_pairing();
             retention.close_reachable_time_async().await;
             forwarder.shutdown();
@@ -1062,6 +1063,7 @@ impl PeerSession {
                         .handle_catalog_value(catalog, &mut last_sent_catalog)
                         .await
                     {
+                        Self::await_driver_closed(&mut events).await;
                         close_reason = reason;
                         break;
                     }
@@ -1104,15 +1106,7 @@ impl PeerSession {
                 }
                 () = self.shared.shutdown.cancelled() => {
                     close_reason = self.shutdown_close_reason(&catalog_rx).await;
-                    // The session wrapper aborts the driver as soon as this
-                    // loop returns, so returning now could drop the bye just
-                    // queued. Keep reading events until the driver reports
-                    // that it has closed; its writes are bounded, so this ends.
-                    while let Some(event) = events.recv().await {
-                        if matches!(event, SessionEvent::Closed(_)) {
-                            break;
-                        }
-                    }
+                    Self::await_driver_closed(&mut events).await;
                     break;
                 }
             }
@@ -1388,7 +1382,9 @@ impl PeerSession {
                     }
                 },
                 () = self.shared.shutdown.cancelled() => {
-                    return Some(self.shutdown_close_reason(catalog_rx).await);
+                    let reason = self.shutdown_close_reason(catalog_rx).await;
+                    Self::await_driver_closed(events).await;
+                    return Some(reason);
                 }
             }
         }
@@ -1413,6 +1409,19 @@ impl PeerSession {
         self.close_with_bye("fed_admission_fenced").await;
         CloseReason::LocalBye {
             code: "fed_admission_fenced".to_string(),
+        }
+    }
+
+    /// Wait until the driver reports `Closed`, or its event channel ends,
+    /// after this session has queued a bye. The session task aborts the
+    /// driver as soon as the run loop returns, so returning right after
+    /// queueing the bye could drop it unwritten. The driver's writes and its
+    /// closing linger are bounded, so this wait ends.
+    async fn await_driver_closed(events: &mut mpsc::Receiver<SessionEvent>) {
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::Closed(_)) {
+                break;
+            }
         }
     }
 
@@ -1455,7 +1464,9 @@ impl PeerSession {
                     });
                 }
                 () = self.shared.shutdown.cancelled() => {
-                    return Err(self.shutdown_close_reason(catalog_rx).await);
+                    let reason = self.shutdown_close_reason(catalog_rx).await;
+                    Self::await_driver_closed(events).await;
+                    return Err(reason);
                 }
                 credit = reacquirer.acquire(body_len) => {
                     // Acquire before pop_front releases the startup budget so the
