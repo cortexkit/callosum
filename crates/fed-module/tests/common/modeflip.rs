@@ -1,10 +1,13 @@
-//! In-process tool provider whose catalog mode can be changed while serving.
+//! In-process tool provider whose tool's read/mutate kind can be changed by
+//! restarting it.
 use std::{path::Path, sync::Arc, time::Duration};
 
 use serde_json::json;
-use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
+use subc_client_rs::{
+    serve_with_handle, HandlerOutcome, ModuleHandle, ModuleHandler, RequestCtx, SubcModuleError,
+};
 use subc_protocol::manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{watch, Semaphore};
 
 pub(crate) struct Journal {
     events: watch::Sender<(usize, usize)>,
@@ -81,29 +84,51 @@ fn manifest(execution_mode: ExecutionMode) -> ModuleManifest {
 
 pub(crate) struct Registration {
     pub(crate) journal: Arc<Journal>,
-    pub(crate) serve_task: tokio::task::JoinHandle<Result<(), subc_client_rs::SubcModuleError>>,
-    updates: mpsc::Sender<(ExecutionMode, oneshot::Sender<()>)>,
-    update_task: tokio::task::JoinHandle<()>,
+    pub(crate) serve_task: tokio::task::JoinHandle<Result<(), SubcModuleError>>,
+    response: Vec<u8>,
+    _handle: ModuleHandle,
 }
 
 impl Registration {
-    pub(crate) async fn catalog_update(&self, mode: ExecutionMode) {
-        let (done, ack) = oneshot::channel();
-        self.updates
-            .send((mode, done))
+    /// Stops this provider and registers it again with `mode`, keeping its
+    /// journal so call counts run across both registrations. The daemon fixes a
+    /// tool's read/mutate kind for the life of a registration and refuses an
+    /// in-place catalog update that changes it, so a kind change takes a new
+    /// HELLO. The daemon may still hold the old registration for a moment after
+    /// its connection closes, so the new HELLO is retried until it is accepted.
+    pub(crate) async fn restart(
+        self,
+        connection_file: &Path,
+        mode: ExecutionMode,
+        setup_timeout: Duration,
+    ) -> Registration {
+        let journal = Arc::clone(&self.journal);
+        let response = self.response.clone();
+        drop(self);
+        let deadline = tokio::time::Instant::now() + setup_timeout;
+        loop {
+            match try_register(
+                connection_file,
+                mode,
+                Arc::clone(&journal),
+                response.clone(),
+            )
             .await
-            .expect("provider alive");
-        tokio::time::timeout(Duration::from_secs(30), ack)
-            .await
-            .expect("catalog update timed out")
-            .expect("catalog update failed");
+            {
+                Ok(registration) => return registration,
+                Err(error) if tokio::time::Instant::now() < deadline => {
+                    eprintln!("modeflip re-registration not accepted yet: {error}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("re-register mode-flip provider: {error}"),
+            }
+        }
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
         self.serve_task.abort();
-        self.update_task.abort();
     }
 }
 
@@ -134,31 +159,30 @@ pub(crate) async fn register_with_response_bytes(
         events,
         barrier: gated.then(|| Semaphore::new(0)),
     });
-    let (provider, serve_future) = serve_with_handle(
+    try_register(connection_file, mode, journal, response)
+        .await
+        .expect("register mode-flip provider")
+}
+
+async fn try_register(
+    connection_file: &Path,
+    mode: ExecutionMode,
+    journal: Arc<Journal>,
+    response: Vec<u8>,
+) -> Result<Registration, SubcModuleError> {
+    let (handle, serve_future) = serve_with_handle(
         connection_file,
         manifest(mode),
         ModeFlipHandler {
             journal: Arc::clone(&journal),
-            response,
+            response: response.clone(),
         },
     )
-    .await
-    .expect("register mode-flip provider");
-    let serve_task = tokio::spawn(serve_future);
-    let (updates, mut recv) = mpsc::channel::<(ExecutionMode, oneshot::Sender<()>)>(4);
-    let update_task = tokio::spawn(async move {
-        while let Some((mode, done)) = recv.recv().await {
-            provider
-                .catalog_update(provides(mode))
-                .await
-                .expect("publish catalog update");
-            let _ = done.send(());
-        }
-    });
-    Registration {
+    .await?;
+    Ok(Registration {
         journal,
-        serve_task,
-        updates,
-        update_task,
-    }
+        serve_task: tokio::spawn(serve_future),
+        response,
+        _handle: handle,
+    })
 }
