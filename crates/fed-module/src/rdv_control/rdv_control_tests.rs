@@ -4680,8 +4680,10 @@ async fn snapshot_candidate_wake_observes_the_committed_bulk_state() {
     let (root, shared, runtime) = test_runtime("snapshot-wake-after-commit");
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [12; 32]);
     let peer = DeviceKeypair::generate().unwrap().public();
-    let old = registry_candidate(CandidateKind::Public, Some("203.0.113.20:7841"), 1);
-    let newest = registry_candidate(CandidateKind::Public, Some("203.0.113.21:7841"), 2);
+    // Both endpoints must pass the public-candidate filter for this to be a
+    // dial-plan change. Documentation addresses never wake a peer.
+    let old = registry_candidate(CandidateKind::Public, Some("8.8.8.20:7841"), 1);
+    let newest = registry_candidate(CandidateKind::Public, Some("8.8.8.21:7841"), 2);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 

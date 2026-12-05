@@ -740,6 +740,10 @@ enum PeerControl {
     /// from the store on its next loop turn; this only wakes a parked dial loop
     /// that would otherwise sit in `awaiting_dial` until a keepalive or offer.
     CandidatesRefreshed,
+    /// The same endpoints were refreshed. Only a parked peer with a newly
+    /// usable candidate needs to wake; this is not a reason to interrupt a dial
+    /// or shorten an existing backoff.
+    RegistryLifetimesRefreshed,
     /// An authoritative registry snapshot withdrew rendezvous state for this
     /// peer. Static profile configuration remains, but live sessions must close.
     SnapshotWithdrawn,
@@ -817,6 +821,9 @@ struct RendezvousPeerEntry {
     /// Advisory live addresses also served to local hub consumers. Dialing
     /// remains owned by the peer's connection manager.
     hub_live_candidates: Vec<LiveOffer>,
+    /// The last row used for this runtime's dial notification. A bulk snapshot
+    /// replaces the authoritative rows before notifying any peer.
+    last_notified_candidates: Option<Vec<Candidate>>,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.

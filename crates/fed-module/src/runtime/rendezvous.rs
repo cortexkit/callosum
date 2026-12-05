@@ -1284,6 +1284,7 @@ impl RendezvousRuntime {
             peer.public_key,
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
+                last_notified_candidates: None,
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
@@ -2240,27 +2241,30 @@ impl RendezvousRuntime {
             .peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| entry.control.clone());
+            .get_mut(&pubkey)
+            .map(|entry| {
+                (
+                    entry.control.clone(),
+                    entry
+                        .last_notified_candidates
+                        .replace(row.candidates.clone()),
+                )
+            });
         self.registry_rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, row.clone());
-        if let Some(control) = existing_control {
-            // The peer already has a runtime (a static profile peer, or one
-            // discovered earlier). Wake it so it re-reads the candidates we just
-            // persisted — otherwise a peer that started with no dialable
-            // candidate stays parked in `awaiting_dial` forever.
-            //
-            // Release the lifecycle lock first and never wait for queue room:
-            // a peer whose control queue is full would otherwise hold up the
-            // rendezvous handler and every topology change behind it. A full
-            // queue already guarantees the runtime wakes and re-reads its
-            // candidates, so dropping this wake loses only the backoff reset.
+        if let Some((control, previous)) = existing_control {
+            // Never wait for queue room: one busy peer must not hold up the
+            // rendezvous handler or any topology change behind it.
             drop(_lifecycle);
-            #[cfg(test)]
-            self.run_before_candidate_refresh_hook();
-            control.try_send(PeerControl::CandidatesRefreshed);
+            if let Some(command) =
+                self.registry_candidate_wake(pubkey, previous.as_deref(), &row.candidates)
+            {
+                #[cfg(test)]
+                self.run_before_candidate_refresh_hook();
+                control.try_send(command);
+            }
             let _ = self.refresh_federated_scopes(None).await;
             return;
         }
@@ -2274,9 +2278,64 @@ impl RendezvousRuntime {
         let _ = self.refresh_federated_scopes(None).await;
     }
 
+    fn registry_candidate_wake(
+        &self,
+        peer: PublicKey,
+        previous: Option<&[Candidate]>,
+        current: &[Candidate],
+    ) -> Option<PeerControl> {
+        use fed_core::rdv::policy::{classify_candidate, CandidateDisposition};
+
+        let Some(previous) = previous else {
+            return Some(PeerControl::CandidatesRefreshed);
+        };
+        let verified = self.shared.roster.effective_verified(peer);
+        let may_open_relay = lower_pubkey_initiates(self.shared.keypair.public(), peer);
+        let subnets = crate::rdv_control::own_private_subnets().borrow();
+        let endpoints = |candidates: &[Candidate]| {
+            let mut keys = candidates
+                .iter()
+                .filter_map(|candidate| {
+                    let CandidateDisposition::Accepted(candidate) =
+                        classify_candidate(candidate, verified, &subnets)
+                    else {
+                        return None;
+                    };
+                    let kind = match candidate.kind {
+                        CandidateKind::Lan => 0,
+                        CandidateKind::Public => 1,
+                        CandidateKind::Relay if may_open_relay => 2,
+                        CandidateKind::Relay => return None,
+                    };
+                    Some((kind, candidate.addr))
+                })
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        };
+        let current = endpoints(current);
+        if endpoints(previous) != current {
+            Some(PeerControl::CandidatesRefreshed)
+        } else if !current.is_empty() {
+            Some(PeerControl::RegistryLifetimesRefreshed)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn start_discovered_peer(&self, pubkey: PublicKey, row: &RegistryRow) {
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
-        self.start_peer(peer, PeerOrigin::RendezvousDiscovered);
+        let runtime = self.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
+        if let Some(entry) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&pubkey)
+        {
+            entry.last_notified_candidates = Some(row.candidates.clone());
+        }
+        self.spawn_peer_runtime(runtime);
     }
 
     fn start_peer(&self, peer: Peer, origin: PeerOrigin) {
@@ -2644,6 +2703,7 @@ impl RendezvousRuntime {
                 .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
                 .map(|(pubkey, entry)| {
                     entry.hub_live_candidates.clear();
+                    entry.last_notified_candidates = None;
                     if entry.origin == PeerOrigin::RendezvousDiscovered {
                         entry.withdrawing = true;
                     }

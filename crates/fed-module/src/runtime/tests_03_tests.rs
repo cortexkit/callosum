@@ -91,6 +91,7 @@
                 peer.public_key,
                 RendezvousPeerEntry {
                     hub_live_candidates: Vec::new(),
+                    last_notified_candidates: None,
                     admission,
                     control: PeerControlHandle { tx: control_tx },
                     origin: PeerOrigin::StaticProfile,

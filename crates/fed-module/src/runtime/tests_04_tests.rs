@@ -1249,6 +1249,7 @@
             harness.peer_public,
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
+                last_notified_candidates: None,
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,
@@ -1396,6 +1397,7 @@
             harness.peer_public,
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
+                last_notified_candidates: None,
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin: PeerOrigin::StaticProfile,

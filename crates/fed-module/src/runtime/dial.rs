@@ -1280,11 +1280,11 @@ impl ConnectionManager {
             .await
         };
         enum DialWait {
-            Prepared(Box<PreparationResult>),
-            RelayDialFinished(RelayDialResult),
+            Prepared(Box<PreparedSession>),
+            RelayConnected(RawConnection),
             Dialed(DialSweep),
-            Accepted(Option<AcceptedConnection>),
-            Control(Option<PeerControl>),
+            Accepted(AcceptedConnection),
+            Control(PeerControl),
             LocalSubnetsChanged,
             GraceElapsed,
             Shutdown,
@@ -1295,25 +1295,37 @@ impl ConnectionManager {
         // dial takes seconds, restarting on each notification would keep the
         // reconnect from ever completing. A dial already in flight is the
         // answer to that demand, so the demand arm only resets the backoff
-        // (shortening the wait if this dial fails) and keeps waiting. Every
-        // other outcome leaves the block, which drops an unfinished dial
-        // before the outcome is acted on.
+        // (shortening the wait if this dial fails) and keeps waiting. A relay
+        // grant starts a separate leg and a failed parallel leg has nothing to
+        // promote; neither should drop the dial already in progress.
         let outcome = {
             tokio::pin!(dial);
             loop {
                 tokio::select! {
                     joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
-                        break DialWait::Prepared(Box::new(joined.expect("preparation task set was nonempty")));
+                        if let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) {
+                            break DialWait::Prepared(Box::new(prepared));
+                        }
                     }
                     joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
-                        break DialWait::RelayDialFinished(joined.expect("relay task set was nonempty"));
+                        if let Some(raw) = self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                            break DialWait::RelayConnected(raw);
+                        }
                     }
                     dialed = &mut dial => break DialWait::Dialed(dialed),
                     accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                        break DialWait::Accepted(accepted);
+                        if let Some(accepted) = accepted {
+                            break DialWait::Accepted(accepted);
+                        }
                     }
                     command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                        break DialWait::Control(command);
+                        match command {
+                            Some(PeerControl::RelayGrant(ticket)) if Instant::now() < dormant.deadline => {
+                                self.start_relay_dial(*ticket).await;
+                            }
+                            None | Some(PeerControl::RegistryLifetimesRefreshed) => {},
+                            Some(command) => break DialWait::Control(command),
+                        }
                     }
                     Ok(()) = self.local_subnets.changed() => break DialWait::LocalSubnetsChanged,
                     () = dormant.demand_gate.notified() => {
@@ -1327,24 +1339,16 @@ impl ConnectionManager {
             }
         };
         let raw = match outcome {
-            DialWait::Prepared(joined) => {
-                return self.finish_dormant_preparation(dormant, *joined).await
-            }
-            DialWait::RelayDialFinished(joined) => match self.finish_relay_dial(joined) {
-                Some(raw) => raw,
-                None => return DormantTransition::Remain(dormant),
-            },
+            DialWait::Prepared(prepared) => return self.promote_dormant(dormant, *prepared).await,
+            DialWait::RelayConnected(raw) => raw,
             DialWait::Dialed(sweep) => match self.finish_dial_sweep(sweep, dialable) {
                 Some(raw) => raw,
                 None => return self.sleep_dormant_after_failed_dial(dormant).await,
             },
-            DialWait::Accepted(Some((stream, noise, remote_endpoint))) => {
+            DialWait::Accepted((stream, noise, remote_endpoint)) => {
                 RawConnection::accepted_tcp(stream, noise, remote_endpoint)
             }
-            DialWait::Accepted(None) | DialWait::Control(None) => {
-                return DormantTransition::Remain(dormant)
-            }
-            DialWait::Control(Some(command)) => {
+            DialWait::Control(command) => {
                 return self.apply_control_to_dormant(command, dormant).await
             }
             DialWait::LocalSubnetsChanged => {
@@ -1369,47 +1373,53 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
-        tokio::select! {
-            joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
-                self.finish_dormant_preparation(dormant, joined.expect("preparation task set was nonempty")).await
-            }
-            joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
-                match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
-                    Some(raw) => self.start_dormant_preparation(dormant, raw).await,
-                    None => DormantTransition::Remain(dormant),
+        loop {
+            return tokio::select! {
+                joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                    self.finish_dormant_preparation(dormant, joined.expect("preparation task set was nonempty")).await
                 }
-            }
-            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                match accepted {
-                    Some((stream, noise, remote_endpoint)) => {
-                        let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
-                        self.start_dormant_preparation(dormant, raw).await
+                joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                    match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                        Some(raw) => self.start_dormant_preparation(dormant, raw).await,
+                        None => DormantTransition::Remain(dormant),
                     }
-                    None => DormantTransition::Remain(dormant),
                 }
-            }
-            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                match command {
-                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
-                    None => DormantTransition::Remain(dormant),
+                accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                    match accepted {
+                        Some((stream, noise, remote_endpoint)) => {
+                            let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
+                            self.start_dormant_preparation(dormant, raw).await
+                        }
+                        None => DormantTransition::Remain(dormant),
+                    }
                 }
-            }
-            () = dormant.demand_gate.notified() => {
-                self.backoff = DIAL_BACKOFF_INITIAL;
-                DormantTransition::Remain(dormant)
-            }
-            Ok(()) = self.local_subnets.changed() => {
-                self.reset_for_local_network_change();
-                DormantTransition::Remain(dormant)
-            }
-            () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
-                self.partition_dormant("dormant reconnect grace elapsed").await;
-                DormantTransition::Cleared
-            }
-            () = self.runtime.shared.shutdown.cancelled() => {
-                self.link.teardown_reachable_close().await;
-                DormantTransition::Shutdown
-            }
+                command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                    match command {
+                        Some(PeerControl::RegistryLifetimesRefreshed) => {
+                            if !self.registry_refresh_makes_dialable().await { continue; }
+                            DormantTransition::Remain(dormant)
+                        }
+                        Some(command) => self.apply_control_to_dormant(command, dormant).await,
+                        None => DormantTransition::Remain(dormant),
+                    }
+                }
+                () = dormant.demand_gate.notified() => {
+                    self.backoff = DIAL_BACKOFF_INITIAL;
+                    DormantTransition::Remain(dormant)
+                }
+                Ok(()) = self.local_subnets.changed() => {
+                    self.reset_for_local_network_change();
+                    DormantTransition::Remain(dormant)
+                }
+                () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
+                    self.partition_dormant("dormant reconnect grace elapsed").await;
+                    DormantTransition::Cleared
+                }
+                () = self.runtime.shared.shutdown.cancelled() => {
+                    self.link.teardown_reachable_close().await;
+                    DormantTransition::Shutdown
+                }
+            };
         }
     }
 
@@ -1420,44 +1430,52 @@ impl ConnectionManager {
         self.attempted_dial_endpoints.clear();
         let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
         let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
-        tokio::select! {
-            joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
-                self.finish_dormant_preparation(dormant, joined.expect("preparation task set was nonempty")).await
-            }
-            joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
-                match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
-                    Some(raw) => self.start_dormant_preparation(dormant, raw).await,
-                    None => DormantTransition::Remain(dormant),
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            return tokio::select! {
+                joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
+                    let Some(prepared) = self.finish_preparation(joined.expect("preparation task set was nonempty")) else { continue; };
+                    self.promote_dormant(dormant, prepared).await
                 }
-            }
-            () = sleep(wait) => DormantTransition::Remain(dormant),
-            accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
-                match accepted {
-                    Some((stream, noise, remote_endpoint)) => {
-                        let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
-                        self.start_dormant_preparation(dormant, raw).await
+                joined = self.relay_dials.join_next_with_id(), if !self.relay_dials.is_empty() => {
+                    match self.finish_relay_dial(joined.expect("relay task set was nonempty")) {
+                        Some(raw) => self.start_dormant_preparation(dormant, raw).await,
+                        None => continue,
                     }
-                    None => DormantTransition::Remain(dormant),
                 }
-            }
-            command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
-                match command {
-                    Some(command) => self.apply_control_to_dormant(command, dormant).await,
-                    None => DormantTransition::Remain(dormant),
+                () = tokio::time::sleep_until(until) => DormantTransition::Remain(dormant),
+                accepted = self.runtime.accepted_rx.recv(), if !self.runtime.accepted_rx.is_closed() => {
+                    match accepted {
+                        Some((stream, noise, remote_endpoint)) => {
+                            let raw = RawConnection::accepted_tcp(stream, noise, remote_endpoint);
+                            self.start_dormant_preparation(dormant, raw).await
+                        }
+                        None => DormantTransition::Remain(dormant),
+                    }
                 }
-            }
-            () = dormant.demand_gate.notified() => {
-                self.backoff = DIAL_BACKOFF_INITIAL;
-                DormantTransition::Remain(dormant)
-            }
-            Ok(()) = self.local_subnets.changed() => {
-                self.reset_for_local_network_change();
-                DormantTransition::Remain(dormant)
-            }
-            () = self.runtime.shared.shutdown.cancelled() => {
-                self.link.teardown_reachable_close().await;
-                DormantTransition::Shutdown
-            }
+                command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
+                    match command {
+                        Some(PeerControl::RelayGrant(ticket)) if Instant::now() < dormant.deadline => {
+                            self.start_relay_dial(*ticket).await;
+                            continue;
+                        }
+                        Some(PeerControl::RegistryLifetimesRefreshed) | None => continue,
+                        Some(command) => self.apply_control_to_dormant(command, dormant).await,
+                    }
+                }
+                () = dormant.demand_gate.notified() => {
+                    self.backoff = DIAL_BACKOFF_INITIAL;
+                    DormantTransition::Remain(dormant)
+                }
+                Ok(()) = self.local_subnets.changed() => {
+                    self.reset_for_local_network_change();
+                    DormantTransition::Remain(dormant)
+                }
+                () = self.runtime.shared.shutdown.cancelled() => {
+                    self.link.teardown_reachable_close().await;
+                    DormantTransition::Shutdown
+                }
+            };
         }
     }
 
@@ -1670,6 +1688,17 @@ impl ConnectionManager {
         self.attempted_dial_endpoints.clear();
     }
 
+    async fn registry_refresh_makes_dialable(&self) -> bool {
+        if !self.outbound_preparations.is_empty()
+            || self.preparations.len() >= MAX_PENDING_PREPARATIONS
+        {
+            return false;
+        }
+        let current =
+            CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
+        !self.dialable_candidates(&current).is_empty()
+    }
+
     pub(super) async fn next_connection(&mut self, set: &CandidateSet) -> DialAttempt {
         let candidates = self.dialable_candidates(set);
         let peer = self.peer();
@@ -1722,6 +1751,12 @@ impl ConnectionManager {
                         let Some(command) = command else {
                             continue;
                         };
+                        if matches!(command, PeerControl::RegistryLifetimesRefreshed) {
+                            if self.registry_refresh_makes_dialable().await {
+                                return DialAttempt::Retry;
+                            }
+                            continue;
+                        }
                         // A relay grant only starts a task in `relay_dials`, which
                         // this loop already polls, so it is handled in place. Every
                         // other command can change what may be dialled (new live
@@ -1810,6 +1845,9 @@ impl ConnectionManager {
                     let Some(command) = command else {
                         continue;
                     };
+                    if matches!(command, PeerControl::RegistryLifetimesRefreshed) {
+                        continue;
+                    }
                     let relay_grant = matches!(command, PeerControl::RelayGrant(_));
                     let outcome = self.handle_dial_control(command).await;
                     if !relay_grant || self.withdrawn || !matches!(outcome, DialAttempt::Retry) {
@@ -2911,6 +2949,7 @@ impl ConnectionManager {
                 // turn re-reads them and dials without waiting out the backoff.
                 self.backoff = DIAL_BACKOFF_INITIAL;
             }
+            PeerControl::RegistryLifetimesRefreshed => {}
             PeerControl::SnapshotWithdrawn => {
                 if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
                     self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
@@ -3245,6 +3284,9 @@ impl ConnectionManager {
                 }
                 command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                     if let Some(command) = command {
+                        if matches!(command, PeerControl::RegistryLifetimesRefreshed) {
+                            continue;
+                        }
                         // A relay grant only starts a task in `relay_dials`, which
                         // this loop already polls, so the wait goes on. Any other
                         // command ends the wait: candidate updates reset `backoff`,
