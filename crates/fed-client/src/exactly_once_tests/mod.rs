@@ -3067,3 +3067,44 @@ async fn leaf_shutdown_waits_for_a_bye_already_queued() {
     );
     timeout(GUARD, shutdown).await.unwrap().unwrap();
 }
+
+/// A notice the leaf has already read when shutdown starts still reaches its
+/// watch: the leaf keeps routing what its driver delivers until Closed,
+/// instead of dropping it while it waits.
+#[tokio::test]
+async fn leaf_shutdown_still_routes_what_was_already_read() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, peer, reads, _writes) = gated_leaf_session(&client).await;
+    let mut peer = peer;
+    let mut watch = session
+        .open_watch("remote", "get.watch", b"{}".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.next_frame().await.header,
+        FedHeader::Subscribe { id: 1, .. }
+    ));
+    peer.send(serde_json::json!({"type":"open", "id":1}), &[])
+        .await;
+    reads.close();
+    peer.send(serde_json::json!({"type":"notice", "id":1}), br#"{"n":42}"#)
+        .await;
+    // Let the notice reach the leaf's transport while its reads are held.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The leaf's driver reads the notice and queues it for the router just
+    // before the stop reaches the router.
+    reads.open();
+    let shutdown = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.shutdown().await }
+    });
+    assert_eq!(
+        timeout(GUARD, watch.next())
+            .await
+            .unwrap()
+            .map(|item| item.ok()),
+        Some(Some(br#"{"n":42}"#.to_vec())),
+        "the notice must reach the watch before it ends"
+    );
+    timeout(GUARD, shutdown).await.unwrap().unwrap();
+}
