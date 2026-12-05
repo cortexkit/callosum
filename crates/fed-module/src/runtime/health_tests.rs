@@ -82,6 +82,31 @@ async fn health_summary_names_connection_service_refusal_even_without_peers() {
     );
 }
 
+#[tokio::test]
+async fn health_summary_marks_account_signing_key_mismatch_as_failing() {
+    let health = Arc::new(HealthState::default());
+    for status in [
+        RendezvousHealth::NotEnrolled,
+        RendezvousHealth::WaitingForApproval,
+        RendezvousHealth::Unreachable,
+    ] {
+        health.set_rendezvous(status);
+        assert_eq!(health.report_async().await.0, HealthStatus::Ok);
+    }
+    health.set_rendezvous(RendezvousHealth::AccountKeyMismatch);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Failing,
+        "The account signing key does not match the saved key",
+    );
+    health.set("connected", "established");
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Failing,
+        "The account signing key does not match the saved key",
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn health_summary_reports_elapsed_bus_outage_in_whole_minutes() {
     let health = Arc::new(HealthState::default());
