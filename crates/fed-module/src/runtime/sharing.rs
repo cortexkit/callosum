@@ -29,11 +29,22 @@ struct RegistryState {
 /// Serializes declaration publication and switch writes. Admission locks never
 /// perform store I/O; only their in-memory grant projections are replaced here.
 #[derive(Clone)]
-pub struct SharingRegistry(Arc<StdMutex<RegistryState>>, Arc<watch::Sender<()>>);
+pub struct SharingRegistry(Arc<StdMutex<RegistryState>>, Arc<AccessSignals>);
+
+struct AccessSignals {
+    changed: watch::Sender<()>,
+    retry_requested: Notify,
+}
 
 impl Default for SharingRegistry {
     fn default() -> Self {
-        Self(Arc::default(), Arc::new(watch::channel(()).0))
+        Self(
+            Arc::default(),
+            Arc::new(AccessSignals {
+                changed: watch::channel(()).0,
+                retry_requested: Notify::new(),
+            }),
+        )
     }
 }
 
@@ -82,11 +93,11 @@ fn projection(state: &RegistryState, approvals: &Approvals) -> (Vec<Grant>, BTre
 
 impl SharingRegistry {
     pub(super) fn subscribe_declared_operations(&self) -> watch::Receiver<()> {
-        self.1.subscribe()
+        self.1.changed.subscribe()
     }
 
     pub(super) fn notify_device_access_change(&self) {
-        self.1.send_replace(());
+        self.1.changed.send_replace(());
     }
 
     pub(super) fn install_access_catalog(&self, local: &LocalCatalog) {
@@ -258,7 +269,9 @@ impl SharingRegistry {
                             .and_then(|entry| entry.device_class),
                     )
                 {
-                    state.access_retries.insert(peer);
+                    if state.access_retries.insert(peer) {
+                        self.1.retry_requested.notify_one();
+                    }
                 } else {
                     state.access_retries.remove(&peer);
                 }
@@ -279,6 +292,10 @@ impl SharingRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .access_retries
             .is_empty()
+    }
+
+    pub(super) async fn access_retry_requested(&self) {
+        self.1.retry_requested.notified().await;
     }
 
     pub(super) fn retry_pending_access(&self, store: &FedStore) {
