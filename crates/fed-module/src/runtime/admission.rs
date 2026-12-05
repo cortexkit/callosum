@@ -1,5 +1,13 @@
 use super::*;
 
+impl AccessProjection {
+    fn matches_context(&self, class: Option<DeviceClass>, exposure: &Arc<[ExposeEntry]>) -> bool {
+        class == Some(self.class)
+            && (Arc::ptr_eq(&self.exposure, exposure)
+                || self.exposure.as_ref() == exposure.as_ref())
+    }
+}
+
 impl GateCloseReason {
     pub(super) fn poisoned_epoch() -> Self {
         Self::PoisonedEpoch("peer ledger epoch is poisoned".into())
@@ -216,6 +224,7 @@ impl PeerAdmission {
                 static_expose: Arc::from([]),
                 named_shares: Vec::new(),
                 device_access: None,
+                access_projections: [None, None],
                 unavailable_modules: Arc::default(),
                 share_operations: Arc::from([]),
                 share_generation: 0,
@@ -536,26 +545,28 @@ impl PeerAdmission {
             .fetch_add(1, Ordering::Relaxed);
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.lock_state();
+        let mut state = self.lock_state();
         let (static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
         let device_class = state
             .roster_entry
             .as_ref()
             .and_then(|entry| entry.device_class);
         let release_phone = Self::release_phone_locked(&state);
-        let device_enabled = Self::device_enabled_locked(&state, release_phone);
-        let declared_grants = state
-            .device_access
-            .as_ref()
-            .zip(device_enabled.as_ref())
-            .and_then(|(input, enabled)| {
-                let audience = declared_operations::eligible_audience(device_class, release_phone)?;
-                Some(Arc::new(declared_operations::project_grants(
-                    &input.catalog.declarations,
-                    audience,
-                    enabled,
-                )))
-            });
+        let (device_enabled, declared_grants) =
+            Self::access_projection_locked(&mut state, release_phone).map_or_else(
+                || {
+                    (
+                        device_access::layered(device_class).then(Arc::default),
+                        None,
+                    )
+                },
+                |projection| {
+                    (
+                        Some(Arc::clone(&projection.enabled)),
+                        projection.declared_grants.clone(),
+                    )
+                },
+            );
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             device_class,
@@ -589,35 +600,130 @@ impl PeerAdmission {
     }
 
     pub(super) fn device_enabled_locked(
-        state: &PeerAdmissionState,
+        state: &mut PeerAdmissionState,
         release_phone: bool,
     ) -> Option<Arc<BTreeSet<crate::device_access::Operation>>> {
+        let layered = device_access::layered(
+            state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class),
+        );
+        Self::access_projection_locked(state, release_phone)
+            .map(|projection| Arc::clone(&projection.enabled))
+            .or_else(|| layered.then(Arc::default))
+    }
+
+    fn access_projection_locked(
+        state: &mut PeerAdmissionState,
+        release_phone: bool,
+    ) -> Option<&AccessProjection> {
         let class = state
             .roster_entry
             .as_ref()
             .and_then(|entry| entry.device_class)
             .filter(|class| device_access::layered(Some(*class)))?;
-        let Some(input) = state
+        let input = state
             .device_access
             .as_ref()
-            .filter(|_| !state.exposure_indeterminate)
-        else {
-            return Some(Arc::default());
-        };
-        let profile = fed_core::profile::effective_expose(
-            state.org_grant_exposure.as_deref(),
-            &state.static_expose,
-        );
-        let universe = input.catalog.universe(class, release_phone, profile);
-        Some(Arc::new(
-            crate::device_access::evaluate(&universe, &input.choices).enabled,
-        ))
+            .filter(|_| !state.exposure_indeterminate)?;
+        let exposure = state
+            .org_grant_exposure
+            .as_ref()
+            .unwrap_or(&state.static_expose);
+        // Share connections and unproven phone sessions use a different
+        // projection from a verified phone, even when both are active.
+        let cached = &mut state.access_projections[usize::from(release_phone)];
+        if !cached
+            .as_ref()
+            .is_some_and(|projection| projection.matches_context(Some(class), exposure))
+        {
+            let universe = input.catalog.universe(class, release_phone, exposure);
+            let enabled =
+                Arc::new(crate::device_access::evaluate(&universe, &input.choices).enabled);
+            let declared_grants =
+                declared_operations::eligible_audience(Some(class), release_phone).map(
+                    |audience| {
+                        Arc::new(declared_operations::project_grants(
+                            &input.catalog.declarations,
+                            audience,
+                            &enabled,
+                        ))
+                    },
+                );
+            *cached = Some(AccessProjection {
+                class,
+                exposure: Arc::clone(exposure),
+                enabled,
+                declared_grants,
+            });
+        }
+        cached.as_ref()
     }
 
-    pub(super) fn access_catalog_changed_locked(
+    pub(super) fn refresh_access_input_locked(
+        state: &mut PeerAdmissionState,
+        input: Option<device_access::AccessInput>,
+    ) -> bool {
+        if state.device_access == input {
+            return false;
+        }
+        let (changed, discard) = match (&state.device_access, &input) {
+            (Some(old), Some(next)) if old.choices == next.choices => {
+                let release = Self::release_phone_locked(state);
+                let changed = Self::access_catalog_changed_locked(state, old, next, release);
+                let unread_changed = !old
+                    .catalog
+                    .declarations
+                    .iter()
+                    .filter(|(_, declaration)| declaration.unread)
+                    .map(|(module, _)| module)
+                    .eq(next
+                        .catalog
+                        .declarations
+                        .iter()
+                        .filter(|(_, declaration)| declaration.unread)
+                        .map(|(module, _)| module));
+                let mut discard = [unread_changed || state.exposure_indeterminate; 2];
+                let class = state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class);
+                let exposure = state
+                    .org_grant_exposure
+                    .as_ref()
+                    .unwrap_or(&state.static_expose);
+                for (projection, discard) in state.access_projections.iter().zip(&mut discard) {
+                    *discard |= projection
+                        .as_ref()
+                        .is_some_and(|projection| !projection.matches_context(class, exposure));
+                }
+                discard[usize::from(release)] |= changed;
+                let other = usize::from(!release);
+                if state.access_projections[other].is_some() && !discard[other] {
+                    discard[other] =
+                        Self::access_catalog_changed_locked(state, old, next, !release);
+                }
+                (changed, discard)
+            }
+            _ => (true, [true; 2]),
+        };
+        for (projection, discard) in state.access_projections.iter_mut().zip(discard) {
+            if discard {
+                *projection = None;
+            }
+        }
+        // A later profile or proof change may use entries that did not affect
+        // this device when the catalog was installed.
+        state.device_access = input;
+        changed
+    }
+
+    fn access_catalog_changed_locked(
         state: &PeerAdmissionState,
         old: &device_access::AccessInput,
         next: &device_access::AccessInput,
+        release_phone: bool,
     ) -> bool {
         let Some(class) = state
             .roster_entry
@@ -627,7 +733,6 @@ impl PeerAdmission {
         else {
             return false;
         };
-        let release_phone = Self::release_phone_locked(state);
         let profile = fed_core::profile::effective_expose(
             state.org_grant_exposure.as_deref(),
             &state.static_expose,

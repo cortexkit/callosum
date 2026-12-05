@@ -275,8 +275,20 @@ struct Graph<'a> {
     unavailable: BTreeMap<Operation, Reason>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn graph_builds() -> usize {
+    GRAPH_BUILDS.get()
+}
+
 impl<'a> Graph<'a> {
     fn new(members: &'a BTreeMap<Operation, Member>) -> Self {
+        #[cfg(test)]
+        GRAPH_BUILDS.set(GRAPH_BUILDS.get() + 1);
         let mut graph = Self {
             members,
             dependents: BTreeMap::new(),

@@ -446,19 +446,7 @@ impl RegistryState {
 impl PeerAdmission {
     fn set_access_input(&self, input: Option<AccessInput>) {
         let mut state = self.lock_state();
-        if state.device_access == input {
-            return;
-        }
-        let changed = match (&state.device_access, &input) {
-            (Some(old), Some(next)) if old.choices == next.choices => {
-                Self::access_catalog_changed_locked(&state, old, next)
-            }
-            _ => true,
-        };
-        // Keep the new catalog even when this device's current view is the
-        // same: a later profile or proof change may use different entries.
-        state.device_access = input;
-        if !changed {
+        if !Self::refresh_access_input_locked(&mut state, input) {
             return;
         }
         if let Some(next) =

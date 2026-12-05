@@ -534,6 +534,41 @@ async fn unrelated_catalog_change_does_not_fence_an_admitted_call_or_watch() {
 }
 
 #[tokio::test]
+async fn unchanged_authority_snapshots_do_not_rebuild_the_device_graph() {
+    let p = SwitchPeer::new(DeviceClass::Phone, false).await;
+    let admission = &p.harness.admission;
+    let snapshot = admission.authority_snapshot();
+    assert!(snapshot
+        .declaration_fence("remote", CallSurfaceKind::Tool, "search")
+        .is_none());
+    let warmed = crate::device_access::graph_builds();
+    for _ in 0..4 {
+        assert!(admission.authority_snapshot().device_enabled.is_some());
+    }
+    assert_eq!(crate::device_access::graph_builds(), warmed);
+
+    let proof = admission.session_release_build(snapshot.session_generation);
+    proof.store(true, Ordering::Release);
+    let verified = admission.authority_snapshot();
+    assert!(verified
+        .declaration_fence("remote", CallSurfaceKind::Tool, "search")
+        .is_some());
+    assert_eq!(crate::device_access::graph_builds(), warmed + 1);
+    assert!(admission
+        .authority_snapshot()
+        .declaration_fence("remote", CallSurfaceKind::Tool, "search")
+        .is_some());
+    assert_eq!(crate::device_access::graph_builds(), warmed + 1);
+
+    p.local_set(false).await;
+    assert!(admission
+        .authority_snapshot()
+        .declaration_fence("remote", CallSurfaceKind::Tool, "search")
+        .is_none());
+    p.close().await;
+}
+
+#[tokio::test]
 async fn device_access_switch_also_withdraws_profile_share_connection_access() {
     let p = SwitchPeer::new(DeviceClass::App, false).await;
     let entry = ExposeEntry::Operation {
