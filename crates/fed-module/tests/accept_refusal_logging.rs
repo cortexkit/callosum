@@ -175,17 +175,34 @@ struct RunningListener {
     addr: SocketAddr,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    /// The test's own reference to the router, so `stop` can tell when every
+    /// connection task has let go of it.
+    router: Arc<AcceptRouter>,
     store_dir: std::path::PathBuf,
 }
 
 impl RunningListener {
-    /// Stop the listener, wait for its accept loop to exit, and delete its
-    /// store. No new connection is accepted after this; a connection accepted
-    /// earlier is handled in a task of its own, which may still log.
+    /// Stop the listener, wait for its accept loop and every connection task
+    /// it started to let go of the router, and delete its store. No new
+    /// connection is accepted after this.
     async fn stop(self) {
         self.shutdown.cancel();
         self.task.await.unwrap();
-        // The router held the store until the listener task exited.
+        // Each accepted connection runs in a task of its own that holds a
+        // router reference, and so the store, until it ends. That task can
+        // still be finishing after it logged its refusal. Windows refuses to
+        // delete a database file that is still open, so wait for it.
+        let released = tokio::time::timeout(Duration::from_secs(30), async {
+            while Arc::strong_count(&self.router) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "a connection task kept the router for 30 s"
+        );
+        drop(self.router);
         std::fs::remove_dir_all(&self.store_dir).unwrap();
     }
 }
@@ -205,7 +222,7 @@ async fn start_listener_with(
         listener,
         local_key,
         pinned,
-        router,
+        router.clone(),
         probe_watch,
         shutdown.clone(),
         Arc::new(fed_module::runtime::HealthState::default()),
@@ -214,6 +231,7 @@ async fn start_listener_with(
         addr,
         shutdown,
         task,
+        router,
         store_dir,
     }
 }
