@@ -127,6 +127,7 @@ pub(super) fn project_grants(
 ) -> DeclarationGrants {
     catalog
         .iter()
+        .filter(|(module, _)| !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str()))
         .filter_map(|(module, declaration)| {
             let fence = fence(declaration)?;
             let operations: BTreeSet<_> = declaration
@@ -269,7 +270,7 @@ impl OwnDeclaredOperations {
     }
 
     fn access(&self) -> Result<(DispatchAuthoritySnapshot, bool), HandlerOutcome> {
-        let snapshot = self.admission.authority_snapshot();
+        let snapshot = self.admission.authority_snapshot_for_device_access();
         if snapshot.session_generation != self.session_generation
             || !snapshot.effective_verified
             || !class_admits_read(snapshot.device_class)

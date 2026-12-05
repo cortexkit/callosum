@@ -1565,13 +1565,21 @@ its `first_party` marker. The daemon uses requested declarations for a verified
 spawn that declares it does not host third-party code; otherwise it uses the
 approved set. Duplicate entries combine their audiences.
 
+Connected Devices itself supplies one built-in declaration: the management
+operations on its fixed `PHONE_VAULT_OPERATIONS` list for the vault (`claustrum`).
+Only a phone whose current session proved a release build gets them from this
+source. They have individual off switches under the vault module. They use the
+existing vault route and its checks, not a module-declaration digest; they do
+not allow the vault to offer its own declarations. A remote-paired phone's
+vault hold applies to this source too (see `callosum.vault_hold_clear` below).
+
 The device's profile and eligible declarations are the ceiling for access.
-Saved switches can narrow either source. A declaration-only request must reach the same spawn,
+Saved switches can narrow either source. A module-declaration-only request must reach the same spawn,
 incarnation and effective declaration digest that granted it. A mismatch fails
 as retryable, never sent, and triggers a catalog reread. A route served by a
 child process that a module starts under its own id prefix carries no such
 digest, so a declaration admits nothing on it. Changes take effect through the live permission update without
-disconnecting the phone. A declaration-only request, whether a tool, a watch, or
+disconnecting the phone. A module-declaration-only request, whether a tool, a watch, or
 a plain or framed management call, is sent once on the route whose target was
 checked; it is never reopened or resent on another route. A management reply
 keeps its binary flag exactly as on a profile-granted call. A declaration-only
