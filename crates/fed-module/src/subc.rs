@@ -2481,10 +2481,8 @@ impl ConsumerDispatchShared {
         mut opts: CallOptions,
         fence: &crate::runtime::DeclarationFence,
     ) -> Result<RouteHandle, String> {
-        if !identity.harness.starts_with("fed-phone:")
-            || identity.build_class.as_deref() != Some(subc_protocol::BUILD_CLASS_PRODUCTION)
-        {
-            return Err("the phone session has not proved a release build".into());
+        if !fence.permits_identity(&identity) {
+            return Err("the current peer identity does not match the declaration grant".into());
         }
         let opened = match opts.scope.take() {
             Some(scope) => {
@@ -3581,11 +3579,20 @@ mod consumed_route_tests {
     use super::*;
     use crate::subscription::{PeerWatchRoutes, WatchRoutes};
 
-    async fn declared_tool_against_target(target: serde_json::Value, should_send: bool) {
+    fn release_phone_identity(session: &str) -> BindIdentity {
+        let mut identity = BindIdentity::new("fed-phone:test", session);
+        identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+        identity
+    }
+
+    async fn declared_tool_against_target(
+        identity: BindIdentity,
+        audience: PhoneAudience,
+        target: serde_json::Value,
+        should_send: bool,
+    ) {
         let (inner, mut daemon) =
             scripted_daemon::start_with_manual_route_opens("declared-tool").await;
-        let mut identity = BindIdentity::new("fed-phone:test", "test");
-        identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
         let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
         let mut call = tokio::spawn(async move {
             dispatch
@@ -3600,13 +3607,18 @@ mod consumed_route_tests {
                     br#"{"name":"read","arguments":{}}"#.to_vec(),
                     false,
                     crate::forwarder::PreparedDispatch {
-                        declaration_fence: Some(crate::runtime::DeclarationFence::scripted()),
+                        declaration_fence: Some(crate::runtime::DeclarationFence::scripted(
+                            audience,
+                        )),
                         ..Default::default()
                     },
                 )
                 .await
         });
-        let open = daemon.next_of(FrameType::Request).await;
+        let open = tokio::select! {
+            result = &mut call => panic!("declaration route was not opened: {:?}", result.unwrap()),
+            open = daemon.next_of(FrameType::Request) => open,
+        };
         assert_eq!(open.header.channel, 0);
         use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
         daemon.send(scripted_daemon::reply(
@@ -3652,6 +3664,8 @@ mod consumed_route_tests {
     #[tokio::test]
     async fn declared_operation_digest_mismatch_is_never_sent() {
         declared_tool_against_target(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
             serde_json::json!({"kind":"spawn","spawn":7,"incarnation":"daemon",
             "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
             "effective_declarations_digest":"a".repeat(64)}),
@@ -3663,6 +3677,8 @@ mod consumed_route_tests {
     #[tokio::test]
     async fn declared_operation_prefix_child_is_never_sent() {
         declared_tool_against_target(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
             serde_json::json!({"kind":"prefix","incarnation":"daemon","first_party":false}),
             false,
         )
@@ -3672,6 +3688,8 @@ mod consumed_route_tests {
     #[tokio::test]
     async fn declared_operation_matched_target_dispatches() {
         declared_tool_against_target(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
             serde_json::json!({"kind":"spawn","spawn":7,"incarnation":"daemon",
             "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
             "effective_declarations_digest":"b".repeat(64)}),
@@ -3680,57 +3698,106 @@ mod consumed_route_tests {
         .await;
     }
 
-    #[tokio::test]
-    async fn declared_operation_watch_sends_only_on_the_checked_route() {
-        for matches in [true, false] {
-            let (inner, mut daemon) =
-                scripted_daemon::start_with_manual_route_opens("declared-watch").await;
-            let mut identity = BindIdentity::new("fed-phone:test", "test:watch");
-            identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
-            let dispatch = Arc::clone(&inner);
-            let mut watch = tokio::spawn(async move {
-                dispatch
-                    .subscribe_management(
-                        "quota",
-                        identity,
-                        b"{}".to_vec(),
-                        None,
-                        Some(&crate::runtime::DeclarationFence::scripted()),
-                        &tokio_util::sync::CancellationToken::new(),
-                        &mut PeerDispatchTimings::new(),
-                    )
-                    .await
-            });
-            let open = daemon.next_of(FrameType::Request).await;
-            assert_eq!(open.header.channel, 0);
-            use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
-            let digest = if matches { "b" } else { "a" }.repeat(64);
-            daemon.send(scripted_daemon::reply(
+    async fn declared_watch_against_target(
+        identity: BindIdentity,
+        audience: PhoneAudience,
+        matches: bool,
+    ) {
+        let (inner, mut daemon) =
+            scripted_daemon::start_with_manual_route_opens("declared-watch").await;
+        let dispatch = Arc::clone(&inner);
+        let mut watch = tokio::spawn(async move {
+            dispatch
+                .subscribe_management(
+                    "quota",
+                    identity,
+                    b"{}".to_vec(),
+                    None,
+                    Some(&crate::runtime::DeclarationFence::scripted(audience)),
+                    &tokio_util::sync::CancellationToken::new(),
+                    &mut PeerDispatchTimings::new(),
+                )
+                .await
+        });
+        let open = tokio::select! {
+            result = &mut watch => panic!("declaration watch route was not opened: {:?}", result.unwrap().err()),
+            open = daemon.next_of(FrameType::Request) => open,
+        };
+        assert_eq!(open.header.channel, 0);
+        use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+        let digest = if matches { "b" } else { "a" }.repeat(64);
+        daemon.send(scripted_daemon::reply(
                 FrameType::Response, 0, 0, open.header.corr,
                 serde_json::to_vec(&serde_json::json!({"op":"route.open","route_channel":FIRST_ROUTE_CHANNEL,
                     "route_epoch":ROUTE_EPOCH,"target":{"kind":"spawn","spawn":7,"incarnation":"daemon",
                     "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
                     "effective_declarations_digest":digest}})).unwrap(),
             ));
-            if matches {
-                let active = timeout(Duration::from_secs(30), watch)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .expect("the matched target opens a watch");
-                let request = daemon.next_of(FrameType::Request).await;
-                assert_eq!(
-                    (request.header.channel, request.header.epoch),
-                    (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH)
-                );
-                drop(active);
-            } else {
-                tokio::select! {
-                    result = &mut watch => assert!(result.unwrap().is_err()),
-                    _ = daemon.next_of(FrameType::Request) => panic!("a mismatch sent a module watch request"),
-                }
+        if matches {
+            let active = timeout(Duration::from_secs(30), watch)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("the matched target opens a watch");
+            let request = daemon.next_of(FrameType::Request).await;
+            assert_eq!(
+                (request.header.channel, request.header.epoch),
+                (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH)
+            );
+            drop(active);
+        } else {
+            tokio::select! {
+                result = &mut watch => assert!(result.unwrap().is_err()),
+                _ = daemon.next_of(FrameType::Request) => panic!("a mismatch sent a module watch request"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn declared_operation_watch_sends_only_on_the_checked_route() {
+        for matches in [true, false] {
+            declared_watch_against_target(
+                release_phone_identity("test:watch"),
+                PhoneAudience::Phone,
+                matches,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_operation_app_tool_uses_checked_route_without_release_proof() {
+        declared_tool_against_target(
+            BindIdentity::new("fed-app:test", "test"),
+            PhoneAudience::App,
+            declared_target(7),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn declared_operation_app_watch_uses_checked_route_without_release_proof() {
+        declared_watch_against_target(
+            BindIdentity::new("fed-app:test", "test:watch"),
+            PhoneAudience::App,
+            true,
+        )
+        .await;
+    }
+
+    #[test]
+    fn declared_operation_route_requires_the_granted_audience() {
+        let phone = crate::runtime::DeclarationFence::scripted(PhoneAudience::Phone);
+        let app = crate::runtime::DeclarationFence::scripted(PhoneAudience::App);
+        let verified_phone = release_phone_identity("test");
+        let unproven_phone = BindIdentity::new("fed-phone:test", "test");
+        let app_identity = BindIdentity::new("fed-app:test", "test");
+        assert!(phone.permits_identity(&verified_phone));
+        assert!(!phone.permits_identity(&unproven_phone));
+        assert!(!phone.permits_identity(&app_identity));
+        assert!(!app.permits_identity(&verified_phone));
+        assert!(app.permits_identity(&app_identity));
     }
 
     /// A route.open target for the provider at `spawn`. The scripted fence was
@@ -3781,8 +3848,9 @@ mod consumed_route_tests {
                     management_body(framed),
                     framed,
                     crate::forwarder::PreparedDispatch {
-                        declaration_fence: declared
-                            .then(crate::runtime::DeclarationFence::scripted),
+                        declaration_fence: declared.then(|| {
+                            crate::runtime::DeclarationFence::scripted(PhoneAudience::Phone)
+                        }),
                         ..Default::default()
                     },
                 )

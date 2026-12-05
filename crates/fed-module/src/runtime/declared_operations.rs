@@ -44,34 +44,69 @@ pub(super) type DeclarationCatalog = Arc<BTreeMap<String, ModulePhoneDeclaration
 pub(crate) type DeclarationGrants = BTreeMap<String, DeclaredModuleGrant>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeclarationFence {
+pub(super) struct DeclarationTarget {
     incarnation: String,
     spawn: u64,
     digest: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclarationFence {
+    target: DeclarationTarget,
+    audience: PhoneAudience,
+}
+
+pub(super) fn eligible_audience(
+    class: Option<DeviceClass>,
+    release_phone: bool,
+) -> Option<PhoneAudience> {
+    match class {
+        Some(DeviceClass::Phone) if release_phone => Some(PhoneAudience::Phone),
+        Some(DeviceClass::App) => Some(PhoneAudience::App),
+        _ => None,
+    }
+}
+
 impl DeclarationFence {
     #[cfg(test)]
-    pub(crate) fn scripted() -> Self {
+    pub(crate) fn scripted(audience: PhoneAudience) -> Self {
         Self {
-            incarnation: "daemon".into(),
-            spawn: 7,
-            digest: "b".repeat(64),
+            target: DeclarationTarget {
+                incarnation: "daemon".into(),
+                spawn: 7,
+                digest: "b".repeat(64),
+            },
+            audience,
         }
+    }
+
+    pub(super) fn permits_peer(&self, class: Option<DeviceClass>, release_phone: bool) -> bool {
+        eligible_audience(class, release_phone) == Some(self.audience)
+    }
+
+    pub(crate) fn permits_identity(&self, identity: &subc_protocol::BindIdentity) -> bool {
+        let class = match identity.harness.split_once(':').map(|(class, _)| class) {
+            Some("fed-phone") => Some(DeviceClass::Phone),
+            Some("fed-app") => Some(DeviceClass::App),
+            _ => None,
+        };
+        let production =
+            identity.build_class.as_deref() == Some(subc_protocol::BUILD_CLASS_PRODUCTION);
+        self.permits_peer(class, production)
     }
 
     pub(crate) fn matches(&self, target: &subc_control::RouteOpenTarget) -> bool {
         target.kind == subc_control::RouteOpenTargetKind::Spawn
-            && target.incarnation == self.incarnation
-            && target.spawn == Some(self.spawn)
-            && target.effective_declarations_digest.as_deref() == Some(self.digest.as_str())
+            && target.incarnation == self.target.incarnation
+            && target.spawn == Some(self.target.spawn)
+            && target.effective_declarations_digest.as_deref() == Some(self.target.digest.as_str())
     }
 
     pub(crate) fn matches_catalog(&self, catalog: &LocalCatalog, module: &str) -> bool {
         catalog.phone_declarations.get(module).is_some_and(|entry| {
-            entry.incarnation.as_ref() == Some(&self.incarnation)
-                && entry.spawn == Some(self.spawn)
-                && entry.effective_digest.as_ref() == Some(&self.digest)
+            entry.incarnation.as_ref() == Some(&self.target.incarnation)
+                && entry.spawn == Some(self.target.spawn)
+                && entry.effective_digest.as_ref() == Some(&self.target.digest)
         })
     }
 }
@@ -112,8 +147,8 @@ impl From<CallSurfaceKind> for PhoneOperationSurface {
     }
 }
 
-pub(super) fn fence(declaration: &ModulePhoneDeclaration) -> Option<DeclarationFence> {
-    Some(DeclarationFence {
+pub(super) fn fence(declaration: &ModulePhoneDeclaration) -> Option<DeclarationTarget> {
+    Some(DeclarationTarget {
         incarnation: declaration.incarnation.clone()?,
         spawn: declaration.spawn?,
         digest: declaration.effective_digest.clone()?,
@@ -128,7 +163,7 @@ pub(super) fn project_grants(
     catalog
         .iter()
         .filter_map(|(module, declaration)| {
-            let fence = fence(declaration)?;
+            let target = fence(declaration)?;
             let operations: BTreeSet<_> = declaration
                 .operations
                 .iter()
@@ -142,8 +177,15 @@ pub(super) fn project_grants(
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
-            (!operations.is_empty())
-                .then(|| (module.clone(), DeclaredModuleGrant { fence, operations }))
+            (!operations.is_empty()).then(|| {
+                (
+                    module.clone(),
+                    DeclaredModuleGrant {
+                        fence: DeclarationFence { target, audience },
+                        operations,
+                    },
+                )
+            })
         })
         .collect()
 }

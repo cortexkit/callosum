@@ -549,13 +549,7 @@ impl PeerAdmission {
             .as_ref()
             .zip(device_enabled.as_ref())
             .and_then(|(input, enabled)| {
-                let audience = if release_phone {
-                    crate::subc::PhoneAudience::Phone
-                } else if device_class == Some(DeviceClass::App) {
-                    crate::subc::PhoneAudience::App
-                } else {
-                    return None;
-                };
+                let audience = declared_operations::eligible_audience(device_class, release_phone)?;
                 Some(Arc::new(declared_operations::project_grants(
                     &input.catalog.declarations,
                     audience,
@@ -1885,9 +1879,15 @@ impl PeerAdmission {
         let declaration_only = !batch_offer
             && snapshot
                 .declaration_only_fence(peer, module, surface, name)
-                .is_some()
-            && (snapshot.device_class == Some(DeviceClass::App)
-                || Self::release_phone_locked(&state));
+                .is_some_and(|fence| {
+                    fence.permits_peer(
+                        state
+                            .roster_entry
+                            .as_ref()
+                            .and_then(|entry| entry.device_class),
+                        Self::release_phone_locked(&state),
+                    )
+                });
         if !exposed && !declaration_only {
             return Err("fed_admission_fenced");
         }
