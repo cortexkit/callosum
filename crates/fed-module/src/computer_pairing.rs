@@ -479,7 +479,7 @@ where
     let Some(hub) = hub else {
         return error("fed_not_ready", "computer pairing is not ready yet");
     };
-    let slot = match hub.take_answer_slot(params.window_id) {
+    let mut slot = match hub.take_answer_slot(params.window_id) {
         Ok(slot) => slot,
         Err(AnswerSlotError::NotFound) => {
             return error("fed_pairing_not_found", "computer pairing window not found")
@@ -514,9 +514,12 @@ where
         ));
     }
     tokio::pin!(cancelled);
+    // The prompt names this attempt, so it must not outlive it: when the
+    // attempt ends first, the prompt request is dropped unanswered.
     let approval = tokio::select! {
         biased;
         () = &mut cancelled => Err(None),
+        () = slot.ended() => return not_pending(),
         result = operator(summary) => result.map_err(Some),
     };
     let answer = match approval {

@@ -1972,6 +1972,11 @@ mismatch returns `{"result":"mismatch"}` and declines the window. The store
 also refuses stale/revoked transcripts; these use the same mismatch result as
 the CLI's failed comparison and grant nothing. Repeating confirmation on a
 terminal window returns `fed_pairing_not_pending`, without prompting again.
+While one confirmation of a window is in progress, another for the same window
+returns `fed_pairing_busy` without prompting. If the window ends while the
+prompt is open (cancelled, replaced, past its deadline, or its device's
+connection closed), callosum withdraws the prompt request and returns
+`fed_pairing_not_pending`.
 Words are never logged or reflected in errors.
 
 The subc daemon applies a 30-second operator-prompt backoff after a person
@@ -2145,7 +2150,10 @@ answer that this platform has no prompt (`operator_presence_unavailable` with
 operator act, `confirmed_with: "typed"`. Every other outcome, including a
 decline, a backoff, an unavailable prompt, a timeout or a cancelled request,
 fails the attempt (`failed {reason: "confirm_failed"}`) and replies
-`fed_operator_confirmation_refused`. The grant writes the peer to the roster as
+`fed_operator_confirmation_refused`. If the attempt ends while the prompt is
+open (the window is cancelled or replaced, the code's deadline passes, or the
+other computer declines or disconnects), callosum withdraws the prompt request
+and replies `fed_pairing_not_pending`. The grant writes the peer to the roster as
 a verified `computer` with the transcript's machine id, and adds a profile
 entry with no `expose_profile`, so a new computer peer is granted nothing.
 

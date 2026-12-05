@@ -820,6 +820,72 @@ async fn confirm_outcome(
     .await
 }
 
+#[tokio::test]
+async fn pairing_prompt_lifetime_computer_ends_with_the_answer_slot_or_window() {
+    for cancel_window in [false, true] {
+        let f = Fixture::new();
+        let _pairing = synced_registry(&f);
+        let hub = ceremony_hub(&f);
+        let id = hub.open(available()).unwrap().id;
+        let answer = hub.test_offer_answer(id);
+        hub.test_publish(
+            id,
+            WatchState::Code {
+                code: "082 917".into(),
+                confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            },
+        );
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (probe, mut dropped) = tokio::sync::mpsc::channel::<()>(1);
+        let task = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                confirm(
+                    Some(&hub),
+                    Some(&direct()),
+                    &confirm_request(id, true),
+                    |_| async move {
+                        entered.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                        drop(probe);
+                        Ok(())
+                    },
+                    std::future::pending(),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = if cancel_window {
+            assert_eq!(hub.cancel(id).unwrap(), Some(true));
+            Some(answer)
+        } else {
+            drop(answer);
+            None
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), dropped.recv())
+                .await
+                .expect("an ended computer attempt must drop its prompt")
+                .is_none()
+        );
+        let outcome = task.await.unwrap();
+        assert!(
+            matches!(outcome, HandlerOutcome::Error { ref code, .. } if code == "fed_pairing_not_pending"),
+            "{outcome:?}"
+        );
+        if let Some(answer) = answer {
+            assert!(
+                answer.await.is_err(),
+                "cancelled windows must not send an answer"
+            );
+        }
+    }
+}
+
 /// A watch that has started: its events arrive on `events`.
 struct Watching {
     events: tokio::sync::mpsc::Receiver<Value>,
