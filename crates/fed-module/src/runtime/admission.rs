@@ -1880,6 +1880,29 @@ impl PeerAdmission {
         {
             return Err("fed_not_ready");
         }
+        let declaration_only = !batch_offer
+            && snapshot
+                .declaration_only_fence(peer, module, surface, name)
+                .is_some_and(|fence| {
+                    fence.permits_peer(
+                        state
+                            .roster_entry
+                            .as_ref()
+                            .and_then(|entry| entry.device_class),
+                        Self::release_phone_locked(&state),
+                    )
+                });
+        if declaration_only
+            && state.device_access.as_ref().is_some_and(|input| {
+                input
+                    .catalog
+                    .declarations
+                    .get(module)
+                    .is_some_and(|declaration| declaration.unread)
+            })
+        {
+            return Err("fed_not_ready");
+        }
         if (!batch_offer && snapshot.exposure_indeterminate)
             || state.capability_generation != snapshot.capability_generation
         {
@@ -1926,18 +1949,6 @@ impl PeerAdmission {
                     ),
                 }
         };
-        let declaration_only = !batch_offer
-            && snapshot
-                .declaration_only_fence(peer, module, surface, name)
-                .is_some_and(|fence| {
-                    fence.permits_peer(
-                        state
-                            .roster_entry
-                            .as_ref()
-                            .and_then(|entry| entry.device_class),
-                        Self::release_phone_locked(&state),
-                    )
-                });
         if !exposed && !declaration_only {
             return Err("fed_admission_fenced");
         }

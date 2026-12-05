@@ -41,7 +41,11 @@ pub(super) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watc
 }
 
 pub(super) type DeclarationCatalog = Arc<BTreeMap<String, ModulePhoneDeclaration>>;
-pub(crate) type DeclarationGrants = BTreeMap<String, DeclaredModuleGrant>;
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeclarationGrants {
+    modules: BTreeMap<String, DeclaredModuleGrant>,
+    unread: BTreeSet<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DeclarationTarget {
@@ -148,6 +152,9 @@ impl From<CallSurfaceKind> for PhoneOperationSurface {
 }
 
 pub(super) fn fence(declaration: &ModulePhoneDeclaration) -> Option<DeclarationTarget> {
+    if declaration.unread {
+        return None;
+    }
     Some(DeclarationTarget {
         incarnation: declaration.incarnation.clone()?,
         spawn: declaration.spawn?,
@@ -160,7 +167,7 @@ pub(super) fn project_grants(
     audience: PhoneAudience,
     enabled: &BTreeSet<Operation>,
 ) -> DeclarationGrants {
-    catalog
+    let modules = catalog
         .iter()
         .filter_map(|(module, declaration)| {
             let target = fence(declaration)?;
@@ -187,7 +194,15 @@ pub(super) fn project_grants(
                 )
             })
         })
-        .collect()
+        .collect();
+    let unread = catalog
+        .iter()
+        .filter(|(module, declaration)| {
+            declaration.unread && !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
+        })
+        .map(|(module, _)| module.clone())
+        .collect();
+    DeclarationGrants { modules, unread }
 }
 
 #[cfg(test)]
@@ -202,6 +217,15 @@ pub(crate) fn grants_without_overrides(catalog: &LocalCatalog) -> DeclarationGra
 }
 
 impl DispatchAuthoritySnapshot {
+    pub(crate) fn declaration_unread(&self, module: &str) -> bool {
+        self.effective_verified
+            && !self.exposure_indeterminate
+            && self
+                .declared_grants
+                .as_ref()
+                .is_some_and(|grants| grants.unread.contains(module))
+    }
+
     pub(crate) fn device_selects(
         &self,
         surface: CallSurfaceKind,
@@ -251,7 +275,7 @@ impl DispatchAuthoritySnapshot {
         if !self.effective_verified || self.exposure_indeterminate {
             return None;
         }
-        let grant = self.declared_grants.as_ref()?.get(module)?;
+        let grant = self.declared_grants.as_ref()?.modules.get(module)?;
         grant.permits(surface, name).then_some(&grant.fence)
     }
 
@@ -272,7 +296,7 @@ impl DispatchAuthoritySnapshot {
     ) -> impl Iterator<Item = ExposeEntry> + 'a {
         self.declared_grants
             .iter()
-            .flat_map(|grants| grants.iter())
+            .flat_map(|grants| grants.modules.iter())
             .filter(|(module, grant)| grant.fence.matches_catalog(catalog, module))
             .flat_map(|(module, grant)| {
                 grant

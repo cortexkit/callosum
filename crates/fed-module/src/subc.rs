@@ -221,6 +221,7 @@ pub struct ModulePhoneDeclaration {
     pub incarnation: Option<String>,
     pub spawn: Option<u64>,
     pub effective_digest: Option<String>,
+    pub(crate) unread: bool,
 }
 
 impl ModulePhoneDeclaration {
@@ -249,6 +250,7 @@ impl ModulePhoneDeclaration {
             incarnation: entry.incarnation.clone(),
             spawn: entry.spawn,
             effective_digest: entry.effective_declarations_digest.clone(),
+            unread: false,
         }
     }
 }
@@ -598,7 +600,10 @@ impl CatalogClient {
                         cached.parsed.effective_digest == entry.effective_declarations_digest
                     })
                     .map_or_else(
-                        || ModulePhoneDeclaration::for_entry(entry, PhoneOperations::new()),
+                        || ModulePhoneDeclaration {
+                            unread: entry.effective_declarations_digest.is_some(),
+                            ..ModulePhoneDeclaration::for_entry(entry, PhoneOperations::new())
+                        },
                         |cached| cached.parsed.clone(),
                     );
                 (entry.module_id.clone(), parsed)

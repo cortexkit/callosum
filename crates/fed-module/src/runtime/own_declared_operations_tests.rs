@@ -91,6 +91,7 @@ impl SwitchPeer {
             "remote".into(),
             ModulePhoneDeclaration {
                 management_descriptions: Default::default(),
+                unread: false,
                 module_name: "Notes".into(),
                 incarnation: Some("daemon".into()),
                 spawn: Some(7),

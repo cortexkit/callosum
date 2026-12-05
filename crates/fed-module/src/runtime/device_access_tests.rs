@@ -90,6 +90,7 @@ impl Fixture {
                 spawn: Some(7),
                 effective_digest: Some("b".repeat(64)),
                 management_descriptions: BTreeMap::new(),
+                unread: false,
                 operations: ["publish", "future", "unavailable"]
                     .into_iter()
                     .map(|name| {

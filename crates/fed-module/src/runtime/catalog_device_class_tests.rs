@@ -196,6 +196,127 @@ async fn phone_declaration_race_publishes_plain_catalog_and_updates_other_module
 }
 
 #[tokio::test]
+async fn unread_declaration_is_retryable_but_loaded_empty_declaration_is_not() {
+    use crate::subc::tests::{phone_catalog_entry, phone_catalog_script_modules};
+    use serde_json::json;
+    use subc_protocol::manifest::{Concurrency, ProviderRole};
+
+    let mut entry = phone_catalog_entry("digest");
+    entry.operation_delivery = serde_json::from_value(json!({"usage.get": "watch"})).unwrap();
+    for role in &mut entry.roles {
+        if let ProviderRole::ManagementSurface { concurrency, .. } = role {
+            *concurrency = Concurrency::ModuleManaged;
+        }
+    }
+    let mut raced = entry.clone();
+    raced.spawn = Some(8);
+    let mut empty = entry.clone();
+    empty.effective_declarations = Some(Default::default());
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![entry.clone()], Duration::ZERO),
+        (Some("quota"), 2, vec![raced], Duration::ZERO),
+        (None, 1, vec![entry], Duration::ZERO),
+        (Some("quota"), 1, vec![empty], Duration::ZERO),
+    ])
+    .await;
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Phone);
+    let roster = harness.commit_access_fixture_roster(roster);
+    assert!(harness.admission.publish_roster_entry(roster));
+    let (mut session, events, dispatch, _) = harness.peer_session_with_catalog_and_exposure(
+        None,
+        None,
+        &[],
+        CatalogClient::new(&harness.root.join("missing-connection.json")),
+    );
+    session.release_build = harness
+        .admission
+        .session_release_build(session.admission_generation);
+    session.release_build.store(true, Ordering::Release);
+    let shared = Arc::clone(&session.shared);
+    shared
+        .sharing
+        .register(&harness.store, harness.peer_public, &harness.admission)
+        .unwrap();
+    publish_catalog_if_changed(&shared, catalog.list().await.unwrap())
+        .await
+        .unwrap();
+    let task = harness.spawn_production_session(session, events);
+
+    let mut codes = Vec::new();
+    for seq in 1..=2 {
+        if seq == 2 {
+            publish_catalog_if_changed(&shared, catalog.list().await.unwrap())
+                .await
+                .unwrap();
+        }
+        harness
+            .send_call_to_module(seq, "quota", br#"{"name":"read","arguments":{}}"#.to_vec())
+            .await;
+        loop {
+            let frame = harness.next_peer_catalog_frame().await;
+            if matches!(frame.header, FedHeader::Catalog { .. }) {
+                continue;
+            }
+            assert!(
+                matches!(
+                    frame.header,
+                    FedHeader::CallFrame {
+                        kind: CallFrameKind::Error,
+                        ..
+                    }
+                ),
+                "{:?}",
+                frame.header
+            );
+            let error: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+            codes.push(error["code"].as_str().unwrap().to_owned());
+            break;
+        }
+        let header = serde_json::to_vec(
+            &json!({"type":"subscribe", "id":seq, "module":"quota", "op":"usage.get"}),
+        )
+        .unwrap();
+        let frame = encode_frame(&header, b"{}").unwrap();
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frame)
+            .await
+            .unwrap();
+        loop {
+            let frame = harness.next_peer_catalog_frame().await;
+            if matches!(frame.header, FedHeader::Catalog { .. }) {
+                continue;
+            }
+            let FedHeader::SubscriptionRefused { code, .. } = frame.header else {
+                panic!("expected a subscription refusal, got {:?}", frame.header);
+            };
+            codes.push(code);
+            break;
+        }
+    }
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    harness.handle.fence();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    harness.cleanup();
+    assert_eq!(
+        codes,
+        [
+            "fed_not_ready",
+            "fed_target_unavailable",
+            "fed_unknown_module",
+            "fed_unknown_module"
+        ]
+    );
+}
+
+#[tokio::test]
 async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     use crate::subc::{
         ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
@@ -251,6 +372,7 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
         "quota".into(),
         ModulePhoneDeclaration {
             management_descriptions: Default::default(),
+            unread: false,
             operations: std::collections::BTreeMap::from([
                 (
                     (PhoneOperationSurface::Tool, "read".into()),

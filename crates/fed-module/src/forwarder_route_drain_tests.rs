@@ -634,6 +634,7 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
         "quota".into(),
         ModulePhoneDeclaration {
             management_descriptions: Default::default(),
+            unread: false,
             operations: std::collections::BTreeMap::from([(
                 (PhoneOperationSurface::Management, "usage.set".into()),
                 PhoneOperation {
