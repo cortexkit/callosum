@@ -1429,6 +1429,38 @@ pub fn prove_relay_context(
     prove_context(identity, signer, context, &context.server_eph_x25519_pubkey)
 }
 
+/// The Connected Devices proofs for a computer pair line (device approval r4 §5): Ed25519 over
+/// the raw line bytes, and the rdv X25519 proof with SHA-256 of the line as its message.
+///
+/// The caller builds both lines from structured fields with `device_approval::PairProof`, so
+/// Connected Devices never signs bytes another program supplied.
+pub fn prove_pair_lines(
+    identity: &dyn IdentityProvider,
+    signer: &dyn CloudSigner,
+    ed25519_line: &[u8],
+    x25519_line: &[u8],
+    server_eph_x25519_pubkey_hex: &str,
+) -> Result<PairDeviceProofs, MessageError> {
+    let signature = signer.sign(ed25519_line).map_err(MessageError::Provider)?;
+    let proof = pop_mac(
+        identity,
+        server_eph_x25519_pubkey_hex,
+        &Sha256::digest(x25519_line),
+    )?;
+    Ok(PairDeviceProofs {
+        device_ed25519_sig_hex: hex::encode(signature),
+        device_x25519_proof_hex: hex::encode(proof),
+    })
+}
+
+/// Connected Devices' two proofs for `POST /v1/device/pair`, named as that body names them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairDeviceProofs {
+    pub device_ed25519_sig_hex: String,
+    pub device_x25519_proof_hex: String,
+}
+
 fn prove_context<T: Serialize>(
     identity: &dyn IdentityProvider,
     signer: &dyn CloudSigner,
@@ -1439,6 +1471,22 @@ fn prove_context<T: Serialize>(
     let context_hash = Sha256::digest(canonical_context.as_bytes());
     let context_hash_hex = hex::encode(context_hash);
     let signature = signer.sign(&context_hash).map_err(MessageError::Provider)?;
+    let proof = pop_mac(identity, server_eph_x25519_pubkey_hex, &context_hash)?;
+    Ok(PopProof {
+        canonical_context,
+        context_hash_hex,
+        ed25519_sig_hex: hex::encode(signature),
+        x25519_proof_hex: hex::encode(proof),
+    })
+}
+
+/// The rdv X25519 possession proof: HMAC-SHA256 keyed by SHA-256(domain ‖ X25519 shared
+/// secret with the server's ephemeral key), over `message_hash`.
+fn pop_mac(
+    identity: &dyn IdentityProvider,
+    server_eph_x25519_pubkey_hex: &str,
+    message_hash: &[u8],
+) -> Result<[u8; 32], MessageError> {
     let peer = decode_hex::<KEY_LEN>(server_eph_x25519_pubkey_hex, "server_eph_x25519_pubkey")?;
     // Refuse small-order input before invoking a provider, even one that would
     // return a nonzero secret for it.
@@ -1453,14 +1501,8 @@ fn prove_context<T: Serialize>(
     let mac = HmacSha256::new_from_slice(&pop_key);
     pop_key[..].zeroize();
     let mut mac = mac.map_err(|e| MessageError::Crypto(format!("invalid pop HMAC key: {e}")))?;
-    mac.update(&context_hash);
-    let proof = mac.finalize().into_bytes();
-    Ok(PopProof {
-        canonical_context,
-        context_hash_hex,
-        ed25519_sig_hex: hex::encode(signature),
-        x25519_proof_hex: hex::encode(proof),
-    })
+    mac.update(message_hash);
+    Ok(mac.finalize().into_bytes().into())
 }
 
 #[cfg(test)]

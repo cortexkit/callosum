@@ -1035,6 +1035,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",
         "source_path": "test-vectors/device-approval-server/enroll-flow.json",
     },
+    "test-vectors/device-approval-pair/SHA256SUMS": {
+        "sha256": "c094f1c854434e1cc9c9d7c3e3773b23691fa3c1c60ad59b5d048719a0f1aec2",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/SHA256SUMS",
+    },
+    "test-vectors/device-approval-pair/README.md": {
+        "sha256": "8b1d9b74e571a89da8ef79df34bae52e0771d0b9903d4eb438f53b0d207d654c",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/README.md",
+    },
+    "test-vectors/device-approval-pair/pair-actions.json": {
+        "sha256": "16e6504b4c9fcd4bcd78fd04c486bcda993aebf06ab200106abce3881307fce8",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-actions.json",
+    },
+    "test-vectors/device-approval-pair/pair-fingerprint.json": {
+        "sha256": "e711fcb9051b8c7846c31da8bf1d76e34e0d84d5626a067fe38a2f6c89eee4a3",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-fingerprint.json",
+    },
+    "test-vectors/device-approval-pair/pair-possession.json": {
+        "sha256": "2f9e3169f5a2f7331a07e3375a07a439eac3d4bf84a79ada0568a2b7f5d3f11b",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-possession.json",
+    },
+    "test-vectors/device-approval-pair/pair-proofs.json": {
+        "sha256": "2f07d01c33dbbede87ff55031f0196f701fa3800c78f3550dbc9b1fb7b6aabf9",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-proofs.json",
+    },
     "test-vectors/device-approval-ops-v1/cases.json": {
         "sha256": "bf67bbe3d584966fc06728c5c684ef31a18201503031b7ce93b2861666c26a5f",
         "source_repo": "callosum (production-generated device-approval management operations v1.3)",
