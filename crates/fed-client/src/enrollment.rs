@@ -584,7 +584,7 @@ impl EnrollmentClient {
 
     /// Take custody of an enrollment that another program registered for this
     /// computer's keys, and save it as this computer's own pending enrollment;
-    /// [`poll`](Self::poll) then collects it as usual. Device approval r4 uses this when
+    /// [`poll`](Self::poll) then collects it as usual. Device approval uses this when
     /// a sign-in program registers a whole computer (a `pair`) and hands over the half
     /// these keys own.
     ///

@@ -2413,7 +2413,7 @@ fn removal_preflight_store_lookup_runs_off_the_async_worker_and_refuses_before_r
     assert_eq!(server.finish(), 0);
 }
 
-/// The joining computer's half of a computer pair (device approval r4), driven as `ck
+/// The joining computer's half of a computer pair, driven as `ck
 /// account` drives it: material, proofs, adopt, then status until the credential is in.
 mod join_flow {
     use super::*;

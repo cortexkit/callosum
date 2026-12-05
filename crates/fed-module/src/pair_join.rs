@@ -1,5 +1,5 @@
 //! The joining computer's half of adding a whole computer to an account in one step
-//! (device approval r4, a "computer pair").
+//! (a "computer pair" in device approval).
 //!
 //! `ck account` drives the cloud requests and signs with the account machine key, which the
 //! vault holds. Connected Devices' own keys never leave this process, so `ck account` calls

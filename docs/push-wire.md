@@ -1141,8 +1141,8 @@ operation returns `fed_target_unavailable`.
 ## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`
 
 These give `ck account` this computer's half when it adds the whole computer to an
-account with one sign-in and one approval (CortexKit Account device approval r4,
-a "computer pair"). `ck account` holds the account machine key and drives the cloud
+account with one sign-in and one approval (a "computer pair" in CortexKit Account
+device approval). `ck account` holds the account machine key and drives the cloud
 requests; this computer's keys stay in callosum. The terminal form is `ck callosum
 join material|proofs|adopt|status`, with JSON in on standard input (proofs, adopt)
 and one JSON object out. Its exit status is 0 on success, 3 when refused with

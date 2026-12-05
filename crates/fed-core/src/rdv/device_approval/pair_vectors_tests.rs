@@ -1,4 +1,4 @@
-//! Checks the computer pair builders against CLOUD's published vectors
+//! Checks the computer pair builders against the account service's published vectors
 //! (`device-approval-pair-vectors-v1`, vendored in `test-vectors/device-approval-pair/`).
 use super::*;
 use crate::rdv::message::prove_pair_lines;
@@ -132,7 +132,7 @@ fn pair_proofs_match_cloud_vectors() {
     }
 
     // Connected Devices' two proofs, from its fixed keys. Ed25519 signatures are
-    // deterministic, so both proofs must equal CLOUD's bytes exactly.
+    // deterministic, so both proofs must equal the published bytes exactly.
     let mut secret = vec![1];
     secret.extend_from_slice(&seed(keys, "device_x25519_private_hex"));
     secret.extend_from_slice(&seed(keys, "device_ed25519_seed_hex"));

@@ -41,7 +41,7 @@ fn rows() -> Vec<Pending> {
 }
 
 /// A computer pair card: the same Connected Devices keys as the plain join, an account
-/// machine key, and the pair F line over all three.
+/// machine key, and the pair approval fingerprint over all three.
 fn pair_row() -> Pending {
     let Pending::Join(mut v) = rows().remove(0) else {
         unreachable!("the first fixture row is a join")
@@ -505,7 +505,7 @@ async fn vectors() -> Value {
     ] {
         cases.push(vector_case(id, caller, value, refusal, Vec::new()).await);
     }
-    // Computer pair cards (device approval r4): the cloud lists one beside the plain
+    // Computer pair cards: the cloud lists one beside the plain
     // join and the removal. Every earlier case lists none, so its bytes are unchanged.
     let pair = pair_row();
     for (id, value, extra) in [

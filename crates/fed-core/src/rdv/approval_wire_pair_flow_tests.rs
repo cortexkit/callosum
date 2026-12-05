@@ -1,4 +1,4 @@
-//! Replays CLOUD's recorded computer pair routes (`device-approval-pair-vectors-v2`,
+//! Replays the account service's recorded computer pair routes (`device-approval-pair-vectors-v2`,
 //! `test-vectors/device-approval-pair/pair-flow.json`) through this side's decoders and
 //! builders: the joining computer's proofs, the views and challenges it reads, and an
 //! approving computer's card and signature.

@@ -925,7 +925,7 @@ mod tests {
     const MACHINE_KEY_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAY";
 
     /// The frozen pending view as a computer pair: the same Connected Devices keys plus an
-    /// account machine key, under the pair F line that covers all three.
+    /// account machine key, under the pair approval fingerprint that covers all three.
     fn pair_view() -> EnrollmentView {
         let mut view: EnrollmentView =
             serde_json::from_value(vectors()["pending"]["enrollment"].clone()).unwrap();

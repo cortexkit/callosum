@@ -49,7 +49,7 @@ update the `cases.json` pin in `test-vectors/scan-vendored-ids.py` too.
 
 ## Changes
 
-- `device-approval-ops-v1.3`: computer pair cards (device approval r4). A join
+- `device-approval-ops-v1.3`: computer pair cards. A join
   that adds a whole computer (its account sign-in key and its Connected Devices
   keys under one code) carries `"computer_pair": true`; no other card has the
   member, so every earlier case's bytes are unchanged. Adds
