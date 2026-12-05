@@ -7460,6 +7460,54 @@ fn candidate_set_flap_does_not_publish() {
 }
 
 #[test]
+fn candidate_publication_compares_only_the_ordered_wire_prefix() {
+    let candidates = CandidateSet {
+        listen_port: 7841,
+        lan_candidates: Vec::new(),
+        public_candidates: (1..=MAX_PUBLIC_CANDIDATES + 1)
+            .map(|host| PublicCandidate {
+                addr: format!("8.8.8.{host}:7841"),
+            })
+            .collect(),
+        inventory_lan_addrs: Vec::new(),
+    };
+    let mut state = CandidatePublicationState::default();
+    let key = DeviceKeypair::generate().unwrap().public();
+    let mut mdns = RecordingMdnsPublisher::default();
+    let mut poll = |candidates: &CandidateSet| {
+        publish_changed_local_candidates(
+            &mut state,
+            CandidatePublicationMode::Settle,
+            false,
+            key,
+            &mut mdns,
+            || Ok(candidates.clone()),
+        )
+        .unwrap()
+    };
+    assert!(poll(&candidates).is_some());
+
+    let mut promoted = candidates.clone();
+    promoted.public_candidates.swap(0, MAX_PUBLIC_CANDIDATES);
+    assert!(poll(&promoted).is_none());
+    assert!(
+        poll(&promoted).is_some(),
+        "moving an address into the cap changes the wire payload"
+    );
+
+    promoted.public_candidates[MAX_PUBLIC_CANDIDATES].addr = "8.8.4.4:7841".into();
+    assert!(poll(&promoted).is_none());
+    assert!(
+        poll(&promoted).is_none(),
+        "a discarded endpoint cannot change the wire payload"
+    );
+
+    let verified = PublicCandidate { addr: "9.9.9.9:7841".into() };
+    prioritize_mapped_public_candidate(&mut promoted, Some(verified.clone()));
+    assert_eq!(promoted.public_candidates.first(), Some(&verified));
+}
+
+#[test]
 fn candidate_set_publishes_after_two_identical_enumerations() {
     let keypair = DeviceKeypair::generate().unwrap();
     let first = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));

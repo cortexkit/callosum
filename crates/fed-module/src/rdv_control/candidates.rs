@@ -64,10 +64,8 @@ impl Ipv4Subnet {
     }
 }
 
-/// The candidate advertisement this node would publish: the listen port plus the
-/// LAN and public candidate vectors. Compared as a SET (order-independent) so that
-/// a reordering of the OS interface table does not look like a change, while two
-/// addresses swapping simultaneously -- the DHCP-reassignment shape -- still does.
+/// Candidate vectors include the full local inventory, but equality is the
+/// ordered, capped advertisement the rendezvous service will receive.
 #[derive(Debug, Clone)]
 pub struct CandidateSet {
     listen_port: u16,
@@ -102,11 +100,19 @@ impl CandidateSet {
 
 impl PartialEq for CandidateSet {
     fn eq(&self, other: &Self) -> bool {
+        use fed_core::rdv::message::{MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
+
         self.listen_port == other.listen_port
-            && sorted_candidate_addrs(&self.lan_candidates)
-                == sorted_candidate_addrs(&other.lan_candidates)
-            && sorted_public_candidate_addrs(&self.public_candidates)
-                == sorted_public_candidate_addrs(&other.public_candidates)
+            && self
+                .lan_candidates
+                .iter()
+                .take(MAX_LAN_CANDIDATES)
+                .eq(other.lan_candidates.iter().take(MAX_LAN_CANDIDATES))
+            && self
+                .public_candidates
+                .iter()
+                .take(MAX_PUBLIC_CANDIDATES)
+                .eq(other.public_candidates.iter().take(MAX_PUBLIC_CANDIDATES))
     }
 }
 
@@ -164,6 +170,7 @@ impl MdnsAdvertisement {
         if addresses.is_empty() {
             return None;
         }
+        addresses.sort_unstable();
 
         // Use the same transport-key fingerprint derivation everywhere so one
         // identity cannot silently acquire incompatible truncation schemes.
@@ -356,7 +363,16 @@ where
         }
     };
     let had_previous_candidates = state.last_published.is_some();
-    if state.last_published.as_ref() == Some(&current) {
+    let same_local_publication = |previous: &CandidateSet| {
+        previous == &current
+            && sorted_candidate_addrs(&previous.lan_candidates)
+                == sorted_candidate_addrs(&current.lan_candidates)
+    };
+    if state
+        .last_published
+        .as_ref()
+        .is_some_and(same_local_publication)
+    {
         if mdns_advertise {
             reconcile_mdns_advertisement(
                 &mut state.mdns_installed,
@@ -373,7 +389,7 @@ where
     }
     if had_previous_candidates
         && mode == CandidatePublicationMode::Settle
-        && state.pending.as_ref() != Some(&current)
+        && !state.pending.as_ref().is_some_and(same_local_publication)
     {
         if let (true, Some(published)) = (mdns_advertise, &state.last_published) {
             reconcile_mdns_advertisement(
@@ -398,8 +414,9 @@ where
             had_previous_candidates,
         );
     }
+    let wire_changed = state.last_published.as_ref() != Some(&current);
     state.last_published = Some(current.clone());
-    Ok(Some(current))
+    Ok(wire_changed.then_some(current))
 }
 
 fn reconcile_mdns_advertisement(
@@ -731,7 +748,7 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     let first_publication = candidate_publication.last_published.is_none();
     let with_mapped = |candidate: Option<PublicCandidate>| {
         let mut candidates = base.clone();
-        candidates.public_candidates.extend(candidate);
+        prioritize_mapped_public_candidate(&mut candidates, candidate);
         candidates
     };
     let mapped_before = mapping.candidate();
@@ -799,7 +816,7 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
         pending = candidate_publication.pending.take();
         let swap_mapping = |candidates: &mut CandidateSet| {
             remove_mapped_candidates(candidates, [mapped_before.as_ref(), None]);
-            candidates.public_candidates.extend(mapped_after.clone());
+            prioritize_mapped_public_candidate(candidates, mapped_after.clone());
         };
         if let Some(candidate) = &mut pending {
             swap_mapping(candidate);
@@ -826,6 +843,20 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     );
     if pending.is_some() {
         candidate_publication.pending = pending;
+    }
+}
+
+fn prioritize_mapped_public_candidate(
+    candidates: &mut CandidateSet,
+    mapped: Option<PublicCandidate>,
+) {
+    if let Some(mapped) = mapped {
+        // The probe established that this endpoint actually reaches our
+        // listener. Keep it ahead of unverified native addresses at the cap.
+        candidates
+            .public_candidates
+            .retain(|candidate| candidate.addr != mapped.addr);
+        candidates.public_candidates.insert(0, mapped);
     }
 }
 
@@ -973,15 +1004,6 @@ fn update_candidate_publication_health(
 }
 
 fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
-    let mut addrs: Vec<&str> = candidates
-        .iter()
-        .map(|candidate| candidate.addr.as_str())
-        .collect();
-    addrs.sort_unstable();
-    addrs
-}
-
-fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
     let mut addrs: Vec<&str> = candidates
         .iter()
         .map(|candidate| candidate.addr.as_str())
