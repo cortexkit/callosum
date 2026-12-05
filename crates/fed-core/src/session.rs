@@ -142,8 +142,8 @@ const ASSEMBLY_MIN_BYTES_PER_SECOND: u64 = 32 * 1024;
 /// 2.2 Mbit/s as a protocol violation even while it kept arriving. Partial
 /// progress already renews the staleness clock, and our body cap bounds the
 /// buffer a frame can make us hold.
-fn assembly_budget(declared_frame_len: usize) -> Duration {
-    let millis = (declared_frame_len as u64).saturating_mul(1000) / ASSEMBLY_MIN_BYTES_PER_SECOND;
+fn assembly_budget(declared_frame_len: u64) -> Duration {
+    let millis = declared_frame_len.saturating_mul(1000) / ASSEMBLY_MIN_BYTES_PER_SECOND;
     ASSEMBLY_TIMEOUT.max(Duration::from_millis(millis))
 }
 

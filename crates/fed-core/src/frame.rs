@@ -2100,12 +2100,16 @@ impl FrameAssembler {
     /// header length is known, plus the body once the body length is known.
     /// Zero before a header length is complete. Drives the §9 assembly budget,
     /// which grows with a frame's declared size.
-    pub fn declared_frame_len(&self) -> usize {
+    ///
+    /// Counted in 64 bits: on a 32-bit target, a body declared near the
+    /// four-byte maximum plus the framing would overflow `usize`.
+    pub fn declared_frame_len(&self) -> u64 {
+        let framing = 8 + self.header_len as u64;
         match &self.state {
             AssemblerState::HeaderLen => 0,
-            AssemblerState::Header { .. } | AssemblerState::BodyLen { .. } => 8 + self.header_len,
+            AssemblerState::Header { .. } | AssemblerState::BodyLen { .. } => framing,
             AssemblerState::BodyPending { body_len, .. }
-            | AssemblerState::Body { body_len, .. } => 8 + self.header_len + body_len,
+            | AssemblerState::Body { body_len, .. } => framing + *body_len as u64,
         }
     }
 
@@ -3349,14 +3353,29 @@ mod tests {
         feed_all(&mut assembler, &wire[..2]);
         assert_eq!(assembler.declared_frame_len(), 0);
         feed_all(&mut assembler, &wire[2..6]);
-        assert_eq!(assembler.declared_frame_len(), 8 + header.len());
+        assert_eq!(assembler.declared_frame_len(), 8 + header.len() as u64);
         feed_all(&mut assembler, &wire[6..4 + header.len() + 4 + 1]);
-        assert_eq!(assembler.declared_frame_len(), wire.len());
+        assert_eq!(assembler.declared_frame_len(), wire.len() as u64);
         assert_eq!(
             feed_all(&mut assembler, &wire[4 + header.len() + 4 + 1..]).len(),
             1
         );
         assert_eq!(assembler.declared_frame_len(), 0);
+    }
+
+    /// The declared length is counted in 64 bits, so a frame declaring the
+    /// largest body the wire allows cannot overflow it on a 32-bit target.
+    #[test]
+    fn declared_frame_len_counts_the_largest_body_in_64_bits() {
+        let mut assembler = FrameAssembler::new(u32::MAX as usize);
+        let header =
+            crate::session::call_frame_header(TEST_INCARNATION, 1, "response", false, true, false);
+        let mut prefix = (header.len() as u32).to_le_bytes().to_vec();
+        prefix.extend_from_slice(&header);
+        prefix.extend_from_slice(&u32::MAX.to_le_bytes());
+        feed_all(&mut assembler, &prefix);
+        let declared: u64 = assembler.declared_frame_len();
+        assert_eq!(declared, 8 + header.len() as u64 + u64::from(u32::MAX));
     }
 
     const TEST_INCARNATION: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";
