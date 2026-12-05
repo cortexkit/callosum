@@ -1645,11 +1645,11 @@ impl PeerSession {
                     }
                     // Otherwise a trust change fenced this session, or a close
                     // already under way has queued its own bye. Leave these
-                    // confirmations unapplied and close as a call does here.
-                    // Queuing the bye and staying in the loop until the driver
-                    // reports Closed lets that bye be written; ending the loop
-                    // at once would make the session task abort the driver
-                    // first. A bye already queued goes first.
+                    // confirmations unapplied, queue a bye, and keep the loop
+                    // running until the driver reports Closed, so that bye is
+                    // written; ending the loop at once would make the session
+                    // task abort the driver first. A bye already queued goes
+                    // first.
                     self.close_with_bye("fed_admission_fenced").await;
                     *state = PeerSessionState::Closing;
                     return None;
