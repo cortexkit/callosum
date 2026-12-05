@@ -1733,6 +1733,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let event_byte_budget = event_byte_budget(self.ours.max_body_bytes);
         let mut delivered_bodies: VecDeque<usize> = VecDeque::new();
         let mut queued_body_bytes = 0usize;
+        // Set once the consumer has closed the event queue. Nothing more can
+        // be delivered, so the pump stops counting the queue and waiting on it:
+        // a closed queue fails every wait at once, and a wait that is always
+        // ready would starve the write of the bye.
+        let mut events_closed = false;
         let mut credit = None;
         let mut acquisition: Option<CreditWait> = None;
         let mut credit_needed = None;
@@ -2162,7 +2167,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     rekey_at = far_future();
                     staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                 },
-                permit = events.reserve(), if deliverable => {
+                permit = events.reserve(), if deliverable && !events_closed => {
                     match permit {
                         Ok(permit) => {
                             let event = pending_event.take().unwrap();
@@ -2174,16 +2179,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         Err(_) => {
                             // Undeliverable events must not keep the biased permit arm
                             // ready ahead of the write that flushes the bye.
+                            events_closed = true;
+                            delivered_bodies.clear();
+                            queued_body_bytes = 0;
                             pending_event = None;
                             staged_events.clear();
                             close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                         },
                     }
                 },
-                taken = events.reserve_many(one_more_slot), if awaiting_consumer => {
+                taken = events.reserve_many(one_more_slot), if awaiting_consumer && !events_closed => {
                     // The consumer took an event: the next pass recounts the
                     // queue's bytes. Dropping the reservation frees its slots.
                     if taken.is_err() {
+                        events_closed = true;
+                        delivered_bodies.clear();
+                        queued_body_bytes = 0;
                         pending_event = None;
                         staged_events.clear();
                         close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
@@ -8651,6 +8662,66 @@ mod tests {
             2,
             "the third body must be delivered once the consumer has taken the first"
         );
+    }
+
+    /// A consumer that closes its event queue without draining it leaves the
+    /// queue's bytes counted forever. The pump must stop waiting for room the
+    /// moment it learns the queue is closed; otherwise the failed wait, ready
+    /// on every poll, starves the write of the shutdown bye.
+    #[tokio::test]
+    async fn a_closed_but_undrained_event_queue_does_not_starve_the_bye() {
+        const BODY: usize = 1024 * 1024;
+        let mut ours = params("bob", INC_B);
+        // A 4 MiB event byte budget: four 1 MiB bodies fill it.
+        ours.max_body_bytes = BODY as u64;
+        ours.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_capacity(
+                CarrierKind::Tcp,
+                params("alice", INC_A),
+                ours.clone(),
+                8 << 20,
+            )
+            .await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let mut inbound = Vec::new();
+        for seq in 1..=5u64 {
+            let header = call_frame_header(
+                INC_A,
+                seq,
+                CallFrameKind::Response.as_str(),
+                false,
+                true,
+                false,
+            );
+            let frame = encode_frame(&header, &vec![b'x'; BODY]).unwrap();
+            for chunk in frame.chunks(MAX_PLAINTEXT) {
+                let mut record = Vec::new();
+                noise.encrypt_outer_record_into(chunk, &mut record).unwrap();
+                inbound.extend_from_slice(&record);
+            }
+        }
+        wire.write_all(&inbound).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the byte budget's worth of frames never arrived");
+        events.close();
+        let (frames, _end) = frames_until_end(&mut wire, &mut noise).await;
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [FedFrame { header: FedHeader::Bye { code, .. }, .. }] if code == "fed_shutdown"
+            ),
+            "the peer must receive the shutdown bye; it read {} frames",
+            frames.len()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
     }
 
     /// The event queue is bounded by the bytes it holds, not only by its
