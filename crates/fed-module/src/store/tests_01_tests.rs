@@ -702,12 +702,17 @@
         assert_eq!(rows[0].row_id, live);
         assert_eq!(rows[1].local_grant_received_at_ms, 4);
         drop(store);
+        // After a reopen, the attempt without an outcome belongs to the
+        // previous process, which can no longer finish it. Once it is older
+        // than the cutoff, the next batch reclaims it before any terminal row.
         let reopened = FedStore::open(&descriptor(&dir)).unwrap();
         assert_eq!(
             reopened.rdv_relay_attempt_prune_batch(5, 3, 2, 1).unwrap(),
             1
         );
-        assert_eq!(reopened.rdv_relay_attempts().unwrap()[0].row_id, live);
+        let rows = reopened.rdv_relay_attempts().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.row_id != live));
     }
     #[cfg(test)]
     #[test]

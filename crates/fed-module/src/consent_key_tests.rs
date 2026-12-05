@@ -464,7 +464,7 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     );
     for guarded in [
         "!consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !peer.configured_module(",
-        "!consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !surface.exposed(",
+        "!consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !profile_exposed()",
         "if call.authority_snapshot.device_access_pending\n            && call.authority_snapshot.effective_verified\n            && !consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer",
         "if !consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !call\n                .authority_snapshot\n                .device_selects(",
     ] {
@@ -476,7 +476,16 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
             .count(),
         1
     );
-    assert_eq!(production.matches("!declared").count(), 2);
+    // The profile-exposure check runs in one place, through `profile_exposed`.
+    assert_eq!(
+        production
+            .matches("let profile_exposed = || {\n            surface.exposed(")
+            .count(),
+        1
+    );
+    assert_eq!(production.matches("surface.exposed(").count(), 1);
+    // The third use guards the retryable answer for an unread declaration.
+    assert_eq!(production.matches("!declared").count(), 3);
     assert_eq!(production.matches("peer.configured_module(").count(), 1);
     assert_eq!(production.matches("surface.exposed(").count(), 1);
     // The device-access readiness and selection gates also exempt each

@@ -124,8 +124,10 @@ impl EnrollmentStore for Memory {
     }
     fn delete_pending(&self) -> Result<(), StoreError> {
         let mut state = self.0.lock().unwrap();
+        // The pending record goes only after the credential is installed. The
+        // transition journal may still exist here: it is removed last, so a
+        // restart can still clear this exact pending record.
         assert!(state.active.is_some());
-        assert!(state.transition.is_none());
         state.pending = None;
         state.events.push("delete pending");
         Ok(())
