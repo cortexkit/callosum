@@ -493,7 +493,8 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     assert_eq!(production.matches("is_phone_consent_key_call(").count(), 2);
     // Includes the unread-declaration guard, which exempts the fixed list too,
     // and the guard that refuses a declared-pure call whose mutability no
-    // local catalog can confirm: the fixed lists answer mutability themselves.
+    // local catalog can confirm: the consent-key, own-declared-operation and
+    // batch-offer lists answer mutability themselves.
     assert_eq!(production.matches("consent_key_call").count(), 11);
     assert_eq!(
         production

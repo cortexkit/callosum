@@ -74,7 +74,8 @@ pub(crate) const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 /// fence lets anything run, so it always proves non-execution.
 pub(crate) const FED_NOT_READY: &str = "fed_not_ready";
 const MODULE_NOT_READY_MESSAGE: &str = "this module is not available yet";
-/// The never-sent refusal for a target module that is not running.
+/// The refusal for a target module that is not running. It proves the call
+/// never reached the module, so the caller may retry it.
 const FED_TARGET_UNAVAILABLE: &str = "fed_target_unavailable";
 const TARGET_UNAVAILABLE_MESSAGE: &str = "target module is unavailable";
 

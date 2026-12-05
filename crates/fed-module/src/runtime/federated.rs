@@ -853,7 +853,8 @@ impl FederatedScopes {
 
     /// The scope bookkeeping, refused once a panic poisoned it: it decides
     /// which scope a peer's call runs under, so a half-updated copy must not
-    /// be trusted (tier 2 in `lock_poison`).
+    /// be trusted. After a panic the lock fails closed instead of recovering
+    /// the data.
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, ScopeState>, String> {
         crate::lock_poison::lock_or_refuse(&self.state)
             .map_err(|_| "federated scope state is poisoned".to_string())
@@ -2524,7 +2525,8 @@ impl FederatedScopes {
             self.forget_ended_route_classes(&state);
             for route in &mut state.routes {
                 if route.peer == peer && route.is_open() {
-                    // As for a retired peer: the route keeps its credit
+                    // As for a retired peer: the route keeps counting against
+                    // the peer's and the process's routing-channel limits
                     // until the close returns and its grace passes.
                     if route.selector.is_none() {
                         self.start_owned_route_close(route)?;
