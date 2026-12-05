@@ -312,12 +312,13 @@ pub async fn open(
     let target = crate::blocking::run_blocking(
         "pairing validation",
         move || -> Result<Option<PublicKey>, String> {
-            let candidates = rdv_cli_pairing_candidates(&lookup.store, lookup.own)
-                .map_err(|error| error.to_string())?;
-            let Some(device) = candidates.devices.iter().find(|device| {
-                device.public_key.fingerprint() == fingerprint
-                    && device.state == PairingCandidateState::Available
-            }) else {
+            // Read only the selected computer: the whole picker list costs
+            // roster and tombstone reads for every computer on the account.
+            let Some(device) =
+                crate::store::rdv_cli_pairing_candidate(&lookup.store, lookup.own, &fingerprint)
+                    .map_err(|error| error.to_string())?
+                    .filter(|device| device.state == PairingCandidateState::Available)
+            else {
                 return Ok(None);
             };
             let configured = crate::store::device_configuration_cli_read(&lookup.store)
@@ -479,7 +480,7 @@ where
     let Some(hub) = hub else {
         return error("fed_not_ready", "computer pairing is not ready yet");
     };
-    let slot = match hub.take_answer_slot(params.window_id) {
+    let mut slot = match hub.take_answer_slot(params.window_id) {
         Ok(slot) => slot,
         Err(AnswerSlotError::NotFound) => {
             return error("fed_pairing_not_found", "computer pairing window not found")
@@ -500,23 +501,33 @@ where
         };
     }
     let fingerprint = slot.window.target.fingerprint();
-    let mut summary = format!(
-        "Pair this computer with \"{}\" (key {} {})? Only if both computers show the code {}.",
-        crate::cpair_runtime::display_name(&slot.window),
-        &fingerprint[..4],
-        &fingerprint[4..8],
-        slot.code
+    // The name is shortened if the prompt would exceed the daemon's limit;
+    // the key, code and question stay whole.
+    let summary = crate::trust_confirmation::fit_prompt(
+        &[&crate::cpair_runtime::display_name(&slot.window)],
+        |names| {
+            let name = &names[0];
+            let mut summary = format!(
+                "Pair this computer with \"{name}\" (key {} {})? Only if both computers show the code {}.",
+                &fingerprint[..4],
+                &fingerprint[4..8],
+                slot.code
+            );
+            if params.allow_remote_pairing {
+                summary.push_str(&format!(
+                    " Also let \"{name}\" confirm new phones and desktops for this computer?"
+                ));
+            }
+            summary
+        },
     );
-    if params.allow_remote_pairing {
-        summary.push_str(&format!(
-            " Also let \"{}\" confirm new phones and desktops for this computer?",
-            crate::cpair_runtime::display_name(&slot.window)
-        ));
-    }
     tokio::pin!(cancelled);
+    // The prompt names this attempt, so it must not outlive it: when the
+    // attempt ends first, the prompt request is dropped unanswered.
     let approval = tokio::select! {
         biased;
         () = &mut cancelled => Err(None),
+        () = slot.ended() => return not_pending(),
         result = operator(summary) => result.map_err(Some),
     };
     let answer = match approval {

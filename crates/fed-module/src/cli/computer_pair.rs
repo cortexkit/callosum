@@ -159,6 +159,17 @@ pub(crate) async fn pair_computer(
         ));
     }
     let fingerprint = choose(&candidates, wanted)?;
+    // What pairing turns on by itself, by label; the same for every candidate.
+    let automatic_shares = candidates["automatic_shares"]
+        .as_array()
+        .map(|shares| {
+            shares
+                .iter()
+                .filter_map(|share| share["label"].as_str())
+                .map(fed_core::pairing::display_safe)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let opened = ops
         .call(
             "callosum.pairing_computer_open",
@@ -248,10 +259,23 @@ pub(crate) async fn pair_computer(
                 }
             }
             "paired" => {
+                // Each computer commits its own grant, and this watch ends at
+                // this computer's. Say only that, and how to recover if the
+                // other computer's grant failed: it can't start again while
+                // this one lists it as paired.
+                let name = event["name"].as_str().unwrap_or("the other computer");
+                let access = if automatic_shares.is_empty() {
+                    "It can't use anything here until you turn sharing on.".to_owned()
+                } else {
+                    format!(
+                        "It can use these here now: {}.",
+                        automatic_shares.join(", ")
+                    )
+                };
+                writeln!(output, "Paired with {name} on this computer. {access}").map_err(io)?;
                 writeln!(
                     output,
-                    "Paired with {}. It can't use anything here until you turn sharing on.",
-                    event["name"].as_str().unwrap_or("the other computer")
+                    "{name} hasn't confirmed that it paired too: if it reports that pairing failed, unpair {name} here first (in the desktop app: Computers, then Unpair), then start again on both computers."
                 )
                 .map_err(io)?;
                 return Ok(true);
@@ -276,7 +300,7 @@ pub(crate) async fn pair_computer(
             "failed" => {
                 writeln!(
                     output,
-                    "Pairing failed ({}). Start again on both computers.",
+                    "Pairing failed ({}). If the other computer reports that it paired, unpair this computer there first; then start again on both computers.",
                     event["reason"].as_str().unwrap_or("unknown")
                 )
                 .map_err(io)?;

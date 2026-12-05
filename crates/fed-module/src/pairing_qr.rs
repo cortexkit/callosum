@@ -23,7 +23,7 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
 };
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx, RouteHandle};
 use subc_protocol::Principal;
@@ -33,7 +33,42 @@ pub struct PairingQr {
     store: PathBuf,
     listen_addr: SocketAddr,
     confirms: Arc<Mutex<()>>,
+    /// Windows with a confirmation in progress, held from before its prompt
+    /// until its commit ends, so one window never has two prompts open.
+    confirming: Arc<StdMutex<HashSet<i64>>>,
     managed_store: Arc<crate::store::FedStore>,
+    /// Store reads the window watches have made, for tests of their cost.
+    #[cfg(test)]
+    watch_polls: std::sync::atomic::AtomicUsize,
+}
+
+/// One window's place in [`PairingQr::confirming`], released on drop.
+struct ConfirmingWindow {
+    windows: Arc<StdMutex<HashSet<i64>>>,
+    id: i64,
+}
+
+impl ConfirmingWindow {
+    /// `None` while another confirmation holds the window.
+    fn claim(windows: &Arc<StdMutex<HashSet<i64>>>, id: i64) -> Option<Self> {
+        windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id)
+            .then(|| Self {
+                windows: Arc::clone(windows),
+                id,
+            })
+    }
+}
+
+impl Drop for ConfirmingWindow {
+    fn drop(&mut self) {
+        self.windows
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+    }
 }
 
 #[derive(Deserialize)]
@@ -204,11 +239,18 @@ fn safe_label(label: &str) -> String {
 /// already-paired phone `key`. The computer's operator confirmation prompt shows it as is.
 pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
     let fingerprint = key.fingerprint();
-    format!(
-        "Record a verified release build for \"{}\" (key {} {})?",
-        safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
-        &fingerprint[..4],
-        &fingerprint[4..8]
+    confirmation::fit_prompt(
+        &[&safe_label(
+            row.name.as_deref().unwrap_or("(no name from the registry)"),
+        )],
+        |names| {
+            format!(
+                "Record a verified release build for \"{}\" (key {} {})?",
+                names[0],
+                &fingerprint[..4],
+                &fingerprint[4..8]
+            )
+        },
     )
 }
 
@@ -235,7 +277,10 @@ impl PairingQr {
             store,
             listen_addr,
             confirms: Arc::default(),
+            confirming: Arc::default(),
             managed_store,
+            #[cfg(test)]
+            watch_polls: Default::default(),
         })
     }
 
@@ -285,7 +330,11 @@ impl PairingQr {
         })
         .await
         {
-            Ok(Ok(opened)) => response(serde_json::to_value(opened).expect("QR window reply")),
+            Ok(Ok(opened)) => {
+                // Opening replaced any older window.
+                self.managed_store.management_signals.qr_changed();
+                response(serde_json::to_value(opened).expect("QR window reply"))
+            }
             Ok(Err(e)) if e.is_invalid_expose_profile() => error("fed_bad_request", &e.to_string()),
             Ok(Err(e)) => error("fed_target_unavailable", &e.to_string()),
             Err(_) => error("fed_target_unavailable", "could not open QR window"),
@@ -305,6 +354,37 @@ impl PairingQr {
                 "QR window is not pending confirmation",
             )),
             _ => Err(error("fed_target_unavailable", "could not read QR window")),
+        }
+    }
+
+    /// Wait until no release-build proof for window `id` is being verified,
+    /// at most until the window's deadline.
+    async fn proof_checked(&self, id: i64) {
+        self.managed_store
+            .management_signals
+            .qr_proof_checks()
+            .settled(id)
+            .await;
+    }
+
+    /// Resolves once window `id` is no longer pending: cancelled, replaced,
+    /// past its deadline, retired with its device's connection, or answered
+    /// by another confirmation. A failed read keeps waiting.
+    async fn window_ended(&self, id: i64) {
+        let mut changes = self.managed_store.management_signals.subscribe_qr();
+        loop {
+            changes.borrow_and_update();
+            let store = Arc::clone(&self.managed_store);
+            let deadline = match crate::blocking::run_blocking("QR window end check", move || {
+                store.qr_session_window(id, now_ms())
+            })
+            .await
+            {
+                Ok(Ok(Some(row))) if row.state == "pending" => row.deadline_ms(),
+                Ok(Ok(_)) => return,
+                _ => None,
+            };
+            crate::qr_pairing::qr_window_wake(&mut changes, deadline).await;
         }
     }
 
@@ -336,13 +416,23 @@ impl PairingQr {
         Fut: Future<Output = bool>,
     {
         let mut notices = Notices::default();
-        let mut poll = tokio::time::interval(std::time::Duration::from_millis(200));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // One store connection for the whole watch, moved into each tick's
-        // blocking poll and back.
+        // Read when this process changes a QR window, when the clock ends
+        // this one, and otherwise every QR_BACKSTOP for writes from another
+        // process.
+        let mut changes = self.managed_store.management_signals.subscribe_qr();
+        let mut deadline = None;
+        // One store connection for the whole watch, moved into each blocking
+        // read and back.
         let mut watch: Option<QrWindowWatch> = None;
+        let mut first = true;
         loop {
-            poll.tick().await;
+            if !std::mem::take(&mut first) {
+                crate::qr_pairing::qr_window_wake(&mut changes, deadline).await;
+            }
+            changes.borrow_and_update();
+            #[cfg(test)]
+            self.watch_polls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let store = self.store.clone();
             let held = watch.take();
             let snapshot = crate::blocking::run_blocking("QR window watch", move || {
@@ -364,6 +454,7 @@ impl PairingQr {
                 }
                 _ => return error("fed_target_unavailable", "could not watch QR window"),
             };
+            deadline = row.deadline_ms();
             for notice in notices.update(&row, sources) {
                 if !emit(notice.to_bytes()).await {
                     return HandlerOutcome::Streamed;
@@ -427,10 +518,19 @@ impl PairingQr {
             Ok(p) => p,
             Err(e) => return e,
         };
+        let Some(confirming) = ConfirmingWindow::claim(&self.confirming, p.window_id) else {
+            return error(
+                "fed_pairing_busy",
+                "another confirmation for this QR window is in progress",
+            );
+        };
         let ticket = match p.confirm.as_deref().map(confirmation::claim).transpose() {
             Ok(ticket) => ticket,
             Err(refusal) => return refusal,
         };
+        // A proof the device has already sent must be judged before the
+        // window is read: still being verified is not the same as absent.
+        self.proof_checked(p.window_id).await;
         let (row, approved) = match self.pending(p.window_id).await {
             Ok(snapshot) => snapshot,
             Err(_) if ticket.is_some() => return confirmation::stale(),
@@ -462,7 +562,11 @@ impl PairingQr {
             .await
             {
                 Ok(Ok(Some(true))) => {}
-                Ok(Ok(Some(false))) => return response(json!({"result":"mismatch"})),
+                Ok(Ok(Some(false))) => {
+                    // A mismatch declined the window.
+                    self.managed_store.management_signals.qr_changed();
+                    return response(json!({"result":"mismatch"}));
+                }
                 Ok(Ok(None)) => {
                     return error(
                         "fed_pairing_not_pending",
@@ -480,20 +584,33 @@ impl PairingQr {
                 None if row.class == "sim" => "with no operations shared".to_owned(),
                 None => "with the actions its modules declare".to_owned(),
             };
-            format!(
-                "Pair \"{}\" (key {} {}) as a {} {access}{}?",
-                display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
-                &fingerprint[..4],
-                &fingerprint[4..8],
-                row.class,
-                row.release_build_suffix()
+            // The device name is shortened if the prompt would exceed the
+            // daemon's limit; the key and the access stay whole.
+            confirmation::fit_prompt(
+                &[&display_safe(
+                    row.name.as_deref().unwrap_or("(no name from the registry)"),
+                )],
+                |names| {
+                    format!(
+                        "Pair \"{}\" (key {} {}) as a {} {access}{}?",
+                        names[0],
+                        &fingerprint[..4],
+                        &fingerprint[4..8],
+                        row.class,
+                        row.release_build_suffix()
+                    )
+                },
             )
         };
         tokio::pin!(cancelled);
+        // The prompt names this attempt, so it must not outlive it: when the
+        // window ends first, the prompt request is dropped unanswered.
         let approval = tokio::select! {
             biased;
             _ = &mut cancelled => return error(
                 "fed_operator_confirmation_refused", "confirmation request was cancelled"),
+            () = self.window_ended(p.window_id) => return error(
+                "fed_pairing_not_pending", "the QR pairing attempt ended before it was confirmed"),
             result = operator(summary.clone()) => result,
         };
         if let Err(refusal) = &approval {
@@ -505,6 +622,9 @@ impl PairingQr {
         {
             return refusal;
         }
+        // A proof received while the prompt was open is judged before the
+        // recheck below; if it was recorded, the approval no longer matches.
+        self.proof_checked(p.window_id).await;
         let guard = self.confirms.clone().lock_owned().await;
         // Approval may outlive this window or race another configuration edit.
         let (row, current) = match self.pending(p.window_id).await {
@@ -519,9 +639,15 @@ impl PairingQr {
         }
         let this = self.clone();
         // A blocking commit survives a dropped request future. Keep its lock
-        // until the work really ends.
+        // until the work really ends; its own closure wakes the window's
+        // readers, so a dropped request still does.
         match commit_confirmation(guard, move || {
-            let granted = confirm_managed(&this.store, &row, &p.words, &approved)?;
+            let _confirming = confirming;
+            let granted = confirm_managed(&this.store, &row, &p.words, &approved);
+            if !matches!(granted, Ok(None)) {
+                this.managed_store.management_signals.qr_changed();
+            }
+            let granted = granted?;
             if granted == Some(true) {
                 this.managed_store
                     .management_signals
@@ -704,6 +830,343 @@ mod tests {
             .qr_pending(id, &typed_words_audit_hash(WORDS))
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn pairing_prompt_lifetime_qr_cancel_drops_prompt() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (probe, mut dropped) = tokio::sync::mpsc::channel::<()>(1);
+        let task = tokio::spawn(async move {
+            service
+                .confirm_with(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"window_id":id,"words":WORDS}}),
+                    |_| async move {
+                        entered.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                        drop(probe);
+                        Ok(())
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.store.qr_cancel(id, now_ms()).unwrap(), Some(true));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), dropped.recv())
+                .await
+                .expect("cancelling the QR window must drop its prompt")
+                .is_none()
+        );
+        assert_eq!(code(task.await.unwrap()), "fed_pairing_not_pending");
+    }
+
+    #[tokio::test]
+    async fn pairing_prompt_lifetime_qr_second_confirmation_never_prompts() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let request = json!({"params":{"window_id":id,"words":WORDS}});
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, parked) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let service = service.clone();
+            let request = request.clone();
+            async move {
+                service
+                    .confirm_with(Some(&Principal::Direct), &request, |_| async move {
+                        entered.send(()).unwrap();
+                        parked.await.unwrap();
+                        Err(OperatorConfirmError::Declined)
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = service
+            .confirm_with(Some(&Principal::Direct), &request, |_| async {
+                panic!("a duplicate submission reached the prompter while the first was open")
+            })
+            .await;
+        assert_eq!(code(second), "fed_pairing_busy");
+        release.send(()).unwrap();
+        assert_eq!(
+            code(first.await.unwrap()),
+            "fed_operator_confirmation_refused"
+        );
+    }
+
+    /// A pending attest-only window for the already paired test phone.
+    fn attest_only_pending(f: &Fixture) -> i64 {
+        use crate::store::{
+            qr_cli_open_attest, rdv_cli_begin_pairing_ceremony_for_machine,
+            rdv_cli_confirm_pairing_ceremony_for_device,
+        };
+        rdv_cli_begin_pairing_ceremony_for_machine(&f.path, f.phone, now_ms() + 60_000, None)
+            .unwrap();
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, f.phone, None, "phone").unwrap();
+        let id = qr_cli_open_attest(
+            &f.path,
+            &derive_psk(f.local.public(), &f.secret),
+            &f.phone.fingerprint(),
+            &[],
+            &f.credential,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        assert!(f
+            .store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap());
+        id
+    }
+
+    /// The phone's proof is still being verified when the operator confirms:
+    /// the confirmation waits for that check, so the valid proof ends up on
+    /// the grant, and an attest-only window is not read as having no proof.
+    #[tokio::test]
+    async fn qr_proof_in_verification_is_awaited_before_the_grant() {
+        for attest_only in [false, true] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = if attest_only {
+                attest_only_pending(&f)
+            } else {
+                pending(&f)
+            };
+            let check = crate::qr_pairing::ProofChecks::begin(
+                &f.store,
+                id,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+            );
+            let mut waiting = f.store.management_signals.qr_proof_checks().waiting();
+            let mut task = tokio::spawn({
+                let service = service.clone();
+                async move {
+                    service
+                        .confirm_with(
+                            Some(&Principal::Direct),
+                            &json!({"params":{"window_id":id,"words":WORDS}}),
+                            |_| async { Ok(()) },
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::select! {
+                    _ = waiting.wait_for(|count| *count > 0) => {}
+                    outcome = &mut task => panic!(
+                        "attest_only={attest_only}: the confirmation committed without waiting for the proof being verified: {:?}",
+                        outcome.unwrap()
+                    ),
+                }
+            })
+            .await
+            .expect("the confirmation never reached the proof check");
+            assert!(f
+                .store
+                .qr_record_attestation(
+                    id,
+                    Some(&crate::qr_pairing::attestation_tests::production_key()),
+                    now_ms(),
+                )
+                .unwrap());
+            drop(check);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply(outcome), json!({"result":"granted"}));
+            assert_eq!(
+                f.store
+                    .roster_attestation(f.phone)
+                    .unwrap()
+                    .unwrap()
+                    .build_class,
+                Some(crate::store::BuildClass::Production),
+                "attest_only={attest_only}"
+            );
+        }
+    }
+
+    /// A phone that sent no proof is confirmed at once, even while another
+    /// window has a proof being verified.
+    #[tokio::test]
+    async fn qr_confirmation_without_a_received_proof_never_waits() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let _other = crate::qr_pairing::ProofChecks::begin(
+            &f.store,
+            id + 1,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            service.confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |_| async { Ok(()) },
+            ),
+        )
+        .await
+        .expect("a confirmation with no proof received must not wait for one");
+        assert_eq!(reply(outcome), json!({"result":"granted"}));
+        assert_eq!(
+            *f.store
+                .management_signals
+                .qr_proof_checks()
+                .waiting()
+                .borrow(),
+            0
+        );
+    }
+
+    /// The daemon refuses an operator prompt over 200 Unicode scalars. A very
+    /// long registry name must still give a prompt that fits and keeps the
+    /// key and the access described, and the approval must grant.
+    #[tokio::test]
+    async fn qr_prompt_fits_the_daemon_limit_with_a_long_device_name() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET device_name = ?1 WHERE id = ?2",
+                rusqlite::params!["n".repeat(256), id],
+            )
+            .unwrap();
+        let shown = std::sync::Mutex::new(None);
+        let outcome = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |summary| {
+                    let fits = summary.chars().count() <= 200;
+                    *shown.lock().unwrap() = Some(summary);
+                    std::future::ready(if fits {
+                        Ok(())
+                    } else {
+                        Err(OperatorConfirmError::OperationInvalid)
+                    })
+                },
+            )
+            .await;
+        let summary = shown.into_inner().unwrap().unwrap();
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert_eq!(reply(outcome), json!({"result":"granted"}), "{summary}");
+        let fingerprint = f.phone.fingerprint();
+        assert!(
+            summary.contains(&format!(
+                "(key {} {})",
+                &fingerprint[..4],
+                &fingerprint[4..8]
+            )),
+            "{summary}"
+        );
+        assert!(summary.contains("with \"mobile\" access"), "{summary}");
+        assert!(summary.starts_with("Pair \"nnnnnnnn"), "{summary}");
+    }
+
+    /// Start a watch on `id`; its notices arrive on the returned channel.
+    fn start_watch(
+        service: &Arc<PairingQr>,
+        id: i64,
+    ) -> (
+        tokio::task::JoinHandle<HandlerOutcome>,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) {
+        let (sender, notices) = tokio::sync::mpsc::unbounded_channel();
+        let service = Arc::clone(service);
+        let task = tokio::spawn(async move {
+            service
+                .watch_loop(id, |notice| {
+                    let sent = sender
+                        .send(serde_json::from_slice(&notice).unwrap())
+                        .is_ok();
+                    async move { sent }
+                })
+                .await
+        });
+        (task, notices)
+    }
+
+    /// An unchanged window costs a read only every two seconds, not five a
+    /// second, and an in-process grant reaches the watch at once.
+    #[tokio::test]
+    async fn qr_watch_idles_on_signals_and_reports_a_grant_at_once() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        tokio::time::pause();
+        let (task, mut notices) = start_watch(&service, id);
+        assert_eq!(notices.recv().await.unwrap()["state"], "claimed");
+        let before = service
+            .watch_polls
+            .load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let idle = service
+            .watch_polls
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        assert!(idle <= 31, "{idle} reads in an unchanged minute");
+        let started = tokio::time::Instant::now();
+        let granted = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |_| async { Ok(()) },
+            )
+            .await;
+        assert_eq!(reply(granted), json!({"result":"granted"}));
+        assert_eq!(notices.recv().await.unwrap()["state"], "granted");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "the grant waited {:?} for a poll",
+            started.elapsed()
+        );
+        assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
+    }
+
+    /// A write from another process sends no signal here; the backstop still
+    /// finds it within two seconds.
+    #[tokio::test]
+    async fn qr_watch_finds_an_external_write_within_the_backstop() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        tokio::time::pause();
+        let (task, mut notices) = start_watch(&service, id);
+        assert_eq!(notices.recv().await.unwrap()["state"], "claimed");
+        let started = tokio::time::Instant::now();
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET state = 'declined', psk = zeroblob(32) WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(notices.recv().await.unwrap()["state"], "declined");
+        assert!(
+            started.elapsed() <= std::time::Duration::from_millis(2_100),
+            "found after {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
     }
 
     #[tokio::test]

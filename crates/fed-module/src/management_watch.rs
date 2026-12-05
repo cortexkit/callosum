@@ -36,6 +36,10 @@ pub struct Signals {
     /// Peer addresses changed: rendezvous candidates or live hub offers.
     /// Presence traffic, so only the watches that show addresses follow it.
     addresses: watch::Sender<u64>,
+    /// A QR pairing window changed in this process. Writes from another
+    /// process send nothing, so readers keep a slow backstop.
+    qr: watch::Sender<u64>,
+    qr_proof_checks: crate::qr_pairing::ProofChecks,
 }
 /// Run one local management read on the blocking pool. These reads hold no
 /// state worth keeping across a failure, so a panicked or cancelled lookup
@@ -140,6 +144,19 @@ impl Signals {
 
     pub fn device_configuration_changes(&self) -> watch::Receiver<u64> {
         self.device_configuration.subscribe()
+    }
+
+    pub(crate) fn qr_proof_checks(&self) -> &crate::qr_pairing::ProofChecks {
+        &self.qr_proof_checks
+    }
+
+    pub(crate) fn qr_changed(&self) {
+        self.qr
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_qr(&self) -> watch::Receiver<u64> {
+        self.qr.subscribe()
     }
 }
 

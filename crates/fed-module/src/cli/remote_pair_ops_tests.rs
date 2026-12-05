@@ -449,7 +449,12 @@ async fn opened(daemon: &mut ScriptedDaemon, device: &str, class: &str) -> Frame
         json!({"attempt_id":ATTEMPT}),
     )
     .await;
-    request(daemon, "callosum.remote_pairing_watch", json!({})).await
+    request(
+        daemon,
+        "callosum.remote_pairing_watch",
+        json!({"attempt_id":ATTEMPT}),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -524,7 +529,12 @@ async fn add_prompts_and_sends_yes_or_no_for_only_its_attempt() {
             format!("code shown on {device_name}"),
             "Do the codes match? [yes/no]".into(),
             "Type yes or no".into(),
-            format!("Pairing {outcome}"),
+            // A grant is reported as the target computer's report.
+            if outcome == "granted" {
+                format!("Grant reported by Build box: it paired {device_name}.")
+            } else {
+                format!("Pairing {outcome}")
+            },
         ] {
             assert!(output.contains(&expected), "Missing {expected:?}: {output}");
         }
@@ -533,7 +543,7 @@ async fn add_prompts_and_sends_yes_or_no_for_only_its_attempt() {
             result.unwrap();
         } else {
             assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
-            assert!(!output.contains("Pairing granted"), "{output}");
+            assert!(!output.contains("Grant reported by"), "{output}");
         }
     }
 }
@@ -631,6 +641,7 @@ enum Settlement {
     GrantedBeforeCancelReply,
     Silent,
     SecondInterrupt,
+    ResultUnknown,
 }
 
 async fn interrupt_pairing(settlement: Settlement) -> (Result<(), CliError>, String) {
@@ -674,6 +685,12 @@ async fn interrupt_pairing(settlement: Settlement) -> (Result<(), CliError>, Str
                 json!({"attempt_id":ATTEMPT,"state":"expired","reason":"fed_pairing_expired"}),
             ),
             Settlement::SecondInterrupt => signal.send(Ok(())).await.unwrap(),
+            Settlement::ResultUnknown => send(
+                &daemon,
+                &watch,
+                FrameType::StreamData,
+                json!({"attempt_id":ATTEMPT,"state":"result_unknown"}),
+            ),
             _ => {}
         }
     };
@@ -710,7 +727,14 @@ async fn interrupt_reports_the_daemons_final_state_within_the_wait() {
 async fn interrupt_reports_success_when_grant_won_the_race() {
     let (result, output) = interrupt_pairing(Settlement::GrantedBeforeCancelReply).await;
     result.unwrap();
-    assert!(output.contains("The device was paired."), "{output}");
+    // The target's done proves only that the target committed; the device
+    // may still have lost its own result.
+    assert!(
+        output.contains("Grant reported by Build box: it paired Pocket."),
+        "{output}"
+    );
+    assert!(output.contains("use Check status on it"), "{output}");
+    assert!(!output.contains("The device was paired."), "{output}");
     assert!(!output.contains(CANCEL_UNKNOWN), "{output}");
 }
 
@@ -719,7 +743,7 @@ async fn interrupt_reports_an_unknown_result_at_timeout() {
     let (result, output) = interrupt_pairing(Settlement::Silent).await;
     assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
     assert!(output.contains(CANCEL_UNKNOWN), "{output}");
-    assert!(!output.contains("Pairing granted"), "{output}");
+    assert!(!output.contains("Grant reported by"), "{output}");
 }
 
 #[tokio::test]
@@ -727,6 +751,199 @@ async fn a_second_interrupt_exits_with_an_unknown_result() {
     let (result, output) = interrupt_pairing(Settlement::SecondInterrupt).await;
     assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
     assert!(output.contains(CANCEL_UNKNOWN), "{output}");
+}
+
+/// The daemon's own bounded wait for the target ended without a result: the
+/// command says so and tells the person how to check, not that it failed.
+#[tokio::test]
+async fn interrupt_reports_the_daemons_unknown_result_with_how_to_check() {
+    let (result, output) = interrupt_pairing(Settlement::ResultUnknown).await;
+    assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
+    assert!(output.contains("Pairing result unknown"), "{output}");
+    assert!(output.contains("Check status"), "{output}");
+    assert!(!output.contains("Pairing failed"), "{output}");
+    assert!(!output.contains(CANCEL_UNKNOWN), "{output}");
+}
+
+const BATCH: &str = "42424242424242424242424242424242";
+const BATCH_TARGET_KEY: &str = "1010101010101010101010101010101010101010101010101010101010101010";
+
+fn batch_opened() -> Value {
+    json!({
+        "batch_id": BATCH,
+        "device": {"class": "phone", "fingerprint": PHONE, "name": "Pocket"},
+        "targets": [{"name": "Build box", "short_fp": "11111111", "target_key": BATCH_TARGET_KEY}],
+    })
+}
+
+fn batch_state(state: &str, outcome: Option<&str>, target: Value) -> Value {
+    let mut target_row =
+        json!({"fingerprint": TARGET, "name": "Build box", "target_key": BATCH_TARGET_KEY});
+    target_row
+        .as_object_mut()
+        .unwrap()
+        .extend(target.as_object().unwrap().clone());
+    let mut value = json!({
+        "batch_id": BATCH,
+        "device": {"class": "phone", "fingerprint": PHONE, "name": "Pocket"},
+        "state": state,
+        "targets": [target_row],
+    });
+    if let Some(outcome) = outcome {
+        value["outcome"] = json!(outcome);
+    }
+    value
+}
+
+/// Ctrl-C after the batch started cancels that exact batch and reports how
+/// it ended. A grant a computer already reported is reported as such, and
+/// cancelling never claims to undo it.
+#[tokio::test]
+async fn add_all_interrupt_cancels_its_batch_and_keeps_reported_grants() {
+    for granted_first in [false, true] {
+        let (ops, mut daemon) = daemon("remote-cli-add-all-interrupt").await;
+        let (mut input, _typed, signal) = channels(CANCEL_WAIT);
+        let script = async {
+            respond(
+                &mut daemon,
+                "callosum.devices_read",
+                json!({}),
+                paired_inventory(),
+            )
+            .await;
+            respond(
+                &mut daemon,
+                "callosum.remote_pairing_batch_open",
+                json!({"device": PHONE}),
+                batch_opened(),
+            )
+            .await;
+            let watch = request(
+                &mut daemon,
+                "callosum.remote_pairing_batch_watch",
+                json!({"batch_id": BATCH}),
+            )
+            .await;
+            let progress = if granted_first {
+                json!({"state": "granted"})
+            } else {
+                json!({"state": "waiting"})
+            };
+            send(
+                &daemon,
+                &watch,
+                FrameType::StreamData,
+                batch_state("pairing", None, progress.clone()),
+            );
+            signal.send(Ok(())).await.unwrap();
+            respond(
+                &mut daemon,
+                "callosum.remote_pairing_batch_cancel",
+                json!({"batch_id": BATCH}),
+                json!({}),
+            )
+            .await;
+            let ended = if granted_first {
+                progress
+            } else {
+                json!({"state": "skipped", "code": "fed_pairing_expired"})
+            };
+            send(
+                &daemon,
+                &watch,
+                FrameType::StreamData,
+                batch_state("ended", Some("cancelled"), ended),
+            );
+        };
+        let mut output = Vec::new();
+        let (result, ()) = time::timeout(Duration::from_secs(30), async {
+            tokio::join!(add_all(&ops, PHONE, &mut input, &mut output), script)
+        })
+        .await
+        .expect("Ctrl-C must cancel the batch and report its end");
+        result.unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains(&format!("Cancelling batch {BATCH}")),
+            "{output}"
+        );
+        assert!(output.contains("Batch cancelled."), "{output}");
+        assert!(output.contains(BATCH_CANCEL_KEEPS_GRANTS), "{output}");
+        if granted_first {
+            assert!(
+                output.contains("Build box (11111111): grant reported by computer"),
+                "{output}"
+            );
+        } else {
+            assert!(
+                output.contains("Build box (11111111): skipped (fed_pairing_expired)"),
+                "{output}"
+            );
+        }
+    }
+}
+
+/// Ctrl-C while the batch is still being opened waits for the daemon's reply,
+/// then cancels the batch it names.
+#[tokio::test]
+async fn add_all_interrupt_during_open_cancels_the_opened_batch() {
+    let (ops, mut daemon) = daemon("remote-cli-add-all-open-interrupt").await;
+    let (mut input, _typed, signal) = channels(Duration::from_millis(500));
+    let script = async {
+        respond(
+            &mut daemon,
+            "callosum.devices_read",
+            json!({}),
+            paired_inventory(),
+        )
+        .await;
+        let open = request(
+            &mut daemon,
+            "callosum.remote_pairing_batch_open",
+            json!({"device": PHONE}),
+        )
+        .await;
+        signal.send(Ok(())).await.unwrap();
+        send(&daemon, &open, FrameType::Response, batch_opened());
+        respond(
+            &mut daemon,
+            "callosum.remote_pairing_batch_cancel",
+            json!({"batch_id": BATCH}),
+            json!({}),
+        )
+        .await;
+        let watch = request(
+            &mut daemon,
+            "callosum.remote_pairing_batch_watch",
+            json!({"batch_id": BATCH}),
+        )
+        .await;
+        send(
+            &daemon,
+            &watch,
+            FrameType::StreamData,
+            batch_state("offered", None, json!({"state": "waiting"})),
+        );
+    };
+    let mut output = Vec::new();
+    let (result, ()) = time::timeout(Duration::from_secs(30), async {
+        tokio::join!(add_all(&ops, PHONE, &mut input, &mut output), script)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.contains(&format!("Cancelling batch {BATCH}")),
+        "{output}"
+    );
+    assert!(
+        output.contains(&format!(
+            "Batch {BATCH}: cancellation requested; the final result isn't known yet."
+        )),
+        "{output}"
+    );
+    assert!(output.contains("Build box (11111111): waiting"), "{output}");
 }
 
 #[test]

@@ -1927,10 +1927,12 @@ notices are `granted`, `declined`, and `expired`; exactly one is emitted, then t
 subscription ends with StreamEnd. Readers must skip unknown `state` values.
 A late subscriber receives the state currently observable in
 the store, so rapid transitions between polls can be coalesced. Words, word
-hashes and PSKs are never notice fields. Store polling is every 200 ms, only
-while a watch request remains open. Unsubscribe, route loss or connection loss
-cancels the handler and stops polling without a terminal notice or declining
-the window.
+hashes and PSKs are never notice fields. While a watch request remains open,
+callosum reads the window whenever this computer's daemon changes a QR window,
+when the window's own lifetime or confirmation deadline ends, and otherwise
+every 2 seconds, which finds changes made by another process such as a CLI
+command. Unsubscribe, route loss or connection loss cancels the handler and
+stops reading without a terminal notice or declining the window.
 
 `test-vectors/pairing-qr-watch/events.json` pins exact serialized StreamData
 bodies generated from the production typed builder, including null and present
@@ -1956,7 +1958,7 @@ for) on the original caller route. The prompt is
 `Pair "Phone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
 device name and operator-chosen profile group pass through
 `fed_core::pairing::display_safe`, and its short key is the first eight
-fingerprint characters. The prompt never includes the words. Set a consumer call
+fingerprint characters. A prompt that would exceed the daemon's 200-scalar limit has its names shortened with an ellipsis, the longest first; its key, code and access description stay whole. The prompt never includes the words. Set a consumer call
 timeout of at least 300 seconds for this operation (the SDK's operator-confirm
 deadline is 290 seconds).
 
@@ -1964,7 +1966,11 @@ Decline, unavailable presence, unsupported confirmation and other confirmation
 errors return `fed_operator_confirmation_refused` without consuming the window
 or granting trust. Its existing expiry still applies. Cancellation before approval
 also refuses without consuming the window. Once approved, cancellation does not
-race the commit: callosum reports the actual result. On approval, callosum
+race the commit: callosum reports the actual result. When the device has sent a
+release-build proof that is still being verified, callosum waits for that
+check, at most until the window's deadline, before it reads the window for the
+prompt and again before the recheck, so a valid proof is never taken for an
+absent one. A device that sent no proof is never waited for. On approval, callosum
 rechecks the pending transcript and configuration revision and then checks
 the words and commits the pairing or proof in the store. Matching words return
 `{"result":"granted"}` once; a
@@ -1972,6 +1978,11 @@ mismatch returns `{"result":"mismatch"}` and declines the window. The store
 also refuses stale/revoked transcripts; these use the same mismatch result as
 the CLI's failed comparison and grant nothing. Repeating confirmation on a
 terminal window returns `fed_pairing_not_pending`, without prompting again.
+While one confirmation of a window is in progress, another for the same window
+returns `fed_pairing_busy` without prompting. If the window ends while the
+prompt is open (cancelled, replaced, past its deadline, or its device's
+connection closed), callosum withdraws the prompt request and returns
+`fed_pairing_not_pending`.
 Words are never logged or reflected in errors.
 
 The subc daemon applies a 30-second operator-prompt backoff after a person
@@ -2139,13 +2150,16 @@ it).
 its code (`code` or `peer_confirmed`), once; otherwise `fed_pairing_not_pending`
 (or `fed_pairing_not_found` for an unknown id). `match: false` needs no
 prompt. `match: true` first asks the daemon's operator confirmation with kind
-`enrollment`. An approval counts as `confirmed_with: "prompt"`. The daemon's
+`enrollment`. A prompt that would exceed the daemon's 200-scalar limit has its names shortened with an ellipsis, the longest first; its key, code and access description stay whole. An approval counts as `confirmed_with: "prompt"`. The daemon's
 answer that this platform has no prompt (`operator_presence_unavailable` with
 `reason: "unsupported_platform"`) leaves the direct caller's own answer as the
 operator act, `confirmed_with: "typed"`. Every other outcome, including a
 decline, a backoff, an unavailable prompt, a timeout or a cancelled request,
 fails the attempt (`failed {reason: "confirm_failed"}`) and replies
-`fed_operator_confirmation_refused`. The grant writes the peer to the roster as
+`fed_operator_confirmation_refused`. If the attempt ends while the prompt is
+open (the window is cancelled or replaced, the code's deadline passes, or the
+other computer declines or disconnects), callosum withdraws the prompt request
+and replies `fed_pairing_not_pending`. The grant writes the peer to the roster as
 a verified `computer` with the transcript's machine id, and adds a profile
 entry with no `expose_profile`, so a new computer peer is granted nothing.
 
@@ -2174,11 +2188,26 @@ new device's side of the ceremony.
   attempt id is local; the wire window id and generation are not exposed.
 - `callosum.remote_pairing_watch {}` streams `idle` when no attempt exists, then
   states `open`, `connecting`, `code`, `cancelling`, and a terminal `granted`, `declined`,
-  `expired` or `failed`. Non-idle states carry `attempt_id`. `code` carries the
+  `expired`, `failed` or `result_unknown`. Non-idle states carry `attempt_id`. `code` carries the
   grouped six-digit `code` and `confirm_by_ms`. A refusal can include `reason`
   and, at the hourly limit, `retry_after_s`. A terminal state ends the watch.
+  After T opened its window, a cancel (the operator's or the attempt's
+  deadline) is settled only by T's final result, since T may have granted the
+  device just before. If that result does not arrive within 30 seconds of the
+  cancel, the attempt ends `result_unknown`: the
+  outcome on T is not known here, so the person should check the device's
+  status. It is never a failure, and it frees the attempt for a new one.
+  The optional `attempt_id` (`{"attempt_id":"…"}`) names one attempt: the
+  watch then streams only that attempt's states, without `idle`, and ends with
+  its terminal state even when a newer attempt replaced it first. Callosum
+  keeps the terminal states of the last 8 attempts for 10 minutes; an attempt
+  id that is neither current nor kept gives `fed_pairing_expired`. Without
+  `attempt_id` the watch follows whichever attempt is current, as before.
 - `callosum.remote_pairing_confirm {attempt_id, decision}` takes `confirm` or
-  `decline`. Confirm raises the local enrollment prompt; typed confirmation
+  `decline`. Confirm raises the local enrollment prompt. A prompt that would
+  exceed the daemon's 200-scalar limit has its names shortened with an
+  ellipsis, the longest first; its key, code and access description stay
+  whole. Typed confirmation
   uses the explicit `decision: "confirm"` only when the daemon reports that
   the platform does not support the prompt. Cancellation, timeout or
   loss of the prompt declines. An obsolete attempt id gives

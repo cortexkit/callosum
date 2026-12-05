@@ -314,6 +314,7 @@ impl FedStore {
         batch_rows: u64,
     ) -> Result<u64, StoreError> {
         let limit = decimal_sql_value(batch_rows, "pairing retention batch_rows")?;
+        let settle_at = now_ms;
         let now_ms = decimal_sql_value(now_ms, "pairing retention current time")?;
         if limit == 0 {
             return Ok(0);
@@ -334,7 +335,11 @@ impl FedStore {
             }
             Ok(false)
         })?;
-        if !due {
+        // A QR window nobody claimed or watches is never retired by a session
+        // or a watcher, so it is settled here before the cleanup below. This
+        // runs after the reads above, so an idle pass still opens no writer.
+        let settled = self.qr_settle_due_windows(settle_at)?;
+        if !due && !settled {
             return Ok(0);
         }
         with_maybe_write_transaction(self, |tx| {

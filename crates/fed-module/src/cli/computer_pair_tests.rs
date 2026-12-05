@@ -6,6 +6,7 @@ struct FakeOps {
     calls: Mutex<Vec<(String, Value)>>,
     events: Mutex<Option<Vec<Value>>>,
     devices: Value,
+    automatic_shares: Value,
 }
 
 impl FakeOps {
@@ -19,6 +20,7 @@ impl FakeOps {
                 {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac",
                  "platform": "macos", "state": "paired"},
             ]),
+            automatic_shares: serde_json::json!([]),
         }
     }
 
@@ -38,6 +40,7 @@ impl PairOps for FakeOps {
             "callosum.pairing_candidates_read" | "callosum.devices_read" => serde_json::json!({
                 "registry": "synced",
                 "devices": self.devices,
+                "automatic_shares": self.automatic_shares,
                 "self": {"fingerprint": "33".repeat(16), "account_name": "This computer"},
             }),
             "callosum.pairing_computer_open" => {
@@ -183,7 +186,10 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
     assert!(paired);
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("Code: 082 917"), "{output}");
-    assert!(output.contains("Paired with Build box."), "{output}");
+    assert!(
+        output.contains("Paired with Build box on this computer."),
+        "{output}"
+    );
     let calls = ops.calls.lock().unwrap();
     assert_eq!(
         calls[1],
@@ -400,4 +406,86 @@ async fn pair_computer_with_closed_input_waits_for_the_outcome_without_reprompti
             .all(|(method, _)| method != "callosum.pairing_computer_confirm"),
         "no answer was typed, so none is sent"
     );
+}
+
+/// Each computer commits its own grant. The one that committed reports only
+/// that, says the other hasn't confirmed, and gives the recovery that works
+/// when the other side failed: unpair here first. The side that failed says
+/// the same from its end.
+#[tokio::test]
+async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
+    for (last, expected, refused) in [
+        (
+            serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"}),
+            [
+                "Paired with Build box on this computer.",
+                "Build box hasn't confirmed that it paired too",
+                "unpair Build box here first",
+            ],
+            "Start again on both computers.",
+        ),
+        (
+            serde_json::json!({"state": "failed", "reason": "device_changed"}),
+            [
+                "Pairing failed (device_changed).",
+                "If the other computer reports that it paired",
+                "unpair this computer there first",
+            ],
+            "Pairing failed (device_changed). Start again on both computers.",
+        ),
+    ] {
+        let ops = FakeOps::new(vec![
+            serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
+            last,
+        ]);
+        let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+        sender.send("y\n".to_string()).await.unwrap();
+        let mut output = Vec::new();
+        pair_computer(&ops, "Build box", &mut answers, &mut output)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        for line in expected {
+            assert!(output.contains(line), "{output}");
+        }
+        assert!(!output.contains(refused), "{output}");
+    }
+}
+
+/// The success line says what the new computer can already use: the
+/// automatic shares pairing turned on, by their labels. Only with none does
+/// it say the computer can't use anything yet.
+#[tokio::test]
+async fn pair_computer_success_lists_the_automatic_shares() {
+    for (shares, expected, refused) in [
+        (
+            serde_json::json!([
+                {"module": "claustrum", "share": "vault", "label": "Credential Vault",
+                 "description": "Read and write shared secrets"},
+                {"module": "ckbus", "share": "hub", "label": "Message hub"},
+            ]),
+            "It can use these here now: Credential Vault, Message hub.",
+            "can't use anything",
+        ),
+        (
+            serde_json::json!([]),
+            "It can't use anything here until you turn sharing on.",
+            "can use these here now",
+        ),
+    ] {
+        let mut ops = FakeOps::new(vec![
+            serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
+            serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"}),
+        ]);
+        ops.automatic_shares = shares;
+        let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+        sender.send("y\n".to_string()).await.unwrap();
+        let mut output = Vec::new();
+        assert!(pair_computer(&ops, "Build box", &mut answers, &mut output)
+            .await
+            .unwrap());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(expected), "{output}");
+        assert!(!output.contains(refused), "{output}");
+    }
 }

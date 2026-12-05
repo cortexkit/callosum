@@ -209,12 +209,23 @@ pub struct AnswerSlot {
     pub window: CpairWindow,
     pub code: String,
     sender: oneshot::Sender<OperatorAnswer>,
+    window_ended: CancellationToken,
 }
 
 impl AnswerSlot {
     /// Hand the answer to the session. False when the session ended first.
     pub fn answer(self, answer: OperatorAnswer) -> bool {
         self.sender.send(answer).is_ok()
+    }
+
+    /// Resolves once no answer can reach the attempt: its window was
+    /// cancelled, replaced or retired, or its session stopped listening
+    /// (the code's deadline passed, or the peer declined or disconnected).
+    pub async fn ended(&mut self) {
+        tokio::select! {
+            () = self.window_ended.cancelled() => {}
+            () = self.sender.closed() => {}
+        }
     }
 }
 
@@ -673,6 +684,7 @@ impl CpairHub {
             window: live.window.clone(),
             code,
             sender,
+            window_ended: live.cancel.clone(),
         })
     }
 

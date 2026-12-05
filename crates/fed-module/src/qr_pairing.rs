@@ -26,6 +26,123 @@ use tokio::{
 use crate::store::{FedStore, QrWindow, QR_FAILED_TRIAL_CAP, QR_PENDING_MS};
 pub(crate) use fed_core::time::now_ms;
 
+/// How often a QR window's readers look again without a signal: writes from
+/// another process (a CLI command) send none.
+pub(crate) const QR_BACKSTOP: Duration = Duration::from_secs(2);
+
+/// Wait for the next sign that a QR window may have changed: a write in this
+/// process (`changes`), the Unix time `deadline_ms` at which the clock alone
+/// ends it, or [`QR_BACKSTOP`].
+pub(crate) async fn qr_window_wake(
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    deadline_ms: Option<u64>,
+) {
+    // A little past the deadline, so the read that follows finds it due.
+    let until_deadline = deadline_ms.map(|deadline| {
+        Duration::from_millis(deadline.saturating_sub(now_ms()).saturating_add(10))
+    });
+    tokio::select! {
+        changed = changes.changed() => {
+            if changed.is_err() {
+                tokio::time::sleep(QR_BACKSTOP).await;
+            }
+        }
+        () = tokio::time::sleep(QR_BACKSTOP) => {}
+        () = async {
+            match until_deadline {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => std::future::pending().await,
+            }
+        } => {}
+    }
+}
+
+/// Release-build proofs that quarantined QR sessions have received and are
+/// still verifying, by window id. A confirmation waits for a window's check
+/// before it reads the window, so a valid proof that is still being verified
+/// is not taken for no proof. A window with no received proof has no entry,
+/// and its confirmation never waits.
+#[derive(Default)]
+pub(crate) struct ProofChecks {
+    checks: Mutex<HashMap<i64, (tokio::sync::watch::Receiver<()>, Instant)>>,
+    /// How many confirmations have started waiting on a check, so a test can
+    /// release verification only once a confirmation is waiting for it.
+    #[cfg(test)]
+    waiting: tokio::sync::watch::Sender<u64>,
+}
+
+/// A proof check in progress. Dropping it ends the check, wherever the
+/// verification finished: on the blocking pool, after its store write.
+pub(crate) struct ProofCheck {
+    store: Arc<FedStore>,
+    id: i64,
+    done: tokio::sync::watch::Sender<()>,
+}
+
+impl ProofChecks {
+    /// Register a received proof for window `id`, checked by `deadline` at
+    /// the latest (the window's own deadline). A newer proof replaces the
+    /// entry of an older one.
+    pub(crate) fn begin(store: &Arc<FedStore>, id: i64, deadline: Instant) -> ProofCheck {
+        let (done, receiver) = tokio::sync::watch::channel(());
+        store
+            .management_signals
+            .qr_proof_checks()
+            .checks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, (receiver, deadline));
+        ProofCheck {
+            store: Arc::clone(store),
+            id,
+            done,
+        }
+    }
+
+    /// Wait until no proof for window `id` is being verified, or until that
+    /// check's deadline.
+    pub(crate) async fn settled(&self, id: i64) {
+        let check = self
+            .checks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned();
+        let Some((mut done, deadline)) = check else {
+            return;
+        };
+        #[cfg(test)]
+        self.waiting.send_modify(|count| *count += 1);
+        // No value is ever sent: `changed` returns when the check's sender
+        // is dropped.
+        let _ = tokio::time::timeout_at(deadline, done.changed()).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.waiting.subscribe()
+    }
+}
+
+impl Drop for ProofCheck {
+    fn drop(&mut self) {
+        let mut checks = self
+            .store
+            .management_signals
+            .qr_proof_checks()
+            .checks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Leave a newer check for the same window in place.
+        if checks
+            .get(&self.id)
+            .is_some_and(|(receiver, _)| receiver.same_channel(&self.done.subscribe()))
+        {
+            checks.remove(&self.id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TrialLimits {
     failures: Mutex<FailedTrials>,
@@ -236,6 +353,37 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
+fn retire_disconnected(
+    store: Arc<FedStore>,
+    id: i64,
+) -> crate::blocking::BlockingTask<Option<QrWindow>> {
+    crate::blocking::start_blocking("retire disconnected QR attempt", move || {
+        match store.qr_expire_session(id, now_ms()) {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(target: "runtime", "could not retire disconnected QR window {id}: {error}");
+                None
+            }
+        }
+    })
+}
+
+/// A claim belongs to the handshake until message 2 has been written. The
+/// listener's timeout can drop that future even while the store is claiming.
+struct HandshakeClaim {
+    store: Arc<FedStore>,
+    id: i64,
+    armed: bool,
+}
+
+impl Drop for HandshakeClaim {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(retire_disconnected(self.store.clone(), self.id));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -325,17 +473,23 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             let peer = handshake.initiator_static;
             let failed_trials = previous_trials.ok_or("missing trial reservation")?;
             let claim = store.clone();
-            let outcome = blocking(move || {
-                claim.qr_claim_with_failed_trials(
+            let (outcome, guard) = blocking(move || {
+                let outcome = claim.qr_claim_with_failed_trials(
                     id,
                     peer,
                     &source.to_string(),
                     now_ms(),
                     failed_trials,
-                )
+                )?;
+                let guard = outcome.claimed.then(|| HandshakeClaim {
+                    store: claim,
+                    id,
+                    armed: true,
+                });
+                Ok((outcome, guard))
             })
             .await?;
-            if !outcome.claimed {
+            let Some(mut guard) = guard else {
                 if outcome.foreign_attempt_recorded {
                     tracing::warn!(target: "runtime",
                         "QR pairing window {id}: refused a device that isn't on this account (fp {}) from {}; the window stays open",
@@ -345,7 +499,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                 }
                 limits.allowed(source.ip(), true);
                 return Err("pairing claim refused".into());
-            }
+            };
             // The name comes from the account's device list; filter it like any
             // displayed name so a control character or newline in it can't
             // forge a log line.
@@ -367,10 +521,16 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             if !blocking(move || pending_store.qr_pending(id, &digest)).await? {
                 return Err("pairing window replaced".into());
             }
-            let noise = completed
-                .send_message2(stream)
-                .await
-                .map_err(|e| e.to_string())?;
+            let noise = match completed.send_message2(stream).await {
+                Ok(noise) => noise,
+                Err(error) => {
+                    let retirement = retire_disconnected(store, id);
+                    guard.armed = false;
+                    let _ = retirement.await;
+                    return Err(error.to_string().into());
+                }
+            };
+            guard.armed = false;
             Ok(Accepted {
                 noise,
                 pending: Some(Pending {
@@ -452,15 +612,16 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
 ) {
     use fed_core::session::{send_pairing_result_bounded, PairingResult};
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The window is read when this process changes it, and otherwise every
+    // QR_BACKSTOP; the deadline has its own arm. The first read is at once.
+    let mut changes = store.management_signals.subscribe_qr();
+    changes.mark_changed();
     let mut reader = RecordReader::new();
     let mut frames = PendingFrames::default();
     let mut plaintext = Vec::new();
     let mut verification: Option<crate::blocking::BlockingTask<Result<bool, AttestError>>> = None;
     let mut verification_error = None;
     let mut verified = false;
-    let mut eof = false;
     let (mut result, attest_only) = loop {
         tokio::select! {
             biased;
@@ -486,7 +647,8 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                     _ => (PairingResult::Expired, false),
                 };
             }
-            _ = tick.tick() => {
+            () = qr_window_wake(&mut changes, None) => {
+                changes.borrow_and_update();
                 let lookup = store.clone();
                 // A store lock must not suspend the deadline arm. The blocking
                 // work may finish later, but cannot keep the socket pending.
@@ -512,15 +674,30 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 verification = None;
             }
-            read = reader.recv_chunk(&mut noise, &mut stream, &mut plaintext), if !eof => {
+            read = reader.recv_chunk(&mut noise, &mut stream, &mut plaintext) => {
                 match read {
-                    Err(_) => eof = true,
+                    Err(_) => {
+                        // The store settles the race with a concurrent grant.
+                        // A read-half close cannot revoke a grant already made.
+                        let retired = retire_disconnected(store.clone(), pending.id);
+                        match tokio::time::timeout_at(pending.deadline + RESULT_SETTLE, retired).await {
+                            Ok(Ok(Some(row))) if row.state == "granted" => {
+                                verified |= row.attest_public_key.is_some() && row.class == "phone";
+                                break (PairingResult::Granted, row.attest_target.is_some());
+                            }
+                            _ => return,
+                        }
+                    }
                     Ok(_) => {
                         if let Some(frame) = frames.feed(&plaintext) {
                             let lookup = store.clone();
+                            // A confirmation waits for this check until the
+                            // verification below has recorded its result.
+                            let check = ProofChecks::begin(&store, pending.id, pending.deadline);
                             // Certificate verification and SQLite must not occupy
                             // an async worker or suspend the pending deadline.
                             verification = Some(crate::blocking::start_blocking("QR attestation staging", move || {
+                                let _check = check;
                                 let class = lookup.qr_session_window(pending.id, now_ms())
                                     .ok().flatten().map(|row| row.class).unwrap_or_default();
                                 let proof = verify_pairing_attestation(&pending.handshake_hash, &frame, &class)?;

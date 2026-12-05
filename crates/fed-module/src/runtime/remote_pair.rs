@@ -35,6 +35,10 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::append_remote_pairing_ops_cases;
 
+/// The pause between attempts to queue a window's terminal frames when the
+/// control queue stayed full through a send's own deadline.
+const TERMINAL_RETRY: Duration = Duration::from_millis(250);
+
 #[derive(Clone)]
 pub(crate) struct Control {
     pub key: PublicKey,
@@ -101,7 +105,11 @@ struct TargetWindow {
     state: Mutex<TargetState>,
     decision: tokio::sync::Notify,
     ending: std::sync::atomic::AtomicBool,
+    /// Set once this window's terminal frames are queued on the control
+    /// session, never before.
     terminal_sent: std::sync::atomic::AtomicBool,
+    /// One terminal sender at a time; a later caller finds `terminal_sent`.
+    terminal: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -138,28 +146,43 @@ impl EndFailure {
 }
 
 impl TargetWindow {
+    /// Queue the window's final `done` (after its typed refusal, if any) for
+    /// the confirming computer. That frame is the confirmer's only final
+    /// answer once it saw `opened`, so a full queue is retried until the
+    /// frames are queued or the control session ends; the queue can drain
+    /// without the session ending.
     async fn send_terminal(&self, outcome: wire::DoneOutcome, refusal: Option<RefusalCode>) {
         use std::sync::atomic::Ordering;
-        if !self.opened.is_cancelled()
-            || self.control.ended.is_cancelled()
-            || self.terminal_sent.swap(true, Ordering::AcqRel)
-        {
+        if !self.opened.is_cancelled() {
             return;
         }
-        if let Some(code) = refusal {
-            self.control
-                .send(Frame::WindowRefused {
-                    window: self.row.wire,
-                    code,
-                })
-                .await;
+        let _sending = self.terminal.lock().await;
+        if self.terminal_sent.load(Ordering::Acquire) {
+            return;
         }
-        self.control
-            .send(Frame::Done {
-                window: self.row.wire,
-                outcome,
-            })
-            .await;
+        let refused = refusal.map(|code| Frame::WindowRefused {
+            window: self.row.wire,
+            code,
+        });
+        let done = Frame::Done {
+            window: self.row.wire,
+            outcome,
+        };
+        for frame in refused.into_iter().chain([done]) {
+            loop {
+                if self.control.ended.is_cancelled() || self.control.handle.is_closed() {
+                    return;
+                }
+                if self.control.send(frame.clone()).await {
+                    break;
+                }
+                tokio::select! {
+                    () = self.control.ended.cancelled() => return,
+                    () = tokio::time::sleep(TERMINAL_RETRY) => {}
+                }
+            }
+        }
+        self.terminal_sent.store(true, Ordering::Release);
     }
     fn admit_leg(self: &Arc<Self>, mode: wire::Mode) -> (Option<ceremony::LegGuard>, bool) {
         if self.cancel.is_cancelled()
@@ -578,6 +601,7 @@ impl RemotePairHub {
             decision: tokio::sync::Notify::new(),
             ending: std::sync::atomic::AtomicBool::new(false),
             terminal_sent: std::sync::atomic::AtomicBool::new(false),
+            terminal: tokio::sync::Mutex::new(()),
         });
         let added = self.targets.lock().is_ok_and(|mut targets| {
             targets.insert(device, Arc::clone(&window));
@@ -641,7 +665,15 @@ impl RemotePairHub {
                     }),
                     Err(error) if retry == 2 => {
                         tracing::warn!(target: "runtime", "remote pairing window invalidation failed: {error}");
-                        return Err(error);
+                        // The confirmer still needs a final answer. The
+                        // window's cancellation was set before this fence, and
+                        // the grant transaction checks it, so a grant that
+                        // is not recorded by now did not happen. If even
+                        // this read fails, nothing is sent and the confirmer
+                        // reports the result as unknown.
+                        return store.remote_pair_was_granted(row.wire).map(|granted| {
+                            if granted { wire::DoneOutcome::Granted } else { wire::DoneOutcome::NotGranted }
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(25)),
                 }

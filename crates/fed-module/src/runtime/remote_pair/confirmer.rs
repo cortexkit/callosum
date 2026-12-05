@@ -3,10 +3,24 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 
+/// How long a cancelled attempt waits for the target's final `done` before
+/// it ends as `result_unknown`.
+pub(crate) const CANCEL_RESULT_WAIT: Duration = Duration::from_secs(30);
+/// How many ended attempts keep their terminal state for a watch that
+/// names them.
+const RETAINED_RESULTS: usize = 8;
+/// How long an ended attempt's terminal state stays available.
+const RETAINED_FOR: Duration = Duration::from_secs(600);
+
 #[derive(Default)]
 pub(crate) struct Confirmer {
     current: Mutex<Option<Outgoing>>,
     updates: watch::Sender<Value>,
+    /// Terminal states of recently ended attempts, oldest first, with when
+    /// they ended. `updates` keeps only the newest state, so a newer attempt
+    /// can replace an older one's result before its watch reads it; a watch
+    /// that names its attempt finds the result here.
+    retained: Mutex<std::collections::VecDeque<(String, Value, Instant)>>,
 }
 
 struct Outgoing {
@@ -25,6 +39,10 @@ struct Outgoing {
     cancelled: bool,
     finished: bool,
     prompt_ended: CancellationToken,
+    /// Cancelled once a cancel for the opened window went to the target.
+    cancel_sent: CancellationToken,
+    /// Cancelled when the attempt reaches a terminal state.
+    settled: CancellationToken,
     leases: Option<(arbiter::DeviceLease, arbiter::TargetLease)>,
 }
 
@@ -35,6 +53,11 @@ pub(crate) struct Answer {
 
 impl Confirmer {
     fn publish(&self, outgoing: &Outgoing, state: &str, fields: Value) {
+        self.updates
+            .send_replace(Self::state(outgoing, state, fields));
+    }
+
+    fn state(outgoing: &Outgoing, state: &str, fields: Value) -> Value {
         let mut value = json!({"attempt_id": outgoing.id, "state": state});
         if let Some(fields) = fields.as_object() {
             value
@@ -42,11 +65,23 @@ impl Confirmer {
                 .expect("watch object")
                 .extend(fields.clone());
         }
-        self.updates.send_replace(value);
+        value
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Value> {
         self.updates.subscribe()
+    }
+
+    /// The terminal state of the recently ended attempt `id`, if it is still
+    /// retained.
+    pub(crate) fn retained(&self, id: &str) -> Option<Value> {
+        let mut retained = self.retained.lock().ok()?;
+        let now = Instant::now();
+        retained.retain(|(_, _, ended)| now < *ended + RETAINED_FOR);
+        retained
+            .iter()
+            .find(|(attempt, _, _)| attempt == id)
+            .map(|(_, state, _)| state.clone())
     }
 
     pub(crate) fn lost(&self, control: &Control) {
@@ -63,13 +98,42 @@ impl Confirmer {
     }
 
     fn finish(&self, attempt: &mut Outgoing, state: &str, code: Option<RefusalCode>) {
-        attempt.finished = true;
-        attempt.leases.take();
-        attempt.prompt_ended.cancel();
         let fields = code
             .map(|code| json!({"reason": code.as_str()}))
             .unwrap_or_default();
-        self.publish(attempt, state, fields);
+        self.finish_with(attempt, state, fields);
+    }
+
+    fn finish_with(&self, attempt: &mut Outgoing, state: &str, fields: Value) {
+        attempt.finished = true;
+        attempt.leases.take();
+        attempt.prompt_ended.cancel();
+        attempt.settled.cancel();
+        let state = Self::state(attempt, state, fields);
+        // Retain before publishing: a watcher woken by a newer attempt's
+        // state must already find this one's result.
+        if let Ok(mut retained) = self.retained.lock() {
+            if retained.len() == RETAINED_RESULTS {
+                retained.pop_front();
+            }
+            retained.push_back((attempt.id.clone(), state.clone(), Instant::now()));
+        }
+        self.updates.send_replace(state);
+    }
+
+    /// End a cancelled attempt whose target never sent its final `done`
+    /// within [`CANCEL_RESULT_WAIT`]. The target may or may not have granted
+    /// the device, so the result is unknown here, never "failed".
+    fn result_unknown(&self, id: &str) {
+        let Ok(mut current) = self.current.lock() else {
+            return;
+        };
+        if let Some(attempt) = current
+            .as_mut()
+            .filter(|attempt| attempt.id == id && !attempt.finished && attempt.cancelled)
+        {
+            self.finish(attempt, "result_unknown", None);
+        }
     }
 
     pub(crate) async fn control_frame(&self, control: &Control, frame: Frame) {
@@ -117,7 +181,7 @@ impl Confirmer {
                     control.unanswered_open.store(false, Ordering::Release);
                     attempt.window = Some(window);
                     if attempt.cancelled {
-                        Some(window)
+                        Some((window, attempt.cancel_sent.clone()))
                     } else {
                         self.publish(attempt, "connecting", Value::Null);
                         None
@@ -133,10 +197,7 @@ impl Confirmer {
                                 self.finish(attempt, "failed", Some(code))
                             }
                             wire::OpenRefusal::HourlyLimit(retry) => {
-                                attempt.finished = true;
-                                attempt.leases.take();
-                                attempt.prompt_ended.cancel();
-                                self.publish(attempt, "failed", json!({"reason": RefusalCode::Busy.as_str(), "retry_after_s": retry.seconds()}));
+                                self.finish_with(attempt, "failed", json!({"reason": RefusalCode::Busy.as_str(), "retry_after_s": retry.seconds()}));
                             }
                         }
                     }
@@ -177,8 +238,9 @@ impl Confirmer {
                 _ => None,
             }
         };
-        if let Some(window) = cancel {
+        if let Some((window, cancel_sent)) = cancel {
             control.send(Frame::Cancel(window)).await;
+            cancel_sent.cancel();
         }
     }
 
@@ -200,9 +262,20 @@ impl Confirmer {
             ),
             Class::App => ("standard desktop app access", "It gets no vault access on"),
         };
-        let summary = format!("Does \"{}\" ({}, key {}) show {}? Pair it with \"{}\" with {}'s {category}? {vault} \"{}\".",
-            attempt.device_name, attempt.device_platform, &attempt.device_key.fingerprint()[..8], code.render(),
-            attempt.target_name, attempt.target_name, attempt.target_name);
+        // The names are shortened if the prompt would exceed the daemon's
+        // limit; the key, code and access stay whole.
+        let (platform, key, code) = (
+            attempt.device_platform,
+            &attempt.device_key.fingerprint()[..8],
+            code.render(),
+        );
+        let summary = crate::trust_confirmation::fit_prompt(
+            &[&attempt.device_name, &attempt.target_name],
+            |names| {
+                let (device, target) = (&names[0], &names[1]);
+                format!("Does \"{device}\" ({platform}, key {key}) show {code}? Pair it with \"{target}\" with {target}'s {category}? {vault} \"{target}\".")
+            },
+        );
         Ok(Answer {
             ended: attempt.prompt_ended.clone(),
             summary,
@@ -249,7 +322,7 @@ impl Confirmer {
     }
 
     pub(crate) async fn cancel(&self, id: &str) -> Result<(), &'static str> {
-        let (control, window) = {
+        let (control, window, cancel_sent) = {
             let mut current = self.current.lock().map_err(|_| "fed_pairing_expired")?;
             let attempt = current
                 .as_mut()
@@ -264,18 +337,23 @@ impl Confirmer {
             // show neither outcome until the target's final `remote_pair_done`
             // frame (fed-wire §3.10) says whether the device was granted.
             self.publish(attempt, "cancelling", Value::Null);
-            (attempt.target.clone(), attempt.window)
+            (
+                attempt.target.clone(),
+                attempt.window,
+                attempt.cancel_sent.clone(),
+            )
         };
         if let Some(window) = window {
             if !control.send(Frame::Cancel(window)).await {
                 self.lost(&control);
             }
+            cancel_sent.cancel();
         }
         Ok(())
     }
 
     async fn expire(&self, id: &str) {
-        let (control, window) = {
+        let (control, window, cancel_sent) = {
             let Ok(mut current) = self.current.lock() else {
                 return;
             };
@@ -306,12 +384,17 @@ impl Confirmer {
             outgoing.cancelled = true;
             outgoing.prompt_ended.cancel();
             self.publish(outgoing, "cancelling", Value::Null);
-            (outgoing.target.clone(), outgoing.window)
+            (
+                outgoing.target.clone(),
+                outgoing.window,
+                outgoing.cancel_sent.clone(),
+            )
         };
         if let Some(window) = window {
             if !control.send(Frame::Cancel(window)).await {
                 self.lost(&control);
             }
+            cancel_sent.cancel();
         }
     }
 }
@@ -379,7 +462,7 @@ impl RemotePairHub {
             .map_err(|_| "fed_not_ready")?;
         let id = hex::encode(id);
         let deadline = Instant::now() + Duration::from_secs(wire::WINDOW_LIFETIME_S);
-        {
+        let watched = {
             let mut current = self.confirmer.current.lock().map_err(|_| "fed_not_ready")?;
             if current.as_ref().is_some_and(|attempt| !attempt.finished) {
                 return Err("fed_pairing_busy");
@@ -406,11 +489,15 @@ impl RemotePairHub {
                 cancelled: false,
                 finished: false,
                 prompt_ended: CancellationToken::new(),
+                cancel_sent: CancellationToken::new(),
+                settled: CancellationToken::new(),
                 leases: Some(leases),
             };
+            let watched = (attempt.cancel_sent.clone(), attempt.settled.clone());
             self.confirmer.publish(&attempt, "open", Value::Null);
             *current = Some(attempt);
-        }
+            watched
+        };
         if !control
             .send(Frame::Open {
                 device_key: *device.key.as_bytes(),
@@ -425,9 +512,25 @@ impl RemotePairHub {
         let hub = Arc::clone(self);
         let expires = id.clone();
         let session_ended = control.ended.clone();
+        let (cancel_sent, settled) = watched;
         if !self.spawn_tracked(async move {
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => hub.confirmer.expire(&expires).await,
+                () = cancel_sent.cancelled() => {}
+                () = settled.cancelled() => return,
+                () = session_ended.cancelled() => return,
+            }
+            // After `opened`, a cancel (the operator's or the deadline's) is
+            // settled only by the target's `done`: it may have granted the
+            // device just before. Wait for that a bounded time.
+            tokio::select! {
+                () = cancel_sent.cancelled() => {}
+                () = settled.cancelled() => return,
+                () = session_ended.cancelled() => return,
+            }
+            tokio::select! {
+                () = tokio::time::sleep(CANCEL_RESULT_WAIT) => hub.confirmer.result_unknown(&expires),
+                () = settled.cancelled() => {}
                 () = session_ended.cancelled() => {}
             }
         }) {

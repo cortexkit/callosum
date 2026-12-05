@@ -9,6 +9,7 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 
 #[path = "batch_ceremony.rs"]
 mod ceremony;
+use ceremony::send_cancels;
 
 pub(crate) use b::BatchId;
 const OFFER_LIFETIME: Duration = Duration::from_secs(120);
@@ -129,6 +130,10 @@ struct Child {
     report: Option<TranscriptHash>,
     verdict: Option<Verdict>,
     refusal: Option<RefusalCode>,
+    /// A matching compare is sending `confirm` to the target outside the
+    /// progress lock. The target may act on it before the match is
+    /// recorded, so a loss or grant in that gap is treated as after a match.
+    confirming: bool,
 }
 
 impl Child {
@@ -146,6 +151,7 @@ impl Child {
             report: None,
             verdict: None,
             refusal: None,
+            confirming: false,
         }
     }
 
@@ -580,9 +586,11 @@ impl RemotePairHub {
             return;
         }
         if !approved || !self.owner_live(batch).await {
-            batch
-                .end_unconfirmed(&mut state, BatchOutcome::Declined)
-                .await;
+            // A batch still confirming has opened no target, so nothing
+            // needs a cancel.
+            let cancels = batch.end_unconfirmed(&mut state, BatchOutcome::Declined);
+            drop(state);
+            send_cancels(cancels).await;
         } else {
             state.phase = BatchState::Offered;
             state.offered = Some(Instant::now());
@@ -595,9 +603,9 @@ impl RemotePairHub {
 
     pub(crate) async fn cancel_batch(&self, batch: &Batch) {
         let mut state = batch.progress.lock().await;
-        batch
-            .end_unconfirmed(&mut state, BatchOutcome::Cancelled)
-            .await;
+        let cancels = batch.end_unconfirmed(&mut state, BatchOutcome::Cancelled);
+        drop(state);
+        send_cancels(cancels).await;
     }
 
     pub(crate) async fn paired_offer_caller(

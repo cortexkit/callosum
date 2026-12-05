@@ -959,6 +959,270 @@ async fn remote_pair_confirmer_deadline_after_open_waits_for_the_targets_done() 
     assert!(rig.hub.drain(WAIT).await);
 }
 
+/// A cancelled attempt waits for the target's `done` only so long. Past that
+/// the outcome is unknown here: the watch says so, never "failed", and the
+/// attempt's leases are free for a new attempt.
+#[tokio::test]
+async fn remote_pair_confirmer_cancel_without_done_ends_result_unknown() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    assert!(rig.hub.register(link.control.clone()));
+    let peer = rig.confirmer.public().fingerprint();
+    let device = rig.device.public().fingerprint();
+    let id = rig
+        .hub
+        .open_confirmer(&peer, &device, Class::Phone)
+        .await
+        .unwrap();
+    assert!(matches!(
+        link.next().await,
+        FedHeader::RemotePairOpen { .. }
+    ));
+    let window = wire::Window {
+        id: [9; 16],
+        generation: std::num::NonZeroU64::MIN,
+    };
+    rig.hub
+        .control_frame(&link.control, Frame::Opened(window))
+        .await;
+    let mut watch = rig.hub.confirmer.subscribe();
+    rig.hub.confirmer.cancel(&id).await.unwrap();
+    assert_eq!(watch.borrow()["state"], "cancelling");
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairCancel(received) if received == window)
+    );
+    tokio::time::pause();
+    tokio::time::advance(confirmer::CANCEL_RESULT_WAIT + Duration::from_secs(1)).await;
+    let notice = timeout(WAIT, watch.wait_for(|value| value["state"] != "cancelling"))
+        .await
+        .expect("a cancelled attempt must not wait for the target's done forever")
+        .unwrap()
+        .clone();
+    tokio::time::resume();
+    assert_eq!(notice["state"], "result_unknown");
+    assert_eq!(notice["attempt_id"], id);
+    // A late `done` cannot reopen the ended attempt.
+    rig.hub
+        .control_frame(
+            &link.control,
+            Frame::Done {
+                window,
+                outcome: wire::DoneOutcome::Granted,
+            },
+        )
+        .await;
+    assert_eq!(watch.borrow()["state"], "result_unknown");
+    let next = rig
+        .hub
+        .open_confirmer(&peer, &device, Class::Phone)
+        .await
+        .expect("the unknown result releases the attempt's leases");
+    assert_ne!(next, id);
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+/// A watch that names its attempt gets that attempt's own terminal state,
+/// even when a newer attempt replaced it on the shared watch first: while
+/// the watch's delivery was held up, or before the watch subscribed.
+#[tokio::test]
+async fn remote_pair_watch_for_an_attempt_keeps_its_terminal_after_a_retry() {
+    use subc_protocol::Principal;
+    for subscribe_late in [false, true] {
+        let rig = Rig::new();
+        let mut link = rig.control().await;
+        assert!(rig.hub.register(link.control.clone()));
+        let peer = rig.confirmer.public().fingerprint();
+        let device = rig.device.public().fingerprint();
+        let first = rig
+            .hub
+            .open_confirmer(&peer, &device, Class::Phone)
+            .await
+            .unwrap();
+        assert!(matches!(
+            link.next().await,
+            FedHeader::RemotePairOpen { .. }
+        ));
+        let window = wire::Window {
+            id: [9; 16],
+            generation: std::num::NonZeroU64::MIN,
+        };
+        rig.hub
+            .control_frame(&link.control, Frame::Opened(window))
+            .await;
+        let request = serde_json::json!({
+            "method": crate::REMOTE_PAIRING_WATCH_OPERATION,
+            "params": {"attempt_id": first},
+        });
+        let (sender, mut notices) = mpsc::unbounded_channel::<serde_json::Value>();
+        let (release, parked) = tokio::sync::oneshot::channel::<()>();
+        let start = |parked: Option<tokio::sync::oneshot::Receiver<()>>| {
+            let hub = Arc::clone(&rig.hub);
+            let request = request.clone();
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut parked = parked;
+                crate::remote_pairing::serve(
+                    Some(&hub),
+                    Some(&Principal::Direct),
+                    &request,
+                    |_| async { Ok(()) },
+                    |body| {
+                        let parked = parked.take();
+                        let sender = sender.clone();
+                        async move {
+                            let _ = sender.send(serde_json::from_slice(&body).unwrap());
+                            // Hold delivery after the first notice.
+                            if let Some(parked) = parked {
+                                let _ = parked.await;
+                            }
+                            true
+                        }
+                    },
+                    std::future::pending(),
+                )
+                .await
+            })
+        };
+        let mut watcher = None;
+        if !subscribe_late {
+            watcher = Some(start(Some(parked)));
+            let notice = timeout(WAIT, notices.recv()).await.unwrap().unwrap();
+            assert_eq!(notice["attempt_id"], first);
+            assert_eq!(notice["state"], "connecting");
+        }
+        // The first attempt ends with the target's grant, and a retry starts.
+        rig.hub
+            .control_frame(
+                &link.control,
+                Frame::Done {
+                    window,
+                    outcome: wire::DoneOutcome::Granted,
+                },
+            )
+            .await;
+        let second = rig
+            .hub
+            .open_confirmer(&peer, &device, Class::Phone)
+            .await
+            .unwrap();
+        assert_ne!(second, first);
+        assert!(matches!(
+            link.next().await,
+            FedHeader::RemotePairOpen { .. }
+        ));
+        let watcher = match watcher {
+            Some(watcher) => {
+                release.send(()).unwrap();
+                watcher
+            }
+            None => start(None),
+        };
+        let outcome = timeout(WAIT, watcher)
+            .await
+            .expect("the named attempt's watch must end with its own terminal state")
+            .unwrap();
+        assert!(matches!(outcome, HandlerOutcome::Streamed));
+        drop(sender);
+        let mut last = None;
+        while let Some(notice) = notices.recv().await {
+            assert_eq!(
+                notice["attempt_id"], first,
+                "subscribe_late={subscribe_late}: the retry's events reached the first attempt's watch: {notice}"
+            );
+            last = Some(notice);
+        }
+        assert_eq!(
+            last.unwrap()["state"],
+            "granted",
+            "subscribe_late={subscribe_late}"
+        );
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
+/// Hold every slot of the target's control queue. The reservations bypass
+/// Tokio's cooperative budget, which would otherwise stop the loop early with
+/// slots still free.
+fn hold_queue(handle: &SessionHandle) -> Vec<fed_core::session::SessionSendPermit<'_>> {
+    use futures_util::FutureExt;
+    std::iter::from_fn(|| {
+        tokio::task::unconstrained(handle.reserve_send())
+            .now_or_never()
+            .map(Result::unwrap)
+    })
+    .collect()
+}
+
+/// The target's `done` is the confirmer's only final answer after `opened`.
+/// A queue that stays full past one enqueue deadline, then drains while the
+/// session lives on, still delivers it.
+#[tokio::test]
+async fn remote_pair_target_retries_its_terminal_until_queued() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    let live = rig.open_window(&mut link).await;
+    let window = rig.hub.target(rig.device.public()).unwrap();
+    let handle = link.control.handle.clone();
+    let held = hold_queue(&handle);
+    assert!(!held.is_empty());
+    let hub = Arc::clone(&rig.hub);
+    let end = tokio::spawn(async move {
+        hub.end_target(&window, RefusalCode::Expired.into()).await;
+    });
+    // `end_target` forgets the in-memory target and, in the same poll, starts
+    // queueing the terminal frames; wait for that before moving the clock.
+    timeout(WAIT, async {
+        while rig.hub.target(rig.device.public()).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    // Past both frames' three-second enqueue deadlines.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    drop(held);
+    tokio::time::resume();
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairRefused(wire::ControlRefusal::Window { window, code: RefusalCode::Expired }) if window == live)
+    );
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairDone { window, outcome: wire::DoneOutcome::NotGranted } if window == live)
+    );
+    timeout(WAIT, end).await.unwrap().unwrap();
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+/// A target whose store refuses to fence the window still answers the
+/// confirmer, from what the store says about a grant.
+#[tokio::test]
+async fn remote_pair_target_sends_its_terminal_when_invalidation_fails() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    let live = rig.open_window(&mut link).await;
+    let window = rig.hub.target(rig.device.public()).unwrap();
+    rig.db()
+        .execute_batch(
+            "CREATE TRIGGER refuse_mark_dead BEFORE UPDATE OF dead ON remote_pair_windows
+             BEGIN SELECT RAISE(ABORT, 'invalidation injected failure'); END",
+        )
+        .unwrap();
+    rig.hub
+        .end_target(&window, RefusalCode::Expired.into())
+        .await;
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairRefused(wire::ControlRefusal::Window { window, code: RefusalCode::Expired }) if window == live)
+    );
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairDone { window, outcome: wire::DoneOutcome::NotGranted } if window == live)
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
 #[tokio::test]
 async fn remote_pair_op_confirm_uses_typed_decision_only_on_unsupported_platform() {
     use std::future::{pending, ready};

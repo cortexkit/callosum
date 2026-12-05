@@ -262,6 +262,9 @@ fn run_command(
             consumer: consumer.into(),
         };
         let mut output = io::stdout().lock();
+        if let Command::AddAll { device } = command {
+            return add_all(&ops, device, &mut Input::interrupts_only(), &mut output).await;
+        }
         let Command::Add {
             target,
             device,
@@ -481,8 +484,9 @@ async fn execute(
             )
             .map_err(output_error)?;
         }
-        Command::AddAll { device } => add_all(ops, device, output).await?,
-        Command::Add { .. } => unreachable!("add uses the interactive ceremony"),
+        Command::Add { .. } | Command::AddAll { .. } => {
+            unreachable!("add and add-all handle Ctrl-C themselves")
+        }
     }
     Ok(())
 }
@@ -504,6 +508,14 @@ impl Input {
                 break;
             }
         });
+        Self {
+            answers,
+            ..Self::interrupts_only()
+        }
+    }
+
+    /// Ctrl-C only, for a command whose typed confirmation reads stdin itself.
+    fn interrupts_only() -> Self {
         let (sender, interrupts) = mpsc::channel(2);
         tokio::spawn(async move {
             loop {
@@ -515,7 +527,7 @@ impl Input {
             }
         });
         Self {
-            answers,
+            answers: mpsc::channel(1).1,
             interrupts,
             cancel_wait: CANCEL_WAIT,
         }
@@ -542,11 +554,14 @@ struct Selection {
     class: Class,
 }
 
-async fn add_all(ops: &DaemonOps, device: &str, output: &mut impl Write) -> Result<(), CliError> {
-    use crate::remote_pairing_batch::{BATCH_OPEN, BATCH_WATCH};
-    use fed_core::remote_pair_batch::{
-        BatchState, BatchWatchReply, PairedDeviceOpenReply, TargetState,
-    };
+async fn add_all(
+    ops: &DaemonOps,
+    device: &str,
+    input: &mut Input,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    use crate::remote_pairing_batch::{BATCH_CANCEL, BATCH_OPEN, BATCH_WATCH};
+    use fed_core::remote_pair_batch::{BatchState, BatchWatchReply, PairedDeviceOpenReply};
     let inventory = ops
         .call_management(DEVICES_READ_OPERATION, json!({}))
         .await
@@ -557,58 +572,158 @@ async fn add_all(ops: &DaemonOps, device: &str, output: &mut impl Write) -> Resu
         .cloned()
         .collect::<Vec<_>>();
     let selected = resolve_device(&devices, device, "paired phone or app")?;
-    let opened =
-        confirm_trust_op(ops, BATCH_OPEN, json!({"device": fingerprint(selected)?})).await?;
+    let open = confirm_trust_op(ops, BATCH_OPEN, json!({"device": fingerprint(selected)?}));
+    tokio::pin!(open);
+    let (opened, mut interrupted) = tokio::select! {
+        result = &mut open => (result, false),
+        signal = interrupt(&mut input.interrupts) => {
+            signal?;
+            // The daemon may already have started the batch. Its reply
+            // supplies the only batch id this command is allowed to cancel.
+            (open.await, true)
+        }
+    };
     let opened: PairedDeviceOpenReply =
-        serde_json::from_value(opened).map_err(|_| unreadable("batch open reply"))?;
-    let mut watch = ops
-        .subscribe_management(BATCH_WATCH, json!({"batch_id": opened.batch_id}))
-        .await
-        .map_err(ops_error)?;
-    while let Some(body) = watch.events().recv().await {
+        serde_json::from_value(opened?).map_err(|_| unreadable("batch open reply"))?;
+    let batch_id = serde_json::to_value(opened.batch_id).map_err(|_| unreadable("batch id"))?;
+    let shown_id = batch_id.as_str().unwrap_or_default().to_owned();
+    let read = |body: Vec<u8>| -> Result<BatchWatchReply, CliError> {
         let state: BatchWatchReply =
             serde_json::from_slice(&body).map_err(|_| unreadable("batch state"))?;
         if state.batch_id != opened.batch_id {
             return Err(unreadable("batch id in watch"));
         }
-        if state.state != BatchState::Ended {
-            continue;
-        }
-        for computer in state.targets {
-            let fingerprint = hex::encode(computer.fingerprint.0);
-            let result = match computer.state {
-                TargetState::Granted => "grant reported by computer",
-                TargetState::ResultUnknown => "result not observed",
-                state => state.as_str(),
-            };
-            let name = display_safe(&computer.name);
-            if let Some(code) = computer.code {
-                writeln!(
-                    output,
-                    "{name} ({}): {result} ({})",
-                    &fingerprint[..8],
-                    code.as_str()
-                )
-                .map_err(output_error)?;
-            } else {
-                writeln!(output, "{name} ({}): {result}", &fingerprint[..8])
-                    .map_err(output_error)?;
+        Ok(state)
+    };
+    if interrupted {
+        // Cancel before anything else can fail: the batch is running.
+        request_batch_cancel(ops, BATCH_CANCEL, &batch_id, &shown_id, output).await?;
+    }
+    let mut watch = ops
+        .subscribe_management(BATCH_WATCH, json!({"batch_id": batch_id}))
+        .await
+        .map_err(ops_error)?;
+    let mut latest: Option<BatchWatchReply> = None;
+    if !interrupted {
+        loop {
+            tokio::select! {
+                biased;
+                signal = interrupt(&mut input.interrupts) => { signal?; break; }
+                body = watch.events().recv() => {
+                    let Some(body) = body else {
+                        watch.closed().await.map_err(call_error).map_err(ops_error)?;
+                        return Err(unreadable("final batch result"));
+                    };
+                    let state = read(body)?;
+                    if state.state == BatchState::Ended {
+                        return report_batch(&state, output);
+                    }
+                    latest = Some(state);
+                }
             }
         }
+        interrupted = true;
+        request_batch_cancel(ops, BATCH_CANCEL, &batch_id, &shown_id, output).await?;
+    }
+    debug_assert!(interrupted);
+    // Report what the batch did once it settles; a second Ctrl-C stops waiting.
+    let deadline = time::sleep(input.cancel_wait);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            biased;
+            signal = interrupt(&mut input.interrupts) => { signal?; break; }
+            body = watch.events().recv() => {
+                let Some(body) = body else { break };
+                let state = read(body)?;
+                if state.state == BatchState::Ended {
+                    report_batch(&state, output)?;
+                    writeln!(output, "{BATCH_CANCEL_KEEPS_GRANTS}").map_err(output_error)?;
+                    return Ok(());
+                }
+                latest = Some(state);
+            }
+            () = &mut deadline => break,
+        }
+    }
+    if let Some(state) = &latest {
+        writeln!(output, "Last reported:").map_err(output_error)?;
+        report_targets(state, output)?;
+    }
+    writeln!(
+        output,
+        "Batch {shown_id}: cancellation requested; the final result isn't known yet. {BATCH_CANCEL_KEEPS_GRANTS}"
+    )
+    .map_err(output_error)?;
+    Err(CliError::new(EXIT_UNVERIFIED, ""))
+}
+
+/// What a batch cancel never does, said after any interrupted batch.
+const BATCH_CANCEL_KEEPS_GRANTS: &str = "Cancelling stops pairings that had not finished; it doesn't undo a grant a computer already reported.";
+
+async fn request_batch_cancel(
+    ops: &DaemonOps,
+    method: &str,
+    batch_id: &Value,
+    shown_id: &str,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    writeln!(output, "\nCancelling batch {shown_id}…")
+        .and_then(|_| output.flush())
+        .map_err(output_error)?;
+    if let Err(body) = ops
+        .call_management(method, json!({"batch_id": batch_id}))
+        .await
+    {
         writeln!(
             output,
-            "Batch {}.",
-            state.outcome.expect("ended batch has an outcome").as_str()
+            "The daemon did not accept cancellation: {}",
+            ops_error(body)
         )
         .map_err(output_error)?;
-        return Ok(());
     }
-    watch
-        .closed()
-        .await
-        .map_err(call_error)
-        .map_err(ops_error)?;
-    Err(unreadable("final batch result"))
+    Ok(())
+}
+
+fn report_batch(
+    state: &fed_core::remote_pair_batch::BatchWatchReply,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    report_targets(state, output)?;
+    writeln!(
+        output,
+        "Batch {}.",
+        state.outcome.expect("ended batch has an outcome").as_str()
+    )
+    .map_err(output_error)
+}
+
+fn report_targets(
+    state: &fed_core::remote_pair_batch::BatchWatchReply,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    use fed_core::remote_pair_batch::TargetState;
+    for computer in &state.targets {
+        let fingerprint = hex::encode(computer.fingerprint.0);
+        let result = match computer.state {
+            TargetState::Granted => "grant reported by computer",
+            TargetState::ResultUnknown => "result not observed",
+            state => state.as_str(),
+        };
+        let name = display_safe(&computer.name);
+        if let Some(code) = computer.code {
+            writeln!(
+                output,
+                "{name} ({}): {result} ({})",
+                &fingerprint[..8],
+                code.as_str()
+            )
+            .map_err(output_error)?;
+        } else {
+            writeln!(output, "{name} ({}): {result}", &fingerprint[..8]).map_err(output_error)?;
+        }
+    }
+    Ok(())
 }
 
 impl Selection {
@@ -713,7 +828,7 @@ async fn add(
     })?;
     let attempt_id =
         hex_id(&opened["attempt_id"]).ok_or_else(|| unreadable("pairing attempt id"))?;
-    let mut events = watch(ops);
+    let mut events = watch(ops, attempt_id);
     let outcome = if interrupted {
         None
     } else {
@@ -735,12 +850,15 @@ async fn add(
 
 type Watch = mpsc::Receiver<Result<Value, ErrorBody>>;
 
-fn watch(ops: &DaemonOps) -> Watch {
+/// Follow one attempt. Naming it keeps its result even when a newer attempt
+/// replaces it on the daemon before this watch reads it.
+fn watch(ops: &DaemonOps, attempt_id: &str) -> Watch {
     let ops = ops.clone();
     let (sender, events) = mpsc::channel(16);
+    let params = json!({"attempt_id": attempt_id});
     tokio::spawn(async move {
         let mut subscription = match ops
-            .subscribe_management(REMOTE_PAIRING_WATCH_OPERATION, json!({}))
+            .subscribe_management(REMOTE_PAIRING_WATCH_OPERATION, params)
             .await
         {
             Ok(subscription) => subscription,
@@ -780,9 +898,25 @@ fn finish(
 ) -> Result<Option<bool>, CliError> {
     let (heading, fallback) = match state {
         "granted" => {
-            writeln!(output, "Pairing granted. The device was paired.").map_err(output_error)?;
+            // The target's done proves only that the target committed the
+            // grant; the device may still have lost its own result.
+            writeln!(
+                output,
+                "Grant reported by {}: it paired {}. If {} doesn't show the pairing, use Check status on it.",
+                selected.target_name, selected.device_name, selected.device_name
+            )
+            .map_err(output_error)?;
             writeln!(output, "The device gets the actions its modules declare, plus any permission group configured for its class on the target.").map_err(output_error)?;
             return Ok(Some(true));
+        }
+        "result_unknown" => {
+            writeln!(
+                output,
+                "Pairing result unknown: {} did not report how the cancelled attempt ended, so {} may or may not be paired there. To check, use Check status on {}, or look for it in the paired devices on {}.",
+                selected.target_name, selected.device_name, selected.device_name, selected.target_name
+            )
+            .map_err(output_error)?;
+            return Ok(Some(false));
         }
         "declined" => ("Pairing declined", "The pairing was declined."),
         "expired" => (
@@ -949,7 +1083,7 @@ async fn cancel_and_follow(
             }
             event = events.recv(), if watching && final_event.is_none() => {
                 match event {
-                    Some(Ok(event)) if matches!(state_for(&event, attempt_id), Some("granted" | "declined" | "expired" | "cancelled" | "failed")) => final_event = Some(event),
+                    Some(Ok(event)) if matches!(state_for(&event, attempt_id), Some("granted" | "declined" | "expired" | "cancelled" | "failed" | "result_unknown")) => final_event = Some(event),
                     Some(Ok(_)) => {}
                     Some(Err(body)) => {
                         writeln!(output, "The daemon stopped reporting this pairing: {}", ops_error(body)).map_err(output_error)?;

@@ -1,5 +1,19 @@
 use super::*;
 
+/// Cancels for targets whose windows an ended or lost child leaves open.
+/// They are sent after the progress lock is released, all at once, so one
+/// full control queue neither holds up the batch nor delays the others.
+pub(super) type Cancels = Vec<(Control, wire::Window)>;
+
+pub(super) async fn send_cancels(cancels: Cancels) {
+    futures_util::future::join_all(
+        cancels
+            .iter()
+            .map(|(control, window)| control.send(Frame::Cancel(*window))),
+    )
+    .await;
+}
+
 impl RemotePairHub {
     pub(crate) async fn accept_batch(
         self: &Arc<Self>,
@@ -7,10 +21,12 @@ impl RemotePairHub {
         params: OfferAcceptParams,
     ) -> Result<(), &'static str> {
         let batch = self.named_offer(params.batch_id, caller)?;
-        let mut state = batch.progress.lock().await;
+        // Store revalidation runs before the progress lock is taken, so it
+        // never holds up the batch's other work.
         if !self.offer_admits(&batch, caller).await {
             return Err("fed_pairing_not_found");
         }
+        let mut state = batch.progress.lock().await;
         let offered: HashSet<_> = state
             .children
             .iter()
@@ -32,9 +48,9 @@ impl RemotePairHub {
             .offered
             .is_some_and(|at| Instant::now() >= at + OFFER_LIFETIME)
         {
-            batch
-                .end_unconfirmed(&mut state, BatchOutcome::Cancelled)
-                .await;
+            let cancels = batch.end_unconfirmed(&mut state, BatchOutcome::Cancelled);
+            drop(state);
+            send_cancels(cancels).await;
             return Ok(());
         }
         state.accepted = true;
@@ -80,54 +96,97 @@ impl RemotePairHub {
         Ok(())
     }
 
+    /// Open one accepted target. The progress lock is held only to read and
+    /// update the child: the store revalidation and the wait for the
+    /// target's control queue run without it, so one slow target can't hold
+    /// up the others, their frames, or the batch's cancellation.
     async fn open_child(&self, batch: &Batch, key: Key) {
-        let mut state = batch.progress.lock().await;
-        if state.phase != BatchState::Pairing || state.exiting == BatchOutcome::Cancelled {
-            return;
-        }
-        if !self.owner_live(batch).await {
-            batch
-                .end_unconfirmed(&mut state, BatchOutcome::Cancelled)
-                .await;
-            return;
-        }
-        let child = state
-            .children
-            .iter_mut()
-            .find(|c| *c.control.key.as_bytes() == key.0)
-            .expect("accepted child");
-        let control = child.control.clone();
-        let refusal = if !self.current_computer(&control).await || control.handle.is_closed() {
-            Some(TargetCode::TargetUnavailable)
-        } else if let Some(lease) = self.arbiter.target(&control, Some(batch.id)) {
-            child.lease = Some(lease);
-            let deadline = Instant::now() + WINDOW_LIFETIME;
-            child.deadline = Some(deadline);
-            if Self::send_under_owner(
-                batch,
-                &control,
-                deadline,
-                Frame::Open {
-                    device_key: *batch.device_key.as_bytes(),
-                    class: batch.class,
-                },
-            )
-            .await
-            {
-                None
-            } else {
-                control.unanswered_open.store(false, Ordering::Release);
-                Some(if batch.owner.ended().is_cancelled() {
-                    TargetCode::Expired
-                } else {
-                    TargetCode::TargetUnavailable
-                })
-            }
-        } else {
-            Some(TargetCode::Busy)
+        let open = |state: &Progress| {
+            state.phase == BatchState::Pairing && state.exiting != BatchOutcome::Cancelled
         };
-        if let Some(code) = refusal {
-            child.finish(TargetState::Skipped, Some(code));
+        let control = {
+            let state = batch.progress.lock().await;
+            if !open(&state) {
+                return;
+            }
+            state
+                .children
+                .iter()
+                .find(|c| *c.control.key.as_bytes() == key.0)
+                .expect("accepted child")
+                .control
+                .clone()
+        };
+        let owner_live = self.owner_live(batch).await;
+        let available =
+            owner_live && self.current_computer(&control).await && !control.handle.is_closed();
+        let deadline = {
+            let mut state = batch.progress.lock().await;
+            if !open(&state) {
+                return;
+            }
+            if !owner_live {
+                let cancels = batch.end_unconfirmed(&mut state, BatchOutcome::Cancelled);
+                drop(state);
+                send_cancels(cancels).await;
+                return;
+            }
+            let child = state
+                .children
+                .iter_mut()
+                .find(|c| *c.control.key.as_bytes() == key.0)
+                .expect("accepted child");
+            if child.state != TargetState::Waiting || child.lease.is_some() {
+                return;
+            }
+            let refusal = if !available {
+                Err(TargetCode::TargetUnavailable)
+            } else if let Some(lease) = self.arbiter.target(&control, Some(batch.id)) {
+                child.lease = Some(lease);
+                let deadline = Instant::now() + WINDOW_LIFETIME;
+                child.deadline = Some(deadline);
+                Ok(deadline)
+            } else {
+                Err(TargetCode::Busy)
+            };
+            match refusal {
+                Ok(deadline) => deadline,
+                Err(code) => {
+                    child.finish(TargetState::Skipped, Some(code));
+                    batch.settle(&mut state);
+                    return;
+                }
+            }
+        };
+        let sent = Self::send_under_owner(
+            batch,
+            &control,
+            deadline,
+            Frame::Open {
+                device_key: *batch.device_key.as_bytes(),
+                class: batch.class,
+            },
+        )
+        .await;
+        let mut state = batch.progress.lock().await;
+        if !sent {
+            control.unanswered_open.store(false, Ordering::Release);
+            // Unless the child already ended another way while the open was
+            // waiting for the queue.
+            if let Some(child) = state.children.iter_mut().find(|c| {
+                *c.control.key.as_bytes() == key.0
+                    && c.lease.is_some()
+                    && c.state == TargetState::Waiting
+            }) {
+                child.finish(
+                    TargetState::Skipped,
+                    Some(if batch.owner.ended().is_cancelled() {
+                        TargetCode::Expired
+                    } else {
+                        TargetCode::TargetUnavailable
+                    }),
+                );
+            }
         }
         batch.settle(&mut state);
     }
@@ -157,7 +216,6 @@ impl RemotePairHub {
         params: OfferReportParams,
     ) -> Result<(), &'static str> {
         let batch = self.named_offer(params.batch_id, caller)?;
-        let mut state = batch.progress.lock().await;
         if !self.offer_admits(&batch, caller).await {
             return Err("fed_pairing_not_found");
         }
@@ -165,23 +223,35 @@ impl RemotePairHub {
             id: params.window_id.0,
             generation: params.generation.0,
         };
-        if let Some(child) = state.children.iter_mut().find(|c| {
+        let reportable = |c: &Child| {
             *c.control.key.as_bytes() == params.target_key.0
                 && c.window == Some(window)
                 && c.live()
                 && c.state == TargetState::Opened
                 && c.report.is_none()
-        }) {
-            if !self.current_computer(&child.control).await
-                || !child.live()
-                || !batch.owner.admits(caller)
-            {
+        };
+        let control = {
+            let state = batch.progress.lock().await;
+            match state.children.iter().find(|c| reportable(c)) {
+                Some(child) => child.control.clone(),
+                None => return Ok(()),
+            }
+        };
+        if !self.current_computer(&control).await {
+            return Ok(());
+        }
+        {
+            let mut state = batch.progress.lock().await;
+            let Some(child) = state.children.iter_mut().find(|c| reportable(c)) else {
+                return Ok(());
+            };
+            if !batch.owner.admits(caller) {
                 return Ok(());
             }
             child.report = Some(params.transcript_hash);
-            self.compare(&batch, child).await;
             batch.settle(&mut state);
         }
+        self.compare(&batch, params.target_key.0).await;
         Ok(())
     }
 
@@ -189,119 +259,189 @@ impl RemotePairHub {
         let Some(batch) = self.batches.get(id) else {
             return;
         };
-        let mut state = batch.progress.lock().await;
-        let Some(child) = state
-            .children
-            .iter_mut()
-            .find(|c| c.control.matches(control) && c.lease.is_some())
-        else {
-            return;
-        };
+        // Revalidate before taking the lock; a store read must not hold up
+        // the batch's other targets.
         if !self.current_computer(control).await {
             return;
         }
-        if child.cancel_pending {
-            match frame {
-                Frame::Opened(window)
-                    if control
-                        .last_opened
-                        .fetch_max(window.generation.get(), Ordering::AcqRel)
-                        < window.generation.get() =>
-                {
-                    control.unanswered_open.store(false, Ordering::Release);
-                    control.send(Frame::Cancel(window)).await;
-                }
-                Frame::OpenRefused(_) => control.unanswered_open.store(false, Ordering::Release),
-                _ => return,
-            }
-            child.cancel_pending = false;
-            child.finish(TargetState::Skipped, Some(TargetCode::Expired));
-            batch.settle(&mut state);
-            return;
-        }
-        match frame {
-            Frame::Opened(window) if child.window.is_none() && child.live() => {
-                if control
-                    .last_opened
-                    .fetch_max(window.generation.get(), Ordering::AcqRel)
-                    >= window.generation.get()
-                {
-                    return;
-                }
-                control.unanswered_open.store(false, Ordering::Release);
-                child.state = TargetState::Opened;
-                child.window = Some(window);
-            }
-            Frame::OpenRefused(refusal) if child.window.is_none() && child.live() => {
-                control.unanswered_open.store(false, Ordering::Release);
-                let code = match refusal {
-                    wire::OpenRefusal::Plain(code) => target_code(code),
-                    wire::OpenRefusal::HourlyLimit(_) => TargetCode::Busy,
-                };
-                child.finish(TargetState::Skipped, Some(code));
-            }
-            Frame::Code { attempt, .. }
-                if child.live()
-                    && child.window == Some(attempt.window)
-                    && child.state == TargetState::Opened
-                    && child.proof.is_none() =>
-            {
-                child.proof = Some(attempt);
-                self.compare(&batch, child).await;
-            }
-            Frame::WindowRefused { window, code } if child.window == Some(window) => {
-                child.refusal.get_or_insert(code);
-            }
-            Frame::Done { window, outcome } if child.window == Some(window) => {
-                if outcome == wire::DoneOutcome::Granted {
-                    if child.verdict.is_none() {
-                        return;
+        let mut cancel = None;
+        let mut compare = false;
+        {
+            let mut state = batch.progress.lock().await;
+            let Some(child) = state
+                .children
+                .iter_mut()
+                .find(|c| c.control.matches(control) && c.lease.is_some())
+            else {
+                return;
+            };
+            if child.cancel_pending {
+                match frame {
+                    Frame::Opened(window)
+                        if control
+                            .last_opened
+                            .fetch_max(window.generation.get(), Ordering::AcqRel)
+                            < window.generation.get() =>
+                    {
+                        control.unanswered_open.store(false, Ordering::Release);
+                        cancel = Some(window);
                     }
-                    child.finish(TargetState::Granted, None);
-                } else if child.verdict.is_none() && child.refusal == Some(RefusalCode::Expired) {
-                    child.finish(TargetState::Expired, Some(TargetCode::Expired));
-                } else {
-                    child.finish(
-                        TargetState::NotGranted,
-                        Some(child.refusal.map_or(TargetCode::Failed, target_code)),
-                    );
+                    Frame::OpenRefused(_) => {
+                        control.unanswered_open.store(false, Ordering::Release)
+                    }
+                    _ => return,
+                }
+                child.cancel_pending = false;
+                child.finish(TargetState::Skipped, Some(TargetCode::Expired));
+            } else {
+                match frame {
+                    Frame::Opened(window) if child.window.is_none() && child.live() => {
+                        if control
+                            .last_opened
+                            .fetch_max(window.generation.get(), Ordering::AcqRel)
+                            >= window.generation.get()
+                        {
+                            return;
+                        }
+                        control.unanswered_open.store(false, Ordering::Release);
+                        child.state = TargetState::Opened;
+                        child.window = Some(window);
+                    }
+                    Frame::OpenRefused(refusal) if child.window.is_none() && child.live() => {
+                        control.unanswered_open.store(false, Ordering::Release);
+                        let code = match refusal {
+                            wire::OpenRefusal::Plain(code) => target_code(code),
+                            wire::OpenRefusal::HourlyLimit(_) => TargetCode::Busy,
+                        };
+                        child.finish(TargetState::Skipped, Some(code));
+                    }
+                    Frame::Code { attempt, .. }
+                        if child.live()
+                            && child.window == Some(attempt.window)
+                            && child.state == TargetState::Opened
+                            && child.proof.is_none() =>
+                    {
+                        child.proof = Some(attempt);
+                        compare = true;
+                    }
+                    Frame::WindowRefused { window, code } if child.window == Some(window) => {
+                        child.refusal.get_or_insert(code);
+                    }
+                    Frame::Done { window, outcome } if child.window == Some(window) => {
+                        if outcome == wire::DoneOutcome::Granted {
+                            if child.verdict.is_none() {
+                                // A grant before this computer confirmed is
+                                // ignored, unless a matching confirm is on its
+                                // way: then the target may have acted on it
+                                // before the match was recorded.
+                                let (Some(proof), Some(report), true) =
+                                    (child.proof, child.report, child.confirming)
+                                else {
+                                    return;
+                                };
+                                child.record_match(proof.window, report);
+                            }
+                            child.finish(TargetState::Granted, None);
+                        } else if child.verdict.is_none()
+                            && !child.confirming
+                            && child.refusal == Some(RefusalCode::Expired)
+                        {
+                            child.finish(TargetState::Expired, Some(TargetCode::Expired));
+                        } else {
+                            child.finish(
+                                TargetState::NotGranted,
+                                Some(child.refusal.map_or(TargetCode::Failed, target_code)),
+                            );
+                        }
+                    }
+                    _ => return,
                 }
             }
-            _ => return,
+            batch.settle(&mut state);
         }
-        batch.settle(&mut state);
+        if let Some(window) = cancel {
+            control.send(Frame::Cancel(window)).await;
+        }
+        if compare {
+            self.compare(&batch, *control.key.as_bytes()).await;
+        }
     }
 
-    async fn compare(&self, batch: &Batch, child: &mut Child) {
-        let (Some(proof), Some(report)) = (child.proof, child.report) else {
-            return;
+    /// Compare a child's two transcript hashes once both are known, and send
+    /// the target the verdict. Runs without the progress lock: the owner's
+    /// revalidation and the target's queue wait must not hold up the batch.
+    /// While a matching `confirm` is on its way, the child is marked
+    /// `confirming`, so a loss or a grant in that gap is handled as after a
+    /// match.
+    async fn compare(&self, batch: &Batch, key: [u8; 32]) {
+        let comparable = |c: &Child| {
+            *c.control.key.as_bytes() == key
+                && c.lease.is_some()
+                && c.state == TargetState::Opened
+                && c.verdict.is_none()
         };
-        if !self.owner_live(batch).await || !child.live() {
-            return;
-        }
-        if proof.transcript_hash != report.0 {
-            child.control.send(Frame::Cancel(proof.window)).await;
-            self.batch_alert(
-                batch.id,
-                child,
-                "the connection to this computer may have been intercepted",
-            );
-            child.finish(TargetState::Mismatch, None);
-        } else if Self::send_under_owner(
-            batch,
-            &child.control,
-            child.deadline.expect("live child has a deadline"),
-            Frame::Confirm {
-                attempt: proof,
-                decision: Decision::Confirm,
-            },
-        )
-        .await
+        let (control, proof, report, deadline) = {
+            let mut state = batch.progress.lock().await;
+            let Some(child) = state.children.iter_mut().find(|c| comparable(c)) else {
+                return;
+            };
+            let (Some(proof), Some(report)) = (child.proof, child.report) else {
+                return;
+            };
+            if child.confirming || !child.live() {
+                return;
+            }
+            let Some(deadline) = child.deadline else {
+                return;
+            };
+            child.confirming = proof.transcript_hash == report.0;
+            (child.control.clone(), proof, report, deadline)
+        };
+        let owner_live = self.owner_live(batch).await;
+        let matched = proof.transcript_hash == report.0;
+        let sent = owner_live
+            && matched
+            && Self::send_under_owner(
+                batch,
+                &control,
+                deadline,
+                Frame::Confirm {
+                    attempt: proof,
+                    decision: Decision::Confirm,
+                },
+            )
+            .await;
+        let mut cancel = false;
         {
-            child.record_match(proof.window, report);
-        } else {
-            child.control.send(Frame::Cancel(proof.window)).await;
-            child.finish(TargetState::Expired, Some(TargetCode::Expired));
+            let mut state = batch.progress.lock().await;
+            let Some(child) = state
+                .children
+                .iter_mut()
+                .find(|c| comparable(c) && c.window == Some(proof.window))
+            else {
+                return;
+            };
+            child.confirming = false;
+            if sent {
+                child.record_match(proof.window, report);
+            } else if !owner_live {
+                // As before: the owner's loss ends the batch elsewhere.
+            } else if !matched {
+                self.batch_alert(
+                    batch.id,
+                    child,
+                    "the connection to this computer may have been intercepted",
+                );
+                child.finish(TargetState::Mismatch, None);
+                cancel = true;
+            } else {
+                child.finish(TargetState::Expired, Some(TargetCode::Expired));
+                cancel = true;
+            }
+            batch.settle(&mut state);
+        }
+        if cancel {
+            control.send(Frame::Cancel(proof.window)).await;
         }
     }
 
@@ -319,7 +459,8 @@ impl RemotePairHub {
             .iter_mut()
             .find(|c| c.control.matches(control) && c.lease.is_some())
         {
-            child.lost(false).await;
+            // A lost control session gets no cancel.
+            let _ = child.lost(false);
             batch.settle(&mut state);
         }
     }
@@ -341,14 +482,17 @@ impl RemotePairHub {
 }
 
 impl Child {
-    async fn lost(&mut self, cancel: bool) {
-        if self.verdict.is_some() {
+    /// End a child whose attempt can no longer finish. With `cancel`, the
+    /// target's open window is returned for a cancel the caller sends once
+    /// the progress lock is released.
+    fn lost(&mut self, cancel: bool) -> Option<(Control, wire::Window)> {
+        if self.verdict.is_some() || self.confirming {
+            // The target may have granted on a confirm already sent.
             self.finish(TargetState::ResultUnknown, None);
+            None
         } else if let Some(window) = self.window {
-            if cancel {
-                self.control.send(Frame::Cancel(window)).await;
-            }
             self.finish(TargetState::Expired, Some(TargetCode::Expired));
+            cancel.then(|| (self.control.clone(), window))
         } else {
             self.cancel_pending = false;
             self.finish(
@@ -359,14 +503,19 @@ impl Child {
                     TargetCode::TargetUnavailable
                 }),
             );
+            None
         }
     }
 }
 
 impl Batch {
-    pub(super) async fn end_unconfirmed(&self, state: &mut Progress, outcome: BatchOutcome) {
+    /// End every child that hasn't settled. Returns the cancels to send once
+    /// the progress lock is released (see [`send_cancels`]).
+    #[must_use]
+    pub(super) fn end_unconfirmed(&self, state: &mut Progress, outcome: BatchOutcome) -> Cancels {
+        let mut cancels = Vec::new();
         if state.phase == BatchState::Ended {
-            return;
+            return cancels;
         }
         state.exiting = outcome;
         self.prompt_ended.cancel();
@@ -385,11 +534,12 @@ impl Batch {
                         TargetCode::Expired
                     }),
                 ),
-                TargetState::Opened => child.lost(true).await,
+                TargetState::Opened => cancels.extend(child.lost(true)),
                 _ => {}
             }
         }
         self.settle(state);
+        cancels
     }
 }
 
@@ -413,14 +563,14 @@ impl RemotePairHub {
                         .min(),
                 }
             };
-            tokio::select! {
+            let cancels = tokio::select! {
                 biased;
                 () = config.shutdown.cancelled() => return,
                 () = batch.owner.ended().cancelled(), if !device_lost => {
                     device_lost = true;
                     let mut state = batch.progress.lock().await;
                     let outcome = if state.phase == BatchState::Confirming { BatchOutcome::Declined } else { BatchOutcome::Cancelled };
-                    batch.end_unconfirmed(&mut state, outcome).await;
+                    batch.end_unconfirmed(&mut state, outcome)
                 },
                 () = async { match deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -429,21 +579,26 @@ impl RemotePairHub {
                     let mut state = batch.progress.lock().await;
                     let now = Instant::now();
                     match state.phase {
-                        BatchState::Confirming => batch.end_unconfirmed(&mut state, BatchOutcome::Declined).await,
+                        BatchState::Confirming => batch.end_unconfirmed(&mut state, BatchOutcome::Declined),
                         BatchState::Offered if state.offered.is_some_and(|at| now >= at + OFFER_LIFETIME) => {
-                            batch.end_unconfirmed(&mut state, BatchOutcome::Cancelled).await;
+                            batch.end_unconfirmed(&mut state, BatchOutcome::Cancelled)
                         },
                         BatchState::Pairing => {
-                            for child in &mut state.children {
-                                if child.deadline.is_some_and(|deadline| now >= deadline) { child.lost(true).await; }
-                            }
+                            let cancels = state
+                                .children
+                                .iter_mut()
+                                .filter(|child| child.deadline.is_some_and(|deadline| now >= deadline))
+                                .filter_map(|child| child.lost(true))
+                                .collect();
                             batch.settle(&mut state);
+                            cancels
                         },
-                        _ => {},
+                        _ => Vec::new(),
                     }
                 },
-                result = updates.changed() => if result.is_err() { return; },
-            }
+                result = updates.changed() => if result.is_err() { return; } else { Vec::new() },
+            };
+            send_cancels(cancels).await;
         }
         tokio::select! {
             () = config.shutdown.cancelled() => {},

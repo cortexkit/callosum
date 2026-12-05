@@ -820,6 +820,72 @@ async fn confirm_outcome(
     .await
 }
 
+#[tokio::test]
+async fn pairing_prompt_lifetime_computer_ends_with_the_answer_slot_or_window() {
+    for cancel_window in [false, true] {
+        let f = Fixture::new();
+        let _pairing = synced_registry(&f);
+        let hub = ceremony_hub(&f);
+        let id = hub.open(available()).unwrap().id;
+        let answer = hub.test_offer_answer(id);
+        hub.test_publish(
+            id,
+            WatchState::Code {
+                code: "082 917".into(),
+                confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            },
+        );
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (probe, mut dropped) = tokio::sync::mpsc::channel::<()>(1);
+        let task = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                confirm(
+                    Some(&hub),
+                    Some(&direct()),
+                    &confirm_request(id, true),
+                    |_| async move {
+                        entered.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                        drop(probe);
+                        Ok(())
+                    },
+                    std::future::pending(),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = if cancel_window {
+            assert_eq!(hub.cancel(id).unwrap(), Some(true));
+            Some(answer)
+        } else {
+            drop(answer);
+            None
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), dropped.recv())
+                .await
+                .expect("an ended computer attempt must drop its prompt")
+                .is_none()
+        );
+        let outcome = task.await.unwrap();
+        assert!(
+            matches!(outcome, HandlerOutcome::Error { ref code, .. } if code == "fed_pairing_not_pending"),
+            "{outcome:?}"
+        );
+        if let Some(answer) = answer {
+            assert!(
+                answer.await.is_err(),
+                "cancelled windows must not send an answer"
+            );
+        }
+    }
+}
+
 /// A watch that has started: its events arrive on `events`.
 struct Watching {
     events: tokio::sync::mpsc::Receiver<Value>,
@@ -1684,4 +1750,118 @@ async fn confirm_outcome_for(
         std::future::pending(),
     )
     .await
+}
+
+/// The daemon refuses an operator prompt over 200 Unicode scalars. An
+/// ordinary computer name with the remote pairing question, and a very long
+/// registry name, must still produce a prompt that fits, keeps the code, the
+/// computer's key and the question asked, and lets a yes reach the attempt.
+#[tokio::test]
+async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
+    let longest = "n".repeat(256);
+    for name in ["Office MacBook Pro (Work)", longest.as_str()] {
+        let f = Fixture::new();
+        let _pairing = synced_registry(&f);
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE rdv_registry_platform SET registry_name = ?1 WHERE peer_pubkey_hex = ?2",
+                rusqlite::params![name, available().to_hex()],
+            )
+            .unwrap();
+        let hub = ceremony_hub(&f);
+        let id = hub.open(available()).unwrap().id;
+        let answer = hub.test_offer_answer(id);
+        hub.test_publish(
+            id,
+            WatchState::Code {
+                code: "082 917".into(),
+                confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            },
+        );
+        let shown = std::sync::Mutex::new(None);
+        let outcome = confirm(
+            Some(&hub),
+            Some(&direct()),
+            &json!({"method": PAIRING_COMPUTER_CONFIRM_OPERATION,
+                "params": {"window_id": id, "match": true, "allow_remote_pairing": true}}),
+            |summary: String| {
+                let fits = summary.chars().count() <= 200;
+                *shown.lock().unwrap() = Some(summary);
+                std::future::ready(if fits {
+                    Ok(())
+                } else {
+                    Err(OperatorConfirmError::OperationInvalid)
+                })
+            },
+            std::future::pending(),
+        )
+        .await;
+        let summary = shown.into_inner().unwrap().unwrap();
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert!(
+            matches!(outcome, HandlerOutcome::Response(_)),
+            "{outcome:?}: {summary}"
+        );
+        assert!(matches!(
+            answer.await.unwrap(),
+            OperatorAnswer::Match {
+                allow_remote_pairing: true,
+                ..
+            }
+        ));
+        assert!(summary.contains("082 917"), "{summary}");
+        assert!(
+            summary.contains(&available().fingerprint()[..4]),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("confirm new phones and desktops"),
+            "{summary}"
+        );
+        assert!(summary.contains(&name[..8]), "{summary}");
+    }
+}
+
+/// Opening a window looks up only the selected computer instead of
+/// rebuilding the whole picker list: a registry row it doesn't need is
+/// never read, even one the picker list can't parse.
+#[tokio::test]
+async fn pairing_computer_open_reads_only_the_selected_computer() {
+    let f = Fixture::new();
+    let pairing = synced_registry(&f);
+    let hub = ceremony_hub(&f);
+    rusqlite::Connection::open(&f.path)
+        .unwrap()
+        .execute(
+            "UPDATE rdv_registry_platform SET capabilities = 'not a list' WHERE peer_pubkey_hex = ?1",
+            [revoked().to_hex()],
+        )
+        .unwrap();
+    assert!(
+        crate::store::rdv_cli_pairing_candidates(&f.path, f.local.public()).is_err(),
+        "the picker list reads every row"
+    );
+    let outcome = open(
+        Some(&pairing),
+        Some(&hub),
+        Some(&direct()),
+        &open_request(available()),
+    )
+    .await;
+    let HandlerOutcome::Response(body) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(serde_json::from_slice::<Value>(&body).unwrap()["window_id"].is_i64());
+    let refused = open(
+        Some(&pairing),
+        Some(&hub),
+        Some(&direct()),
+        &open_request(paired()),
+    )
+    .await;
+    assert!(
+        matches!(refused, HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"),
+        "{refused:?}"
+    );
 }

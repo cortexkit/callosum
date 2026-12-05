@@ -150,6 +150,18 @@ pub struct QrWindow {
 }
 
 impl QrWindow {
+    /// When the clock alone ends this window, in Unix ms: its lifetime while
+    /// open, its pending deadline once claimed. `None` once it has ended.
+    pub(crate) fn deadline_ms(&self) -> Option<u64> {
+        match self.state.as_str() {
+            "open" => Some(self.expires_at_ms),
+            "claimed" | "pending" => self
+                .claimed_at_ms
+                .map(|claimed| claimed.saturating_add(QR_PENDING_MS)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn release_build_suffix(&self) -> &'static str {
         if self.class == "phone" && self.attest_public_key.is_some() {
             " (release build verified)"
@@ -446,9 +458,10 @@ fn retirement_due(conn: &rusqlite::Connection, now: u64) -> rusqlite::Result<boo
 
 /// Read a window as `invalidate`, `expire` and `window` would leave it,
 /// without taking the write lock unless that retirement has work to do.
-/// Pollers call this every 200 ms for as long as a window is watched; nearly
-/// every tick finds nothing due, and a write transaction per tick would make
-/// each one queue behind the store's writers. `then` runs in the same
+/// Readers call this whenever a window may have changed, and every two
+/// seconds while a window is watched; nearly every read finds nothing due,
+/// and a write transaction per read would make each one queue behind the
+/// store's writers. `then` runs in the same
 /// transaction, so its reads see the same snapshot as the window.
 fn settled_window<T>(
     conn: &rusqlite::Connection,
@@ -456,13 +469,24 @@ fn settled_window<T>(
     now: u64,
     then: impl Fn(&rusqlite::Connection, Option<&QrWindow>) -> rusqlite::Result<T>,
 ) -> rusqlite::Result<(Option<QrWindow>, T)> {
+    settled_window_noting(conn, id, now, then).map(|(row, extra, _)| (row, extra))
+}
+
+/// [`settled_window`], also saying whether it retired anything, so an
+/// in-process caller can wake the window's other readers.
+fn settled_window_noting<T>(
+    conn: &rusqlite::Connection,
+    id: i64,
+    now: u64,
+    then: impl Fn(&rusqlite::Connection, Option<&QrWindow>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<(Option<QrWindow>, T, bool)> {
     {
         let read = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
         if !retirement_due(&read, now)? {
             let row = window(&read, Some(id))?;
             let extra = then(&read, row.as_ref())?;
             read.commit()?;
-            return Ok((row, extra));
+            return Ok((row, extra, false));
         }
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -473,7 +497,7 @@ fn settled_window<T>(
     tx.commit()?;
     #[cfg(test)]
     SETTLING_WRITES.with(|writes| writes.set(writes.get() + 1));
-    Ok((row, extra))
+    Ok((row, extra, true))
 }
 
 #[cfg(test)]
@@ -1020,6 +1044,54 @@ fn qr_confirm_attest(
 }
 
 impl FedStore {
+    /// Retire every QR window past its lifetime or pending deadline at `now`
+    /// (expired, secret cleared, audited), as its session or a watcher would.
+    /// A window nobody claimed or watches has neither, so retention runs this
+    /// before its cleanup. Only the clock retires a window here; an account
+    /// binding change is left to the window's owner. Takes the write lock
+    /// only when a window is due. Returns whether it retired anything.
+    pub(crate) fn qr_settle_due_windows(&self, now: u64) -> Result<bool, StoreError> {
+        let due = self.store.with_conn(|conn| {
+            conn.prepare_cached(concat!(
+                "SELECT EXISTS(SELECT 1 FROM qr_pairing_windows WHERE ",
+                due_windows!(),
+                ")"
+            ))?
+            .query_row(
+                rusqlite::params![sql_integer(now)?, false, sql_integer(QR_PENDING_MS)?],
+                |row| row.get::<_, bool>(0),
+            )
+        })?;
+        if !due {
+            return Ok(false);
+        }
+        with_write_transaction(self, |tx| expire(tx, now, false))?;
+        self.management_signals.qr_changed();
+        Ok(true)
+    }
+
+    /// Recover windows before accepting connections. Unclaimed QR windows can
+    /// still be used, but the previous process cannot deliver a pending result.
+    pub fn recover_pairing_windows(&self, now: u64) -> Result<(), StoreError> {
+        self.cpair_recover_after_restart(now)?;
+        self.remote_pair_recover()?;
+        with_write_transaction(self, |tx| {
+            let mut rows = tx
+                .prepare_cached(concat!(
+                    "UPDATE qr_pairing_windows SET state = 'expired', psk = zeroblob(32)
+                     WHERE state IN ('claimed', 'pending') RETURNING ",
+                    window_columns!()
+                ))?
+                .query_map([], window_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.sort_by_key(|row| row.id);
+            for row in rows {
+                audit(tx, &row, "expired", &typed_words_audit_hash(""), now)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Stage only a verified release-phone key for the current pending window.
     /// The CLI reads the same row, so its prompt and atomic grant see this proof.
     pub(crate) fn qr_record_attestation(
@@ -1047,18 +1119,24 @@ impl FedStore {
     }
 
     pub fn qr_expire_session(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
-        with_write_transaction(self, |tx| {
+        let mut retired = false;
+        let row = with_write_transaction(self, |tx| {
             if let Some(row) = window(tx, Some(id))? {
                 if matches!(row.state.as_str(), "claimed" | "pending") {
                     tx.execute(
-                        "UPDATE qr_pairing_windows SET state = 'expired' WHERE id = ?1",
+                        "UPDATE qr_pairing_windows SET state = 'expired', psk = zeroblob(32) WHERE id = ?1",
                         [id],
                     )?;
                     audit(tx, &row, "expired", &typed_words_audit_hash(""), now)?;
+                    retired = true;
                 }
             }
             window(tx, Some(id))
-        })
+        })?;
+        if retired {
+            self.management_signals.qr_changed();
+        }
+        Ok(row)
     }
     /// Always issue the same window lookup, including when no window is open.
     /// Admission only reads: expired or rebound windows are retired by their
@@ -1103,7 +1181,9 @@ impl FedStore {
         now: u64,
         failed_trials: i64,
     ) -> Result<QrClaimOutcome, StoreError> {
-        with_write_transaction(self, |tx| {
+        // A claim, a foreign attempt or a retirement here all change what a
+        // window's readers show.
+        let outcome = with_write_transaction(self, |tx| {
             let now = now.max(crate::qr_pairing::now_ms());
             invalidate(tx, now)?;
             expire(tx, now, false)?;
@@ -1178,23 +1258,26 @@ impl FedStore {
                 foreign_attempt_recorded: false,
                 device_name: claimed.then_some(name).flatten(),
             })
-        })
+        })?;
+        self.management_signals.qr_changed();
+        Ok(outcome)
     }
 
     pub fn qr_pending(&self, id: i64, hash: &[u8; 32]) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| Ok(conn.execute("UPDATE qr_pairing_windows SET state = 'pending', words_hash = ?2 WHERE id = ?1 AND state = 'claimed'", rusqlite::params![id, hash.as_slice()])? == 1))
+        let pending = self.store.with_conn(|conn| Ok(conn.execute("UPDATE qr_pairing_windows SET state = 'pending', words_hash = ?2 WHERE id = ?1 AND state = 'claimed'", rusqlite::params![id, hash.as_slice()])? == 1))?;
+        if pending {
+            self.management_signals.qr_changed();
+        }
+        Ok(pending)
     }
 
-    /// The quarantined session's view of its window, polled every 200 ms. It
-    /// runs on the daemon's shared connection, so it takes the write lock
-    /// only when a window is due to be retired or a lost account binding
-    /// leaves account rows to clear.
     /// `callosum.pairing_cancel` for a QR window: an active window (open,
-    /// claimed or pending) expires, its PSK is cleared, and a quarantined
-    /// session sees it on its next poll and sends `fed_pairing_expired`.
+    /// claimed or pending) expires, its PSK is cleared, and its quarantined
+    /// session and watchers are woken to report it; the session sends
+    /// `fed_pairing_expired`.
     /// `None` when no QR window has that id; otherwise whether one ended.
     pub fn qr_cancel(&self, id: i64, now: u64) -> Result<Option<bool>, StoreError> {
-        with_write_transaction(self, |tx| {
+        let ended = with_write_transaction(self, |tx| {
             let Some(row) = window(tx, Some(id))?.filter(|row| row.id == id) else {
                 return Ok(None);
             };
@@ -1207,16 +1290,32 @@ impl FedStore {
             )?;
             audit(tx, &row, "cancelled", &typed_words_audit_hash(""), now)?;
             Ok(Some(true))
-        })
+        })?;
+        if ended == Some(true) {
+            self.management_signals.qr_changed();
+        }
+        Ok(ended)
     }
 
+    /// The quarantined session's view of its window. It runs on the daemon's
+    /// shared connection, so it takes the write lock only when a window is
+    /// due to be retired or a lost account binding leaves account rows to
+    /// clear.
     pub fn qr_session_window(&self, id: i64, now: u64) -> Result<Option<QrWindow>, StoreError> {
-        self.store
-            .with_conn(|conn| Ok(settled_window(conn, id, now, |_, _| Ok(()))?.0))
+        let (row, (), retired) = self
+            .store
+            .with_conn(|conn| settled_window_noting(conn, id, now, |_, _| Ok(())))?;
+        if retired {
+            self.management_signals.qr_changed();
+        }
+        Ok(row)
     }
 
     pub fn qr_select_credential(&self, path: Option<&Path>, now: u64) -> Result<(), StoreError> {
-        with_registry_write_transaction(self, None, |tx| select_credential(tx, path, now))
+        with_registry_write_transaction(self, None, |tx| select_credential(tx, path, now))?;
+        // A changed account binding retires every window.
+        self.management_signals.qr_changed();
+        Ok(())
     }
 
     pub fn qr_select_vault_credential(&self, available: bool, now: u64) -> Result<(), StoreError> {
@@ -1227,7 +1326,9 @@ impl FedStore {
                 [available],
             )?;
             invalidate(tx, now)
-        })
+        })?;
+        self.management_signals.qr_changed();
+        Ok(())
     }
 
     #[cfg(test)]
