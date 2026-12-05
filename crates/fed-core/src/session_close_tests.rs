@@ -872,6 +872,26 @@ async fn authenticated_events_are_delivered_during_the_linger() {
     ));
 }
 
+/// After short reads the linger still discards no more than its allowance:
+/// the last read asks only for what is left of it.
+#[tokio::test(start_paused = true)]
+async fn closing_linger_allowance_holds_after_short_reads() {
+    let (driver, handle, _events, _peer, _noise, script) = scripted_driver().await;
+    script.lock().unwrap().peer_ignores_close = true;
+    handle.bye("fed_shutdown").await.unwrap();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    {
+        let mut script = script.lock().unwrap();
+        script.bytes.extend(vec![0u8; 2 * CLOSE_LINGER_BYTES]);
+        // One read a byte short of the discard buffer leaves the allowance
+        // one byte short of a whole number of full reads.
+        script.cuts.push_back(16 * 1024 - 1);
+    }
+    assert!(futures_util::poll!(run.as_mut()).is_ready());
+    assert_eq!(script.lock().unwrap().bytes.len(), CLOSE_LINGER_BYTES);
+}
+
 /// A fence still ends a close at once, even while it lingers.
 #[tokio::test(start_paused = true)]
 async fn fence_ends_a_lingering_close() {

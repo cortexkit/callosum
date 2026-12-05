@@ -2784,7 +2784,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Linger<S> {
             let mut discard = vec![0u8; 16 * 1024];
             let mut discarded = 0;
             while discarded < CLOSE_LINGER_BYTES {
-                match reader.read(&mut discard).await {
+                // Ask for no more than is left of the allowance, so short
+                // reads cannot carry the total past it.
+                let wanted = discard.len().min(CLOSE_LINGER_BYTES - discarded);
+                match reader.read(&mut discard[..wanted]).await {
                     Ok(0) | Err(_) => return,
                     Ok(count) => discarded += count,
                 }
