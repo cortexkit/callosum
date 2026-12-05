@@ -23,9 +23,10 @@ pub trait ControlCredentials: Send + Sync + 'static {
     /// missing or unreadable. Report pending approval via `waiting_for_approval`.
     fn credential(&self) -> Result<ControlCredential, ControlError>;
 
-    /// Subscribe to changes that can end the unenrolled state. Notify after
-    /// publishing enrollment or pending-approval state. Without a receiver,
-    /// an unenrolled engine stays parked until shutdown.
+    /// Subscribe to changes in the active credential or pending enrollment.
+    /// Notify after publication; the engine re-reads both and ends an open
+    /// session if the credential binding changed or approval now blocks it.
+    /// Without a receiver, an unenrolled engine stays parked until shutdown.
     fn enrollment_changes(&self) -> Option<watch::Receiver<()>> {
         None
     }
@@ -264,6 +265,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     .await
                     .and_then(std::convert::identity);
                 let mut healthy_since = None;
+                let mut credential_replaced = false;
                 let mut rejected_bearer = None;
                 let prepared = match waiting {
                     Ok(true) => {
@@ -308,7 +310,11 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                                 generation,
                                 relay_requests,
                                 candidates.as_deref_mut(),
-                                &mut healthy_since,
+                                SessionProgress {
+                                    healthy_since: &mut healthy_since,
+                                    enrollment_changes: enrollment_changes.as_mut(),
+                                    credential_replaced: &mut credential_replaced,
+                                },
                             )
                             .await;
                         if matches!(result, Err(ControlError::CredentialExpired)) {
@@ -318,6 +324,12 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     }
                     Err(error) => Err(error),
                 };
+                if credential_replaced {
+                    renewal_enabled.send_replace(false);
+                    backoff = CONTROL_BACKOFF_INITIAL;
+                    deterministic_refusal.reset();
+                    continue;
+                }
                 backoff = backoff_after_session(
                     backoff,
                     outcome.is_ok(),
@@ -382,13 +394,18 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         relay_requests: &mut RelayControlReceiver,
         candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
     ) -> Result<(), ControlError> {
+        let mut enrollment_changes = self.credentials.enrollment_changes();
         let (generation, credential) = self.prepare_session().await?;
         self.run_session_with_credential(
             &credential,
             generation,
             relay_requests,
             candidate_updates,
-            &mut None,
+            SessionProgress {
+                healthy_since: &mut None,
+                enrollment_changes: enrollment_changes.as_mut(),
+                credential_replaced: &mut false,
+            },
         )
         .await
     }
@@ -408,7 +425,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         reconnect_generation: u64,
         relay_requests: &mut RelayControlReceiver,
         candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
-        healthy_since: &mut Option<Instant>,
+        progress: SessionProgress<'_>,
     ) -> Result<(), ControlError> {
         // Dial even when the token's expiry is in the local past: the service
         // judges expiry, and a 401 or 4003 device_token_expired enters renewal.
@@ -483,7 +500,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         .await
         .map_err(|_| ControlError::Protocol("hello challenge timeout".to_string()))??;
 
-        run_authenticated_control_session(
+        run_monitored_control_session(
             &mut ws,
             self,
             credential,
@@ -492,7 +509,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
             reconnect_generation,
             relay_requests,
             candidate_updates,
-            healthy_since,
+            progress,
         )
         .await
     }
@@ -636,6 +653,71 @@ impl ControlSocketLiveness {
     }
 }
 
+struct SessionProgress<'a> {
+    healthy_since: &'a mut Option<Instant>,
+    enrollment_changes: Option<&'a mut watch::Receiver<()>>,
+    credential_replaced: &'a mut bool,
+}
+
+impl SessionProgress<'_> {
+    fn needs_credential_refresh(&self) -> bool {
+        self.enrollment_changes
+            .as_ref()
+            .is_some_and(|changes| changes.has_changed().unwrap_or(false))
+    }
+
+    async fn refresh_credential<H: ControlHooks>(
+        &mut self,
+        client: &ControlClient<'_, H>,
+        credential: &ControlCredential,
+        claims: &DeviceTokenClaims,
+    ) -> Result<bool, ControlError> {
+        if let Some(changes) = self.enrollment_changes.as_deref_mut() {
+            changes.borrow_and_update();
+        }
+        let credentials = Arc::clone(&client.credentials);
+        *self.credential_replaced = blocking_control_unit({
+            let pin = credential.account_signing_key.clone();
+            let binding = (
+                claims.account_id.clone(),
+                claims.x25519_pubkey_hex.clone(),
+                claims.token_id.clone(),
+                claims.token_version.clone(),
+            );
+            move || {
+                if credentials.waiting_for_approval()? {
+                    return Ok(true);
+                }
+                let updated = match credentials.credential() {
+                    Ok(updated) => updated,
+                    Err(ControlError::NotEnrolled) => return Ok(true),
+                    Err(error) => return Err(error),
+                };
+                let claims = decode_device_token_claims(&updated.device_token)?;
+                Ok(updated.account_signing_key != pin
+                    || (
+                        claims.account_id,
+                        claims.x25519_pubkey_hex,
+                        claims.token_id,
+                        claims.token_version,
+                    ) != binding)
+            }
+        })
+        .await??;
+        Ok(*self.credential_replaced)
+    }
+}
+
+async fn enrollment_changed(changes: Option<&mut watch::Receiver<()>>) {
+    if let Some(changes) = changes {
+        if changes.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+#[cfg(feature = "test-probes")]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_authenticated_control_session<W, E, H: ControlHooks>(
     ws: &mut W,
@@ -645,7 +727,7 @@ pub async fn run_authenticated_control_session<W, E, H: ControlHooks>(
     challenge: ChallengeBody,
     reconnect_generation: u64,
     relay_requests: &mut RelayControlReceiver,
-    mut candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
+    candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
     healthy_since: &mut Option<Instant>,
 ) -> Result<(), ControlError>
 where
@@ -653,7 +735,45 @@ where
     W::Error: fmt::Display,
     E: fmt::Display,
 {
+    run_monitored_control_session(
+        ws,
+        client,
+        credential,
+        claims,
+        challenge,
+        reconnect_generation,
+        relay_requests,
+        candidate_updates,
+        SessionProgress {
+            healthy_since,
+            enrollment_changes: None,
+            credential_replaced: &mut false,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_monitored_control_session<W, E, H: ControlHooks>(
+    ws: &mut W,
+    client: &ControlClient<'_, H>,
+    credential: &ControlCredential,
+    claims: &DeviceTokenClaims,
+    challenge: ChallengeBody,
+    reconnect_generation: u64,
+    relay_requests: &mut RelayControlReceiver,
+    mut candidate_updates: Option<&mut watch::Receiver<H::Candidates>>,
+    mut progress: SessionProgress<'_>,
+) -> Result<(), ControlError>
+where
+    W: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
+    W::Error: fmt::Display,
+    E: fmt::Display,
+{
     let result = async {
+        if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
+            return Ok(());
+        }
         let local_pubkey = client.identity.public_key();
         let mut state = SessionState::new();
         let context = HelloPopContext::new(
@@ -681,7 +801,7 @@ where
         // resync mark must be durable before the loop accepts freshness or reports Connected.
         client.host.commit_reconnect(reconnect_generation).await?;
         client.host.status(ControlStatus::Connected);
-        *healthy_since = Some(Instant::now());
+        *progress.healthy_since = Some(Instant::now());
         // The count is what this node SENT, returned by send_candidate_update.
         // `state.local_candidates` is NOT that: it is the service's mirror of us,
         // assigned only from the registry row matching our own key, which arrives
@@ -714,6 +834,9 @@ where
         let serving = candidate_updates.is_some();
         let mut candidate_producer_open = serving;
         loop {
+            if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
+                return Ok(());
+            }
             tokio::select! {
                 () = client.shutdown.cancelled() => return Ok(()),
                 _ = candidate_retry.tick(), if !state.pending_candidates.is_empty() => {
@@ -769,6 +892,9 @@ where
                     // Read only already-buffered frames, with a fixed budget so
                     // continuous input cannot starve heartbeat adjudication.
                     for _ in 0..32 {
+                        if progress.needs_credential_refresh() {
+                            break;
+                        }
                         let Some(message) = ws.next().now_or_never() else { break; };
                         let context = ControlSessionContext { client, credential, claims, serving };
                         if !process_control_message(ws, context, &mut state, &mut pending_relay, &mut liveness, message).await? {
@@ -779,7 +905,21 @@ where
                         write_control_message(ws, Message::Ping(Vec::new().into())).await?;
                     }
                 }
-                message = ws.next() => {
+                incoming = async {
+                    // A change already signaled when a frame is ready must be
+                    // checked before applying that frame under the old pin.
+                    tokio::select! {
+                        biased;
+                        () = enrollment_changed(progress.enrollment_changes.as_deref_mut()) => None,
+                        message = ws.next() => Some(message),
+                    }
+                } => {
+                    let Some(message) = incoming else {
+                        if progress.refresh_credential(client, credential, claims).await? {
+                            return Ok(());
+                        }
+                        continue;
+                    };
                     let context = ControlSessionContext { client, credential, claims, serving };
                     if !process_control_message(ws, context, &mut state, &mut pending_relay, &mut liveness, message).await? {
                         break;

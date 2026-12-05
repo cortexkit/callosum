@@ -38,6 +38,10 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod lifecycle {
+    include!("lifecycle_tests.rs");
+}
+
 const ACCOUNT: &str = "scripted-account";
 
 impl RegistryStore for MemoryStore {
