@@ -65,7 +65,7 @@ use fed_core::{
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use subc_protocol::BindIdentity;
 use tokio::{
-    sync::{oneshot, watch, Notify, RwLock},
+    sync::{mpsc, oneshot, watch, Notify, RwLock},
     time::Instant,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -1165,6 +1165,10 @@ pub(crate) struct SubscriptionRelay {
     closing: AtomicBool,
     lane: StdMutex<LaneState>,
     lane_wake: Arc<Notify>,
+    /// Refusals decided while handling an inbound frame, written in order by
+    /// their own task so the session's frame loop never waits for an audit
+    /// row (see [`run_refusals`]).
+    refusals: mpsc::Sender<RefusalJob>,
     /// Stops this relay's background tasks when it is dropped.
     shutdown: CancellationToken,
 }
@@ -1183,6 +1187,7 @@ impl SubscriptionRelay {
         parts: RelayParts,
         own_declared_operations: Option<declared_operations::OwnDeclaredOperations>,
     ) -> Arc<Self> {
+        let (refusals, refusal_jobs) = mpsc::channel(REFUSAL_QUEUE);
         let relay = Arc::new(Self {
             peer_fp: parts.peer.public_key.fingerprint(),
             peer: parts.peer,
@@ -1202,8 +1207,10 @@ impl SubscriptionRelay {
             closing: AtomicBool::new(false),
             lane: StdMutex::new(LaneState::default()),
             lane_wake: Arc::new(Notify::new()),
+            refusals,
             shutdown: CancellationToken::new(),
         });
+        tokio::spawn(run_refusals(Arc::downgrade(&relay), refusal_jobs));
         tokio::spawn(run_notice_pump(
             Arc::downgrade(&relay),
             Arc::clone(&relay.lane_wake),
@@ -1265,15 +1272,47 @@ impl SubscriptionRelay {
     ) {
         let timings = crate::subc::PeerDispatchTimings::new();
         match self.admit(&module, &op, &body) {
-            Err(code) => self.refuse(id, &module, &op, code).await,
+            Err(code) => self.queue_refusal(id, module, op, code).await,
             Ok(admitted) => {
                 if self
                     .start_dispatch(id, &module, &op, admitted, timings)
                     .is_none()
                 {
-                    self.refuse(id, &module, &op, FED_TARGET_UNAVAILABLE).await;
+                    self.queue_refusal(id, module, op, FED_TARGET_UNAVAILABLE)
+                        .await;
                 }
             }
+        }
+    }
+
+    /// Refuse `id` without holding the caller (the session's frame loop) while
+    /// the refusal's audit row is written. Refusals are written in the order
+    /// they were queued, each row before its frame. The queue is bounded, so a
+    /// peer that floods refused subscribes is slowed to the store's pace.
+    async fn queue_refusal(&self, id: u64, module: String, op: String, code: &'static str) {
+        let job = RefusalJob::Refuse {
+            id,
+            module,
+            op,
+            code,
+        };
+        // The refusal task is gone only if it panicked; refuse inline.
+        if let Err(mpsc::error::SendError(RefusalJob::Refuse {
+            id,
+            module,
+            op,
+            code,
+        })) = self.refusals.send(job).await
+        {
+            self.refuse(id, &module, &op, code).await;
+        }
+    }
+
+    /// Wait until every refusal queued so far has been written.
+    async fn flush_refusals(&self) {
+        let (done, flushed) = oneshot::channel();
+        if self.refusals.send(RefusalJob::Flush(done)).await.is_ok() {
+            let _ = flushed.await;
         }
     }
 
@@ -1747,7 +1786,9 @@ impl SubscriptionRelay {
             }
         };
         match action {
-            Action::Cancel { module, op } => self.refuse(id, &module, &op, FED_CANCELLED).await,
+            Action::Cancel { module, op } => {
+                self.queue_refusal(id, module, op, FED_CANCELLED).await
+            }
             Action::End => {
                 self.end(id, END_UNSUBSCRIBED).await;
             }
@@ -1958,8 +1999,10 @@ impl SubscriptionRelay {
     }
 
     /// The session is gone: release every subscription's module side and
-    /// record each as ended `session_closed`, without frames.
+    /// record each as ended `session_closed`, without frames. Refusals still
+    /// queued are written first, so none loses its audit row with the relay.
     pub(crate) async fn close_session(&self) {
+        self.flush_refusals().await;
         self.end_all(END_SESSION_CLOSED).await;
     }
 
@@ -2320,6 +2363,45 @@ impl SubscriptionRelay {
 /// Receipts of laned notices, each resolving to its subscription once the
 /// notice was written or dropped.
 type LanedNotices = FuturesUnordered<BoxFuture<'static, Arc<ServedSubscription>>>;
+
+/// Most refusals waiting for their audit rows before the session's frame
+/// loop waits for room.
+const REFUSAL_QUEUE: usize = 64;
+
+enum RefusalJob {
+    Refuse {
+        id: u64,
+        module: String,
+        op: String,
+        code: &'static str,
+    },
+    /// Resolved once every refusal queued before it was written.
+    Flush(oneshot::Sender<()>),
+}
+
+/// Write queued refusals in order: each audit row, then its frame. The task
+/// holds the relay weakly, so it never keeps a closed session alive; it ends
+/// when the relay, and with it the queue's sender, is dropped.
+async fn run_refusals(relay: Weak<SubscriptionRelay>, mut jobs: mpsc::Receiver<RefusalJob>) {
+    while let Some(job) = jobs.recv().await {
+        match job {
+            RefusalJob::Refuse {
+                id,
+                module,
+                op,
+                code,
+            } => {
+                let Some(relay) = relay.upgrade() else {
+                    return;
+                };
+                relay.refuse(id, &module, &op, code).await;
+            }
+            RefusalJob::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
 
 /// The body of `end {module_error}`: the module's error body rewrapped as for
 /// a call's error terminal, so a module cannot forge a `fed_` code. A body
@@ -3227,6 +3309,37 @@ mod tests {
         fixture.cleanup();
     }
 
+    // A refused subscribe must not hold the session's frame loop while its
+    // audit row waits for the store: `on_subscribe` returns at once, and the
+    // refusal frame still goes out only after its row is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_subscribe_does_not_hold_the_frame_loop_on_its_audit_row() {
+        let mut fixture = Fixture::new(16);
+        // SQLite's write lock, taken from a second connection, makes the
+        // refusal row wait. The store's busy timeout is 5 s, longer than the
+        // bound below, so an inline append would still be waiting.
+        let writer = rusqlite::Connection::open(fixture.dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let returned = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.subscribe_to(1, "other", WATCH, BODY),
+        )
+        .await;
+        let early_frame = fixture.sent.try_recv().ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            returned.is_ok(),
+            "the refusal held the frame loop while its row waited for the store"
+        );
+        assert!(
+            early_frame.is_none(),
+            "the refusal frame went out before its row: {early_frame:?}"
+        );
+        fixture
+            .expect_refused_undispatched(1, FED_UNKNOWN_MODULE)
+            .await;
+        fixture.cleanup();
+    }
     #[tokio::test]
     async fn consumed_subscribe_is_refused_not_exposed_before_dispatch() {
         let mut fixture = Fixture::new(8);
