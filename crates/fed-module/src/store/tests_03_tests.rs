@@ -62,6 +62,75 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
+    /// An origin may carry the same confirmations on every call. Once they are
+    /// stored, repeating them must cost no write and no commit, while a frame
+    /// that does extend the stored ranges still commits once.
+    #[cfg(test)]
+    #[test]
+    fn repeated_unchanged_confirmations_make_no_commit() {
+        let dir = temp_dir("ledger-confirmed-unchanged");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-confirmed-unchanged";
+        let incarnation = "11111111-1111-4111-8111-111111111111";
+        for seq in 1..=4 {
+            let effect = EffectRef {
+                incarnation: incarnation.into(),
+                seq,
+            };
+            store
+                .ledger_admit_typed(
+                    peer,
+                    &effect,
+                    4096,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .unwrap();
+            store
+                .ledger_record(peer, &effect, "response", b"ok", false, 0)
+                .unwrap();
+        }
+        let range = |to| {
+            [fed_core::frame::ConfirmedRange {
+                incarnation: incarnation.into(),
+                from: 1,
+                to,
+            }]
+        };
+        store.ledger_apply_confirmed_ranges(peer, &range(3)).unwrap();
+        let commits = store.count_writer_commits();
+        for _ in 0..5 {
+            store.ledger_apply_confirmed_ranges(peer, &range(3)).unwrap();
+        }
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            0,
+            "an unchanged confirmation must not commit"
+        );
+        store.ledger_apply_confirmed_ranges(peer, &range(4)).unwrap();
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            1,
+            "a confirmation that extends the stored ranges commits once"
+        );
+        store.ledger_prune_due(peer, 100, 100).unwrap();
+        for seq in 1..=4 {
+            let effect = EffectRef {
+                incarnation: incarnation.into(),
+                seq,
+            };
+            assert_eq!(
+                store.ledger_lookup_capped(peer, &effect, 4096).unwrap(),
+                CappedLedgerAnswer::Confirmed,
+                "seq {seq} must stay confirmed"
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
     #[cfg(test)]
     #[test]
     fn capped_lookup_keeps_range_pruned_rows_confirmed_and_orphans_incomplete() {

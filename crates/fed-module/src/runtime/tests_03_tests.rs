@@ -750,6 +750,13 @@
                 true
             })
             .unwrap();
+        // Recorded, so confirming it changes the stored ranges: a confirmation
+        // that leaves them as they are is answered without a commit. The
+        // empty body fits the one-byte reservation above.
+        harness
+            .store
+            .ledger_record(&harness.peer_fp, &effect, "response", b"", false, 0)
+            .unwrap();
         let commits = harness.store.durable_transaction_commit_count();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let (held_tx, held_rx) = oneshot::channel();
