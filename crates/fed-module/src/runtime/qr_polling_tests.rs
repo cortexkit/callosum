@@ -332,6 +332,52 @@ fn qr_transport_end_at_restart_retires_pending_window() {
     assert_qr_attempt_retired(&fixture, id, words);
 }
 
+/// The quarantined socket wakes on an in-process change to its window
+/// instead of finding it on a 200 ms poll.
+#[tokio::test]
+async fn quarantine_wakes_on_an_in_process_change() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let (mut phone, mut responder) = tokio::io::duplex(4096);
+    let (mut initiator, message1) = first(&fixture);
+    send_record(&mut phone, &message1).await;
+    let accepted = crate::qr_pairing::accept(
+        &mut responder,
+        &fixture.local,
+        &[],
+        fixture.store.clone(),
+        "192.0.2.1:3".parse().unwrap(),
+        &TrialLimits::default(),
+    )
+    .await
+    .unwrap();
+    initiator
+        .read_message(&record(&mut phone).await.unwrap(), &mut [])
+        .unwrap();
+    tokio::time::pause();
+    let session = tokio::spawn(crate::qr_pairing::quarantine(
+        responder,
+        accepted.noise,
+        accepted.pending.unwrap(),
+        fixture.store.clone(),
+        Arc::default(),
+    ));
+    // Let the session take its first look at the window.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(fixture.store.qr_cancel(id, now_ms()).unwrap(), Some(true));
+    tokio::time::timeout(Duration::from_secs(30), session)
+        .await
+        .expect("a cancelled window must end its session")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "the session found the cancel after {:?}",
+        started.elapsed()
+    );
+    drop(phone);
+}
+
 fn assert_qr_attempt_retired(fixture: &Fixture, id: i64, words: &str) {
     let row = qr_cli_window(&fixture.path, id, now_ms()).unwrap().unwrap();
     assert_eq!(row.state, "expired");

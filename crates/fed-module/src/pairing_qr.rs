@@ -24,7 +24,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex as StdMutex},
-    time::Duration,
 };
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx, RouteHandle};
 use subc_protocol::Principal;
@@ -38,6 +37,9 @@ pub struct PairingQr {
     /// until its commit ends, so one window never has two prompts open.
     confirming: Arc<StdMutex<HashSet<i64>>>,
     managed_store: Arc<crate::store::FedStore>,
+    /// Store reads the window watches have made, for tests of their cost.
+    #[cfg(test)]
+    watch_polls: std::sync::atomic::AtomicUsize,
 }
 
 /// One window's place in [`PairingQr::confirming`], released on drop.
@@ -277,6 +279,8 @@ impl PairingQr {
             confirms: Arc::default(),
             confirming: Arc::default(),
             managed_store,
+            #[cfg(test)]
+            watch_polls: Default::default(),
         })
     }
 
@@ -326,7 +330,11 @@ impl PairingQr {
         })
         .await
         {
-            Ok(Ok(opened)) => response(serde_json::to_value(opened).expect("QR window reply")),
+            Ok(Ok(opened)) => {
+                // Opening replaced any older window.
+                self.managed_store.management_signals.qr_changed();
+                response(serde_json::to_value(opened).expect("QR window reply"))
+            }
             Ok(Err(e)) if e.is_invalid_expose_profile() => error("fed_bad_request", &e.to_string()),
             Ok(Err(e)) => error("fed_target_unavailable", &e.to_string()),
             Err(_) => error("fed_target_unavailable", "could not open QR window"),
@@ -363,20 +371,20 @@ impl PairingQr {
     /// past its deadline, retired with its device's connection, or answered
     /// by another confirmation. A failed read keeps waiting.
     async fn window_ended(&self, id: i64) {
-        let mut poll = tokio::time::interval(Duration::from_millis(200));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut changes = self.managed_store.management_signals.subscribe_qr();
         loop {
-            poll.tick().await;
+            changes.borrow_and_update();
             let store = Arc::clone(&self.managed_store);
-            match crate::blocking::run_blocking("QR window end check", move || {
+            let deadline = match crate::blocking::run_blocking("QR window end check", move || {
                 store.qr_session_window(id, now_ms())
             })
             .await
             {
-                Ok(Ok(Some(row))) if row.state == "pending" => {}
+                Ok(Ok(Some(row))) if row.state == "pending" => row.deadline_ms(),
                 Ok(Ok(_)) => return,
-                _ => {}
-            }
+                _ => None,
+            };
+            crate::qr_pairing::qr_window_wake(&mut changes, deadline).await;
         }
     }
 
@@ -408,13 +416,23 @@ impl PairingQr {
         Fut: Future<Output = bool>,
     {
         let mut notices = Notices::default();
-        let mut poll = tokio::time::interval(std::time::Duration::from_millis(200));
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // One store connection for the whole watch, moved into each tick's
-        // blocking poll and back.
+        // Read when this process changes a QR window, when the clock ends
+        // this one, and otherwise every QR_BACKSTOP for writes from another
+        // process.
+        let mut changes = self.managed_store.management_signals.subscribe_qr();
+        let mut deadline = None;
+        // One store connection for the whole watch, moved into each blocking
+        // read and back.
         let mut watch: Option<QrWindowWatch> = None;
+        let mut first = true;
         loop {
-            poll.tick().await;
+            if !std::mem::take(&mut first) {
+                crate::qr_pairing::qr_window_wake(&mut changes, deadline).await;
+            }
+            changes.borrow_and_update();
+            #[cfg(test)]
+            self.watch_polls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let store = self.store.clone();
             let held = watch.take();
             let snapshot = crate::blocking::run_blocking("QR window watch", move || {
@@ -436,6 +454,7 @@ impl PairingQr {
                 }
                 _ => return error("fed_target_unavailable", "could not watch QR window"),
             };
+            deadline = row.deadline_ms();
             for notice in notices.update(&row, sources) {
                 if !emit(notice.to_bytes()).await {
                     return HandlerOutcome::Streamed;
@@ -543,7 +562,11 @@ impl PairingQr {
             .await
             {
                 Ok(Ok(Some(true))) => {}
-                Ok(Ok(Some(false))) => return response(json!({"result":"mismatch"})),
+                Ok(Ok(Some(false))) => {
+                    // A mismatch declined the window.
+                    self.managed_store.management_signals.qr_changed();
+                    return response(json!({"result":"mismatch"}));
+                }
                 Ok(Ok(None)) => {
                     return error(
                         "fed_pairing_not_pending",
@@ -616,10 +639,15 @@ impl PairingQr {
         }
         let this = self.clone();
         // A blocking commit survives a dropped request future. Keep its lock
-        // until the work really ends.
+        // until the work really ends; its own closure wakes the window's
+        // readers, so a dropped request still does.
         match commit_confirmation(guard, move || {
             let _confirming = confirming;
-            let granted = confirm_managed(&this.store, &row, &p.words, &approved)?;
+            let granted = confirm_managed(&this.store, &row, &p.words, &approved);
+            if !matches!(granted, Ok(None)) {
+                this.managed_store.management_signals.qr_changed();
+            }
+            let granted = granted?;
             if granted == Some(true) {
                 this.managed_store
                     .management_signals
@@ -1052,6 +1080,93 @@ mod tests {
         );
         assert!(summary.contains("with \"mobile\" access"), "{summary}");
         assert!(summary.starts_with("Pair \"nnnnnnnn"), "{summary}");
+    }
+
+    /// Start a watch on `id`; its notices arrive on the returned channel.
+    fn start_watch(
+        service: &Arc<PairingQr>,
+        id: i64,
+    ) -> (
+        tokio::task::JoinHandle<HandlerOutcome>,
+        tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) {
+        let (sender, notices) = tokio::sync::mpsc::unbounded_channel();
+        let service = Arc::clone(service);
+        let task = tokio::spawn(async move {
+            service
+                .watch_loop(id, |notice| {
+                    let sent = sender
+                        .send(serde_json::from_slice(&notice).unwrap())
+                        .is_ok();
+                    async move { sent }
+                })
+                .await
+        });
+        (task, notices)
+    }
+
+    /// An unchanged window costs a read only every two seconds, not five a
+    /// second, and an in-process grant reaches the watch at once.
+    #[tokio::test]
+    async fn qr_watch_idles_on_signals_and_reports_a_grant_at_once() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        tokio::time::pause();
+        let (task, mut notices) = start_watch(&service, id);
+        assert_eq!(notices.recv().await.unwrap()["state"], "claimed");
+        let before = service
+            .watch_polls
+            .load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let idle = service
+            .watch_polls
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        assert!(idle <= 31, "{idle} reads in an unchanged minute");
+        let started = tokio::time::Instant::now();
+        let granted = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |_| async { Ok(()) },
+            )
+            .await;
+        assert_eq!(reply(granted), json!({"result":"granted"}));
+        assert_eq!(notices.recv().await.unwrap()["state"], "granted");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "the grant waited {:?} for a poll",
+            started.elapsed()
+        );
+        assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
+    }
+
+    /// A write from another process sends no signal here; the backstop still
+    /// finds it within two seconds.
+    #[tokio::test]
+    async fn qr_watch_finds_an_external_write_within_the_backstop() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        tokio::time::pause();
+        let (task, mut notices) = start_watch(&service, id);
+        assert_eq!(notices.recv().await.unwrap()["state"], "claimed");
+        let started = tokio::time::Instant::now();
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET state = 'declined', psk = zeroblob(32) WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+        assert_eq!(notices.recv().await.unwrap()["state"], "declined");
+        assert!(
+            started.elapsed() <= std::time::Duration::from_millis(2_100),
+            "found after {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
     }
 
     #[tokio::test]

@@ -26,6 +26,37 @@ use tokio::{
 use crate::store::{FedStore, QrWindow, QR_FAILED_TRIAL_CAP, QR_PENDING_MS};
 pub(crate) use fed_core::time::now_ms;
 
+/// How often a QR window's readers look again without a signal: writes from
+/// another process (a CLI command) send none.
+pub(crate) const QR_BACKSTOP: Duration = Duration::from_secs(2);
+
+/// Wait for the next sign that a QR window may have changed: a write in this
+/// process (`changes`), the Unix time `deadline_ms` at which the clock alone
+/// ends it, or [`QR_BACKSTOP`].
+pub(crate) async fn qr_window_wake(
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    deadline_ms: Option<u64>,
+) {
+    // A little past the deadline, so the read that follows finds it due.
+    let until_deadline = deadline_ms.map(|deadline| {
+        Duration::from_millis(deadline.saturating_sub(now_ms()).saturating_add(10))
+    });
+    tokio::select! {
+        changed = changes.changed() => {
+            if changed.is_err() {
+                tokio::time::sleep(QR_BACKSTOP).await;
+            }
+        }
+        () = tokio::time::sleep(QR_BACKSTOP) => {}
+        () = async {
+            match until_deadline {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => std::future::pending().await,
+            }
+        } => {}
+    }
+}
+
 /// Release-build proofs that quarantined QR sessions have received and are
 /// still verifying, by window id. A confirmation waits for a window's check
 /// before it reads the window, so a valid proof that is still being verified
@@ -581,8 +612,10 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
 ) {
     use fed_core::session::{send_pairing_result_bounded, PairingResult};
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The window is read when this process changes it, and otherwise every
+    // QR_BACKSTOP; the deadline has its own arm. The first read is at once.
+    let mut changes = store.management_signals.subscribe_qr();
+    changes.mark_changed();
     let mut reader = RecordReader::new();
     let mut frames = PendingFrames::default();
     let mut plaintext = Vec::new();
@@ -614,7 +647,8 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                     _ => (PairingResult::Expired, false),
                 };
             }
-            _ = tick.tick() => {
+            () = qr_window_wake(&mut changes, None) => {
+                changes.borrow_and_update();
                 let lookup = store.clone();
                 // A store lock must not suspend the deadline arm. The blocking
                 // work may finish later, but cannot keep the socket pending.

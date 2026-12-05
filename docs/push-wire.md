@@ -1927,10 +1927,12 @@ notices are `granted`, `declined`, and `expired`; exactly one is emitted, then t
 subscription ends with StreamEnd. Readers must skip unknown `state` values.
 A late subscriber receives the state currently observable in
 the store, so rapid transitions between polls can be coalesced. Words, word
-hashes and PSKs are never notice fields. Store polling is every 200 ms, only
-while a watch request remains open. Unsubscribe, route loss or connection loss
-cancels the handler and stops polling without a terminal notice or declining
-the window.
+hashes and PSKs are never notice fields. While a watch request remains open,
+callosum reads the window whenever this computer's daemon changes a QR window,
+when the window's own lifetime or confirmation deadline ends, and otherwise
+every 2 seconds, which finds changes made by another process such as a CLI
+command. Unsubscribe, route loss or connection loss cancels the handler and
+stops reading without a terminal notice or declining the window.
 
 `test-vectors/pairing-qr-watch/events.json` pins exact serialized StreamData
 bodies generated from the production typed builder, including null and present
@@ -2192,7 +2194,7 @@ new device's side of the ceremony.
   After T opened its window, a cancel (the operator's or the attempt's
   deadline) is settled only by T's final result, since T may have granted the
   device just before. If that result does not arrive within 30 seconds of the
-  cancel, the attempt ends `result_unknown`, as a batch target does: the
+  cancel, the attempt ends `result_unknown`: the
   outcome on T is not known here, so the person should check the device's
   status. It is never a failure, and it frees the attempt for a new one.
   The optional `attempt_id` (`{"attempt_id":"…"}`) names one attempt: the
