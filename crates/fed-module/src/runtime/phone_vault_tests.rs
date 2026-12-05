@@ -72,6 +72,7 @@ impl VaultPeer {
                 incarnation: Some("daemon".into()),
                 spawn: Some(7),
                 effective_digest: Some("b".repeat(64)),
+                unread: false,
                 management_descriptions: Default::default(),
                 operations: ["secret.home", "secret.read"]
                     .into_iter()
