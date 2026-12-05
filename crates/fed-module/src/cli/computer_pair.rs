@@ -248,10 +248,19 @@ pub(crate) async fn pair_computer(
                 }
             }
             "paired" => {
+                // Each computer commits its own grant, and this watch ends at
+                // this computer's. Say only that, and how to recover if the
+                // other computer's grant failed: it can't start again while
+                // this one lists it as paired.
+                let name = event["name"].as_str().unwrap_or("the other computer");
                 writeln!(
                     output,
-                    "Paired with {}. It can't use anything here until you turn sharing on.",
-                    event["name"].as_str().unwrap_or("the other computer")
+                    "Paired with {name} on this computer. It can't use anything here until you turn sharing on."
+                )
+                .map_err(io)?;
+                writeln!(
+                    output,
+                    "{name} hasn't confirmed that it paired too: if it reports that pairing failed, unpair {name} here first (in the desktop app: Computers, then Unpair), then start again on both computers."
                 )
                 .map_err(io)?;
                 return Ok(true);
@@ -276,7 +285,7 @@ pub(crate) async fn pair_computer(
             "failed" => {
                 writeln!(
                     output,
-                    "Pairing failed ({}). Start again on both computers.",
+                    "Pairing failed ({}). If the other computer reports that it paired, unpair this computer there first; then start again on both computers.",
                     event["reason"].as_str().unwrap_or("unknown")
                 )
                 .map_err(io)?;

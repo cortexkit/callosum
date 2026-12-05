@@ -183,7 +183,10 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
     assert!(paired);
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("Code: 082 917"), "{output}");
-    assert!(output.contains("Paired with Build box."), "{output}");
+    assert!(
+        output.contains("Paired with Build box on this computer."),
+        "{output}"
+    );
     let calls = ops.calls.lock().unwrap();
     assert_eq!(
         calls[1],
@@ -400,4 +403,48 @@ async fn pair_computer_with_closed_input_waits_for_the_outcome_without_reprompti
             .all(|(method, _)| method != "callosum.pairing_computer_confirm"),
         "no answer was typed, so none is sent"
     );
+}
+
+/// Each computer commits its own grant. The one that committed reports only
+/// that, says the other hasn't confirmed, and gives the recovery that works
+/// when the other side failed: unpair here first. The side that failed says
+/// the same from its end.
+#[tokio::test]
+async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
+    for (last, expected, refused) in [
+        (
+            serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"}),
+            [
+                "Paired with Build box on this computer.",
+                "Build box hasn't confirmed that it paired too",
+                "unpair Build box here first",
+            ],
+            "Start again on both computers.",
+        ),
+        (
+            serde_json::json!({"state": "failed", "reason": "device_changed"}),
+            [
+                "Pairing failed (device_changed).",
+                "If the other computer reports that it paired",
+                "unpair this computer there first",
+            ],
+            "Pairing failed (device_changed). Start again on both computers.",
+        ),
+    ] {
+        let ops = FakeOps::new(vec![
+            serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
+            last,
+        ]);
+        let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+        sender.send("y\n".to_string()).await.unwrap();
+        let mut output = Vec::new();
+        pair_computer(&ops, "Build box", &mut answers, &mut output)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        for line in expected {
+            assert!(output.contains(line), "{output}");
+        }
+        assert!(!output.contains(refused), "{output}");
+    }
 }

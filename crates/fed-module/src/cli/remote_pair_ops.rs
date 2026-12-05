@@ -898,7 +898,14 @@ fn finish(
 ) -> Result<Option<bool>, CliError> {
     let (heading, fallback) = match state {
         "granted" => {
-            writeln!(output, "Pairing granted. The device was paired.").map_err(output_error)?;
+            // The target's done proves only that the target committed the
+            // grant; the device may still have lost its own result.
+            writeln!(
+                output,
+                "Grant reported by {}: it paired {}. If {} doesn't show the pairing, use Check status on it.",
+                selected.target_name, selected.device_name, selected.device_name
+            )
+            .map_err(output_error)?;
             writeln!(output, "The device gets the actions its modules declare, plus any permission group configured for its class on the target.").map_err(output_error)?;
             return Ok(Some(true));
         }

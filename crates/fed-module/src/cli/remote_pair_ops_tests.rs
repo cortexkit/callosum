@@ -529,7 +529,12 @@ async fn add_prompts_and_sends_yes_or_no_for_only_its_attempt() {
             format!("code shown on {device_name}"),
             "Do the codes match? [yes/no]".into(),
             "Type yes or no".into(),
-            format!("Pairing {outcome}"),
+            // A grant is reported as the target computer's report.
+            if outcome == "granted" {
+                format!("Grant reported by Build box: it paired {device_name}.")
+            } else {
+                format!("Pairing {outcome}")
+            },
         ] {
             assert!(output.contains(&expected), "Missing {expected:?}: {output}");
         }
@@ -538,7 +543,7 @@ async fn add_prompts_and_sends_yes_or_no_for_only_its_attempt() {
             result.unwrap();
         } else {
             assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
-            assert!(!output.contains("Pairing granted"), "{output}");
+            assert!(!output.contains("Grant reported by"), "{output}");
         }
     }
 }
@@ -722,7 +727,14 @@ async fn interrupt_reports_the_daemons_final_state_within_the_wait() {
 async fn interrupt_reports_success_when_grant_won_the_race() {
     let (result, output) = interrupt_pairing(Settlement::GrantedBeforeCancelReply).await;
     result.unwrap();
-    assert!(output.contains("The device was paired."), "{output}");
+    // The target's done proves only that the target committed; the device
+    // may still have lost its own result.
+    assert!(
+        output.contains("Grant reported by Build box: it paired Pocket."),
+        "{output}"
+    );
+    assert!(output.contains("use Check status on it"), "{output}");
+    assert!(!output.contains("The device was paired."), "{output}");
     assert!(!output.contains(CANCEL_UNKNOWN), "{output}");
 }
 
@@ -731,7 +743,7 @@ async fn interrupt_reports_an_unknown_result_at_timeout() {
     let (result, output) = interrupt_pairing(Settlement::Silent).await;
     assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
     assert!(output.contains(CANCEL_UNKNOWN), "{output}");
-    assert!(!output.contains("Pairing granted"), "{output}");
+    assert!(!output.contains("Grant reported by"), "{output}");
 }
 
 #[tokio::test]
