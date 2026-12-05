@@ -1868,6 +1868,7 @@ pub enum FaultPoint {
     BeforeLedgerRetentionTransaction,
     BeforeAuditBatchCommit,
     BeforeAuditPruneCheckpointUpsert,
+    AfterAuditRetentionBatch,
     RdvAppendTombstone,
     AfterRdvTombstoneBeforeSummary,
     RdvApplyAuthoritativeSnapshot,

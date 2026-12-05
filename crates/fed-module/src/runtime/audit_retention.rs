@@ -30,6 +30,7 @@ fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
+#[cfg(test)]
 pub(super) async fn run_audit_retention_wake(
     store: &Arc<FedStore>,
     retention_ms: u64,
@@ -50,6 +51,7 @@ pub(super) async fn run_audit_retention_wake(
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn run_audit_retention_wake_with_clock(
     store: &Arc<FedStore>,
     retention_ms: u64,
@@ -59,10 +61,30 @@ pub(super) async fn run_audit_retention_wake_with_clock(
     now_unix_ms: u64,
     continuation_target: Option<AuditPruneContinuation>,
 ) -> AuditRetentionWakeOutcome {
+    let limits = (retention_ms, max_rows);
+    run_audit_retention_batches(
+        store,
+        || limits,
+        &mut (retention_ms, max_rows),
+        shutdown,
+        max_batches_per_wake,
+        now_unix_ms,
+        continuation_target,
+    )
+    .await
+}
+
+async fn run_audit_retention_batches(
+    store: &Arc<FedStore>,
+    read_limits: impl Fn() -> (u64, u64),
+    previous_limits: &mut (u64, u64),
+    shutdown: &CancellationToken,
+    max_batches_per_wake: usize,
+    now_unix_ms: u64,
+    continuation_target: Option<AuditPruneContinuation>,
+) -> AuditRetentionWakeOutcome {
     assert!(max_batches_per_wake > 0);
 
-    let low_water = audit_low_water(max_rows);
-    let cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
     let mut continuation_target = continuation_target;
 
     // Totals for the one summary line this wake emits. A prune deletes tens of
@@ -90,6 +112,16 @@ pub(super) async fn run_audit_retention_wake_with_clock(
                 cap_pruned_within_window: wake_cap_pruned,
             };
         }
+        let limits = read_limits();
+        if limits != *previous_limits {
+            // A carried boundary is permission to delete only under the limits
+            // that selected it. Changed limits must take effect before the next batch.
+            continuation_target = None;
+            *previous_limits = limits;
+        }
+        let (retention_ms, max_rows) = limits;
+        let low_water = audit_low_water(max_rows);
+        let cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
         let batch_store = Arc::clone(store);
         let incoming_target = continuation_target;
         let outcome = run_blocking("audit retention prune", move || {
@@ -131,6 +163,12 @@ pub(super) async fn run_audit_retention_wake_with_clock(
                 cap_pruned_within_window: wake_cap_pruned,
             };
         }
+        #[cfg(test)]
+        if outcome.deleted_rows != 0 {
+            store
+                .fault_hooks()
+                .check(crate::store::FaultPoint::AfterAuditRetentionBatch);
+        }
         wake_cap_pruned |= outcome.cap_pruned_within_window;
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
         if let Some(sealed) = outcome.sealed_row_id {
@@ -170,17 +208,17 @@ pub(super) async fn run_audit_retention_wake_with_clock(
 /// store excludes it from this sweep.
 async fn run_relay_attempt_retention_wake(
     store: &Arc<FedStore>,
-    retention_ms: u64,
-    max_rows: u64,
+    read_limits: impl Fn() -> (u64, u64),
     shutdown: &CancellationToken,
     max_batches_per_wake: usize,
 ) {
-    let cutoff_unix_ms = audit_cutoff_unix_ms(unix_now_ms(), retention_ms);
-    let low_water = audit_low_water(max_rows);
     for _ in 0..max_batches_per_wake {
         if shutdown.is_cancelled() {
             return;
         }
+        let (retention_ms, max_rows) = read_limits();
+        let cutoff_unix_ms = audit_cutoff_unix_ms(unix_now_ms(), retention_ms);
+        let low_water = audit_low_water(max_rows);
         let batch_store = Arc::clone(store);
         let outcome = run_blocking("relay retention prune", move || {
             batch_store.rdv_relay_attempt_prune_batch(
@@ -236,19 +274,15 @@ pub(super) async fn run_audit_retention_task(
             () = crate::settings::changed(&mut settings) => {},
         }
 
-        let limits = settings
-            .as_ref()
-            .and_then(|settings| {
-                let live = settings.borrow().as_ref()?.live;
-                Some((live.audit_retention_ms, live.audit_max_rows))
-            })
-            .unwrap_or((retention_ms, max_rows));
-        if limits != previous_limits {
-            // A continuation was calculated under different pruning bounds.
-            continuation_target = None;
-            previous_limits = limits;
-        }
-        let (retention_ms, max_rows) = limits;
+        let read_limits = || {
+            settings
+                .as_ref()
+                .and_then(|settings| {
+                    let live = settings.borrow().as_ref()?.live;
+                    Some((live.audit_retention_ms, live.audit_max_rows))
+                })
+                .unwrap_or((retention_ms, max_rows))
+        };
 
         let outcome = if audit_pruning_disabled {
             AuditRetentionWakeOutcome {
@@ -258,12 +292,13 @@ pub(super) async fn run_audit_retention_task(
                 cap_pruned_within_window: false,
             }
         } else {
-            run_audit_retention_wake(
+            run_audit_retention_batches(
                 &store,
-                retention_ms,
-                max_rows,
+                read_limits,
+                &mut previous_limits,
                 &shutdown,
                 max_batches_per_wake,
+                unix_now_ms(),
                 continuation_target,
             )
             .await
@@ -280,6 +315,7 @@ pub(super) async fn run_audit_retention_task(
                 .unwrap_or_else(|p| p.into_inner()) = Some(row_id);
             audit_pruning_disabled = true;
         }
+        let (retention_ms, max_rows) = previous_limits;
         match cap_prune_log.observe(outcome.cap_pruned_within_window, unix_now_ms()) {
             Some(CapPruneLogLine::Warn) => {
                 tracing::warn!(target: "runtime", retention_ms, max_rows,
@@ -292,17 +328,31 @@ pub(super) async fn run_audit_retention_task(
             None => {}
         }
         continuation_target = outcome.continuation_target;
-        let maintenance_store = Arc::clone(&store);
-        let cutoff = audit_cutoff_unix_ms(unix_now_ms(), retention_ms);
-        let maintenance = run_blocking("pairing retention prune", move || {
-            for _ in 0..max_batches_per_wake {
-                if maintenance_store
-                    .prune_pairing_diagnostics_batch(cutoff, AUDIT_PRUNE_BATCH_ROWS)?
-                    == 0
-                {
+        for _ in 0..max_batches_per_wake {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let cutoff = audit_cutoff_unix_ms(unix_now_ms(), read_limits().0);
+            let maintenance_store = Arc::clone(&store);
+            match run_blocking("pairing retention prune", move || {
+                maintenance_store.prune_pairing_diagnostics_batch(cutoff, AUDIT_PRUNE_BATCH_ROWS)
+            })
+            .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::error!(target: "runtime", "pairing retention failed: {error}");
+                    break;
+                }
+                Err(error) => {
+                    tracing::error!(target: "runtime", "pairing retention task failed: {error}");
                     break;
                 }
             }
+        }
+        let maintenance_store = Arc::clone(&store);
+        let maintenance = run_blocking("audit retention snapshot", move || {
             maintenance_store.audit_retention_snapshot()
         })
         .await;
@@ -320,14 +370,8 @@ pub(super) async fn run_audit_retention_task(
                 tracing::error!(target: "runtime", "operational retention task failed: {error}")
             }
         }
-        run_relay_attempt_retention_wake(
-            &store,
-            retention_ms,
-            max_rows,
-            &shutdown,
-            max_batches_per_wake,
-        )
-        .await;
+        run_relay_attempt_retention_wake(&store, read_limits, &shutdown, max_batches_per_wake)
+            .await;
         if outcome.self_reschedule {
             // Notify coalescing makes this a near-term self-reschedule without
             // allocating another timer for every bounded batch.
