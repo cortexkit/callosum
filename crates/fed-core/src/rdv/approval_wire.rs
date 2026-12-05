@@ -779,6 +779,10 @@ pub fn parse_enrollment_success(raw: &[u8]) -> Result<EnrollmentSuccess, super::
 }
 
 #[cfg(test)]
+#[path = "approval_wire_pair_flow_tests.rs"]
+mod pair_flow_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
