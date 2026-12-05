@@ -1780,13 +1780,20 @@ pub(super) fn import_trust_document_with_clock(
     // remedy. That is why there is no resume path here -- the recovery is to
     // import into a fresh directory, and the store's own state is what
     // enforces it.
-    verify_trust_import(&store_path, &document, &retired_keys)?;
+    let committed_failure = |step, error| {
+        trust_error(format!(
+            "trust import committed, but {step} failed: {error}; do not retry on this target. Inspect the result or move the target directory aside and import into a fresh one"
+        ))
+    };
+    verify_trust_import(&store_path, &document, &retired_keys)
+        .map_err(|error| committed_failure("verification", error))?;
     write_trust_import_sidecar(
         store_directory,
         &document.source_incarnation,
         &document.digest,
         retirements_reapplied,
-    )?;
+    )
+    .map_err(|error| committed_failure("writing the receipt", error))?;
     Ok(TrustImportReceipt {
         source_incarnation: document.source_incarnation,
         digest: document.digest,
