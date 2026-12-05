@@ -2351,6 +2351,52 @@ impl<D: LocalDispatch> Forwarder<D> {
             .authority_snapshot
             .declaration_fence(&call.module, surface_kind, &canonical.name)
             .is_some();
+        let retained = self.local_catalog_rx.borrow();
+        let catalog = retained
+            .as_ref()
+            .and_then(|retained| retained.as_ref().ok());
+        let local = catalog.and_then(|catalog| {
+            catalog
+                .modules
+                .iter()
+                .find(|module| module.module_id == call.module)
+        });
+        let profile_exposed = || {
+            surface.exposed(
+                peer,
+                &call.module,
+                &canonical.name,
+                call.authority_snapshot.effective_verified,
+                &call.authority_snapshot.static_expose,
+                call.authority_snapshot.org_grant_exposure.as_deref(),
+            )
+        };
+        if !consent_key_call
+            && !own_declared_operation_call
+            && !batch_offer
+            && !declared
+            && call.authority_snapshot.declaration_unread(&call.module)
+            && local.is_some_and(|module| match surface_kind {
+                CallSurfaceKind::Tool => {
+                    module.tools.iter().any(|tool| tool.name == canonical.name)
+                }
+                CallSurfaceKind::Management => {
+                    !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&canonical.name.as_str())
+                        && module
+                            .management
+                            .iter()
+                            .flat_map(|surface| &surface.operations)
+                            .any(|op| op.name == canonical.name)
+                }
+            })
+            && !profile_exposed()
+        {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                FED_NOT_READY,
+                MODULE_NOT_READY_MESSAGE,
+            ));
+        }
         if !consent_key_call
             && !own_declared_operation_call
             && !batch_offer
@@ -2384,14 +2430,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             && !own_declared_operation_call
             && !batch_offer
             && !declared
-            && !surface.exposed(
-                peer,
-                &call.module,
-                &canonical.name,
-                call.authority_snapshot.effective_verified,
-                &call.authority_snapshot.static_expose,
-                call.authority_snapshot.org_grant_exposure.as_deref(),
-            )
+            && !profile_exposed()
         {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
@@ -2418,16 +2457,6 @@ impl<D: LocalDispatch> Forwarder<D> {
             ));
         }
 
-        let retained = self.local_catalog_rx.borrow();
-        let catalog = retained
-            .as_ref()
-            .and_then(|retained| retained.as_ref().ok());
-        let local = catalog.and_then(|catalog| {
-            catalog
-                .modules
-                .iter()
-                .find(|module| module.module_id == call.module)
-        });
         if batch_offer
             && canonical.name != crate::remote_pairing_batch::OFFER_WATCH
             && !Self::surface_requires_ledger(local, surface_kind, &canonical.name)

@@ -41,37 +41,76 @@ pub(super) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watc
 }
 
 pub(super) type DeclarationCatalog = Arc<BTreeMap<String, ModulePhoneDeclaration>>;
-pub(crate) type DeclarationGrants = BTreeMap<String, DeclaredModuleGrant>;
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeclarationGrants {
+    modules: BTreeMap<String, DeclaredModuleGrant>,
+    unread: BTreeSet<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeclarationFence {
+pub(super) struct DeclarationTarget {
     incarnation: String,
     spawn: u64,
     digest: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeclarationFence {
+    target: DeclarationTarget,
+    audience: PhoneAudience,
+}
+
+pub(super) fn eligible_audience(
+    class: Option<DeviceClass>,
+    release_phone: bool,
+) -> Option<PhoneAudience> {
+    match class {
+        Some(DeviceClass::Phone) if release_phone => Some(PhoneAudience::Phone),
+        Some(DeviceClass::App) => Some(PhoneAudience::App),
+        _ => None,
+    }
+}
+
 impl DeclarationFence {
     #[cfg(test)]
-    pub(crate) fn scripted() -> Self {
+    pub(crate) fn scripted(audience: PhoneAudience) -> Self {
         Self {
-            incarnation: "daemon".into(),
-            spawn: 7,
-            digest: "b".repeat(64),
+            target: DeclarationTarget {
+                incarnation: "daemon".into(),
+                spawn: 7,
+                digest: "b".repeat(64),
+            },
+            audience,
         }
+    }
+
+    pub(super) fn permits_peer(&self, class: Option<DeviceClass>, release_phone: bool) -> bool {
+        eligible_audience(class, release_phone) == Some(self.audience)
+    }
+
+    pub(crate) fn permits_identity(&self, identity: &subc_protocol::BindIdentity) -> bool {
+        let class = match identity.harness.split_once(':').map(|(class, _)| class) {
+            Some("fed-phone") => Some(DeviceClass::Phone),
+            Some("fed-app") => Some(DeviceClass::App),
+            _ => None,
+        };
+        let production =
+            identity.build_class.as_deref() == Some(subc_protocol::BUILD_CLASS_PRODUCTION);
+        self.permits_peer(class, production)
     }
 
     pub(crate) fn matches(&self, target: &subc_control::RouteOpenTarget) -> bool {
         target.kind == subc_control::RouteOpenTargetKind::Spawn
-            && target.incarnation == self.incarnation
-            && target.spawn == Some(self.spawn)
-            && target.effective_declarations_digest.as_deref() == Some(self.digest.as_str())
+            && target.incarnation == self.target.incarnation
+            && target.spawn == Some(self.target.spawn)
+            && target.effective_declarations_digest.as_deref() == Some(self.target.digest.as_str())
     }
 
     pub(crate) fn matches_catalog(&self, catalog: &LocalCatalog, module: &str) -> bool {
         catalog.phone_declarations.get(module).is_some_and(|entry| {
-            entry.incarnation.as_ref() == Some(&self.incarnation)
-                && entry.spawn == Some(self.spawn)
-                && entry.effective_digest.as_ref() == Some(&self.digest)
+            entry.incarnation.as_ref() == Some(&self.target.incarnation)
+                && entry.spawn == Some(self.target.spawn)
+                && entry.effective_digest.as_ref() == Some(&self.target.digest)
         })
     }
 }
@@ -112,8 +151,11 @@ impl From<CallSurfaceKind> for PhoneOperationSurface {
     }
 }
 
-pub(super) fn fence(declaration: &ModulePhoneDeclaration) -> Option<DeclarationFence> {
-    Some(DeclarationFence {
+pub(super) fn fence(declaration: &ModulePhoneDeclaration) -> Option<DeclarationTarget> {
+    if declaration.unread {
+        return None;
+    }
+    Some(DeclarationTarget {
         incarnation: declaration.incarnation.clone()?,
         spawn: declaration.spawn?,
         digest: declaration.effective_digest.clone()?,
@@ -125,11 +167,11 @@ pub(super) fn project_grants(
     audience: PhoneAudience,
     enabled: &BTreeSet<Operation>,
 ) -> DeclarationGrants {
-    catalog
+    let modules = catalog
         .iter()
         .filter(|(module, _)| !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str()))
         .filter_map(|(module, declaration)| {
-            let fence = fence(declaration)?;
+            let target = fence(declaration)?;
             let operations: BTreeSet<_> = declaration
                 .operations
                 .iter()
@@ -143,10 +185,25 @@ pub(super) fn project_grants(
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
-            (!operations.is_empty())
-                .then(|| (module.clone(), DeclaredModuleGrant { fence, operations }))
+            (!operations.is_empty()).then(|| {
+                (
+                    module.clone(),
+                    DeclaredModuleGrant {
+                        fence: DeclarationFence { target, audience },
+                        operations,
+                    },
+                )
+            })
         })
-        .collect()
+        .collect();
+    let unread = catalog
+        .iter()
+        .filter(|(module, declaration)| {
+            declaration.unread && !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
+        })
+        .map(|(module, _)| module.clone())
+        .collect();
+    DeclarationGrants { modules, unread }
 }
 
 #[cfg(test)]
@@ -161,6 +218,15 @@ pub(crate) fn grants_without_overrides(catalog: &LocalCatalog) -> DeclarationGra
 }
 
 impl DispatchAuthoritySnapshot {
+    pub(crate) fn declaration_unread(&self, module: &str) -> bool {
+        self.effective_verified
+            && !self.exposure_indeterminate
+            && self
+                .declared_grants
+                .as_ref()
+                .is_some_and(|grants| grants.unread.contains(module))
+    }
+
     pub(crate) fn device_selects(
         &self,
         surface: CallSurfaceKind,
@@ -210,7 +276,7 @@ impl DispatchAuthoritySnapshot {
         if !self.effective_verified || self.exposure_indeterminate {
             return None;
         }
-        let grant = self.declared_grants.as_ref()?.get(module)?;
+        let grant = self.declared_grants.as_ref()?.modules.get(module)?;
         grant.permits(surface, name).then_some(&grant.fence)
     }
 
@@ -231,7 +297,7 @@ impl DispatchAuthoritySnapshot {
     ) -> impl Iterator<Item = ExposeEntry> + 'a {
         self.declared_grants
             .iter()
-            .flat_map(|grants| grants.iter())
+            .flat_map(|grants| grants.modules.iter())
             .filter(|(module, grant)| grant.fence.matches_catalog(catalog, module))
             .flat_map(|(module, grant)| {
                 grant
@@ -340,6 +406,7 @@ impl OwnDeclaredOperations {
         Box::new(OwnDeclaredWatch {
             session: self.clone(),
             changes: self.shared.sharing.subscribe_declared_operations(),
+            device_changes: self.shared.sharing.subscribe_device_access(self.peer),
             previous: None,
             ended: None,
         })
@@ -378,6 +445,7 @@ fn error_body(outcome: HandlerOutcome) -> Vec<u8> {
 struct OwnDeclaredWatch {
     session: OwnDeclaredOperations,
     changes: watch::Receiver<()>,
+    device_changes: watch::Receiver<()>,
     previous: Option<Vec<u8>>,
     ended: Option<ModuleWatchEnd>,
 }
@@ -397,6 +465,7 @@ impl ModuleWatch for OwnDeclaredWatch {
             tokio::pin!(authority_changed);
             authority_changed.as_mut().enable();
             drop(self.changes.borrow_and_update());
+            drop(self.device_changes.borrow_and_update());
             match self.session.listing().await {
                 Ok(body) if self.previous.as_ref() != Some(&body) => {
                     self.previous = Some(body.clone());
@@ -411,6 +480,9 @@ impl ModuleWatch for OwnDeclaredWatch {
             tokio::select! {
                 () = authority_changed => {}
                 result = self.changes.changed() => {
+                    if result.is_err() { break; }
+                }
+                result = self.device_changes.changed() => {
                     if result.is_err() { break; }
                 }
             }

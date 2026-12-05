@@ -221,6 +221,7 @@ pub struct ModulePhoneDeclaration {
     pub incarnation: Option<String>,
     pub spawn: Option<u64>,
     pub effective_digest: Option<String>,
+    pub(crate) unread: bool,
 }
 
 impl ModulePhoneDeclaration {
@@ -249,6 +250,7 @@ impl ModulePhoneDeclaration {
             incarnation: entry.incarnation.clone(),
             spawn: entry.spawn,
             effective_digest: entry.effective_declarations_digest.clone(),
+            unread: false,
         }
     }
 }
@@ -258,12 +260,36 @@ struct PhoneDeclarationCache {
     provider: String,
     generation: Option<u64>,
     modules: BTreeMap<String, CachedPhoneDeclaration>,
+    #[cfg(test)]
+    validations: usize,
 }
 
 #[derive(Clone)]
 struct CachedPhoneDeclaration {
     raw: Option<serde_json::Map<String, serde_json::Value>>,
     parsed: ModulePhoneDeclaration,
+    surfaces: BTreeSet<(PhoneOperationSurface, String)>,
+    warning: Option<&'static str>,
+}
+
+fn phone_surface_names(entry: &CatalogEntry) -> BTreeSet<(PhoneOperationSurface, String)> {
+    let mut surfaces = BTreeSet::new();
+    for role in &entry.roles {
+        match role {
+            ProviderRole::ToolProvider { tools, .. } => surfaces.extend(
+                tools
+                    .iter()
+                    .map(|tool| (PhoneOperationSurface::Tool, tool.name.clone())),
+            ),
+            ProviderRole::ManagementSurface { operations, .. } => surfaces.extend(
+                operations
+                    .iter()
+                    .map(|op| (PhoneOperationSurface::Management, op.name.clone())),
+            ),
+            _ => {}
+        }
+    }
+    surfaces
 }
 
 fn parse_phone_operations(
@@ -525,8 +551,12 @@ impl CatalogClient {
         };
         let mut warnings = Vec::new();
         let mut incomplete = false;
+        let live_modules: BTreeSet<_> = modules
+            .iter()
+            .map(|entry| entry.module_id.as_str())
+            .collect();
         next.modules
-            .retain(|id, _| modules.iter().any(|entry| &entry.module_id == id));
+            .retain(|id, _| live_modules.contains(id.as_str()));
         for entry in &modules {
             if !fed_core::profile::valid_identifier(&entry.module_id) {
                 continue;
@@ -574,7 +604,24 @@ impl CatalogClient {
             } else {
                 previous.and_then(|previous| previous.raw.clone())
             };
-            let (operations, warning) = parse_phone_operations(entry, raw.as_ref());
+            let surfaces = if raw.is_some() {
+                phone_surface_names(entry)
+            } else {
+                BTreeSet::new()
+            };
+            // Only the declaration and its operation names affect validation.
+            // Describe the current registration below even when parsing is reused.
+            let (operations, warning) = if let Some(previous) =
+                previous.filter(|previous| previous.raw == raw && previous.surfaces == surfaces)
+            {
+                (previous.parsed.operations.clone(), previous.warning)
+            } else {
+                #[cfg(test)]
+                if raw.is_some() {
+                    next.validations += 1;
+                }
+                parse_phone_operations(entry, raw.as_ref())
+            };
             // Warnings describe the module once per catalog change, not every poll.
             if let Some(warning) =
                 warning.filter(|_| changed_digest || cache.generation != Some(generation))
@@ -584,7 +631,12 @@ impl CatalogClient {
             let parsed = ModulePhoneDeclaration::for_entry(entry, operations);
             next.modules.insert(
                 entry.module_id.clone(),
-                CachedPhoneDeclaration { raw, parsed },
+                CachedPhoneDeclaration {
+                    raw,
+                    parsed,
+                    surfaces,
+                    warning,
+                },
             );
         }
         let phone_declarations = modules
@@ -598,7 +650,10 @@ impl CatalogClient {
                         cached.parsed.effective_digest == entry.effective_declarations_digest
                     })
                     .map_or_else(
-                        || ModulePhoneDeclaration::for_entry(entry, PhoneOperations::new()),
+                        || ModulePhoneDeclaration {
+                            unread: entry.effective_declarations_digest.is_some(),
+                            ..ModulePhoneDeclaration::for_entry(entry, PhoneOperations::new())
+                        },
                         |cached| cached.parsed.clone(),
                     );
                 (entry.module_id.clone(), parsed)
@@ -2481,10 +2536,8 @@ impl ConsumerDispatchShared {
         mut opts: CallOptions,
         fence: &crate::runtime::DeclarationFence,
     ) -> Result<RouteHandle, String> {
-        if !identity.harness.starts_with("fed-phone:")
-            || identity.build_class.as_deref() != Some(subc_protocol::BUILD_CLASS_PRODUCTION)
-        {
-            return Err("the phone session has not proved a release build".into());
+        if !fence.permits_identity(&identity) {
+            return Err("the current peer identity does not match the declaration grant".into());
         }
         let opened = match opts.scope.take() {
             Some(scope) => {
@@ -3425,36 +3478,22 @@ impl LocalDispatch for PeerDispatch {
                         Ok(route) => route,
                         Err(reason) => return DispatchOutcome::NotDispatched(reason, None),
                     };
-                    // Send only on the handle whose target matched the fence.
-                    // Neither SDK call below reopens the route, so a replaced
-                    // provider can never receive the call.
-                    let reply = if surface == CallSurfaceKind::Tool {
-                        // Tools have JSON replies by contract.
-                        let (cancel, reply) =
-                            consumer.request_cancellable(&route, body, request_options);
-                        let _pending = self.pending_cancels.register(effect, cancel);
-                        reply.await.map(|body| (body, false))
-                    } else {
-                        // A management reply may be binary, and the phone must
-                        // see its flag exactly as on a profile-granted call. A
-                        // framed body is already encoded, so the SDK sends it
-                        // verbatim with the binary request flag. This send never
-                        // retries, so a failure after the request was written
-                        // stays an unknown outcome rather than a second send.
-                        let (cancel, reply) = consumer.request_cancellable_with_reply(
-                            &route,
-                            body,
-                            framed,
-                            request_options,
-                        );
-                        let _pending = self.pending_cancels.register(effect, cancel);
-                        reply.await.map(|reply| {
-                            let binary = reply.is_binary();
-                            (reply.into_body(), binary)
-                        })
-                    };
-                    match reply {
-                        Ok((body, binary)) => DispatchOutcome::Response { body, binary },
+                    // Send once on the checked route, even on a typed busy
+                    // refusal. `request_cancellable` would resend without
+                    // checking the grant again.
+                    let management = surface == CallSurfaceKind::Management;
+                    let (cancel, reply) = consumer.request_cancellable_with_reply(
+                        &route,
+                        body,
+                        management && framed,
+                        request_options,
+                    );
+                    let _pending = self.pending_cancels.register(effect, cancel);
+                    match reply.await {
+                        Ok(reply) => DispatchOutcome::Response {
+                            binary: management && reply.is_binary(),
+                            body: reply.into_body(),
+                        },
                         Err(error) => classify_call_error(error),
                     }
                 })
@@ -3581,11 +3620,23 @@ mod consumed_route_tests {
     use super::*;
     use crate::subscription::{PeerWatchRoutes, WatchRoutes};
 
-    async fn declared_tool_against_target(target: serde_json::Value, should_send: bool) {
+    fn release_phone_identity(session: &str) -> BindIdentity {
+        let mut identity = BindIdentity::new("fed-phone:test", session);
+        identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+        identity
+    }
+
+    async fn start_declared_tool(
+        identity: BindIdentity,
+        audience: PhoneAudience,
+        target: serde_json::Value,
+    ) -> (
+        Arc<ConsumerDispatchShared>,
+        scripted_daemon::ScriptedDaemon,
+        tokio::task::JoinHandle<DispatchOutcome>,
+    ) {
         let (inner, mut daemon) =
             scripted_daemon::start_with_manual_route_opens("declared-tool").await;
-        let mut identity = BindIdentity::new("fed-phone:test", "test");
-        identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
         let dispatch = PeerDispatch::new(Arc::clone(&inner), identity);
         let mut call = tokio::spawn(async move {
             dispatch
@@ -3600,13 +3651,18 @@ mod consumed_route_tests {
                     br#"{"name":"read","arguments":{}}"#.to_vec(),
                     false,
                     crate::forwarder::PreparedDispatch {
-                        declaration_fence: Some(crate::runtime::DeclarationFence::scripted()),
+                        declaration_fence: Some(crate::runtime::DeclarationFence::scripted(
+                            audience,
+                        )),
                         ..Default::default()
                     },
                 )
                 .await
         });
-        let open = daemon.next_of(FrameType::Request).await;
+        let open = tokio::select! {
+            result = &mut call => panic!("declaration route was not opened: {:?}", result.unwrap()),
+            open = daemon.next_of(FrameType::Request) => open,
+        };
         assert_eq!(open.header.channel, 0);
         use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
         daemon.send(scripted_daemon::reply(
@@ -3616,10 +3672,21 @@ mod consumed_route_tests {
             open.header.corr,
             serde_json::to_vec(
                 &serde_json::json!({"op":"route.open","route_channel":FIRST_ROUTE_CHANNEL,
-                "route_epoch":ROUTE_EPOCH,"target":target}),
+                "route_epoch":ROUTE_EPOCH,"request_window":1,"target":target}),
             )
             .unwrap(),
         ));
+        (inner, daemon, call)
+    }
+
+    async fn declared_tool_against_target(
+        identity: BindIdentity,
+        audience: PhoneAudience,
+        target: serde_json::Value,
+        should_send: bool,
+    ) {
+        use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+        let (inner, mut daemon, mut call) = start_declared_tool(identity, audience, target).await;
         let result = tokio::select! {
             result = &mut call => result.unwrap(),
             request = daemon.next_of(FrameType::Request) => {
@@ -3652,6 +3719,8 @@ mod consumed_route_tests {
     #[tokio::test]
     async fn declared_operation_digest_mismatch_is_never_sent() {
         declared_tool_against_target(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
             serde_json::json!({"kind":"spawn","spawn":7,"incarnation":"daemon",
             "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
             "effective_declarations_digest":"a".repeat(64)}),
@@ -3663,6 +3732,8 @@ mod consumed_route_tests {
     #[tokio::test]
     async fn declared_operation_prefix_child_is_never_sent() {
         declared_tool_against_target(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
             serde_json::json!({"kind":"prefix","incarnation":"daemon","first_party":false}),
             false,
         )
@@ -3672,6 +3743,8 @@ mod consumed_route_tests {
     #[tokio::test]
     async fn declared_operation_matched_target_dispatches() {
         declared_tool_against_target(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
             serde_json::json!({"kind":"spawn","spawn":7,"incarnation":"daemon",
             "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
             "effective_declarations_digest":"b".repeat(64)}),
@@ -3681,56 +3754,139 @@ mod consumed_route_tests {
     }
 
     #[tokio::test]
-    async fn declared_operation_watch_sends_only_on_the_checked_route() {
-        for matches in [true, false] {
-            let (inner, mut daemon) =
-                scripted_daemon::start_with_manual_route_opens("declared-watch").await;
-            let mut identity = BindIdentity::new("fed-phone:test", "test:watch");
-            identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
-            let dispatch = Arc::clone(&inner);
-            let mut watch = tokio::spawn(async move {
-                dispatch
-                    .subscribe_management(
-                        "quota",
-                        identity,
-                        b"{}".to_vec(),
-                        None,
-                        Some(&crate::runtime::DeclarationFence::scripted()),
-                        &tokio_util::sync::CancellationToken::new(),
-                        &mut PeerDispatchTimings::new(),
-                    )
-                    .await
-            });
-            let open = daemon.next_of(FrameType::Request).await;
-            assert_eq!(open.header.channel, 0);
-            use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
-            let digest = if matches { "b" } else { "a" }.repeat(64);
-            daemon.send(scripted_daemon::reply(
+    async fn declared_tool_returns_first_busy_refusal_without_resending() {
+        let (_inner, mut daemon, mut call) = start_declared_tool(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
+            declared_target(7),
+        )
+        .await;
+        let first = daemon.next_of(FrameType::Request).await;
+        assert_eq!(first.header.channel, scripted_daemon::FIRST_ROUTE_CHANNEL);
+        daemon.send(
+            Frame::build(
+                FrameType::Error,
+                Flags::new(false, Priority::Passive, false).with_daemon_origin(),
+                first.header.channel,
+                first.header.epoch,
+                first.header.corr,
+                br#"{"code":"route_busy","message":"full","detail":{"reason":"no_credit"}}"#
+                    .to_vec(),
+            )
+            .unwrap(),
+        );
+        let result = tokio::select! {
+            result = &mut call => result.unwrap(),
+            request = daemon.next_of(FrameType::Request) => {
+                panic!("a declared tool sent another request on channel {}", request.header.channel);
+            }
+        };
+        assert!(
+            matches!(result, DispatchOutcome::NotDispatched(_, None)),
+            "{result:?}"
+        );
+    }
+
+    async fn declared_watch_against_target(
+        identity: BindIdentity,
+        audience: PhoneAudience,
+        matches: bool,
+    ) {
+        let (inner, mut daemon) =
+            scripted_daemon::start_with_manual_route_opens("declared-watch").await;
+        let dispatch = Arc::clone(&inner);
+        let mut watch = tokio::spawn(async move {
+            dispatch
+                .subscribe_management(
+                    "quota",
+                    identity,
+                    b"{}".to_vec(),
+                    None,
+                    Some(&crate::runtime::DeclarationFence::scripted(audience)),
+                    &tokio_util::sync::CancellationToken::new(),
+                    &mut PeerDispatchTimings::new(),
+                )
+                .await
+        });
+        let open = tokio::select! {
+            result = &mut watch => panic!("declaration watch route was not opened: {:?}", result.unwrap().err()),
+            open = daemon.next_of(FrameType::Request) => open,
+        };
+        assert_eq!(open.header.channel, 0);
+        use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+        let digest = if matches { "b" } else { "a" }.repeat(64);
+        daemon.send(scripted_daemon::reply(
                 FrameType::Response, 0, 0, open.header.corr,
                 serde_json::to_vec(&serde_json::json!({"op":"route.open","route_channel":FIRST_ROUTE_CHANNEL,
                     "route_epoch":ROUTE_EPOCH,"target":{"kind":"spawn","spawn":7,"incarnation":"daemon",
                     "first_party":false,"authority_epoch":1,"approved_declarations_digest":"0".repeat(64),
                     "effective_declarations_digest":digest}})).unwrap(),
             ));
-            if matches {
-                let active = timeout(Duration::from_secs(30), watch)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .expect("the matched target opens a watch");
-                let request = daemon.next_of(FrameType::Request).await;
-                assert_eq!(
-                    (request.header.channel, request.header.epoch),
-                    (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH)
-                );
-                drop(active);
-            } else {
-                tokio::select! {
-                    result = &mut watch => assert!(result.unwrap().is_err()),
-                    _ = daemon.next_of(FrameType::Request) => panic!("a mismatch sent a module watch request"),
-                }
+        if matches {
+            let active = timeout(Duration::from_secs(30), watch)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("the matched target opens a watch");
+            let request = daemon.next_of(FrameType::Request).await;
+            assert_eq!(
+                (request.header.channel, request.header.epoch),
+                (FIRST_ROUTE_CHANNEL, ROUTE_EPOCH)
+            );
+            drop(active);
+        } else {
+            tokio::select! {
+                result = &mut watch => assert!(result.unwrap().is_err()),
+                _ = daemon.next_of(FrameType::Request) => panic!("a mismatch sent a module watch request"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn declared_operation_watch_sends_only_on_the_checked_route() {
+        for matches in [true, false] {
+            declared_watch_against_target(
+                release_phone_identity("test:watch"),
+                PhoneAudience::Phone,
+                matches,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_operation_app_tool_uses_checked_route_without_release_proof() {
+        declared_tool_against_target(
+            BindIdentity::new("fed-app:test", "test"),
+            PhoneAudience::App,
+            declared_target(7),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn declared_operation_app_watch_uses_checked_route_without_release_proof() {
+        declared_watch_against_target(
+            BindIdentity::new("fed-app:test", "test:watch"),
+            PhoneAudience::App,
+            true,
+        )
+        .await;
+    }
+
+    #[test]
+    fn declared_operation_route_requires_the_granted_audience() {
+        let phone = crate::runtime::DeclarationFence::scripted(PhoneAudience::Phone);
+        let app = crate::runtime::DeclarationFence::scripted(PhoneAudience::App);
+        let verified_phone = release_phone_identity("test");
+        let unproven_phone = BindIdentity::new("fed-phone:test", "test");
+        let app_identity = BindIdentity::new("fed-app:test", "test");
+        assert!(phone.permits_identity(&verified_phone));
+        assert!(!phone.permits_identity(&unproven_phone));
+        assert!(!phone.permits_identity(&app_identity));
+        assert!(!app.permits_identity(&verified_phone));
+        assert!(app.permits_identity(&app_identity));
     }
 
     /// A route.open target for the provider at `spawn`. The scripted fence was
@@ -3781,8 +3937,9 @@ mod consumed_route_tests {
                     management_body(framed),
                     framed,
                     crate::forwarder::PreparedDispatch {
-                        declaration_fence: declared
-                            .then(crate::runtime::DeclarationFence::scripted),
+                        declaration_fence: declared.then(|| {
+                            crate::runtime::DeclarationFence::scripted(PhoneAudience::Phone)
+                        }),
                         ..Default::default()
                     },
                 )
@@ -5750,6 +5907,38 @@ pub(crate) mod tests {
             );
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_declaration_revalidation_only_runs_when_raw_or_live_surfaces_change() {
+        let entry = phone_catalog_entry("stable");
+        let mut removed = entry.clone();
+        for role in &mut removed.roles {
+            if let ProviderRole::ToolProvider { tools, .. } = role {
+                tools.clear();
+            }
+        }
+        let (client, server, reads) = phone_catalog_script(vec![
+            (None, 1, entry.clone()),
+            (Some("quota"), 1, phone_catalog_filtered(entry.clone())),
+            (None, 1, entry),
+            (None, 2, removed),
+        ])
+        .await;
+        let mut validations = Vec::new();
+        for expected_grant in [true, true, false] {
+            let catalog = client.list_for_provider("custom-callosum").await.unwrap();
+            assert_eq!(
+                catalog.phone_declarations["quota"]
+                    .operations
+                    .contains_key(&(PhoneOperationSurface::Tool, "read".into())),
+                expected_grant
+            );
+            validations.push(client.phone_declarations.lock().await.validations);
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        server.await.unwrap();
+        assert_eq!(validations, [1, 1, 2]);
     }
 
     #[tokio::test]

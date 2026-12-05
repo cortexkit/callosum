@@ -99,7 +99,7 @@ impl PeerAdmission {
     ) -> Result<(DispatchAuthoritySnapshot, u64), &'static str> {
         let _barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
-        let state = self.lock_state();
+        let mut state = self.lock_state();
         // If the device's choices become unavailable, an otherwise authorized
         // call should retry even though the capability generation changed.
         let pending = Self::device_access_pending_locked(&state);
@@ -158,7 +158,7 @@ impl PeerAdmission {
         }
         // Share connections do not verify that a phone runs a release build.
         // Apply choices to the profile allowlist without granting declarations.
-        let device_enabled = Self::device_enabled_locked(&state, false);
+        let device_enabled = Self::device_enabled_locked(&mut state, false);
         if device_enabled.as_ref().is_some_and(|enabled| {
             !enabled.contains(&crate::device_access::Operation::for_call(
                 CallSurfaceKind::Management,

@@ -99,35 +99,37 @@ pub(super) async fn publish_catalog_if_changed(
             &*shared.catalog_tx.borrow(),
             Some(Ok(current)) if current.phone_declarations == local.phone_declarations
         );
-    if changed || shared.sharing.needs_access_retry() {
-        let sharing = shared.sharing.clone();
-        let store = Arc::clone(&shared.store);
-        let catalog_tx = shared.catalog_tx.clone();
-        crate::blocking::run_blocking("sharing catalog publication", move || {
-            // A filtered-read retry can complete without a new generation.
-            // In that case only the phone declaration projection is new.
-            if catalog_changed {
-                sharing.catalog(&store, &local.sharing);
-            }
-            // Install the sharing projection before any peer sees this catalog.
-            if changed {
-                sharing.install_access_catalog(&local);
-            }
-            sharing.retry_pending_access(&store);
-            if changed {
-                catalog_tx.send_replace(Some(Ok(Arc::new(local))));
-            }
-        })
-        .await
-        .map_err(|error| {
-            shared
-                .store
-                .management_signals
-                .set_automatic_shares(Vec::new());
-            error.to_string()
-        })?;
-    }
-    Ok(())
+    let sharing = shared.sharing.clone();
+    let store = Arc::clone(&shared.store);
+    let catalog_tx = shared.catalog_tx.clone();
+    crate::blocking::run_blocking("sharing catalog publication", move || {
+        // Even checking for pending retries can wait behind a device's store
+        // transaction, so do not take the sharing lock on the catalog worker.
+        if !changed && !sharing.needs_access_retry() {
+            return;
+        }
+        // A failed read of a module's declarations can succeed on retry
+        // without changing the catalog generation.
+        if catalog_changed {
+            sharing.catalog(&store, &local.sharing);
+        }
+        // Install the sharing projection before any peer sees this catalog.
+        if changed {
+            sharing.install_access_catalog(&local);
+        }
+        sharing.retry_pending_access(&store);
+        if changed {
+            catalog_tx.send_replace(Some(Ok(Arc::new(local))));
+        }
+    })
+    .await
+    .map_err(|error| {
+        shared
+            .store
+            .management_signals
+            .set_automatic_shares(Vec::new());
+        error.to_string()
+    })
 }
 
 fn record_successful_catalog_poll(shared: &Shared) {
@@ -206,6 +208,37 @@ async fn refresh_catalog(shared: &Shared) -> Result<Result<(), String>, CatalogC
     Ok(publish_catalog_if_changed(shared, local).await)
 }
 
+async fn run_access_choice_retries(shared: &Shared) {
+    let policy = &crate::backoff::CONTROL_RECONNECT;
+    loop {
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            () = shared.sharing.access_retry_requested() => {}
+        }
+        // A healthy catalog watch can be quiet for minutes. Retry choices
+        // independently of the catalog, with backoff only on repeated failure.
+        let mut backoff = policy.initial;
+        loop {
+            let sharing = shared.sharing.clone();
+            let store = Arc::clone(&shared.store);
+            let pending =
+                run_supervised_blocking(shared, "device access choice retry", move || {
+                    sharing.retry_pending_access(&store);
+                    sharing.needs_access_retry()
+                })
+                .await;
+            if !matches!(pending, Ok(true)) {
+                break;
+            }
+            tokio::select! {
+                () = shared.shutdown.cancelled() => return,
+                () = tokio::time::sleep(policy.delay(backoff)) => {}
+            }
+            backoff = (backoff * 2).min(policy.cap);
+        }
+    }
+}
+
 pub(super) async fn run_catalog_hub_loop(
     shared: Arc<Shared>,
     mut before_incompatible_cancel: Option<BeforeIncompatibleCancel>,
@@ -228,6 +261,8 @@ pub(super) async fn run_catalog_hub_loop(
     let mut retry_at = tokio::time::Instant::now();
     let mut read: Option<std::pin::Pin<Box<_>>> = None;
     let mut pending = false;
+    let access_retries = run_access_choice_retries(&shared);
+    tokio::pin!(access_retries);
     // Seeded from the live counters rather than from zero: the consumer has
     // already served the startup catalog reads by this point, so a zero seed
     // would report their drops as though they had just happened.
@@ -242,6 +277,7 @@ pub(super) async fn run_catalog_hub_loop(
             // retains only one follow-up read, not one per buffered event.
             biased;
             () = shared.shutdown.cancelled() => return,
+            () = &mut access_retries => return,
             event = async {
                 match subscription.as_mut() {
                     Some(subscription) => subscription.next().await,

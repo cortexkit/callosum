@@ -512,12 +512,19 @@ impl RendezvousRuntime {
                     let universe = target.universe(catalog);
                     let (edit, access, refused) = if let Some(changes) = changes {
                         let preview = model::preview(&universe, previous, changes);
-                        let mut next = previous.to_vec();
-                        next.extend_from_slice(&preview.choices);
-                        let changed = !preview.choices.is_empty();
+                        let next = model::merge_choices(previous, preview.choices);
+                        let changed = next != previous;
                         let access = target.access(&universe, revision + u64::from(changed), &next);
                         let edit = if changed {
-                            DeviceAccessEdit::Append(preview.choices)
+                            let keep = previous
+                                .iter()
+                                .zip(&next)
+                                .take_while(|(old, new)| old == new)
+                                .count();
+                            DeviceAccessEdit::ReplaceTail {
+                                keep,
+                                choices: next[keep..].to_vec(),
+                            }
                         } else {
                             DeviceAccessEdit::Unchanged
                         };
@@ -731,17 +738,20 @@ where
     let Some(runtime) = runtime else {
         return not_ready();
     };
+    let Some(key) = runtime.device_access_key(&params.fingerprint) else {
+        return not_paired();
+    };
     let mut changes = runtime.shared.sharing.subscribe_declared_operations();
+    let mut device_changes = runtime.shared.sharing.subscribe_device_access(key);
     let mut pairing = runtime.management_signals().subscribe_pairing();
     let unarmed = Notify::new();
     let mut last = None;
     tokio::pin!(ended);
     loop {
         drop(changes.borrow_and_update());
+        drop(device_changes.borrow_and_update());
         drop(pairing.borrow_and_update());
-        let admission = runtime
-            .device_access_key(&params.fingerprint)
-            .and_then(|key| runtime.device_access_admission(key));
+        let admission = runtime.device_access_admission(key);
         let authority = admission
             .as_ref()
             .map_or(&unarmed, |admission| &admission.catalog_authority_changed);
@@ -767,6 +777,7 @@ where
             () = &mut ended => return HandlerOutcome::Streamed,
             () = changed => {},
             _ = changes.changed() => {},
+            _ = device_changes.changed() => {},
             _ = pairing.changed() => {},
             () = tokio::time::sleep(crate::management_watch::LOCAL_BACKSTOP) => {},
         }

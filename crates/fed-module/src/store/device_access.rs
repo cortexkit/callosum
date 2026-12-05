@@ -19,9 +19,35 @@ pub(crate) struct DeviceAccessChoices {
 }
 
 pub(crate) enum DeviceAccessEdit {
+    #[cfg(test)]
     Append(Vec<Choice>),
+    ReplaceTail {
+        keep: usize,
+        choices: Vec<Choice>,
+    },
     Reset,
     Unchanged,
+}
+
+fn append_choices(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    pairing_id: &str,
+    existing: &mut Vec<Choice>,
+    choices: Vec<Choice>,
+) -> rusqlite::Result<()> {
+    for (position, choice) in ((existing.len() + 1)..).zip(&choices) {
+        let position = sql_seq(position as u64, "device access choice position")?;
+        let json = serde_json::to_string(choice)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        conn.execute(
+            "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![peer_hex, pairing_id, position, json],
+        )?;
+    }
+    existing.extend(choices);
+    Ok(())
 }
 
 pub(crate) enum DeviceAccessWrite {
@@ -157,17 +183,17 @@ impl FedStore {
                 loaded.revision += 1;
             }
             match edit {
-                DeviceAccessEdit::Append(choices) => {
-                    for (position, choice) in ((loaded.choices.len() + 1)..).zip(&choices) {
-                        let position = sql_seq(position as u64, "device access choice position")?;
-                        let json = serde_json::to_string(choice).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                #[cfg(test)]
+                DeviceAccessEdit::Append(choices) => append_choices(&tx, &peer_hex, pairing_id, &mut loaded.choices, choices)?,
+                DeviceAccessEdit::ReplaceTail { keep, choices } => {
+                    if keep < loaded.choices.len() {
                         tx.execute(
-                            "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice)
-                             VALUES (?1, ?2, ?3, ?4)",
-                            rusqlite::params![peer_hex, pairing_id, position, json],
+                            "DELETE FROM device_access_choices WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 AND position > ?3",
+                            rusqlite::params![peer_hex, pairing_id, sql_seq(keep as u64, "device access choice position")?],
                         )?;
+                        loaded.choices.truncate(keep);
                     }
-                    loaded.choices.extend(choices);
+                    append_choices(&tx, &peer_hex, pairing_id, &mut loaded.choices, choices)?;
                 }
                 DeviceAccessEdit::Reset => {
                     tx.execute(

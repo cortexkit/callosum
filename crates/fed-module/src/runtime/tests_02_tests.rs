@@ -765,6 +765,80 @@ async fn catalog_hub_watch_burst_queues_at_most_one_followup_read() {
 
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
+async fn catalog_watch_does_not_delay_recovery_from_a_transient_choice_load_failure() {
+    let (root, shared, mut daemon) = catalog_watch_test_shared(
+        "access-choice-retry-with-live-catalog-watch",
+        vec![ScriptedCatalogResult::Catalog(local_catalog(1))],
+    )
+    .await;
+    let hub = tokio::spawn(run_catalog_hub_loop(Arc::clone(&shared), None));
+    let corr = next_catalog_watch_while_paused(&mut daemon).await;
+    push_catalog_generation(&daemon, corr, 1);
+    wait_for_catalog_condition(|| shared.catalog.watch_updates() == 1).await;
+
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let roster = shared
+        .store
+        .roster_upsert(peer, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    crate::store::roster_cli_set_class(
+        &root.join("store.db"),
+        peer,
+        roster.roster_version,
+        None,
+        "app",
+    )
+    .unwrap();
+    let roster = shared.store.roster_entry(peer).unwrap().unwrap();
+    let admission = PeerAdmission::new();
+    admission.publish_roster_entry(roster);
+    let pairing = shared
+        .store
+        .device_access_choices(peer)
+        .unwrap()
+        .unwrap()
+        .pairing_id;
+    let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+    conn.execute(
+        "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice) VALUES (?1, ?2, 1, 'null')",
+        rusqlite::params![peer.to_hex(), pairing],
+    ).unwrap();
+    assert!(shared
+        .sharing
+        .register(&shared.store, peer, &admission)
+        .is_err());
+    assert!(admission.authority_snapshot().device_access_pending);
+    conn.execute(
+        "DELETE FROM device_access_choices WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+    )
+    .unwrap();
+    drop(conn);
+
+    wait_for_catalog_io(
+        "the device's choices to recover without a catalog read",
+        async {
+            loop {
+                let change = admission.catalog_authority_changed.notified();
+                tokio::pin!(change);
+                change.as_mut().enable();
+                if !admission.authority_snapshot().device_access_pending {
+                    break;
+                }
+                change.await;
+            }
+        },
+    )
+    .await;
+    assert_eq!(shared.catalog.poll_count(), 1);
+    shared.shutdown.cancel();
+    hub.await.unwrap();
+    drop((shared, daemon));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
 async fn catalog_hub_watch_stays_idle_until_five_minute_backstop() {
     let (root, shared, mut daemon) = catalog_watch_test_shared(
         "catalog-watch-backstop",

@@ -1365,6 +1365,7 @@ struct PeerAdmissionState {
     static_expose: Arc<[ExposeEntry]>,
     named_shares: Vec<crate::sharing::Grant>,
     device_access: Option<device_access::AccessInput>,
+    access_projections: [Option<AccessProjection>; 2],
     /// Published with `named_shares`; see
     /// [`DispatchAuthoritySnapshot::unavailable_modules`].
     unavailable_modules: Arc<BTreeSet<String>>,
@@ -1424,6 +1425,13 @@ struct PeerAdmissionState {
     /// active compaction fence.
     #[cfg(test)]
     test_force_mint_busy: bool,
+}
+
+struct AccessProjection {
+    class: DeviceClass,
+    exposure: Arc<[ExposeEntry]>,
+    enabled: Arc<BTreeSet<crate::device_access::Operation>>,
+    declared_grants: Option<Arc<DeclarationGrants>>,
 }
 
 /// Synchronous authority for privileges tied to one peer session.

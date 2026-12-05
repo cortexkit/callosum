@@ -95,6 +95,22 @@ pub(crate) struct Universe {
     pub catalog: Arc<Catalog>,
 }
 
+impl Universe {
+    pub(crate) fn same_facts(&self, other: &Self) -> bool {
+        self.members == other.members
+            && self.members.iter().all(|(operation, member)| {
+                let left = self.catalog.get(&operation.module);
+                let right = other.catalog.get(&operation.module);
+                left.map_or(&operation.module, |module| &module.display_name)
+                    == right.map_or(&operation.module, |module| &module.display_name)
+                    && member.facts.group.as_ref().is_none_or(|id| {
+                        left.and_then(|module| module.groups.get(id))
+                            == right.and_then(|module| module.groups.get(id))
+                    })
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Change {
@@ -137,6 +153,24 @@ pub(crate) struct ModuleChange {
 }
 
 impl Change {
+    fn same_selector(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Operation(left), Self::Operation(right)) => {
+                left.module == right.module
+                    && left.surface == right.surface
+                    && left.name == right.name
+            }
+            (Self::Group(left), Self::Group(right)) => {
+                left.module == right.module && left.group == right.group
+            }
+            (Self::Module(left), Self::Module(right)) => left.module == right.module,
+            (Self::ViewOnly(left), Self::ViewOnly(right)) => {
+                left.module == right.module && left.view_only == right.view_only
+            }
+            _ => false,
+        }
+    }
+
     fn matches(&self, operation: &Operation, member: &Member) -> bool {
         match self {
             Self::Operation(change) => {
@@ -178,6 +212,53 @@ pub(crate) struct Choice {
     also_off: BTreeSet<Operation>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     refused: BTreeSet<Operation>,
+}
+
+impl Choice {
+    fn only_selector(&self) -> bool {
+        self.also_on.is_empty() && self.also_off.is_empty() && self.refused.is_empty()
+    }
+
+    fn already_applied(&self, next: &Self) -> bool {
+        if self.change != next.change || self.refused != next.refused {
+            return false;
+        }
+        // The same selector writes the same state on any later catalog.
+        // Additional writes are redundant only if all writes go in that
+        // direction and the preceding choice already records them.
+        if self.change.enables_operations() {
+            self.also_off.is_empty()
+                && next.also_off.is_empty()
+                && self.also_on.is_superset(&next.also_on)
+        } else {
+            self.also_on.is_empty()
+                && next.also_on.is_empty()
+                && self.also_off.is_superset(&next.also_off)
+        }
+    }
+}
+
+pub(crate) fn merge_choices(previous: &[Choice], incoming: Vec<Choice>) -> Vec<Choice> {
+    let mut history = previous.to_vec();
+    for next in incoming {
+        if history
+            .last()
+            .is_some_and(|previous| previous.already_applied(&next))
+        {
+            continue;
+        }
+        // Two adjacent choices with no exceptions or dependency writes touch
+        // exactly the same selector on every future catalog. The last choice
+        // therefore replaces the earlier one even if its members change.
+        if let Some(last) = history.last_mut().filter(|last| {
+            last.only_selector() && next.only_selector() && last.change.same_selector(&next.change)
+        }) {
+            *last = next;
+        } else {
+            history.push(next);
+        }
+    }
+    history
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -259,8 +340,20 @@ struct Graph<'a> {
     unavailable: BTreeMap<Operation, Reason>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn graph_builds() -> usize {
+    GRAPH_BUILDS.get()
+}
+
 impl<'a> Graph<'a> {
     fn new(members: &'a BTreeMap<Operation, Member>) -> Self {
+        #[cfg(test)]
+        GRAPH_BUILDS.set(GRAPH_BUILDS.get() + 1);
         let mut graph = Self {
             members,
             dependents: BTreeMap::new(),

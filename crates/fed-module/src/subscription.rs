@@ -1402,6 +1402,25 @@ impl SubscriptionRelay {
         let declared = snapshot
             .declaration_fence(module, crate::forwarder::CallSurfaceKind::Management, op)
             .is_some();
+        if !own_watch
+            && !batch_watch
+            && !declared
+            && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
+            && snapshot.declaration_unread(module)
+            && !self
+                .peer
+                .exposes_operation(module, op, true, static_expose, org_grant)
+            && self.catalog.borrow().as_ref().is_some_and(|result| {
+                result.as_ref().ok().is_some_and(|catalog| {
+                    catalog
+                        .modules
+                        .iter()
+                        .any(|local| local.module_id == module && local.is_watch_operation(op))
+                })
+            })
+        {
+            return Err(FED_TARGET_UNAVAILABLE);
+        }
         // A module named by either the static profile or the org grant is
         // configured. An org grant of `Some([])` therefore leaves a statically
         // exposed module configured, and the exposure check refuses it.
@@ -1556,13 +1575,12 @@ impl SubscriptionRelay {
                         .map_err(str::to_owned),
                     None => Err("fed_not_authorized".into()),
                 }
-            } else if declaration_fence.is_some()
-                && self
-                    .authority
+            } else if let Some(code) = declaration_fence.and_then(|_| {
+                self.authority
                     .still_exposed(&self.peer, &module, &op, &snapshot)
-                    .is_err()
-            {
-                Err(FED_NOT_EXPOSED.to_string())
+                    .err()
+            }) {
+                Err(code.to_string())
             } else {
                 self.routes
                     .subscribe_timed(
@@ -2057,7 +2075,10 @@ impl SubscriptionRelay {
                         && (profile_grants || declaration_grants);
                     // A module that is merely not back yet is not a withdrawal:
                     // the origin may reopen the watch once it returns.
-                    let reason = if snapshot.module_unavailable(&served.module) {
+                    let reason = if snapshot.module_unavailable(&served.module)
+                        || (served.declaration_fence.is_some()
+                            && snapshot.declaration_unread(&served.module))
+                    {
                         END_MODULE_RESTARTED
                     } else {
                         END_NOT_EXPOSED
