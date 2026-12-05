@@ -323,6 +323,12 @@
             }),
             None,
         );
+        // The activating call below is declared pure, which the forwarder
+        // dispatches only against a read local catalog.
+        session
+            .shared
+            .catalog_tx
+            .send_replace(crate::forwarder::test_catalog_watch().borrow().clone());
         let session_task = tokio::spawn(session.run(events));
         let call_count = FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64 + 1;
 
@@ -368,7 +374,8 @@
                         assert_eq!(error["code"], "fed_unknown_module");
                         seqs.push(effect.seq);
                     }
-                    FedHeader::Keepalive { .. } => {}
+                    // The session's snapshot of the local catalog.
+                    FedHeader::Keepalive { .. } | FedHeader::Catalog { .. } => {}
                     other => panic!("expected startup refusal, got {other:?}"),
                 }
             }
@@ -393,7 +400,7 @@
                 let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
                 match frame.header {
                     FedHeader::CallFrame { effect, .. } => break effect,
-                    FedHeader::Keepalive { .. } => {}
+                    FedHeader::Keepalive { .. } | FedHeader::Catalog { .. } => {}
                     other => panic!("expected activated call terminal, got {other:?}"),
                 }
             }
@@ -428,6 +435,12 @@
             entered: inline_entered_tx,
             release: inline_release_rx,
         });
+        // The completion calls below are declared pure, which the forwarder
+        // dispatches only against a read local catalog.
+        session
+            .shared
+            .catalog_tx
+            .send_replace(crate::forwarder::test_catalog_watch().borrow().clone());
         let session_task = tokio::spawn(session.run(events));
         let completion_count = FORWARDER_OUTPUT_CHANNEL_CAPACITY as u64;
 
@@ -471,7 +484,8 @@
                 let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
                 match frame.header {
                     FedHeader::CallFrame { effect, .. } => effects.push(effect.seq),
-                    FedHeader::Keepalive { .. } => {}
+                    // The session's snapshot of the local catalog.
+                    FedHeader::Keepalive { .. } | FedHeader::Catalog { .. } => {}
                     other => panic!("expected a completion or refusal terminal, got {other:?}"),
                 }
             }
@@ -509,7 +523,7 @@
                 let frame = harness.next_peer_frame(Duration::from_secs(60)).await;
                 match frame.header {
                     FedHeader::CallFrame { effect, .. } => break effect.seq,
-                    FedHeader::Keepalive { .. } => {}
+                    FedHeader::Keepalive { .. } | FedHeader::Catalog { .. } => {}
                     other => panic!("expected responsive refusal, got {other:?}"),
                 }
             }
@@ -1101,6 +1115,12 @@
             Some(Arc::clone(&buffered)),
         );
         link.enable_fake_provider_spawn();
+        // The activating call below is declared pure, which the forwarder
+        // dispatches only against a read local catalog.
+        session
+            .shared
+            .catalog_tx
+            .send_replace(crate::forwarder::test_catalog_watch().borrow().clone());
         let session_task = tokio::spawn(session.run(events));
         let catalog_body = provider_catalog_body(Vec::new());
 
