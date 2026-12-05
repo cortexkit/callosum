@@ -472,6 +472,7 @@ pub(super) fn with_pairing_write_transaction<T>(
 
 pub(super) fn with_registry_write_transaction<T>(
     store: &FedStore,
+    affected_peer: Option<PublicKey>,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
     let (result, cards_changed) = with_write_transaction(store, |tx| {
@@ -480,9 +481,10 @@ pub(super) fn with_registry_write_transaction<T>(
         if !store.management_signals.has_approvals_listener() {
             return f(tx).map(|result| (result, false));
         }
-        let before = registry_card_facts(tx);
+        let peer = affected_peer.map(|key| key.to_hex());
+        let before = registry_card_facts(tx, peer.as_deref());
         let result = f(tx)?;
-        let after = registry_card_facts(tx);
+        let after = registry_card_facts(tx, peer.as_deref());
         // A notification must not change whether the registry commit succeeds.
         // If its projection cannot be read, conservatively refresh the cards.
         let changed = match (before, after) {
@@ -500,20 +502,55 @@ type RegistryCardFacts = Vec<Vec<Vec<rusqlite::types::Value>>>;
 /// Addresses, timestamps and transport sequence numbers cannot change a card.
 /// Compare only account membership, labels, lineage and key bindings so normal
 /// rendezvous presence traffic never becomes approval-list cloud traffic.
-fn registry_card_facts(conn: &rusqlite::Connection) -> rusqlite::Result<RegistryCardFacts> {
-    [
-        "SELECT peer_pubkey_hex, name FROM qr_account_devices ORDER BY peer_pubkey_hex",
-        "SELECT binding FROM qr_account_snapshot ORDER BY id",
-        "SELECT peer_pubkey_hex, registry_name, platform FROM rdv_registry_platform ORDER BY peer_pubkey_hex",
-        "SELECT peer_pubkey_hex, ed25519_pubkey_hex, binding FROM rdv_registry_approval_keys ORDER BY peer_pubkey_hex",
-        "SELECT peer_pubkey_hex, superseded_through_generation, reenrollment_enrollment_id FROM rdv_supersession ORDER BY peer_pubkey_hex",
-        "SELECT own_pubkey_hex, name, binding FROM rdv_own_registry_name ORDER BY id",
-    ].iter().map(|sql| {
+fn registry_card_facts(
+    conn: &rusqlite::Connection,
+    peer: Option<&str>,
+) -> rusqlite::Result<RegistryCardFacts> {
+    let read = |sql: &str, peer: Option<&str>| {
         let mut statement = conn.prepare(sql)?;
         let columns = statement.column_count();
-        let rows = statement.query_map([], |row| (0..columns).map(|index| row.get(index)).collect::<rusqlite::Result<Vec<_>>>())?;
-        rows.collect()
-    }).collect()
+        let rows = statement.query_map(rusqlite::params_from_iter(peer), |row| {
+            (0..columns)
+                .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    };
+    // A one-peer write can also invalidate the selected account's snapshot.
+    // Include these single-row facts even when the per-peer lookups use an index.
+    let mut facts = vec![
+        read("SELECT binding FROM qr_account_snapshot ORDER BY id", None)?,
+        read(
+            "SELECT own_pubkey_hex, name, binding FROM rdv_own_registry_name ORDER BY id",
+            None,
+        )?,
+    ];
+    let restriction = if peer.is_some() {
+        "WHERE peer_pubkey_hex = ?1"
+    } else {
+        "ORDER BY peer_pubkey_hex"
+    };
+    for (columns, table) in [
+        ("peer_pubkey_hex, name", "qr_account_devices"),
+        (
+            "peer_pubkey_hex, registry_name, platform",
+            "rdv_registry_platform",
+        ),
+        (
+            "peer_pubkey_hex, ed25519_pubkey_hex, binding",
+            "rdv_registry_approval_keys",
+        ),
+        (
+            "peer_pubkey_hex, superseded_through_generation, reenrollment_enrollment_id",
+            "rdv_supersession",
+        ),
+    ] {
+        facts.push(read(
+            &format!("SELECT {columns} FROM {table} {restriction}"),
+            peer,
+        )?);
+    }
+    Ok(facts)
 }
 
 /// Run one immediate transaction only when the operation finds durable work.

@@ -156,7 +156,9 @@ impl FedStore {
         peer: PublicKey,
         platform: &str,
     ) -> Result<(), StoreError> {
-        with_registry_write_transaction(self, |tx| upsert_registry_platform_tx(tx, peer, platform))
+        with_registry_write_transaction(self, Some(peer), |tx| {
+            upsert_registry_platform_tx(tx, peer, platform)
+        })
     }
 
     /// Read the rendezvous registry's cloud-reported peer device platform hint;
@@ -275,7 +277,7 @@ impl FedStore {
         name: &str,
         binding: Option<&str>,
     ) -> Result<(), StoreError> {
-        with_registry_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, Some(own), |tx| {
             replace_own_registry_name_tx(tx, Some((own, name)), binding)
         })
     }
@@ -289,7 +291,7 @@ impl FedStore {
     /// still has a roster row is kept, whatever its trust state, because the
     /// snapshot purge keeps it too; an unrostered peer's hint row is deleted.
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
-        with_registry_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, Some(peer), |tx| {
             let peer_hex = peer.to_hex();
             tx.execute(
                 "DELETE FROM rdv_own_registry_name WHERE own_pubkey_hex = ?1",
@@ -466,7 +468,7 @@ impl FedStore {
             )
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
-        with_registry_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, None, |tx| {
             pairing::snapshot(tx, rows, names, binding)?;
             let own_name = own
                 .filter(|own| present.contains(own))
@@ -611,7 +613,7 @@ impl FedStore {
             enrollment_id,
             reenrolled_after_tombstone,
         )?;
-        with_registry_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, Some(peer), |tx| {
             replace_candidate_row(tx, &candidate_row)?;
             pairing::registry_row(tx, peer, name, binding)?;
             if let Some(platform) = platform {
@@ -1716,7 +1718,7 @@ impl FedStore {
                 "authoritative supersession enrollment_id is empty".into(),
             ));
         }
-        with_registry_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, Some(pubkey), |tx| {
             upsert_supersession_tx(
                 tx,
                 &pubkey.to_hex(),
@@ -1777,7 +1779,7 @@ impl FedStore {
         authoritative_supersession_generation: u64,
         authoritative_server_seq: u64,
     ) -> Result<bool, StoreError> {
-        with_registry_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, Some(pubkey), |tx| {
             let tombstone_rows = load_tombstone_sql_rows(tx, &pubkey.to_hex())?;
             let mut latest = None;
             for (record_json, column_generation) in tombstone_rows {

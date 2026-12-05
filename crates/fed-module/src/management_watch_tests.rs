@@ -5,6 +5,8 @@ use fed_core::{identity::PublicKey, rdv::approval_wire::EnrollmentView};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
+include!("approval_registry_tests.rs");
+
 #[derive(Default)]
 struct CloudFixture {
     reads: AtomicUsize,
