@@ -503,5 +503,5 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
         production.matches("own_declared_operation_call").count(),
         10
     );
-    assert_eq!(production.matches("batch_offer").count(), 11);
+    assert_eq!(production.matches("batch_offer").count(), 12);
 }
