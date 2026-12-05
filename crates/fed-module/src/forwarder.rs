@@ -1262,31 +1262,31 @@ impl PrecommitState {
         }
     }
 
-    /// Returns true when a committed row lost its only possible dispatcher.
-    fn release(&self) -> bool {
+    /// Release the slot. A committed row that lost its only possible
+    /// dispatcher hands its slot back, so the caller can keep the slot's
+    /// drain-gauge unit until it has settled the row; any other slot is
+    /// dropped here. Once released, `transfer` can never succeed, so no
+    /// dispatch can start for this admission afterwards.
+    fn release_committed(&self) -> Option<AdmissionSlot> {
         let Ok(mut phase) = self.phase.lock() else {
             // An unreadable phase cannot prove that the committed admission
             // lost its dispatcher. Leave the ledger row alone; the slot is
             // dropped with the precommit state.
-            return false;
+            return None;
         };
         match std::mem::replace(&mut *phase, PrecommitPhase::Released) {
-            PrecommitPhase::Committed(slot) => {
-                drop(phase);
-                drop(slot);
-                true
-            }
+            PrecommitPhase::Committed(slot) => Some(slot),
             PrecommitPhase::Acquired(slot) => {
                 drop(phase);
                 drop(slot);
-                false
+                None
             }
             PrecommitPhase::Transferred => {
                 *phase = PrecommitPhase::Transferred;
-                false
+                None
             }
-            PrecommitPhase::Released => false,
-            PrecommitPhase::Classifying | PrecommitPhase::Failed => false,
+            PrecommitPhase::Released => None,
+            PrecommitPhase::Classifying | PrecommitPhase::Failed => None,
         }
     }
 
@@ -1336,6 +1336,11 @@ struct PendingOwnerGuard {
     pending_id: u64,
     precommit: Arc<PrecommitState>,
     transferred: bool,
+    /// Set while a release would prove the call never ran: from the start of
+    /// the admission wait until promotion. A committed row released in that
+    /// span is recorded as never dispatched; one released on an internal
+    /// failure stays outcome-unknown.
+    released_unrun: Option<ReleasedCall>,
 }
 
 impl PendingOwnerGuard {
@@ -1354,8 +1359,74 @@ impl Drop for PendingOwnerGuard {
             &self.effect,
             self.pending_id,
         );
-        if self.precommit.release() {
-            self.admission.abandon_admitted(&self.peer_fp, &self.effect);
+        let Some(AdmissionSlot { permit, ledgered }) = self.precommit.release_committed() else {
+            return;
+        };
+        drop(permit);
+        // A panic is treated as a crash: nothing more is written, and the row
+        // stays for reconciliation as outcome-unknown.
+        let released = self
+            .released_unrun
+            .take()
+            .filter(|_| !std::thread::panicking());
+        match (released, tokio::runtime::Handle::try_current()) {
+            (Some(released), Ok(_)) => {
+                let admission = Arc::clone(&self.admission);
+                let peer_fp = self.peer_fp.clone();
+                // Detached: the proof is written after the refusal returns. The
+                // gauge unit is held until it is, so a drain waits for it.
+                drop(crate::blocking::start_blocking(
+                    "ledger non-dispatch proof",
+                    move || {
+                        let _ledgered = ledgered;
+                        released.record_not_dispatched(admission.as_ref(), &peer_fp);
+                    },
+                ));
+            }
+            _ => {
+                drop(ledgered);
+                self.admission.abandon_admitted(&self.peer_fp, &self.effect);
+            }
+        }
+    }
+}
+
+/// A ledgered call whose admitted row may outlive the call without a
+/// dispatch, with what its never-dispatched record needs.
+#[derive(Clone)]
+struct ReleasedCall {
+    call: CallMeta,
+    module: String,
+    tool: String,
+    started: tokio::time::Instant,
+}
+
+impl ReleasedCall {
+    /// Record the admitted row as never dispatched, with its audit row, in one
+    /// transaction. Callers reach here only after the row's sole owner gave
+    /// it up before promotion, and promotion is the only way to dispatch a
+    /// row, so nothing can run it afterwards. If the write fails, the row
+    /// stays admitted (outcome unknown) and its reservation is queued for
+    /// release.
+    fn record_not_dispatched(&self, admission: &dyn EffectAdmission, peer_fp: &str) {
+        let audit = settled_audit_event(
+            peer_fp,
+            &self.call.effect,
+            &self.module,
+            &self.tool,
+            ("not_dispatched", None),
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        if let Err(error) = admission.not_dispatched_audited(peer_fp, &self.call, &[audit]) {
+            tracing::warn!(target: "forwarder",
+                "released admitted row {}:{} stays outcome-unknown: {error}",
+                self.call.effect.incarnation,
+                self.call.effect.seq
+            );
+            log_refused_abandon(
+                admission.abandon_admitted(peer_fp, &self.call.effect),
+                &self.call.effect,
+            );
         }
     }
 }
@@ -2739,6 +2810,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             pending_id,
             precommit: Arc::clone(&precommit),
             transferred: false,
+            released_unrun: None,
+        };
+        let released_call = ReleasedCall {
+            call: call_meta.clone(),
+            module: call.module.clone(),
+            tool: canonical.name.clone(),
+            started: received_at,
         };
 
         let ledger_final_start_guard = match timings
@@ -2796,6 +2874,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         let drain = Arc::clone(&self.drain);
         let blocking_precommit = Arc::clone(&precommit);
         let reservation_bytes = self.peer_max_body_bytes;
+        let blocking_released = released_call.clone();
+        // From here until promotion, a release means the call never reached
+        // its dispatch task: a committed row it leaves is recorded as never
+        // dispatched, here or by the admission thread below.
+        owner_guard.released_unrun = Some(released_call);
         let mut admission_task = crate::blocking::start_blocking("ledger admission", move || {
             let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
             // After the daemon's drain notice no new call may start, so
@@ -2850,16 +2933,21 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                     };
                     failure_guard.committed();
-                    if !owner_alive || !matches!(result.decision, AdmissionDecision::Admit) {
+                    if !matches!(result.decision, AdmissionDecision::Admit) {
                         log_refused_abandon(
                             admission.abandon_admitted(&peer_fingerprint, &late_effect),
                             &late_effect,
                         );
-                    }
-                    if !matches!(result.decision, AdmissionDecision::Admit) {
                         return Err(
                             "admission transaction committed a non-Admit decision".to_string()
                         );
+                    }
+                    if !owner_alive {
+                        // The call was released (deadline, cancel, session
+                        // close or a dropped owner) before this commit, so
+                        // nothing will ever promote the row to a dispatch.
+                        blocking_released
+                            .record_not_dispatched(admission.as_ref(), &peer_fingerprint);
                     }
                 }
                 Ok(result) if matches!(result.decision, AdmissionDecision::Admit) => {
@@ -2906,6 +2994,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         let typed = match transition {
             PrecommitTransition::Completed(Ok(result)) => result,
             PrecommitTransition::Completed(Err(message)) => {
+                // An internal failure proves nothing about the row it may
+                // have left: keep it outcome-unknown.
+                owner_guard.released_unrun = None;
                 tracing::error!(target: "forwarder",
                     "forwarder admission transaction failed for {}:{}: {message}",
                     effect.incarnation,
@@ -3017,6 +3108,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
         let Some(AdmissionSlot { permit, ledgered }) = slot else {
+            // Promotion failed on an internal inconsistency, not a release:
+            // the row stays outcome-unknown.
+            owner_guard.released_unrun = None;
             if occupied {
                 tracing::error!(target: "forwarder",
                     "committed ledger admission collided with an existing in-flight owner for {}:{}",
@@ -5819,6 +5913,20 @@ mod tests {
             queued
         }
 
+        /// A committed row that lost its call is recorded as never
+        /// dispatched instead of being queued as an orphan; the same signal
+        /// tells the test the admission thread has dealt with it.
+        fn not_dispatched_audited(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            audit: &[AuditEvent],
+        ) -> Result<(), String> {
+            let result = self.inner.not_dispatched_audited(peer_fp, call, audit);
+            let _ = self.abandoned.send(());
+            result
+        }
+
         fn settle(
             &self,
             peer_fp: &str,
@@ -8561,8 +8669,9 @@ mod tests {
 
     /// The deadline wins after the admission has taken its execution slot and
     /// committed the admitted row, but before the forwarder has seen that
-    /// result. The committed row has no dispatcher left and must be abandoned
-    /// as an orphan by the admission thread itself.
+    /// result. The committed row has no dispatcher left, and the call never
+    /// reached the module, so the admission thread records the row as never
+    /// dispatched: reconciliation can then prove the call did not run.
     #[tokio::test(start_paused = true)]
     async fn ledgered_admission_deadline_releases_permit_and_suppresses_late_commit() {
         let run = ledgered_deadline_while_admission_parked(
@@ -8572,21 +8681,28 @@ mod tests {
         .await;
         assert!(run.committed, "the parked transaction must commit its row");
         let abandoned = run.abandoned;
-        // Hang guard only: the admission thread abandons the row as soon as it
+        // Hang guard only: the admission thread settles the row as soon as it
         // learns the owner is gone, but on its own thread, so the test waits
         // for that signal instead of assuming it already happened.
         tokio::task::spawn_blocking(move || abandoned.recv_timeout(Duration::from_secs(30)))
             .await
-            .expect("abandon waiter must not panic")
-            .expect("a late admitted-row commit must be abandoned");
+            .expect("settlement waiter must not panic")
+            .expect("a late admitted-row commit must be settled");
 
         assert_eq!(
             run.store.ledger_lookup("fp", &effect(1)).unwrap(),
-            LedgerAnswer::NotFound {
-                ledger_complete: false,
-            }
+            LedgerAnswer::NotDispatched
         );
-        assert_eq!(run.store.queued_orphan_releases("fp"), 1);
+        assert_eq!(run.store.queued_orphan_releases("fp"), 0);
+        assert_eq!(run.store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+        assert_eq!(
+            audit_records(&run.dir, &effect(1))
+                .into_iter()
+                .filter(|(decision, _, _)| decision == "settled")
+                .map(|(_, outcome, _)| outcome)
+                .collect::<Vec<_>>(),
+            vec![Some("not_dispatched".to_string())]
+        );
         assert_eq!(run.dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(run.forwarder.execution_budget.available_permits(), 1);
         std::fs::remove_dir_all(&run.dir).ok();
@@ -11314,6 +11430,69 @@ mod tests {
             std::collections::BTreeSet::from([1])
         );
         drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A cancel that lands after the admitted row committed, but before the
+    /// call was handed to its dispatch task, releases the call unrun. The row
+    /// is recorded as never dispatched, with its audit row, so reconciliation
+    /// can prove the call did not run instead of reading an orphan.
+    #[tokio::test]
+    async fn cancel_after_the_admitted_commit_records_the_row_not_dispatched() {
+        let profile = test_peer();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("ledger-cancel-after-commit");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let fwd = Arc::new(fwd);
+        let canceller = Arc::clone(&fwd);
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::AfterAdmittedFsyncBeforeDispatch, move || {
+                canceller.on_cancel(&effect(1))
+            });
+
+        fwd.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "the cancel refusal").await),
+            "fed_cancelled"
+        );
+        // The proof is written on a blocking thread once the call is
+        // released; wait for it rather than assume it already landed.
+        let deadline = tokio::time::Instant::now() + TEST_EVENT_DEADLINE;
+        while store.ledger_lookup("fp", &effect(1)).unwrap() != LedgerAnswer::NotDispatched {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the released row was never recorded as not dispatched"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.queued_orphan_releases("fp"), 0);
+        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+        assert_eq!(fwd.execution_budget.available_permits(), 4);
+        assert_eq!(
+            audit_records(&dir, &effect(1))
+                .into_iter()
+                .filter(|(decision, _, _)| decision == "settled")
+                .map(|(_, outcome, _)| outcome)
+                .collect::<Vec<_>>(),
+            vec![Some("not_dispatched".to_string())]
+        );
+        drop(fwd);
         std::fs::remove_dir_all(&dir).ok();
     }
 
