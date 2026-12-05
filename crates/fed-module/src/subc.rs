@@ -3423,36 +3423,22 @@ impl LocalDispatch for PeerDispatch {
                         Ok(route) => route,
                         Err(reason) => return DispatchOutcome::NotDispatched(reason, None),
                     };
-                    // Send only on the handle whose target matched the fence.
-                    // Neither SDK call below reopens the route, so a replaced
-                    // provider can never receive the call.
-                    let reply = if surface == CallSurfaceKind::Tool {
-                        // Tools have JSON replies by contract.
-                        let (cancel, reply) =
-                            consumer.request_cancellable(&route, body, request_options);
-                        let _pending = self.pending_cancels.register(effect, cancel);
-                        reply.await.map(|body| (body, false))
-                    } else {
-                        // A management reply may be binary, and the phone must
-                        // see its flag exactly as on a profile-granted call. A
-                        // framed body is already encoded, so the SDK sends it
-                        // verbatim with the binary request flag. This send never
-                        // retries, so a failure after the request was written
-                        // stays an unknown outcome rather than a second send.
-                        let (cancel, reply) = consumer.request_cancellable_with_reply(
-                            &route,
-                            body,
-                            framed,
-                            request_options,
-                        );
-                        let _pending = self.pending_cancels.register(effect, cancel);
-                        reply.await.map(|reply| {
-                            let binary = reply.is_binary();
-                            (reply.into_body(), binary)
-                        })
-                    };
-                    match reply {
-                        Ok((body, binary)) => DispatchOutcome::Response { body, binary },
+                    // Send once on the checked route, even on a typed busy
+                    // refusal. `request_cancellable` would resend without
+                    // checking the grant again.
+                    let management = surface == CallSurfaceKind::Management;
+                    let (cancel, reply) = consumer.request_cancellable_with_reply(
+                        &route,
+                        body,
+                        management && framed,
+                        request_options,
+                    );
+                    let _pending = self.pending_cancels.register(effect, cancel);
+                    match reply.await {
+                        Ok(reply) => DispatchOutcome::Response {
+                            binary: management && reply.is_binary(),
+                            body: reply.into_body(),
+                        },
                         Err(error) => classify_call_error(error),
                     }
                 })
@@ -3585,11 +3571,14 @@ mod consumed_route_tests {
         identity
     }
 
-    async fn declared_tool_against_target(
+    async fn start_declared_tool(
         identity: BindIdentity,
         audience: PhoneAudience,
         target: serde_json::Value,
-        should_send: bool,
+    ) -> (
+        Arc<ConsumerDispatchShared>,
+        scripted_daemon::ScriptedDaemon,
+        tokio::task::JoinHandle<DispatchOutcome>,
     ) {
         let (inner, mut daemon) =
             scripted_daemon::start_with_manual_route_opens("declared-tool").await;
@@ -3628,10 +3617,21 @@ mod consumed_route_tests {
             open.header.corr,
             serde_json::to_vec(
                 &serde_json::json!({"op":"route.open","route_channel":FIRST_ROUTE_CHANNEL,
-                "route_epoch":ROUTE_EPOCH,"target":target}),
+                "route_epoch":ROUTE_EPOCH,"request_window":1,"target":target}),
             )
             .unwrap(),
         ));
+        (inner, daemon, call)
+    }
+
+    async fn declared_tool_against_target(
+        identity: BindIdentity,
+        audience: PhoneAudience,
+        target: serde_json::Value,
+        should_send: bool,
+    ) {
+        use scripted_daemon::{FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+        let (inner, mut daemon, mut call) = start_declared_tool(identity, audience, target).await;
         let result = tokio::select! {
             result = &mut call => result.unwrap(),
             request = daemon.next_of(FrameType::Request) => {
@@ -3696,6 +3696,40 @@ mod consumed_route_tests {
             true,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn declared_tool_returns_first_busy_refusal_without_resending() {
+        let (_inner, mut daemon, mut call) = start_declared_tool(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
+            declared_target(7),
+        )
+        .await;
+        let first = daemon.next_of(FrameType::Request).await;
+        assert_eq!(first.header.channel, scripted_daemon::FIRST_ROUTE_CHANNEL);
+        daemon.send(
+            Frame::build(
+                FrameType::Error,
+                Flags::new(false, Priority::Passive, false).with_daemon_origin(),
+                first.header.channel,
+                first.header.epoch,
+                first.header.corr,
+                br#"{"code":"route_busy","message":"full","detail":{"reason":"no_credit"}}"#
+                    .to_vec(),
+            )
+            .unwrap(),
+        );
+        let result = tokio::select! {
+            result = &mut call => result.unwrap(),
+            request = daemon.next_of(FrameType::Request) => {
+                panic!("a declared tool sent another request on channel {}", request.header.channel);
+            }
+        };
+        assert!(
+            matches!(result, DispatchOutcome::NotDispatched(_, None)),
+            "{result:?}"
+        );
     }
 
     async fn declared_watch_against_target(
