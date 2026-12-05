@@ -434,18 +434,12 @@ pub async fn spawn_local_candidate_advertiser(
                         mapping = mapping_controller(&shared);
                     }
                 } else if let Some(controller) = mapping.as_mut() {
-                    if let Some(candidate) = controller.candidate() {
-                        if let Some(current) = &mut candidate_publication.last_published {
-                            current
-                                .public_candidates
-                                .retain(|entry| entry.addr != candidate.addr);
-                            updates.send_replace(current.clone());
-                        }
-                        candidate_publication.pending = None;
-                    }
-                    shared
-                        .health
-                        .set_wan_port_mapping(crate::wan_mapping::MappingState::Unsupported, None);
+                    withdraw_disabled_mapping(
+                        &shared,
+                        &mut candidate_publication,
+                        &updates,
+                        [controller.candidate().as_ref(), None],
+                    );
                     controller.shutdown().await;
                 }
             }
@@ -581,6 +575,7 @@ async fn refresh_local_candidates_with_mapping<M>(
         updates,
         consecutive_failures,
         mapping,
+        || wants_port_mapping(shared),
         base,
         published,
     )
@@ -608,6 +603,7 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     updates: &watch::Sender<CandidateSet>,
     consecutive_failures: &mut usize,
     mapping: Option<&mut PortMappingController<C, E, R>>,
+    mapping_wanted: impl Fn() -> bool,
     base: Result<CandidateSet, CandidateEnumerationError>,
     published: Option<tokio::sync::oneshot::Sender<()>>,
 ) where
@@ -650,7 +646,16 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
         candidates
     };
     let mapped_before = mapping.candidate();
-    let before_refresh = with_mapped(mapped_before.clone());
+    let enabled = mapping_wanted();
+    if !enabled {
+        withdraw_disabled_mapping(
+            shared,
+            candidate_publication,
+            updates,
+            [mapped_before.as_ref(), None],
+        );
+    }
+    let before_refresh = with_mapped(if enabled { mapped_before.clone() } else { None });
     refresh_local_candidates_with(
         shared,
         candidate_publication,
@@ -664,22 +669,61 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     );
     signal_published(published);
 
+    if !enabled {
+        mapping.shutdown().await;
+        return;
+    }
+
     let update = mapping
         .refresh(Instant::now(), &mapping_lan_ips(&base))
         .await;
+    let mapped_after = mapping.candidate();
+    if !mapping_wanted() {
+        // The setting can change while waiting for the router or the outside
+        // probe. Publish neither port when mapping is now off.
+        withdraw_disabled_mapping(
+            shared,
+            candidate_publication,
+            updates,
+            [mapped_before.as_ref(), mapped_after.as_ref()],
+        );
+        mapping.shutdown().await;
+        return;
+    }
     shared
         .health
         .set_wan_port_mapping(mapping.state().clone(), mapping.reachability());
-    let mapped_after = mapping.candidate();
     if mapped_after == mapped_before {
         return;
     }
-    let mode = if update.withdraw_immediately || first_publication {
+    let immediate = update.withdraw_immediately || mapped_before.is_some() || first_publication;
+    let mode = if immediate {
         CandidatePublicationMode::Immediate
     } else {
         CandidatePublicationMode::Settle
     };
-    let after_refresh = with_mapped(mapped_after);
+    let mut pending = None;
+    let after_refresh = if immediate && !first_publication {
+        // A known dead WAN port cannot wait for the interface settle pass.
+        // Change just that port in the settled set and keep any LAN change
+        // pending for its next confirmation.
+        pending = candidate_publication.pending.take();
+        let swap_mapping = |candidates: &mut CandidateSet| {
+            remove_mapped_candidates(candidates, [mapped_before.as_ref(), None]);
+            candidates.public_candidates.extend(mapped_after.clone());
+        };
+        if let Some(candidate) = &mut pending {
+            swap_mapping(candidate);
+        }
+        let mut settled = candidate_publication
+            .last_published
+            .clone()
+            .unwrap_or_else(|| base.clone());
+        swap_mapping(&mut settled);
+        settled
+    } else {
+        with_mapped(mapped_after)
+    };
     refresh_local_candidates_with(
         shared,
         candidate_publication,
@@ -691,6 +735,42 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
         consecutive_failures,
         || Ok(after_refresh),
     );
+    if pending.is_some() {
+        candidate_publication.pending = pending;
+    }
+}
+
+fn remove_mapped_candidates(
+    candidates: &mut CandidateSet,
+    remove: [Option<&PublicCandidate>; 2],
+) -> bool {
+    let before = candidates.public_candidates.len();
+    candidates.public_candidates.retain(|entry| {
+        !remove
+            .iter()
+            .flatten()
+            .any(|mapped| mapped.addr == entry.addr)
+    });
+    candidates.public_candidates.len() != before
+}
+
+fn withdraw_disabled_mapping(
+    shared: &Shared,
+    publication: &mut CandidatePublicationState,
+    updates: &watch::Sender<CandidateSet>,
+    remove: [Option<&PublicCandidate>; 2],
+) {
+    if let Some(published) = &mut publication.last_published {
+        if remove_mapped_candidates(published, remove) {
+            updates.send_replace(published.clone());
+        }
+    }
+    if let Some(pending) = &mut publication.pending {
+        remove_mapped_candidates(pending, remove);
+    }
+    shared
+        .health
+        .set_wan_port_mapping(crate::wan_mapping::MappingState::Unsupported, None);
 }
 
 fn mapping_lan_ips(candidates: &CandidateSet) -> Vec<IpAddr> {

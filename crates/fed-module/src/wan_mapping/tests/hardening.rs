@@ -452,6 +452,24 @@ async fn throttled_same_port_renewal_keeps_the_verified_candidate() {
     assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_verified_port_move_withdraws_the_old_candidate_immediately() {
+    let now = Instant::now();
+    let fake = FakeIgd {
+        mappings: VecDeque::from([Ok(7841), Ok(25845)]),
+        ..FakeIgd::default()
+    };
+    let mut mapping = controller(fake, [], now);
+    mapping.refresh(now, &lan()).await;
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    let update = mapping.refresh(now + MAPPING_RENEW_AFTER, &lan()).await;
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:25845");
+    assert!(
+        update.withdraw_immediately,
+        "do not settle a candidate whose old port has been released"
+    );
+}
+
 /// The monotonic clock stops while the machine sleeps, but the router's lease
 /// does not. After a sleep longer than the lease, the mapping is renewed and
 /// re-verified at the first refresh instead of half an hour of awake time later.

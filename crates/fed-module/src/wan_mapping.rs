@@ -1531,7 +1531,7 @@ where
                     let echo_update = self.refresh_echo(now).await;
                     MappingUpdate {
                         candidate_changed: port_changed || echo_update.candidate_changed,
-                        withdraw_immediately: echo_update.withdraw_immediately,
+                        withdraw_immediately: port_changed || echo_update.withdraw_immediately,
                     }
                 }
                 Err(error) => self.withdraw(now, format!("renewal failed: {error}")),

@@ -539,6 +539,7 @@ async fn first_advertisement_is_published_before_the_mapping_refresh() {
                 &updates,
                 &mut failures,
                 Some(&mut mapping),
+                || true,
                 Ok(lan.clone()),
                 Some(published),
             )
@@ -590,6 +591,7 @@ async fn lan_change_beside_a_mapping_still_settles_for_one_interval() {
         &updates,
         &mut failures,
         Some(&mut mapping),
+        || true,
         Ok(new.clone()),
         None,
     )
