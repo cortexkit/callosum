@@ -1822,3 +1822,46 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
         assert!(summary.contains(&name[..8]), "{summary}");
     }
 }
+
+/// Opening a window looks up only the selected computer instead of
+/// rebuilding the whole picker list: a registry row it doesn't need is
+/// never read, even one the picker list can't parse.
+#[tokio::test]
+async fn pairing_computer_open_reads_only_the_selected_computer() {
+    let f = Fixture::new();
+    let pairing = synced_registry(&f);
+    let hub = ceremony_hub(&f);
+    rusqlite::Connection::open(&f.path)
+        .unwrap()
+        .execute(
+            "UPDATE rdv_registry_platform SET capabilities = 'not a list' WHERE peer_pubkey_hex = ?1",
+            [revoked().to_hex()],
+        )
+        .unwrap();
+    assert!(
+        crate::store::rdv_cli_pairing_candidates(&f.path, f.local.public()).is_err(),
+        "the picker list reads every row"
+    );
+    let outcome = open(
+        Some(&pairing),
+        Some(&hub),
+        Some(&direct()),
+        &open_request(available()),
+    )
+    .await;
+    let HandlerOutcome::Response(body) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(serde_json::from_slice::<Value>(&body).unwrap()["window_id"].is_i64());
+    let refused = open(
+        Some(&pairing),
+        Some(&hub),
+        Some(&direct()),
+        &open_request(paired()),
+    )
+    .await;
+    assert!(
+        matches!(refused, HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"),
+        "{refused:?}"
+    );
+}

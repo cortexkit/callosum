@@ -312,12 +312,13 @@ pub async fn open(
     let target = crate::blocking::run_blocking(
         "pairing validation",
         move || -> Result<Option<PublicKey>, String> {
-            let candidates = rdv_cli_pairing_candidates(&lookup.store, lookup.own)
-                .map_err(|error| error.to_string())?;
-            let Some(device) = candidates.devices.iter().find(|device| {
-                device.public_key.fingerprint() == fingerprint
-                    && device.state == PairingCandidateState::Available
-            }) else {
+            // Read only the selected computer: the whole picker list costs
+            // roster and tombstone reads for every computer on the account.
+            let Some(device) =
+                crate::store::rdv_cli_pairing_candidate(&lookup.store, lookup.own, &fingerprint)
+                    .map_err(|error| error.to_string())?
+                    .filter(|device| device.state == PairingCandidateState::Available)
+            else {
                 return Ok(None);
             };
             let configured = crate::store::device_configuration_cli_read(&lookup.store)

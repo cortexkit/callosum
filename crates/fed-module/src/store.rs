@@ -2193,6 +2193,7 @@ mod rdv_cli;
 #[cfg(test)]
 pub use rdv_cli::rdv_cli_delete_pairing_window;
 pub use rdv_cli::rdv_cli_join_notices;
+pub use rdv_cli::rdv_cli_pairing_candidate;
 pub use rdv_cli::rdv_cli_pairing_candidates;
 pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
 #[cfg(test)]

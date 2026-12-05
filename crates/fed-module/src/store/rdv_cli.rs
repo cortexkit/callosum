@@ -254,6 +254,29 @@ pub fn rdv_cli_pairing_candidates(
     path: &Path,
     own: PublicKey,
 ) -> Result<PairingCandidates, StoreError> {
+    read_pairing_candidates(path, own, None)
+}
+
+/// The one candidate [`rdv_cli_pairing_candidates`] would list with
+/// `fingerprint`, classified on its own: the registry's computer keys are
+/// read to find it, but no other computer's roster, tombstone or capability
+/// rows. `None` when it wouldn't be listed or no device list is held yet.
+pub fn rdv_cli_pairing_candidate(
+    path: &Path,
+    own: PublicKey,
+    fingerprint: &str,
+) -> Result<Option<PairingCandidate>, StoreError> {
+    Ok(read_pairing_candidates(path, own, Some(fingerprint))?
+        .devices
+        .into_iter()
+        .next())
+}
+
+fn read_pairing_candidates(
+    path: &Path,
+    own: PublicKey,
+    only: Option<&str>,
+) -> Result<PairingCandidates, StoreError> {
     let mut conn = open_daemon_migrated_store_read_only(path)?;
     if !table_has_column(&conn, "rdv_registry_platform", "registry_name")? {
         return Err(StoreError::Backend(
@@ -270,21 +293,50 @@ pub fn rdv_cli_pairing_candidates(
                 devices: Vec::new(),
             });
         }
-        let rows = snapshot
-            .prepare(
-                "SELECT peer_pubkey_hex, registry_name, platform, capabilities FROM rdv_registry_platform
-                 WHERE registry_name IS NOT NULL AND platform IN (?1, ?2, ?3)
-                 ORDER BY registry_name, peer_pubkey_hex",
-            )?
-            .query_map(rusqlite::params_from_iter(COMPUTER_PLATFORMS), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    super::rendezvous::registry_row_serves(row, 3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let row = |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                super::rendezvous::registry_row_serves(row, 3)?,
+            ))
+        };
+        let rows = match only {
+            None => snapshot
+                .prepare(
+                    "SELECT peer_pubkey_hex, registry_name, platform, capabilities FROM rdv_registry_platform
+                     WHERE registry_name IS NOT NULL AND platform IN (?1, ?2, ?3)
+                     ORDER BY registry_name, peer_pubkey_hex",
+                )?
+                .query_map(rusqlite::params_from_iter(COMPUTER_PLATFORMS), row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            Some(fingerprint) => {
+                let keys = snapshot
+                    .prepare(
+                        "SELECT peer_pubkey_hex FROM rdv_registry_platform
+                         WHERE registry_name IS NOT NULL AND platform IN (?1, ?2, ?3)",
+                    )?
+                    .query_map(rusqlite::params_from_iter(COMPUTER_PLATFORMS), |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let Some(hex) = keys.into_iter().find(|hex| {
+                    PublicKey::from_hex(hex).is_ok_and(|key| key.fingerprint() == fingerprint)
+                }) else {
+                    return Ok(PairingCandidates {
+                        registry_synced: true,
+                        devices: Vec::new(),
+                    });
+                };
+                snapshot
+                    .prepare(
+                        "SELECT peer_pubkey_hex, registry_name, platform, capabilities FROM rdv_registry_platform
+                         WHERE peer_pubkey_hex = ?1",
+                    )?
+                    .query_map([hex], row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
         let mut devices = Vec::with_capacity(rows.len());
         for (hex, name, platform, serves) in rows {
             let public_key = PublicKey::from_hex(&hex).map_err(|error| {
