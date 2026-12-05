@@ -596,15 +596,25 @@ async fn frames_until_end<R: AsyncRead + Unpin>(
     }
 }
 
-/// When a closing driver drops its socket with inbound bytes still unread,
-/// the kernel resets the connection instead of closing it and throws away
-/// whatever the driver wrote that has not left the machine yet: the last
-/// frame and the bye. The driver must half-close and drain inbound first.
-#[tokio::test]
-async fn unread_inbound_bytes_do_not_reset_away_the_closing_bye() {
-    const BODY: usize = 192 * 1024;
-    // A small receive buffer at the peer keeps most of our last frame and
-    // the bye queued on our side when the driver closes.
+/// A loopback TCP session whose peer has a 4 KiB receive buffer, so what the
+/// driver writes stays queued on the driver's side until the peer reads.
+struct SmallWindowTcp {
+    handle: SessionHandle,
+    events: mpsc::Receiver<SessionEvent>,
+    /// Reports when the driver has stopped.
+    alive: RekeyTrigger,
+    peer_read: tokio::net::tcp::OwnedReadHalf,
+    peer_noise: NoiseSession,
+    /// Writes the inbound bytes, then half-closes the peer's side.
+    writer: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Start a [`SmallWindowTcp`] session. The peer sends 300 small replies,
+/// which fill the driver's event queue so it stops reading, then keepalives
+/// up to 512 KiB in all, which stay unread in the driver's socket. The
+/// driver's staleness window is three times `peer_keepalive_ms`.
+async fn small_window_tcp_session(peer_keepalive_ms: u64) -> SmallWindowTcp {
     let listen = tokio::net::TcpSocket::new_v4().unwrap();
     listen.set_send_buffer_size(1 << 20).unwrap();
     listen.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -626,7 +636,7 @@ async fn unread_inbound_bytes_do_not_reset_away_the_closing_bye() {
     let mut our_params = params("alice", INC_A);
     our_params.keepalive_interval_ms = 60_000;
     let mut peer_params = params("bob", INC_B);
-    peer_params.keepalive_interval_ms = 60_000;
+    peer_params.keepalive_interval_ms = peer_keepalive_ms;
     let (negotiated, peer_view) = tokio::join!(
         exchange_hello(&mut ours, &mut our_noise, &our_params),
         exchange_hello(&mut peer, &mut peer_noise, &peer_params),
@@ -637,8 +647,6 @@ async fn unread_inbound_bytes_do_not_reset_away_the_closing_bye() {
     let alive = driver.rekey_trigger();
     let task = tokio::spawn(driver.run());
 
-    // 300 small replies fill the event queue, so the driver stops reading;
-    // 256 KiB of keepalives behind them stay unread in its socket.
     let mut inbound = Vec::new();
     for seq in 1..=300u64 {
         let header = call_frame_header(
@@ -663,7 +671,7 @@ async fn unread_inbound_bytes_do_not_reset_away_the_closing_bye() {
             .unwrap();
         inbound.extend_from_slice(&record);
     }
-    let (mut peer_read, mut peer_write) = peer.into_split();
+    let (peer_read, mut peer_write) = peer.into_split();
     let writer = tokio::spawn(async move {
         let _ = peer_write.write_all(&inbound).await;
         let _ = peer_write.shutdown().await;
@@ -675,46 +683,116 @@ async fn unread_inbound_bytes_do_not_reset_away_the_closing_bye() {
     })
     .await
     .expect("the event queue did not fill");
+    SmallWindowTcp {
+        handle,
+        events,
+        alive,
+        peer_read,
+        peer_noise,
+        writer,
+        task,
+    }
+}
 
-    handle
-        .send(OutboundFrame {
-            header_json: call_frame_header(
-                INC_A,
-                1,
-                CallFrameKind::Response.as_str(),
-                false,
-                true,
-                false,
-            ),
-            body: vec![b'y'; BODY],
+impl SmallWindowTcp {
+    /// Queue a 192 KiB reply on the driver, which the small peer window
+    /// keeps mostly on the driver's side.
+    async fn send_large_reply(&self) {
+        self.handle
+            .send(OutboundFrame {
+                header_json: call_frame_header(
+                    INC_A,
+                    1,
+                    CallFrameKind::Response.as_str(),
+                    false,
+                    true,
+                    false,
+                ),
+                body: vec![b'y'; SMALL_WINDOW_REPLY],
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn driver_stopped(&self) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.alive.is_live() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         })
         .await
-        .unwrap();
-    handle.bye("fed_shutdown").await.unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while alive.is_live() {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await
-    .expect("the driver did not finish closing");
+        .expect("the driver did not finish closing");
+    }
+}
 
-    let (frames, end) = frames_until_end(&mut peer_read, &mut peer_noise).await;
+const SMALL_WINDOW_REPLY: usize = 192 * 1024;
+
+/// When a closing driver drops its socket with inbound bytes still unread,
+/// the kernel resets the connection instead of closing it and throws away
+/// whatever the driver wrote that has not left the machine yet: the last
+/// frame and the bye. The driver must half-close and drain inbound first.
+#[tokio::test]
+async fn unread_inbound_bytes_do_not_reset_away_the_closing_bye() {
+    let mut session = small_window_tcp_session(60_000).await;
+    session.send_large_reply().await;
+    session.handle.bye("fed_shutdown").await.unwrap();
+    session.driver_stopped().await;
+
+    let (frames, end) = frames_until_end(&mut session.peer_read, &mut session.peer_noise).await;
     assert!(
         matches!(
             frames.as_slice(),
             [
                 FedFrame { header: FedHeader::CallFrame { .. }, body },
                 FedFrame { header: FedHeader::Bye { code, .. }, .. },
-            ] if body.len() == BODY && code == "fed_shutdown"
+            ] if body.len() == SMALL_WINDOW_REPLY && code == "fed_shutdown"
         ),
         "the peer must read the last frame and the bye before the stream ends; it read {} \
          frames and the stream ended with {end}",
         frames.len()
     );
-    drop(events);
-    writer.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+    drop(session.events);
+    session.writer.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(30), session.task).await;
+}
+
+/// A close the driver makes without a bye, here an overload because the
+/// consumer stopped taking events, leaves the peer's later bytes unread just
+/// as a bye close does. It too must half-close and drain, or the reset
+/// throws away the reply already written.
+#[tokio::test]
+async fn an_overload_close_does_not_reset_away_a_written_reply() {
+    // A 3 s staleness window, after which the stalled consumer is an overload.
+    let mut session = small_window_tcp_session(1000).await;
+    session.send_large_reply().await;
+    session.driver_stopped().await;
+
+    let (frames, end) = frames_until_end(&mut session.peer_read, &mut session.peer_noise).await;
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [FedFrame { header: FedHeader::CallFrame { .. }, body }]
+                if body.len() == SMALL_WINDOW_REPLY
+        ),
+        "the peer must read the reply before the stream ends; it read {} frames and the \
+         stream ended with {end}",
+        frames.len()
+    );
+    let mut last = None;
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_secs(30), session.events.recv()).await
+    {
+        last = Some(event);
+    }
+    assert!(
+        matches!(
+            last,
+            Some(SessionEvent::Closed(CloseReason::LocalOverload { .. }))
+        ),
+        "the session must end as an overload: {last:?}"
+    );
+    session.writer.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(30), session.task).await;
 }
 
 /// Over a WebSocket carrier the closing bye is followed by the WebSocket

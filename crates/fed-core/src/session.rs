@@ -1765,6 +1765,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         // Set once our own bye has been written and flushed, which is when
         // the close lingers before releasing the stream.
         let mut bye_written = false;
+        // Whether the last pass found delivery to our own event queue blocked,
+        // which leaves the peer's later bytes unread.
+        let mut delivery_blocked = false;
         // Bytes the peer sent in the same Noise message as its hello are
         // assembled before anything is read from the stream.
         self.plaintext_scratch = std::mem::take(&mut self.noise.unread_plaintext);
@@ -1842,6 +1845,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             // pending event, or bytes under the queue's byte budget. Either way
             // the driver stops reading, and the wait is a local overload.
             let events_blocked = pending_event.is_some() || queued_body_bytes >= event_byte_budget;
+            delivery_blocked = events_blocked;
             // Receiver credit pauses inbound clocks, never a peer's obligation
             // to drain outbound bytes. Successful writes and flushes renew the
             // independent outbound progress deadline.
@@ -2366,7 +2370,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             }
             self.terminal_events.push_back(event);
         }
-        let linger = bye_written.then(|| Linger {
+        // A close that wrote our bye lingers, and so does one we made without
+        // a bye while our own full event queue had stopped the reads: an
+        // overload, or staleness found while delivery was blocked. Either way
+        // the peer's later bytes are unread, and releasing the socket would
+        // reset the connection and discard what we wrote before the close.
+        let lingers = bye_written
+            || matches!(reason, CloseReason::LocalOverload { .. })
+            || (reason == CloseReason::Stale && delivery_blocked);
+        let linger = lingers.then(|| Linger {
             reader,
             writer,
             fence: Arc::clone(&fence),
@@ -2751,8 +2763,9 @@ async fn advance_write<W: AsyncWrite + Unpin>(
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
 const CLOSE_LINGER_BYTES: usize = 1024 * 1024;
 
-/// The stream of a driver that has written its bye, kept for a bounded
-/// linger before it is released.
+/// The stream of a closing driver that has written its bye, or that closed
+/// without one while peer bytes sat unread, kept for a bounded linger
+/// before it is released.
 ///
 /// Releasing a TCP socket that still holds unread input makes the kernel
 /// reset the connection instead of closing it, and the reset discards
@@ -7372,10 +7385,12 @@ mod tests {
         tokio::task::yield_now().await;
 
         // The events channel is full of the buffered calls; the Closed event is
-        // queued behind them. Drain until the stale close surfaces.
+        // queued behind them and follows the driver's bounded linger, since an
+        // overload leaves the peer's later bytes unread. Drain until the stale
+        // close surfaces.
         let mut saw_call = 0;
         let event = loop {
-            let evt = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            let evt = tokio::time::timeout(Duration::from_secs(30), events.recv())
                 .await
                 .expect("staleness did not fire while an event was pending")
                 .expect("driver ended without reporting its close reason");
