@@ -1305,6 +1305,11 @@ pub struct SessionDriver<S> {
     parked_credit_write: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(test)]
     share_wait_observer: Option<tokio::sync::oneshot::Sender<usize>>,
+    /// Runs after the pump has counted the event queue's bytes and just
+    /// before it sets up its wait for the consumer's next take, with that
+    /// count and whether it is about to wait.
+    #[cfg(test)]
+    before_consumer_wait: Option<Box<dyn FnMut(usize, bool) + Send>>,
     catalog_credits: CatalogCreditPool,
     peer_catalog_slot: Arc<Semaphore>,
     // Inbound progress must outlive each `select!` iteration: any continuing
@@ -1582,6 +1587,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 parked_credit_write: None,
                 #[cfg(test)]
                 share_wait_observer: None,
+                #[cfg(test)]
+                before_consumer_wait: None,
                 catalog_credits,
                 peer_catalog_slot: Arc::new(Semaphore::new(1)),
                 record_reader: OuterRecordReadState::buffered(),
@@ -1803,7 +1810,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 };
             }
             let now = Instant::now();
-            let in_channel = events.max_capacity() - events.capacity();
+            // One sample of the queue's free slots serves both the byte
+            // recount and the wait below for the consumer's next take: a take
+            // that lands after this sample must complete that wait, or the
+            // pump would sleep with room it has not counted.
+            let free_slots = events.capacity();
+            let in_channel = events.max_capacity() - free_slots;
             while delivered_bodies.len() > in_channel {
                 queued_body_bytes -= delivered_bodies.pop_front().unwrap_or(0);
             }
@@ -2109,9 +2121,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             });
             // When the byte budget, not a slot, holds delivery back, wake as
             // soon as the consumer takes any event: waiting for one slot more
-            // than are free now completes exactly then.
+            // than were free when the bytes were counted completes exactly then.
             let awaiting_consumer = !deliverable && events_blocked && queued_body_bytes > 0;
-            let one_more_slot = (events.capacity() + 1).min(events.max_capacity());
+            #[cfg(test)]
+            if let Some(hook) = self.before_consumer_wait.as_mut() {
+                hook(queued_body_bytes, awaiting_consumer);
+            }
+            let one_more_slot = (free_slots + 1).min(events.max_capacity());
             #[cfg(test)]
             if credit_waiting && outbound.is_some() && queued_frame.is_some() {
                 if let Some(signal) = self.parked_credit_write.take() {
@@ -8585,6 +8601,56 @@ mod tests {
             );
             task.await.unwrap();
         }
+    }
+
+    /// A take by the consumer that lands after the pump counted the queue's
+    /// bytes but before it starts waiting for the next take still wakes it:
+    /// the event that did not fit is delivered at once, not left until the
+    /// stale timer closes the session as an overload.
+    #[tokio::test(start_paused = true)]
+    async fn a_take_after_the_byte_count_still_wakes_delivery() {
+        const BODY: usize = 1536 * 1024;
+        let (mut driver, _handle, events, _peer, mut noise, script) = scripted_driver().await;
+        // A 4 MiB event byte budget: two 1.5 MiB bodies fit, a third does not.
+        driver.ours.max_body_bytes = 2 * 1024 * 1024;
+        let events = Arc::new(std::sync::Mutex::new(events));
+        let taken = Arc::new(AtomicBool::new(false));
+        {
+            let events = Arc::clone(&events);
+            let taken = Arc::clone(&taken);
+            driver.before_consumer_wait = Some(Box::new(move |queued, waiting| {
+                if waiting && queued == 2 * BODY && !taken.swap(true, Ordering::AcqRel) {
+                    assert!(events.lock().unwrap().try_recv().is_ok());
+                }
+            }));
+        }
+        for seq in 1..=3u64 {
+            let header = call_frame_header(
+                INC_B,
+                seq,
+                CallFrameKind::Response.as_str(),
+                false,
+                true,
+                false,
+            );
+            let frame = encode_frame(&header, &vec![b'x'; BODY]).unwrap();
+            for chunk in frame.chunks(MAX_PLAINTEXT) {
+                script_record(&script, &mut noise, chunk);
+            }
+        }
+        let mut run = Box::pin(driver.run());
+        for _ in 0..256 {
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+        }
+        assert!(
+            taken.load(Ordering::Acquire),
+            "the consumer's take never ran"
+        );
+        assert_eq!(
+            events.lock().unwrap().len(),
+            2,
+            "the third body must be delivered once the consumer has taken the first"
+        );
     }
 
     /// The event queue is bounded by the bytes it holds, not only by its
