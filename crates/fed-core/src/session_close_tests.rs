@@ -789,6 +789,89 @@ async fn closing_linger_discards_at_most_its_byte_allowance() {
     assert_eq!(script.lock().unwrap().bytes.len(), CLOSE_LINGER_BYTES);
 }
 
+/// The whole linger, the half-close included, ends within `CLOSE_LINGER`:
+/// a carrier that never finishes half-closing holds the close no longer than
+/// a peer that never closes its side.
+#[tokio::test(start_paused = true)]
+async fn closing_linger_bounds_the_half_close_too() {
+    let (mut driver, handle, mut events, _peer, _noise, script) = scripted_driver().await;
+    // A 180 s write window, far longer than the linger.
+    driver.negotiated.peer_keepalive_interval_ms = 60_000;
+    {
+        let mut script = script.lock().unwrap();
+        script.peer_ignores_close = true;
+        script.block_shutdown = true;
+    }
+    handle.bye("fed_shutdown").await.unwrap();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(CLOSE_LINGER - Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(
+        futures_util::poll!(run.as_mut()).is_ready(),
+        "a stalled half-close must not hold the close past CLOSE_LINGER"
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_shutdown"
+    ));
+}
+
+/// Events the driver authenticated before it closed reach the consumer while
+/// it lingers, not only after: an owner that stops waiting at its own
+/// deadline must already have them.
+#[tokio::test(start_paused = true)]
+async fn authenticated_events_are_delivered_during_the_linger() {
+    let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+    script.lock().unwrap().peer_ignores_close = true;
+    for _ in 0..CHANNEL_DEPTH {
+        driver
+            .events
+            .try_send(SessionEvent::Keepalive {
+                confirmed_watermark: None,
+                confirmed_effects: None,
+            })
+            .unwrap();
+    }
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    let header = call_frame_header(
+        INC_B,
+        1,
+        CallFrameKind::Response.as_str(),
+        false,
+        true,
+        false,
+    );
+    script_record(
+        &script,
+        &mut noise,
+        &encode_frame(&header, b"reply").unwrap(),
+    );
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    handle.bye("fed_shutdown").await.unwrap();
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    for _ in 0..CHANNEL_DEPTH {
+        events.try_recv().unwrap();
+    }
+    assert!(
+        futures_util::poll!(run.as_mut()).is_pending(),
+        "the driver is still lingering"
+    );
+    let event = events.try_recv();
+    assert!(
+        matches!(&event, Ok(SessionEvent::Frame(frame)) if frame.body == b"reply"),
+        "the reply must be delivered while the driver lingers: {event:?}"
+    );
+    tokio::time::advance(CLOSE_LINGER).await;
+    assert!(futures_util::poll!(run.as_mut()).is_ready());
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::Closed(CloseReason::LocalBye { .. }))
+    ));
+}
+
 /// A fence still ends a close at once, even while it lingers.
 #[tokio::test(start_paused = true)]
 async fn fence_ends_a_lingering_close() {

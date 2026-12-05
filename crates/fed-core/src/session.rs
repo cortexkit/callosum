@@ -1683,22 +1683,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
 
     /// The session loop. Consumes the driver; resolves when the session ends.
     pub async fn run(mut self) {
-        let reason = self.pump().await;
+        let (reason, linger) = self.pump().await;
         self.commands.close();
-        // Release the transport and all driver-owned resources before waiting
-        // for room in the event channel. Closed delivery must not hold EOF up.
+        // Release all other driver-owned resources before waiting for room in
+        // the event channel. The stream is kept only by a closing linger,
+        // which is bounded, so Closed delivery cannot hold EOF up.
         let events = self.events.clone();
         let terminal_events = std::mem::take(&mut self.terminal_events);
         drop(self);
-        for event in terminal_events {
-            if events.send(event).await.is_err() {
-                return;
+        let deliver = async {
+            for event in terminal_events {
+                if events.send(event).await.is_err() {
+                    return false;
+                }
             }
+            true
+        };
+        // Already authenticated events go to the consumer while the driver
+        // lingers, so an owner that stops waiting at its own deadline has
+        // them. Closed follows the linger: an owner that stops the driver on
+        // Closed must not cut the linger short.
+        let delivered = match linger {
+            Some(linger) => tokio::join!(deliver, linger.run()).0,
+            None => deliver.await,
+        };
+        if delivered {
+            let _ = events.send(SessionEvent::Closed(reason)).await;
         }
-        let _ = events.send(SessionEvent::Closed(reason)).await;
     }
 
-    async fn pump(&mut self) -> CloseReason {
+    async fn pump(&mut self) -> (CloseReason, Option<Linger<S>>) {
         let stream = self.stream.take().expect("driver stream already consumed");
         let (mut reader, mut writer) = tokio::io::split(stream);
         let share_v2 = share_v2_negotiated(&self.ours.features, &self.negotiated.peer_features);
@@ -2352,12 +2366,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             }
             self.terminal_events.push_back(event);
         }
-        if bye_written {
-            linger_after_bye(&mut reader, &mut writer, window, &fence).await;
-        }
-        drop(reader);
-        drop(writer);
-        reason
+        let linger = bye_written.then(|| Linger {
+            reader,
+            writer,
+            fence: Arc::clone(&fence),
+        });
+        (reason, linger)
     }
 
     /// Apply the share-session state a frame changes as soon as its last byte
@@ -2731,49 +2745,56 @@ async fn advance_write<W: AsyncWrite + Unpin>(
     }
 }
 
-/// How long a closing driver keeps reading after its bye while it waits for
-/// the peer to close its side, and how many bytes it discards at most.
+/// How long a closing driver lingers after its bye, half-closing the stream
+/// and then reading while it waits for the peer to close its side, and how
+/// many bytes it discards at most.
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
 const CLOSE_LINGER_BYTES: usize = 1024 * 1024;
 
-/// Half-close the stream after our bye, then read and discard inbound bytes
-/// until the peer closes its side, [`CLOSE_LINGER`] passes, or
-/// [`CLOSE_LINGER_BYTES`] have been discarded.
+/// The stream of a driver that has written its bye, kept for a bounded
+/// linger before it is released.
 ///
 /// Releasing a TCP socket that still holds unread input makes the kernel
 /// reset the connection instead of closing it, and the reset discards
 /// whatever this side wrote that has not left the machine yet: the bye, and
-/// often the frame before it. The half-close is bounded like any write, by
-/// `write_window`; on a WebSocket carrier it also sends the WebSocket close.
-/// A fence still ends everything at once.
-async fn linger_after_bye<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    reader: &mut R,
-    writer: &mut W,
-    write_window: Duration,
-    fence: &SessionFence,
-) {
-    let shut = tokio::select! {
-        biased;
-        () = fence.cancelled() => return,
-        () = sleep_until(Instant::now() + write_window) => return,
-        result = writer.shutdown() => result,
-    };
-    if shut.is_err() {
-        return;
-    }
-    let deadline = Instant::now() + CLOSE_LINGER;
-    let mut discard = vec![0u8; 16 * 1024];
-    let mut discarded = 0;
-    while discarded < CLOSE_LINGER_BYTES {
-        let read = tokio::select! {
-            biased;
-            () = fence.cancelled() => return,
-            () = sleep_until(deadline) => return,
-            read = reader.read(&mut discard) => read,
+/// often the frame before it.
+struct Linger<S> {
+    reader: tokio::io::ReadHalf<S>,
+    writer: tokio::io::WriteHalf<S>,
+    fence: Arc<SessionFence>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Linger<S> {
+    /// Half-close the stream, then read and discard inbound bytes until the
+    /// peer closes its side or [`CLOSE_LINGER_BYTES`] have been discarded,
+    /// and release the stream. The whole linger, the half-close included,
+    /// ends within [`CLOSE_LINGER`]; on a WebSocket carrier the half-close
+    /// sends the WebSocket close. A fence ends it at once.
+    async fn run(self) {
+        let Self {
+            mut reader,
+            mut writer,
+            fence,
+        } = self;
+        let deadline = Instant::now() + CLOSE_LINGER;
+        let lingering = async {
+            if writer.shutdown().await.is_err() {
+                return;
+            }
+            let mut discard = vec![0u8; 16 * 1024];
+            let mut discarded = 0;
+            while discarded < CLOSE_LINGER_BYTES {
+                match reader.read(&mut discard).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => discarded += count,
+                }
+            }
         };
-        match read {
-            Ok(0) | Err(_) => return,
-            Ok(count) => discarded += count,
+        tokio::select! {
+            biased;
+            () = fence.cancelled() => {}
+            () = sleep_until(deadline) => {}
+            () = lingering => {}
         }
     }
 }
@@ -3614,6 +3635,8 @@ mod tests {
         write_allowance: Option<usize>,
         /// Keep the scripted peer's side open after ours is half-closed.
         peer_ignores_close: bool,
+        /// Never finish half-closing our side of the stream.
+        block_shutdown: bool,
     }
 
     struct ScriptStream {
@@ -3696,6 +3719,9 @@ mod tests {
             // peer that hangs up after reading our bye.
             {
                 let mut script = self.script.lock().unwrap();
+                if script.block_shutdown {
+                    return Poll::Pending;
+                }
                 if !script.peer_ignores_close {
                     script.eof = true;
                 }
@@ -6449,7 +6475,7 @@ mod tests {
             SessionDriver::new(stream, noise, negotiated, params("alice", INC_A));
         driver.negotiated.peer_keepalive_interval_ms = 0;
         direct_handle.fence();
-        let reason = driver.pump().await;
+        let (reason, _) = driver.pump().await;
         assert!(
             matches!(reason, CloseReason::LocalClose { ref code } if code == "fed_admission_fenced"),
             "fence must remain first when its deadline tie is exact, got {reason:?}"
@@ -6741,7 +6767,7 @@ mod tests {
                     assert!(frames >= 3, "peer must keep writing across the stale window");
                     first_poll = false;
                 }
-                pump.as_mut().poll(cx)
+                pump.as_mut().poll(cx).map(|(reason, _)| reason)
             }))
             .await
             .ok();
@@ -6753,7 +6779,10 @@ mod tests {
             }
             outcome
         } else {
-            tokio::time::timeout(OBSERVATION, pump.as_mut()).await.ok()
+            tokio::time::timeout(OBSERVATION, pump.as_mut())
+                .await
+                .ok()
+                .map(|(reason, _)| reason)
         };
         let frames = sent.load(Ordering::SeqCst);
         stop_tx.send(()).unwrap();
