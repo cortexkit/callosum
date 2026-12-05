@@ -175,6 +175,73 @@ async fn approvals_share_refreshes_keep_cache_and_stop_when_idle() {
     settle().await;
 }
 
+#[tokio::test]
+async fn approvals_without_enrollment_are_empty_on_read_and_watch() {
+    use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+
+    struct Clock;
+    impl crate::rdv_renew::RenewalClock for Clock {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+
+    let f = Fixture::new();
+    let store = Arc::new(
+        crate::store::FedStore::open(&StorageDescriptor {
+            module_id: "unenrolled-approvals".into(),
+            storage_namespace: "default".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: f.dir.join("unenrolled.db").to_str().unwrap().into(),
+            },
+        })
+        .unwrap(),
+    );
+    let secrets = Arc::new(crate::secret_source::SecretSource::from_keypair(
+        f.local.clone(),
+        store.clone(),
+    ));
+    let control = "no cloud URL required";
+    let http = Arc::new(crate::rdv_renew::tests::FakeHttp::new());
+    let renewal = Arc::new(crate::rdv_renew::with_transport(
+        secrets.clone(),
+        control,
+        http.clone(),
+        Arc::new(Clock),
+    ));
+    let cloud = device_approvals::Cloud::new(secrets, control.into(), renewal);
+    let request = json!({"method":device_approvals::READ,"params":{}});
+    let read = device_approvals::read(Some(&cloud), Some(&Principal::Direct), &request).await;
+    assert_eq!(
+        read,
+        HandlerOutcome::Response(br#"{"approvals":[]}"#.to_vec())
+    );
+
+    let shutdown = CancellationToken::new();
+    let reader = cloud.clone();
+    let subscription = cloud.watch.subscribe(
+        move || {
+            let reader = reader.clone();
+            async move { device_approvals::snapshot(&reader).await }
+        },
+        store.management_signals.approvals.subscribe(),
+        shutdown.clone(),
+    );
+    let (mut notices, ended, task) = watch_snapshots(&subscription);
+    assert_eq!(next(&mut notices).await, json!({"approvals": []}));
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    shutdown.cancel();
+
+    store
+        .set_enrollment_fields(&[("account_id", json!("previous-account"))])
+        .unwrap();
+    let read = device_approvals::read(Some(&cloud), Some(&Principal::Direct), &request).await;
+    assert!(matches!(read, HandlerOutcome::Error { code, .. } if code == "fed_target_unavailable"));
+    assert_eq!(http.count(), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn approvals_failure_retains_snapshot_and_retries_only_on_trigger() {
     let hub = Arc::new(ApprovalsHub::default());

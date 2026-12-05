@@ -1147,7 +1147,10 @@ terminal clients hold no device key or cloud credential and make no cloud calls.
 `callosum.device_approvals_read` is a query with `{}`. It fetches the account's
 pending enrollment and removal views with this computer's credential, checking
 account ownership and reconstructing the fingerprint and code from full device
-keys. It replies `{"approvals":[...]}`. Each card has `kind` (`join` for an
+keys. It replies `{"approvals":[...]}`. A computer that has never enrolled replies
+`{"approvals":[]}` without a cloud request; the watch uses the same snapshot.
+Missing credentials for a previously enrolled computer still report a failure.
+Each card has `kind` (`join` for an
 enrollment, including replacement, or `removal`), `id`, `device_name`, `platform`,
 `fingerprint`, `created_at_ms`, `automatic_hold`, and
 either `activate_after_ms` or `execute_after_ms`. Removal cards also carry

@@ -27,6 +27,13 @@ fn cloud_failure(e: Failure) -> HandlerOutcome {
 impl Cloud {
     fn session(&self) -> Result<(Http, String, String), HandlerOutcome> {
         let credential = self.secrets.authentication_credential().map_err(failure)?;
+        self.session_with(credential)
+    }
+
+    fn session_with(
+        &self,
+        credential: crate::rdv_control::RendezvousCredential,
+    ) -> Result<(Http, String, String), HandlerOutcome> {
         #[derive(Deserialize)]
         struct Identity {
             account_id: String,
@@ -87,7 +94,14 @@ impl Backend for Cloud {
     async fn pending(&self) -> Result<Vec<Pending>, RequestFailure> {
         let this = self.clone();
         crate::blocking::run_blocking("device approval read", move || {
-            let (http, token, account) = this.session()?;
+            let Some(credential) = this
+                .secrets
+                .optional_authentication_credential()
+                .map_err(failure)?
+            else {
+                return Ok(Vec::new());
+            };
+            let (http, token, account) = this.session_with(credential)?;
             let approvals: Approvals = http
                 .request("v1/device/approvals", Some(&token), None)
                 .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))?
