@@ -84,7 +84,7 @@ class SelectionTests(unittest.TestCase):
     def test_manifest_supersedes_module_filter(self):
         _, commands = quick.plan(["Cargo.toml", "crates/fed-core/src/catalog.rs"], ROOT)
         self.assertEqual(commands, [["cargo", "test", "--locked", "-p", crate]
-                                    for crate in ("cortexkit-fed-core", "fed-module", "cortexkit-fed-client")])
+                                    for crate in ("cortexkit-fed-core", "fed-module", "cortexkit-fed-client", "winnet")])
 
     def test_test_target_and_multiple_crates(self):
         _, commands = quick.plan(["crates/fed-module/tests/it/rig_ports.rs", "crates/fed-core/src/catalog.rs"], ROOT)
