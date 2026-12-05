@@ -577,12 +577,12 @@ async fn resume_after_rejection(
         let deadline = match outcome {
             CheckOutcome::Usable => return true,
             CheckOutcome::RetryAt(deadline) => {
-                deadline.min(Instant::now() + ACK_OUTBOX_POLL_INTERVAL)
+                deadline.min(Instant::now() + REJECTED_TOKEN_POLL_INTERVAL)
             }
             CheckOutcome::Terminal | CheckOutcome::Provider(_) => {
                 // Local expiry is diagnostic, not authorization. A daemon-owned replacement
                 // credential still has to authenticate with the service.
-                Instant::now() + ACK_OUTBOX_POLL_INTERVAL
+                Instant::now() + REJECTED_TOKEN_POLL_INTERVAL
             }
         };
         tokio::select! {
@@ -820,10 +820,13 @@ where
         );
 
         let mut pending_relay = PendingRelayGrants::new();
-        let mut ack_outbox_poll = tokio::time::interval(ACK_OUTBOX_POLL_INTERVAL);
-        // Tokio intervals fire once immediately; drop the ACK tick so polling waits
-        // for reconnect setup and the first verified snapshot.
-        ack_outbox_poll.tick().await;
+        // Applying the first registry snapshot drains the outbox immediately.
+        // Later scans catch writes from other processes, such as the CLI.
+        let mut ack_outbox_poll = tokio::time::interval_at(
+            Instant::now() + ACK_OUTBOX_POLL_INTERVAL,
+            ACK_OUTBOX_POLL_INTERVAL,
+        );
+        ack_outbox_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut heartbeat_tick = tokio::time::interval(CONTROL_PONG_STALENESS);
         heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The first probe is due after the full ping interval, not immediately
@@ -847,6 +850,7 @@ where
             if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
                 return Ok(());
             }
+            let relay_deadline = pending_relay.by_seq.values().map(|(_, _, deadline)| *deadline).min();
             tokio::select! {
                 () = client.shutdown.cancelled() => return Ok(()),
                 () = sleep_until(barrier_deadline), if state.server_cursor.expected_next.is_none() => {
@@ -890,8 +894,10 @@ where
                     );
                 }
                 _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() => {
-                    pending_relay.prune_expired();
                     drain_ack_outbox(ws, client.host, &mut state).await?;
+                }
+                () = sleep_until(relay_deadline.unwrap_or_else(Instant::now)), if relay_deadline.is_some() => {
+                    pending_relay.prune_expired();
                 }
                 _ = sleep_until(state.earliest_requested_deadline().unwrap_or_else(Instant::now)),
                     if state.earliest_requested_deadline().is_some() => {

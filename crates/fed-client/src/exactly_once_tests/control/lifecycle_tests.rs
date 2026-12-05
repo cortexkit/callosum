@@ -251,3 +251,49 @@ async fn control_pending_gate_is_signal_driven_with_a_slow_fallback() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn control_outbox_uses_a_slow_idle_poll() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let (outbox, mut reads) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        outbox: Some(outbox),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        cloud.changing_credentials(false),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        assert_eq!(reads.recv().await, Some(()));
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_secs(20), reads.recv())
+                .await
+                .is_err(),
+            "control polled the empty outbox before its fallback interval"
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(15), reads.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        stop.cancel();
+        ws
+    };
+    let (result, _socket) = timeout(Duration::from_secs(40), async {
+        tokio::join!(client.run_once(&mut requests, None), script)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
