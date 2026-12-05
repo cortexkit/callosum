@@ -50,6 +50,39 @@ fn pair_automatic(
 }
 
 #[tokio::test]
+async fn saving_device_access_does_not_wake_an_unrelated_device_watch() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let other = DeviceKeypair::generate().unwrap().public();
+    let f = setup(peer);
+    pair_automatic(&f, peer, "phone");
+    pair_automatic(&f, other, "phone");
+    let subscribe_for = |key| f.shared.sharing.subscribe_device_access(key);
+    let for_peer = subscribe_for(peer);
+    let for_other = subscribe_for(other);
+    let choices = f.shared.store.device_access_choices(peer).unwrap().unwrap();
+    let choice =
+        serde_json::from_value(serde_json::json!({"change":{"module":"notes","enabled":false}}))
+            .unwrap();
+    f.shared
+        .sharing
+        .edit_device_access(&f.shared.store, peer, &choices, "notes-off", |_, _| {
+            (
+                crate::store::DeviceAccessEdit::Append(vec![choice]),
+                b"{}".to_vec(),
+            )
+        })
+        .unwrap();
+    assert!(
+        for_peer.has_changed().unwrap(),
+        "the edited device needs an update"
+    );
+    assert!(
+        !for_other.has_changed().unwrap(),
+        "a different device's save cannot wake this watch"
+    );
+}
+
+#[tokio::test]
 async fn hub_default_holds_added_operations_until_confirmed_reapproval() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

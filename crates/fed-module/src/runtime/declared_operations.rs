@@ -405,6 +405,7 @@ impl OwnDeclaredOperations {
         Box::new(OwnDeclaredWatch {
             session: self.clone(),
             changes: self.shared.sharing.subscribe_declared_operations(),
+            device_changes: self.shared.sharing.subscribe_device_access(self.peer),
             previous: None,
             ended: None,
         })
@@ -443,6 +444,7 @@ fn error_body(outcome: HandlerOutcome) -> Vec<u8> {
 struct OwnDeclaredWatch {
     session: OwnDeclaredOperations,
     changes: watch::Receiver<()>,
+    device_changes: watch::Receiver<()>,
     previous: Option<Vec<u8>>,
     ended: Option<ModuleWatchEnd>,
 }
@@ -462,6 +464,7 @@ impl ModuleWatch for OwnDeclaredWatch {
             tokio::pin!(authority_changed);
             authority_changed.as_mut().enable();
             drop(self.changes.borrow_and_update());
+            drop(self.device_changes.borrow_and_update());
             match self.session.listing().await {
                 Ok(body) if self.previous.as_ref() != Some(&body) => {
                     self.previous = Some(body.clone());
@@ -476,6 +479,9 @@ impl ModuleWatch for OwnDeclaredWatch {
             tokio::select! {
                 () = authority_changed => {}
                 result = self.changes.changed() => {
+                    if result.is_err() { break; }
+                }
+                result = self.device_changes.changed() => {
                     if result.is_err() { break; }
                 }
             }

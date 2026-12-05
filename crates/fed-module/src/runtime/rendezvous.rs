@@ -1365,7 +1365,7 @@ impl RendezvousRuntime {
                 self.router.publish_roster_refusal(pubkey);
             }
         }
-        self.shared.sharing.notify_device_access_change();
+        self.shared.sharing.notify_device_access_change_for(pubkey);
     }
 
     fn publish_local_membership_to_peers(&self, hard_fence: bool) {

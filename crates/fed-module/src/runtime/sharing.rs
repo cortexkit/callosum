@@ -34,6 +34,7 @@ pub struct SharingRegistry(Arc<StdMutex<RegistryState>>, Arc<AccessSignals>);
 struct AccessSignals {
     changed: watch::Sender<()>,
     retry_requested: Notify,
+    by_device: StdMutex<HashMap<PublicKey, watch::Sender<()>>>,
 }
 
 impl Default for SharingRegistry {
@@ -43,6 +44,7 @@ impl Default for SharingRegistry {
             Arc::new(AccessSignals {
                 changed: watch::channel(()).0,
                 retry_requested: Notify::new(),
+                by_device: StdMutex::default(),
             }),
         )
     }
@@ -98,6 +100,29 @@ impl SharingRegistry {
 
     pub(super) fn notify_device_access_change(&self) {
         self.1.changed.send_replace(());
+    }
+
+    pub(super) fn subscribe_device_access(&self, peer: PublicKey) -> watch::Receiver<()> {
+        // Watch registration must not wait on the registry lock used during
+        // store operations. Keep only the keys with live receivers here.
+        let mut senders = self.1.by_device.lock().unwrap_or_else(|p| p.into_inner());
+        senders.retain(|_, sender| sender.receiver_count() != 0);
+        senders
+            .entry(peer)
+            .or_insert_with(|| watch::channel(()).0)
+            .subscribe()
+    }
+
+    pub(super) fn notify_device_access_change_for(&self, peer: PublicKey) {
+        if let Some(sender) = self
+            .1
+            .by_device
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer)
+        {
+            sender.send_replace(());
+        }
     }
 
     pub(super) fn install_access_catalog(&self, local: &LocalCatalog) {
@@ -206,8 +231,10 @@ impl SharingRegistry {
             choices: updated, ..
         } = &result
         {
+            let changed = state.device_choices.get(&peer) != Some(&updated.choices)
+                || updated.revision != choices.revision;
             state.device_choices.insert(peer, updated.choices.clone());
-            state.access_retries.remove(&peer);
+            let recovered = state.access_retries.remove(&peer);
             if let Some(admission) = state
                 .peers
                 .get(&peer)
@@ -215,7 +242,9 @@ impl SharingRegistry {
             {
                 admission.set_access_input(state.access_input(peer));
             }
-            self.notify_device_access_change();
+            if changed || recovered {
+                self.notify_device_access_change_for(peer);
+            }
         }
         Ok(result)
     }
@@ -281,7 +310,7 @@ impl SharingRegistry {
         state
             .peers
             .insert(peer, (Arc::downgrade(admission), loaded));
-        self.notify_device_access_change();
+        self.notify_device_access_change_for(peer);
         approvals.and(choices).map(|_| ())
     }
 
@@ -320,7 +349,7 @@ impl SharingRegistry {
                     state.access_retries.remove(&key);
                     state.device_choices.insert(key, choices.choices);
                     admission.set_access_input(state.access_input(key));
-                    self.notify_device_access_change();
+                    self.notify_device_access_change_for(key);
                 }
                 Ok(_) => {
                     if !device_access::layered(
