@@ -1622,9 +1622,16 @@ impl PeerSession {
                     )
                     .and_then(|permit| permit.admit_dispatch());
                 let Some(_admission_guard) = admitted else {
-                    return Some(CloseReason::LocalBye {
-                        code: "fed_admission_fenced".to_string(),
-                    });
+                    // Serving admission has closed: a trust change fenced this
+                    // session, or a close already under way has queued its own
+                    // bye. Leave these confirmations unapplied and close as a
+                    // call does here. Queuing the bye and staying in the loop
+                    // until the driver reports Closed lets that bye be written;
+                    // ending the loop at once would make the session task abort
+                    // the driver first. A bye already queued goes first.
+                    self.close_with_bye("fed_admission_fenced").await;
+                    *state = PeerSessionState::Closing;
+                    return None;
                 };
                 let store = Arc::clone(&self.shared.store);
                 let peer_fp = self.peer().public_key.fingerprint();
