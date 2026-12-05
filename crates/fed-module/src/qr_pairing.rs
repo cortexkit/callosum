@@ -57,8 +57,9 @@ pub(crate) async fn qr_window_wake(
     }
 }
 
-/// Release-build proofs that quarantined QR sessions have received and are
-/// still verifying, by window id. A confirmation waits for a window's check
+/// Release-build proofs still being verified, by window id. A QR session
+/// that has sent message 2 but whose words aren't confirmed yet may send one
+/// proof; it is checked in the background. A confirmation waits for a window's check
 /// before it reads the window, so a valid proof that is still being verified
 /// is not taken for no proof. A window with no received proof has no entry,
 /// and its confirmation never waits.
