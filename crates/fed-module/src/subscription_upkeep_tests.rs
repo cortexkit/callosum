@@ -336,3 +336,48 @@ async fn ending_every_subscription_writes_their_rows_in_one_transaction() {
     fixture.nothing_sent();
     fixture.cleanup();
 }
+
+// A `completed` or `module_error` end that is still waiting for its notices
+// stays open to every other end: a narrowing during the wait discards the
+// backlog and ends it `not_exposed`, a rotation ends it `rotating`, and a
+// session close records `session_closed` without a frame.
+#[tokio::test]
+async fn a_draining_module_end_still_yields_to_revocation_rotation_and_close() {
+    for trigger in [END_NOT_EXPOSED, END_ROTATING, END_SESSION_CLOSED] {
+        let (mut fixture, lane) = held_lane_fixture();
+        let probe = open_with_held_notices(&mut fixture, &lane).await;
+        probe.end(ModuleWatchEnd::Completed);
+        // The end has begun: it gives the limits back before it waits.
+        eventually(|| fixture.limits.live(&fixture.fp()) == 0).await;
+        match trigger {
+            END_NOT_EXPOSED => fixture
+                .authority
+                .change(|authority| authority.static_expose = Arc::from([])),
+            END_ROTATING => fixture.relay.end_all(END_ROTATING).await,
+            _ => fixture.relay.close_session().await,
+        }
+        let ended = (DECISION_ENDED.to_string(), Some(trigger.to_string()));
+        if trigger == END_SESSION_CLOSED {
+            eventually(|| {
+                audit_rows(&fixture.dir, 1)
+                    .iter()
+                    .any(|(decision, _)| decision == DECISION_ENDED)
+            })
+            .await;
+            assert_eq!(audit_rows(&fixture.dir, 1).last(), Some(&ended));
+        } else {
+            let sent = fixture.next().await;
+            assert_eq!(
+                sent.header,
+                FedHeader::End {
+                    id: 1,
+                    reason: trigger.to_string()
+                }
+            );
+            assert_eq!(sent.audit.last(), Some(&ended), "{trigger}");
+        }
+        assert_eq!(lane.held(), 0, "{trigger}: the backlog was discarded");
+        fixture.nothing_sent();
+        fixture.cleanup();
+    }
+}
