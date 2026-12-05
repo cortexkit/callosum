@@ -2934,3 +2934,136 @@ async fn peer_close_reason(peer: &mut LeafPeer) -> Option<CloseReason> {
     .await
     .unwrap()
 }
+
+/// Holds a stream's reads or writes until the test opens it again.
+#[derive(Clone, Default)]
+struct Gate(Arc<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    closed: std::sync::atomic::AtomicBool,
+    waker: Mutex<Option<std::task::Waker>>,
+}
+
+impl Gate {
+    fn close(&self) {
+        self.0
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.0
+            .closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(waker) = self.0.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    fn poll_open(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let closed = || self.0.closed.load(std::sync::atomic::Ordering::SeqCst);
+        if !closed() {
+            return std::task::Poll::Ready(());
+        }
+        *self.0.waker.lock().unwrap() = Some(cx.waker().clone());
+        // Opened between the first check and storing the waker.
+        if closed() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    }
+}
+
+/// A leaf transport whose reads and writes the test can hold.
+struct GatedStream {
+    inner: DuplexStream,
+    reads: Gate,
+    writes: Gate,
+}
+
+impl tokio::io::AsyncRead for GatedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::ready!(self.reads.poll_open(cx));
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for GatedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::ready!(self.writes.poll_open(cx));
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Open a leaf session over a [`GatedStream`]; returns the session, the
+/// peer, and the read and write gates.
+async fn gated_leaf_session(client: &Arc<Client>) -> (OriginSession, LeafPeer, Gate, Gate) {
+    let ((local, leaf_noise), remote) = leaf_transport().await;
+    let (reads, writes) = (Gate::default(), Gate::default());
+    let local = GatedStream {
+        inner: local,
+        reads: reads.clone(),
+        writes: writes.clone(),
+    };
+    let (opened, mut peer) =
+        LeafPeer::connect_transport(client, (local, leaf_noise), remote, serving_hello()).await;
+    peer.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    (session, peer, reads, writes)
+}
+
+/// A shutdown that finds a bye already queued on the leaf session (as the
+/// driver's owner queues `fed_shutdown` on shutdown) still waits for the
+/// driver to write it. The leaf's router must not take the refusal of a
+/// second bye as the end and fence the session while the first is unwritten.
+#[tokio::test]
+async fn leaf_shutdown_waits_for_a_bye_already_queued() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, mut peer, _reads, writes) = gated_leaf_session(&client).await;
+    writes.close();
+    session.handle.bye("fed_shutdown").await.unwrap();
+    timeout(GUARD, async {
+        while !session.handle.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the driver did not take the bye");
+    let shutdown = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.shutdown().await }
+    });
+    // Let the leaf's tasks react to the stop while the bye is held.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    writes.open();
+    let closed = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&closed, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
+        "the leaf's peer saw {closed:?}"
+    );
+    timeout(GUARD, shutdown).await.unwrap().unwrap();
+}
