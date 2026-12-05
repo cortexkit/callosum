@@ -647,6 +647,53 @@ async fn device_access_watch_emits_full_bodies_on_catalog_and_choice_changes() {
     vector_file("1", "watch", cases);
 }
 
+/// A burst of pairing signals costs at most two reads: the first change is
+/// read at once and the rest of the burst is folded into one more read.
+#[tokio::test]
+async fn device_access_watch_folds_a_burst_of_pairing_signals_into_two_reads() {
+    let f = Fixture::new();
+    f.install(false);
+    let watch_request = f.request(WATCH, json!({}));
+    let runtime = Arc::clone(&f.inventory.runtime);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+    let ended = CancellationToken::new();
+    let cancel = ended.clone();
+    let session = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        async move {
+            watch(
+                Some(&runtime),
+                Some(&Principal::Direct),
+                &watch_request,
+                move |body| {
+                    let tx = tx.clone();
+                    async move { tx.send(body).await.is_ok() }
+                },
+                cancel.cancelled(),
+            )
+            .await
+        }
+    });
+    timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let before = runtime.inventory_read_count();
+    for _ in 0..50 {
+        runtime.management_signals().pairing_changed();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Long enough for the folded read at the end of the notice interval.
+    tokio::time::sleep(crate::devices_watch::NOTICE_INTERVAL + Duration::from_millis(500)).await;
+    let reads = runtime.inventory_read_count() - before;
+    assert!(
+        (1..=2).contains(&reads),
+        "{reads} reads for one burst of 50 signals"
+    );
+    ended.cancel();
+    assert!(matches!(session.await.unwrap(), HandlerOutcome::Streamed));
+}
+
 #[tokio::test]
 async fn device_access_repair_fences_a_stale_desktop_revision() {
     let mut f = Fixture::new();

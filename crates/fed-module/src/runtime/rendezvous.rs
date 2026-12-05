@@ -1433,6 +1433,8 @@ impl RendezvousRuntime {
 
     /// Every peer the one accessor serves right now, in fingerprint order.
     pub fn peer_keys_read(&self) -> Vec<PeerKeys> {
+        #[cfg(test)]
+        self.count_inventory_read();
         let mut admissions: Vec<(PublicKey, Arc<PeerAdmission>)> = self
             .peers
             .lock()

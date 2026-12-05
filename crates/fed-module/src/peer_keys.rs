@@ -52,8 +52,18 @@ where
     };
     let mut changes = runtime.management_signals().subscribe_pairing();
     let mut last = None;
+    let mut last_read: Option<tokio::time::Instant> = None;
     tokio::pin!(ended);
     loop {
+        if let Some(read_at) = last_read {
+            // Fold a burst of signals (every registry or roster write raises
+            // one) into one read per notice interval.
+            tokio::select! {
+                biased;
+                () = &mut ended => return HandlerOutcome::Streamed,
+                () = tokio::time::sleep_until(read_at + crate::devices_watch::NOTICE_INTERVAL) => {}
+            }
+        }
         // A commit during the read must remain unseen so it wakes another read.
         changes.borrow_and_update();
         let reply = tokio::select! {
@@ -61,6 +71,7 @@ where
             () = &mut ended => return HandlerOutcome::Streamed,
             reply = local_peer_keys_read(Some(Arc::clone(runtime)), caller.clone()) => reply,
         };
+        last_read = Some(tokio::time::Instant::now());
         let HandlerOutcome::Response(body) = reply else {
             return reply;
         };
