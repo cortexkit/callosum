@@ -236,6 +236,37 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
+fn retire_disconnected(
+    store: Arc<FedStore>,
+    id: i64,
+) -> crate::blocking::BlockingTask<Option<QrWindow>> {
+    crate::blocking::start_blocking("retire disconnected QR attempt", move || {
+        match store.qr_expire_session(id, now_ms()) {
+            Ok(row) => row,
+            Err(error) => {
+                tracing::warn!(target: "runtime", "could not retire disconnected QR window {id}: {error}");
+                None
+            }
+        }
+    })
+}
+
+/// A claim belongs to the handshake until message 2 has been written. The
+/// listener's timeout can drop that future even while the store is claiming.
+struct HandshakeClaim {
+    store: Arc<FedStore>,
+    id: i64,
+    armed: bool,
+}
+
+impl Drop for HandshakeClaim {
+    fn drop(&mut self) {
+        if self.armed {
+            drop(retire_disconnected(self.store.clone(), self.id));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -325,17 +356,23 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             let peer = handshake.initiator_static;
             let failed_trials = previous_trials.ok_or("missing trial reservation")?;
             let claim = store.clone();
-            let outcome = blocking(move || {
-                claim.qr_claim_with_failed_trials(
+            let (outcome, guard) = blocking(move || {
+                let outcome = claim.qr_claim_with_failed_trials(
                     id,
                     peer,
                     &source.to_string(),
                     now_ms(),
                     failed_trials,
-                )
+                )?;
+                let guard = outcome.claimed.then(|| HandshakeClaim {
+                    store: claim,
+                    id,
+                    armed: true,
+                });
+                Ok((outcome, guard))
             })
             .await?;
-            if !outcome.claimed {
+            let Some(mut guard) = guard else {
                 if outcome.foreign_attempt_recorded {
                     tracing::warn!(target: "runtime",
                         "QR pairing window {id}: refused a device that isn't on this account (fp {}) from {}; the window stays open",
@@ -345,7 +382,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                 }
                 limits.allowed(source.ip(), true);
                 return Err("pairing claim refused".into());
-            }
+            };
             // The name comes from the account's device list; filter it like any
             // displayed name so a control character or newline in it can't
             // forge a log line.
@@ -367,10 +404,16 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             if !blocking(move || pending_store.qr_pending(id, &digest)).await? {
                 return Err("pairing window replaced".into());
             }
-            let noise = completed
-                .send_message2(stream)
-                .await
-                .map_err(|e| e.to_string())?;
+            let noise = match completed.send_message2(stream).await {
+                Ok(noise) => noise,
+                Err(error) => {
+                    let retirement = retire_disconnected(store, id);
+                    guard.armed = false;
+                    let _ = retirement.await;
+                    return Err(error.to_string().into());
+                }
+            };
+            guard.armed = false;
             Ok(Accepted {
                 noise,
                 pending: Some(Pending {
@@ -460,7 +503,6 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     let mut verification: Option<crate::blocking::BlockingTask<Result<bool, AttestError>>> = None;
     let mut verification_error = None;
     let mut verified = false;
-    let mut eof = false;
     let (mut result, attest_only) = loop {
         tokio::select! {
             biased;
@@ -512,9 +554,20 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 verification = None;
             }
-            read = reader.recv_chunk(&mut noise, &mut stream, &mut plaintext), if !eof => {
+            read = reader.recv_chunk(&mut noise, &mut stream, &mut plaintext) => {
                 match read {
-                    Err(_) => eof = true,
+                    Err(_) => {
+                        // The store settles the race with a concurrent grant.
+                        // A read-half close cannot revoke a grant already made.
+                        let retired = retire_disconnected(store.clone(), pending.id);
+                        match tokio::time::timeout_at(pending.deadline + RESULT_SETTLE, retired).await {
+                            Ok(Ok(Some(row))) if row.state == "granted" => {
+                                verified |= row.attest_public_key.is_some() && row.class == "phone";
+                                break (PairingResult::Granted, row.attest_target.is_some());
+                            }
+                            _ => return,
+                        }
+                    }
                     Ok(_) => {
                         if let Some(frame) = frames.feed(&plaintext) {
                             let lookup = store.clone();

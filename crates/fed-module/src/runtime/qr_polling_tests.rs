@@ -254,6 +254,100 @@ async fn deadline_answers_with_a_grant_the_store_reports_late() {
     task.await.unwrap();
 }
 
+#[tokio::test]
+async fn qr_transport_end_before_approval_retires_pending_window() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let (mut phone, mut responder) = tokio::io::duplex(4096);
+    let (mut initiator, message1) = first(&fixture);
+    send_record(&mut phone, &message1).await;
+    let accepted = crate::qr_pairing::accept(
+        &mut responder,
+        &fixture.local,
+        &[],
+        fixture.store.clone(),
+        "192.0.2.1:3".parse().unwrap(),
+        &TrialLimits::default(),
+    )
+    .await
+    .unwrap();
+    initiator
+        .read_message(&record(&mut phone).await.unwrap(), &mut [])
+        .unwrap();
+    let words = confirmation_words(initiator.get_handshake_hash().try_into().unwrap()).join(" ");
+    drop(phone);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::qr_pairing::quarantine(
+            responder,
+            accepted.noise,
+            accepted.pending.unwrap(),
+            fixture.store.clone(),
+            Arc::default(),
+        ),
+    )
+    .await
+    .expect("a closed phone must end quarantine, not wait for the pending deadline");
+    assert_qr_attempt_retired(&fixture, id, &words);
+}
+
+#[tokio::test]
+async fn qr_transport_end_at_message_two_retires_claimed_window() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let (mut phone, mut responder) = tokio::io::duplex(4096);
+    let (_, message1) = first(&fixture);
+    send_record(&mut phone, &message1).await;
+    drop(phone);
+    assert!(matches!(
+        crate::qr_pairing::accept(
+            &mut responder,
+            &fixture.local,
+            &[],
+            fixture.store.clone(),
+            "192.0.2.1:3".parse().unwrap(),
+            &TrialLimits::default(),
+        )
+        .await,
+        Err(crate::qr_pairing::AcceptError::Other(_))
+    ));
+    assert_qr_attempt_retired(&fixture, id, "");
+}
+
+#[test]
+fn qr_transport_end_at_restart_retires_pending_window() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let words = "arm grace deserve image";
+    let now = now_ms();
+    assert!(fixture
+        .store
+        .qr_claim(id, fixture.phone, "127.0.0.1:9", now)
+        .unwrap());
+    assert!(fixture
+        .store
+        .qr_pending(id, &fed_core::pairing::typed_words_audit_hash(words))
+        .unwrap());
+    fixture.store.recover_pairing_windows(now).unwrap();
+    assert_qr_attempt_retired(&fixture, id, words);
+}
+
+fn assert_qr_attempt_retired(fixture: &Fixture, id: i64, words: &str) {
+    let row = qr_cli_window(&fixture.path, id, now_ms()).unwrap().unwrap();
+    assert_eq!(row.state, "expired");
+    assert_eq!(row.psk, [0; 32]);
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Stale,
+        "a retired attempt cannot be confirmed"
+    );
+    assert!(!fixture
+        .store
+        .roster_entry(fixture.phone)
+        .unwrap()
+        .is_some_and(|row| row.effective_verified()));
+}
+
 /// Exercise admission with a buffered message, including the refusal's code
 /// and bytes, without using executor or store latency as evidence of work.
 async fn refused_trial(

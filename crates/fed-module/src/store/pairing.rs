@@ -1020,6 +1020,28 @@ fn qr_confirm_attest(
 }
 
 impl FedStore {
+    /// Recover windows before accepting connections. Unclaimed QR windows can
+    /// still be used, but the previous process cannot deliver a pending result.
+    pub fn recover_pairing_windows(&self, now: u64) -> Result<(), StoreError> {
+        self.cpair_recover_after_restart(now)?;
+        self.remote_pair_recover()?;
+        with_write_transaction(self, |tx| {
+            let mut rows = tx
+                .prepare_cached(concat!(
+                    "UPDATE qr_pairing_windows SET state = 'expired', psk = zeroblob(32)
+                     WHERE state IN ('claimed', 'pending') RETURNING ",
+                    window_columns!()
+                ))?
+                .query_map([], window_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.sort_by_key(|row| row.id);
+            for row in rows {
+                audit(tx, &row, "expired", &typed_words_audit_hash(""), now)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Stage only a verified release-phone key for the current pending window.
     /// The CLI reads the same row, so its prompt and atomic grant see this proof.
     pub(crate) fn qr_record_attestation(
@@ -1051,7 +1073,7 @@ impl FedStore {
             if let Some(row) = window(tx, Some(id))? {
                 if matches!(row.state.as_str(), "claimed" | "pending") {
                     tx.execute(
-                        "UPDATE qr_pairing_windows SET state = 'expired' WHERE id = ?1",
+                        "UPDATE qr_pairing_windows SET state = 'expired', psk = zeroblob(32) WHERE id = ?1",
                         [id],
                     )?;
                     audit(tx, &row, "expired", &typed_words_audit_hash(""), now)?;

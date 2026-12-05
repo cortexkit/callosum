@@ -1003,17 +1003,15 @@ async fn run_module(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
-    // Rule 4 of fed-wire §3.8, before the listener binds: a computer pairing
-    // window owned or consumed by the previous process is failed for good,
-    // and a hold its connection took is released.
-    let cpair_store = store.clone();
+    // Retire attempts whose connections went away with the previous daemon
+    // before the listener can start a new ceremony.
+    let pairing_store = store.clone();
     run_blocking("pairing window recovery", move || {
-        cpair_store.cpair_recover_after_restart(fed_core::time::now_ms())?;
-        cpair_store.remote_pair_recover()
+        pairing_store.recover_pairing_windows(fed_core::time::now_ms())
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| format!("computer pairing restart recovery: {e}"))?;
+    .map_err(|e| format!("pairing restart recovery: {e}"))?;
     let (relay_control, relay_requests) = relay_control_channel();
     let relay_control = if profile.rendezvous.is_some() {
         Some(relay_control)
