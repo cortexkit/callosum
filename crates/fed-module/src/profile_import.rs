@@ -371,8 +371,9 @@ pub fn finish(
                 path.display()
             ));
         }
-        // The policy is already durable. Leave the file work pending so a restart
-        // can finish it after the operator resolves the conflict, without reimporting.
+        // The imported paired devices and access lists are already committed to
+        // the store. Leave only the archive step pending, so a restart can finish
+        // it after the operator resolves the conflict, without importing again.
         notices.insert(0, format!(
             "Legacy profile archive conflict: source {}; archive {}. Keep backups, move any conflicting archive aside or restore the original source, then restart Connected Devices",
             path.display(), destination.display(),

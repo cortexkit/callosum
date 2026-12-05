@@ -2405,7 +2405,8 @@ impl ModuleHandler for FedModuleHandler {
         if let Some((stage, message)) = stage {
             metrics["startup_stage"] = serde_json::json!(stage);
             // The daemon delays opening new routes until the module is ready.
-            // Normal startup is not a health failure, but vault and settings failures still are.
+            // Normal startup is not a health failure. A failure to read the
+            // credential vault or to apply settings still reports Failing.
             if status != subc_protocol::session::HealthStatus::Failing {
                 status = subc_protocol::session::HealthStatus::Ok;
                 summary = Some(message.into());
