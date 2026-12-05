@@ -1701,4 +1701,41 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE qr_credential_selector ADD COLUMN vault INTEGER NOT NULL DEFAULT 0 CHECK (vault IN (0, 1));
          ",
     },
+    Migration {
+        version: 83,
+        statements: "
+            CREATE TABLE remote_pair_windows_new (
+                generation INTEGER PRIMARY KEY AUTOINCREMENT,
+                window_id BLOB NOT NULL UNIQUE CHECK (length(window_id) = 16),
+                confirmer TEXT NOT NULL,
+                confirmer_generation INTEGER NOT NULL,
+                session_id TEXT NOT NULL,
+                device TEXT NOT NULL,
+                enrollment_id TEXT NOT NULL,
+                supersession TEXT NULL,
+                roster_version INTEGER NOT NULL,
+                class TEXT NOT NULL CHECK (class IN ('phone', 'app')),
+                profile TEXT,
+                profile_digest BLOB CHECK (length(profile_digest) = 32),
+                opened_ms INTEGER NOT NULL,
+                deadline_ms INTEGER NOT NULL,
+                owner TEXT NULL,
+                dead INTEGER NOT NULL DEFAULT 0 CHECK (dead IN (0, 1)),
+                terminal_receipt INTEGER NOT NULL DEFAULT 1 CHECK (terminal_receipt IN (0, 1)),
+                crossed INTEGER NOT NULL DEFAULT 0 CHECK (crossed IN (0, 1)),
+                transcript BLOB NULL CHECK (transcript IS NULL OR length(transcript) = 32),
+                consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0, 1)),
+                CHECK ((profile IS NULL) = (profile_digest IS NULL))
+            );
+            INSERT INTO remote_pair_windows_new SELECT * FROM remote_pair_windows;
+            -- Preserve issued generations even when their windows were deleted.
+            DELETE FROM sqlite_sequence WHERE name = 'remote_pair_windows_new';
+            UPDATE sqlite_sequence SET name = 'remote_pair_windows_new'
+                WHERE name = 'remote_pair_windows';
+            DROP TABLE remote_pair_windows;
+            ALTER TABLE remote_pair_windows_new RENAME TO remote_pair_windows;
+            CREATE UNIQUE INDEX remote_pair_window_confirmer ON remote_pair_windows(confirmer) WHERE dead = 0;
+            CREATE UNIQUE INDEX remote_pair_window_device ON remote_pair_windows(device) WHERE dead = 0;
+        ",
+    },
 ];

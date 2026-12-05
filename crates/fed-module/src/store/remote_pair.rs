@@ -240,7 +240,7 @@ impl FedStore {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RemotePairProfile {
     pub name: String,
     pub digest: wire::Hash,
@@ -273,7 +273,7 @@ pub(crate) struct RemotePairWindow {
     pub session_id: String,
     pub device: RemotePairDevice,
     pub class: Class,
-    pub profile: RemotePairProfile,
+    pub profile: Option<RemotePairProfile>,
     pub deadline_ms: u64,
     lineage: Option<String>,
     roster_version: u64,
@@ -455,12 +455,10 @@ impl FedStore {
             else {
                 return Ok(Err(refusal(RefusalCode::NotAccountDevice)));
             };
-            let Some(profile) = request
-                .profile
-                .filter(|_| device.class == Some(request.class))
-            else {
+            if device.class != Some(request.class) {
                 return Ok(Err(refusal(RefusalCode::ClassNotAllowed)));
-            };
+            }
+            let profile = request.profile;
             let confirmer_hex = request.confirmer.to_hex();
             let device_hex = request.device.to_hex();
             let busy: bool = tx.query_row(
@@ -510,7 +508,8 @@ impl FedStore {
                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 rusqlite::params![request.id, confirmer_hex, sql_integer(request.confirmer_generation)?, request.session_id,
                     device_hex, device.enrollment_id, device.supersession, sql_integer(roster_version)?,
-                     request.class.as_str(), profile.name, profile.digest, sql_integer(now)?, sql_integer(deadline_ms)?],
+                     request.class.as_str(), profile.as_ref().map(|p| p.name.as_str()),
+                     profile.as_ref().map(|p| p.digest), sql_integer(now)?, sql_integer(deadline_ms)?],
             )?;
             let generation = tx
                 .last_insert_rowid()
@@ -798,11 +797,7 @@ impl FedStore {
             } else {
                 grant.profile
             };
-            if device.class != Some(window.class)
-                || profile.is_none_or(|current| {
-                    current.name != window.profile.name || current.digest != window.profile.digest
-                })
-            {
+            if device.class != Some(window.class) || profile != window.profile.as_ref() {
                 return Ok((Err(RefusalCode::ClassNotAllowed), false));
             }
             let granted = roster_cli_compare_and_grant_tx(
@@ -832,7 +827,10 @@ impl FedStore {
                         name: name.to_owned(),
                         address: None,
                         bind_session: String::new(),
-                        permission_group: Some(window.profile.name.clone()),
+                        permission_group: window
+                            .profile
+                            .as_ref()
+                            .map(|profile| profile.name.clone()),
                     },
                 )?;
             }
@@ -846,10 +844,10 @@ impl FedStore {
             audit(tx, window, "granted", false, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
             receipt(tx, window, Some(grant.transcript), Some(&pairing), now)?;
-            if grant.profile_pending {
+            if let Some(profile) = window.profile.as_ref().filter(|_| grant.profile_pending) {
                 tx.execute("INSERT INTO remote_pair_profile_commits (window_id, generation, device, pairing_generation, profile)
                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![window.wire.id, sql_integer(window.wire.generation.get())?, peer_hex, sql_integer(generation)?, window.profile.name])?;
+                    rusqlite::params![window.wire.id, sql_integer(window.wire.generation.get())?, peer_hex, sql_integer(generation)?, profile.name])?;
             }
             tx.execute(
                 "DELETE FROM remote_pair_windows WHERE generation = ?1",

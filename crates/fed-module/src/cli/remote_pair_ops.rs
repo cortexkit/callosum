@@ -781,6 +781,7 @@ fn finish(
     let (heading, fallback) = match state {
         "granted" => {
             writeln!(output, "Pairing granted. The device was paired.").map_err(output_error)?;
+            writeln!(output, "The device gets the actions its modules declare, plus any permission group configured for its class on the target.").map_err(output_error)?;
             return Ok(Some(true));
         }
         "declined" => ("Pairing declined", "The pairing was declined."),
@@ -804,7 +805,7 @@ fn finish(
                     "The device is no longer eligible in the account registry."
                 }
                 "fed_class_not_allowed" => {
-                    "The target computer could not pair a device of this class."
+                    "The account device did not match this class, or the target's permission group changed. Start a new attempt if the group changed."
                 }
                 "fed_pairing_failed" => "The daemon could not complete pairing.",
                 _ if state == "failed" => "The daemon refused the pairing.",

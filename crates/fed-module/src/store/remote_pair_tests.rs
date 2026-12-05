@@ -3,7 +3,14 @@ use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::identity::DeviceKeypair;
 
 fn setup() -> (Fixture, PublicKey, u64) {
-    let fixture = Fixture::new();
+    setup_with_device(None)
+}
+
+fn setup_with_device(device: Option<PublicKey>) -> (Fixture, PublicKey, u64) {
+    let mut fixture = Fixture::new();
+    if let Some(device) = device {
+        fixture.phone = device;
+    }
     let confirmer = DeviceKeypair::generate().unwrap().public();
     fixture.seed(&[confirmer, fixture.phone]);
     fixture
@@ -66,6 +73,170 @@ fn open(
             id: [sequence; 16],
         })
         .unwrap()
+}
+
+fn unassigned_app_attempt(device: Option<PublicKey>) -> (Fixture, RemotePairWindow, wire::Hash) {
+    let (fixture, confirmer, generation) = setup_with_device(device);
+    assert!(fixture
+        .store
+        .device_configuration()
+        .unwrap()
+        .groups
+        .is_empty());
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    conn.execute("UPDATE rdv_registry_platform SET platform = 'linux'", [])
+        .unwrap();
+    assert!(fixture
+        .store
+        .remote_pair_permission_set(
+            confirmer,
+            generation,
+            RemotePairPermission::default(),
+            RemotePairPermission {
+                phone: false,
+                app: true
+            },
+        )
+        .unwrap());
+    let row = fixture
+        .store
+        .remote_pair_open(RemotePairOpen {
+            own: fixture.local.public(),
+            confirmer,
+            confirmer_generation: generation,
+            session_id: "test-session",
+            device: fixture.phone,
+            class: Class::App,
+            profile: None,
+            id: [1; 16],
+        })
+        .unwrap()
+        .unwrap();
+    assert!(row.profile.is_none());
+    assert!(fixture.store.remote_pair_claim(row.wire, "owner").unwrap());
+    assert!(fixture
+        .store
+        .remote_pair_consume(row.wire, "owner")
+        .unwrap());
+    let attempt = wire::Attempt {
+        window: row.wire,
+        transcript_hash: [7; 32],
+    };
+    assert!(fixture
+        .store
+        .remote_pair_record_transcript(attempt, "owner")
+        .unwrap());
+    (fixture, row, attempt.transcript_hash)
+}
+
+fn grant_app(
+    fixture: &Fixture,
+    row: &RemotePairWindow,
+    transcript: &wire::Hash,
+) -> Result<(), RefusalCode> {
+    let live = tokio_util::sync::CancellationToken::new();
+    fixture
+        .store
+        .remote_pair_grant(RemotePairGrant {
+            window: row,
+            owner: "owner",
+            authenticated_key: fixture.phone,
+            profile: None,
+            transcript,
+            attestation: None,
+            cancelled: &live,
+            control_ended: &live,
+            session_id: &row.session_id,
+            profile_pending: false,
+            stored_device: Some((fixture.local.public(), "App")),
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pairing_without_permission_groups_remote_grants_app() {
+    crate::runtime::assert_group_free_pairing_access(DeviceClass::App, |key| async move {
+        let (fixture, row, transcript) = unassigned_app_attempt(Some(key));
+        assert_eq!(grant_app(&fixture, &row, &transcript), Ok(()));
+        fixture
+    })
+    .await;
+}
+
+#[test]
+fn remote_pair_unassigned_window_cannot_grant_after_assignment_appears() {
+    let (fixture, row, transcript) = unassigned_app_attempt(None);
+    fixture
+        .store
+        .edit_device_configuration(|state| {
+            state.groups.entry("desktop".into()).or_default();
+            state
+                .remote_pair_groups
+                .insert("app".into(), "desktop".into());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        grant_app(&fixture, &row, &transcript),
+        Err(RefusalCode::ClassNotAllowed)
+    );
+    assert!(fixture.store.roster_entry(fixture.phone).unwrap().is_none());
+    assert!(!fixture
+        .store
+        .remote_pair_has_receipt(fixture.phone)
+        .unwrap());
+}
+
+#[test]
+fn remote_pair_window_migration_preserves_profiles_slots_and_generation() {
+    let fixture = Fixture::new();
+    let legacy = open_sqlite(&trust_store_descriptor(&fixture.dir.join("legacy.db"))).unwrap();
+    let (migration, previous) = MIGRATIONS.split_last().unwrap();
+    assert_eq!(migration.version, 83);
+    legacy.migrate("fed", previous).unwrap();
+    let insert = |conn: &rusqlite::Connection,
+                  id: u8,
+                  confirmer: &str,
+                  device: &str,
+                  group: Option<&str>,
+                  digest: Option<[u8; 32]>| {
+        conn.execute("INSERT INTO remote_pair_windows (window_id, confirmer, confirmer_generation, session_id,
+            device, enrollment_id, roster_version, class, profile, profile_digest, opened_ms, deadline_ms)
+            VALUES (?1, ?2, 1, 'session', ?3, 'enrollment', 0, 'app', ?4, ?5, 0, 100)",
+            rusqlite::params![[id; 16], confirmer, device, group, digest])
+    };
+    legacy
+        .with_conn(|conn| {
+            insert(
+                conn,
+                1,
+                "old-confirmer",
+                "old-device",
+                Some("desktop"),
+                Some([2; 32]),
+            )?;
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = 40 WHERE name = 'remote_pair_windows'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    legacy
+        .migrate("fed", std::slice::from_ref(migration))
+        .unwrap();
+    legacy.with_conn(|conn| {
+        let binding = conn.query_row("SELECT generation, profile, profile_digest FROM remote_pair_windows WHERE window_id = ?1", [[1u8; 16]], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, wire::Hash>(2)?))
+        })?;
+        assert_eq!(binding, (1, "desktop".to_owned(), [2; 32]));
+        assert!(insert(conn, 2, "old-confirmer", "new-device", None, None).is_err());
+        assert!(insert(conn, 2, "new-confirmer", "old-device", None, None).is_err());
+        assert!(insert(conn, 2, "new-confirmer", "new-device", Some("desktop"), None).is_err());
+        insert(conn, 2, "new-confirmer", "new-device", None, None)?;
+        assert_eq!(conn.last_insert_rowid(), 41);
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -321,7 +492,7 @@ fn remote_pair_profile_recovers_before_after_and_without_a_durable_window() {
                 key,
                 name: "Phone",
                 class: Class::Phone,
-                profile: &window.profile,
+                profile: window.profile.as_ref().expect("configured group"),
                 window: window.wire,
             },
         )
@@ -361,7 +532,7 @@ fn remote_pair_profile_recovers_before_after_and_without_a_durable_window() {
                         window: &window,
                         owner: "owner",
                         authenticated_key: key,
-                        profile: Some(&window.profile),
+                        profile: window.profile.as_ref(),
                         transcript: &attempt.transcript_hash,
                         attestation: None,
                         cancelled: &live,
@@ -427,7 +598,7 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
                 window: &row,
                 owner: "owner",
                 authenticated_key: fixture.phone,
-                profile: Some(&row.profile),
+                profile: row.profile.as_ref(),
                 transcript: &attempt.transcript_hash,
                 attestation: Some(&attestation),
                 cancelled: &cancellation,

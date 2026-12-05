@@ -531,7 +531,7 @@ mod ops_vectors {
                 window: &row,
                 owner,
                 authenticated_key: phone,
-                profile: Some(&row.profile),
+                profile: row.profile.as_ref(),
                 transcript: &attempt.transcript_hash,
                 attestation: Some(&AttestedKey {
                     public_key: [4; 65],

@@ -2186,9 +2186,13 @@ new device's side of the ceremony.
   actions are omitted from its catalog and refuse with `fed_not_exposed`.
 
 T chooses the initial permission group from its stored `phone` or `app`
-assignment, set with `ck callosum remote-pair set-profile`. Each assignment
-names an existing group; a missing assignment disallows that class. The T
-device inventory and watch mark held phones with `vault_held: true`; computer
+assignment, if any, set with `ck callosum remote-pair set-profile`. With no
+assignment the new device gets only its eligible declared operations, subject
+to its device-access switches. An assignment adds the group's operations to
+those declarations. If the assignment or its contents changed since open,
+the grant is refused and the person can retry. The permission for C to confirm
+this class is required whether or not T has an assignment. The T device
+inventory and watch mark held phones with `vault_held: true`; computer
 rows with remote pairing activity list `remote_pairing.confirm_classes` and
 `remote_pairing.confirmed_devices` (fingerprints).
 

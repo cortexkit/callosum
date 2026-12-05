@@ -894,6 +894,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         let store = Arc::clone(&self.hub.store);
         let owner = self.leg.id.clone();
         let authenticated_key = self.transport.noise.peer_static();
+        let own = config.keypair.public();
         #[cfg(test)]
         let before_profile_settle = self.hub.before_profile_settle.lock().unwrap().take();
         let settle_path = (path.clone(), db.clone());
@@ -906,18 +907,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             let name = safe_name(row.device.name.as_deref().unwrap_or_default(), authenticated_key);
             let current = crate::cli::remote_pair::remote_profile(&path, &db, row.class)
                 .map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_read_failed")))?;
-            if current.as_ref().is_none_or(|p| p.name != row.profile.name || p.digest != row.profile.digest) {
+            if current != row.profile {
                 return Err(RefusalCode::ClassNotAllowed.into());
             }
-            crate::cli::remote_pair::stage_peer(&path, &db, crate::cli::remote_pair::ProfilePeer {
-                key: authenticated_key, name: &name, class: row.class, profile: &row.profile, window: row.wire,
-            }).map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_stage_failed")))?;
+            if let Some(profile) = &row.profile {
+                crate::cli::remote_pair::stage_peer(&path, &db, crate::cli::remote_pair::ProfilePeer {
+                    key: authenticated_key, name: &name, class: row.class, profile, window: row.wire,
+                }).map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_stage_failed")))?;
+            }
             let result = store.remote_pair_grant(crate::store::RemotePairGrant {
                 window: row, owner: &owner, authenticated_key,
                 profile: current.as_ref(), transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
                 cancelled: &window.cancel, control_ended: &window.control.ended, session_id: &hex::encode(window.control.session),
-                profile_pending: true,
-                stored_device: None,
+                profile_pending: row.profile.is_some(),
+                stored_device: row.profile.is_none().then_some((own, name.as_str())),
             });
             #[cfg(test)]
             if let Some((entered, release)) = before_profile_settle {
