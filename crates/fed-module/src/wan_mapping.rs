@@ -39,6 +39,7 @@ const NETWORK_NEGATIVE_SECOND_TTL: Duration = Duration::from_secs(60 * 60);
 const PROBE_WINDOW: Duration = Duration::from_secs(5);
 const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAPPING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_PENDING_MAPPING_DELETES: usize = 4;
 pub(crate) const SOAP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAPPING_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const IGD_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -106,6 +107,13 @@ struct HeldMapping {
     internal_ip: IpAddr,
     external_port: u16,
     renew_at: Instant,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MappingDelete<G> {
+    gateway: G,
+    external_port: u16,
+    internal_addr: SocketAddr,
 }
 
 /// Result of one mapping lifecycle step.
@@ -562,7 +570,10 @@ impl ReachabilityMemory for StoredReachabilityMemory {
 /// The small boundary around IGD operations lets the lifecycle be tested without a router.
 #[async_trait]
 pub(crate) trait IgdPortMapper: Send {
+    type Gateway: Clone + Eq + Send + Sync;
+
     async fn discover(&mut self) -> Result<(), DiscoveryError>;
+    fn current_gateway(&self) -> Option<&Self::Gateway>;
     async fn map_tcp(
         &mut self,
         requested_external_port: u16,
@@ -572,8 +583,14 @@ pub(crate) trait IgdPortMapper: Send {
     /// Delete the entry at `external_port` only if the router lists it as
     /// ours for `internal_addr`. Used whenever the gateway may no longer be the
     /// one that holds our mapping: after a renewal moved ports, and after the
-    /// local address or network changed. Best effort: never fails.
-    async fn release_own_tcp(&mut self, external_port: u16, internal_addr: SocketAddr);
+    /// local address or network changed. Returns whether the router confirmed
+    /// that our entry was removed, is absent, or no longer belongs to us.
+    async fn release_own_tcp(
+        &mut self,
+        gateway: &Self::Gateway,
+        external_port: u16,
+        internal_addr: SocketAddr,
+    ) -> bool;
     /// Delete our other entries for `internal_addr`, keeping only
     /// `kept_external_port`. Best effort: never fails.
     async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr);
@@ -1005,31 +1022,34 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
 /// renewal moved our mapping to another port, so the router does not keep
 /// forwarding a port we no longer publish, and after a local address or
 /// network change, when the remembered gateway address may now belong to a
-/// different router whose entry at that port is someone else's. Failures are
-/// logged and otherwise ignored: our entry still expires with its lease.
+/// different router whose entry at that port is someone else's. A failed
+/// lookup or delete leaves the cleanup pending; not every router supports
+/// an expiring lease.
 async fn release_own_entry<R: IgdRouterOps + ?Sized>(
     router: &R,
     old_external_port: u16,
     internal_addr: SocketAddr,
-) {
+) -> bool {
     let entry = match router.tcp_entry_at(old_external_port).await {
         Ok(Some(entry)) => entry,
-        Ok(None) => return,
+        Ok(None) => return true,
         Err(error) => {
             tracing::debug!(target: "wan-mapping",
                 "could not read the entry at old port {old_external_port}: {error}"
             );
-            return;
+            return false;
         }
     };
     if !is_own_entry(&entry.internal_client, &entry.description, internal_addr) {
-        return;
+        return true;
     }
     if let Err(error) = router.remove_port(old_external_port).await {
         tracing::debug!(target: "wan-mapping",
             "could not delete our entry at old port {old_external_port}: {error}"
         );
+        return false;
     }
+    true
 }
 
 /// Delete our entries for `internal_addr` at any external port other than
@@ -1104,8 +1124,10 @@ impl std::fmt::Display for DiscoveryError {
     }
 }
 
+type NativeGateway = igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>;
+
 pub(crate) struct NativeIgdPortMapper {
-    gateway: Option<igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>>,
+    gateway: Option<Arc<NativeGateway>>,
     mapping_entries: Option<Vec<ListedTcpEntry>>,
 }
 
@@ -1117,27 +1139,33 @@ impl NativeIgdPortMapper {
         }
     }
 
-    fn gateway(&self) -> Result<&igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>, String> {
+    fn gateway(&self) -> Result<&NativeGateway, String> {
         self.gateway
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| "no discovered IGD gateway".to_string())
     }
 }
 
 #[async_trait]
 impl IgdPortMapper for NativeIgdPortMapper {
+    type Gateway = Arc<NativeGateway>;
+
     async fn discover(&mut self) -> Result<(), DiscoveryError> {
         let options = igd_next::SearchOptions {
             timeout: Some(IGD_DISCOVERY_TIMEOUT),
             single_search_timeout: Some(IGD_DISCOVERY_TIMEOUT),
             ..Default::default()
         };
-        self.gateway = Some(
+        self.gateway = Some(Arc::new(
             igd_next::aio::tokio::search_gateway(options)
                 .await
                 .map_err(DiscoveryError::from)?,
-        );
+        ));
         Ok(())
+    }
+
+    fn current_gateway(&self) -> Option<&Self::Gateway> {
+        self.gateway.as_ref()
     }
 
     async fn map_tcp(
@@ -1148,7 +1176,7 @@ impl IgdPortMapper for NativeIgdPortMapper {
     ) -> Result<u16, String> {
         map_tcp_keeping_port(
             self.gateway
-                .as_ref()
+                .as_deref()
                 .ok_or_else(|| "no discovered IGD gateway".to_string())?,
             requested_external_port,
             internal_addr,
@@ -1158,14 +1186,18 @@ impl IgdPortMapper for NativeIgdPortMapper {
         .await
     }
 
-    async fn release_own_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
-        if let Ok(gateway) = self.gateway() {
-            let _ = timeout(
-                SOAP_TIMEOUT,
-                release_own_entry(gateway, old_external_port, internal_addr),
-            )
-            .await;
-        }
+    async fn release_own_tcp(
+        &mut self,
+        gateway: &Self::Gateway,
+        old_external_port: u16,
+        internal_addr: SocketAddr,
+    ) -> bool {
+        timeout(
+            SOAP_TIMEOUT,
+            release_own_entry(gateway.as_ref(), old_external_port, internal_addr),
+        )
+        .await
+        .unwrap_or(false)
     }
 
     async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr) {
@@ -1203,7 +1235,7 @@ impl IgdPortMapper for NativeIgdPortMapper {
     }
 }
 
-pub(crate) struct PortMappingController<C, E, M> {
+pub(crate) struct PortMappingController<C: IgdPortMapper, E, M> {
     client: C,
     echo: E,
     memory: M,
@@ -1239,8 +1271,10 @@ pub(crate) struct PortMappingController<C, E, M> {
     /// before the request returns, so if the refresh budget cancels the
     /// request, [`Self::shutdown`] deletes the requested port when the router
     /// lists it as ours. A router-chosen fallback port is not known until the
-    /// request returns, so it is not covered and expires with its lease.
-    pending_mapping: Option<(u16, SocketAddr)>,
+    /// request returns, so only the requested port can be recorded up front.
+    pending_mapping: Option<MappingDelete<C::Gateway>>,
+    pending_deletes: Vec<MappingDelete<C::Gateway>>,
+    cleanup_cap_logged: bool,
     /// Reads the wall clock in Unix milliseconds. Compared with the monotonic
     /// clock to notice that the machine slept; replaceable in tests.
     wall_clock: WallClock,
@@ -1313,6 +1347,8 @@ where
             last_network_ips: Vec::new(),
             gateway_route_failing: false,
             pending_mapping: None,
+            pending_deletes: Vec::new(),
+            cleanup_cap_logged: false,
             wall_clock,
             wall_origin_ms,
             slept: Duration::ZERO,
@@ -1404,6 +1440,7 @@ where
         network_ips.dedup();
 
         if let Some(held) = self.held.clone() {
+            self.retry_deletes(false).await;
             let internal_ip = match self.gateway_lan_ip(lan_ips).await {
                 Ok(ip) => ip,
                 Err(error) => return self.drop_stale_mapping(now, &error).await,
@@ -1413,13 +1450,7 @@ where
                 // The old mapping targets an address this host no longer
                 // uses on the gateway's subnet; delete it only if the router
                 // still lists it as ours.
-                self.client
-                    .release_own_tcp(
-                        held.external_port,
-                        SocketAddr::new(held.internal_ip, self.listen_port),
-                    )
-                    .await;
-                self.held = None;
+                self.retire_held();
                 self.echoed_ip = None;
                 return self.acquire(now, true, network_ips).await;
             }
@@ -1428,6 +1459,13 @@ where
                     return self.refresh_echo(now).await;
                 }
                 return MappingUpdate::UNCHANGED;
+            }
+            // Renewal can allocate a different port. Reserve room to retain
+            // both mappings if the old one cannot be deleted right away.
+            if self.pending_deletes.len() + 1 >= MAX_PENDING_MAPPING_DELETES {
+                return self
+                    .drop_stale_mapping(now, "pending mapping deletes are full")
+                    .await;
             }
             let was_mapped = matches!(self.state, MappingState::Mapped { .. });
             let requested_port = held.external_port;
@@ -1439,16 +1477,17 @@ where
                 Ok(external_port) => {
                     let port_changed = external_port != requested_port;
                     if port_changed {
-                        self.client
-                            .release_own_tcp(requested_port, internal_addr)
-                            .await;
+                        self.retire_held();
                     }
-                    self.held = Some(HeldMapping {
+                    self.hold_mapping(HeldMapping {
                         internal_ip,
                         external_port,
                         renew_at: now + MAPPING_RENEW_AFTER,
                     });
                     self.ever_held = true;
+                    if port_changed {
+                        self.retry_deletes(false).await;
+                    }
                     if !port_changed && was_mapped && self.echo_throttled(now) {
                         // The same port was renewed and its address and
                         // reachability were verified less than a minute ago
@@ -1546,6 +1585,21 @@ where
         self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
         self.discovery_failing = false;
         self.failed_discovery_lan_ips = None;
+        self.retry_deletes(false).await;
+        if self.pending_deletes.len() >= MAX_PENDING_MAPPING_DELETES {
+            if !self.cleanup_cap_logged {
+                tracing::warn!(target: "wan-mapping", "too many unresolved router mapping deletes; waiting for a cleanup before mapping another port");
+                self.cleanup_cap_logged = true;
+            }
+            self.retry_at = now + ECHO_MIN_INTERVAL;
+            let mut gated = self.gate_echo(
+                now,
+                self.echoed_ip,
+                "pending mapping deletes are full".into(),
+            );
+            gated.withdraw_immediately |= replaced_mapping;
+            return gated;
+        }
         let internal_addr = match self.gateway_lan_ip(&network_ips).await {
             Ok(ip) => SocketAddr::new(ip, self.listen_port),
             Err(reason) => {
@@ -1598,7 +1652,7 @@ where
         } else {
             None
         };
-        self.pending_mapping = Some((self.listen_port, internal_addr));
+        self.pending_mapping = self.delete_record(self.listen_port, internal_addr);
         let mapped = self
             .client
             .map_tcp(self.listen_port, internal_addr, MAPPING_LEASE)
@@ -1606,7 +1660,7 @@ where
         self.pending_mapping = None;
         match mapped {
             Ok(external_port) => {
-                self.held = Some(HeldMapping {
+                self.hold_mapping(HeldMapping {
                     internal_ip: internal_addr.ip(),
                     external_port,
                     renew_at: now + MAPPING_RENEW_AFTER,
@@ -1942,17 +1996,8 @@ where
         cached_until: u64,
         freshly_probed: bool,
     ) -> MappingUpdate {
-        if let Some(held) = self.held.take() {
-            // The router may have lost and reassigned this port since it was
-            // mapped (after a reboot, say), or this computer may be on another
-            // network now: delete the entry only if the router still lists it
-            // as ours.
-            self.client
-                .release_own_tcp(
-                    held.external_port,
-                    SocketAddr::new(held.internal_ip, self.listen_port),
-                )
-                .await;
+        if self.retire_held() {
+            self.retry_deletes(false).await;
         }
         self.echoed_ip = None;
         self.last_verdict = Some(WanReachabilityReport {
@@ -1986,23 +2031,15 @@ where
     }
 
     async fn drop_stale_mapping(&mut self, now: Instant, reason: &str) -> MappingUpdate {
-        let Some(held) = self.held.take() else {
+        if !self.retire_held() {
             return MappingUpdate::UNCHANGED;
-        };
-        // The gateway that holds the mapping may no longer be on-link: the
-        // remembered gateway address can now belong to another network's
-        // router, so delete only an entry that router lists as ours.
-        self.client
-            .release_own_tcp(
-                held.external_port,
-                SocketAddr::new(held.internal_ip, self.listen_port),
-            )
-            .await;
+        }
+        self.retry_deletes(false).await;
         self.withdraw(now, reason.to_string())
     }
 
     fn withdraw(&mut self, now: Instant, reason: String) -> MappingUpdate {
-        self.held = None;
+        self.retire_held();
         self.echoed_ip = None;
         let retry_delay = self.lost_retry_delay;
         self.retry_at = now + retry_delay;
@@ -2019,28 +2056,99 @@ where
         }
     }
 
-    pub(crate) async fn shutdown(&mut self) {
-        let held = self.held.take();
-        let pending = self.pending_mapping.take();
-        let listen_port = self.listen_port;
-        let client = &mut self.client;
-        let release = async move {
-            if let Some(held) = held {
-                // As after a negative probe: the port may hold someone else's
-                // mapping by now, so delete only an entry listed as ours.
-                client
-                    .release_own_tcp(
-                        held.external_port,
-                        SocketAddr::new(held.internal_ip, listen_port),
-                    )
-                    .await;
-            } else if let Some((external_port, internal_addr)) = pending {
-                // The request was cut off before the router's answer was
-                // known; delete the entry only if the router lists it as ours.
-                client.release_own_tcp(external_port, internal_addr).await;
-            }
+    fn delete_record(
+        &self,
+        external_port: u16,
+        internal_addr: SocketAddr,
+    ) -> Option<MappingDelete<C::Gateway>> {
+        Some(MappingDelete {
+            gateway: self.client.current_gateway()?.clone(),
+            external_port,
+            internal_addr,
+        })
+    }
+
+    fn remember_delete(&mut self, record: MappingDelete<C::Gateway>) {
+        if !self.pending_deletes.contains(&record) {
+            debug_assert!(self.pending_deletes.len() < MAX_PENDING_MAPPING_DELETES);
+            self.pending_deletes.push(record);
+        }
+    }
+
+    fn retire_held(&mut self) -> bool {
+        let Some(held) = self.held.take() else {
+            return false;
         };
-        let _ = timeout(MAPPING_SHUTDOWN_TIMEOUT, release).await;
+        if let Some(record) = self.delete_record(
+            held.external_port,
+            SocketAddr::new(held.internal_ip, self.listen_port),
+        ) {
+            self.remember_delete(record);
+        }
+        true
+    }
+
+    fn hold_mapping(&mut self, held: HeldMapping) {
+        // A successful acquisition can reuse a port whose old delete failed.
+        // Its cleanup is owned by the live lease again; do not delete it from
+        // the retry queue while it is being advertised.
+        if let Some(record) = self.delete_record(
+            held.external_port,
+            SocketAddr::new(held.internal_ip, self.listen_port),
+        ) {
+            self.pending_deletes.retain(|pending| *pending != record);
+        }
+        self.held = Some(held);
+    }
+
+    async fn retry_deletes(&mut self, all_gateways: bool) {
+        let current = self.client.current_gateway().cloned();
+        let count = self
+            .pending_deletes
+            .iter()
+            .filter(|record| all_gateways || current.as_ref() == Some(&record.gateway))
+            .count();
+        if count == 0 {
+            return;
+        }
+        // A silent router must not take the entire budget before shutdown can
+        // try the other gateways. Records survive any timeout or cancellation.
+        let budget = MAPPING_SHUTDOWN_TIMEOUT / count as u32;
+        let mut index = 0;
+        while let Some(record) = self.pending_deletes.get(index) {
+            if (all_gateways || current.as_ref() == Some(&record.gateway))
+                && timeout(
+                    budget,
+                    self.client.release_own_tcp(
+                        &record.gateway,
+                        record.external_port,
+                        record.internal_addr,
+                    ),
+                )
+                .await
+                .unwrap_or(false)
+            {
+                self.pending_deletes.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        if self.pending_deletes.len() < MAX_PENDING_MAPPING_DELETES {
+            self.cleanup_cap_logged = false;
+        }
+    }
+
+    pub(crate) fn resume(&mut self, now: Instant) {
+        self.retry_at = now;
+        self.last_echo_at = None;
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        self.retire_held();
+        if let Some(pending) = self.pending_mapping.take() {
+            self.remember_delete(pending);
+        }
+        let _ = timeout(MAPPING_SHUTDOWN_TIMEOUT, self.retry_deletes(true)).await;
     }
 }
 #[cfg(test)]
@@ -2255,9 +2363,15 @@ mod tests {
 
     #[async_trait]
     impl IgdPortMapper for FakeIgd {
+        type Gateway = ();
+
         async fn discover(&mut self) -> Result<(), DiscoveryError> {
             self.discover_calls += 1;
             self.discoveries.pop_front().unwrap_or(Ok(()))
+        }
+
+        fn current_gateway(&self) -> Option<&Self::Gateway> {
+            Some(&())
         }
 
         async fn map_tcp(
@@ -2286,10 +2400,17 @@ mod tests {
                 .unwrap_or(Ok(requested_external_port))
         }
 
-        async fn release_own_tcp(&mut self, old_external_port: u16, internal_addr: SocketAddr) {
+        async fn release_own_tcp(
+            &mut self,
+            _gateway: &(),
+            old_external_port: u16,
+            internal_addr: SocketAddr,
+        ) -> bool {
             self.released.push((old_external_port, internal_addr));
             if let Some(router) = self.router.as_ref() {
-                release_own_entry(router, old_external_port, internal_addr).await;
+                release_own_entry(router, old_external_port, internal_addr).await
+            } else {
+                true
             }
         }
 
@@ -2657,7 +2778,7 @@ mod tests {
     async fn mute_router_does_not_block_refresh_or_shutdown() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut native = NativeIgdPortMapper {
-            gateway: Some(loopback_gateway(listener.local_addr().unwrap())),
+            gateway: Some(Arc::new(loopback_gateway(listener.local_addr().unwrap()))),
             mapping_entries: None,
         };
         let (seen, received) = tokio::sync::oneshot::channel();
@@ -2830,6 +2951,49 @@ mod tests {
         assert!(withdrawn.withdraw_immediately);
         assert_eq!(mapping.candidate(), None);
         assert!(matches!(mapping.state(), MappingState::Lost { .. }));
+    }
+
+    #[tokio::test]
+    async fn shutdown_deletes_permanent_entry_after_failed_renewal() {
+        let now = Instant::now();
+        let mut router = FakeRouter::listing([]);
+        *router.add_results.lock().unwrap() = VecDeque::from([
+            Err(PreferredPortRefusal::PermanentLeaseOnly(
+                "lease required".into(),
+            )),
+            Ok(()),
+            Err(PreferredPortRefusal::Other(
+                "renewal did not complete".into(),
+            )),
+        ]);
+        router.any_port_result = Err("router could not renew the mapping".into());
+        router.remove_result = Err("router did not acknowledge the delete".into());
+        router.entry_at.lock().unwrap().insert(7841, own_entry());
+        let fake = FakeIgd {
+            router: Some(router),
+            ..FakeIgd::default()
+        };
+        let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8]))], now);
+        let lan = [ip([192, 168, 3, 4])];
+        mapping.refresh(now, &lan).await;
+        assert!(mapping.candidate().is_some());
+        let update = mapping.refresh(now + MAPPING_RENEW_AFTER, &lan).await;
+        assert!(update.withdraw_immediately);
+        assert!(mapping.candidate().is_none());
+
+        mapping.shutdown().await;
+        assert!(scripted_router(&mapping)
+            .entry_at
+            .lock()
+            .unwrap()
+            .contains_key(&7841));
+        mapping.client.router.as_mut().unwrap().remove_result = Ok(());
+        mapping.shutdown().await;
+        let router = scripted_router(&mapping);
+        assert!(
+            !router.entry_at.lock().unwrap().contains_key(&7841),
+            "withdrawal lost the ownership-checked cleanup for a permanent mapping"
+        );
     }
 
     #[tokio::test]

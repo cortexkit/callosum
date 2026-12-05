@@ -425,8 +425,13 @@ struct SilentIgd;
 
 #[async_trait::async_trait]
 impl IgdPortMapper for SilentIgd {
+    type Gateway = ();
+
     async fn discover(&mut self) -> Result<(), crate::wan_mapping::DiscoveryError> {
         std::future::pending().await
+    }
+    fn current_gateway(&self) -> Option<&Self::Gateway> {
+        None
     }
     async fn map_tcp(
         &mut self,
@@ -436,7 +441,14 @@ impl IgdPortMapper for SilentIgd {
     ) -> Result<u16, String> {
         Err("no IGD".to_string())
     }
-    async fn release_own_tcp(&mut self, _external_port: u16, _internal_addr: SocketAddr) {}
+    async fn release_own_tcp(
+        &mut self,
+        _gateway: &(),
+        _external_port: u16,
+        _internal_addr: SocketAddr,
+    ) -> bool {
+        false
+    }
     async fn remove_stale_tcp(&mut self, _kept_external_port: u16, _internal_addr: SocketAddr) {}
     async fn external_ip(&mut self) -> Result<IpAddr, String> {
         Err("no IGD".to_string())

@@ -428,8 +428,12 @@ pub async fn spawn_local_candidate_advertiser(
                 }
                 mapping_enabled = enabled;
                 if enabled {
-                    mapping = mapping_controller(&shared);
-                } else if let Some(mut controller) = mapping.take() {
+                    if let Some(controller) = mapping.as_mut() {
+                        controller.resume(Instant::now());
+                    } else {
+                        mapping = mapping_controller(&shared);
+                    }
+                } else if let Some(controller) = mapping.as_mut() {
                     if let Some(candidate) = controller.candidate() {
                         if let Some(current) = &mut candidate_publication.last_published {
                             current
@@ -455,7 +459,7 @@ pub async fn spawn_local_candidate_advertiser(
                     &mut mdns,
                     &updates,
                     &mut consecutive_failures,
-                    mapping.as_mut(),
+                    mapping.as_mut().filter(|_| mapping_enabled),
                     listener_families,
                     None,
                 ),
