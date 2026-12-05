@@ -24,6 +24,67 @@ fn foreign_entry() -> ExistingTcpEntry {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn gateway_check_recovers_a_vanished_mapping_before_renewal() {
+    let now = Instant::now();
+    let mut mapping = controller(
+        FakeIgd {
+            router: Some(FakeRouter::listing([])),
+            ..FakeIgd::default()
+        },
+        [Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 8, 8]))],
+        now,
+    );
+    mapping.refresh(now, &lan()).await;
+    assert!(mapping.candidate().is_some());
+
+    // Nothing changes when the gateway still lists the owned entry.
+    mapping
+        .refresh(now + Duration::from_secs(5 * 60), &lan())
+        .await;
+    assert_eq!(mapping.client.requested.len(), 1);
+    assert_eq!(
+        mapping.echo.probes.lock().unwrap().len(),
+        1,
+        "an unchanged gateway must not trigger an outside probe"
+    );
+
+    // A restart lost the rule but not the local interface or gateway address.
+    scripted_router(&mapping).listed.lock().unwrap().clear();
+    mapping
+        .refresh(now + Duration::from_secs(10 * 60), &lan())
+        .await;
+    assert_eq!(
+        mapping.client.requested.len(),
+        2,
+        "lost port was not remapped at the gateway check"
+    );
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn gateway_check_reprobes_the_public_address_after_wan_change() {
+    let now = Instant::now();
+    let fake = FakeIgd {
+        external_ips: VecDeque::from([Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 4, 4]))]),
+        ..FakeIgd::default()
+    };
+    let mut mapping = controller(fake, [Ok(ip([8, 8, 8, 8])), Ok(ip([8, 8, 4, 4]))], now);
+    mapping.refresh(now, &lan()).await;
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    mapping
+        .refresh(now + Duration::from_secs(5 * 60), &lan())
+        .await;
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.4.4:7841");
+    assert_eq!(
+        mapping.client.requested.len(),
+        1,
+        "WAN address change need not replace a held port"
+    );
+    assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
+}
+
 // ---- the shared probe slot ----
 
 /// The refresh budget can cancel a refresh while its probe is in flight. The

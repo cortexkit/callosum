@@ -29,6 +29,7 @@ use crate::{
 
 pub(crate) const MAPPING_LEASE: Duration = Duration::from_secs(60 * 60);
 pub(crate) const MAPPING_RENEW_AFTER: Duration = Duration::from_secs(30 * 60);
+const MAPPING_CHECK_AFTER: Duration = Duration::from_secs(5 * 60);
 pub(crate) const MAPPING_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 const LOST_RETRY_INITIAL: Duration = Duration::from_secs(30);
 const SEND_REFUSED_RETRY_INITIAL: Duration = Duration::from_secs(30);
@@ -107,6 +108,8 @@ struct HeldMapping {
     internal_ip: IpAddr,
     external_port: u16,
     renew_at: Instant,
+    check_at: Instant,
+    gateway_wan_ip: Option<IpAddr>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -595,6 +598,11 @@ pub(crate) trait IgdPortMapper: Send {
     /// `kept_external_port`. Best effort: never fails.
     async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr);
     async fn external_ip(&mut self) -> Result<IpAddr, String>;
+    async fn owns_tcp(
+        &mut self,
+        external_port: u16,
+        internal_addr: SocketAddr,
+    ) -> Result<bool, String>;
     async fn bound_interface(&mut self) -> Result<BoundInterface, String>;
 }
 
@@ -751,7 +759,7 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
                         Ok(Ok(entry)) => entry,
                         Ok(Err(
                             igd_next::GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid,
-                        )) => break,
+                        )) => return Ok(entries),
                         Ok(Err(error)) => return Err(error.to_string()),
                         Err(_) => return Err("IGD SOAP listing timed out".into()),
                     };
@@ -764,7 +772,9 @@ impl IgdRouterOps for igd_next::aio::Gateway<igd_next::aio::tokio::Tokio> {
                     });
                 }
             }
-            Ok(entries)
+            // Without the end-of-list reply, a missing port could be beyond
+            // our bounded scan. It has not been confirmed absent.
+            Err("IGD SOAP listing exceeded its entry limit".to_string())
         };
         timeout(GENERIC_MAPPING_LIST_TIMEOUT, listing)
             .await
@@ -1226,6 +1236,19 @@ impl IgdPortMapper for NativeIgdPortMapper {
         .await
     }
 
+    async fn owns_tcp(
+        &mut self,
+        external_port: u16,
+        internal_addr: SocketAddr,
+    ) -> Result<bool, String> {
+        Ok(self
+            .gateway()?
+            .list_tcp_entries()
+            .await?
+            .iter()
+            .any(|entry| entry.external_port == external_port && maps_to_us(entry, internal_addr)))
+    }
+
     async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
         let gateway_ip = self.gateway()?.addr.ip();
         let IpAddr::V4(gateway_ip) = gateway_ip else {
@@ -1455,6 +1478,12 @@ where
                 return self.acquire(now, true, network_ips).await;
             }
             if now < held.renew_at {
+                if now >= held.check_at {
+                    let update = self.check_held_gateway(now, &held, network_ips).await;
+                    if update != MappingUpdate::UNCHANGED {
+                        return update;
+                    }
+                }
                 if matches!(self.state, MappingState::Gated { .. }) && now >= self.echo_retry_at {
                     return self.refresh_echo(now).await;
                 }
@@ -1483,11 +1512,14 @@ where
                         internal_ip,
                         external_port,
                         renew_at: now + MAPPING_RENEW_AFTER,
+                        check_at: now + MAPPING_CHECK_AFTER,
+                        gateway_wan_ip: held.gateway_wan_ip,
                     });
                     self.ever_held = true;
                     if port_changed {
                         self.retry_deletes(false).await;
                     }
+                    self.remember_gateway_wan_ip().await;
                     if !port_changed && was_mapped && self.echo_throttled(now) {
                         // The same port was renewed and its address and
                         // reachability were verified less than a minute ago
@@ -1525,6 +1557,66 @@ where
             .unwrap_or(0);
         lan_ips.iter().copied().find(|ip| matches!(ip, IpAddr::V4(ip) if u32::from(*ip) & mask == u32::from(interface.subnet) & mask))
             .ok_or_else(|| format!("no local IPv4 address on IGD gateway {} subnet", interface.gateway_ip))
+    }
+
+    async fn gateway_wan_ip(&mut self) -> Option<IpAddr> {
+        match self.client.external_ip().await {
+            Ok(ip) => Some(ip),
+            Err(error) => {
+                tracing::debug!(target: "wan-mapping", "could not read IGD external address: {error}");
+                None
+            }
+        }
+    }
+
+    async fn remember_gateway_wan_ip(&mut self) {
+        let ip = self.gateway_wan_ip().await;
+        if let (Some(ip), Some(held)) = (ip, self.held.as_mut()) {
+            held.gateway_wan_ip = Some(ip);
+        }
+    }
+
+    async fn check_held_gateway(
+        &mut self,
+        now: Instant,
+        held: &HeldMapping,
+        network_ips: Vec<IpAddr>,
+    ) -> MappingUpdate {
+        if let Some(current) = self.held.as_mut() {
+            current.check_at = now + MAPPING_CHECK_AFTER;
+        }
+        let owns = self
+            .client
+            .owns_tcp(
+                held.external_port,
+                SocketAddr::new(held.internal_ip, self.listen_port),
+            )
+            .await;
+        if matches!(owns, Ok(false)) {
+            // The gateway itself confirmed the rule was lost or reassigned.
+            // Rediscover and verify a new mapping rather than waiting for its lease clock.
+            self.held = None;
+            self.echoed_ip = None;
+            self.last_echo_at = None;
+            return self.acquire(now, true, network_ips).await;
+        }
+        if let Err(error) = owns {
+            tracing::debug!(target: "wan-mapping", "could not check IGD mapping: {error}");
+        }
+        self.remember_gateway_wan_ip().await;
+        if held.gateway_wan_ip.is_some()
+            && self
+                .held
+                .as_ref()
+                .and_then(|current| current.gateway_wan_ip)
+                != held.gateway_wan_ip
+        {
+            // The gateway's WAN address is a change signal, not the public dial
+            // address. Reverify with the interface-bound echo and outside probe.
+            self.last_echo_at = None;
+            return self.refresh_echo(now).await;
+        }
+        MappingUpdate::UNCHANGED
     }
 
     async fn acquire(
@@ -1664,6 +1756,8 @@ where
                     internal_ip: internal_addr.ip(),
                     external_port,
                     renew_at: now + MAPPING_RENEW_AFTER,
+                    check_at: now + MAPPING_CHECK_AFTER,
+                    gateway_wan_ip: None,
                 });
                 self.echoed_ip = None;
                 self.state = MappingState::Gated {
@@ -1672,13 +1766,7 @@ where
                 self.client
                     .remove_stale_tcp(external_port, internal_addr)
                     .await;
-                if tracing::enabled!(target: "wan-mapping", tracing::Level::DEBUG) {
-                    if let Ok(router_external_ip) = self.client.external_ip().await {
-                        tracing::debug!(target: "wan-mapping",
-                            "UPnP-IGD reports external address {router_external_ip}; using interface-bound echo for candidate composition"
-                        );
-                    }
-                }
+                self.remember_gateway_wan_ip().await;
                 self.retry_at = now;
                 self.ever_held = true;
                 // An address observed just before mapping is reused rather
@@ -2436,6 +2524,19 @@ mod tests {
                 .unwrap_or(Ok(ip([192, 168, 1, 1])))
         }
 
+        async fn owns_tcp(
+            &mut self,
+            external_port: u16,
+            internal_addr: SocketAddr,
+        ) -> Result<bool, String> {
+            let Some(router) = self.router.as_ref() else {
+                return Ok(true);
+            };
+            Ok(router.list_tcp_entries().await?.iter().any(|entry| {
+                entry.external_port == external_port && maps_to_us(entry, internal_addr)
+            }))
+        }
+
         async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
             self.bound_interface.clone()
         }
@@ -3047,13 +3148,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mapping_without_debug_does_not_request_external_ip_or_repeat_same_list() {
+    async fn acquisition_and_renewal_record_gateway_wan_ip_without_repeating_the_mapping_list() {
         let (mapping, _) = renew_against(FakeRouter::listing([]))
             .with_subscriber(tracing::subscriber::NoSubscriber::default())
             .await;
         assert_eq!(
-            mapping.client.external_ip_calls, 0,
-            "mapping must not request external IP just for diagnostics"
+            mapping.client.external_ip_calls, 2,
+            "both acquisition and renewal establish a baseline for WAN address change detection"
         );
         assert_eq!(
             *scripted_router(&mapping).list_calls.lock().unwrap(),

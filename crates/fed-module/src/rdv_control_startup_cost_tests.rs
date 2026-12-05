@@ -453,6 +453,13 @@ impl IgdPortMapper for SilentIgd {
     async fn external_ip(&mut self) -> Result<IpAddr, String> {
         Err("no IGD".to_string())
     }
+    async fn owns_tcp(
+        &mut self,
+        _external_port: u16,
+        _internal_addr: SocketAddr,
+    ) -> Result<bool, String> {
+        Err("no IGD".to_string())
+    }
     async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
         Err("no IGD".to_string())
     }
