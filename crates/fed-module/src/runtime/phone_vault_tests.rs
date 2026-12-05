@@ -62,8 +62,9 @@ impl VaultPeer {
         use crate::subc::{
             ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
         };
-        // A live declaration from the consumed service is not the source of
-        // either the built-in grant or any extra vault operation.
+        // The vault's own live declaration grants nothing: Connected Devices
+        // uses the vault itself, so it never offers operations the vault
+        // declares. The built-in vault list below is the only source.
         local.phone_declarations = Arc::new(BTreeMap::from([(
             "claustrum".into(),
             ModulePhoneDeclaration {
