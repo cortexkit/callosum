@@ -1985,6 +1985,8 @@ pub struct FrameAssembler {
     state: AssemblerState,
     length_buf: [u8; 4],
     length_filled: usize,
+    /// The header length declared by the frame being assembled.
+    header_len: usize,
     header_buf: Vec<u8>,
     body_buf: Vec<u8>,
 }
@@ -2014,6 +2016,7 @@ impl FrameAssembler {
             state: AssemblerState::HeaderLen,
             length_buf: [0; 4],
             length_filled: 0,
+            header_len: 0,
             header_buf: Vec::new(),
             body_buf: Vec::new(),
         }
@@ -2088,6 +2091,20 @@ impl FrameAssembler {
             AssemblerState::Header { .. } => self.header_buf.len(),
             AssemblerState::BodyPending { .. } => 0,
             AssemblerState::Body { .. } => self.body_buf.len(),
+        }
+    }
+
+    /// The wire length of the frame being assembled, as far as its length
+    /// fields have arrived: both length fields and the header once the
+    /// header length is known, plus the body once the body length is known.
+    /// Zero before a header length is complete. Drives the §9 assembly budget,
+    /// which grows with a frame's declared size.
+    pub fn declared_frame_len(&self) -> usize {
+        match &self.state {
+            AssemblerState::HeaderLen => 0,
+            AssemblerState::Header { .. } | AssemblerState::BodyLen { .. } => 8 + self.header_len,
+            AssemblerState::BodyPending { body_len, .. }
+            | AssemblerState::Body { body_len, .. } => 8 + self.header_len + body_len,
         }
     }
 
@@ -2211,6 +2228,7 @@ impl FrameAssembler {
                     if header_len == 0 {
                         return Err(FrameError::EmptyHeader);
                     }
+                    self.header_len = header_len;
                     self.state = AssemblerState::Header { header_len };
                 }
                 AssemblerState::Header { .. } => {
@@ -3294,6 +3312,27 @@ mod tests {
         let frames = feed_all(&mut assembler, &wire[wire.len() - 1..]);
         assert_eq!(frames.len(), 1);
         assert!(!assembler.in_progress());
+    }
+
+    /// The declared length grows as each length field arrives, and starts
+    /// again at zero for the next frame.
+    #[test]
+    fn declared_frame_len_follows_the_length_fields() {
+        let mut assembler = FrameAssembler::new(1024);
+        let header = br#"{"type":"catalog","generation":1}"#;
+        let wire = encode_frame(header, b"body").unwrap();
+        assert_eq!(assembler.declared_frame_len(), 0);
+        feed_all(&mut assembler, &wire[..2]);
+        assert_eq!(assembler.declared_frame_len(), 0);
+        feed_all(&mut assembler, &wire[2..6]);
+        assert_eq!(assembler.declared_frame_len(), 8 + header.len());
+        feed_all(&mut assembler, &wire[6..4 + header.len() + 4 + 1]);
+        assert_eq!(assembler.declared_frame_len(), wire.len());
+        assert_eq!(
+            feed_all(&mut assembler, &wire[4 + header.len() + 4 + 1..]).len(),
+            1
+        );
+        assert_eq!(assembler.declared_frame_len(), 0);
     }
 
     const TEST_INCARNATION: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";

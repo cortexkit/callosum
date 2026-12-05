@@ -128,8 +128,24 @@ pub const RECIPIENT_TOMBSTONED_BYE: &str = "fed_tombstoned";
 /// The sender's own organization membership was hard-fenced; the recipient remains healthy.
 pub const SENDER_MEMBERSHIP_FENCED_BYE: &str = "fed_local_membership_fenced";
 
-/// Frame-assembly wall-clock budget (fed-wire §9).
+/// The least wall-clock time a fed-frame gets to finish assembling once its
+/// first bytes arrive (fed-wire §9). A large frame gets more; see
+/// [`assembly_budget`].
 pub const ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The sustained rate, in bytes per second, a frame larger than the floor
+/// allows must keep arriving at (fed-wire §9).
+const ASSEMBLY_MIN_BYTES_PER_SECOND: u64 = 32 * 1024;
+
+/// A frame's assembly budget: `max(60 s, declared_frame_length / 32 KiB/s)`.
+/// A fixed 60 s ended a 16 MiB frame on any link slower than about
+/// 2.2 Mbit/s as a protocol violation even while it kept arriving. Partial
+/// progress already renews the staleness clock, and our body cap bounds the
+/// buffer a frame can make us hold.
+fn assembly_budget(declared_frame_len: usize) -> Duration {
+    let millis = (declared_frame_len as u64).saturating_mul(1000) / ASSEMBLY_MIN_BYTES_PER_SECOND;
+    ASSEMBLY_TIMEOUT.max(Duration::from_millis(millis))
+}
 
 /// What we advertise and what we accepted from the peer, post-negotiation.
 #[derive(Debug, Clone)]
@@ -1652,6 +1668,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         };
         let mut rekey_notified = false;
         let mut assembly_at: Option<Instant> = None;
+        // The budget `assembly_at` was set for, which grows as the frame's
+        // length fields arrive.
+        let mut assembly_budget_applied = ASSEMBLY_TIMEOUT;
         let mut episode: Option<Adjudication> = None;
         let mut pending_event = None;
         let mut staged_events = VecDeque::new();
@@ -1786,7 +1805,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         };
                     }
                     close!(CloseReason::Violation {
-                        what: "frame assembly exceeded 60s budget".into()
+                        what: "frame assembly exceeded its time budget".into()
                     });
                 }
             }
@@ -1860,10 +1879,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                     input_offset = None;
                                 }
                                 assembly_at = if assembler.in_progress() {
-                                    Some(
-                                        assembly_at
-                                            .unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT),
-                                    )
+                                    // A length field that arrived since the frame
+                                    // began can only grow its budget; the time
+                                    // already spent on the frame still counts.
+                                    let budget = assembly_budget(assembler.declared_frame_len());
+                                    let deadline = match assembly_at {
+                                        Some(at) => {
+                                            let grown =
+                                                budget.saturating_sub(assembly_budget_applied);
+                                            assembly_budget_applied =
+                                                assembly_budget_applied.max(budget);
+                                            at + grown
+                                        }
+                                        None => {
+                                            assembly_budget_applied = budget;
+                                            Instant::now() + budget
+                                        }
+                                    };
+                                    Some(deadline)
                                 } else {
                                     None
                                 };
@@ -1895,7 +1928,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                     if assembly_at.is_some_and(|deadline| now >= deadline) {
                         close!(CloseReason::Violation {
-                            what: "frame assembly exceeded 60s budget".into()
+                            what: "frame assembly exceeded its time budget".into()
                         });
                     } else {
                         acquisition = Some(if assembler.pending_share_is_framed() {
@@ -4202,7 +4235,7 @@ mod tests {
         assert!(matches!(
             events.try_recv(),
             Ok(SessionEvent::Closed(CloseReason::Violation { what }))
-                if what == "frame assembly exceeded 60s budget"
+                if what == "frame assembly exceeded its time budget"
         ));
         let frames = frames_written_to(&mut peer, &mut noise).await;
         assert!(matches!(&frames[..], [frame, bye]
@@ -6749,7 +6782,7 @@ mod tests {
         // `Closed` follows the driver's bounded linger after its bye.
         match tokio::time::timeout(Duration::from_secs(30), events.recv()).await {
             Ok(Some(SessionEvent::Closed(CloseReason::Violation { what }))) => assert_eq!(
-                what, "frame assembly exceeded 60s budget",
+                what, "frame assembly exceeded its time budget",
                 "unexpected violation label"
             ),
             other => panic!("expected assembly-timeout violation, got {other:?}"),
@@ -8562,6 +8595,121 @@ mod tests {
         .await
         .expect("the driver did not resume once the consumer took a frame");
         writer.abort();
+        task.abort();
+    }
+
+    /// A summary of an event that does not print a large body.
+    fn event_summary(event: &Option<SessionEvent>) -> String {
+        match event {
+            Some(SessionEvent::Frame(frame)) => {
+                format!("frame with a {}-byte body", frame.body.len())
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// A large frame that keeps arriving at 256 KiB/s gets a budget that
+    /// grows with its declared length: a 16 MiB frame that needs 64 s
+    /// completes instead of being closed at 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_frame_progressing_at_256_kib_per_second_completes() {
+        let mut ours = params("bob", INC_B);
+        ours.keepalive_interval_ms = 60_000;
+        let mut theirs = params("alice", INC_A);
+        theirs.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_params(CarrierKind::Tcp, theirs, ours.clone()).await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let body = vec![b'z'; 16 * 1024 * 1024];
+        let header = call_frame_header(
+            INC_A,
+            1,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        let frame = encode_frame(&header, &body).unwrap();
+        for chunk in frame.chunks(MAX_PLAINTEXT) {
+            if noise.send_all(&mut wire, chunk).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(
+                chunk.len() as u64 * 1000 / (256 * 1024),
+            ))
+            .await;
+        }
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&event, Some(SessionEvent::Frame(frame)) if frame.body.len() == body.len()),
+            "expected the whole frame, got {}",
+            event_summary(&event)
+        );
+        drop(wire);
+        task.abort();
+    }
+
+    /// The grown budget is still finite: a 4 MiB frame gets
+    /// `4 MiB / 32 KiB/s = 128 s`, so one dripped at 16 KiB/s is closed as a
+    /// violation near 128 s, not at 60 s and not when it would complete.
+    #[tokio::test(start_paused = true)]
+    async fn the_assembly_budget_still_ends_a_frame_slower_than_32_kib_per_second() {
+        let mut ours = params("bob", INC_B);
+        ours.keepalive_interval_ms = 60_000;
+        let mut theirs = params("alice", INC_A);
+        theirs.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_params(CarrierKind::Tcp, theirs, ours.clone()).await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let header = call_frame_header(
+            INC_A,
+            1,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        let frame = encode_frame(&header, &vec![b'z'; 4 * 1024 * 1024]).unwrap();
+        let started = Instant::now();
+        let mut closed = None;
+        for chunk in frame.chunks(MAX_PLAINTEXT) {
+            if noise.send_all(&mut wire, chunk).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(
+                chunk.len() as u64 * 1000 / (16 * 1024),
+            ))
+            .await;
+            if let Ok(event) = events.try_recv() {
+                closed = Some((Some(event), started.elapsed()));
+                break;
+            }
+        }
+        let (event, elapsed) = match closed {
+            Some(seen) => seen,
+            None => {
+                let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                    .await
+                    .unwrap();
+                (event, started.elapsed())
+            }
+        };
+        assert!(
+            matches!(&event, Some(SessionEvent::Closed(CloseReason::Violation { what })) if what.contains("assembly")),
+            "expected an assembly-budget violation, got {}",
+            event_summary(&event)
+        );
+        assert!(
+            elapsed >= Duration::from_secs(120) && elapsed <= Duration::from_secs(140),
+            "the 4 MiB frame was closed after {elapsed:?}, not near its 128 s budget"
+        );
+        drop(wire);
         task.abort();
     }
 }
