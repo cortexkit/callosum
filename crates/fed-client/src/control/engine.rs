@@ -1,4 +1,5 @@
 use super::*;
+use crate::work::Work;
 use fed_core::rdv::lower_pubkey_initiates;
 use fed_core::rdv::message::CandidateKind;
 use fed_core::time::now_ms as unix_now_ms;
@@ -198,7 +199,8 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
     /// send candidate exchange requests. Cancel and await this future to let
     /// in-progress registry commits finish before reopening the store. Dropping
     /// it stops the socket but does not wait for a running store operation.
-    /// On normal exit, started blocking work from scheduled renewal is drained.
+    /// On normal exit, this waits for blocking credential work started by its
+    /// timer or its expired-token recovery. Other renewal callers are unaffected.
     pub async fn run(
         &self,
         renewal: &Renewal,
@@ -212,7 +214,14 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             ..*self
         };
         let (renewal_enabled, enabled) = watch::channel(false);
-        let control = client.reconnect(renewal, relay_requests, candidates, &renewal_enabled);
+        let reactive_work = Arc::new(Work::default());
+        let control = client.reconnect(
+            renewal,
+            relay_requests,
+            candidates,
+            &renewal_enabled,
+            &reactive_work,
+        );
         let scheduled = renewal.run_scheduled(&stop, Some(enabled));
         tokio::pin!(control);
         tokio::pin!(scheduled);
@@ -226,6 +235,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                 control.await;
             }
         }
+        reactive_work.drain().await;
     }
 
     async fn reconnect(
@@ -234,6 +244,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         relay_requests: &mut RelayControlReceiver,
         mut candidates: Option<&mut watch::Receiver<H::Candidates>>,
         renewal_enabled: &watch::Sender<bool>,
+        reactive_work: &Arc<Work>,
     ) {
         {
             let mut backoff = CONTROL_BACKOFF_INITIAL;
@@ -330,6 +341,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                             &self.credentials,
                             self.shutdown,
                             rejected_bearer.as_deref(),
+                            reactive_work,
                         )
                         .await
                         {
@@ -509,8 +521,12 @@ pub async fn resume_after_credential_expired(
     credentials: &Arc<dyn ControlCredentials>,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
-    let rejected = current_token(credentials, shutdown).await;
-    resume_after_rejection(renewal, credentials, shutdown, rejected.as_deref()).await
+    let work = Arc::new(Work::default());
+    let rejected = current_token(credentials, shutdown, &work).await;
+    let resume =
+        resume_after_rejection(renewal, credentials, shutdown, rejected.as_deref(), &work).await;
+    work.drain().await;
+    resume
 }
 
 async fn resume_after_rejection(
@@ -518,12 +534,13 @@ async fn resume_after_rejection(
     credentials: &Arc<dyn ControlCredentials>,
     shutdown: &tokio_util::sync::CancellationToken,
     rejected: Option<&str>,
+    work: &Arc<Work>,
 ) -> bool {
     if shutdown.is_cancelled() {
         return false;
     }
     loop {
-        if current_token(credentials, shutdown)
+        if current_token(credentials, shutdown, work)
             .await
             .is_some_and(|token| {
                 Some(token.as_str()) != rejected && decode_device_token_claims(&token).is_ok()
@@ -532,8 +549,9 @@ async fn resume_after_rejection(
             return true;
         }
         let outcome = tokio::select! {
+            biased;
             () = shutdown.cancelled() => return false,
-            outcome = renewal.check_after_rejection(rejected) => outcome,
+            outcome = renewal.check_after_rejection(rejected, work) => outcome,
         };
         let deadline = match outcome {
             CheckOutcome::Usable => return true,
@@ -556,11 +574,13 @@ async fn resume_after_rejection(
 async fn current_token(
     credentials: &Arc<dyn ControlCredentials>,
     shutdown: &CancellationToken,
+    work: &Arc<Work>,
 ) -> Option<String> {
     let credentials = Arc::clone(credentials);
     tokio::select! {
+        biased;
         () = shutdown.cancelled() => None,
-        result = blocking_control_unit(move || credentials.current_token()) => result.ok()?.ok(),
+        result = work.blocking(move || credentials.current_token()) => result.ok()?.ok(),
     }
 }
 

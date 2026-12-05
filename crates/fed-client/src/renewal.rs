@@ -771,9 +771,14 @@ impl Renewal {
         self.check_locked(force, None, &mut state, None).await
     }
 
-    pub(crate) async fn check_after_rejection(&self, rejected: Option<&str>) -> CheckOutcome {
+    pub(crate) async fn check_after_rejection(
+        &self,
+        rejected: Option<&str>,
+        control_work: &Arc<Work>,
+    ) -> CheckOutcome {
         let mut state = self.state.lock().await;
-        self.check_locked(true, rejected, &mut state, None).await
+        self.check_locked(true, rejected, &mut state, Some(control_work))
+            .await
     }
 
     /// Force a check and translate a failure into a service-facing refusal.
@@ -823,12 +828,12 @@ impl Renewal {
         force: bool,
         rejected: Option<&str>,
         state: &mut State,
-        scheduled_work: Option<&Arc<Work>>,
+        runner_work: Option<&Arc<Work>>,
     ) -> CheckOutcome {
         let store = Arc::clone(&self.store);
         let credential = self
             .work
-            .blocking_tracked_by(scheduled_work, move || {
+            .blocking_tracked_by(runner_work, move || {
                 if store.renewal_blocked()? {
                     return Ok(None);
                 }
@@ -899,7 +904,7 @@ impl Renewal {
                 state.pending_replacement = Some(new_token.clone());
                 let write = self
                     .work
-                    .blocking_tracked_by(scheduled_work, move || store.renew(&token, replacement))
+                    .blocking_tracked_by(runner_work, move || store.renew(&token, replacement))
                     .await;
                 match write {
                     Ok(Ok(true)) => self.record_success(state, new_token, Some(expiry)),
