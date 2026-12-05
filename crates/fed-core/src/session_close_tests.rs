@@ -797,3 +797,86 @@ async fn fence_ends_a_lingering_close() {
     handle.fence();
     assert!(futures_util::poll!(run.as_mut()).is_ready());
 }
+/// A driver over the duplex pair's second end, with the first end left to
+/// the test as the peer's wire.
+async fn driver_behind_wire() -> (
+    TestStream,
+    NoiseSession,
+    SessionHandle,
+    mpsc::Receiver<SessionEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    let ((wire, noise, _), (stream, driver_noise, negotiated)) =
+        establish_pair(CarrierKind::Tcp).await;
+    let (driver, handle, events) =
+        SessionDriver::new(stream, driver_noise, negotiated, params("bob", INC_B));
+    (wire, noise, handle, events, tokio::spawn(driver.run()))
+}
+
+/// Noise message boundaries carry no meaning (fed-wire §5): a reply is
+/// delivered before the malformed frame behind it closes the session,
+/// whether or not the two share a record.
+#[tokio::test]
+async fn frames_before_a_malformed_frame_arrive_whatever_the_record_boundaries() {
+    for coalesced in [false, true] {
+        let (mut wire, mut noise, _handle, mut events, task) = driver_behind_wire().await;
+        let header = call_frame_header(
+            INC_A,
+            1,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        let mut reply = encode_frame(&header, b"result").unwrap();
+        // A zero header length is a malformed frame.
+        if coalesced {
+            reply.extend_from_slice(&0u32.to_le_bytes());
+            noise.send_all(&mut wire, &reply).await.unwrap();
+        } else {
+            noise.send_all(&mut wire, &reply).await.unwrap();
+            noise
+                .send_all(&mut wire, &0u32.to_le_bytes())
+                .await
+                .unwrap();
+        }
+        let first = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&first, Some(SessionEvent::Frame(frame)) if frame.body == b"result"),
+            "coalesced={coalesced}: first event was {first:?}"
+        );
+        let second = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                second,
+                Some(SessionEvent::Closed(CloseReason::Violation { .. }))
+            ),
+            "coalesced={coalesced}: second event was {second:?}"
+        );
+        drop(wire);
+        let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+    }
+}
+
+/// Bytes after a peer's `bye` in the same record are ignored: the session
+/// ends with the peer's bye, not with a violation of our own.
+#[tokio::test]
+async fn bytes_after_a_peer_bye_in_its_record_are_ignored() {
+    let (mut wire, mut noise, _handle, mut events, task) = driver_behind_wire().await;
+    let mut record = encode_frame(&bye_header("fed_rekey", ""), &[]).unwrap();
+    record.extend_from_slice(&0u32.to_le_bytes());
+    record.extend_from_slice(b"trailing garbage");
+    noise.send_all(&mut wire, &record).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(30), events.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&first, Some(SessionEvent::Closed(CloseReason::PeerBye { code })) if code == "fed_rekey"),
+        "first event was {first:?}"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+}

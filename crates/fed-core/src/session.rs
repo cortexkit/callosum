@@ -1823,85 +1823,86 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             // credit: those events may hold the semaphore permits we need.
             if let Some(offset) = input_offset {
                 if credit_needed.is_none() && acquisition.is_none() && pending_event.is_none() {
-                    match assembler.feed_until_catalog_body(&self.plaintext_scratch[offset..]) {
-                        Err(error) => close!(CloseReason::Violation {
-                            what: frame_error_label(&error).into()
-                        }),
-                        Ok((consumed, frames)) => {
-                            input_offset = Some(offset + consumed);
-                            // Completed frames end their own assembly budget. Any
-                            // following partial frame starts a fresh independent one.
-                            if !frames.is_empty() {
-                                assembly_at = None;
-                            }
-                            for frame in frames {
-                                let held = if matches!(
-                                    frame.header,
-                                    FedHeader::Catalog { .. } | FedHeader::ShareCall { .. }
-                                ) {
-                                    credit.take()
-                                } else {
-                                    None
-                                };
-                                match self.dispatch(frame, held) {
-                                    Dispatch::Continue => {}
-                                    Dispatch::Event(event) => staged_events.push_back(*event),
-                                    Dispatch::Close(reason) => {
-                                        close!(reason);
-                                        break;
-                                    }
-                                }
-                            }
-                            if closing.is_none() {
-                                credit_needed = assembler.pending_catalog_body_len();
-                                if let Some(len) = assembler.pending_share_body_len() {
-                                    if !self.admit_share_body(len, share_v2) {
-                                        close!(CloseReason::Violation { what: "share declaration exceeds session budget or overlaps a call".into() });
-                                    } else if assembler.pending_share_is_framed() {
-                                        credit_needed = Some(len);
-                                    } else {
-                                        credit =
-                                            Some(BodyCredit::Share(ShareBodyOwnership::Unframed));
-                                        if let Some(frame) = assembler.resume_catalog_body() {
-                                            match self.dispatch(frame, credit.take()) {
-                                                Dispatch::Continue => {}
-                                                Dispatch::Event(event) => {
-                                                    staged_events.push_back(*event)
-                                                }
-                                                Dispatch::Close(reason) => close!(reason),
-                                            }
-                                        }
-                                    }
-                                }
-                                if credit_needed.is_none()
-                                    && offset + consumed == self.plaintext_scratch.len()
-                                {
-                                    input_offset = None;
-                                }
-                                assembly_at = if assembler.in_progress() {
-                                    // A length field that arrived since the frame
-                                    // began can only grow its budget; the time
-                                    // already spent on the frame still counts.
-                                    let budget = assembly_budget(assembler.declared_frame_len());
-                                    let deadline = match assembly_at {
-                                        Some(at) => {
-                                            let grown =
-                                                budget.saturating_sub(assembly_budget_applied);
-                                            assembly_budget_applied =
-                                                assembly_budget_applied.max(budget);
-                                            at + grown
-                                        }
-                                        None => {
-                                            assembly_budget_applied = budget;
-                                            Instant::now() + budget
-                                        }
-                                    };
-                                    Some(deadline)
-                                } else {
-                                    None
-                                };
+                    let (consumed, frames, malformed) = assembler
+                        .feed_until_catalog_body_keeping_completed(
+                            &self.plaintext_scratch[offset..],
+                        );
+                    input_offset = Some(offset + consumed);
+                    // Completed frames end their own assembly budget. Any
+                    // following partial frame starts a fresh independent one.
+                    if !frames.is_empty() {
+                        assembly_at = None;
+                    }
+                    for frame in frames {
+                        let held = if matches!(
+                            frame.header,
+                            FedHeader::Catalog { .. } | FedHeader::ShareCall { .. }
+                        ) {
+                            credit.take()
+                        } else {
+                            None
+                        };
+                        match self.dispatch(frame, held) {
+                            Dispatch::Continue => {}
+                            Dispatch::Event(event) => staged_events.push_back(*event),
+                            Dispatch::Close(reason) => {
+                                close!(reason);
+                                break;
                             }
                         }
+                    }
+                    if let Some(error) = malformed {
+                        // The frames completed before the malformed one went
+                        // out above, as they would have had the malformed bytes
+                        // arrived in a later record; a peer bye among them has
+                        // already ended the session, and what follows a bye is
+                        // never looked at.
+                        close!(CloseReason::Violation {
+                            what: frame_error_label(&error).into()
+                        });
+                    } else if closing.is_none() {
+                        credit_needed = assembler.pending_catalog_body_len();
+                        if let Some(len) = assembler.pending_share_body_len() {
+                            if !self.admit_share_body(len, share_v2) {
+                                close!(CloseReason::Violation { what: "share declaration exceeds session budget or overlaps a call".into() });
+                            } else if assembler.pending_share_is_framed() {
+                                credit_needed = Some(len);
+                            } else {
+                                credit = Some(BodyCredit::Share(ShareBodyOwnership::Unframed));
+                                if let Some(frame) = assembler.resume_catalog_body() {
+                                    match self.dispatch(frame, credit.take()) {
+                                        Dispatch::Continue => {}
+                                        Dispatch::Event(event) => staged_events.push_back(*event),
+                                        Dispatch::Close(reason) => close!(reason),
+                                    }
+                                }
+                            }
+                        }
+                        if credit_needed.is_none()
+                            && offset + consumed == self.plaintext_scratch.len()
+                        {
+                            input_offset = None;
+                        }
+                        assembly_at = if assembler.in_progress() {
+                            // A length field that arrived since the frame
+                            // began can only grow its budget; the time
+                            // already spent on the frame still counts.
+                            let budget = assembly_budget(assembler.declared_frame_len());
+                            let deadline = match assembly_at {
+                                Some(at) => {
+                                    let grown = budget.saturating_sub(assembly_budget_applied);
+                                    assembly_budget_applied = assembly_budget_applied.max(budget);
+                                    at + grown
+                                }
+                                None => {
+                                    assembly_budget_applied = budget;
+                                    Instant::now() + budget
+                                }
+                            };
+                            Some(deadline)
+                        } else {
+                            None
+                        };
                     }
                 }
             }

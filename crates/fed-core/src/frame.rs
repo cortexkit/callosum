@@ -2073,7 +2073,8 @@ impl FrameAssembler {
         bytes: &[u8],
     ) -> Result<(usize, Option<FedFrame>), FrameError> {
         debug_assert!(self.hello_only);
-        let (consumed, mut frames) = self.feed_inner(bytes, false)?;
+        let mut frames = Vec::new();
+        let consumed = self.feed_inner(bytes, false, &mut frames)?;
         debug_assert!(frames.len() <= 1);
         Ok((consumed, frames.pop()))
     }
@@ -2110,7 +2111,8 @@ impl FrameAssembler {
 
     /// Consume decrypted stream bytes, returning completed frames in order.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<FedFrame>, FrameError> {
-        let (consumed, frames) = self.feed_inner(bytes, false)?;
+        let mut frames = Vec::new();
+        let consumed = self.feed_inner(bytes, false, &mut frames)?;
         debug_assert_eq!(consumed, bytes.len());
         Ok(frames)
     }
@@ -2125,7 +2127,26 @@ impl FrameAssembler {
         &mut self,
         bytes: &[u8],
     ) -> Result<(usize, Vec<FedFrame>), FrameError> {
-        self.feed_inner(bytes, true)
+        let mut frames = Vec::new();
+        let consumed = self.feed_inner(bytes, true, &mut frames)?;
+        Ok((consumed, frames))
+    }
+
+    /// [`feed_until_catalog_body`](Self::feed_until_catalog_body) that keeps
+    /// the frames completed before a malformed one. On an error it returns
+    /// them with the error, and the consumed count is meaningless because the
+    /// stream is unusable. Noise record boundaries carry no meaning (fed-wire
+    /// §5), so a frame must still be delivered when garbage follows it in the
+    /// same record, exactly as when the garbage arrives in a later one.
+    pub(crate) fn feed_until_catalog_body_keeping_completed(
+        &mut self,
+        bytes: &[u8],
+    ) -> (usize, Vec<FedFrame>, Option<FrameError>) {
+        let mut frames = Vec::new();
+        match self.feed_inner(bytes, true, &mut frames) {
+            Ok(consumed) => (consumed, frames, None),
+            Err(error) => (0, frames, Some(error)),
+        }
     }
 
     /// The validated catalog body length currently waiting for session credit.
@@ -2154,12 +2175,15 @@ impl FrameAssembler {
         self.start_body(header, body_len)
     }
 
+    /// Feed `bytes`, appending each frame they complete to `frames`, and
+    /// return how many bytes were consumed. On an error `frames` keeps the
+    /// frames completed before it.
     fn feed_inner(
         &mut self,
         bytes: &[u8],
         pause_before_catalog_body: bool,
-    ) -> Result<(usize, Vec<FedFrame>), FrameError> {
-        let mut frames = Vec::new();
+        frames: &mut Vec<FedFrame>,
+    ) -> Result<usize, FrameError> {
         let mut consumed = 0;
 
         loop {
@@ -2290,7 +2314,7 @@ impl FrameAssembler {
                 AssemblerState::BodyPending { .. } => unreachable!(),
             }
         }
-        Ok((consumed, frames))
+        Ok(consumed)
     }
 
     fn start_body(&mut self, header: FedHeader, body_len: usize) -> Option<FedFrame> {
