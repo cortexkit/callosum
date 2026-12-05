@@ -1,0 +1,162 @@
+//! `ck callosum join material|proofs|adopt|status`: the joining computer's half when `ck
+//! account` adds it to an account in one step (`crate::pair_join` holds the operations).
+//!
+//! `ck account` runs these as subprocesses, so the contract is the process interface: JSON
+//! in on stdin (`proofs`, `adopt`) and one JSON object out on stdout. Exit 0 is success;
+//! [`EXIT_REFUSED`] means nothing was saved and the same input would be refused again;
+//! [`EXIT_UNAVAILABLE`] means the daemon, the vault or the cloud did not answer, so a retry
+//! may succeed. On both, stdout carries `{"error": {"code", "message", "detail"?}}`.
+
+use std::io::Read;
+
+use serde_json::json;
+
+use super::*;
+use crate::pair_join::{ADOPT, MATERIAL, PROOFS, REFUSED, STATUS};
+
+pub(super) const EXIT_REFUSED: u8 = 3;
+pub(super) const EXIT_UNAVAILABLE: u8 = 4;
+
+/// The largest request accepted on stdin; a join view is a few kilobytes.
+const MAX_INPUT_BYTES: u64 = 64 * 1024;
+
+pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+    let (verb, rest) = args
+        .split_first()
+        .ok_or_else(|| missing_argument("join step"))?;
+    let (method, reads_input) = match string_arg(verb, "join step")?.as_str() {
+        "material" => (MATERIAL, false),
+        "proofs" => (PROOFS, true),
+        "adopt" => (ADOPT, true),
+        "status" => (STATUS, false),
+        other => return Err(CliError::usage(format!("unknown join step '{other}'"))),
+    };
+    no_extra_arguments(rest.first())?;
+    let params = if reads_input {
+        read_input(std::io::stdin().lock())?
+    } else {
+        json!({})
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::new(EXIT_UNAVAILABLE, error.to_string()))?;
+    let reply = runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(
+            subc_client_rs::ConsumerOptions::default(),
+        )
+        .await
+        .map_err(|error| {
+            subc_protocol::ErrorBody::new(
+                "fed_target_unavailable",
+                format!("could not reach the subc daemon: {error}"),
+            )
+        })?;
+        computer_pair::DaemonOps {
+            consumer: consumer.into(),
+        }
+        .call_management(method, params)
+        .await
+    });
+    finish(reply, &mut std::io::stdout().lock())
+}
+
+fn read_input(input: impl Read) -> Result<Value, CliError> {
+    let mut bytes = Vec::new();
+    input
+        .take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            CliError::new(
+                EXIT_REFUSED,
+                format!("could not read standard input: {error}"),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_INPUT_BYTES {
+        return Err(CliError::new(
+            EXIT_REFUSED,
+            "standard input is larger than 64 KiB",
+        ));
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        CliError::new(EXIT_REFUSED, format!("standard input is not JSON: {error}"))
+    })?;
+    if !value.is_object() {
+        return Err(CliError::new(
+            EXIT_REFUSED,
+            "standard input must be one JSON object",
+        ));
+    }
+    Ok(value)
+}
+
+/// Prints the reply or the error object, and picks the exit status from the error code.
+fn finish(
+    reply: Result<Value, subc_protocol::ErrorBody>,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    let write_failed = |error: std::io::Error| CliError::new(EXIT_UNAVAILABLE, error.to_string());
+    match reply {
+        Ok(value) => writeln!(output, "{value}").map_err(write_failed),
+        Err(body) => {
+            let exit = exit_for(&body.code);
+            let mut error = json!({"code": body.code, "message": body.message});
+            if let Some(detail) = &body.detail {
+                error["detail"] = detail.clone();
+            }
+            writeln!(output, "{}", json!({ "error": error })).map_err(write_failed)?;
+            Err(CliError::new(exit, body.message))
+        }
+    }
+}
+
+/// Refusals the daemon raises before saving anything are final; everything that means
+/// the daemon, vault or cloud did not answer may pass. An unexpected code is reported as
+/// a plain failure so the caller does not retry it forever.
+fn exit_for(code: &str) -> u8 {
+    match code {
+        REFUSED | "fed_bad_request" | "fed_not_authorized" => EXIT_REFUSED,
+        "fed_target_unavailable" | "fed_not_ready" | "fed_busy" => EXIT_UNAVAILABLE,
+        _ => EXIT_FAILURE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_error_prints_its_object_and_picks_its_exit_status() {
+        for (code, exit) in [
+            (REFUSED, EXIT_REFUSED),
+            ("fed_bad_request", EXIT_REFUSED),
+            ("fed_target_unavailable", EXIT_UNAVAILABLE),
+            ("fed_not_ready", EXIT_UNAVAILABLE),
+            ("something_else", EXIT_FAILURE),
+        ] {
+            let mut body = subc_protocol::ErrorBody::new(code, "why");
+            body.detail = Some(json!({"enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"}));
+            let mut output = Vec::new();
+            let error = finish(Err(body), &mut output).unwrap_err();
+            assert_eq!(error.exit_code, exit, "{code}");
+            let printed: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(
+                printed,
+                json!({"error": {"code": code, "message": "why", "detail": {"enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"}}})
+            );
+        }
+        let mut output = Vec::new();
+        finish(Ok(json!({"state": "none"})), &mut output).unwrap();
+        assert_eq!(output, b"{\"state\":\"none\"}\n");
+    }
+
+    #[test]
+    fn input_must_be_one_small_json_object() {
+        assert!(read_input(&b"{\"a\":1}"[..]).is_ok());
+        for bad in [&b"[1]"[..], b"not json", b""] {
+            assert_eq!(read_input(bad).unwrap_err().exit_code, EXIT_REFUSED);
+        }
+        let large = vec![b' '; MAX_INPUT_BYTES as usize + 1];
+        assert_eq!(read_input(&large[..]).unwrap_err().exit_code, EXIT_REFUSED);
+    }
+}

@@ -1138,6 +1138,52 @@ A failure reported by the cloud or the enrollment client returns
 `fed_operation_failed` with its message. A local failure to complete the
 operation returns `fed_target_unavailable`.
 
+## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`
+
+These give `ck account` this computer's half when it adds the whole computer to an
+account with one sign-in and one approval (CortexKit Account device approval r4,
+a "computer pair"). `ck account` holds the account machine key and drives the cloud
+requests; this computer's keys stay in callosum. The terminal form is `ck callosum
+join material|proofs|adopt|status`, with JSON in on standard input (proofs, adopt)
+and one JSON object out. Its exit status is 0 on success, 3 when refused with
+nothing saved, and 4 when the daemon, vault or cloud did not answer; on 3 and 4 it
+prints `{"error":{"code","message","detail"?}}`.
+
+The four operations follow the rules of the section above: direct caller only,
+never federated, run one at a time with enrollment and withdrawal. A refusal is
+`fed_join_refused`; an unanswered vault, store or cloud is `fed_target_unavailable`.
+
+- `callosum.join_material` takes `{}` and replies `{"rendezvous_url",
+  "x25519_pubkey_hex","ed25519_pubkey_hex","platform","push_seal_pubkey_hex",
+  "capabilities"}`. `rendezvous_url` is the https base this computer's device
+  half uses; the registration goes there. The push-seal key is staged and stays
+  the same on every retry until a join is adopted. It refuses when this computer
+  already has a credential, when a join is already waiting (with
+  `detail.enrollment_id`), and when the vault holds no account machine key
+  (`signing:ck-account-machine:1`), so `ck account` calls it before the sign-in
+  page opens.
+- `callosum.join_proofs` takes exactly `{"account","flow_id","challenge_id",
+  "nonce","expires_at_ms","server_eph_x25519_pubkey","pair_approval_fingerprint",
+  "metadata_sha256","machine_ed25519_pubkey_hex","name"}` and replies
+  `{"device_ed25519_sig_hex","device_x25519_proof_hex"}`. Callosum builds both
+  possession lines itself, over its own keys and the staged material, and refuses
+  when the machine key is not the one this computer's vault holds, or when the
+  fingerprint or metadata hash it recomputes differs. It records the account and
+  challenge it signed for before replying.
+- `callosum.join_adopt` takes exactly `{"status","enrollment",
+  "device_enrollment_token","challenge_id"}`: the registration reply without the
+  machine token, plus the challenge id. It accepts only a `pair` view of this
+  computer's own keys for the account, challenge and machine key its proofs were
+  made for, saves it durably as this computer's pending enrollment, and replies
+  `{"enrollment_id","already_saved"}`. Adopting the same enrollment again replies
+  `already_saved: true`.
+- `callosum.join_status` takes `{}` and runs one status round of the saved join,
+  collecting and installing the credential once it is approved. It replies
+  `{"state":"none"}`, `{"state":"pending","enrollment_id"}` or
+  `{"state":"active"}`. A join that ended (cancelled, refused or expired) is
+  `fed_join_refused`. Nothing else polls a saved join, so `ck account` calls this
+  each time it checks its own half.
+
 ## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
 These operations require the daemon-stamped direct caller and are never
@@ -2351,6 +2397,10 @@ it.
 | `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.join_material` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_proofs` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_adopt` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_status` | Direct caller (`ck account`) | Never federated |
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |

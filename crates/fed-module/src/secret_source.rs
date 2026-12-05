@@ -143,6 +143,10 @@ impl SecretSource {
         Arc::clone(&self.keypair)
     }
 
+    pub(crate) fn store(&self) -> Arc<FedStore> {
+        Arc::clone(&self.store)
+    }
+
     /// Resolve the pending state used for initial daemon health.
     pub fn boot_waiting_for_approval(&self) -> Result<bool, String> {
         self.boot_waiting_for_approval.clone()

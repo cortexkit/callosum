@@ -574,6 +574,60 @@ impl EnrollmentClient {
         self.discard_pending(&pending).await
     }
 
+    /// The enrollment this computer has saved and is waiting on, if any. Makes no
+    /// network request.
+    pub async fn saved_pending(&self) -> Result<Option<PendingEnrollment>, EnrollmentError> {
+        let writer = self.reserve_writer().await;
+        self.recover_unlocked(&writer).await?;
+        self.pending().await
+    }
+
+    /// Take custody of an enrollment that another program registered for this
+    /// computer's keys, and save it as this computer's own pending enrollment;
+    /// [`poll`](Self::poll) then collects it as usual. Device approval r4 uses this when
+    /// a sign-in program registers a whole computer (a `pair`) and hands over the half
+    /// these keys own.
+    ///
+    /// Returns `true` when that same enrollment was already saved; the saved copy is
+    /// kept. Refuses an enrollment for other keys, a different enrollment already
+    /// saved, and a push-seal key this computer has not staged.
+    pub async fn adopt(&self, pending: PendingEnrollment) -> Result<bool, EnrollmentError> {
+        let writer = self.reserve_writer().await;
+        self.recover_unlocked(&writer).await?;
+        self.owner_matches(&pending)?;
+        if !matches!(pending.enrollment.state.as_str(), "pending" | "active")
+            || pending.enrollment_token.is_empty()
+        {
+            return Err(invalid(
+                "handed-over enrollment is not waiting to be collected",
+            ));
+        }
+        if let Some(saved) = self.pending().await? {
+            if saved.enrollment.enrollment_id == pending.enrollment.enrollment_id {
+                return Ok(true);
+            }
+            return Err(invalid("a different pending enrollment already exists"));
+        }
+        match (self.push.clone(), pending.push_seal_pubkey_hex.clone()) {
+            (Some(push), Some(public)) => {
+                let staged = self
+                    .storage(move || push.find_staged(&public).map_err(EnrollmentError::Store))
+                    .await?;
+                if staged.is_none() {
+                    return Err(invalid(
+                        "handed-over enrollment names a sealing key this computer did not stage",
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err(invalid("handed-over enrollment has no sealing key"));
+            }
+            (None, _) => {}
+        }
+        self.save_pending(&pending).await?;
+        Ok(false)
+    }
+
     /// Fence new store work and drain blocking calls already started.
     pub async fn shutdown(&self) {
         self.work.drain().await;

@@ -96,6 +96,7 @@ pub mod ledger;
 mod listener_rate;
 mod lock_poison;
 pub mod management_watch;
+pub mod pair_join;
 pub mod paired_devices_read;
 pub mod pairing_qr;
 pub mod peer_keys;
