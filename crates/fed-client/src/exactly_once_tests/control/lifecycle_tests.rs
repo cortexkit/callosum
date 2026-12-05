@@ -206,3 +206,48 @@ async fn control_requires_the_registry_barrier_after_hello() {
         }
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn control_pending_gate_is_signal_driven_with_a_slow_fallback() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let renewal = cloud.renewal();
+    let source = cloud.changing_credentials(true);
+    let (statuses, mut reports) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        statuses: Some(statuses),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        source.clone(),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        assert_eq!(
+            reports.recv().await,
+            Some(ControlStatus::WaitingForApproval)
+        );
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_secs(20), reports.recv())
+                .await
+                .is_err(),
+            "pending state ran a fast periodic poll"
+        );
+        source.pending.store(false, Ordering::Release);
+        source.changed.send_replace(());
+        tokio::time::resume();
+        let _ws = cloud.accept_hello().await;
+        stop.cancel();
+    };
+    timeout(GUARD, async {
+        tokio::join!(client.run(&renewal, &mut requests, None), script);
+    })
+    .await
+    .unwrap();
+}

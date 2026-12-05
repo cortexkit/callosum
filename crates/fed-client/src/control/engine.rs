@@ -273,8 +273,12 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         renewal_enabled.send_replace(false);
                         self.host.status(ControlStatus::WaitingForApproval);
                         deterministic_refusal.reset();
+                        // The timer is a fallback for writers outside this
+                        // process. Rearming after each read cannot build a
+                        // backlog of ticks while the credential store is slow.
                         tokio::select! {
-                            () = sleep(ACK_OUTBOX_POLL_INTERVAL) => continue,
+                            () = enrollment_changed(enrollment_changes.as_mut()) => continue,
+                            () = sleep(PENDING_APPROVAL_POLL_INTERVAL) => continue,
                             () = self.shutdown.cancelled() => return,
                         }
                     }

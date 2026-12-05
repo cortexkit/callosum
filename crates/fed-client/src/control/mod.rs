@@ -89,6 +89,7 @@ const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 const CONTROL_HEALTHY_SESSION: Duration = Duration::from_secs(300);
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
 const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PENDING_APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(60);
 // Only candidate_update refreshes the service's 24-hour candidate TTL.
 const CANDIDATE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const CANDIDATE_UPDATE_RETRY_DEFAULT: Duration = Duration::from_secs(30);
