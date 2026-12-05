@@ -1751,3 +1751,74 @@ async fn confirm_outcome_for(
     )
     .await
 }
+
+/// The daemon refuses an operator prompt over 200 Unicode scalars. An
+/// ordinary computer name with the remote pairing question, and a very long
+/// registry name, must still produce a prompt that fits, keeps the code, the
+/// computer's key and the question asked, and lets a yes reach the attempt.
+#[tokio::test]
+async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
+    let longest = "n".repeat(256);
+    for name in ["Office MacBook Pro (Work)", longest.as_str()] {
+        let f = Fixture::new();
+        let _pairing = synced_registry(&f);
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE rdv_registry_platform SET registry_name = ?1 WHERE peer_pubkey_hex = ?2",
+                rusqlite::params![name, available().to_hex()],
+            )
+            .unwrap();
+        let hub = ceremony_hub(&f);
+        let id = hub.open(available()).unwrap().id;
+        let answer = hub.test_offer_answer(id);
+        hub.test_publish(
+            id,
+            WatchState::Code {
+                code: "082 917".into(),
+                confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            },
+        );
+        let shown = std::sync::Mutex::new(None);
+        let outcome = confirm(
+            Some(&hub),
+            Some(&direct()),
+            &json!({"method": PAIRING_COMPUTER_CONFIRM_OPERATION,
+                "params": {"window_id": id, "match": true, "allow_remote_pairing": true}}),
+            |summary: String| {
+                let fits = summary.chars().count() <= 200;
+                *shown.lock().unwrap() = Some(summary);
+                std::future::ready(if fits {
+                    Ok(())
+                } else {
+                    Err(OperatorConfirmError::OperationInvalid)
+                })
+            },
+            std::future::pending(),
+        )
+        .await;
+        let summary = shown.into_inner().unwrap().unwrap();
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert!(
+            matches!(outcome, HandlerOutcome::Response(_)),
+            "{outcome:?}: {summary}"
+        );
+        assert!(matches!(
+            answer.await.unwrap(),
+            OperatorAnswer::Match {
+                allow_remote_pairing: true,
+                ..
+            }
+        ));
+        assert!(summary.contains("082 917"), "{summary}");
+        assert!(
+            summary.contains(&available().fingerprint()[..4]),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("confirm new phones and desktops"),
+            "{summary}"
+        );
+        assert!(summary.contains(&name[..8]), "{summary}");
+    }
+}

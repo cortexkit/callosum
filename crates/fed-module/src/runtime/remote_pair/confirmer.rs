@@ -262,9 +262,20 @@ impl Confirmer {
             ),
             Class::App => ("standard desktop app access", "It gets no vault access on"),
         };
-        let summary = format!("Does \"{}\" ({}, key {}) show {}? Pair it with \"{}\" with {}'s {category}? {vault} \"{}\".",
-            attempt.device_name, attempt.device_platform, &attempt.device_key.fingerprint()[..8], code.render(),
-            attempt.target_name, attempt.target_name, attempt.target_name);
+        // The names are shortened if the prompt would exceed the daemon's
+        // limit; the key, code and access stay whole.
+        let (platform, key, code) = (
+            attempt.device_platform,
+            &attempt.device_key.fingerprint()[..8],
+            code.render(),
+        );
+        let summary = crate::trust_confirmation::fit_prompt(
+            &[&attempt.device_name, &attempt.target_name],
+            |names| {
+                let (device, target) = (&names[0], &names[1]);
+                format!("Does \"{device}\" ({platform}, key {key}) show {code}? Pair it with \"{target}\" with {target}'s {category}? {vault} \"{target}\".")
+            },
+        );
         Ok(Answer {
             ended: attempt.prompt_ended.clone(),
             summary,

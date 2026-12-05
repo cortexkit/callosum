@@ -12,6 +12,50 @@ use crate::{cpair_runtime::presence_unavailable_is_platform_absence, sharing::er
 pub(crate) const TYPED_REQUIRED: &str = "fed_operator_typed_confirmation_required";
 pub(crate) const STALE: &str = "fed_operator_confirmation_stale";
 const MAX_PENDING: usize = 128;
+/// The daemon refuses an operator prompt longer than this, in Unicode
+/// scalars.
+pub(crate) const MAX_PROMPT_CHARS: usize = 200;
+
+/// A prompt that names things the operator chose or the account supplied,
+/// made to fit [`MAX_PROMPT_CHARS`]. `render` builds the text from the names,
+/// in the order given. While the text is too long, the name shown longest
+/// (the first of equals) loses its last character behind an ellipsis, one
+/// at a time. Only names shrink: the code, keys and the access described
+/// stay whole. A text that can't fit even with every name cut to one
+/// character is returned at that shortest.
+pub(crate) fn fit_prompt(names: &[&str], render: impl Fn(&[String]) -> String) -> String {
+    let names: Vec<Vec<char>> = names.iter().map(|name| name.chars().collect()).collect();
+    let mut kept: Vec<usize> = names.iter().map(Vec::len).collect();
+    let shown = |kept: &[usize]| -> Vec<String> {
+        names
+            .iter()
+            .zip(kept)
+            .map(|(name, &kept)| {
+                let mut shown: String = name[..kept].iter().collect();
+                if kept < name.len() {
+                    shown.push('…');
+                }
+                shown
+            })
+            .collect()
+    };
+    loop {
+        let text = render(&shown(&kept));
+        if text.chars().count() <= MAX_PROMPT_CHARS {
+            return text;
+        }
+        let longest = kept
+            .iter()
+            .enumerate()
+            .filter(|(_, &kept)| kept > 1)
+            .map(|(index, &kept)| (kept + usize::from(kept < names[index].len()), index))
+            .max_by_key(|&(length, index)| (length, std::cmp::Reverse(index)));
+        let Some((_, index)) = longest else {
+            return text;
+        };
+        kept[index] -= 1;
+    }
+}
 
 pub(crate) struct Ticket {
     binding: String,
@@ -105,6 +149,30 @@ pub(crate) fn authorize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_prompt_shortens_the_longest_name_first_and_keeps_the_rest() {
+        let render = |names: &[String]| {
+            format!(
+                "Pair \"{}\" with \"{}\"? Code 123 456. {}",
+                names[0],
+                names[1],
+                "x".repeat(150)
+            )
+        };
+        let text = fit_prompt(&["Phone", "A computer with a long name"], render);
+        assert_eq!(text.chars().count(), MAX_PROMPT_CHARS);
+        assert!(
+            text.starts_with("Pair \"Phone\" with \"A computer"),
+            "{text}"
+        );
+        assert!(text.contains("…\"? Code 123 456."), "{text}");
+        // A text that already fits is left as it is.
+        assert_eq!(
+            fit_prompt(&["Phone"], |names| format!("Pair {}?", names[0])),
+            "Pair Phone?"
+        );
+    }
 
     #[test]
     fn a_typed_confirmation_expires_after_two_minutes() {

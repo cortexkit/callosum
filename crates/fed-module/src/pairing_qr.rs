@@ -237,11 +237,18 @@ fn safe_label(label: &str) -> String {
 /// already-paired phone `key`. The computer's operator confirmation prompt shows it as is.
 pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
     let fingerprint = key.fingerprint();
-    format!(
-        "Record a verified release build for \"{}\" (key {} {})?",
-        safe_label(row.name.as_deref().unwrap_or("(no name from the registry)")),
-        &fingerprint[..4],
-        &fingerprint[4..8]
+    confirmation::fit_prompt(
+        &[&safe_label(
+            row.name.as_deref().unwrap_or("(no name from the registry)"),
+        )],
+        |names| {
+            format!(
+                "Record a verified release build for \"{}\" (key {} {})?",
+                names[0],
+                &fingerprint[..4],
+                &fingerprint[4..8]
+            )
+        },
     )
 }
 
@@ -554,13 +561,22 @@ impl PairingQr {
                 None if row.class == "sim" => "with no operations shared".to_owned(),
                 None => "with the actions its modules declare".to_owned(),
             };
-            format!(
-                "Pair \"{}\" (key {} {}) as a {} {access}{}?",
-                display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
-                &fingerprint[..4],
-                &fingerprint[4..8],
-                row.class,
-                row.release_build_suffix()
+            // The device name is shortened if the prompt would exceed the
+            // daemon's limit; the key and the access stay whole.
+            confirmation::fit_prompt(
+                &[&display_safe(
+                    row.name.as_deref().unwrap_or("(no name from the registry)"),
+                )],
+                |names| {
+                    format!(
+                        "Pair \"{}\" (key {} {}) as a {} {access}{}?",
+                        names[0],
+                        &fingerprint[..4],
+                        &fingerprint[4..8],
+                        row.class,
+                        row.release_build_suffix()
+                    )
+                },
             )
         };
         tokio::pin!(cancelled);
@@ -989,6 +1005,53 @@ mod tests {
                 .borrow(),
             0
         );
+    }
+
+    /// The daemon refuses an operator prompt over 200 Unicode scalars. A very
+    /// long registry name must still give a prompt that fits and keeps the
+    /// key and the access described, and the approval must grant.
+    #[tokio::test]
+    async fn qr_prompt_fits_the_daemon_limit_with_a_long_device_name() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET device_name = ?1 WHERE id = ?2",
+                rusqlite::params!["n".repeat(256), id],
+            )
+            .unwrap();
+        let shown = std::sync::Mutex::new(None);
+        let outcome = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |summary| {
+                    let fits = summary.chars().count() <= 200;
+                    *shown.lock().unwrap() = Some(summary);
+                    std::future::ready(if fits {
+                        Ok(())
+                    } else {
+                        Err(OperatorConfirmError::OperationInvalid)
+                    })
+                },
+            )
+            .await;
+        let summary = shown.into_inner().unwrap().unwrap();
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert_eq!(reply(outcome), json!({"result":"granted"}), "{summary}");
+        let fingerprint = f.phone.fingerprint();
+        assert!(
+            summary.contains(&format!(
+                "(key {} {})",
+                &fingerprint[..4],
+                &fingerprint[4..8]
+            )),
+            "{summary}"
+        );
+        assert!(summary.contains("with \"mobile\" access"), "{summary}");
+        assert!(summary.starts_with("Pair \"nnnnnnnn"), "{summary}");
     }
 
     #[tokio::test]

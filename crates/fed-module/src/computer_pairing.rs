@@ -500,19 +500,26 @@ where
         };
     }
     let fingerprint = slot.window.target.fingerprint();
-    let mut summary = format!(
-        "Pair this computer with \"{}\" (key {} {})? Only if both computers show the code {}.",
-        crate::cpair_runtime::display_name(&slot.window),
-        &fingerprint[..4],
-        &fingerprint[4..8],
-        slot.code
+    // The name is shortened if the prompt would exceed the daemon's limit;
+    // the key, code and question stay whole.
+    let summary = crate::trust_confirmation::fit_prompt(
+        &[&crate::cpair_runtime::display_name(&slot.window)],
+        |names| {
+            let name = &names[0];
+            let mut summary = format!(
+                "Pair this computer with \"{name}\" (key {} {})? Only if both computers show the code {}.",
+                &fingerprint[..4],
+                &fingerprint[4..8],
+                slot.code
+            );
+            if params.allow_remote_pairing {
+                summary.push_str(&format!(
+                    " Also let \"{name}\" confirm new phones and desktops for this computer?"
+                ));
+            }
+            summary
+        },
     );
-    if params.allow_remote_pairing {
-        summary.push_str(&format!(
-            " Also let \"{}\" confirm new phones and desktops for this computer?",
-            crate::cpair_runtime::display_name(&slot.window)
-        ));
-    }
     tokio::pin!(cancelled);
     // The prompt names this attempt, so it must not outlive it: when the
     // attempt ends first, the prompt request is dropped unanswered.

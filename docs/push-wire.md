@@ -1956,7 +1956,7 @@ for) on the original caller route. The prompt is
 `Pair "Phone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
 device name and operator-chosen profile group pass through
 `fed_core::pairing::display_safe`, and its short key is the first eight
-fingerprint characters. The prompt never includes the words. Set a consumer call
+fingerprint characters. A prompt that would exceed the daemon's 200-scalar limit has its names shortened with an ellipsis, the longest first; its key, code and access description stay whole. The prompt never includes the words. Set a consumer call
 timeout of at least 300 seconds for this operation (the SDK's operator-confirm
 deadline is 290 seconds).
 
@@ -2148,7 +2148,7 @@ it).
 its code (`code` or `peer_confirmed`), once; otherwise `fed_pairing_not_pending`
 (or `fed_pairing_not_found` for an unknown id). `match: false` needs no
 prompt. `match: true` first asks the daemon's operator confirmation with kind
-`enrollment`. An approval counts as `confirmed_with: "prompt"`. The daemon's
+`enrollment`. A prompt that would exceed the daemon's 200-scalar limit has its names shortened with an ellipsis, the longest first; its key, code and access description stay whole. An approval counts as `confirmed_with: "prompt"`. The daemon's
 answer that this platform has no prompt (`operator_presence_unavailable` with
 `reason: "unsupported_platform"`) leaves the direct caller's own answer as the
 operator act, `confirmed_with: "typed"`. Every other outcome, including a
@@ -2202,7 +2202,10 @@ new device's side of the ceremony.
   id that is neither current nor kept gives `fed_pairing_expired`. Without
   `attempt_id` the watch follows whichever attempt is current, as before.
 - `callosum.remote_pairing_confirm {attempt_id, decision}` takes `confirm` or
-  `decline`. Confirm raises the local enrollment prompt; typed confirmation
+  `decline`. Confirm raises the local enrollment prompt. A prompt that would
+  exceed the daemon's 200-scalar limit has its names shortened with an
+  ellipsis, the longest first; its key, code and access description stay
+  whole. Typed confirmation
   uses the explicit `decision: "confirm"` only when the daemon reports that
   the platform does not support the prompt. Cancellation, timeout or
   loss of the prompt declines. An obsolete attempt id gives

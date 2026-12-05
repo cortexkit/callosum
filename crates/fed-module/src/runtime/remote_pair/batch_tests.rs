@@ -997,3 +997,81 @@ async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit(
     );
     no_frame(&mut too_long).await;
 }
+
+/// The daemon refuses an operator prompt over 200 Unicode scalars. Ordinary
+/// names (the target appears three times) and the longest names a prompt
+/// accepts must still produce a prompt that fits, keeps the code, the
+/// device's key and the access described, and lets a yes reach the attempt.
+#[tokio::test]
+async fn remote_pair_single_prompt_fits_the_daemon_limit() {
+    use subc_protocol::Principal;
+    let longest = "n".repeat(wire::CONFIRMER_NAME_MAX_CHARS);
+    for (device_name, target_name) in [
+        ("My Phone", "Office MacBook Pro (Work)"),
+        (longest.as_str(), longest.as_str()),
+    ] {
+        let rig = Rig::new();
+        let d_key = rig.device.public();
+        rig.db()
+            .execute(
+                "UPDATE qr_account_devices SET name = ?1 WHERE peer_pubkey_hex = ?2",
+                rusqlite::params![device_name, d_key.to_hex()],
+            )
+            .unwrap();
+        let mut t = t_peer(&rig, &rig.confirmer, target_name).await;
+        let id = rig
+            .hub
+            .open_confirmer(
+                &rig.confirmer.public().fingerprint(),
+                &d_key.fingerprint(),
+                Class::Phone,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(t.next().await, FedHeader::RemotePairOpen { .. }));
+        let proof = attempt(9);
+        rig.hub
+            .control_frame(&t.control, Frame::Opened(proof.window))
+            .await;
+        code(&rig, &t, proof).await;
+        let shown = std::sync::Mutex::new(None);
+        let outcome = crate::remote_pairing::serve(
+            Some(&rig.hub),
+            Some(&Principal::Direct),
+            &json!({"method": crate::REMOTE_PAIRING_CONFIRM_OPERATION,
+                "params": {"attempt_id": id, "decision": "confirm"}}),
+            |summary: String| {
+                let fits = summary.chars().count() <= 200;
+                *shown.lock().unwrap() = Some(summary);
+                std::future::ready(if fits {
+                    Ok(())
+                } else {
+                    Err(subc_client_rs::OperatorConfirmError::OperationInvalid)
+                })
+            },
+            |_| async { true },
+            std::future::pending(),
+        )
+        .await;
+        let summary = shown.into_inner().unwrap().unwrap();
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert!(
+            matches!(outcome, HandlerOutcome::Response(_)),
+            "{outcome:?}: {summary}"
+        );
+        assert!(
+            matches!(t.next().await, FedHeader::RemotePairConfirm { attempt, decision: Decision::Confirm } if attempt == proof)
+        );
+        assert!(
+            summary.contains(&wire::code(&proof.transcript_hash).render()),
+            "{summary}"
+        );
+        assert!(summary.contains(&d_key.fingerprint()[..8]), "{summary}");
+        assert!(summary.contains("standard phone access"), "{summary}");
+        assert!(
+            summary.contains(&device_name[..device_name.len().min(8)]),
+            "{summary}"
+        );
+        assert!(summary.contains(&target_name[..8]), "{summary}");
+    }
+}
