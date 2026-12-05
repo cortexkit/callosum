@@ -372,7 +372,6 @@ pub(super) async fn run_catalog_hub_loop(
 /// Spawn the single catalog poller and a supervisor that makes a poller panic
 /// process-fatal instead of silently freezing catalog updates for every peer.
 pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(share_serving::maintenance(Arc::clone(&shared)));
     let hub = tokio::spawn(run_catalog_hub(shared));
     tokio::spawn(async move {
         match hub.await {

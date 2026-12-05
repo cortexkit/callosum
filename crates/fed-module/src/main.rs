@@ -40,8 +40,8 @@ use fed_module::runtime::device_access;
 use fed_module::runtime::PeerKeys;
 use fed_module::runtime::{
     build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
-    spawn_audit_retention_task, spawn_catalog_hub, AuthorityDomains, HealthState, RendezvousHealth,
-    RendezvousRuntime, Shared,
+    spawn_audit_retention_task, spawn_catalog_hub, spawn_share_maintenance, AuthorityDomains,
+    HealthState, RendezvousHealth, RendezvousRuntime, Shared,
 };
 use fed_module::store::{FedStore, SendLogRow, STORE_SCHEMA_VERSION};
 use fed_module::subc::{CatalogClient, ConsumerDispatchShared};
@@ -1074,6 +1074,7 @@ async fn run_module(
         ),
     ));
     let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
+    let share_upkeep = spawn_share_maintenance(Arc::clone(&shared));
     // Name the daemon's advisory route-lifecycle pushes in the log. With no
     // receiver registered the SDK discards each one and records only a count,
     // which leaves a shutdown or reload announced in the log without saying
@@ -1281,6 +1282,7 @@ async fn run_module(
             ("device removal publisher", device_removed_publisher),
         ],
     };
+    let mut share_upkeep_stopped = false;
     finish_teardown_or_sigterm(&mut sigterm, async {
         // On shutdown, computer pairing tasks release their holds and fail
         // owned windows; wait for them, up to the shutdown budget.
@@ -1289,7 +1291,7 @@ async fn run_module(
                 tracing::warn!(target: "callosum", "computer pairing tasks did not end within the shutdown budget");
             }
         };
-        tokio::join!(
+        let (_, _, _, _, _, share_stopped) = tokio::join!(
             tasks.join(),
             rendezvous_runtime.await_peer_shutdown(SERVE_SHUTDOWN_TIMEOUT),
             await_advertiser_shutdown(advertiser_task),
@@ -1301,15 +1303,19 @@ async fn run_module(
                     }
                 }
             },
+            await_share_upkeep(share_upkeep, SERVE_SHUTDOWN_TIMEOUT),
         );
+        share_upkeep_stopped = share_stopped;
         shared.store.flush_read_summaries().await;
     })
     .await;
-    tracing::info!(
-        target: "callosum",
-        "teardown complete after {} ms",
-        teardown_started.elapsed().as_millis()
-    );
+    if share_upkeep_stopped {
+        tracing::info!(
+            target: "callosum",
+            "teardown complete after {} ms",
+            teardown_started.elapsed().as_millis()
+        );
+    }
     result
 }
 
@@ -1416,6 +1422,20 @@ async fn await_serve_task(name: &str, mut task: tokio::task::JoinHandle<()>, bou
             tracing::warn!(target: "callosum", "{name} shutdown timed out; aborting");
             task.abort();
             let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+    }
+}
+
+async fn await_share_upkeep(task: tokio::task::JoinHandle<()>, bound: Duration) -> bool {
+    match tokio::time::timeout(bound, task).await {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::error!(target: "callosum", "share upkeep stopped: {error}");
+            true
+        }
+        Err(_) => {
+            tracing::warn!(target: "callosum", "teardown incomplete: share upkeep still running");
+            false
         }
     }
 }

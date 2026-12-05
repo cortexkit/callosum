@@ -2400,6 +2400,7 @@ pub use catalog::new_startup_buffer_budget;
 pub use catalog::seed_catalog_hub;
 pub use catalog::spawn_catalog_hub;
 use catalog::*;
+pub use share_serving::spawn_share_maintenance;
 #[path = "runtime/device_access.rs"]
 pub mod device_access;
 mod device_configuration;
