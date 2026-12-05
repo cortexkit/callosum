@@ -386,7 +386,21 @@
             terminal.kind, "error",
             "a call whose final-start fence fails must be refused, not dispatched"
         );
-        assert_eq!(frame_error_code(&terminal), "fed_admission_fenced");
+        // Nothing was admitted, so the refusal is one the calling machine
+        // settles as never sent, and may retry.
+        assert_eq!(frame_error_code(&terminal), "fed_busy");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&terminal.body).unwrap()["message"],
+            "authority changed before admission; retry"
+        );
+        assert_eq!(
+            cortexkit_fed_client::ledgered_terminal_disposition(
+                &effect,
+                CallFrameKind::Error,
+                &terminal.body
+            ),
+            LedgeredTerminalDisposition::NotSent
+        );
         assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 0);
         assert!(matches!(
             harness.store.ledger_lookup(&harness.peer_fp, &effect),
