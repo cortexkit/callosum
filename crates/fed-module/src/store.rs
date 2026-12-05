@@ -1545,6 +1545,7 @@ pub struct FedStore {
     audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     audit_append_wake_rows: std::sync::atomic::AtomicU64,
     relay_retention: Mutex<RelayRetentionSchedule>,
+    relay_attempt_boot_boundary: i64,
     #[cfg(feature = "fault-hooks")]
     fault_hooks: FaultHooks,
     #[cfg(test)]
@@ -1595,6 +1596,7 @@ struct CounterState {
 struct RelayRetentionSchedule {
     row_count: Option<i64>,
     oldest_terminal_ms: Option<i64>,
+    oldest_abandoned_ms: Option<i64>,
     policy: Option<(i64, i64)>,
     dirty: bool,
 }

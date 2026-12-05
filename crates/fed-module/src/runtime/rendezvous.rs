@@ -2757,17 +2757,23 @@ impl RendezvousRuntime {
                 .tx
                 .try_send(PeerControl::RelayGrant(Box::new(ticket)))
             {
-                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-                Err(mpsc::error::TrySendError::Full(command)) => {
-                    tracing::warn!(target: "runtime",
-                        "dropped a relay grant for peer {}: its control queue is full",
-                        pubkey.fingerprint()
-                    );
+                Ok(()) => {}
+                Err(error) => {
+                    let (command, reason) = match error {
+                        mpsc::error::TrySendError::Closed(command) => {
+                            (command, "peer control queue closed")
+                        }
+                        mpsc::error::TrySendError::Full(command) => {
+                            (command, "peer control queue full")
+                        }
+                    };
+                    tracing::warn!(target: "runtime", peer = %pubkey.fingerprint(), reason,
+                        "dropped a relay grant");
                     if let PeerControl::RelayGrant(ticket) = command {
                         ConnectionManager::record_relay_cancelled(
                             &self.shared.store,
                             &ticket,
-                            "peer control queue full",
+                            reason,
                         )
                         .await;
                     }

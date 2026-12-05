@@ -877,6 +877,29 @@
     }
     #[cfg(test)]
     #[test]
+    fn relay_retention_reclaims_only_stale_prior_process_attempts_without_outcomes() {
+        let dir = temp_dir("orphaned-relay-retention");
+        let descriptor = descriptor(&dir);
+        let store = FedStore::open(&descriptor).unwrap();
+        let orphan = store.rdv_begin_relay_attempt("orphan", "1", 1).unwrap();
+        let recent = store.rdv_begin_relay_attempt("recent", "2", 200).unwrap();
+        drop(store);
+
+        let store = FedStore::open(&descriptor).unwrap();
+        let current = store.rdv_begin_relay_attempt("current", "1", 1).unwrap();
+        assert_eq!(store.rdv_relay_attempt_prune_batch(100, 10, 7, 1).unwrap(), 1);
+        let remaining = store.rdv_relay_attempts().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|row| row.row_id != orphan));
+        assert!(remaining.iter().any(|row| row.row_id == recent));
+        assert!(remaining.iter().any(|row| row.row_id == current));
+        assert_eq!(store.rdv_relay_attempt_prune_batch(300, 10, 7, 1).unwrap(), 1);
+        let remaining = store.rdv_relay_attempts().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].row_id, current);
+    }
+
+    #[test]
     fn relay_attempt_retention_evicts_oldest_terminal_rows_and_keeps_live_attempts() {
         let dir = temp_dir("relay-attempt-retention");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
