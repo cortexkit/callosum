@@ -658,6 +658,60 @@ fn enrollment_recovery_refuses_changed_pin_on_disk_without_writes() {
     );
 }
 
+#[test]
+fn enrollment_recovery_releases_only_the_pending_install_it_completed() {
+    for collected in [None, Some(CHALLENGE), Some(ID)] {
+        let dir = Dir::new();
+        let (device, path, public) = install_keys(&dir);
+        let pending = PendingEnrollment {
+            enrollment: view(&device, "pending"),
+            enrollment_token: "enrollment-secret".into(),
+            enrollment_token_issued_at_ms: None,
+            control_url: "wss://rdv.example.invalid".into(),
+            push_seal_pubkey_hex: Some(public.clone()),
+        };
+        rdv_pending::save(&dir.credential(), &pending).unwrap();
+        let reply = active();
+        let bearer = format!("{}.seal", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+            "account_id": ACCOUNT, "x25519_pubkey_hex": device.public().to_hex(), "token_id": CHALLENGE,
+        })).unwrap()));
+        let mut journal = json!({
+            "push_seal_pubkey_hex": public,
+            "credential": {
+                "device_token": bearer,
+                "account_signing_key": reply.account_signing_key,
+            },
+        });
+        if let Some(collected) = collected {
+            journal["pending_enrollment_id"] = json!(collected);
+        }
+        let journal_path = enrollment_transition_path(&dir.credential());
+        atomic_replace(&journal_path, &serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        let source = dir.secrets();
+        let client = super::super::enrollment::client(source.clone(), &path);
+        if collected == Some(ID) {
+            let outcome = test_runtime().block_on(client.poll(None, 0)).unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    Some(cortexkit_fed_client::enrollment::EnrollmentOutcome::Active { .. })
+                ),
+                "a poll that recovered the pending install must report it as active"
+            );
+        } else {
+            test_runtime().block_on(client.recover()).unwrap();
+        }
+        assert_eq!(source.token().unwrap(), bearer);
+        assert!(!journal_path.exists());
+        assert_eq!(
+            rdv_pending::waiting_for_approval(&source, &device).unwrap(),
+            collected != Some(ID),
+            "only a matching journal can release the pending gate"
+        );
+    }
+}
+
 fn signature_check(
     device: &DeviceKeypair,
     transcript: &str,

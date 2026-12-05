@@ -462,7 +462,7 @@ impl EnrollmentClient {
             .await?;
         match response {
             EnrollmentSuccess::Active(active) => {
-                self.install_active(&writer, active, &params.account_id, push_key)
+                self.install_active(&writer, active, &params.account_id, push_key, None)
                     .await
             }
             EnrollmentSuccess::Pending {
@@ -504,9 +504,15 @@ impl EnrollmentClient {
         poll_errors: u32,
     ) -> Result<Option<EnrollmentOutcome>, EnrollmentError> {
         let writer = self.reserve_writer().await;
-        self.recover_unlocked(&writer).await?;
+        let recovered = self.recover_unlocked(&writer).await?;
         let Some(mut pending) = self.pending().await? else {
-            return Ok(None);
+            // Recovery may have completed the enrollment and removed its
+            // pending record before this poll could read it.
+            return Ok(recovered
+                .filter(|install| install.collected_pending)
+                .map(|install| EnrollmentOutcome::Active {
+                    key_id: install.key_id,
+                }));
         };
         if requested_base
             .is_some_and(|url| control_base(url).ok() != control_base(&pending.control_url).ok())
@@ -522,9 +528,9 @@ impl EnrollmentClient {
                         *active,
                         &pending.enrollment.account,
                         pending.push_seal_pubkey_hex,
+                        Some(pending.enrollment.enrollment_id),
                     )
                     .await?;
-                self.delete_pending().await?;
                 Ok(Some(outcome))
             }
         }
