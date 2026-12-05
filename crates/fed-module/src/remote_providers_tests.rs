@@ -110,6 +110,7 @@ async fn remote_providers_refuses_non_prefrontal_before_params_or_runtime() {
                     |_| async { panic!("refused caller emitted") },
                     std::future::pending(),
                     Duration::ZERO,
+                    crate::devices_watch::SIGNALLED_BACKSTOP,
                 )
                 .await
             };

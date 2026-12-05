@@ -285,10 +285,16 @@ pub async fn handle_watch_value(
         |notice| async move { ctx.emit(notice).await.is_ok() },
         crate::devices_watch::until_ended(runtime, ctx),
         crate::devices_watch::NOTICE_INTERVAL,
+        crate::devices_watch::SIGNALLED_BACKSTOP,
     )
     .await
 }
 
+/// The watch re-reads when an input can have changed: a roster, tombstone or
+/// registry write (the pairing signal), a sharing switch (the device
+/// configuration signal), or a catalog change that alters a module's sharing
+/// declarations. `backstop` covers writes by another process.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_watch<E, EF>(
     runtime: Option<&Arc<RendezvousRuntime>>,
     keypair: Option<&DeviceKeypair>,
@@ -297,6 +303,7 @@ pub(crate) async fn serve_watch<E, EF>(
     emit: E,
     ended: impl Future<Output = ()>,
     interval: Duration,
+    backstop: Duration,
 ) -> HandlerOutcome
 where
     E: FnMut(Vec<u8>) -> EF,
@@ -306,11 +313,18 @@ where
         Ok(module_id) => module_id,
         Err(refusal) => return refusal,
     };
-    crate::devices_watch::run(
+    let signals = match runtime {
+        Some(runtime) => runtime.paired_devices_change_signals(),
+        None => crate::devices_watch::ChangeSignals::default(),
+    };
+    crate::devices_watch::run_on_signals(
         || read_reply(runtime, keypair, module_id),
         emit,
         ended,
+        signals,
         interval,
+        backstop,
+        Value::clone,
     )
     .await
 }

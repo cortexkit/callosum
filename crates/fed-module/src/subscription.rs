@@ -33,7 +33,9 @@
 //! resubscribes from its cursor.
 //!
 //! Ending: every open subscription ends once, through
-//! [`SubscriptionRelay::end`], and the first trigger fixes the reason. The
+//! [`SubscriptionRelay::end`], and the first trigger fixes the reason, except
+//! that a later revocation, rotation or session close takes over a
+//! `completed` or `module_error` end still writing its last notices. The
 //! module side is unsubscribed first, freeing its route credit even while the
 //! phone is not reading; then the `subscription_ended` row is written and
 //! `end` is queued. For `completed` and `module_error` the notices the module
@@ -65,7 +67,7 @@ use fed_core::{
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use subc_protocol::BindIdentity;
 use tokio::{
-    sync::{oneshot, watch, Notify, RwLock},
+    sync::{mpsc, oneshot, watch, Notify, RwLock},
     time::Instant,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -838,6 +840,9 @@ pub(crate) struct ServedSubscription {
     /// This subscription's place in the peer's live count in health, given
     /// back with the reason it ended.
     live_count: StdMutex<Option<LiveCount>>,
+    /// Set when a later trigger takes over an end that was waiting for its
+    /// notices to be written: the reason that end reports instead.
+    overridden: StdMutex<Option<String>>,
 }
 
 /// One open subscription counted live in the peer's health. Every opened
@@ -929,6 +934,7 @@ impl ServedSubscription {
             drained: Notify::new(),
             module_error: StdMutex::new(None),
             live_count: StdMutex::new(Some(live_count)),
+            overridden: StdMutex::new(None),
         });
         (served, stop_rx)
     }
@@ -994,9 +1000,9 @@ impl ServedSubscription {
     }
 
     /// Wait until every notice this subscription queued has been written, or
-    /// dropped because the session closed. False when notices are still
-    /// waiting but none of them was written or dropped for `stall`: a slow
-    /// phone that keeps taking notices never runs into it.
+    /// dropped because the session closed or its backlog was discarded. False
+    /// when notices are still waiting but none of them was written or dropped
+    /// for `stall`: a slow phone that keeps taking notices never runs into it.
     async fn wait_drained(&self, stall: Duration) -> bool {
         loop {
             let drained = self.drained.notified();
@@ -1004,7 +1010,7 @@ impl ServedSubscription {
             drained.as_mut().enable();
             {
                 let queue = self.queue();
-                if queue.notices.is_empty() && queue.in_lane == 0 {
+                if queue.discarded || (queue.notices.is_empty() && queue.in_lane == 0) {
                     return true;
                 }
             }
@@ -1099,6 +1105,12 @@ enum Entry {
         ending: Option<&'static str>,
     },
     Open(Arc<ServedSubscription>),
+    /// The module ended the subscription itself (`completed` or
+    /// `module_error`) and its last notices are still being written before
+    /// `end`. It stays here so a trigger that would end an open subscription
+    /// (a revocation, a rotation, the session closing) still applies: that
+    /// trigger discards the backlog and its reason is the one sent.
+    Draining(Arc<ServedSubscription>),
 }
 
 /// Everything a session's [`SubscriptionRelay`] is built from.
@@ -1165,6 +1177,10 @@ pub(crate) struct SubscriptionRelay {
     closing: AtomicBool,
     lane: StdMutex<LaneState>,
     lane_wake: Arc<Notify>,
+    /// Refusals decided while handling an inbound frame, written in order by
+    /// their own task so the session's frame loop never waits for an audit
+    /// row (see [`run_refusals`]).
+    refusals: mpsc::Sender<RefusalJob>,
     /// Stops this relay's background tasks when it is dropped.
     shutdown: CancellationToken,
 }
@@ -1183,6 +1199,7 @@ impl SubscriptionRelay {
         parts: RelayParts,
         own_declared_operations: Option<declared_operations::OwnDeclaredOperations>,
     ) -> Arc<Self> {
+        let (refusals, refusal_jobs) = mpsc::channel(REFUSAL_QUEUE);
         let relay = Arc::new(Self {
             peer_fp: parts.peer.public_key.fingerprint(),
             peer: parts.peer,
@@ -1202,8 +1219,10 @@ impl SubscriptionRelay {
             closing: AtomicBool::new(false),
             lane: StdMutex::new(LaneState::default()),
             lane_wake: Arc::new(Notify::new()),
+            refusals,
             shutdown: CancellationToken::new(),
         });
+        tokio::spawn(run_refusals(Arc::downgrade(&relay), refusal_jobs));
         tokio::spawn(run_notice_pump(
             Arc::downgrade(&relay),
             Arc::clone(&relay.lane_wake),
@@ -1265,15 +1284,47 @@ impl SubscriptionRelay {
     ) {
         let timings = crate::subc::PeerDispatchTimings::new();
         match self.admit(&module, &op, &body) {
-            Err(code) => self.refuse(id, &module, &op, code).await,
+            Err(code) => self.queue_refusal(id, module, op, code).await,
             Ok(admitted) => {
                 if self
                     .start_dispatch(id, &module, &op, admitted, timings)
                     .is_none()
                 {
-                    self.refuse(id, &module, &op, FED_TARGET_UNAVAILABLE).await;
+                    self.queue_refusal(id, module, op, FED_TARGET_UNAVAILABLE)
+                        .await;
                 }
             }
+        }
+    }
+
+    /// Refuse `id` without holding the caller (the session's frame loop) while
+    /// the refusal's audit row is written. Refusals are written in the order
+    /// they were queued, each row before its frame. The queue is bounded, so a
+    /// peer that floods refused subscribes is slowed to the store's pace.
+    async fn queue_refusal(&self, id: u64, module: String, op: String, code: &'static str) {
+        let job = RefusalJob::Refuse {
+            id,
+            module,
+            op,
+            code,
+        };
+        // The refusal task is gone only if it panicked; refuse inline.
+        if let Err(mpsc::error::SendError(RefusalJob::Refuse {
+            id,
+            module,
+            op,
+            code,
+        })) = self.refusals.send(job).await
+        {
+            self.refuse(id, &module, &op, code).await;
+        }
+    }
+
+    /// Wait until every refusal queued so far has been written.
+    async fn flush_refusals(&self) {
+        let (done, flushed) = oneshot::channel();
+        if self.refusals.send(RefusalJob::Flush(done)).await.is_ok() {
+            let _ = flushed.await;
         }
     }
 
@@ -1761,11 +1812,18 @@ impl SubscriptionRelay {
                     entries.insert(id, open);
                     Action::End
                 }
+                // The module already ended it; `end` follows its last notices.
+                Some(draining @ Entry::Draining(_)) => {
+                    entries.insert(id, draining);
+                    Action::Nothing
+                }
                 None => Action::Nothing,
             }
         };
         match action {
-            Action::Cancel { module, op } => self.refuse(id, &module, &op, FED_CANCELLED).await,
+            Action::Cancel { module, op } => {
+                self.queue_refusal(id, module, op, FED_CANCELLED).await
+            }
             Action::End => {
                 self.end(id, END_UNSUBSCRIBED).await;
             }
@@ -1776,7 +1834,11 @@ impl SubscriptionRelay {
     /// End an open subscription with `reason`. Every end of an open
     /// subscription goes through here, and the first trigger wins: it takes
     /// the subscription out of the relay, so a later trigger for the same id
-    /// finds nothing and returns false.
+    /// finds nothing and returns false. The one exception is an end the
+    /// module chose (`completed` or `module_error`) that is still waiting for
+    /// its notices: it stays in the relay as [`Entry::Draining`] until they
+    /// are written, and any later reason that discards a backlog takes it
+    /// over, so a revocation, rotation or session close still applies.
     ///
     /// The module side is unsubscribed and the limits released first, then
     /// the `subscription_ended` row is written and `end` is queued. For
@@ -1786,14 +1848,28 @@ impl SubscriptionRelay {
     /// `lagged` instead. Any other reason discards them before `end`. With
     /// `session_closed` no frame is written at all.
     pub(crate) async fn end(&self, id: u64, reason: &str) -> bool {
+        let drains = reason == END_COMPLETED || reason == END_MODULE_ERROR;
         let served = {
             let mut entries = self.entries();
-            let served = match entries.get(&id) {
-                Some(Entry::Open(served)) => Arc::clone(served),
+            match entries.get(&id) {
+                Some(Entry::Open(served)) => {
+                    let served = Arc::clone(served);
+                    if drains {
+                        entries.insert(id, Entry::Draining(Arc::clone(&served)));
+                    } else {
+                        entries.remove(&id);
+                    }
+                    served
+                }
+                Some(Entry::Draining(served)) if !drains => {
+                    // The draining end's own task reports this reason.
+                    let served = Arc::clone(served);
+                    entries.remove(&id);
+                    Self::override_drain(&served, reason);
+                    return true;
+                }
                 _ => return false,
-            };
-            entries.remove(&id);
-            served
+            }
         };
         self.finish(id, &served, reason).await
     }
@@ -1807,22 +1883,36 @@ impl SubscriptionRelay {
             served.discard();
         }
         if !served.release().await {
+            if drains {
+                // Never leave a draining entry behind in the relay.
+                self.settle_drain(id, served);
+            }
             return false;
         }
-        let reason = if drains && !served.wait_drained(DRAIN_STALL_LIMIT).await {
-            // The session is up but never wrote the backlog. Ending without
-            // it is a `lagged` end: the phone resubscribes from its cursor
-            // and reads what it missed, and no notice follows the `end`.
-            tracing::info!(target: "subscription",
-                "notices of subscription {id} from peer {} were not written for {}s; ending it {END_LAGGED} instead of {reason}",
-                self.peer.name,
-                DRAIN_STALL_LIMIT.as_secs()
-            );
-            served.discard();
-            END_LAGGED
+        let reason: String = if drains {
+            let drained = served.wait_drained(DRAIN_STALL_LIMIT).await;
+            match self.settle_drain(id, served) {
+                // A later trigger took the end over and discarded the backlog.
+                Some(overridden) => overridden,
+                None if !drained => {
+                    // The session is up but never wrote the backlog. Ending
+                    // without it is a `lagged` end: the phone resubscribes from
+                    // its cursor and reads what it missed, and no notice
+                    // follows the `end`.
+                    tracing::info!(target: "subscription",
+                        "notices of subscription {id} from peer {} were not written for {}s; ending it {END_LAGGED} instead of {reason}",
+                        self.peer.name,
+                        DRAIN_STALL_LIMIT.as_secs()
+                    );
+                    served.discard();
+                    END_LAGGED.to_string()
+                }
+                None => reason.to_string(),
+            }
         } else {
-            reason
+            reason.to_string()
         };
+        let reason = reason.as_str();
         served.count_ended(reason);
         let body = if reason == END_MODULE_ERROR {
             served
@@ -1838,6 +1928,36 @@ impl SubscriptionRelay {
             .await;
         self.announce_end(served, reason, body).await;
         true
+    }
+
+    /// Close the wait of a draining end. `None` when it still owned the
+    /// subscription, which it now takes out of the relay; otherwise the reason
+    /// of the trigger that took the end over.
+    fn settle_drain(&self, id: u64, served: &ServedSubscription) -> Option<String> {
+        let mut entries = self.entries();
+        if matches!(
+            entries.get(&id),
+            Some(Entry::Draining(draining)) if std::ptr::eq(Arc::as_ptr(draining), served)
+        ) {
+            entries.remove(&id);
+            return None;
+        }
+        served
+            .overridden
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// Take over the draining end of `served` with `reason`: discard its
+    /// backlog so its own end task stops waiting and reports `reason`. Called
+    /// with the subscription already taken out of the relay.
+    fn override_drain(served: &ServedSubscription, reason: &str) {
+        *served
+            .overridden
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reason.to_string());
+        served.discard();
     }
 
     /// End many open subscriptions with one reason that discards their
@@ -1963,6 +2083,12 @@ impl SubscriptionRelay {
                     open.push(Arc::clone(served));
                     false
                 }
+                // A module-chosen end still writing its last notices: this
+                // reason takes it over, and its own end task reports it.
+                Entry::Draining(served) => {
+                    Self::override_drain(served, reason);
+                    false
+                }
                 Entry::Opening { ending } => {
                     ending.get_or_insert(reason);
                     true
@@ -1976,8 +2102,10 @@ impl SubscriptionRelay {
     }
 
     /// The session is gone: release every subscription's module side and
-    /// record each as ended `session_closed`, without frames.
+    /// record each as ended `session_closed`, without frames. Refusals still
+    /// queued are written first, so none loses its audit row with the relay.
     pub(crate) async fn close_session(&self) {
+        self.flush_refusals().await;
         self.end_all(END_SESSION_CLOSED).await;
     }
 
@@ -1995,7 +2123,9 @@ impl SubscriptionRelay {
             .entries()
             .values()
             .filter_map(|entry| match entry {
-                Entry::Open(served) => Some(Arc::clone(served)),
+                // A draining end is rechecked too: a revocation during its
+                // wait discards the backlog and ends it with the new reason.
+                Entry::Open(served) | Entry::Draining(served) => Some(Arc::clone(served)),
                 _ => None,
             })
             .collect();
@@ -2341,6 +2471,45 @@ impl SubscriptionRelay {
 /// Receipts of laned notices, each resolving to its subscription once the
 /// notice was written or dropped.
 type LanedNotices = FuturesUnordered<BoxFuture<'static, Arc<ServedSubscription>>>;
+
+/// Most refusals waiting for their audit rows before the session's frame
+/// loop waits for room.
+const REFUSAL_QUEUE: usize = 64;
+
+enum RefusalJob {
+    Refuse {
+        id: u64,
+        module: String,
+        op: String,
+        code: &'static str,
+    },
+    /// Resolved once every refusal queued before it was written.
+    Flush(oneshot::Sender<()>),
+}
+
+/// Write queued refusals in order: each audit row, then its frame. The task
+/// holds the relay weakly, so it never keeps a closed session alive; it ends
+/// when the relay, and with it the queue's sender, is dropped.
+async fn run_refusals(relay: Weak<SubscriptionRelay>, mut jobs: mpsc::Receiver<RefusalJob>) {
+    while let Some(job) = jobs.recv().await {
+        match job {
+            RefusalJob::Refuse {
+                id,
+                module,
+                op,
+                code,
+            } => {
+                let Some(relay) = relay.upgrade() else {
+                    return;
+                };
+                relay.refuse(id, &module, &op, code).await;
+            }
+            RefusalJob::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
 
 /// The body of `end {module_error}`: the module's error body rewrapped as for
 /// a call's error terminal, so a module cannot forge a `fed_` code. A body
@@ -3248,6 +3417,37 @@ mod tests {
         fixture.cleanup();
     }
 
+    // A refused subscribe must not hold the session's frame loop while its
+    // audit row waits for the store: `on_subscribe` returns at once, and the
+    // refusal frame still goes out only after its row is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_subscribe_does_not_hold_the_frame_loop_on_its_audit_row() {
+        let mut fixture = Fixture::new(16);
+        // SQLite's write lock, taken from a second connection, makes the
+        // refusal row wait. The store's busy timeout is 5 s, longer than the
+        // bound below, so an inline append would still be waiting.
+        let writer = rusqlite::Connection::open(fixture.dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let returned = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.subscribe_to(1, "other", WATCH, BODY),
+        )
+        .await;
+        let early_frame = fixture.sent.try_recv().ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            returned.is_ok(),
+            "the refusal held the frame loop while its row waited for the store"
+        );
+        assert!(
+            early_frame.is_none(),
+            "the refusal frame went out before its row: {early_frame:?}"
+        );
+        fixture
+            .expect_refused_undispatched(1, FED_UNKNOWN_MODULE)
+            .await;
+        fixture.cleanup();
+    }
     #[tokio::test]
     async fn consumed_subscribe_is_refused_not_exposed_before_dispatch() {
         let mut fixture = Fixture::new(8);

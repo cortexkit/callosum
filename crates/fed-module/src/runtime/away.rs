@@ -408,11 +408,13 @@ impl PeerLink {
                 entry.away_since_ms = Some(since);
             }
         }
+        self.shared.health.remote_providers_changed();
         Ok(())
     }
 
     pub(super) async fn forget_catalog(&self) {
         self.admission.lock_state().away_since_ms = None;
+        self.shared.health.remote_providers_changed();
         if let Some((peer, store)) = self.admission.exposure_context.as_ref() {
             let peer = *peer;
             let store = Arc::clone(store);
@@ -434,6 +436,7 @@ impl PeerLink {
             .as_u64()
             .unwrap_or_else(unix_now_ms);
         self.admission.lock_state().away_since_ms = Some(since);
+        self.shared.health.remote_providers_changed();
         self.machine_notice("away");
         let store = Arc::clone(&self.shared.store);
         let result = run_blocking("mark peer catalog away", move || {

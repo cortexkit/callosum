@@ -278,6 +278,29 @@ async fn fallback_notices_retirement_by_a_separate_connection() {
     watch.close().await;
 }
 
+/// A burst of pairing signals costs at most two reads: the first change is
+/// read at once and everything inside the notice interval after it is folded
+/// into one more read.
+#[tokio::test]
+async fn a_burst_of_pairing_signals_is_folded_into_two_reads() {
+    let f = Fixture::new(Some("computer"));
+    let mut watch = f.watch(None, SIGNAL_ONLY);
+    watch.next().await;
+    let before = f.runtime.inventory_read_count();
+    for _ in 0..50 {
+        f.runtime.management_signals().pairing_changed();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Long enough for the folded read at the end of the notice interval.
+    tokio::time::sleep(crate::devices_watch::NOTICE_INTERVAL + Duration::from_millis(500)).await;
+    let reads = f.runtime.inventory_read_count() - before;
+    assert!(
+        (1..=2).contains(&reads),
+        "{reads} reads for one burst of 50 signals"
+    );
+    watch.close().await;
+}
+
 #[tokio::test]
 async fn class_backfill_notifies_only_a_vault_watch() {
     let f = Fixture::new(None);

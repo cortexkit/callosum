@@ -330,7 +330,9 @@ impl FedStore {
         candidates: &[Candidate],
     ) -> Result<(), StoreError> {
         let row = prepare_candidate_row(peer_pubkey, candidates)?;
-        with_write_transaction(self, |tx| replace_candidate_row(tx, &row))
+        with_write_transaction(self, |tx| replace_candidate_row(tx, &row))?;
+        self.management_signals.addresses_changed();
+        Ok(())
     }
 
     /// Atomically replace candidate overlays from one authoritative registry snapshot.
@@ -354,7 +356,9 @@ impl FedStore {
                 replace_candidate_row(tx, row)?;
             }
             Ok(())
-        })
+        })?;
+        self.management_signals.addresses_changed();
+        Ok(())
     }
 
     /// [`Self::rdv_apply_authoritative_registry_snapshot_bound`] with no
@@ -670,7 +674,9 @@ impl FedStore {
         present: &[PublicKey],
     ) -> Result<(), StoreError> {
         self.store
-            .with_conn(|conn| purge_candidates_absent_from(conn, present))
+            .with_conn(|conn| purge_candidates_absent_from(conn, present))?;
+        self.management_signals.addresses_changed();
+        Ok(())
     }
 
     /// Load the locally persisted rendezvous candidate overlay for one peer.

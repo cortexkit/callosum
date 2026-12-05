@@ -59,7 +59,7 @@ impl FedStore {
         share: &str,
         operations: Option<&BTreeSet<String>>,
     ) -> Result<SharingWrite, StoreError> {
-        self.store.with_conn(|conn| {
+        let write = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             // A CLI pairing can commit before the runtime publishes the new
             // roster. An older prompt must not write into the new pairing.
@@ -80,7 +80,13 @@ impl FedStore {
                 rusqlite::params![peer.to_hex(), module, share, json, crate::sharing::operation_digest(operations), kind])?;
             tx.commit()?;
             Ok(SharingWrite::Saved)
-        })
+        })?;
+        if matches!(write, SharingWrite::Saved) {
+            // A switch is part of the pairing's state: wake the watches that
+            // show it (`callosum.paired_devices_watch` reports each switch).
+            self.management_signals.pairing_changed();
+        }
+        Ok(write)
     }
 }
 

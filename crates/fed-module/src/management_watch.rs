@@ -33,6 +33,9 @@ pub struct Signals {
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
     device_configuration: watch::Sender<u64>,
+    /// Peer addresses changed: rendezvous candidates or live hub offers.
+    /// Presence traffic, so only the watches that show addresses follow it.
+    addresses: watch::Sender<u64>,
 }
 /// Run one local management read on the blocking pool. These reads hold no
 /// state worth keeping across a failure, so a panicked or cancelled lookup
@@ -93,11 +96,27 @@ impl Signals {
     pub(crate) fn subscribe_remote_pairing(&self) -> watch::Receiver<u64> {
         self.remote_pairing.subscribe()
     }
-    pub(crate) fn registry_changed(&self, cards_changed: bool) {
-        self.pairing_changed();
+    /// A registry write committed. `pairing_changed` is false when it changed
+    /// only timestamps or addresses, which the pairing watches do not show.
+    /// Addresses are always announced: a registry write can carry candidates.
+    pub(crate) fn registry_changed(&self, cards_changed: bool, pairing_changed: bool) {
+        if pairing_changed {
+            self.pairing_changed();
+        }
+        self.addresses_changed();
         if cards_changed {
             self.approvals_changed();
         }
+    }
+    pub(crate) fn has_pairing_listener(&self) -> bool {
+        self.candidates.receiver_count() != 0
+    }
+    pub(crate) fn addresses_changed(&self) {
+        self.addresses
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn subscribe_addresses(&self) -> watch::Receiver<u64> {
+        self.addresses.subscribe()
     }
     pub(crate) fn approvals_changed(&self) {
         self.approvals
@@ -328,9 +347,17 @@ where
     Snapshot: Future<Output = HandlerOutcome>,
     Revision: Future<Output = Option<i64>>,
 {
+    let mut last_read: Option<Instant> = None;
     loop {
+        if let Some(read_at) = last_read {
+            // Fold a burst of signals (every registry or roster write raises
+            // one) into one read per notice interval.
+            tokio::time::sleep_until(read_at + crate::devices_watch::NOTICE_INTERVAL).await;
+        }
         changes.borrow_and_update();
-        match read_snapshot().await {
+        let snapshot = read_snapshot().await;
+        last_read = Some(Instant::now());
+        match snapshot {
             HandlerOutcome::Response(body) => {
                 snapshots
                     .send_replace(Some(serde_json::from_slice(&body).expect("candidate JSON")));

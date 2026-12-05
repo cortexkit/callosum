@@ -142,10 +142,16 @@ pub async fn handle_watch_value(
         |notice| async move { ctx.emit(notice).await.is_ok() },
         crate::devices_watch::until_ended(runtime, ctx),
         crate::devices_watch::NOTICE_INTERVAL,
+        crate::devices_watch::SIGNALLED_BACKSTOP,
     )
     .await
 }
 
+/// The watch re-reads when the inventory can have changed: a roster,
+/// tombstone, registry or peer-runtime change (the pairing signal), or a
+/// paired computer's re-exported providers or away state changing, which is
+/// how a computer going away and coming back reaches prefrontal within the
+/// notice interval. `backstop` covers writes by another process.
 pub(crate) async fn serve_watch<E, EF>(
     runtime: Option<&Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
@@ -153,6 +159,7 @@ pub(crate) async fn serve_watch<E, EF>(
     emit: E,
     ended: impl Future<Output = ()>,
     interval: Duration,
+    backstop: Duration,
 ) -> HandlerOutcome
 where
     E: FnMut(Vec<u8>) -> EF,
@@ -161,8 +168,20 @@ where
     if let Err(refusal) = check_request(caller, value, REMOTE_PROVIDERS_WATCH_OPERATION) {
         return refusal;
     }
-    crate::devices_watch::run_with_key(|| read_reply(runtime), emit, ended, interval, change_key)
-        .await
+    let signals = match runtime {
+        Some(runtime) => runtime.remote_providers_change_signals(),
+        None => crate::devices_watch::ChangeSignals::default(),
+    };
+    crate::devices_watch::run_on_signals(
+        || read_reply(runtime),
+        emit,
+        ended,
+        signals,
+        interval,
+        backstop,
+        change_key,
+    )
+    .await
 }
 
 #[cfg(test)]

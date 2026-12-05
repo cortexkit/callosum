@@ -1850,7 +1850,8 @@ impl PeerAdmission {
             // DRAIN retires admission but deliberately does not cancel a
             // provider future: serving-side ledgered work owns its own terminal
             // deadline and must not be turned into a manufactured ambiguity.
-            provider.lifecycle = ProviderLifecycle::Draining;
+            // Only re-exported watches stop at the drain's start.
+            provider.begin_draining();
         }
         if hard_fence {
             state.membership_token.cancel();
@@ -1862,6 +1863,7 @@ impl PeerAdmission {
         drop(state);
         self.mirror_gate(&gate);
         self.publish_authority_change();
+        self.publish_remote_providers_change();
         true
     }
 
@@ -1872,7 +1874,7 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let mut state = self.lock_state();
         for provider in state.providers.values_mut() {
-            provider.lifecycle = ProviderLifecycle::Draining;
+            provider.begin_draining();
         }
         if hard_fence {
             Self::close_session_admission_locked(&mut state, SENDER_MEMBERSHIP_FENCED_BYE);
@@ -1880,6 +1882,7 @@ impl PeerAdmission {
             Self::close_gate_locked(&mut state, FED_SUSPENDED_BYE);
         }
         self.publish_gate_state(state);
+        self.publish_remote_providers_change();
     }
 
     pub(super) fn effective_verified(&self) -> bool {
@@ -2305,6 +2308,7 @@ impl PeerAdmission {
                 accepted_futures: 0,
                 serve_terminated: false,
                 force_cancel: CancellationToken::new(),
+                drain_started: CancellationToken::new(),
             },
         );
         Some(generation)
@@ -2392,11 +2396,20 @@ impl PeerAdmission {
     pub(super) fn freeze_provider(&self, generation: u64) {
         let mut state = self.lock_state();
         if let Some(provider) = state.providers.get_mut(&generation) {
-            provider.lifecycle = ProviderLifecycle::Draining;
+            provider.begin_draining();
         }
         drop(state);
         self.forget_machine_provider(generation);
         self.changed.notify_waiters();
+        self.publish_remote_providers_change();
+    }
+
+    /// Wake `callosum.remote_providers_watch`: this peer's re-exported
+    /// providers or its away state changed.
+    pub(super) fn publish_remote_providers_change(&self) {
+        if let Some((health, _, _)) = &self.health {
+            health.remote_providers_changed();
+        }
     }
 
     pub(super) fn provider_task_terminated(&self, generation: u64) {
@@ -2518,6 +2531,7 @@ impl PeerAdmission {
             authority: Arc::clone(self),
             provider_generation: generation,
             force_cancel: provider.force_cancel.clone(),
+            drain_started: provider.drain_started.clone(),
             facts,
         })
     }
@@ -3065,10 +3079,11 @@ impl PeerAdmission {
             .catalog_rejected = true;
         state.away_since_ms = None;
         for provider in state.providers.values_mut() {
-            provider.lifecycle = ProviderLifecycle::Draining;
+            provider.begin_draining();
         }
         drop(state);
         self.changed.notify_waiters();
+        self.publish_remote_providers_change();
         true
     }
 

@@ -485,29 +485,94 @@ pub(super) fn with_registry_write_transaction<T>(
     affected_peer: Option<PublicKey>,
     f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
 ) -> Result<T, StoreError> {
-    let (result, cards_changed) = with_write_transaction(store, |tx| {
+    let (result, cards_changed, pairing_changed) = with_write_transaction(store, |tx| {
         // The hub keeps its receiver during reconnect grace so cached cards
         // still invalidate on relevant writes. A cold hub reads fresh cards.
-        if !store.management_signals.has_approvals_listener() {
-            return f(tx).map(|result| (result, false));
+        let cards_listener = store.management_signals.has_approvals_listener();
+        let pairing_listener = store.management_signals.has_pairing_listener();
+        if !cards_listener && !pairing_listener {
+            return f(tx).map(|result| (result, false, true));
         }
         let peer = affected_peer.map(|key| key.to_hex());
         let before = registry_card_facts(tx, peer.as_deref());
+        let pairing_before = pairing_listener.then(|| registry_pairing_facts(tx, peer.as_deref()));
         let result = f(tx)?;
         let after = registry_card_facts(tx, peer.as_deref());
+        let pairing_after = pairing_listener.then(|| registry_pairing_facts(tx, peer.as_deref()));
         // A notification must not change whether the registry commit succeeds.
-        // If its projection cannot be read, conservatively refresh the cards.
-        let changed = match (before, after) {
+        // If reading the registry facts fails, conservatively wake their readers.
+        let cards_changed = match (&before, &after) {
             (Ok(before), Ok(after)) => before != after,
             _ => true,
         };
-        Ok((result, changed))
+        let pairing_changed = cards_changed
+            || match (pairing_before, pairing_after) {
+                (Some(Ok(before)), Some(Ok(after))) => before != after,
+                _ => true,
+            };
+        Ok((result, cards_listener && cards_changed, pairing_changed))
     })?;
-    store.management_signals.registry_changed(cards_changed);
+    store
+        .management_signals
+        .registry_changed(cards_changed, pairing_changed);
     Ok(result)
 }
 
 type RegistryCardFacts = Vec<Vec<Vec<rusqlite::types::Value>>>;
+
+/// What the pairing watches (pairing candidates, peer keys, device access)
+/// read from the tables a registry write can touch, beyond the card facts:
+/// everything except timestamps and addresses, so presence traffic that only
+/// refreshes those does not wake them. A one-peer write reads only that
+/// peer's rows, as [`registry_card_facts`] does.
+fn registry_pairing_facts(
+    conn: &rusqlite::Connection,
+    peer: Option<&str>,
+) -> rusqlite::Result<RegistryCardFacts> {
+    let mut facts = vec![registry_rows(
+        conn,
+        "SELECT id, path, vault FROM qr_credential_selector ORDER BY id",
+        None,
+    )?];
+    let (platform, tombstones) = if peer.is_some() {
+        (
+            "WHERE peer_pubkey_hex = ?1",
+            "WHERE x25519_pubkey_hex = ?1 ORDER BY row_id",
+        )
+    } else {
+        ("ORDER BY peer_pubkey_hex", "ORDER BY row_id")
+    };
+    facts.push(registry_rows(
+        conn,
+        &format!(
+            "SELECT peer_pubkey_hex, enrollment_id, supersession_generation, capabilities FROM rdv_registry_platform {platform}"
+        ),
+        peer,
+    )?);
+    facts.push(registry_rows(
+        conn,
+        &format!(
+            "SELECT x25519_pubkey_hex, record_json, supersession_generation FROM rdv_tombstones {tombstones}"
+        ),
+        peer,
+    )?);
+    Ok(facts)
+}
+
+fn registry_rows(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    peer: Option<&str>,
+) -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+    let mut statement = conn.prepare(sql)?;
+    let columns = statement.column_count();
+    let rows = statement.query_map(rusqlite::params_from_iter(peer), |row| {
+        (0..columns)
+            .map(|index| row.get::<_, rusqlite::types::Value>(index))
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    rows.collect()
+}
 
 /// Addresses, timestamps and transport sequence numbers cannot change a card.
 /// Compare only account membership, labels, lineage and key bindings so normal
@@ -516,21 +581,16 @@ fn registry_card_facts(
     conn: &rusqlite::Connection,
     peer: Option<&str>,
 ) -> rusqlite::Result<RegistryCardFacts> {
-    let read = |sql: &str, peer: Option<&str>| {
-        let mut statement = conn.prepare(sql)?;
-        let columns = statement.column_count();
-        let rows = statement.query_map(rusqlite::params_from_iter(peer), |row| {
-            (0..columns)
-                .map(|index| row.get::<_, rusqlite::types::Value>(index))
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-    };
     // A one-peer write can also invalidate the selected account's snapshot.
     // Include these single-row facts even when the per-peer lookups use an index.
     let mut facts = vec![
-        read("SELECT binding FROM qr_account_snapshot ORDER BY id", None)?,
-        read(
+        registry_rows(
+            conn,
+            "SELECT binding FROM qr_account_snapshot ORDER BY id",
+            None,
+        )?,
+        registry_rows(
+            conn,
             "SELECT own_pubkey_hex, name, binding FROM rdv_own_registry_name ORDER BY id",
             None,
         )?,
@@ -555,7 +615,8 @@ fn registry_card_facts(
             "rdv_supersession",
         ),
     ] {
-        facts.push(read(
+        facts.push(registry_rows(
+            conn,
             &format!("SELECT {columns} FROM {table} {restriction}"),
             peer,
         )?);

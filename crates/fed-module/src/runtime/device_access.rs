@@ -692,6 +692,8 @@ async fn read_reply(
     runtime: Arc<RendezvousRuntime>,
     fingerprint: String,
 ) -> Result<Vec<u8>, HandlerOutcome> {
+    #[cfg(test)]
+    runtime.count_inventory_read();
     run_blocking("device access read", move || {
         runtime
             .read_device_access(&fingerprint)
@@ -762,6 +764,7 @@ where
             () = &mut ended => return HandlerOutcome::Streamed,
             result = read_reply(Arc::clone(runtime), params.fingerprint.clone()) => result,
         };
+        let read_at = tokio::time::Instant::now();
         match reply {
             Ok(body) if last.as_ref() != Some(&body) => {
                 last = Some(body.clone());
@@ -780,6 +783,12 @@ where
             _ = device_changes.changed() => {},
             _ = pairing.changed() => {},
             () = tokio::time::sleep(crate::management_watch::LOCAL_BACKSTOP) => {},
+        }
+        // Fold a burst of signals (every registry or roster write raises a
+        // pairing signal) into one read per notice interval.
+        tokio::select! {
+            () = &mut ended => return HandlerOutcome::Streamed,
+            () = tokio::time::sleep_until(read_at + crate::devices_watch::NOTICE_INTERVAL) => {},
         }
     }
 }

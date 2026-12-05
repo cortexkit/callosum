@@ -570,16 +570,18 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
             },
             cancel.cancelled(),
             Duration::from_millis(25),
+            // No backstop within the test: each notice must come from a change signal.
+            Duration::from_secs(3600),
         )
         .await
     });
-    async fn next(received: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
+    async fn next(received: &mut tokio::sync::mpsc::Receiver<Value>, change: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(30), received.recv())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| panic!("no notice for {change}"))
             .unwrap()
     }
-    let initial = next(&mut received).await;
+    let initial = next(&mut received, "the open").await;
     assert_eq!(initial["devices"][0]["shares"][2]["enabled"], false);
     assert_eq!(
         initial,
@@ -607,32 +609,80 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
         "vault",
         "federation.remote_token",
     );
-    let enabled = next(&mut received).await;
+    let enabled = next(&mut received, "the claustrum switch").await;
     assert_eq!(enabled["devices"][0]["shares"][2]["enabled"], true);
+    // Ceremonies commit through another SQLite connection, as `ck` does. The
+    // daemon's roster refresh is what announces such a commit to the watch.
     fixture.pair(peer, Some(DeviceClass::Computer));
-    let repaired = next(&mut received).await;
+    runtime.refresh_roster_from_store().await;
+    let repaired = next(&mut received, "the re-pair").await;
     assert_ne!(
         repaired["devices"][0]["pairing_id"],
         enabled["devices"][0]["pairing_id"]
     );
     assert_eq!(repaired["devices"][0]["shares"][2]["enabled"], true);
     fixture.pair(peer, Some(DeviceClass::Phone));
-    let phone = next(&mut received).await;
+    runtime.refresh_roster_from_store().await;
+    let phone = next(&mut received, "the class change").await;
     assert_eq!(phone["devices"][0]["class"], "phone");
     assert_eq!(
         phone["devices"][0]["shares"],
         json!([{"share":"phone_only", "enabled":false}])
     );
     fixture.store.roster_delete(peer).unwrap();
-    assert_eq!(next(&mut received).await["devices"], json!([]));
-    fixture.pair(peer, Some(DeviceClass::Computer));
+    runtime.refresh_roster_from_store().await;
     assert_eq!(
-        next(&mut received).await["devices"]
+        next(&mut received, "the unpair").await["devices"],
+        json!([])
+    );
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    runtime.refresh_roster_from_store().await;
+    assert_eq!(
+        next(&mut received, "the second pairing").await["devices"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+/// The watch re-reads when its inputs change, not on a timer: with nothing
+/// changing it does not read again, however short its notice interval.
+#[tokio::test]
+async fn watch_does_not_reread_while_nothing_changes() {
+    use tokio_util::sync::CancellationToken;
+    let fixture = Fixture::new();
+    let peer = key(21);
+    fixture.pair(peer, Some(DeviceClass::Computer));
+    let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
+    let (send, mut received) = tokio::sync::mpsc::channel(16);
+    let ended = CancellationToken::new();
+    let cancel = ended.clone();
+    let serving = Arc::clone(&runtime);
+    let keypair = Arc::clone(&fixture.keypair);
+    let task = tokio::spawn(async move {
+        serve_watch(
+            Some(&serving),
+            Some(&keypair),
+            Some(&caller()),
+            &watch_request(),
+            |bytes| std::future::ready(send.try_send(bytes).is_ok()),
+            cancel.cancelled(),
+            Duration::from_millis(25),
+            crate::devices_watch::SIGNALLED_BACKSTOP,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let after_first = runtime.inventory_read_count();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let reads = runtime.inventory_read_count() - after_first;
+    assert!(reads <= 1, "an idle watch read {reads} times in 500 ms");
     ended.cancel();
     assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
 }
@@ -655,6 +705,7 @@ async fn watch_once(
         },
         std::future::pending(),
         crate::devices_watch::NOTICE_INTERVAL,
+        crate::devices_watch::SIGNALLED_BACKSTOP,
     )
     .await;
     match outcome {
@@ -734,6 +785,7 @@ async fn watch_initial_snapshot_equals_read_and_checks_the_same_refusals_in_orde
         |_| async { panic!("no notice without identity") },
         std::future::pending(),
         crate::devices_watch::NOTICE_INTERVAL,
+        crate::devices_watch::SIGNALLED_BACKSTOP,
     )
     .await;
     assert_eq!(response(missing_identity)["code"], "fed_not_ready");
@@ -1351,6 +1403,7 @@ async fn watch_observes_tombstone_append_and_supersession_without_roster_changes
             },
             cancel.cancelled(),
             Duration::from_millis(25),
+            crate::devices_watch::SIGNALLED_BACKSTOP,
         )
         .await
     });

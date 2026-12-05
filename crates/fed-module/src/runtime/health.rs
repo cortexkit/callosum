@@ -31,6 +31,7 @@ impl Default for HealthState {
             serving_subscriptions: crate::subscription::SubscriptionLimits::new(),
             release_builds: std::sync::Mutex::new(HashMap::new()),
             own_record_sessions: Arc::default(),
+            remote_providers: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),
             #[cfg(test)]
@@ -213,6 +214,16 @@ impl HealthState {
     /// The process's per-peer subscription limits.
     pub(crate) fn serving_subscriptions(&self) -> &Arc<crate::subscription::SubscriptionLimits> {
         &self.serving_subscriptions
+    }
+
+    /// A paired computer's re-exported providers or away state changed.
+    pub(crate) fn remote_providers_changed(&self) {
+        self.remote_providers
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_remote_providers(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.remote_providers.subscribe()
     }
 
     /// Make `flag` the peer's current session's release-build mark, replacing

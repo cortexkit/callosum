@@ -17,14 +17,22 @@
 //! read happens on an async worker.
 
 use crate::{devices_read, runtime::RendezvousRuntime, DEVICES_WATCH_OPERATION};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use subc_client_rs::{HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
+use tokio::sync::watch;
 
 /// Shortest time between two notices, and how often the inventory is re-read
 /// while nothing changes.
 pub const NOTICE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a watch driven by change signals goes without a signal before it
+/// re-reads anyway. It catches what no signal reports: a write by another
+/// process (the `ck` CLI opens the store itself) and inputs that change with
+/// time alone, such as an expiring address.
+pub(crate) const SIGNALLED_BACKSTOP: Duration = Duration::from_secs(30);
 
 /// Per-device fields that change without anything a client shows changing:
 /// the tunnel transition time, the last authenticated inbound record and the
@@ -192,6 +200,125 @@ where
             () = &mut ended => return HandlerOutcome::Streamed,
             snapshot = read() => snapshot,
         };
+        let snapshot = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(refusal) => return refusal,
+        };
+        let key = change_key(&snapshot);
+        if last_sent.as_ref() == Some(&key) {
+            continue;
+        }
+        let body = serde_json::to_vec(&snapshot).expect("inventory snapshot serializes");
+        let delivered = tokio::select! {
+            biased;
+            () = &mut ended => return HandlerOutcome::Streamed,
+            delivered = emit(body) => delivered,
+        };
+        if !delivered {
+            return HandlerOutcome::Streamed;
+        }
+        last_sent = Some(key);
+    }
+}
+
+/// One input a signal-driven watch follows: a `watch` channel whose new
+/// value only means "read again".
+trait ChangeSignal: Send {
+    /// Treat the current value as seen, so only a later change wakes.
+    fn mark_seen(&mut self);
+    /// Resolves at the next change. A channel whose sender is gone never
+    /// changes again, so it never resolves.
+    fn changed(&mut self) -> BoxFuture<'_, ()>;
+}
+
+impl<T: Send + Sync + 'static> ChangeSignal for watch::Receiver<T> {
+    fn mark_seen(&mut self) {
+        drop(self.borrow_and_update());
+    }
+
+    fn changed(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if watch::Receiver::changed(self).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
+
+/// The change signals one watch follows.
+#[derive(Default)]
+pub(crate) struct ChangeSignals(Vec<Box<dyn ChangeSignal>>);
+
+impl ChangeSignals {
+    pub(crate) fn with<T: Send + Sync + 'static>(mut self, signal: watch::Receiver<T>) -> Self {
+        self.0.push(Box::new(signal));
+        self
+    }
+
+    fn mark_seen(&mut self) {
+        for signal in &mut self.0 {
+            signal.mark_seen();
+        }
+    }
+
+    async fn changed(&mut self) {
+        if self.0.is_empty() {
+            return std::future::pending().await;
+        }
+        futures_util::future::select_all(self.0.iter_mut().map(|signal| signal.changed())).await;
+    }
+}
+
+/// The watch loop for an inventory whose inputs announce their changes.
+///
+/// The first snapshot is sent as soon as it is read. After that the loop
+/// reads again only when one of `signals` changed, or when `backstop` passed
+/// without any, and never sooner than `interval` after the previous read: a
+/// burst of signals inside that window is folded into one read. As in
+/// [`run_with_key`], a snapshot is sent only when its `change_key` differs
+/// from the last one sent, and a failed read ends the watch with its refusal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_on_signals<R, RF, E, EF>(
+    mut read: R,
+    mut emit: E,
+    ended: impl Future<Output = ()>,
+    mut signals: ChangeSignals,
+    interval: Duration,
+    backstop: Duration,
+    change_key: impl Fn(&Value) -> Value,
+) -> HandlerOutcome
+where
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<Value, HandlerOutcome>>,
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    tokio::pin!(ended);
+    let mut last_sent: Option<Value> = None;
+    let mut last_read: Option<tokio::time::Instant> = None;
+    loop {
+        if let Some(read_at) = last_read {
+            tokio::select! {
+                biased;
+                () = &mut ended => return HandlerOutcome::Streamed,
+                () = signals.changed() => {}
+                () = tokio::time::sleep_until(read_at + backstop) => {}
+            }
+            tokio::select! {
+                biased;
+                () = &mut ended => return HandlerOutcome::Streamed,
+                () = tokio::time::sleep_until(read_at + interval) => {}
+            }
+        }
+        // Seen before the read starts, so a change made during the read wakes
+        // the next one.
+        signals.mark_seen();
+        let snapshot = tokio::select! {
+            biased;
+            () = &mut ended => return HandlerOutcome::Streamed,
+            snapshot = read() => snapshot,
+        };
+        last_read = Some(tokio::time::Instant::now());
         let snapshot = match snapshot {
             Ok(snapshot) => snapshot,
             Err(refusal) => return refusal,

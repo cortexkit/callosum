@@ -532,6 +532,10 @@ async fn candidate_watch_backstop_skips_a_signalled_change_but_finds_an_external
     revision.set(2);
     signal.send_replace(1);
     assert!(futures_util::poll!(&mut updates).is_pending());
+    // Reads are at least one notice interval apart, so the signalled change
+    // is read when the interval after the first read has passed.
+    tokio::time::advance(crate::devices_watch::NOTICE_INTERVAL + Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(&mut updates).is_pending());
     assert_eq!(snapshots_read.get(), 2);
 
     let revision_reads_before_backstop = revisions_read.get();
@@ -551,6 +555,71 @@ async fn candidate_watch_backstop_skips_a_signalled_change_but_finds_an_external
         snapshots_read.get(),
         3,
         "backstop missed an unsignalled write"
+    );
+}
+
+/// A burst of pairing signals costs at most two candidate reads: the first
+/// change is read at once and the rest of the burst is folded into one more.
+#[tokio::test]
+async fn candidate_watch_folds_a_burst_of_pairing_signals_into_two_reads() {
+    use std::future::ready;
+    let (signal, changes) = watch::channel(0u64);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&reads);
+    let updates = tokio::spawn(async move {
+        let (snapshots, _notices) = watch::channel(None);
+        candidate_updates(
+            changes,
+            &snapshots,
+            1,
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                ready(HandlerOutcome::Response(b"{}".to_vec()))
+            },
+            || ready(Some(1)),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while reads.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first snapshot was never read");
+    for revision in 1..=50 {
+        signal.send_replace(revision);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    // Long enough for the folded read at the end of the notice interval.
+    tokio::time::sleep(crate::devices_watch::NOTICE_INTERVAL + Duration::from_millis(500)).await;
+    let burst_reads = reads.load(Ordering::SeqCst) - 1;
+    assert!(
+        (1..=2).contains(&burst_reads),
+        "{burst_reads} reads for one burst of 50 signals"
+    );
+    updates.abort();
+}
+
+/// Registry writes that change only timestamps are presence traffic: they
+/// must not wake the pairing watches, while a change those watches show
+/// (here a device's registry name) still does.
+#[test]
+fn registry_timestamp_churn_does_not_wake_pairing_watches() {
+    let f = Fixture::new();
+    let peer = PublicKey::from_hex(&"11".repeat(32)).unwrap();
+    registry(&f, peer, "Build box");
+    let mut changes = f.store.management_signals.subscribe_pairing();
+    changes.borrow_and_update();
+    registry(&f, peer, "Build box");
+    assert!(
+        !changes.has_changed().unwrap(),
+        "an unchanged registry snapshot woke the pairing watches"
+    );
+    registry(&f, peer, "Renamed box");
+    assert!(
+        changes.has_changed().unwrap(),
+        "a renamed device must wake them"
     );
 }
 
@@ -897,6 +966,7 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
         2,
         "replayed snapshot sends no cloud request"
     );
+    let mut address_watches = f.store.management_signals.subscribe_addresses();
     let mut candidates = f.store.management_signals.candidates.subscribe();
     let addresses = [Candidate {
         kind: CandidateKind::Public,
@@ -919,8 +989,13 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
         .unwrap();
     settle().await;
     assert!(
-        candidates.has_changed().unwrap(),
-        "address commits still wake candidates"
+        address_watches.has_changed().unwrap(),
+        "address commits still wake the watches that show addresses"
+    );
+    address_watches.borrow_and_update();
+    assert!(
+        !candidates.has_changed().unwrap(),
+        "address commits do not wake the pairing watches, which show no addresses"
     );
     candidates.borrow_and_update();
     assert_eq!(
