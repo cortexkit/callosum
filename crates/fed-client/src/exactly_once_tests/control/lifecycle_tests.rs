@@ -170,3 +170,39 @@ async fn control_retires_old_session_after_account_change() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn control_requires_the_registry_barrier_after_hello() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let (statuses, mut reports) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        statuses: Some(statuses),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        cloud.changing_credentials(false),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let service = async {
+        let _ws = cloud.accept_hello().await;
+        assert_eq!(reports.recv().await, Some(ControlStatus::Connected));
+        tokio::time::pause();
+        // The socket remains open, but the service never launches its dispatcher.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    };
+    timeout(GUARD, async {
+        tokio::select! {
+            result = client.run_once(&mut requests, None) => assert!(
+                matches!(result, Err(ControlError::Protocol(ref reason)) if reason.contains("registry snapshot timeout")),
+                "{result:?}"
+            ),
+            () = service => panic!("a transport without a registry snapshot never timed out"),
+        }
+    }).await.unwrap();
+}

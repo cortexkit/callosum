@@ -78,6 +78,7 @@ use fed_core::rdv::message::{MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
 // service to send its challenge promptly.
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(30);
 const CONTROL_PONG_STALENESS: Duration = Duration::from_secs(10);

@@ -770,6 +770,7 @@ where
     W::Error: fmt::Display,
     E: fmt::Display,
 {
+    *progress.healthy_since = None;
     let result = async {
         if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
             return Ok(());
@@ -801,7 +802,7 @@ where
         // resync mark must be durable before the loop accepts freshness or reports Connected.
         client.host.commit_reconnect(reconnect_generation).await?;
         client.host.status(ControlStatus::Connected);
-        *progress.healthy_since = Some(Instant::now());
+        let barrier_deadline = Instant::now() + CONTROL_BARRIER_TIMEOUT;
         // The count is what this node SENT, returned by send_candidate_update.
         // `state.local_candidates` is NOT that: it is the service's mirror of us,
         // assigned only from the registry row matching our own key, which arrives
@@ -834,11 +835,19 @@ where
         let serving = candidate_updates.is_some();
         let mut candidate_producer_open = serving;
         loop {
+            // The cursor is seeded by the first signed snapshot. Only start
+            // healthy time once its handler has completed successfully.
+            if state.server_cursor.expected_next.is_some() {
+                progress.healthy_since.get_or_insert_with(Instant::now);
+            }
             if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
                 return Ok(());
             }
             tokio::select! {
                 () = client.shutdown.cancelled() => return Ok(()),
+                () = sleep_until(barrier_deadline), if state.server_cursor.expected_next.is_none() => {
+                    return Err(ControlError::Protocol("registry snapshot timeout".into()));
+                }
                 _ = candidate_retry.tick(), if !state.pending_candidates.is_empty() => {
                     retry_pending_candidates(ws, client.host, &mut state).await?;
                 }

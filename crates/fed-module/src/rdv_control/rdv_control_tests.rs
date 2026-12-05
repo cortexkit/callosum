@@ -683,6 +683,7 @@ async fn long_connected_clean_eof_resets_backoff_after_authentication() {
     let (_relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_sender, mut updates) = watch::channel(CandidateSet::empty());
     let mut socket = ScriptedControlSocket::ponging(Duration::ZERO, 10);
+    socket.incoming.push_back(barrier_snapshot_frame(&key));
     let mut healthy_since = None;
     run_authenticated_control_session(
         &mut socket,
@@ -1634,6 +1635,14 @@ async fn run_liveness_session(
     runtime: &Arc<RendezvousRuntime>,
     account_key: &AccountSigningKeyPair,
 ) -> Result<(), ControlError> {
+    // Heartbeat tests exercise a ready control session, unless the script
+    // already supplies its own snapshot and control traffic.
+    if socket.incoming.is_empty() {
+        socket
+            .incoming
+            .push_back(barrier_snapshot_frame(account_key));
+        socket.reads_released = true;
+    }
     let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
     let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
     let (credential, claims, config, challenge) = authenticated_session_inputs(shared, account_key);
@@ -3522,9 +3531,13 @@ fn hello_challenge_frame() -> Message {
 /// A data frame the session processes without ending: this session's
 /// signed registry_snapshot barrier.
 fn barrier_snapshot_frame(account_key: &AccountSigningKeyPair) -> Message {
+    signed_barrier_frame(account_key, Vec::new())
+}
+
+fn signed_barrier_frame(account_key: &AccountSigningKeyPair, devices: Vec<RegistryRow>) -> Message {
     let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
         server_seq: DecimalString::from(1),
-        devices: Vec::new(),
+        devices,
     });
     server_message_frame(&ServerMessage::Signed(
         SignedEnvelope::sign(payload, account_key)
@@ -3532,6 +3545,38 @@ fn barrier_snapshot_frame(account_key: &AccountSigningKeyPair) -> Message {
             .to_raw()
             .unwrap(),
     ))
+}
+
+fn registry_barrier_with_marker(
+    account_key: &AccountSigningKeyPair,
+    local: PublicKey,
+) -> (PublicKey, Message) {
+    // Put the marker below this computer in key order so a connect request
+    // cannot be mistaken for a test's next candidate or heartbeat frame.
+    let marker = PublicKey::from_hex(&format!("{}02", "00".repeat(31))).unwrap();
+    assert!(marker < local);
+    (
+        marker,
+        signed_barrier_frame(account_key, vec![registry_row(marker, Vec::new())]),
+    )
+}
+
+async fn wait_for_registry_marker(shared: &Shared, marker: PublicKey) {
+    let mut changes = shared.store.management_signals.subscribe_pairing();
+    liveness_wait(
+        async {
+            while shared
+                .store
+                .rdv_registry_platform(marker)
+                .unwrap()
+                .is_none()
+            {
+                changes.changed().await.unwrap();
+            }
+        },
+        "registry barrier must commit before advancing session timers",
+    )
+    .await;
 }
 
 async fn assert_control_frame_is_skipped(tag: &str, frame: Message) {
@@ -3805,6 +3850,8 @@ async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
     let (root, shared, runtime) =
         test_runtime_with_control("pong-stale-reconnect", listener.local_addr().unwrap());
     let config = control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
+    let (registry_marker, barrier) =
+        registry_barrier_with_marker(&account_key, shared.keypair.public());
     let (first_authenticated, first_authenticated_rx) = tokio::sync::oneshot::channel();
     let (session_loop_ready, session_loop_ready_rx) = tokio::sync::oneshot::channel();
     let (second_dial_seen, second_dial_seen_rx) = tokio::sync::oneshot::channel();
@@ -3826,6 +3873,7 @@ async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
             // The extra candidate update is sent only after the client has entered
             // its select loop, which also means the heartbeat interval is installed.
             first.next().await.unwrap().unwrap();
+            first.send(barrier).await.unwrap();
             session_loop_ready.send(()).unwrap();
             assert!(matches!(
                 first.next().await.unwrap().unwrap(),
@@ -3868,6 +3916,7 @@ async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
     first_authenticated_rx.await.unwrap();
     candidate_sender.send(CandidateSet::empty()).unwrap();
     session_loop_ready_rx.await.unwrap();
+    wait_for_registry_marker(&shared, registry_marker).await;
     tokio::time::pause();
     tokio::time::advance(CONTROL_PING_INTERVAL).await;
     // The Ping crosses a real loopback socket to the server task, and how many
@@ -8211,11 +8260,13 @@ struct ObservingControlSocket {
 }
 
 impl ObservingControlSocket {
-    fn auto_ponging() -> (Self, Arc<std::sync::Mutex<Vec<Message>>>) {
+    fn auto_ponging(barrier: Message) -> (Self, Arc<std::sync::Mutex<Vec<Message>>>) {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut inner = ScriptedControlSocket::replay(vec![barrier]);
+        inner.close_when_drained = false;
         (
             Self {
-                inner: ScriptedControlSocket::silent(),
+                inner,
                 sent: Arc::clone(&sent),
                 pending_pong: false,
             },
@@ -8348,7 +8399,15 @@ struct CandidateKeepaliveHarness {
     runtime: Arc<RendezvousRuntime>,
     candidate_sender: watch::Sender<CandidateSet>,
     sent: Arc<std::sync::Mutex<Vec<Message>>>,
+    registry_marker: PublicKey,
     session: tokio::task::JoinHandle<Result<(), ControlError>>,
+}
+
+impl CandidateKeepaliveHarness {
+    async fn initial_advertisement(&self) -> Vec<CandidateUpdate> {
+        wait_for_registry_marker(&self.shared, self.registry_marker).await;
+        wait_for_wire_candidate_updates(&self.sent, 1).await
+    }
 }
 
 fn spawn_candidate_keepalive_session(
@@ -8359,7 +8418,9 @@ fn spawn_candidate_keepalive_session(
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [account_seed; 32]);
     let (root, shared, runtime) = test_runtime(tag);
     let (candidate_sender, candidate_updates) = watch::channel(initial);
-    let (socket, sent) = ObservingControlSocket::auto_ponging();
+    let (registry_marker, barrier) =
+        registry_barrier_with_marker(&account_key, shared.keypair.public());
+    let (socket, sent) = ObservingControlSocket::auto_ponging(barrier);
     let session = tokio::spawn({
         let shared = Arc::clone(&shared);
         let runtime = Arc::clone(&runtime);
@@ -8390,6 +8451,7 @@ fn spawn_candidate_keepalive_session(
         runtime,
         candidate_sender,
         sent,
+        registry_marker,
         session,
     }
 }
@@ -8428,7 +8490,7 @@ async fn unchanged_candidate_set_keepalive_republishes_after_six_hours() {
         40,
     );
 
-    let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+    let first = harness.initial_advertisement().await;
     assert_eq!(first.len(), 1);
     assert_eq!(lan_addrs(&first[0]), ["192.168.1.10:7841"]);
 
@@ -8469,7 +8531,7 @@ async fn candidate_keepalive_does_not_fire_before_the_interval() {
         41,
     );
 
-    let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+    let first = harness.initial_advertisement().await;
     assert_eq!(first.len(), 1);
 
     advance_authenticated_session(CANDIDATE_KEEPALIVE_INTERVAL - Duration::from_secs(1)).await;
@@ -8491,7 +8553,7 @@ async fn address_change_resets_candidate_keepalive_clock() {
         42,
     );
 
-    let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+    let first = harness.initial_advertisement().await;
     assert_eq!(lan_addrs(&first[0]), ["192.168.1.10:7841"]);
 
     advance_authenticated_session(Duration::from_secs(3 * 60 * 60)).await;
@@ -8529,7 +8591,7 @@ async fn empty_candidate_set_keepalive_reasserts_withdrawal() {
     let harness =
         spawn_candidate_keepalive_session("candidate-keepalive-empty", CandidateSet::empty(), 43);
 
-    let first = wait_for_wire_candidate_updates(&harness.sent, 1).await;
+    let first = harness.initial_advertisement().await;
     assert!(first[0].lan_candidates.is_empty());
     assert!(first[0].public_candidates.is_empty());
 
