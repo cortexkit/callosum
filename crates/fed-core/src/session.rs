@@ -1796,6 +1796,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     let reason = $reason;
                     self.notify_retiring();
                     self.commands.close();
+                    // A rotation announced but not yet delivered is dropped:
+                    // its drain would start for a session that is ending.
+                    if matches!(pending_event, Some(SessionEvent::RekeyDue { .. })) {
+                        pending_event = None;
+                    }
+                    staged_events.retain(|event| !matches!(event, SessionEvent::RekeyDue { .. }));
                     if closing.is_none() {
                         let bye = match &reason {
                             CloseReason::LocalBye { code } => bye_header(code, ""),
@@ -2364,7 +2370,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         // Already authenticated events precede Closed even when the channel is
         // full. Release permits held by catalog events before waiting to deliver
         // those events, so terminal backpressure cannot retain catalog credit.
-        for mut event in pending_event.into_iter().chain(staged_events) {
+        // A rotation not yet delivered when the session ended is dropped, as
+        // it is when a close begins: nothing may rotate a session that is over.
+        for mut event in pending_event
+            .into_iter()
+            .chain(staged_events)
+            .filter(|event| !matches!(event, SessionEvent::RekeyDue { .. }))
+        {
             if let SessionEvent::CatalogFrame { credit, .. } = &mut event {
                 credit.release_for_startup_buffer();
             }

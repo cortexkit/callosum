@@ -970,6 +970,42 @@ async fn closing_linger_allowance_holds_after_short_reads() {
     assert_eq!(script.lock().unwrap().bytes.len(), CLOSE_LINGER_BYTES);
 }
 
+/// A rotation the driver staged but had not delivered when a close began is
+/// dropped with the close: announcing it would start a rotation drain for a
+/// session that is ending.
+#[tokio::test(start_paused = true)]
+async fn rotation_staged_before_a_close_is_not_delivered() {
+    let (driver, handle, mut events, _peer, _noise, _script) = scripted_driver().await;
+    for _ in 0..CHANNEL_DEPTH {
+        driver
+            .events
+            .try_send(SessionEvent::Keepalive {
+                confirmed_watermark: None,
+                confirmed_effects: None,
+            })
+            .unwrap();
+    }
+    let rotate = driver.rekey_trigger();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    assert!(rotate.request());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    handle.bye("fed_shutdown").await.unwrap();
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    for _ in 0..CHANNEL_DEPTH {
+        events.try_recv().unwrap();
+    }
+    assert!(futures_util::poll!(run.as_mut()).is_ready());
+    let mut rest = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        rest.push(format!("{event:?}"));
+    }
+    assert!(
+        rest.len() == 1 && rest[0].starts_with("Closed"),
+        "only Closed may follow the close: {rest:?}"
+    );
+}
+
 /// A fence still ends a close at once, even while it lingers.
 #[tokio::test(start_paused = true)]
 async fn fence_ends_a_lingering_close() {
