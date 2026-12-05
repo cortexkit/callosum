@@ -261,9 +261,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let (direct, addresses) = watch::channel(config.direct.clone());
         let engine = Arc::clone(self);
         self.work.spawn(async move {
+            // Shutdown ends the loop itself, between attempts or once the
+            // connected session's route task has said goodbye; see
+            // `reconnect_loop`.
             tokio::select! {
                 biased;
-                () = engine.work.stopping() => {},
                 () = current.closed() => {},
                 () = engine.reconnect_loop(config, &current, addresses) => {},
             }
@@ -289,13 +291,26 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let mut backoff = DIAL_BACKOFF_INITIAL;
         loop {
             let direct = addresses.borrow_and_update().clone();
-            match self.dial_leaf_attempt(&config, &direct).await {
+            let attempt = tokio::select! {
+                biased;
+                () = self.work.stopping() => return,
+                attempt = self.dial_leaf_attempt(&config, &direct) => attempt,
+            };
+            match attempt {
                 Ok((session, routed)) => {
                     current.send_replace(LeafLinkState::Connected(session));
+                    // On shutdown the session's route task ends it: the
+                    // driver's owner queues `fed_shutdown` and the route task
+                    // waits, bounded, for the driver to report Closed. So the
+                    // route task is awaited even then; closing the session here
+                    // would fence it before the bye is written.
                     let rotated = routed
                         .await
                         .is_ok_and(|exit| exit == crate::leaf_session::LeafExit::Rotation);
                     current.send_replace(LeafLinkState::Disconnected);
+                    if self.work.is_stopped() {
+                        return;
+                    }
                     backoff = DIAL_BACKOFF_INITIAL;
                     if rotated {
                         continue;
@@ -317,6 +332,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 next_dial_delay(&mut backoff, DIAL_BACKOFF_CAP)
             };
             tokio::select! {
+                biased;
+                () = self.work.stopping() => return,
                 () = tokio::time::sleep(wait) => {},
                 update = addresses.changed() => {
                     if update.is_err() { return; }

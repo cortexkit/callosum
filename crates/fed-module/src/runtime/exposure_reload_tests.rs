@@ -499,7 +499,9 @@ async fn trust_changes_still_fence_live_calls_and_confirming_keepalives() {
             } else {
                 s.send_call(10, "remote", "kept", false).await;
             }
-            if !keepalive && change != "tombstone" {
+            // A call and a confirming keepalive both close the fenced
+            // session with a bye the peer receives.
+            if change != "tombstone" {
                 loop {
                     let frame = s.harness.next_peer_catalog_frame().await;
                     if matches!(frame.header, FedHeader::Catalog { .. }) {

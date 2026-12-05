@@ -25,7 +25,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore},
     time::{sleep_until, Instant},
 };
@@ -128,8 +128,24 @@ pub const RECIPIENT_TOMBSTONED_BYE: &str = "fed_tombstoned";
 /// The sender's own organization membership was hard-fenced; the recipient remains healthy.
 pub const SENDER_MEMBERSHIP_FENCED_BYE: &str = "fed_local_membership_fenced";
 
-/// Frame-assembly wall-clock budget (fed-wire §9).
+/// The least wall-clock time a fed-frame gets to finish assembling once its
+/// first bytes arrive (fed-wire §9). A large frame gets more; see
+/// [`assembly_budget`].
 pub const ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The sustained rate, in bytes per second, a frame larger than the floor
+/// allows must keep arriving at (fed-wire §9).
+const ASSEMBLY_MIN_BYTES_PER_SECOND: u64 = 32 * 1024;
+
+/// A frame's assembly budget: `max(60 s, declared_frame_length / 32 KiB/s)`.
+/// A fixed 60 s ended a 16 MiB frame on any link slower than about
+/// 2.2 Mbit/s as a protocol violation even while it kept arriving. Partial
+/// progress already renews the staleness clock, and our body cap bounds the
+/// buffer a frame can make us hold.
+fn assembly_budget(declared_frame_len: u64) -> Duration {
+    let millis = declared_frame_len.saturating_mul(1000) / ASSEMBLY_MIN_BYTES_PER_SECOND;
+    ASSEMBLY_TIMEOUT.max(Duration::from_millis(millis))
+}
 
 /// What we advertise and what we accepted from the peer, post-negotiation.
 #[derive(Debug, Clone)]
@@ -1276,6 +1292,8 @@ pub struct SessionDriver<S> {
     subscription_high_water: Option<u64>,
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
+    /// Lets a [`ByeTrigger`] queue a bye without keeping the queue open.
+    bye_commands: mpsc::WeakSender<SessionCommand>,
     notices: mpsc::Receiver<QueuedNotice>,
     fence: Arc<SessionFence>,
     shutdown: Arc<Notify>,
@@ -1287,6 +1305,11 @@ pub struct SessionDriver<S> {
     parked_credit_write: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(test)]
     share_wait_observer: Option<tokio::sync::oneshot::Sender<usize>>,
+    /// Runs after the pump has counted the event queue's bytes and just
+    /// before it sets up its wait for the consumer's next take, with that
+    /// count and whether it is about to wait.
+    #[cfg(test)]
+    before_consumer_wait: Option<Box<dyn FnMut(usize, bool) + Send>>,
     catalog_credits: CatalogCreditPool,
     peer_catalog_slot: Arc<Semaphore>,
     // Inbound progress must outlive each `select!` iteration: any continuing
@@ -1348,9 +1371,66 @@ impl RekeyTrigger {
     }
 }
 
+/// Ends a running session with a `bye`, written after the frames already
+/// queued on it, for an owner that holds the driver rather than a
+/// [`SessionHandle`]: for example one that stops the driver on shutdown and
+/// wants the peer to hear why instead of seeing the transport drop.
+///
+/// It holds the command queue only weakly, so keeping one neither keeps the
+/// session open nor hides the last handle being dropped.
+#[derive(Clone)]
+pub struct ByeTrigger {
+    commands: mpsc::WeakSender<SessionCommand>,
+    fence: Arc<SessionFence>,
+}
+
+impl ByeTrigger {
+    /// Queue `bye {code}` behind the frames already queued, waiting for a
+    /// queue slot as [`SessionHandle::bye`] does. Fails once the session is
+    /// fenced or its driver has stopped taking commands.
+    pub async fn bye(&self, code: &str) -> Result<(), SessionClosed> {
+        if self.fence.is_fenced() {
+            return Err(SessionClosed);
+        }
+        let commands = self.commands.upgrade().ok_or(SessionClosed)?;
+        let slot = commands.reserve().await.map_err(|_| SessionClosed)?;
+        if self.fence.is_fenced() {
+            return Err(SessionClosed);
+        }
+        slot.send(SessionCommand::Bye {
+            code: code.to_string(),
+        });
+        Ok(())
+    }
+}
+
 /// Channel capacities: outbound commands and inbound events. Bounded so a
 /// stalled composition layer applies backpressure instead of growing queues.
 const CHANNEL_DEPTH: usize = 256;
+/// The least body bytes a session's event queue may hold for a consumer that
+/// has not taken them yet; see [`event_byte_budget`].
+const EVENT_BYTE_BUDGET_FLOOR: usize = 4 * 1024 * 1024;
+
+/// Body bytes a session's event queue may hold before the driver stops
+/// reading: `max(2 x max_body_bytes, 4 MiB)` for our own body cap. The count
+/// bound alone would let a stalled consumer pin [`CHANNEL_DEPTH`] maximal
+/// bodies, 4 GiB at the default 16 MiB cap.
+fn event_byte_budget(max_body_bytes: u64) -> usize {
+    usize::try_from(max_body_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(2)
+        .max(EVENT_BYTE_BUDGET_FLOOR)
+}
+
+/// The body bytes an event holds, which the event byte budget counts.
+fn event_body_len(event: &SessionEvent) -> usize {
+    match event {
+        SessionEvent::Frame(frame)
+        | SessionEvent::ShareFrame { frame, .. }
+        | SessionEvent::CatalogFrame { frame, .. } => frame.body.len(),
+        _ => 0,
+    }
+}
 /// Maximum notices queued in a session's notice lane.
 pub const NOTICE_LANE_DEPTH: usize = 8;
 const FRAME_SEGMENT_COUNT: usize = 4;
@@ -1494,6 +1574,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 confirmed_watermark: None,
                 subscription_high_water: None,
                 events: evt_tx,
+                bye_commands: cmd_tx.downgrade(),
                 commands: cmd_rx,
                 notices: notice_rx,
                 fence: Arc::clone(&fence),
@@ -1506,9 +1587,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 parked_credit_write: None,
                 #[cfg(test)]
                 share_wait_observer: None,
+                #[cfg(test)]
+                before_consumer_wait: None,
                 catalog_credits,
                 peer_catalog_slot: Arc::new(Semaphore::new(1)),
-                record_reader: OuterRecordReadState::new(),
+                record_reader: OuterRecordReadState::buffered(),
                 plaintext_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
                 outbound_record_scratch: Vec::with_capacity(4 + MAX_NOISE_MESSAGE),
@@ -1573,6 +1656,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         }
     }
 
+    /// A handle that ends this session with a `bye` written after the frames
+    /// already queued on it; see [`ByeTrigger`].
+    pub fn bye_trigger(&self) -> ByeTrigger {
+        ByeTrigger {
+            commands: self.bye_commands.clone(),
+            fence: Arc::clone(&self.fence),
+        }
+    }
+
     /// Run once when the driver first closes or announces rotation, before
     /// waiting to deliver events to the owner. The observer must be cheap,
     /// non-blocking and lock-free: it may signal cancellation, but must not
@@ -1591,22 +1683,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
 
     /// The session loop. Consumes the driver; resolves when the session ends.
     pub async fn run(mut self) {
-        let reason = self.pump().await;
+        let (reason, linger) = self.pump().await;
         self.commands.close();
-        // Release the transport and all driver-owned resources before waiting
-        // for room in the event channel. Closed delivery must not hold EOF up.
+        // Release all other driver-owned resources before waiting for room in
+        // the event channel. The stream is kept only by a closing linger,
+        // which is bounded, so Closed delivery cannot hold EOF up.
         let events = self.events.clone();
         let terminal_events = std::mem::take(&mut self.terminal_events);
         drop(self);
-        for event in terminal_events {
-            if events.send(event).await.is_err() {
-                return;
+        let deliver = async {
+            for event in terminal_events {
+                if events.send(event).await.is_err() {
+                    return false;
+                }
             }
+            true
+        };
+        // Already authenticated events go to the consumer while the driver
+        // lingers, so an owner that stops waiting at its own deadline has
+        // them. Closed follows the linger: an owner that stops the driver on
+        // Closed must not cut the linger short.
+        let delivered = match linger {
+            Some(linger) => tokio::join!(deliver, linger.run()).0,
+            None => deliver.await,
+        };
+        if delivered {
+            let _ = events.send(SessionEvent::Closed(reason)).await;
         }
-        let _ = events.send(SessionEvent::Closed(reason)).await;
     }
 
-    async fn pump(&mut self) -> CloseReason {
+    async fn pump(&mut self) -> (CloseReason, Option<Linger<S>>) {
         let stream = self.stream.take().expect("driver stream already consumed");
         let (mut reader, mut writer) = tokio::io::split(stream);
         let share_v2 = share_v2_negotiated(&self.ours.features, &self.negotiated.peer_features);
@@ -1628,9 +1734,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         };
         let mut rekey_notified = false;
         let mut assembly_at: Option<Instant> = None;
+        // The budget `assembly_at` was set for, which grows as the frame's
+        // length fields arrive.
+        let mut assembly_budget_applied = ASSEMBLY_TIMEOUT;
         let mut episode: Option<Adjudication> = None;
         let mut pending_event = None;
         let mut staged_events = VecDeque::new();
+        // The body bytes of each event delivered to the channel and not yet
+        // received, oldest first, and their sum. The consumer takes events in
+        // order, so the channel's current length tells how many of the oldest
+        // have left it.
+        let event_byte_budget = event_byte_budget(self.ours.max_body_bytes);
+        let mut delivered_bodies: VecDeque<usize> = VecDeque::new();
+        let mut queued_body_bytes = 0usize;
+        // Set once the consumer has closed the event queue. Nothing more can
+        // be delivered, so the pump stops counting the queue and waiting on it:
+        // a closed queue fails every wait at once, and a wait that is always
+        // ready would starve the write of the bye.
+        let mut events_closed = false;
         let mut credit = None;
         let mut acquisition: Option<CreditWait> = None;
         let mut credit_needed = None;
@@ -1641,6 +1762,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut flushing = false;
         let mut write_deadline: Option<Instant> = None;
         let mut closing: Option<CloseReason> = None;
+        // Set once our own bye has been written and flushed, which is when
+        // the close lingers before releasing the stream.
+        let mut bye_written = false;
+        // Whether the last pass found delivery to our own event queue blocked,
+        // which leaves the peer's later bytes unread.
+        let mut delivery_blocked = false;
         // Bytes the peer sent in the same Noise message as its hello are
         // assembled before anything is read from the stream.
         self.plaintext_scratch = std::mem::take(&mut self.noise.unread_plaintext);
@@ -1669,6 +1796,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     let reason = $reason;
                     self.notify_retiring();
                     self.commands.close();
+                    // A rotation announced but not yet delivered is dropped:
+                    // its drain would start for a session that is ending.
+                    if matches!(pending_event, Some(SessionEvent::RekeyDue { .. })) {
+                        pending_event = None;
+                    }
+                    staged_events.retain(|event| !matches!(event, SessionEvent::RekeyDue { .. }));
                     if closing.is_none() {
                         let bye = match &reason {
                             CloseReason::LocalBye { code } => bye_header(code, ""),
@@ -1705,6 +1838,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 };
             }
             let now = Instant::now();
+            // One sample of the queue's free slots serves both the byte
+            // recount and the wait below for the consumer's next take: a take
+            // that lands after this sample must complete that wait, or the
+            // pump would sleep with room it has not counted.
+            let free_slots = events.capacity();
+            let in_channel = events.max_capacity() - free_slots;
+            while delivered_bodies.len() > in_channel {
+                queued_body_bytes -= delivered_bodies.pop_front().unwrap_or(0);
+            }
+            // Delivery waits for room in our own queue: a free slot for the
+            // pending event, or bytes under the queue's byte budget. Either way
+            // the driver stops reading, and the wait is a local overload.
+            let events_blocked = pending_event.is_some() || queued_body_bytes >= event_byte_budget;
+            delivery_blocked = events_blocked;
             // Receiver credit pauses inbound clocks, never a peer's obligation
             // to drain outbound bytes. Successful writes and flushes renew the
             // independent outbound progress deadline.
@@ -1712,7 +1859,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 break 'pump CloseReason::Stale;
             }
             if acquisition.is_none() {
-                if pending_event.is_some() && now >= stale_at {
+                if events_blocked && now >= stale_at {
                     break 'pump CloseReason::LocalOverload {
                         queue: "session_events",
                     };
@@ -1724,7 +1871,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                 } else if now >= stale_at {
                     if closing.is_some()
-                        || pending_event.is_some()
+                        || events_blocked
                         || input_offset.is_some()
                         || credit_needed.is_some()
                     {
@@ -1734,7 +1881,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     episode = Some(Adjudication::new(now));
                 }
                 if assembly_at.is_some_and(|deadline| now >= deadline) && closing.is_none() {
-                    if pending_event.is_some() {
+                    if events_blocked {
                         // We stopped reading to wait for room in our own event
                         // queue, so the rest of the frame may be sitting unread.
                         // A local limit must not be blamed on the peer as a
@@ -1744,7 +1891,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         };
                     }
                     close!(CloseReason::Violation {
-                        what: "frame assembly exceeded 60s budget".into()
+                        what: "frame assembly exceeded its time budget".into()
                     });
                 }
             }
@@ -1762,71 +1909,86 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             // credit: those events may hold the semaphore permits we need.
             if let Some(offset) = input_offset {
                 if credit_needed.is_none() && acquisition.is_none() && pending_event.is_none() {
-                    match assembler.feed_until_catalog_body(&self.plaintext_scratch[offset..]) {
-                        Err(error) => close!(CloseReason::Violation {
-                            what: frame_error_label(&error).into()
-                        }),
-                        Ok((consumed, frames)) => {
-                            input_offset = Some(offset + consumed);
-                            // Completed frames end their own assembly budget. Any
-                            // following partial frame starts a fresh independent one.
-                            if !frames.is_empty() {
-                                assembly_at = None;
-                            }
-                            for frame in frames {
-                                let held = if matches!(
-                                    frame.header,
-                                    FedHeader::Catalog { .. } | FedHeader::ShareCall { .. }
-                                ) {
-                                    credit.take()
-                                } else {
-                                    None
-                                };
-                                match self.dispatch(frame, held) {
-                                    Dispatch::Continue => {}
-                                    Dispatch::Event(event) => staged_events.push_back(*event),
-                                    Dispatch::Close(reason) => {
-                                        close!(reason);
-                                        break;
-                                    }
-                                }
-                            }
-                            if closing.is_none() {
-                                credit_needed = assembler.pending_catalog_body_len();
-                                if let Some(len) = assembler.pending_share_body_len() {
-                                    if !self.admit_share_body(len, share_v2) {
-                                        close!(CloseReason::Violation { what: "share declaration exceeds session budget or overlaps a call".into() });
-                                    } else if assembler.pending_share_is_framed() {
-                                        credit_needed = Some(len);
-                                    } else {
-                                        credit =
-                                            Some(BodyCredit::Share(ShareBodyOwnership::Unframed));
-                                        if let Some(frame) = assembler.resume_catalog_body() {
-                                            match self.dispatch(frame, credit.take()) {
-                                                Dispatch::Continue => {}
-                                                Dispatch::Event(event) => {
-                                                    staged_events.push_back(*event)
-                                                }
-                                                Dispatch::Close(reason) => close!(reason),
-                                            }
-                                        }
-                                    }
-                                }
-                                if credit_needed.is_none()
-                                    && offset + consumed == self.plaintext_scratch.len()
-                                {
-                                    input_offset = None;
-                                }
-                                assembly_at = if assembler.in_progress() {
-                                    Some(
-                                        assembly_at
-                                            .unwrap_or_else(|| Instant::now() + ASSEMBLY_TIMEOUT),
-                                    )
-                                } else {
-                                    None
-                                };
+                    let (consumed, frames, malformed) = assembler
+                        .feed_until_catalog_body_keeping_completed(
+                            &self.plaintext_scratch[offset..],
+                        );
+                    input_offset = Some(offset + consumed);
+                    // Completed frames end their own assembly budget. Any
+                    // following partial frame starts a fresh independent one.
+                    if !frames.is_empty() {
+                        assembly_at = None;
+                    }
+                    for frame in frames {
+                        let held = if matches!(
+                            frame.header,
+                            FedHeader::Catalog { .. } | FedHeader::ShareCall { .. }
+                        ) {
+                            credit.take()
+                        } else {
+                            None
+                        };
+                        match self.dispatch(frame, held) {
+                            Dispatch::Continue => {}
+                            Dispatch::Event(event) => staged_events.push_back(*event),
+                            Dispatch::Close(reason) => {
+                                close!(reason);
+                                break;
                             }
                         }
+                    }
+                    if let Some(error) = malformed {
+                        // The frames completed before the malformed one went
+                        // out above, as they would have had the malformed bytes
+                        // arrived in a later record; a peer bye among them has
+                        // already ended the session, and what follows a bye is
+                        // never looked at.
+                        close!(CloseReason::Violation {
+                            what: frame_error_label(&error).into()
+                        });
+                    } else if closing.is_none() {
+                        credit_needed = assembler.pending_catalog_body_len();
+                        if let Some(len) = assembler.pending_share_body_len() {
+                            if !self.admit_share_body(len, share_v2) {
+                                close!(CloseReason::Violation { what: "share declaration exceeds session budget or overlaps a call".into() });
+                            } else if assembler.pending_share_is_framed() {
+                                credit_needed = Some(len);
+                            } else {
+                                credit = Some(BodyCredit::Share(ShareBodyOwnership::Unframed));
+                                if let Some(frame) = assembler.resume_catalog_body() {
+                                    match self.dispatch(frame, credit.take()) {
+                                        Dispatch::Continue => {}
+                                        Dispatch::Event(event) => staged_events.push_back(*event),
+                                        Dispatch::Close(reason) => close!(reason),
+                                    }
+                                }
+                            }
+                        }
+                        if credit_needed.is_none()
+                            && offset + consumed == self.plaintext_scratch.len()
+                        {
+                            input_offset = None;
+                        }
+                        assembly_at = if assembler.in_progress() {
+                            // A length field that arrived since the frame
+                            // began can only grow its budget; the time
+                            // already spent on the frame still counts.
+                            let budget = assembly_budget(assembler.declared_frame_len());
+                            let deadline = match assembly_at {
+                                Some(at) => {
+                                    let grown = budget.saturating_sub(assembly_budget_applied);
+                                    assembly_budget_applied = assembly_budget_applied.max(budget);
+                                    at + grown
+                                }
+                                None => {
+                                    assembly_budget_applied = budget;
+                                    Instant::now() + budget
+                                }
+                            };
+                            Some(deadline)
+                        } else {
+                            None
+                        };
                     }
                 }
             }
@@ -1853,7 +2015,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                     if assembly_at.is_some_and(|deadline| now >= deadline) {
                         close!(CloseReason::Violation {
-                            what: "frame assembly exceeded 60s budget".into()
+                            what: "frame assembly exceeded its time budget".into()
                         });
                     } else {
                         acquisition = Some(if assembler.pending_share_is_framed() {
@@ -1936,6 +2098,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         // finished. Write the bye queued behind it, or end the
                         // session if the frame just finished was the bye.
                         if outbound.is_none() {
+                            bye_written = true;
                             break 'pump closing.take().unwrap();
                         }
                         continue;
@@ -1974,10 +2137,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     let _ = observer.send(assembler.buffered_len());
                 }
             }
-            let inbound_enabled = pending_event.is_none()
+            let events_blocked = pending_event.is_some() || queued_body_bytes >= event_byte_budget;
+            let inbound_enabled = !events_blocked
                 && input_offset.is_none()
                 && acquisition.is_none()
                 && closing.is_none();
+            // The pending event goes out when the queue has room for its body
+            // too; one frame always goes out into an empty queue.
+            let deliverable = pending_event.as_ref().is_some_and(|event| {
+                queued_body_bytes == 0
+                    || queued_body_bytes + event_body_len(event) <= event_byte_budget
+            });
+            // When the byte budget, not a slot, holds delivery back, wake as
+            // soon as the consumer takes any event: waiting for one slot more
+            // than were free when the bytes were counted completes exactly then.
+            let awaiting_consumer = !deliverable && events_blocked && queued_body_bytes > 0;
+            #[cfg(test)]
+            if let Some(hook) = self.before_consumer_wait.as_mut() {
+                hook(queued_body_bytes, awaiting_consumer);
+            }
+            let one_more_slot = (free_slots + 1).min(events.max_capacity());
             #[cfg(test)]
             if credit_waiting && outbound.is_some() && queued_frame.is_some() {
                 if let Some(signal) = self.parked_credit_write.take() {
@@ -1998,7 +2177,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 () = shutdown.notified(), if closing.is_none() => {
                     close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                 },
-                () = sleep_until(rekey_at), if !self.share_serving && !rekey_notified => {
+                // A session that is already closing announces no rotation:
+                // the rotation drain would start for a session that is ending.
+                () = sleep_until(rekey_at), if !self.share_serving && !rekey_notified && closing.is_none() => {
                     self.notify_retiring();
                     rekey_notified = true;
                     rekey_at = far_future();
@@ -2010,16 +2191,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     rekey_at = far_future();
                     staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                 },
-                permit = events.reserve(), if pending_event.is_some() => {
+                permit = events.reserve(), if deliverable && !events_closed => {
                     match permit {
-                        Ok(permit) => permit.send(pending_event.take().unwrap()),
+                        Ok(permit) => {
+                            let event = pending_event.take().unwrap();
+                            let bytes = event_body_len(&event);
+                            delivered_bodies.push_back(bytes);
+                            queued_body_bytes += bytes;
+                            permit.send(event);
+                        }
                         Err(_) => {
                             // Undeliverable events must not keep the biased permit arm
                             // ready ahead of the write that flushes the bye.
+                            events_closed = true;
+                            delivered_bodies.clear();
+                            queued_body_bytes = 0;
                             pending_event = None;
                             staged_events.clear();
                             close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                         },
+                    }
+                },
+                taken = events.reserve_many(one_more_slot), if awaiting_consumer && !events_closed => {
+                    // The consumer took an event: the next pass recounts the
+                    // queue's bytes. Dropping the reservation frees its slots.
+                    if taken.is_err() {
+                        events_closed = true;
+                        delivered_bodies.clear();
+                        queued_body_bytes = 0;
+                        pending_event = None;
+                        staged_events.clear();
+                        close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                     }
                 },
                 granted = async { acquisition.as_mut().unwrap().future.as_mut().await }, if acquisition.is_some() => {
@@ -2161,8 +2363,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             *observer.lock().unwrap() = (stale_at, episode.is_some());
         }
         self.commands.close();
-        drop(reader);
-        drop(writer);
         drop(outbound);
         drop(queued_frame);
         drop(acquisition);
@@ -2170,13 +2370,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         // Already authenticated events precede Closed even when the channel is
         // full. Release permits held by catalog events before waiting to deliver
         // those events, so terminal backpressure cannot retain catalog credit.
-        for mut event in pending_event.into_iter().chain(staged_events) {
+        // A rotation not yet delivered when the session ended is dropped, as
+        // it is when a close begins: nothing may rotate a session that is over.
+        for mut event in pending_event
+            .into_iter()
+            .chain(staged_events)
+            .filter(|event| !matches!(event, SessionEvent::RekeyDue { .. }))
+        {
             if let SessionEvent::CatalogFrame { credit, .. } = &mut event {
                 credit.release_for_startup_buffer();
             }
             self.terminal_events.push_back(event);
         }
-        reason
+        // A close that wrote our bye lingers, and so does one we made without
+        // a bye while our own full event queue had stopped the reads: an
+        // overload, or staleness found while delivery was blocked. Either way
+        // the peer's later bytes are unread, and releasing the socket would
+        // reset the connection and discard what we wrote before the close.
+        let lingers = bye_written
+            || matches!(reason, CloseReason::LocalOverload { .. })
+            || (reason == CloseReason::Stale && delivery_blocked);
+        let linger = lingers.then(|| Linger {
+            reader,
+            writer,
+            fence: Arc::clone(&fence),
+        });
+        (reason, linger)
     }
 
     /// Apply the share-session state a frame changes as soon as its last byte
@@ -2547,6 +2766,67 @@ async fn advance_write<W: AsyncWrite + Unpin>(
     } else {
         writer.flush().await?;
         Ok(true)
+    }
+}
+
+/// How long a closing driver lingers after its bye, half-closing the stream
+/// and then reading while it waits for the peer to close its side, and how
+/// many bytes it discards at most.
+const CLOSE_LINGER: Duration = Duration::from_secs(2);
+const CLOSE_LINGER_BYTES: usize = 1024 * 1024;
+
+/// The stream of a closing driver that has written its bye, or that closed
+/// without one while peer bytes sat unread, kept for a bounded linger
+/// before it is released.
+///
+/// Releasing a TCP socket that still holds unread input makes the kernel
+/// reset the connection instead of closing it, and the reset discards
+/// whatever this side wrote that has not left the machine yet: the bye, and
+/// often the frame before it.
+struct Linger<S> {
+    reader: tokio::io::ReadHalf<S>,
+    writer: tokio::io::WriteHalf<S>,
+    fence: Arc<SessionFence>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Linger<S> {
+    /// Half-close the stream, then read and discard inbound bytes until the
+    /// peer closes its side or [`CLOSE_LINGER_BYTES`] have been discarded,
+    /// and release the stream. The whole linger, the half-close included,
+    /// ends within [`CLOSE_LINGER`]; on a WebSocket carrier the half-close
+    /// sends the WebSocket close. The session's fence (raised through
+    /// [`SessionHandle::fence`] when this side must stop writing at once, such
+    /// as for a revoked peer or an owner that closes the session without a
+    /// goodbye) ends the linger immediately.
+    async fn run(self) {
+        let Self {
+            mut reader,
+            mut writer,
+            fence,
+        } = self;
+        let deadline = Instant::now() + CLOSE_LINGER;
+        let lingering = async {
+            if writer.shutdown().await.is_err() {
+                return;
+            }
+            let mut discard = vec![0u8; 16 * 1024];
+            let mut discarded = 0;
+            while discarded < CLOSE_LINGER_BYTES {
+                // Ask for no more than is left of the allowance, so short
+                // reads cannot carry the total past it.
+                let wanted = discard.len().min(CLOSE_LINGER_BYTES - discarded);
+                match reader.read(&mut discard[..wanted]).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(count) => discarded += count,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = fence.cancelled() => {}
+            () = sleep_until(deadline) => {}
+            () = lingering => {}
+        }
     }
 }
 
@@ -3384,6 +3664,10 @@ mod tests {
         block_writes: bool,
         block_flush: bool,
         write_allowance: Option<usize>,
+        /// Keep the scripted peer's side open after ours is half-closed.
+        peer_ignores_close: bool,
+        /// Never finish half-closing our side of the stream.
+        block_shutdown: bool,
     }
 
     struct ScriptStream {
@@ -3461,6 +3745,18 @@ mod tests {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<std::io::Result<()>> {
+            // A scripted peer closes its side as soon as ours is half-closed,
+            // so a closing driver's linger ends at once, as it does against a
+            // peer that hangs up after reading our bye.
+            {
+                let mut script = self.script.lock().unwrap();
+                if script.block_shutdown {
+                    return Poll::Pending;
+                }
+                if !script.peer_ignores_close {
+                    script.eof = true;
+                }
+            }
             Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     }
@@ -3589,7 +3885,10 @@ mod tests {
         let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
-        script_record(&script, &mut noise, &[]);
+        // The carrier hands over the empty record alone, so the driver could
+        // only see the valid record by reading past the empty one.
+        let empty = script_record(&script, &mut noise, &[]);
+        script.lock().unwrap().cuts.push_back(empty);
         script_record(
             &script,
             &mut noise,
@@ -4071,7 +4370,7 @@ mod tests {
         assert!(matches!(
             events.try_recv(),
             Ok(SessionEvent::Closed(CloseReason::Violation { what }))
-                if what == "frame assembly exceeded 60s budget"
+                if what == "frame assembly exceeded its time budget"
         ));
         let frames = frames_written_to(&mut peer, &mut noise).await;
         assert!(matches!(&frames[..], [frame, bye]
@@ -6207,7 +6506,7 @@ mod tests {
             SessionDriver::new(stream, noise, negotiated, params("alice", INC_A));
         driver.negotiated.peer_keepalive_interval_ms = 0;
         direct_handle.fence();
-        let reason = driver.pump().await;
+        let (reason, _) = driver.pump().await;
         assert!(
             matches!(reason, CloseReason::LocalClose { ref code } if code == "fed_admission_fenced"),
             "fence must remain first when its deadline tie is exact, got {reason:?}"
@@ -6499,7 +6798,7 @@ mod tests {
                     assert!(frames >= 3, "peer must keep writing across the stale window");
                     first_poll = false;
                 }
-                pump.as_mut().poll(cx)
+                pump.as_mut().poll(cx).map(|(reason, _)| reason)
             }))
             .await
             .ok();
@@ -6511,7 +6810,10 @@ mod tests {
             }
             outcome
         } else {
-            tokio::time::timeout(OBSERVATION, pump.as_mut()).await.ok()
+            tokio::time::timeout(OBSERVATION, pump.as_mut())
+                .await
+                .ok()
+                .map(|(reason, _)| reason)
         };
         let frames = sent.load(Ordering::SeqCst);
         stop_tx.send(()).unwrap();
@@ -6605,15 +6907,20 @@ mod tests {
             nb.send_chunk(&mut sb, &[]).await.unwrap();
         }
 
-        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, alice);
+        let (driver, handle, mut events) = SessionDriver::new(sa, na, ra, alice);
         let driver_task = tokio::spawn(driver.run());
         tokio::task::yield_now().await;
         tokio::time::advance(ASSEMBLY_TIMEOUT + Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
+        assert!(
+            handle.is_closed(),
+            "the assembly deadline must begin the close despite ready inbound"
+        );
 
-        match events.try_recv() {
-            Ok(SessionEvent::Closed(CloseReason::Violation { what })) => assert_eq!(
-                what, "frame assembly exceeded 60s budget",
+        // `Closed` follows the driver's bounded linger after its bye.
+        match tokio::time::timeout(Duration::from_secs(30), events.recv()).await {
+            Ok(Some(SessionEvent::Closed(CloseReason::Violation { what }))) => assert_eq!(
+                what, "frame assembly exceeded its time budget",
                 "unexpected violation label"
             ),
             other => panic!("expected assembly-timeout violation, got {other:?}"),
@@ -6799,13 +7106,11 @@ mod tests {
             let closed = tokio::io::AsyncReadExt::read(&mut sa, &mut byte).await;
             match closed {
                 Ok(0) => {}
-                // The existing violation path drops the transport, without a
-                // WebSocket close exchange; WsCarrier reports that as a reset.
+                // Over a WebSocket the bye is followed by the WebSocket close,
+                // which the carrier reports as the end of the stream.
                 Err(error)
                     if matches!(carrier, CarrierKind::Ws)
-                        && error
-                            .to_string()
-                            .contains("Connection reset without closing handshake") => {}
+                        && error.kind() == std::io::ErrorKind::UnexpectedEof => {}
                 other => panic!("violation bye must be followed by transport close: {other:?}"),
             }
         }
@@ -7095,10 +7400,12 @@ mod tests {
         tokio::task::yield_now().await;
 
         // The events channel is full of the buffered calls; the Closed event is
-        // queued behind them. Drain until the stale close surfaces.
+        // queued behind them and follows the driver's bounded linger, since an
+        // overload leaves the peer's later bytes unread. Drain until the stale
+        // close surfaces.
         let mut saw_call = 0;
         let event = loop {
-            let evt = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            let evt = tokio::time::timeout(Duration::from_secs(30), events.recv())
                 .await
                 .expect("staleness did not fire while an event was pending")
                 .expect("driver ended without reporting its close reason");
@@ -8367,5 +8674,391 @@ mod tests {
             );
             task.await.unwrap();
         }
+    }
+
+    /// A take by the consumer that lands after the pump counted the queue's
+    /// bytes but before it starts waiting for the next take still wakes it:
+    /// the event that did not fit is delivered at once, not left until the
+    /// stale timer closes the session as an overload.
+    #[tokio::test(start_paused = true)]
+    async fn a_take_after_the_byte_count_still_wakes_delivery() {
+        const BODY: usize = 1536 * 1024;
+        let (mut driver, _handle, events, _peer, mut noise, script) = scripted_driver().await;
+        // A 4 MiB event byte budget: two 1.5 MiB bodies fit, a third does not.
+        driver.ours.max_body_bytes = 2 * 1024 * 1024;
+        let events = Arc::new(std::sync::Mutex::new(events));
+        let taken = Arc::new(AtomicBool::new(false));
+        {
+            let events = Arc::clone(&events);
+            let taken = Arc::clone(&taken);
+            driver.before_consumer_wait = Some(Box::new(move |queued, waiting| {
+                if waiting && queued == 2 * BODY && !taken.swap(true, Ordering::AcqRel) {
+                    assert!(events.lock().unwrap().try_recv().is_ok());
+                }
+            }));
+        }
+        for seq in 1..=3u64 {
+            let header = call_frame_header(
+                INC_B,
+                seq,
+                CallFrameKind::Response.as_str(),
+                false,
+                true,
+                false,
+            );
+            let frame = encode_frame(&header, &vec![b'x'; BODY]).unwrap();
+            for chunk in frame.chunks(MAX_PLAINTEXT) {
+                script_record(&script, &mut noise, chunk);
+            }
+        }
+        let mut run = Box::pin(driver.run());
+        for _ in 0..256 {
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+        }
+        assert!(
+            taken.load(Ordering::Acquire),
+            "the consumer's take never ran"
+        );
+        assert_eq!(
+            events.lock().unwrap().len(),
+            2,
+            "the third body must be delivered once the consumer has taken the first"
+        );
+    }
+
+    /// A consumer that closes its event queue without draining it leaves the
+    /// queue's bytes counted forever. The pump must stop waiting for room the
+    /// moment it learns the queue is closed; otherwise the failed wait, ready
+    /// on every poll, starves the write of the shutdown bye.
+    #[tokio::test]
+    async fn a_closed_but_undrained_event_queue_does_not_starve_the_bye() {
+        const BODY: usize = 1024 * 1024;
+        let mut ours = params("bob", INC_B);
+        // A 4 MiB event byte budget: four 1 MiB bodies fill it.
+        ours.max_body_bytes = BODY as u64;
+        ours.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_capacity(
+                CarrierKind::Tcp,
+                params("alice", INC_A),
+                ours.clone(),
+                8 << 20,
+            )
+            .await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let mut inbound = Vec::new();
+        for seq in 1..=5u64 {
+            let header = call_frame_header(
+                INC_A,
+                seq,
+                CallFrameKind::Response.as_str(),
+                false,
+                true,
+                false,
+            );
+            let frame = encode_frame(&header, &vec![b'x'; BODY]).unwrap();
+            for chunk in frame.chunks(MAX_PLAINTEXT) {
+                let mut record = Vec::new();
+                noise.encrypt_outer_record_into(chunk, &mut record).unwrap();
+                inbound.extend_from_slice(&record);
+            }
+        }
+        wire.write_all(&inbound).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.len() < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the byte budget's worth of frames never arrived");
+        events.close();
+        let (frames, _end) = frames_until_end(&mut wire, &mut noise).await;
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [FedFrame { header: FedHeader::Bye { code, .. }, .. }] if code == "fed_shutdown"
+            ),
+            "the peer must receive the shutdown bye; it read {} frames",
+            frames.len()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+    }
+
+    /// The event queue is bounded by the bytes it holds, not only by its
+    /// count: a consumer that stops reading pins at most
+    /// `max(2 x max_body_bytes, 4 MiB)` of bodies, and taking one frame lets
+    /// the next one through.
+    #[tokio::test]
+    async fn a_stalled_consumer_holds_at_most_the_event_byte_budget() {
+        const BODY: usize = 64 * 1024;
+        const BUDGET: usize = 4 * 1024 * 1024;
+        let mut ours = params("bob", INC_B);
+        ours.max_body_bytes = 1024 * 1024;
+        ours.keepalive_interval_ms = 60_000;
+        let mut theirs = params("alice", INC_A);
+        theirs.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_capacity(CarrierKind::Tcp, theirs, ours.clone(), 8 << 20).await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let writer = tokio::spawn(async move {
+            for seq in 1..=300u64 {
+                let header = call_frame_header(
+                    INC_A,
+                    seq,
+                    CallFrameKind::Response.as_str(),
+                    false,
+                    true,
+                    false,
+                );
+                let frame = encode_frame(&header, &vec![b'x'; BODY]).unwrap();
+                if noise.send_all(&mut wire, &frame).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let fits = BUDGET / BODY;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.len() < fits {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the budget's worth of frames never arrived");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let queued = events.len();
+        assert!(
+            queued * BODY <= BUDGET,
+            "a stalled consumer's queue holds {queued} events with {} body bytes, over the {BUDGET}-byte budget",
+            queued * BODY
+        );
+        assert!(matches!(events.recv().await, Some(SessionEvent::Frame(_))));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.len() < fits {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the driver did not resume once the consumer took a frame");
+        writer.abort();
+        task.abort();
+    }
+
+    /// A summary of an event that does not print a large body.
+    fn event_summary(event: &Option<SessionEvent>) -> String {
+        match event {
+            Some(SessionEvent::Frame(frame)) => {
+                format!("frame with a {}-byte body", frame.body.len())
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// A large frame that keeps arriving at 256 KiB/s gets a budget that
+    /// grows with its declared length: a 16 MiB frame that needs 64 s
+    /// completes instead of being closed at 60 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_frame_progressing_at_256_kib_per_second_completes() {
+        let mut ours = params("bob", INC_B);
+        ours.keepalive_interval_ms = 60_000;
+        let mut theirs = params("alice", INC_A);
+        theirs.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_params(CarrierKind::Tcp, theirs, ours.clone()).await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let body = vec![b'z'; 16 * 1024 * 1024];
+        let header = call_frame_header(
+            INC_A,
+            1,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        let frame = encode_frame(&header, &body).unwrap();
+        for chunk in frame.chunks(MAX_PLAINTEXT) {
+            if noise.send_all(&mut wire, chunk).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(
+                chunk.len() as u64 * 1000 / (256 * 1024),
+            ))
+            .await;
+        }
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&event, Some(SessionEvent::Frame(frame)) if frame.body.len() == body.len()),
+            "expected the whole frame, got {}",
+            event_summary(&event)
+        );
+        drop(wire);
+        task.abort();
+    }
+
+    /// The grown budget is still finite: a 4 MiB frame gets
+    /// `4 MiB / 32 KiB/s = 128 s`, so one dripped at 16 KiB/s is closed as a
+    /// violation near 128 s, not at 60 s and not when it would complete.
+    #[tokio::test(start_paused = true)]
+    async fn the_assembly_budget_still_ends_a_frame_slower_than_32_kib_per_second() {
+        let mut ours = params("bob", INC_B);
+        ours.keepalive_interval_ms = 60_000;
+        let mut theirs = params("alice", INC_A);
+        theirs.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_params(CarrierKind::Tcp, theirs, ours.clone()).await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let header = call_frame_header(
+            INC_A,
+            1,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        let frame = encode_frame(&header, &vec![b'z'; 4 * 1024 * 1024]).unwrap();
+        let started = Instant::now();
+        let mut closed = None;
+        for chunk in frame.chunks(MAX_PLAINTEXT) {
+            if noise.send_all(&mut wire, chunk).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(
+                chunk.len() as u64 * 1000 / (16 * 1024),
+            ))
+            .await;
+            if let Ok(event) = events.try_recv() {
+                closed = Some((Some(event), started.elapsed()));
+                break;
+            }
+        }
+        let (event, elapsed) = match closed {
+            Some(seen) => seen,
+            None => {
+                let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+                    .await
+                    .unwrap();
+                (event, started.elapsed())
+            }
+        };
+        assert!(
+            matches!(&event, Some(SessionEvent::Closed(CloseReason::Violation { what })) if what.contains("assembly")),
+            "expected an assembly-budget violation, got {}",
+            event_summary(&event)
+        );
+        assert!(
+            elapsed >= Duration::from_secs(120) && elapsed <= Duration::from_secs(140),
+            "the 4 MiB frame was closed after {elapsed:?}, not near its 128 s budget"
+        );
+        drop(wire);
+        task.abort();
+    }
+
+    /// Counts the reads that returned bytes.
+    struct CountingReads<S> {
+        inner: S,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for CountingReads<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if result.is_ready() && buf.filled().len() > before {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            result
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for CountingReads<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Small records waiting back to back on the carrier are read many per
+    /// carrier read, not two reads (length prefix, then payload) per record.
+    #[tokio::test]
+    async fn back_to_back_small_records_share_carrier_reads() {
+        const RECORDS: usize = 2000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_capacity(
+                CarrierKind::Tcp,
+                params("alice", INC_A),
+                params("bob", INC_B),
+                8 << 20,
+            )
+            .await;
+        // Every record is queued before the driver first reads.
+        let keepalive = encode_frame(&keepalive_header(None), &[]).unwrap();
+        for _ in 0..RECORDS {
+            noise.send_all(&mut wire, &keepalive).await.unwrap();
+        }
+        let header = call_frame_header(
+            INC_A,
+            1,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        noise
+            .send_all(&mut wire, &encode_frame(&header, b"done").unwrap())
+            .await
+            .unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (driver, _handle, mut events) = SessionDriver::new(
+            CountingReads {
+                inner: stream,
+                reads: Arc::clone(&reads),
+            },
+            driver_noise,
+            negotiated,
+            params("bob", INC_B),
+        );
+        let task = tokio::spawn(driver.run());
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&event, Some(SessionEvent::Frame(frame)) if frame.body == b"done"),
+            "{}",
+            event_summary(&event)
+        );
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(
+            reads * 8 <= RECORDS,
+            "{reads} carrier reads for {} small records",
+            RECORDS + 1
+        );
+        drop(wire);
+        task.abort();
     }
 }

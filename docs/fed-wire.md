@@ -1977,7 +1977,7 @@ and claim scopes share the same limits, eviction, and carrier rules (§8.11).
 
 - Each side sends `keepalive` when it has sent nothing for its own advertised `keepalive_interval_ms` (default 15 000). Keepalives ride **inside** the Noise channel, encrypted and indistinguishable from data on the wire; there is no plaintext ping at any layer.
 - **The staleness clock counts any completed authenticated inbound frame**: a fully assembled fed-frame, or a whole Noise transport message for a partially assembled fed-frame that is making progress within its assembly budget. A busy session therefore never expires. The staleness window per direction is `3 × peer's advertised keepalive_interval_ms`; §6 range-checks the interval, so the window is bounded to [3 s, 180 s].
-- **Assembly budget (against an authenticated slow-loris):** a fed-frame, once its first bytes arrive, MUST complete within 60 s, and a peer's total buffered incomplete-frame bytes are capped at `max_body_bytes + 64 KiB + 8` (one maximal frame). Exceeding either is a protocol violation. Otherwise a peer dripping one byte per keepalive interval would hold a buffer open forever, with each drip resetting the staleness clock.
+- **Assembly budget (against an authenticated slow-loris):** a fed-frame, once its first bytes arrive, MUST complete within `max(60 s, L / 32 KiB/s)`, where `L` is the frame's declared length on the wire (`4 + header_len + 4 + body_len`, counting each length field once it has arrived), and a peer's total buffered incomplete-frame bytes are capped at `max_body_bytes + 64 KiB + 8` (one maximal frame). Exceeding either is a protocol violation. A frame of up to 1.875 MiB gets the 60 s floor; a larger one must keep arriving at 32 KiB/s on average, so a 16 MiB frame gets 512 s. Otherwise a peer dripping one byte per keepalive interval would hold a buffer open forever, with each drip resetting the staleness clock.
 - **Overdue adjudication.** When the receiver first observes that the staleness window has passed, it does not close at once: it may finish reading at most one outer record already in flight, within a 50 ms grace measured from that first observation. Only a record that completes and authenticates inside the grace with non-empty plaintext renews the window, from its authentication time. Readiness, EOF, partial or unauthenticated bytes, and empty records never do. Otherwise the session closes as stale. This tolerates a receiver that was briefly not scheduled while the peer's traffic sat unread; it does not lengthen the window for a silent peer.
 - On staleness expiry, the local reaper is the **authoritative partition classifier**:
   1. Mark the peer partitioned; close the Noise session + TCP.
@@ -2012,7 +2012,7 @@ and claim scopes share the same limits, eviction, and carrier rules (§8.11).
 | sources tracked for the per-source limits | 4096, of which at most 64 IPv6 /64s from one /48; at the cap a new source is refused unless an idle source with a full msg1 bucket can be forgotten | responder |
 | established sessions per peer key | 2 (simultaneous dial or a successor arriving while a rotation-byed session closes; the byed session is not established; a share session never counts, §3.5) | both |
 | pre-auth memory | 1 outer-record buffer per half-open conn | responder |
-| fed-frame assembly timeout | 60 s per frame | both |
+| fed-frame assembly timeout | `max(60 s, declared frame length / 32 KiB/s)` per frame | both |
 | buffered incomplete-frame bytes per peer | max_body_bytes + 64 KiB + 8 | both |
 | settled-effect dedup ring per peer | 4096 entries, in-memory | serving |
 | deadline_ms | ≤ 3 600 000 | serving |
@@ -2332,6 +2332,7 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | r6.12 | Added the optional computer-only `hub` hello field (§6). |
 | r6.13 | Added leaf bridges under `leaf-bridge-v1` (§3.9): the `leaf_bridge` session kind and `bridge_id` hello field (§6), three frame types (§5.1), the bye code `fed_bridge_unavailable`, bridge limits (§10) and violations (§12). |
 | r6.14 | Added remote pairing (§3.10): the `remote-pair-v1` control frames, the ceremony and status Noise purposes, closed headers (§5.1), refusal codes (§8.5), limits (§10) and violations (§12), leaving the §3.8 wire unchanged. |
+| r6.15 | Scaled the fed-frame assembly budget with the frame's declared length, to `max(60 s, L / 32 KiB/s)` (§9, §10). A fixed 60 s ended any 16 MiB frame on a link slower than about 2.2 Mbit/s as a protocol violation while it was still arriving. Frames up to 1.875 MiB keep the 60 s budget. |
 | `effects-v2` | Added list status queries and confirmed ranges to the effect ledger (§5.1, §8.8). |
 | `share-v2` | Added share framing and the v2 share-session budgets (§3.7, §8.10, §10, §14e), leaving the share-v1 wire and vectors unchanged. |
 | `on-behalf-v1` | Added agent claims on calls (§8.11). |

@@ -2212,22 +2212,28 @@ impl LeafPeer {
         Self::connect_transport(client, local, remote, serving_hello()).await
     }
 
-    async fn connect_transport(
+    async fn connect_transport<T>(
         client: &Arc<Client>,
-        local: (DuplexStream, NoiseSession),
+        local: (T, NoiseSession),
         remote: (DuplexStream, NoiseSession),
         params: HelloParams,
-    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         Self::connect_transport_with_rekey(client, local, remote, params, None).await
     }
 
-    async fn connect_transport_with_rekey(
+    async fn connect_transport_with_rekey<T>(
         client: &Arc<Client>,
-        local: (DuplexStream, NoiseSession),
+        local: (T, NoiseSession),
         remote: (DuplexStream, NoiseSession),
         params: HelloParams,
         rekey: Option<oneshot::Sender<fed_core::session::RekeyTrigger>>,
-    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (local, leaf_noise) = local;
         let (mut remote, mut server_noise) = remote;
         let client = Arc::clone(client);
@@ -2822,4 +2828,283 @@ async fn leaf_session_watch_drop_keeps_cap_one_slot_until_end() {
     ));
     assert!(next.next().await.is_none());
     timeout(GUARD, client.shutdown()).await.unwrap();
+}
+
+/// Shutdown ends a running session with `fed_shutdown`, written after the
+/// frames already queued on it, instead of dropping the session's transport.
+#[tokio::test]
+async fn shutdown_writes_queued_frames_then_says_goodbye() {
+    let store = MemoryStore::new();
+    let client = Client::new(Arc::clone(&store));
+    let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1024 * 1024);
+    let origin_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let pins = [origin_key.public()];
+    let (origin_noise, peer_noise) = tokio::join!(
+        initiate(&mut origin_stream, origin_key, peer_key.public()),
+        respond(&mut peer_stream, peer_key, &pins),
+    );
+    let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
+    let local = hello("origin", ORIGIN_INCARNATION, EPOCH, true);
+    let remote = hello("peer", PEER_INCARNATION, EPOCH, true);
+    let (origin_hello, peer_hello) = tokio::join!(
+        exchange_hello(&mut origin_stream, &mut origin_noise, &local),
+        exchange_hello(&mut peer_stream, &mut peer_noise, &remote),
+    );
+    peer_hello.unwrap();
+    let (driver, handle, _events) =
+        SessionDriver::new(origin_stream, origin_noise, origin_hello.unwrap(), local);
+    client.start_driver(driver).unwrap();
+    handle
+        .send(OutboundFrame {
+            header_json: catalog_header(7),
+            body: br#"{"modules":[]}"#.to_vec(),
+        })
+        .await
+        .unwrap();
+    timeout(GUARD, client.shutdown())
+        .await
+        .expect("shutdown did not finish");
+    let mut assembler = FrameAssembler::new(1024 * 1024);
+    let mut frames = Vec::new();
+    loop {
+        let mut plaintext = Vec::new();
+        match timeout(
+            GUARD,
+            peer_noise.recv_chunk(&mut peer_stream, &mut plaintext),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(_) => frames.extend(assembler.feed(&plaintext).unwrap()),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [
+                FedFrame { header: FedHeader::Catalog { generation: 7 }, .. },
+                FedFrame { header: FedHeader::Bye { code, .. }, .. },
+            ] if code == "fed_shutdown"
+        ),
+        "the peer read {frames:?}"
+    );
+}
+
+/// Shutdown ends an installed leaf session with `fed_shutdown`: the leaf's
+/// router does not fence the session before its driver has said goodbye.
+#[tokio::test]
+async fn shutdown_ends_a_leaf_session_with_fed_shutdown() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (opened, mut peer) = LeafPeer::connect(&client).await;
+    peer.empty_catalog().await;
+    let _session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    timeout(GUARD, client.shutdown())
+        .await
+        .expect("shutdown did not finish");
+    let closed = timeout(GUARD, async {
+        loop {
+            match peer.events.recv().await {
+                Some(SessionEvent::Closed(reason)) => break Some(reason),
+                None => break None,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&closed, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
+        "the leaf's peer saw {closed:?}"
+    );
+}
+
+/// The peer's session ends with this reason.
+async fn peer_close_reason(peer: &mut LeafPeer) -> Option<CloseReason> {
+    timeout(GUARD, async {
+        loop {
+            match peer.events.recv().await {
+                Some(SessionEvent::Closed(reason)) => break Some(reason),
+                None => break None,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// Holds a stream's reads or writes until the test opens it again.
+#[derive(Clone, Default)]
+struct Gate(Arc<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    closed: std::sync::atomic::AtomicBool,
+    waker: Mutex<Option<std::task::Waker>>,
+}
+
+impl Gate {
+    fn close(&self) {
+        self.0
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn open(&self) {
+        self.0
+            .closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(waker) = self.0.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    fn poll_open(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let closed = || self.0.closed.load(std::sync::atomic::Ordering::SeqCst);
+        if !closed() {
+            return std::task::Poll::Ready(());
+        }
+        *self.0.waker.lock().unwrap() = Some(cx.waker().clone());
+        // Opened between the first check and storing the waker.
+        if closed() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    }
+}
+
+/// A leaf transport whose reads and writes the test can hold.
+struct GatedStream {
+    inner: DuplexStream,
+    reads: Gate,
+    writes: Gate,
+}
+
+impl tokio::io::AsyncRead for GatedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::ready!(self.reads.poll_open(cx));
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for GatedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::ready!(self.writes.poll_open(cx));
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Open a leaf session over a [`GatedStream`]; returns the session, the
+/// peer, and the read and write gates.
+async fn gated_leaf_session(client: &Arc<Client>) -> (OriginSession, LeafPeer, Gate, Gate) {
+    let ((local, leaf_noise), remote) = leaf_transport().await;
+    let (reads, writes) = (Gate::default(), Gate::default());
+    let local = GatedStream {
+        inner: local,
+        reads: reads.clone(),
+        writes: writes.clone(),
+    };
+    let (opened, mut peer) =
+        LeafPeer::connect_transport(client, (local, leaf_noise), remote, serving_hello()).await;
+    peer.empty_catalog().await;
+    let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    (session, peer, reads, writes)
+}
+
+/// A shutdown that finds a bye already queued on the leaf session (as the
+/// driver's owner queues `fed_shutdown` on shutdown) still waits for the
+/// driver to write it. The leaf's router must not take the refusal of a
+/// second bye as the end and fence the session while the first is unwritten.
+#[tokio::test]
+async fn leaf_shutdown_waits_for_a_bye_already_queued() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, mut peer, _reads, writes) = gated_leaf_session(&client).await;
+    writes.close();
+    session.handle.bye("fed_shutdown").await.unwrap();
+    timeout(GUARD, async {
+        while !session.handle.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the driver did not take the bye");
+    let shutdown = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.shutdown().await }
+    });
+    // Let the leaf's tasks react to the stop while the bye is held.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    writes.open();
+    let closed = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&closed, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
+        "the leaf's peer saw {closed:?}"
+    );
+    timeout(GUARD, shutdown).await.unwrap().unwrap();
+}
+
+/// A notice the leaf has already read when shutdown starts still reaches its
+/// watch: the leaf keeps routing what its driver delivers until Closed,
+/// instead of dropping it while it waits.
+#[tokio::test]
+async fn leaf_shutdown_still_routes_what_was_already_read() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, peer, reads, _writes) = gated_leaf_session(&client).await;
+    let mut peer = peer;
+    let mut watch = session
+        .open_watch("remote", "get.watch", b"{}".to_vec())
+        .await
+        .unwrap();
+    assert!(matches!(
+        peer.next_frame().await.header,
+        FedHeader::Subscribe { id: 1, .. }
+    ));
+    peer.send(serde_json::json!({"type":"open", "id":1}), &[])
+        .await;
+    reads.close();
+    peer.send(serde_json::json!({"type":"notice", "id":1}), br#"{"n":42}"#)
+        .await;
+    // Let the notice reach the leaf's transport while its reads are held.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The leaf's driver reads the notice and queues it for the router just
+    // before the stop reaches the router.
+    reads.open();
+    let shutdown = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.shutdown().await }
+    });
+    assert_eq!(
+        timeout(GUARD, watch.next())
+            .await
+            .unwrap()
+            .map(|item| item.ok()),
+        Some(Some(br#"{"n":42}"#.to_vec())),
+        "the notice must reach the watch before it ends"
+    );
+    timeout(GUARD, shutdown).await.unwrap().unwrap();
 }

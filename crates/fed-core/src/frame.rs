@@ -1985,6 +1985,8 @@ pub struct FrameAssembler {
     state: AssemblerState,
     length_buf: [u8; 4],
     length_filled: usize,
+    /// The header length declared by the frame being assembled.
+    header_len: usize,
     header_buf: Vec<u8>,
     body_buf: Vec<u8>,
 }
@@ -2014,6 +2016,7 @@ impl FrameAssembler {
             state: AssemblerState::HeaderLen,
             length_buf: [0; 4],
             length_filled: 0,
+            header_len: 0,
             header_buf: Vec::new(),
             body_buf: Vec::new(),
         }
@@ -2070,7 +2073,8 @@ impl FrameAssembler {
         bytes: &[u8],
     ) -> Result<(usize, Option<FedFrame>), FrameError> {
         debug_assert!(self.hello_only);
-        let (consumed, mut frames) = self.feed_inner(bytes, false)?;
+        let mut frames = Vec::new();
+        let consumed = self.feed_inner(bytes, false, &mut frames)?;
         debug_assert!(frames.len() <= 1);
         Ok((consumed, frames.pop()))
     }
@@ -2091,9 +2095,28 @@ impl FrameAssembler {
         }
     }
 
+    /// The wire length of the frame being assembled, as far as its length
+    /// fields have arrived: both length fields and the header once the
+    /// header length is known, plus the body once the body length is known.
+    /// Zero before a header length is complete. Drives the §9 assembly budget,
+    /// which grows with a frame's declared size.
+    ///
+    /// Counted in 64 bits: on a 32-bit target, a body declared near the
+    /// four-byte maximum plus the framing would overflow `usize`.
+    pub fn declared_frame_len(&self) -> u64 {
+        let framing = 8 + self.header_len as u64;
+        match &self.state {
+            AssemblerState::HeaderLen => 0,
+            AssemblerState::Header { .. } | AssemblerState::BodyLen { .. } => framing,
+            AssemblerState::BodyPending { body_len, .. }
+            | AssemblerState::Body { body_len, .. } => framing + *body_len as u64,
+        }
+    }
+
     /// Consume decrypted stream bytes, returning completed frames in order.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<FedFrame>, FrameError> {
-        let (consumed, frames) = self.feed_inner(bytes, false)?;
+        let mut frames = Vec::new();
+        let consumed = self.feed_inner(bytes, false, &mut frames)?;
         debug_assert_eq!(consumed, bytes.len());
         Ok(frames)
     }
@@ -2108,7 +2131,26 @@ impl FrameAssembler {
         &mut self,
         bytes: &[u8],
     ) -> Result<(usize, Vec<FedFrame>), FrameError> {
-        self.feed_inner(bytes, true)
+        let mut frames = Vec::new();
+        let consumed = self.feed_inner(bytes, true, &mut frames)?;
+        Ok((consumed, frames))
+    }
+
+    /// [`feed_until_catalog_body`](Self::feed_until_catalog_body) that keeps
+    /// the frames completed before a malformed one. On an error it returns
+    /// them with the error, and the consumed count is meaningless because the
+    /// stream is unusable. Noise record boundaries carry no meaning (fed-wire
+    /// §5), so a frame must still be delivered when garbage follows it in the
+    /// same record, exactly as when the garbage arrives in a later one.
+    pub(crate) fn feed_until_catalog_body_keeping_completed(
+        &mut self,
+        bytes: &[u8],
+    ) -> (usize, Vec<FedFrame>, Option<FrameError>) {
+        let mut frames = Vec::new();
+        match self.feed_inner(bytes, true, &mut frames) {
+            Ok(consumed) => (consumed, frames, None),
+            Err(error) => (0, frames, Some(error)),
+        }
     }
 
     /// The validated catalog body length currently waiting for session credit.
@@ -2137,12 +2179,15 @@ impl FrameAssembler {
         self.start_body(header, body_len)
     }
 
+    /// Feed `bytes`, appending each frame they complete to `frames`, and
+    /// return how many bytes were consumed. On an error `frames` keeps the
+    /// frames completed before it.
     fn feed_inner(
         &mut self,
         bytes: &[u8],
         pause_before_catalog_body: bool,
-    ) -> Result<(usize, Vec<FedFrame>), FrameError> {
-        let mut frames = Vec::new();
+        frames: &mut Vec<FedFrame>,
+    ) -> Result<usize, FrameError> {
         let mut consumed = 0;
 
         loop {
@@ -2211,6 +2256,7 @@ impl FrameAssembler {
                     if header_len == 0 {
                         return Err(FrameError::EmptyHeader);
                     }
+                    self.header_len = header_len;
                     self.state = AssemblerState::Header { header_len };
                 }
                 AssemblerState::Header { .. } => {
@@ -2272,7 +2318,7 @@ impl FrameAssembler {
                 AssemblerState::BodyPending { .. } => unreachable!(),
             }
         }
-        Ok((consumed, frames))
+        Ok(consumed)
     }
 
     fn start_body(&mut self, header: FedHeader, body_len: usize) -> Option<FedFrame> {
@@ -3294,6 +3340,42 @@ mod tests {
         let frames = feed_all(&mut assembler, &wire[wire.len() - 1..]);
         assert_eq!(frames.len(), 1);
         assert!(!assembler.in_progress());
+    }
+
+    /// The declared length grows as each length field arrives, and starts
+    /// again at zero for the next frame.
+    #[test]
+    fn declared_frame_len_follows_the_length_fields() {
+        let mut assembler = FrameAssembler::new(1024);
+        let header = br#"{"type":"catalog","generation":1}"#;
+        let wire = encode_frame(header, b"body").unwrap();
+        assert_eq!(assembler.declared_frame_len(), 0);
+        feed_all(&mut assembler, &wire[..2]);
+        assert_eq!(assembler.declared_frame_len(), 0);
+        feed_all(&mut assembler, &wire[2..6]);
+        assert_eq!(assembler.declared_frame_len(), 8 + header.len() as u64);
+        feed_all(&mut assembler, &wire[6..4 + header.len() + 4 + 1]);
+        assert_eq!(assembler.declared_frame_len(), wire.len() as u64);
+        assert_eq!(
+            feed_all(&mut assembler, &wire[4 + header.len() + 4 + 1..]).len(),
+            1
+        );
+        assert_eq!(assembler.declared_frame_len(), 0);
+    }
+
+    /// The declared length is counted in 64 bits, so a frame declaring the
+    /// largest body the wire allows cannot overflow it on a 32-bit target.
+    #[test]
+    fn declared_frame_len_counts_the_largest_body_in_64_bits() {
+        let mut assembler = FrameAssembler::new(u32::MAX as usize);
+        let header =
+            crate::session::call_frame_header(TEST_INCARNATION, 1, "response", false, true, false);
+        let mut prefix = (header.len() as u32).to_le_bytes().to_vec();
+        prefix.extend_from_slice(&header);
+        prefix.extend_from_slice(&u32::MAX.to_le_bytes());
+        feed_all(&mut assembler, &prefix);
+        let declared: u64 = assembler.declared_frame_len();
+        assert_eq!(declared, 8 + header.len() as u64 + u64::from(u32::MAX));
     }
 
     const TEST_INCARNATION: &str = "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42";

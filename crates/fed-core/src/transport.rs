@@ -816,11 +816,26 @@ enum OuterRecordReadPhase {
     Complete,
 }
 
+/// Bytes a buffered [`OuterRecordReadState`] asks the carrier for at once.
+const READ_AHEAD_LEN: usize = 64 * 1024;
+
+/// A record remainder at least this long is read straight into the record
+/// when nothing is buffered, instead of through the read-ahead buffer and a
+/// second copy.
+const DIRECT_READ_MIN: usize = 16 * 1024;
+
 /// Resumable outer-record reader for a byte-stream session.
 ///
 /// Every successful `read` is committed to this object before the next await.
 /// The session's `select!` may therefore cancel and recreate [`read_next`](Self::read_next)
 /// without discarding bytes already removed from the carrier.
+///
+/// A [`buffered`](Self::buffered) reader asks the carrier for up to 64 KiB at
+/// a time and keeps what follows the current record for the next ones, so
+/// small records waiting back to back cost one carrier read between them
+/// rather than two each (length prefix, then payload). Those bytes belong to
+/// this reader: only a reader that consumes the stream to its end may buffer,
+/// never one whose stream is handed on to another reader afterwards.
 pub(crate) struct OuterRecordReadState {
     prefix: [u8; 4],
     prefix_filled: usize,
@@ -828,6 +843,11 @@ pub(crate) struct OuterRecordReadState {
     expected_len: usize,
     payload_filled: usize,
     phase: OuterRecordReadPhase,
+    /// Carrier bytes read ahead of the record being assembled; empty when
+    /// the reader is unbuffered. `ahead[ahead_start..ahead_end]` are unused.
+    ahead: Vec<u8>,
+    ahead_start: usize,
+    ahead_end: usize,
 }
 
 impl OuterRecordReadState {
@@ -839,7 +859,50 @@ impl OuterRecordReadState {
             expected_len: 0,
             payload_filled: 0,
             phase: OuterRecordReadPhase::Header,
+            ahead: Vec::new(),
+            ahead_start: 0,
+            ahead_end: 0,
         }
+    }
+
+    /// A reader that reads ahead; see the type's documentation.
+    pub(crate) fn buffered() -> Self {
+        Self {
+            ahead: vec![0; READ_AHEAD_LEN],
+            ..Self::new()
+        }
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.ahead_end - self.ahead_start
+    }
+
+    /// Refill the empty read-ahead buffer with one carrier read. The read
+    /// either completes, and its bytes are recorded before this returns, or
+    /// is cancelled having taken nothing.
+    async fn fill_ahead<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> Result<(), TransportError> {
+        debug_assert_eq!(self.buffered_bytes(), 0);
+        let count = reader
+            .read(&mut self.ahead)
+            .await
+            .map_err(TransportError::io)?;
+        if count == 0 {
+            return Err(unexpected_eof());
+        }
+        self.ahead_start = 0;
+        self.ahead_end = count;
+        Ok(())
+    }
+
+    /// Move up to `out.len()` read-ahead bytes into `out`.
+    fn take_ahead(&mut self, out: &mut [u8]) -> usize {
+        let count = out.len().min(self.buffered_bytes());
+        out[..count].copy_from_slice(&self.ahead[self.ahead_start..self.ahead_start + count]);
+        self.ahead_start += count;
+        count
     }
 
     /// Read until one record is complete. Progress survives cancellation.
@@ -847,16 +910,28 @@ impl OuterRecordReadState {
         &mut self,
         reader: &mut R,
     ) -> Result<usize, TransportError> {
+        let buffered = !self.ahead.is_empty();
         loop {
             match self.phase {
                 OuterRecordReadPhase::Header => {
-                    let count = reader
-                        .read(&mut self.prefix[self.prefix_filled..])
-                        .await
-                        .map_err(TransportError::io)?;
-                    if count == 0 {
-                        return Err(unexpected_eof());
-                    }
+                    let count = if buffered {
+                        if self.buffered_bytes() == 0 {
+                            self.fill_ahead(reader).await?;
+                        }
+                        let mut prefix = self.prefix;
+                        let count = self.take_ahead(&mut prefix[self.prefix_filled..]);
+                        self.prefix = prefix;
+                        count
+                    } else {
+                        let count = reader
+                            .read(&mut self.prefix[self.prefix_filled..])
+                            .await
+                            .map_err(TransportError::io)?;
+                        if count == 0 {
+                            return Err(unexpected_eof());
+                        }
+                        count
+                    };
                     self.prefix_filled += count;
                     if self.prefix_filled < self.prefix.len() {
                         continue;
@@ -876,13 +951,28 @@ impl OuterRecordReadState {
                     };
                 }
                 OuterRecordReadPhase::Payload => {
-                    let count = reader
-                        .read(&mut self.ciphertext[self.payload_filled..self.expected_len])
-                        .await
-                        .map_err(TransportError::io)?;
-                    if count == 0 {
-                        return Err(unexpected_eof());
-                    }
+                    let remaining = self.expected_len - self.payload_filled;
+                    let count = if buffered
+                        && (self.buffered_bytes() > 0 || remaining < DIRECT_READ_MIN)
+                    {
+                        if self.buffered_bytes() == 0 {
+                            self.fill_ahead(reader).await?;
+                        }
+                        let mut ciphertext = std::mem::take(&mut self.ciphertext);
+                        let count = self
+                            .take_ahead(&mut ciphertext[self.payload_filled..self.expected_len]);
+                        self.ciphertext = ciphertext;
+                        count
+                    } else {
+                        let count = reader
+                            .read(&mut self.ciphertext[self.payload_filled..self.expected_len])
+                            .await
+                            .map_err(TransportError::io)?;
+                        if count == 0 {
+                            return Err(unexpected_eof());
+                        }
+                        count
+                    };
                     self.payload_filled += count;
                     if self.payload_filled == self.expected_len {
                         self.phase = OuterRecordReadPhase::Complete;
@@ -1812,6 +1902,62 @@ mod tests {
             assert_eq!(state.read_next(&mut reader).await.unwrap(), payload.len());
             assert_eq!(state.ciphertext(), payload, "boundary={boundary}");
         }
+    }
+
+    /// A buffered reader keeps the bytes it read ahead across a cancelled
+    /// read, whichever byte the carrier stopped at.
+    #[tokio::test]
+    async fn buffered_record_reader_resumes_after_cancelled_partial_reads() {
+        let payload = (0..97).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+        let mut record = Vec::with_capacity(4 + payload.len());
+        record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        record.extend_from_slice(&payload);
+        let boundaries = [1, 2, 3, 4, 5, 17, 4 + payload.len() / 2, record.len() - 1];
+
+        for boundary in boundaries {
+            let (mut reader, gate, mut consumed) = GatedReader::new(record.clone(), boundary);
+            let mut state = OuterRecordReadState::buffered();
+            {
+                let read = state.read_next(&mut reader);
+                tokio::pin!(read);
+                tokio::select! {
+                    biased;
+                    result = &mut read => panic!("read unexpectedly completed at {boundary}: {result:?}"),
+                    result = &mut consumed => result.expect("reader reached the gate"),
+                }
+            }
+
+            gate.release(record.len());
+            assert_eq!(state.read_next(&mut reader).await.unwrap(), payload.len());
+            assert_eq!(state.ciphertext(), payload, "boundary={boundary}");
+        }
+    }
+
+    /// Records that arrive together are served from what one read brought in:
+    /// the ones behind the first still arrive after the carrier has ended.
+    #[tokio::test]
+    async fn buffered_record_reader_serves_queued_records_from_its_buffer() {
+        let payloads: Vec<Vec<u8>> = (1..=3u8).map(|n| vec![n; 10 * n as usize]).collect();
+        let mut wire = Vec::new();
+        for payload in &payloads {
+            wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            wire.extend_from_slice(payload);
+        }
+        let (mut sender, mut receiver) = tokio::io::duplex(1 << 16);
+        tokio::io::AsyncWriteExt::write_all(&mut sender, &wire)
+            .await
+            .unwrap();
+        drop(sender);
+        let mut state = OuterRecordReadState::buffered();
+        for payload in &payloads {
+            assert_eq!(state.read_next(&mut receiver).await.unwrap(), payload.len());
+            assert_eq!(state.ciphertext(), payload.as_slice());
+            state.finish_record();
+        }
+        assert!(
+            state.read_next(&mut receiver).await.is_err(),
+            "the carrier has ended"
+        );
     }
 
     /// Two encrypted records over a duplex whose sending half the test writes

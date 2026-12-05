@@ -1963,6 +1963,105 @@
             .unwrap());
         harness.cleanup();
     }
+    /// A confirming keepalive that the session reads after a soft membership
+    /// refusal, but before the connection manager starts its drain, meets
+    /// closed serving admission. It must not queue a bye of its own: the drain
+    /// still writes the admitted dispatch's terminal first, then the
+    /// suspension bye.
+    #[cfg(test)]
+    #[tokio::test(start_paused = true)]
+    async fn confirming_keepalive_before_a_soft_membership_drain_keeps_the_terminal_first() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        let response_body = br#"{"completed":true}"#.to_vec();
+        dispatch.set_scripted_outcome(DispatchOutcome::Response {
+            body: response_body.clone(),
+            binary: false,
+        });
+        let dispatch_gate = dispatch.gate_dispatches();
+        let dispatch_deadline_ms = session.peer.ledger_dispatch_max_ms;
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let session_task = harness.spawn_production_session(session, events);
+        let (control_tx, control_rx) = mpsc::channel(1);
+        let control = PeerControlHandle { tx: control_tx };
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (manager, active) = snapshot_manager_for_test(
+            PeerRuntime {
+                shared,
+                peer,
+                origin: PeerOrigin::StaticProfile,
+                admission: Arc::clone(&harness.admission),
+                mutating_lane: Arc::clone(&harness.lane),
+                accepted_rx,
+                control_rx,
+            },
+            harness.handle.clone(),
+            harness.negotiated.clone(),
+            session_task,
+        );
+        let manager_task = tokio::spawn(apply_one_snapshot_control(manager, active));
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 50,
+        };
+
+        harness
+            .send_mutating_call_with_deadline(&effect, dispatch_deadline_ms)
+            .await;
+        wait_for_dispatched_calls(
+            &dispatch,
+            1,
+            "admitted call did not enter the gated dispatch",
+        )
+        .await;
+        latch_test_local_membership(&harness, false);
+        // The session handles this before the manager hears of the change.
+        harness
+            .send_confirmed_watermark(&EffectRef {
+                incarnation: INC_B.to_string(),
+                seq: 10_001,
+            })
+            .await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        control
+            .send(PeerControl::LocalMembershipChanged { hard_fence: false })
+            .await;
+        dispatch_gate.add_permits(1);
+        let mut terminal_seen = false;
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+                match frame.header {
+                    FedHeader::CallFrame { effect: seen, kind, .. } if seen == effect => {
+                        assert_eq!(kind, CallFrameKind::Response);
+                        terminal_seen = true;
+                    }
+                    FedHeader::Bye { code, .. } => {
+                        assert!(
+                            terminal_seen,
+                            "bye {code} overtook the admitted terminal"
+                        );
+                        assert_eq!(code, FED_SUSPENDED_BYE);
+                        break;
+                    }
+                    FedHeader::Catalog { .. }
+                    | FedHeader::Keepalive { .. }
+                    | FedHeader::CallFrame { .. } => {}
+                    other => panic!("unexpected frame during membership drain: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the terminal and the suspension bye did not reach the wire");
+        assert!(timeout(Duration::from_secs(30), manager_task)
+            .await
+            .expect("soft membership close left the manager running")
+            .unwrap());
+        harness.cleanup();
+    }
     #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn forwarder_drain_deadline_survives_continuously_ready_events() {

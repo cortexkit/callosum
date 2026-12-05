@@ -969,6 +969,7 @@ impl PeerSession {
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
             .await
         {
+            Self::await_driver_closed(&mut events).await;
             self.retire_remote_pairing();
             retention.close_reachable_time_async().await;
             forwarder.shutdown();
@@ -1062,6 +1063,7 @@ impl PeerSession {
                         .handle_catalog_value(catalog, &mut last_sent_catalog)
                         .await
                     {
+                        Self::await_driver_closed(&mut events).await;
                         close_reason = reason;
                         break;
                     }
@@ -1104,15 +1106,7 @@ impl PeerSession {
                 }
                 () = self.shared.shutdown.cancelled() => {
                     close_reason = self.shutdown_close_reason(&catalog_rx).await;
-                    // The session wrapper aborts the driver as soon as this
-                    // loop returns, so returning now could drop the bye just
-                    // queued. Keep reading events until the driver reports
-                    // that it has closed; its writes are bounded, so this ends.
-                    while let Some(event) = events.recv().await {
-                        if matches!(event, SessionEvent::Closed(_)) {
-                            break;
-                        }
-                    }
+                    Self::await_driver_closed(&mut events).await;
                     break;
                 }
             }
@@ -1320,7 +1314,7 @@ impl PeerSession {
                     // opened. A dropped sender means activation failed, was
                     // cancelled or unwound before that, so this session must close
                     // instead of starting to serve.
-                    Err(_) => return Some(self.startup_barrier_abandoned(&barrier.pending_status).await),
+                    Err(_) => return Some(self.startup_barrier_abandoned(events, &barrier.pending_status).await),
                 },
                 event = events.recv() => match event {
                     Some(SessionEvent::ShareFrame { .. }) => return Some(CloseReason::Violation { what: "share frame on ordinary session".into() }),
@@ -1388,7 +1382,9 @@ impl PeerSession {
                     }
                 },
                 () = self.shared.shutdown.cancelled() => {
-                    return Some(self.shutdown_close_reason(catalog_rx).await);
+                    let reason = self.shutdown_close_reason(catalog_rx).await;
+                    Self::await_driver_closed(events).await;
+                    return Some(reason);
                 }
             }
         }
@@ -1399,6 +1395,7 @@ impl PeerSession {
     /// serve buffered or later calls.
     async fn startup_barrier_abandoned(
         &self,
+        events: &mut mpsc::Receiver<SessionEvent>,
         pending_status: &PendingStatusQueries,
     ) -> CloseReason {
         pending_status.lock().await.clear();
@@ -1406,13 +1403,26 @@ impl PeerSession {
             "session activation for {} ended without opening the startup barrier; closing fail-closed",
             self.peer().name
         );
-        // A best-effort BYE so the peer can learn why the session ended. The
-        // handle is not fenced, because a fence stops the driver at once and
-        // would drop the queued BYE. The session task still aborts the driver
-        // once this run loop returns, so delivery is not guaranteed.
+        // A BYE so the peer can learn why the session ended. The handle is not
+        // fenced, because a fence stops the driver at once and would drop the
+        // queued BYE.
         self.close_with_bye("fed_admission_fenced").await;
+        Self::await_driver_closed(events).await;
         CloseReason::LocalBye {
             code: "fed_admission_fenced".to_string(),
+        }
+    }
+
+    /// Wait until the driver reports `Closed`, or its event channel ends,
+    /// after this session has queued a bye. The session task aborts the
+    /// driver as soon as the run loop returns, so returning right after
+    /// queueing the bye could drop it unwritten. The driver's writes and its
+    /// closing linger are bounded, so this wait ends.
+    async fn await_driver_closed(events: &mut mpsc::Receiver<SessionEvent>) {
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::Closed(_)) {
+                break;
+            }
         }
     }
 
@@ -1455,7 +1465,9 @@ impl PeerSession {
                     });
                 }
                 () = self.shared.shutdown.cancelled() => {
-                    return Err(self.shutdown_close_reason(catalog_rx).await);
+                    let reason = self.shutdown_close_reason(catalog_rx).await;
+                    Self::await_driver_closed(events).await;
+                    return Err(reason);
                 }
                 credit = reacquirer.acquire(body_len) => {
                     // Acquire before pop_front releases the startup budget so the
@@ -1581,6 +1593,7 @@ impl PeerSession {
                     .await;
                 None
             }
+            Some(SessionEvent::RekeyDue { .. }) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::RekeyDue { triggered_at }) => {
                 // Subscriptions never finish on their own, so the rotation
                 // drain would wait for them forever. End them all `rotating`
@@ -1622,9 +1635,25 @@ impl PeerSession {
                     )
                     .and_then(|permit| permit.admit_dispatch());
                 let Some(_admission_guard) = admitted else {
-                    return Some(CloseReason::LocalBye {
-                        code: "fed_admission_fenced".to_string(),
-                    });
+                    // A soft membership refusal closes serving admission while
+                    // admitted dispatches finish. Leave the loop without a bye:
+                    // the drain after it writes their terminals first, and the
+                    // connection manager then sends the suspension bye.
+                    if self.link.admission.soft_membership_refused() {
+                        return Some(CloseReason::LocalBye {
+                            code: "fed_admission_fenced".to_string(),
+                        });
+                    }
+                    // Otherwise a trust change fenced this session, or a close
+                    // already under way has queued its own bye. Leave these
+                    // confirmations unapplied, queue a bye, and keep the loop
+                    // running until the driver reports Closed, so that bye is
+                    // written; ending the loop at once would make the session
+                    // task abort the driver first. A bye already queued goes
+                    // first.
+                    self.close_with_bye("fed_admission_fenced").await;
+                    *state = PeerSessionState::Closing;
+                    return None;
                 };
                 let store = Arc::clone(&self.shared.store);
                 let peer_fp = self.peer().public_key.fingerprint();

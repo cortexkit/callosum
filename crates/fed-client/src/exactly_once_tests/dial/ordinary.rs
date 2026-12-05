@@ -472,3 +472,43 @@ async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
         Err(CoordinatorError::Stopped)
     ));
 }
+
+/// Shutting down a reconnecting leaf link ends its connected session with
+/// `fed_shutdown`: the reconnect task stops redialing without fencing the
+/// session before the driver has written the bye.
+#[tokio::test]
+async fn reconnecting_leaf_shutdown_says_goodbye() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let (peer, leaf) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = client
+        .reconnect_leaf(config(
+            &leaf,
+            &peer,
+            vec![listener.local_addr().unwrap().to_string()],
+        ))
+        .unwrap();
+    let (mut tcp, _) = timeout(GUARD, listener.accept()).await.unwrap().unwrap();
+    let mut noise = respond(&mut tcp, Arc::new(peer.clone()), &[leaf.public()])
+        .await
+        .unwrap();
+    let params = serving_hello();
+    let hello = exchange_hello(&mut tcp, &mut noise, &params).await.unwrap();
+    let (driver, handle, events) = SessionDriver::new(tcp, noise, hello.clone(), params);
+    let mut server = LeafPeer {
+        handle,
+        events,
+        driver: tokio::spawn(driver.run()),
+        hello,
+    };
+    timeout(GUARD, link.session()).await.unwrap().unwrap();
+    server.empty_catalog().await;
+    timeout(GUARD, link.shutdown()).await.unwrap();
+    let closed = peer_close_reason(&mut server).await;
+    assert!(
+        matches!(&closed, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
+        "the link's peer saw {closed:?}"
+    );
+}

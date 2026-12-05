@@ -595,5 +595,80 @@ async fn call_confirmations_are_gated_before_watermark_and_dispatch() {
         harness.cleanup();
     }
 }
+
+/// A keepalive whose confirmations arrive after serving admission closed
+/// leaves them unapplied and closes the session the way a call does: it
+/// queues `bye fed_admission_fenced` and keeps the session loop running, so
+/// the bye is written. A close already under way keeps its own bye.
+#[tokio::test]
+async fn keepalive_confirmations_after_admission_closed_close_with_a_bye() {
+    let watermark = EffectRef { incarnation: "22222222-2222-4222-8222-222222222222".into(), seq: 2 };
+    for close_in_progress in [false, true] {
+        let mut harness = Harness::new(&[fed_core::session::FEATURE_EFFECTS_V1]).await;
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+        session.link.admission.close_session_admission("graceful close in progress");
+        if close_in_progress {
+            session.handle.bye("fed_shutdown").await.unwrap();
+        }
+        let mut state = PeerSessionState::Active;
+        let close = session
+            .handle_session_event(
+                Some(SessionEvent::Keepalive {
+                    confirmed_watermark: Some(watermark.clone()),
+                    confirmed_effects: None,
+                }),
+                &forwarder,
+                &retention,
+                &mut incoming,
+                &mut state,
+                None,
+            )
+            .await;
+        assert!(close.is_none(), "the keepalive ended the session loop at once: {close:?}");
+        assert_eq!(state, PeerSessionState::Closing);
+        assert_eq!(
+            harness.store.ledger_meta_get(&harness.peer_fp, &watermark.incarnation).unwrap().and_then(|meta| meta.confirmed_watermark_seq),
+            None,
+            "confirmations were applied under closed admission"
+        );
+        let expected = if close_in_progress { "fed_shutdown" } else { "fed_admission_fenced" };
+        let frame = harness.next_peer_non_keepalive().await;
+        assert!(
+            matches!(&frame.header, FedHeader::Bye { code, .. } if code == expected),
+            "close_in_progress={close_in_progress}: the peer received {:?}",
+            frame.header
+        );
+        forwarder.shutdown();
+        drop(session);
+        harness.cleanup();
+    }
+}
+/// A rotation notice that reaches a session already closing is dropped like
+/// the session's other late events: no rotation is announced to the
+/// connection manager, so no drain starts for a session that is ending anyway.
+#[tokio::test]
+async fn rotation_notice_reaching_a_closing_session_is_ignored() {
+    let mut harness = Harness::new(&[fed_core::session::FEATURE_EFFECTS_V1]).await;
+    let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+    let (notice_tx, mut notices) = mpsc::channel(1);
+    let mut state = PeerSessionState::Closing;
+    let close = session
+        .handle_session_event(
+            Some(SessionEvent::RekeyDue {
+                triggered_at: tokio::time::Instant::now(),
+            }),
+            &forwarder,
+            &retention,
+            &mut incoming,
+            &mut state,
+            Some(&notice_tx),
+        )
+        .await;
+    assert!(close.is_none());
+    assert!(notices.try_recv().is_err(), "a closing session announced a rotation");
+    forwarder.shutdown();
+    drop(session);
+    harness.cleanup();
+}
     };
 }

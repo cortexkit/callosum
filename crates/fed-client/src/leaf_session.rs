@@ -290,7 +290,29 @@ impl<S: ClientStore> ClientCoordinator<S> {
             loop {
                 tokio::select! {
                     biased;
-                    () = work.stopping() => return LeafExit::Closed,
+                    () = work.stopping() => {
+                        // The driver's owner (`start_driver`) ends the session
+                        // on shutdown with `fed_shutdown`. Wait, bounded, for
+                        // the driver to report Closed, whether or not this
+                        // session still admits commands: the router fences
+                        // the session when it is dropped, which would stop the
+                        // driver before it writes that bye. Keep routing what
+                        // the driver delivers meanwhile (replies, watch
+                        // notices): it was read before the close, and its
+                        // waiters are still listening.
+                        let _ = timeout(QUEUE_TIMEOUT, async {
+                            while let Some(event) = events.recv().await {
+                                if matches!(event, SessionEvent::Closed(_)) {
+                                    break;
+                                }
+                                // A frame this router refuses during shutdown
+                                // ends nothing early; the wait is for Closed.
+                                let _ = router.route(Some(event)).await;
+                            }
+                        })
+                        .await;
+                        return LeafExit::Closed;
+                    }
                     drained = async { timeout_at(drain_deadline.unwrap(), draining.calls_drained()).await }, if drain_deadline.is_some() => {
                         if matches!(drained, Ok(Err(_))) {
                             return LeafExit::Closed;
