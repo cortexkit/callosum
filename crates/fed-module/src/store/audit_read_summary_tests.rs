@@ -48,6 +48,30 @@ fn read(peer: &str, module: &str, tool: &str, ts: u64, ms: u64) -> AuditEvent {
     }
 }
 
+#[test]
+fn warm_read_summary_buckets_are_not_scanned_until_the_minute_closes() {
+    let mut accumulator = Accumulator::default();
+    for i in 0..MAX_KEYS - 1 {
+        accumulator.record(read("peer", "mod", &format!("tool-{i}"), MINUTE + 1, 1));
+    }
+    assert!(accumulator.take(MINUTE).is_empty());
+    accumulator.record(read("peer", "mod", "tool-0", MINUTE + 2, 1));
+    assert!(accumulator.take(MINUTE).is_empty());
+    assert_eq!(accumulator.take_key_visits, 0);
+
+    let closed = accumulator.take(MINUTE + MINUTE_MS);
+    assert_eq!(closed.len(), MAX_KEYS - 1);
+    assert_eq!(
+        closed
+            .iter()
+            .find(|row| row.event.tool == "tool-0")
+            .unwrap()
+            .reads,
+        2
+    );
+    assert!(accumulator.keys.is_empty());
+}
+
 fn rows(store: &FedStore) -> Vec<(String, u64, String)> {
     store
         .store

@@ -116,11 +116,18 @@ struct Counts {
 #[derive(Default)]
 struct Accumulator {
     keys: BTreeMap<Key, Counts>,
+    oldest_minute: Option<u64>,
+    #[cfg(test)]
+    take_key_visits: usize,
 }
 
 impl Accumulator {
     fn record(&mut self, event: AuditEvent) {
         let minute = event.ts_unix_ms / MINUTE_MS * MINUTE_MS;
+        self.oldest_minute = Some(
+            self.oldest_minute
+                .map_or(minute, |oldest| oldest.min(minute)),
+        );
         let counts = self
             .keys
             .entry((event.peer_fingerprint, event.module, event.tool, minute))
@@ -140,9 +147,24 @@ impl Accumulator {
     }
 
     fn take(&mut self, before_minute: u64) -> Vec<Unwritten> {
+        if self
+            .oldest_minute
+            .is_none_or(|oldest| oldest >= before_minute)
+        {
+            return Vec::new();
+        }
         let mut rows = Vec::new();
+        let mut oldest_remaining: Option<u64> = None;
+        #[cfg(test)]
+        let visits = &mut self.take_key_visits;
         self.keys.retain(|(peer, module, tool, minute), counts| {
+            #[cfg(test)]
+            {
+                *visits += 1;
+            }
             if *minute >= before_minute {
+                oldest_remaining =
+                    Some(oldest_remaining.map_or(*minute, |oldest| oldest.min(*minute)));
                 return true;
             }
             rows.push(Unwritten {
@@ -175,6 +197,7 @@ impl Accumulator {
             });
             false
         });
+        self.oldest_minute = oldest_remaining;
         rows
     }
 }
@@ -319,8 +342,6 @@ async fn run(mut writer: Writer, mut receiver: mpsc::Receiver<Command>, clock: i
                     accumulator.record(event);
                     if accumulator.keys.len() >= MAX_KEYS || outside_current_minute {
                         rows.extend(accumulator.take(u64::MAX));
-                    } else {
-                        rows.extend(accumulator.take(cutoff));
                     }
                     if writer.is_failing() {
                         writer.queue(rows);
