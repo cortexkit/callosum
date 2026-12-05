@@ -171,6 +171,8 @@ impl RendezvousRuntime {
         self.shared.keypair.public().fingerprint()
     }
     pub fn hub_read(&self) -> Result<Value, StoreError> {
+        #[cfg(test)]
+        self.count_inventory_read();
         self.hub_projection(self.shared.store.hub_read()?.as_ref(), false)
     }
 

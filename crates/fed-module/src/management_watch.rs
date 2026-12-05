@@ -27,6 +27,9 @@ pub struct Signals {
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
     device_configuration: watch::Sender<u64>,
+    /// Peer addresses changed: rendezvous candidates or live hub offers.
+    /// Presence traffic, so only the watches that show addresses follow it.
+    addresses: watch::Sender<u64>,
 }
 /// Run one local management read on the blocking pool. These reads hold no
 /// state worth keeping across a failure, so a panicked or cancelled lookup
@@ -89,9 +92,17 @@ impl Signals {
     }
     pub(crate) fn registry_changed(&self, cards_changed: bool) {
         self.pairing_changed();
+        self.addresses_changed();
         if cards_changed {
             self.approvals_changed();
         }
+    }
+    pub(crate) fn addresses_changed(&self) {
+        self.addresses
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn subscribe_addresses(&self) -> watch::Receiver<u64> {
+        self.addresses.subscribe()
     }
     pub(crate) fn approvals_changed(&self) {
         self.approvals

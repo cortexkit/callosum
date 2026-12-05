@@ -526,7 +526,8 @@ async fn hub_new_ops_refuse_other_callers_before_params_or_state_access() {
                     caller.as_ref(),
                     &request,
                     |_| async { panic!("must not emit") },
-                    std::future::pending()
+                    std::future::pending(),
+                    crate::devices_watch::SIGNALLED_BACKSTOP,
                 )
                 .await
             ),
@@ -1049,6 +1050,8 @@ async fn hub_watch_opens_with_the_read_body_and_emits_a_changed_pin() {
                 async move { keep }
             },
             std::future::pending(),
+            // No backstop within the test: the pin must arrive on its change signal.
+            std::time::Duration::from_secs(3600),
         ),
     )
     .await
@@ -1062,6 +1065,45 @@ async fn hub_watch_opens_with_the_read_body_and_emits_a_changed_pin() {
     assert!(notices[0]["hub"].get("spki_sha256").is_none());
     assert_eq!(notices[1], f.runtime.hub_read().unwrap());
     assert!(notices[1]["hub"]["spki_sha256"].is_string());
+}
+
+/// The hub watch re-reads when the hub may have changed, not once a second.
+#[tokio::test]
+async fn hub_watch_does_not_reread_while_nothing_changes() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let ended = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn({
+        let runtime = f.runtime.clone();
+        let ended = ended.clone();
+        async move {
+            let caller = Principal::Reserved {
+                module_id: "ckbus".into(),
+            };
+            serve(
+                Some(runtime),
+                Some(&caller),
+                &json!({"params": {}}),
+                move |body| {
+                    let sent = tx.send(body).is_ok();
+                    async move { sent }
+                },
+                ended.cancelled_owned(),
+                crate::devices_watch::SIGNALLED_BACKSTOP,
+            )
+            .await
+        }
+    });
+    next_hub_event(&mut rx).await;
+    let after_first = f.runtime.inventory_read_count();
+    tokio::time::sleep(std::time::Duration::from_millis(2600)).await;
+    let reads = f.runtime.inventory_read_count() - after_first;
+    assert!(reads <= 1, "an idle hub watch read {reads} times in 2.6 s");
+    ended.cancel();
+    assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
 }
 
 struct CkbusFake(Result<Value, String>);

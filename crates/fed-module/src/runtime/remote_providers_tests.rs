@@ -22,6 +22,8 @@ fn remote_providers_register_test_peer(
             hub_live_candidates: vec![],
         },
     );
+    // Production announces a peer-runtime change the same way.
+    runtime.management_signals().pairing_changed();
 }
 
 async fn remote_providers_next(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> serde_json::Value {
@@ -196,6 +198,8 @@ async fn remote_providers_runtime_away_watch_emits_away_and_back_but_not_a_short
                 },
                 stop.cancelled(),
                 interval,
+                // No backstop within the test: each notice must come from a change signal.
+                Duration::from_secs(3600),
             )
             .await
             }
@@ -567,6 +571,8 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
                 },
                 stop.cancelled(),
                 Duration::from_millis(20),
+                // No backstop within the test: each notice must come from a change signal.
+                Duration::from_secs(3600),
             )
             .await
         }
@@ -636,5 +642,48 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
         subc_client_rs::HandlerOutcome::Streamed
     ));
     link.teardown_providers().await;
+    harness.cleanup();
+}
+
+/// The watch re-reads when the inventory may have changed, not on a timer:
+/// with nothing changing it does not read again, however short its notice
+/// interval.
+#[tokio::test]
+async fn remote_providers_watch_does_not_reread_while_nothing_changes() {
+    let (harness, runtime, manager) = remote_providers_away_fixture().await;
+    let stop = CancellationToken::new();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        let stop = stop.clone();
+        async move {
+            crate::remote_providers::serve_watch(
+                Some(&runtime),
+                Some(&subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                }),
+                &serde_json::json!({"method":crate::REMOTE_PROVIDERS_WATCH_OPERATION,"params":{}}),
+                |body| {
+                    let sent = tx.send(body).is_ok();
+                    async move { sent }
+                },
+                stop.cancelled(),
+                Duration::from_millis(25),
+                crate::devices_watch::SIGNALLED_BACKSTOP,
+            )
+            .await
+        }
+    });
+    remote_providers_next(&mut rx).await;
+    let after_first = runtime.inventory_read_count();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let reads = runtime.inventory_read_count() - after_first;
+    assert!(reads <= 1, "an idle watch read {reads} times in 500 ms");
+    stop.cancel();
+    assert!(matches!(
+        task.await.unwrap(),
+        subc_client_rs::HandlerOutcome::Streamed
+    ));
+    manager.link.teardown_providers().await;
     harness.cleanup();
 }

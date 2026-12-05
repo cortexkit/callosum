@@ -561,6 +561,7 @@ impl PeerLink {
             drop(state);
             if was_away {
                 self.machine_notice("back");
+                self.shared.health.remote_providers_changed();
             }
         }
         installed
@@ -1270,6 +1271,7 @@ impl PeerLink {
         providers.release();
         drop(state);
         self.admission.changed.notify_waiters();
+        self.shared.health.remote_providers_changed();
         result
     }
 

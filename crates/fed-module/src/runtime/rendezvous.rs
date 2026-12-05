@@ -981,6 +981,8 @@ impl RendezvousRuntime {
             #[cfg(test)]
             live_candidate_applications: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
+            inventory_reads: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
             before_peer_retire: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             before_peer_run: Arc::new(StdMutex::new(None)),
@@ -1500,11 +1502,33 @@ impl RendezvousRuntime {
         }
     }
 
+    /// The signals raised when `paired_devices_read` can change: roster,
+    /// tombstone and registry writes, sharing switch writes, and catalog
+    /// changes, which carry each module's sharing declarations.
+    pub(crate) fn paired_devices_change_signals(&self) -> crate::devices_watch::ChangeSignals {
+        let signals = &self.shared.store.management_signals;
+        crate::devices_watch::ChangeSignals::default()
+            .with(signals.subscribe_pairing())
+            .with(signals.device_configuration_changes())
+            .with(self.shared.catalog_tx.subscribe())
+    }
+
+    /// The signals raised when `remote_providers_read` can change: roster,
+    /// tombstone, registry and peer-runtime changes, and a paired computer's
+    /// re-exported providers or away state changing.
+    pub(crate) fn remote_providers_change_signals(&self) -> crate::devices_watch::ChangeSignals {
+        crate::devices_watch::ChangeSignals::default()
+            .with(self.shared.store.management_signals.subscribe_pairing())
+            .with(self.shared.health.subscribe_remote_providers())
+    }
+
     /// Fresh durable eligibility and pairing identities for the vault's local identity checks.
     pub(crate) fn paired_devices_read(
         &self,
         module_id: &str,
     ) -> Result<Option<crate::paired_devices_read::PairedDevices>, StoreError> {
+        #[cfg(test)]
+        self.count_inventory_read();
         crate::paired_devices_read::read_devices(
             &self.shared.store,
             &self.shared.sharing,
@@ -2656,6 +2680,8 @@ impl RendezvousRuntime {
         let Ok((persisted, withdrawals, lifecycle)) = publication else {
             return false;
         };
+        // Withdrawn peers lost their live hub offers above.
+        self.shared.store.management_signals.addresses_changed();
         // Deliver withdrawals after releasing the lifecycle lock, and never wait
         // for room in a peer's control queue: the rendezvous control session
         // awaits this inline, so one busy peer would stall control traffic for
@@ -2695,6 +2721,7 @@ impl RendezvousRuntime {
             #[cfg(test)]
             self.live_candidate_applications
                 .fetch_add(1, Ordering::SeqCst);
+            self.shared.store.management_signals.addresses_changed();
             control.send(PeerControl::LiveCandidates(candidates)).await;
         }
     }
@@ -2702,6 +2729,18 @@ impl RendezvousRuntime {
     #[cfg(test)]
     pub(crate) fn live_candidate_application_count(&self) -> u64 {
         self.live_candidate_applications.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count_inventory_read(&self) {
+        self.inventory_reads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many reads of the inventories that local watches follow (hub,
+    /// paired devices, remote providers, peer keys, device access) ran so far.
+    #[cfg(test)]
+    pub(crate) fn inventory_read_count(&self) -> u64 {
+        self.inventory_reads.load(Ordering::SeqCst)
     }
 
     /// Whether `apply_live_candidates` for this peer would finish without

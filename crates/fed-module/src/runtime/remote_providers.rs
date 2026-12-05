@@ -57,6 +57,8 @@ impl Registrations {
 
 impl RendezvousRuntime {
     pub(crate) fn remote_providers_read(&self) -> Result<serde_json::Value, StoreError> {
+        #[cfg(test)]
+        self.count_inventory_read();
         let registrations = &self.shared.dispatch.remote_provider_registrations;
         // Serialize complete reads so concurrent read/watch requests cannot
         // publish an older sampled inventory under a newer revision.

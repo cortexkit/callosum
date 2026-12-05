@@ -2369,8 +2369,10 @@ it.
 
 `callosum.remote_providers_read {}` is a query for prefrontal's remote tool
 targets. `callosum.remote_providers_watch {}` has `delivery: "watch"`: it sends
-one full snapshot on open, then changed snapshots at most once per second, with
-the cadence, coalescing and cancellation behavior of `devices_watch`. Both
+one full snapshot on open, then changed snapshots at most once per second.
+Changes coalesce, and unsubscribe, drain and shutdown end it as they end
+`devices_watch`. Callosum re-reads the inventory when one of its inputs reports
+a change, and at least every 30 seconds for changes made by another process. Both
 require empty object params and refuse other principals with
 `fed_not_authorized` before looking up inventory state.
 
@@ -2399,7 +2401,7 @@ The field is absent after the computer reconnects and whenever the computer
 has not been marked away.
 
 Introducing, removing, or changing `away_since_ms` advances `version`. The
-watch reflects a computer going away or coming back on its next re-read.
+watch reflects a computer going away or coming back within a second.
 A change only to `reachable`, such as a brief drop inside the grace period,
 does not advance `version` or trigger a watch update. Pairing, unpairing,
 renames, class or trust changes, and changes to the registered re-export set
@@ -2697,8 +2699,10 @@ The first notice is the complete `paired_devices_read` reply at once. A fresh
 full snapshot follows when a device is added or removed, its `pairing_id` or
 class changes, its caller-scoped `shares` change, or the current account tombstone
 set changes (including a new removal or its supersession). A serving identity change
-also produces a snapshot. As with `devices_watch`, the inventory is re-read
-off the async workers once a second while the watch is open; notices are at
+also produces a snapshot. The inventory is re-read off the async workers when
+a roster, tombstone, registry, sharing-switch or catalog change is reported,
+and at least every 30 seconds while the watch is open, for changes made by
+another process; notices are at
 least one second apart, changes coalesce, and identical snapshots are suppressed.
 Changes to another module's switches do not produce a notice.
 

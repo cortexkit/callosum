@@ -1674,6 +1674,7 @@ impl PeerAdmission {
         drop(state);
         self.mirror_gate(&gate);
         self.publish_authority_change();
+        self.publish_remote_providers_change();
         true
     }
 
@@ -1692,6 +1693,7 @@ impl PeerAdmission {
             Self::close_gate_locked(&mut state, FED_SUSPENDED_BYE);
         }
         self.publish_gate_state(state);
+        self.publish_remote_providers_change();
     }
 
     pub(super) fn effective_verified(&self) -> bool {
@@ -2186,6 +2188,15 @@ impl PeerAdmission {
         drop(state);
         self.forget_machine_provider(generation);
         self.changed.notify_waiters();
+        self.publish_remote_providers_change();
+    }
+
+    /// Wake `callosum.remote_providers_watch`: this peer's re-exported
+    /// providers or its away state changed.
+    pub(super) fn publish_remote_providers_change(&self) {
+        if let Some((health, _, _)) = &self.health {
+            health.remote_providers_changed();
+        }
     }
 
     pub(super) fn provider_task_terminated(&self, generation: u64) {
@@ -2859,6 +2870,7 @@ impl PeerAdmission {
         }
         drop(state);
         self.changed.notify_waiters();
+        self.publish_remote_providers_change();
         true
     }
 

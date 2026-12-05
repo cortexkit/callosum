@@ -428,6 +428,10 @@ pub struct HealthState {
     /// The sessions to rotate when this machine's own key record changes.
     /// It lives here for the same reason as `own_key_record`.
     own_record_sessions: Arc<OwnRecordSessions>,
+    /// Bumped whenever a paired computer's re-exported providers or its away
+    /// state change, which wakes `callosum.remote_providers_watch`. It lives
+    /// here because every peer's admission already holds this value.
+    remote_providers: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     sender_catalog_suppression_log_events: AtomicU64,
 }
@@ -785,6 +789,10 @@ pub struct RendezvousRuntime {
     before_grace_cas: Arc<StdMutex<Option<TestStageWait>>>,
     #[cfg(test)]
     live_candidate_applications: Arc<AtomicU64>,
+    /// Reads of the inventories that local watches follow, so a test can see
+    /// how often a watch reads.
+    #[cfg(test)]
+    inventory_reads: Arc<AtomicU64>,
     #[cfg(test)]
     before_peer_retire: Arc<StdMutex<Option<TestStageWait>>>,
     #[cfg(test)]

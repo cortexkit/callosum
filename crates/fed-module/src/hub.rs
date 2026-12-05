@@ -105,16 +105,23 @@ pub async fn watch(
         value,
         |body| async move { ctx.emit(body).await.is_ok() },
         ended,
+        crate::devices_watch::SIGNALLED_BACKSTOP,
     )
     .await
 }
 
+/// Serve `callosum.hub_watch`. The hub body changes when the hub choice or
+/// pin changes, when roster, tombstone or registry state changes, or when
+/// the hub computer's addresses change, and each of those raises a signal
+/// the watch follows; `backstop` covers writes from another process and
+/// addresses that expire with time.
 pub(crate) async fn serve<E, EF>(
     runtime: Option<Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
     value: &Value,
     emit: E,
     ended: impl std::future::Future<Output = ()>,
+    backstop: std::time::Duration,
 ) -> HandlerOutcome
 where
     E: FnMut(Vec<u8>) -> EF,
@@ -123,11 +130,24 @@ where
     if let Err(refusal) = authorize(caller, false).and_then(|()| empty_params(value)) {
         return refusal;
     }
-    crate::devices_watch::run(
+    let signals = match &runtime {
+        Some(runtime) => {
+            let signals = runtime.management_signals();
+            crate::devices_watch::ChangeSignals::default()
+                .with(signals.subscribe_hub())
+                .with(signals.subscribe_pairing())
+                .with(signals.subscribe_addresses())
+        }
+        None => crate::devices_watch::ChangeSignals::default(),
+    };
+    crate::devices_watch::run_on_signals(
         || read_reply(runtime.clone()),
         emit,
         ended,
+        signals,
         crate::devices_watch::NOTICE_INTERVAL,
+        backstop,
+        Value::clone,
     )
     .await
 }
