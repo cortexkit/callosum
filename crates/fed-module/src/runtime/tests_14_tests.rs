@@ -1613,7 +1613,7 @@
             false,
             u64::MAX,
             Some(Arc::clone(&harness.admission)),
-            new_catalog_watch().subscribe(),
+            crate::forwarder::test_catalog_watch(),
             out,
         );
         forwarder

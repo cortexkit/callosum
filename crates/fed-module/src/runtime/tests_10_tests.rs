@@ -415,7 +415,7 @@
                 Arc::clone(&dispatch), ledger_admission, Arc::clone(&harness.store), harness.peer_fp.clone(),
                 Arc::clone(&link.execution_budget), Duration::from_millis(peer.ledger_dispatch_max_ms), true,
                 session.negotiated.peer_max_body_bytes, Some(Arc::clone(&harness.admission)),
-                session.shared.catalog_tx.subscribe(), out));
+                crate::forwarder::test_catalog_watch(), out));
             let permit = harness.admission.inbound_permit(session.admission_generation, session.authority_generation).unwrap();
             let watch = SessionSubscriptionAuthority { admission: Arc::clone(&harness.admission), session_generation: session.admission_generation };
             assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot).is_ok());

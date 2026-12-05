@@ -552,6 +552,14 @@
             }),
             None,
         );
+        // The calls below are declared pure, which the forwarder dispatches
+        // only against a read local catalog.
+        for session in [&first_session, &second_session] {
+            session
+                .shared
+                .catalog_tx
+                .send_replace(crate::forwarder::test_catalog_watch().borrow().clone());
+        }
         let first_session_task = tokio::spawn(first_session.run(first_events));
         let second_session_task = tokio::spawn(second_session.run(second_events));
         let first_recovery = spawn_test_reconciliation(
@@ -728,6 +736,12 @@
             }),
             Some(Arc::clone(&buffered)),
         );
+        // The call below is declared pure, which the forwarder dispatches
+        // only against a read local catalog.
+        session
+            .shared
+            .catalog_tx
+            .send_replace(crate::forwarder::test_catalog_watch().borrow().clone());
         let session_task = tokio::spawn(session.run(events));
 
         harness.send_call_body(181, call_body("mutate")).await;
@@ -1015,6 +1029,12 @@
             }),
             None,
         );
+        // The call below is declared pure, which the forwarder dispatches
+        // only against a read local catalog.
+        session
+            .shared
+            .catalog_tx
+            .send_replace(crate::forwarder::test_catalog_watch().borrow().clone());
         let session_task = tokio::spawn(session.run(events));
         let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),

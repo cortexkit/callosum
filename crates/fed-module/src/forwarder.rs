@@ -65,6 +65,9 @@ pub(crate) const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 /// fence lets anything run, so it always proves non-execution.
 pub(crate) const FED_NOT_READY: &str = "fed_not_ready";
 const MODULE_NOT_READY_MESSAGE: &str = "this module is not available yet";
+/// The never-sent refusal for a target module that is not running.
+const FED_TARGET_UNAVAILABLE: &str = "fed_target_unavailable";
+const TARGET_UNAVAILABLE_MESSAGE: &str = "target module is unavailable";
 
 /// Local management operation that returns every peer the one accessor for
 /// peer names and sealing keys serves.
@@ -1383,6 +1386,82 @@ fn remove_pending(state: &mut ForwarderState, effect: &EffectRef, pending_id: u6
     removed
 }
 
+/// The local catalog a forwarder from the test-only constructors starts with.
+/// It names, as pure operations, every module and operation those tests call,
+/// so a declared-pure call passes the mutability check as it would against a
+/// daemon that published these modules. Tests about the catalog build their
+/// forwarder with their own catalog instead.
+#[cfg(test)]
+fn test_constructor_catalog() -> crate::subc::LocalCatalog {
+    use fed_core::catalog::{
+        LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency,
+    };
+    let module = |id: &str, tools: &[&str], operations: &[&str]| LocalModule {
+        module_id: id.to_string(),
+        management_concurrency: WireConcurrency::Serial,
+        operation_payload: Default::default(),
+        confirm_operations: Default::default(),
+        operation_delivery: Default::default(),
+        module_version: "1.0.0".to_string(),
+        concurrency: None,
+        tools: tools
+            .iter()
+            .map(|name| LocalTool {
+                name: (*name).to_string(),
+                description: None,
+                execution_mode: WireExecutionMode::Pure,
+                schema: serde_json::json!({"type": "object"}),
+            })
+            .collect(),
+        management: (!operations.is_empty()).then(|| ManagementSurface {
+            operations: operations
+                .iter()
+                .map(|name| ManagementOp {
+                    payload_max_bytes: None,
+                    name: (*name).to_string(),
+                    kind: WireOpKind::Query,
+                })
+                .collect(),
+            config_schema: serde_json::json!({"type": "object"}),
+        }),
+    };
+    crate::subc::LocalCatalog {
+        sharing: Default::default(),
+        phone_declarations: Default::default(),
+        operation_metadata: Default::default(),
+        generation: 1,
+        modules: vec![
+            module("stub", &["stub_echo"], &["usage.get", "private_op"]),
+            module("quota", &["read"], &["usage.get", "usage.set"]),
+            module("remote", &["pure", "mutate"], &[]),
+            module("demo", &["run"], &[]),
+            module("m", &[], &["x"]),
+            module("org-only", &["read"], &[]),
+            // Modules the tests drive through a scripted daemon.
+            module("cancel-propagation-module", &["stub_echo"], &[]),
+            module("route-close-callsite-771902", &["stub_echo"], &[]),
+            module("callosum", &[], &["callosum.health", "fed.effect_status"]),
+            module(
+                "claustrum",
+                &[],
+                [
+                    ["credential.public_key", "secret.unlisted", "secret.home"].as_slice(),
+                    fed_core::profile::PHONE_VAULT_OPERATIONS,
+                ]
+                .concat()
+                .as_slice(),
+            ),
+        ],
+    }
+}
+
+/// A catalog stream holding [`test_constructor_catalog`], for tests that build
+/// a forwarder with the production constructor but are not about the catalog.
+#[cfg(test)]
+pub(crate) fn test_catalog_watch() -> watch::Receiver<CatalogWatchValue> {
+    watch::channel(Some(Ok(Arc::new(test_constructor_catalog())))).1
+}
+
 /// Test hook that parks a forwarder just before it queues an inline
 /// terminal, so a test can observe the moment between deciding and sending.
 #[cfg(test)]
@@ -1635,7 +1714,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             effects_v1,
             peer_max_body_bytes,
             None,
-            watch::channel(None).1,
+            test_catalog_watch(),
             out,
         )
     }
@@ -2539,6 +2618,28 @@ impl<D: LocalDispatch> Forwarder<D> {
             !own_declared_operation_call
                 && Self::surface_requires_ledger(local, surface_kind, &canonical.name)
         };
+        // The check above can only clear a pure declaration against a local
+        // catalog that names the module. Without one, the operation may be a
+        // mutation, and running it on the pure path would leave no durable
+        // record on either side, so it is refused before any dispatch. The
+        // fixed lists answer mutability without the catalog, and a batch offer
+        // already demanded a ledgered surface above.
+        if declared_pure && !consent_key_call && !own_declared_operation_call && !batch_offer {
+            if catalog.is_none() {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_NOT_READY,
+                    "the local module catalog has not been read yet",
+                ));
+            }
+            if local.is_none() {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_TARGET_UNAVAILABLE,
+                    TARGET_UNAVAILABLE_MESSAGE,
+                ));
+            }
+        }
         if declared_pure && requires_ledger {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
@@ -4310,17 +4411,15 @@ fn body_too_large_message(body_len: u64, peer_max_body_bytes: u64) -> String {
 /// serving-authored `detail`, the same shape `reserved_module_error_body`
 /// uses; only the closed fields of [`HostRefusalHint`] can appear in it.
 pub(crate) fn target_unavailable_error_body(hint: Option<&HostRefusalHint>) -> Vec<u8> {
-    const CODE: &str = "fed_target_unavailable";
-    const MESSAGE: &str = "target module is unavailable";
     let body = match hint {
         Some(hint) => serde_json::json!({
-            "code": CODE,
-            "message": MESSAGE,
+            "code": FED_TARGET_UNAVAILABLE,
+            "message": TARGET_UNAVAILABLE_MESSAGE,
             "detail": hint,
         }),
         None => serde_json::json!({
-            "code": CODE,
-            "message": MESSAGE,
+            "code": FED_TARGET_UNAVAILABLE,
+            "message": TARGET_UNAVAILABLE_MESSAGE,
         }),
     };
     serde_json::to_vec(&body).expect("target unavailable error serialization cannot fail")
@@ -7224,6 +7323,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Before the local catalog is read, or when reading it failed, nothing
+    /// says whether a declared-pure operation is really pure. Running it would
+    /// skip the ledger for what may be a mutation, so it is refused as not
+    /// ready, a refusal the caller may retry because nothing ran.
+    #[tokio::test]
+    async fn declared_pure_call_without_a_local_catalog_is_refused_without_dispatch() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("mutability-no-catalog");
+        let (forwarder, mut incoming, budget, catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            4,
+            true,
+            tool_catalog(1, WireExecutionMode::Mutating),
+        );
+        catalog_tx.send_replace(None);
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(error_code(&incoming.recv().await.unwrap()), FED_NOT_READY);
+
+        catalog_tx.send_replace(Some(Err(crate::runtime::IncompatibleTerminal {
+            message: "daemon too old".into(),
+        })));
+        forwarder
+            .on_call(peer, effects_call(2, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(error_code(&incoming.recv().await.unwrap()), FED_NOT_READY);
+        assert_eq!(
+            dispatch.calls.load(Ordering::SeqCst),
+            0,
+            "an unchecked pure declaration must never reach local dispatch"
+        );
+        assert_eq!(budget.available_permits(), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A read catalog without the module cannot vouch for the operation
+    /// either. The module is not running, so the call is refused as an
+    /// unavailable target, which proves it never ran.
+    #[tokio::test]
+    async fn declared_pure_call_for_a_module_missing_from_the_catalog_is_refused_without_dispatch()
+    {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("mutability-module-missing");
+        let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            4,
+            true,
+            management_catalog(1, WireOpKind::Query),
+        );
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+        let refused = incoming.recv().await.unwrap();
+        assert_eq!(error_code(&refused), "fed_target_unavailable");
+        assert_eq!(refused.body, target_unavailable_error_body(None));
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn stale_pure_refusal_skips_ledger_and_execution_permit() {
         let profile = test_peer();
@@ -7358,7 +7531,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unary_watch_is_refused_without_dispatch_but_startup_calls_still_work() {
+    async fn unary_watch_is_refused_without_dispatch_and_startup_calls_wait_for_the_catalog() {
         let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.set" }"#);
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
@@ -7394,6 +7567,8 @@ mod tests {
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(budget.available_permits(), 1);
 
+        // Before the catalog is read, nothing can confirm the operation is
+        // not a mutation, so the call is refused as not ready, without dispatch.
         catalog_tx.send_replace(None);
         forwarder
             .on_call(
@@ -7402,12 +7577,10 @@ mod tests {
             )
             .await;
         assert_eq!(
-            recv_frame(&mut incoming, "startup management response")
-                .await
-                .kind,
-            "response"
+            error_code(&recv_frame(&mut incoming, "startup management refusal").await),
+            FED_NOT_READY
         );
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
 
         let mut catalog = management_catalog(2, WireOpKind::Query);
         catalog.modules[0]
@@ -7426,7 +7599,7 @@ mod tests {
                 .kind,
             "response"
         );
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         drop(forwarder);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();

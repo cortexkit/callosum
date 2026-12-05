@@ -355,7 +355,7 @@ async fn vault_peer_with_hold(
         false,
         u64::MAX,
         Some(Arc::clone(&peer.harness.admission)),
-        watch::channel(None).1,
+        crate::forwarder::test_catalog_watch(),
         tx,
     );
     peer.output = rx;
