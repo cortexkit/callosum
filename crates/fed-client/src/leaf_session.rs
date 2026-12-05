@@ -25,7 +25,7 @@ use tokio::{
 };
 
 use crate::{
-    coordinator::QUEUE_TIMEOUT,
+    coordinator::{QUEUE_TIMEOUT, SHUTDOWN_BYE},
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     pending_status_queries, read_epoch_watermark, route_status_reply, ClientCoordinator,
     ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
@@ -290,7 +290,23 @@ impl<S: ClientStore> ClientCoordinator<S> {
             loop {
                 tokio::select! {
                     biased;
-                    () = work.stopping() => return LeafExit::Closed,
+                    () = work.stopping() => {
+                        // Tell the peer why the session ends: queue
+                        // `fed_shutdown` and wait, bounded, for the driver to
+                        // write it. The router fences the session when it is
+                        // dropped, which would stop the driver before then.
+                        let _ = timeout(QUEUE_TIMEOUT, async {
+                            if router.handle.bye(SHUTDOWN_BYE).await.is_ok() {
+                                while let Some(event) = events.recv().await {
+                                    if matches!(event, SessionEvent::Closed(_)) {
+                                        break;
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                        return LeafExit::Closed;
+                    }
                     drained = async { timeout_at(drain_deadline.unwrap(), draining.calls_drained()).await }, if drain_deadline.is_some() => {
                         if matches!(drained, Ok(Err(_))) {
                             return LeafExit::Closed;

@@ -2823,3 +2823,93 @@ async fn leaf_session_watch_drop_keeps_cap_one_slot_until_end() {
     assert!(next.next().await.is_none());
     timeout(GUARD, client.shutdown()).await.unwrap();
 }
+
+/// Shutdown ends a running session with `fed_shutdown`, written after the
+/// frames already queued on it, instead of dropping the session's transport.
+#[tokio::test]
+async fn shutdown_writes_queued_frames_then_says_goodbye() {
+    let store = MemoryStore::new();
+    let client = Client::new(Arc::clone(&store));
+    let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1024 * 1024);
+    let origin_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer_key = Arc::new(DeviceKeypair::generate().unwrap());
+    let pins = [origin_key.public()];
+    let (origin_noise, peer_noise) = tokio::join!(
+        initiate(&mut origin_stream, origin_key, peer_key.public()),
+        respond(&mut peer_stream, peer_key, &pins),
+    );
+    let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
+    let local = hello("origin", ORIGIN_INCARNATION, EPOCH, true);
+    let remote = hello("peer", PEER_INCARNATION, EPOCH, true);
+    let (origin_hello, peer_hello) = tokio::join!(
+        exchange_hello(&mut origin_stream, &mut origin_noise, &local),
+        exchange_hello(&mut peer_stream, &mut peer_noise, &remote),
+    );
+    peer_hello.unwrap();
+    let (driver, handle, _events) =
+        SessionDriver::new(origin_stream, origin_noise, origin_hello.unwrap(), local);
+    client.start_driver(driver).unwrap();
+    handle
+        .send(OutboundFrame {
+            header_json: catalog_header(7),
+            body: br#"{"modules":[]}"#.to_vec(),
+        })
+        .await
+        .unwrap();
+    timeout(GUARD, client.shutdown())
+        .await
+        .expect("shutdown did not finish");
+    let mut assembler = FrameAssembler::new(1024 * 1024);
+    let mut frames = Vec::new();
+    loop {
+        let mut plaintext = Vec::new();
+        match timeout(
+            GUARD,
+            peer_noise.recv_chunk(&mut peer_stream, &mut plaintext),
+        )
+        .await
+        .unwrap()
+        {
+            Ok(_) => frames.extend(assembler.feed(&plaintext).unwrap()),
+            Err(_) => break,
+        }
+    }
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [
+                FedFrame { header: FedHeader::Catalog { generation: 7 }, .. },
+                FedFrame { header: FedHeader::Bye { code, .. }, .. },
+            ] if code == "fed_shutdown"
+        ),
+        "the peer read {frames:?}"
+    );
+}
+
+/// Shutdown ends an installed leaf session with `fed_shutdown`: the leaf's
+/// router does not fence the session before its driver has said goodbye.
+#[tokio::test]
+async fn shutdown_ends_a_leaf_session_with_fed_shutdown() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (opened, mut peer) = LeafPeer::connect(&client).await;
+    peer.empty_catalog().await;
+    let _session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+    timeout(GUARD, client.shutdown())
+        .await
+        .expect("shutdown did not finish");
+    let closed = timeout(GUARD, async {
+        loop {
+            match peer.events.recv().await {
+                Some(SessionEvent::Closed(reason)) => break Some(reason),
+                None => break None,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&closed, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
+        "the leaf's peer saw {closed:?}"
+    );
+}

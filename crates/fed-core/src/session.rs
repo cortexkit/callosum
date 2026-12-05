@@ -1292,6 +1292,8 @@ pub struct SessionDriver<S> {
     subscription_high_water: Option<u64>,
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
+    /// Lets a [`ByeTrigger`] queue a bye without keeping the queue open.
+    bye_commands: mpsc::WeakSender<SessionCommand>,
     notices: mpsc::Receiver<QueuedNotice>,
     fence: Arc<SessionFence>,
     shutdown: Arc<Notify>,
@@ -1361,6 +1363,39 @@ impl RekeyTrigger {
     /// Whether the session's driver is still running.
     pub fn is_live(&self) -> bool {
         self.signal.strong_count() > 0
+    }
+}
+
+/// Ends a running session with a `bye`, written after the frames already
+/// queued on it, for an owner that holds the driver rather than a
+/// [`SessionHandle`]: for example one that stops the driver on shutdown and
+/// wants the peer to hear why instead of seeing the transport drop.
+///
+/// It holds the command queue only weakly, so keeping one neither keeps the
+/// session open nor hides the last handle being dropped.
+#[derive(Clone)]
+pub struct ByeTrigger {
+    commands: mpsc::WeakSender<SessionCommand>,
+    fence: Arc<SessionFence>,
+}
+
+impl ByeTrigger {
+    /// Queue `bye {code}` behind the frames already queued, waiting for a
+    /// queue slot as [`SessionHandle::bye`] does. Fails once the session is
+    /// fenced or its driver has stopped taking commands.
+    pub async fn bye(&self, code: &str) -> Result<(), SessionClosed> {
+        if self.fence.is_fenced() {
+            return Err(SessionClosed);
+        }
+        let commands = self.commands.upgrade().ok_or(SessionClosed)?;
+        let slot = commands.reserve().await.map_err(|_| SessionClosed)?;
+        if self.fence.is_fenced() {
+            return Err(SessionClosed);
+        }
+        slot.send(SessionCommand::Bye {
+            code: code.to_string(),
+        });
+        Ok(())
     }
 }
 
@@ -1534,6 +1569,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 confirmed_watermark: None,
                 subscription_high_water: None,
                 events: evt_tx,
+                bye_commands: cmd_tx.downgrade(),
                 commands: cmd_rx,
                 notices: notice_rx,
                 fence: Arc::clone(&fence),
@@ -1610,6 +1646,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     pub fn rekey_trigger(&self) -> RekeyTrigger {
         RekeyTrigger {
             signal: Arc::downgrade(&self.rekey_request),
+        }
+    }
+
+    /// A handle that ends this session with a `bye` written after the frames
+    /// already queued on it; see [`ByeTrigger`].
+    pub fn bye_trigger(&self) -> ByeTrigger {
+        ByeTrigger {
+            commands: self.bye_commands.clone(),
+            fence: Arc::clone(&self.fence),
         }
     }
 

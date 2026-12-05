@@ -38,6 +38,8 @@ use crate::{
 };
 
 pub(crate) const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The bye a session gets when the coordinator shuts down.
+pub(crate) const SHUTDOWN_BYE: &str = "fed_shutdown";
 type CatalogHistory = Mutex<HashMap<(String, String), Arc<Mutex<Option<u64>>>>>;
 
 /// Origin work was stopped or could not be established safely.
@@ -230,7 +232,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     /// Start the single reader/writer for a client-owned transport. Shutdown
-    /// drops the driver and waits for it to stop, including queued origin writes.
+    /// ends the session with `fed_shutdown`, written after the frames already
+    /// queued on it, and waits for the driver to stop, for at most
+    /// [`QUEUE_TIMEOUT`]; past that the driver is dropped.
     /// Route its events from a separate task; never await store work on that reader.
     pub fn start_driver<T>(
         &self,
@@ -240,12 +244,27 @@ impl<S: ClientStore> ClientCoordinator<S> {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let work = Arc::clone(&self.work);
+        let goodbye = driver.bye_trigger();
         self.work.spawn(async move {
+            let run = driver.run();
+            tokio::pin!(run);
             tokio::select! {
                 biased;
                 () = work.stopping() => {}
-                () = driver.run() => {}
+                () = &mut run => return,
             }
+            // Tell the peer why the session ends instead of dropping the
+            // transport. The bye queues behind frames already queued, and the
+            // driver writes them within its own write deadline.
+            let _ = timeout(QUEUE_TIMEOUT, async {
+                let ((), ()) = tokio::join!(
+                    async {
+                        let _ = goodbye.bye(SHUTDOWN_BYE).await;
+                    },
+                    &mut run,
+                );
+            })
+            .await;
         })
     }
 
