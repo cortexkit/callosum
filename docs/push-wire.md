@@ -1964,7 +1964,11 @@ Decline, unavailable presence, unsupported confirmation and other confirmation
 errors return `fed_operator_confirmation_refused` without consuming the window
 or granting trust. Its existing expiry still applies. Cancellation before approval
 also refuses without consuming the window. Once approved, cancellation does not
-race the commit: callosum reports the actual result. On approval, callosum
+race the commit: callosum reports the actual result. When the device has sent a
+release-build proof that is still being verified, callosum waits for that
+check, at most until the window's deadline, before it reads the window for the
+prompt and again before the recheck, so a valid proof is never taken for an
+absent one. A device that sent no proof is never waited for. On approval, callosum
 rechecks the pending transcript and configuration revision and then checks
 the words and commits the pairing or proof in the store. Matching words return
 `{"result":"granted"}` once; a

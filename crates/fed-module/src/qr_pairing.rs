@@ -26,6 +26,92 @@ use tokio::{
 use crate::store::{FedStore, QrWindow, QR_FAILED_TRIAL_CAP, QR_PENDING_MS};
 pub(crate) use fed_core::time::now_ms;
 
+/// Release-build proofs that quarantined QR sessions have received and are
+/// still verifying, by window id. A confirmation waits for a window's check
+/// before it reads the window, so a valid proof that is still being verified
+/// is not taken for no proof. A window with no received proof has no entry,
+/// and its confirmation never waits.
+#[derive(Default)]
+pub(crate) struct ProofChecks {
+    checks: Mutex<HashMap<i64, (tokio::sync::watch::Receiver<()>, Instant)>>,
+    /// How many confirmations have started waiting on a check, so a test can
+    /// release verification only once a confirmation is waiting for it.
+    #[cfg(test)]
+    waiting: tokio::sync::watch::Sender<u64>,
+}
+
+/// A proof check in progress. Dropping it ends the check, wherever the
+/// verification finished: on the blocking pool, after its store write.
+pub(crate) struct ProofCheck {
+    store: Arc<FedStore>,
+    id: i64,
+    done: tokio::sync::watch::Sender<()>,
+}
+
+impl ProofChecks {
+    /// Register a received proof for window `id`, checked by `deadline` at
+    /// the latest (the window's own deadline). A newer proof replaces the
+    /// entry of an older one.
+    pub(crate) fn begin(store: &Arc<FedStore>, id: i64, deadline: Instant) -> ProofCheck {
+        let (done, receiver) = tokio::sync::watch::channel(());
+        store
+            .management_signals
+            .qr_proof_checks()
+            .checks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, (receiver, deadline));
+        ProofCheck {
+            store: Arc::clone(store),
+            id,
+            done,
+        }
+    }
+
+    /// Wait until no proof for window `id` is being verified, or until that
+    /// check's deadline.
+    pub(crate) async fn settled(&self, id: i64) {
+        let check = self
+            .checks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&id)
+            .cloned();
+        let Some((mut done, deadline)) = check else {
+            return;
+        };
+        #[cfg(test)]
+        self.waiting.send_modify(|count| *count += 1);
+        // No value is ever sent: `changed` returns when the check's sender
+        // is dropped.
+        let _ = tokio::time::timeout_at(deadline, done.changed()).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.waiting.subscribe()
+    }
+}
+
+impl Drop for ProofCheck {
+    fn drop(&mut self) {
+        let mut checks = self
+            .store
+            .management_signals
+            .qr_proof_checks()
+            .checks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Leave a newer check for the same window in place.
+        if checks
+            .get(&self.id)
+            .is_some_and(|(receiver, _)| receiver.same_channel(&self.done.subscribe()))
+        {
+            checks.remove(&self.id);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct TrialLimits {
     failures: Mutex<FailedTrials>,
@@ -571,9 +657,13 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(_) => {
                         if let Some(frame) = frames.feed(&plaintext) {
                             let lookup = store.clone();
+                            // A confirmation waits for this check until the
+                            // verification below has recorded its result.
+                            let check = ProofChecks::begin(&store, pending.id, pending.deadline);
                             // Certificate verification and SQLite must not occupy
                             // an async worker or suspend the pending deadline.
                             verification = Some(crate::blocking::start_blocking("QR attestation staging", move || {
+                                let _check = check;
                                 let class = lookup.qr_session_window(pending.id, now_ms())
                                     .ok().flatten().map(|row| row.class).unwrap_or_default();
                                 let proof = verify_pairing_attestation(&pending.handshake_hash, &frame, &class)?;

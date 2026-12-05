@@ -342,6 +342,16 @@ impl PairingQr {
         }
     }
 
+    /// Wait until no release-build proof for window `id` is being verified,
+    /// at most until the window's deadline.
+    async fn proof_checked(&self, id: i64) {
+        self.managed_store
+            .management_signals
+            .qr_proof_checks()
+            .settled(id)
+            .await;
+    }
+
     /// Resolves once window `id` is no longer pending: cancelled, replaced,
     /// past its deadline, retired with its device's connection, or answered
     /// by another confirmation. A failed read keeps waiting.
@@ -492,6 +502,9 @@ impl PairingQr {
             Ok(ticket) => ticket,
             Err(refusal) => return refusal,
         };
+        // A proof the device has already sent must be judged before the
+        // window is read: still being verified is not the same as absent.
+        self.proof_checked(p.window_id).await;
         let (row, approved) = match self.pending(p.window_id).await {
             Ok(snapshot) => snapshot,
             Err(_) if ticket.is_some() => return confirmation::stale(),
@@ -570,6 +583,9 @@ impl PairingQr {
         {
             return refusal;
         }
+        // A proof received while the prompt was open is judged before the
+        // recheck below; if it was recorded, the approval no longer matches.
+        self.proof_checked(p.window_id).await;
         let guard = self.confirms.clone().lock_owned().await;
         // Approval may outlive this window or race another configuration edit.
         let (row, current) = match self.pending(p.window_id).await {
@@ -842,6 +858,136 @@ mod tests {
         assert_eq!(
             code(first.await.unwrap()),
             "fed_operator_confirmation_refused"
+        );
+    }
+
+    /// A pending attest-only window for the already paired test phone.
+    fn attest_only_pending(f: &Fixture) -> i64 {
+        use crate::store::{
+            qr_cli_open_attest, rdv_cli_begin_pairing_ceremony_for_machine,
+            rdv_cli_confirm_pairing_ceremony_for_device,
+        };
+        rdv_cli_begin_pairing_ceremony_for_machine(&f.path, f.phone, now_ms() + 60_000, None)
+            .unwrap();
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, f.phone, None, "phone").unwrap();
+        let id = qr_cli_open_attest(
+            &f.path,
+            &derive_psk(f.local.public(), &f.secret),
+            &f.phone.fingerprint(),
+            &[],
+            &f.credential,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        assert!(f
+            .store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap());
+        id
+    }
+
+    /// The phone's proof is still being verified when the operator confirms:
+    /// the confirmation waits for that check, so the valid proof ends up on
+    /// the grant, and an attest-only window is not read as having no proof.
+    #[tokio::test]
+    async fn qr_proof_in_verification_is_awaited_before_the_grant() {
+        for attest_only in [false, true] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = if attest_only {
+                attest_only_pending(&f)
+            } else {
+                pending(&f)
+            };
+            let check = crate::qr_pairing::ProofChecks::begin(
+                &f.store,
+                id,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+            );
+            let mut waiting = f.store.management_signals.qr_proof_checks().waiting();
+            let mut task = tokio::spawn({
+                let service = service.clone();
+                async move {
+                    service
+                        .confirm_with(
+                            Some(&Principal::Direct),
+                            &json!({"params":{"window_id":id,"words":WORDS}}),
+                            |_| async { Ok(()) },
+                        )
+                        .await
+                }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::select! {
+                    _ = waiting.wait_for(|count| *count > 0) => {}
+                    outcome = &mut task => panic!(
+                        "attest_only={attest_only}: the confirmation committed without waiting for the proof being verified: {:?}",
+                        outcome.unwrap()
+                    ),
+                }
+            })
+            .await
+            .expect("the confirmation never reached the proof check");
+            assert!(f
+                .store
+                .qr_record_attestation(
+                    id,
+                    Some(&crate::qr_pairing::attestation_tests::production_key()),
+                    now_ms(),
+                )
+                .unwrap());
+            drop(check);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply(outcome), json!({"result":"granted"}));
+            assert_eq!(
+                f.store
+                    .roster_attestation(f.phone)
+                    .unwrap()
+                    .unwrap()
+                    .build_class,
+                Some(crate::store::BuildClass::Production),
+                "attest_only={attest_only}"
+            );
+        }
+    }
+
+    /// A phone that sent no proof is confirmed at once, even while another
+    /// window has a proof being verified.
+    #[tokio::test]
+    async fn qr_confirmation_without_a_received_proof_never_waits() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let _other = crate::qr_pairing::ProofChecks::begin(
+            &f.store,
+            id + 1,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            service.confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |_| async { Ok(()) },
+            ),
+        )
+        .await
+        .expect("a confirmation with no proof received must not wait for one");
+        assert_eq!(reply(outcome), json!({"result":"granted"}));
+        assert_eq!(
+            *f.store
+                .management_signals
+                .qr_proof_checks()
+                .waiting()
+                .borrow(),
+            0
         );
     }
 
