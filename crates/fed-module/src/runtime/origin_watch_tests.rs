@@ -1017,8 +1017,9 @@ async fn origin_watch_provider_drain_stops_the_watch_at_once_with_module_restart
 
 /// A force-cancel of the provider generation (a drain's deadline, or a
 /// registration abandoned mid-replacement) ends the watch with the same
-/// reopen terminal, never a clean `StreamEnd`, even when the peer answers the
-/// unsubscribe with `end {unsubscribed}`.
+/// reopen terminal. It never returns `HandlerOutcome::Streamed`, which the
+/// local viewer would see as the watch completing normally, even when the
+/// peer answers the unsubscribe with `end {unsubscribed}`.
 #[tokio::test]
 async fn origin_watch_provider_force_cancel_ends_module_restarted_not_streamed() {
     let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
