@@ -2212,22 +2212,28 @@ impl LeafPeer {
         Self::connect_transport(client, local, remote, serving_hello()).await
     }
 
-    async fn connect_transport(
+    async fn connect_transport<T>(
         client: &Arc<Client>,
-        local: (DuplexStream, NoiseSession),
+        local: (T, NoiseSession),
         remote: (DuplexStream, NoiseSession),
         params: HelloParams,
-    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         Self::connect_transport_with_rekey(client, local, remote, params, None).await
     }
 
-    async fn connect_transport_with_rekey(
+    async fn connect_transport_with_rekey<T>(
         client: &Arc<Client>,
-        local: (DuplexStream, NoiseSession),
+        local: (T, NoiseSession),
         remote: (DuplexStream, NoiseSession),
         params: HelloParams,
         rekey: Option<oneshot::Sender<fed_core::session::RekeyTrigger>>,
-    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self) {
+    ) -> (JoinHandle<Result<OriginSession, LeafSessionError>>, Self)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (local, leaf_noise) = local;
         let (mut remote, mut server_noise) = remote;
         let client = Arc::clone(client);
@@ -2912,4 +2918,19 @@ async fn shutdown_ends_a_leaf_session_with_fed_shutdown() {
         matches!(&closed, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
         "the leaf's peer saw {closed:?}"
     );
+}
+
+/// The peer's session ends with this reason.
+async fn peer_close_reason(peer: &mut LeafPeer) -> Option<CloseReason> {
+    timeout(GUARD, async {
+        loop {
+            match peer.events.recv().await {
+                Some(SessionEvent::Closed(reason)) => break Some(reason),
+                None => break None,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .unwrap()
 }
