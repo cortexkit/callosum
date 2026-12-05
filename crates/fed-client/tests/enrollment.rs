@@ -794,8 +794,10 @@ async fn app_enrollment_reopens_pending_without_a_staged_push_key() {
                 "read pin",
                 "read pin",
                 "publish sign-in",
-                "delete journal",
-                "delete pending"
+                // The journal names the pending record to clear, so it is
+                // deleted last: a crash in between still clears the record.
+                "delete pending",
+                "delete journal"
             ]
         );
     })

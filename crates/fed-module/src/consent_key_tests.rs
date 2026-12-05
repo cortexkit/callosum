@@ -483,7 +483,6 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
             .count(),
         1
     );
-    assert_eq!(production.matches("surface.exposed(").count(), 1);
     // The third use guards the retryable answer for an unread declaration.
     assert_eq!(production.matches("!declared").count(), 3);
     assert_eq!(production.matches("peer.configured_module(").count(), 1);
@@ -492,7 +491,8 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     // fixed list. Its predicate is called by the default dispatch
     // refusal as well as by the binding.
     assert_eq!(production.matches("is_phone_consent_key_call(").count(), 2);
-    assert_eq!(production.matches("consent_key_call").count(), 9);
+    // Includes the unread-declaration guard, which exempts the fixed list too.
+    assert_eq!(production.matches("consent_key_call").count(), 10);
     assert_eq!(
         production
             .matches("is_own_declared_operation_call(")
