@@ -25,6 +25,23 @@ fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Strin
     String::deserialize(d).map(Some)
 }
 
+/// The account machine key of a computer pair (`roster: "pair"`).
+///
+/// Present exactly on pair views and on challenges whose target roster is `pair`, and absent
+/// everywhere else, so every key the pair's code covers is on the card that shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairMachine {
+    pub key_id: String,
+    pub ed25519_pubkey_hex: String,
+}
+
+fn present_machine<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PairMachine>, D::Error> {
+    PairMachine::deserialize(d).map(Some)
+}
+
 fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
@@ -61,6 +78,12 @@ pub struct EnrollmentView {
     pub predecessor: Option<PredecessorView>,
     #[serde(deserialize_with = "nullable")]
     pub projection_failure: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_machine"
+    )]
+    pub machine: Option<PairMachine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +169,12 @@ pub struct PossessionChallenge {
         deserialize_with = "present_string"
     )]
     pub x25519_pubkey_hex: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_machine"
+    )]
+    pub machine: Option<PairMachine>,
     pub transcript: String,
 }
 
@@ -176,6 +205,12 @@ pub struct ActionChallenge {
     pub actor_key_id: String,
     #[serde(deserialize_with = "nullable")]
     pub predecessor: Option<PredecessorView>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_machine"
+    )]
+    pub machine: Option<PairMachine>,
     pub transcript: String,
 }
 
@@ -289,22 +324,48 @@ pub struct RemovalChallenge {
     pub transcript: String,
 }
 
+/// Recomputes a single-roster target's approval fingerprint and display code from its full
+/// keys. A `pair` target needs its machine key too: use [`target_fingerprint_code`].
 pub fn fingerprint_code(
     roster: &str,
     device_id: &str,
     ed: &str,
     x: Option<&str>,
 ) -> Result<(String, String), String> {
+    target_fingerprint_code(roster, device_id, ed, x, None)
+}
+
+/// Recomputes a target's approval fingerprint and display code from its full keys.
+///
+/// `machine` is the pair's account machine key: required for `pair` and refused for every
+/// other roster, so a card can never show fewer keys than its code covers.
+pub fn target_fingerprint_code(
+    roster: &str,
+    device_id: &str,
+    ed: &str,
+    x: Option<&str>,
+    machine: Option<&PairMachine>,
+) -> Result<(String, String), String> {
     let ed25519 = ed.parse().map_err(|e: bytes::Error| e.to_string())?;
-    match (roster, x) {
-        ("rendezvous", Some(x)) if x == device_id => {
+    match (roster, x, machine) {
+        ("pair", Some(x), Some(machine)) if x == device_id => {
+            parse::<bytes::Ulid>(&machine.key_id)?;
+            let f = bytes::PairApprovalFingerprint::new(
+                parse(&machine.ed25519_pubkey_hex)?,
+                parse(x)?,
+                ed25519,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok((f.approval_fingerprint_hex(), f.code()))
+        }
+        ("rendezvous", Some(x), None) if x == device_id => {
             let f = bytes::ApprovalFingerprint {
                 x25519: x.parse().map_err(|e: bytes::Error| e.to_string())?,
                 ed25519,
             };
             Ok((f.approval_fingerprint_hex(), f.code()))
         }
-        ("machine", None) => {
+        ("machine", None, None) => {
             device_id
                 .parse::<bytes::Ulid>()
                 .map_err(|e| e.to_string())?;
@@ -320,9 +381,10 @@ pub fn checked_code(
     id: &str,
     ed: &str,
     x: Option<&str>,
+    machine: Option<&PairMachine>,
     fingerprint: &str,
 ) -> Result<String, String> {
-    let (actual, code) = fingerprint_code(roster, id, ed, x)?;
+    let (actual, code) = target_fingerprint_code(roster, id, ed, x, machine)?;
     if actual != fingerprint {
         return Err("approval fingerprint does not match full target keys".into());
     }
@@ -419,6 +481,8 @@ impl EnrollmentView {
             )
         ))?;
         if let Some(p) = &self.predecessor {
+            // A computer pair only adds a computer, so it never names a predecessor.
+            require(self.roster != "pair")?;
             p.validate(&self.roster)?;
         }
         checked_code(
@@ -426,8 +490,15 @@ impl EnrollmentView {
             &self.device_id,
             &self.ed25519_pubkey_hex,
             self.x25519_pubkey_hex.as_deref(),
+            self.machine.as_ref(),
             &self.fingerprint,
         )
+    }
+
+    /// Whether this card adds a whole computer (its account machine key and its Connected
+    /// Devices keys) rather than one device of one roster.
+    pub fn is_computer_pair(&self) -> bool {
+        self.roster == "pair"
     }
 }
 
@@ -459,7 +530,8 @@ impl PossessionChallenge {
                 && self.target_device_id == view.device_id
                 && self.target_approval_fingerprint == view.fingerprint
                 && self.ed25519_pubkey_hex == view.ed25519_pubkey_hex
-                && self.x25519_pubkey_hex == view.x25519_pubkey_hex,
+                && self.x25519_pubkey_hex == view.x25519_pubkey_hex
+                && self.machine == view.machine,
         )?;
         let purpose = match purpose {
             "collect" => bytes::PossessionPurpose::Collect,
@@ -502,6 +574,7 @@ impl ActionChallenge {
                 && self.target_approval_fingerprint == view.fingerprint
                 && self.ed25519_pubkey_hex == view.ed25519_pubkey_hex
                 && self.x25519_pubkey_hex == view.x25519_pubkey_hex
+                && self.machine == view.machine
                 && self.predecessor == view.predecessor
                 && self.approver_roster == "rendezvous"
                 && self.approver_device_id == actor
@@ -559,11 +632,14 @@ impl RemovalView {
         ))?;
         let kind: bytes::RemovalKind = parse(&self.kind)?;
         require(kind != bytes::RemovalKind::RotateToken || self.target_roster == "rendezvous")?;
+        // Removals carry no machine member, so a `pair` target is refused here: removing a
+        // computer stays two removals, one per half.
         checked_code(
             &self.target_roster,
             &self.target_device_id,
             &self.ed25519_pubkey_hex,
             self.x25519_pubkey_hex.as_deref(),
+            None,
             &self.target_approval_fingerprint,
         )
     }
@@ -607,6 +683,7 @@ impl RemovalChallenge {
             &self.target_device_id,
             &self.ed25519_pubkey_hex,
             self.x25519_pubkey_hex.as_deref(),
+            None,
             &self.target_approval_fingerprint,
         )?;
         require(
@@ -841,6 +918,171 @@ mod tests {
         assert!(fingerprint_code("machine", "01ARZ3NDEKTSV4RRFFQ69G5FAW", ed, Some(ed)).is_err());
     }
 
+    const MACHINE_KEY_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAY";
+
+    /// The frozen pending view as a computer pair: the same Connected Devices keys plus an
+    /// account machine key, under the pair F line that covers all three.
+    fn pair_view() -> EnrollmentView {
+        let mut view: EnrollmentView =
+            serde_json::from_value(vectors()["pending"]["enrollment"].clone()).unwrap();
+        view.roster = "pair".into();
+        view.machine = Some(PairMachine {
+            key_id: MACHINE_KEY_ID.into(),
+            ed25519_pubkey_hex: ACTOR_ED.into(),
+        });
+        view.fingerprint = target_fingerprint_code(
+            &view.roster,
+            &view.device_id,
+            &view.ed25519_pubkey_hex,
+            view.x25519_pubkey_hex.as_deref(),
+            view.machine.as_ref(),
+        )
+        .unwrap()
+        .0;
+        view
+    }
+
+    fn served_approval(challenge: &ActionChallenge) -> String {
+        bytes::Approval {
+            account: parse(&challenge.account).unwrap(),
+            lifecycle_generation: parse(&challenge.lifecycle_generation).unwrap(),
+            target: bytes::DeviceId::parse(
+                parse(&challenge.target_roster).unwrap(),
+                &challenge.target_device_id,
+            )
+            .unwrap(),
+            enrollment_id: parse(&challenge.enrollment_id).unwrap(),
+            enrollment_version: parse(&challenge.enrollment_version).unwrap(),
+            target_approval_fingerprint: parse(&challenge.target_approval_fingerprint).unwrap(),
+            predecessor: bytes::Predecessor::Addition,
+            approver: parse(&challenge.approver_device_id).unwrap(),
+            approver_generation: parse(&challenge.approver_generation).unwrap(),
+            actor_key_id: parse(&challenge.actor_key_id).unwrap(),
+            challenge: bytes::Challenge {
+                id: parse(&challenge.challenge_id).unwrap(),
+                nonce: parse(&challenge.nonce).unwrap(),
+                expires_at_ms: parse(&challenge.expires_at_ms).unwrap(),
+            },
+        }
+        .build(bytes::ApprovalAction::Approve)
+        .unwrap()
+        .as_str()
+        .to_owned()
+    }
+
+    #[test]
+    fn a_pair_card_shows_every_key_its_code_covers() {
+        let view = pair_view();
+        let code = view.validate().unwrap();
+        let line = format!(
+            "ck-device-fingerprint-v1|pair|{ACTOR_ED}|{}|{}",
+            view.device_id, view.ed25519_pubkey_hex
+        );
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(line.as_bytes());
+        assert_eq!(view.fingerprint, hex::encode(digest));
+        let number = u64::from_be_bytes(digest[..8].try_into().unwrap()) % 1_000_000_000_000;
+        let digits = format!("{number:012}");
+        assert_eq!(
+            code,
+            format!("{}-{}-{}", &digits[..4], &digits[4..8], &digits[8..])
+        );
+        assert!(view.is_computer_pair());
+
+        // The single-roster line over the same Connected Devices keys is a different code,
+        // so a server cannot show a pair and have it approved as a plain join.
+        let mut rendezvous_fingerprint = view.clone();
+        rendezvous_fingerprint.fingerprint = fingerprint_code(
+            "rendezvous",
+            &view.device_id,
+            &view.ed25519_pubkey_hex,
+            view.x25519_pubkey_hex.as_deref(),
+        )
+        .unwrap()
+        .0;
+        assert!(rendezvous_fingerprint.validate().is_err());
+
+        let mut no_machine = view.clone();
+        no_machine.machine = None;
+        assert!(no_machine.validate().is_err());
+        let mut plain_with_machine = view.clone();
+        plain_with_machine.roster = "rendezvous".into();
+        assert!(plain_with_machine.validate().is_err());
+        let mut same_keys = view.clone();
+        same_keys.machine.as_mut().unwrap().ed25519_pubkey_hex = view.ed25519_pubkey_hex.clone();
+        assert!(same_keys.validate().is_err());
+        let mut bad_key_id = view.clone();
+        bad_key_id.machine.as_mut().unwrap().key_id = "key".into();
+        assert!(bad_key_id.validate().is_err());
+        let mut replacement = view.clone();
+        replacement.predecessor = Some(predecessor());
+        assert!(replacement.validate().is_err());
+
+        // The machine member is a closed object, present or absent but never null.
+        let mut extra = serde_json::to_value(&view).unwrap();
+        extra["machine"]["device_name"] = json!("Office computer");
+        assert!(serde_json::from_value::<EnrollmentView>(extra).is_err());
+        let mut null = serde_json::to_value(&view).unwrap();
+        null["machine"] = Value::Null;
+        assert!(serde_json::from_value::<EnrollmentView>(null).is_err());
+        let round_trip: EnrollmentView =
+            serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();
+        assert_eq!(round_trip, view);
+        assert!(serde_json::to_value(&no_machine)
+            .unwrap()
+            .get("machine")
+            .is_none());
+    }
+
+    #[test]
+    fn a_pair_approval_signs_only_the_machine_key_on_the_card() {
+        let view = pair_view();
+        let mut challenge = challenge_for(&view);
+        challenge.transcript = served_approval(&challenge);
+        let fields: Vec<&str> = challenge.transcript.split('|').collect();
+        assert_eq!(fields[4], "pair");
+        assert_eq!(fields[9..12], ["-", "-", "-"]);
+        assert_eq!(
+            challenge.build(&view, "approve", X_ACTOR).unwrap().as_str(),
+            challenge.transcript
+        );
+
+        let mut other_machine = challenge.clone();
+        other_machine.machine.as_mut().unwrap().ed25519_pubkey_hex =
+            "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394".into();
+        assert!(other_machine.build(&view, "approve", X_ACTOR).is_err());
+        let mut no_machine = challenge.clone();
+        no_machine.machine = None;
+        assert!(no_machine.build(&view, "approve", X_ACTOR).is_err());
+
+        // A pair never replaces a device and is never a removal target.
+        assert_eq!(
+            bytes::Predecessor::parse(bytes::Roster::Pair, X_ACTOR, "3", PREDECESSOR_FINGERPRINT),
+            Err(bytes::Error::PairRoster)
+        );
+        let removal = bytes::Removal {
+            account: parse(&view.account).unwrap(),
+            lifecycle_generation: parse("0").unwrap(),
+            removal_id: parse(MACHINE_KEY_ID).unwrap(),
+            removal_version: parse("1").unwrap(),
+            kind: bytes::RemovalKind::Revoke,
+            target: bytes::DeviceId::parse(bytes::Roster::Pair, &view.device_id).unwrap(),
+            target_approval_generation: parse("1").unwrap(),
+            target_approval_fingerprint: parse(&view.fingerprint).unwrap(),
+            actor: parse(X_ACTOR).unwrap(),
+            actor_approval_generation: parse("4").unwrap(),
+            actor_key_id: parse("-").unwrap(),
+            challenge: bytes::Challenge {
+                id: parse(&challenge.challenge_id).unwrap(),
+                nonce: parse(NONCE).unwrap(),
+                expires_at_ms: parse("1900000000123").unwrap(),
+            },
+        };
+        assert_eq!(
+            removal.build(bytes::RemovalAction::Authorize).unwrap_err(),
+            bytes::Error::PairRoster
+        );
+    }
+
     // A replacement approval: the view and its challenge carry the same closed
     // predecessor object, so the rebuilt A transcript must equal the served one.
     const X_ACTOR: &str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
@@ -895,6 +1137,7 @@ mod tests {
             approver_generation: "4".into(),
             actor_key_id: "-".into(),
             predecessor: view.predecessor.clone(),
+            machine: view.machine.clone(),
             transcript: String::new(),
         }
     }

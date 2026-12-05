@@ -1,4 +1,10 @@
-//! Rendezvous computer transcripts from CLOUD's device-approval design, revision 3, §14 (frozen).
+//! Rendezvous computer transcripts from CLOUD's device-approval design, revision 3, §14 (frozen),
+//! and the computer pair additions of revision 4.
+//!
+//! A computer pair is one enrollment that adds a new computer's account machine key and its
+//! Connected Devices keys together, behind one code and one approval. `pair` appears only as a
+//! target roster (in views, notices and approval transcripts), never as an approver, actor,
+//! removal target or predecessor roster.
 //!
 //! These builders encode bytes, not authorization decisions. Callers must still bind the
 //! fields to stored challenge context and check eligibility, expiry and single use.
@@ -28,6 +34,10 @@ pub enum Error {
     Predecessor,
     RemovalKind,
     RotationRoster,
+    /// A computer pair used where only a single-roster device is allowed.
+    PairRoster,
+    /// A computer pair whose machine key equals its Connected Devices Ed25519 key.
+    PairKeys,
 }
 
 impl fmt::Display for Error {
@@ -163,6 +173,8 @@ impl FromStr for Nonce {
 pub enum Roster {
     Rendezvous,
     Machine,
+    /// A computer pair: a target only. Its device id is the Connected Devices X25519 key.
+    Pair,
 }
 
 impl FromStr for Roster {
@@ -171,6 +183,7 @@ impl FromStr for Roster {
         match s {
             "rendezvous" => Ok(Self::Rendezvous),
             "machine" => Ok(Self::Machine),
+            "pair" => Ok(Self::Pair),
             _ => Err(Error::Roster),
         }
     }
@@ -195,6 +208,8 @@ impl FromStr for ComputerActorKeyId {
 pub enum DeviceId {
     Rendezvous(X25519PublicKey),
     Machine(Ulid),
+    /// A computer pair, named by its Connected Devices X25519 key (the rendezvous grammar).
+    Pair(X25519PublicKey),
 }
 
 impl DeviceId {
@@ -202,6 +217,7 @@ impl DeviceId {
         match roster {
             Roster::Rendezvous => Ok(Self::Rendezvous(id.parse()?)),
             Roster::Machine => Ok(Self::Machine(id.parse()?)),
+            Roster::Pair => Ok(Self::Pair(id.parse()?)),
         }
     }
 
@@ -209,12 +225,13 @@ impl DeviceId {
         match self {
             Self::Rendezvous(_) => "rendezvous",
             Self::Machine(_) => "machine",
+            Self::Pair(_) => "pair",
         }
     }
 
     fn id(&self) -> &str {
         match self {
-            Self::Rendezvous(key) => &key.0 .0,
+            Self::Rendezvous(key) | Self::Pair(key) => &key.0 .0,
             Self::Machine(id) => &id.0,
         }
     }
@@ -243,6 +260,8 @@ impl Predecessor {
             approval_fingerprint == "-",
         ) {
             (true, true, true) => Ok(Self::Addition),
+            // A computer pair only ever adds a computer; it never replaces one.
+            (false, false, false) if roster == Roster::Pair => Err(Error::PairRoster),
             (false, false, false) => Ok(Self::Replacement {
                 device: DeviceId::parse(roster, device)?,
                 approval_generation: generation.parse()?,
@@ -298,6 +317,53 @@ impl ApprovalFingerprint {
         transcript(&[
             FINGERPRINT_DOMAIN,
             "rendezvous",
+            &self.x25519.0 .0,
+            &self.ed25519.0 .0,
+        ])
+    }
+
+    pub fn approval_fingerprint_hex(&self) -> String {
+        self.build().sha256_hex()
+    }
+
+    pub fn code(&self) -> String {
+        display_code(&self.build())
+    }
+}
+
+/// Builds the pair F digest: one code over every key a new computer adds.
+///
+/// The order is fixed: the account machine key, then the Connected Devices X25519 key, then
+/// its Ed25519 key, which keeps the rendezvous line's X25519-before-Ed25519 order.
+pub struct PairApprovalFingerprint {
+    machine: Ed25519PublicKey,
+    x25519: X25519PublicKey,
+    ed25519: Ed25519PublicKey,
+}
+
+impl PairApprovalFingerprint {
+    /// Refuses a machine key equal to the Connected Devices Ed25519 key: the two halves must
+    /// be separate keys held by separate owners.
+    pub fn new(
+        machine: Ed25519PublicKey,
+        x25519: X25519PublicKey,
+        ed25519: Ed25519PublicKey,
+    ) -> Result<Self, Error> {
+        if machine == ed25519 {
+            return Err(Error::PairKeys);
+        }
+        Ok(Self {
+            machine,
+            x25519,
+            ed25519,
+        })
+    }
+
+    pub fn build(&self) -> Transcript {
+        transcript(&[
+            FINGERPRINT_DOMAIN,
+            "pair",
+            &self.machine.0 .0,
             &self.x25519.0 .0,
             &self.ed25519.0 .0,
         ])
@@ -373,6 +439,9 @@ impl Approval {
                 approval_generation,
                 approval_fingerprint,
             } => {
+                if matches!(self.target, DeviceId::Pair(_)) {
+                    return Err(Error::PairRoster);
+                }
                 if device.roster() != self.target.roster() {
                     return Err(Error::Predecessor);
                 }
@@ -489,6 +558,11 @@ pub struct Removal {
 
 impl Removal {
     pub fn build(&self, action: RemovalAction) -> Result<Transcript, Error> {
+        // Removing a computer stays two removals, one per half, so a pair is never a
+        // removal target.
+        if matches!(self.target, DeviceId::Pair(_)) {
+            return Err(Error::PairRoster);
+        }
         if self.kind == RemovalKind::RotateToken && matches!(self.target, DeviceId::Machine(_)) {
             return Err(Error::RotationRoster);
         }
