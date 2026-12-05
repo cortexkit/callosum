@@ -298,7 +298,7 @@ where
                 }
                 if matches!(
                     state["state"].as_str(),
-                    Some("granted" | "declined" | "expired" | "failed")
+                    Some("granted" | "declined" | "expired" | "failed" | "result_unknown")
                 ) {
                     break;
                 }

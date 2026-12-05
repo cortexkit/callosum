@@ -784,6 +784,15 @@ fn finish(
             writeln!(output, "The device gets the actions its modules declare, plus any permission group configured for its class on the target.").map_err(output_error)?;
             return Ok(Some(true));
         }
+        "result_unknown" => {
+            writeln!(
+                output,
+                "Pairing result unknown: {} did not report how the cancelled attempt ended, so {} may or may not be paired there. To check, use Check status on {}, or look for it in the paired devices on {}.",
+                selected.target_name, selected.device_name, selected.device_name, selected.target_name
+            )
+            .map_err(output_error)?;
+            return Ok(Some(false));
+        }
         "declined" => ("Pairing declined", "The pairing was declined."),
         "expired" => (
             "Pairing expired",
@@ -949,7 +958,7 @@ async fn cancel_and_follow(
             }
             event = events.recv(), if watching && final_event.is_none() => {
                 match event {
-                    Some(Ok(event)) if matches!(state_for(&event, attempt_id), Some("granted" | "declined" | "expired" | "cancelled" | "failed")) => final_event = Some(event),
+                    Some(Ok(event)) if matches!(state_for(&event, attempt_id), Some("granted" | "declined" | "expired" | "cancelled" | "failed" | "result_unknown")) => final_event = Some(event),
                     Some(Ok(_)) => {}
                     Some(Err(body)) => {
                         writeln!(output, "The daemon stopped reporting this pairing: {}", ops_error(body)).map_err(output_error)?;

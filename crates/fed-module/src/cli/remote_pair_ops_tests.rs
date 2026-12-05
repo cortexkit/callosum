@@ -631,6 +631,7 @@ enum Settlement {
     GrantedBeforeCancelReply,
     Silent,
     SecondInterrupt,
+    ResultUnknown,
 }
 
 async fn interrupt_pairing(settlement: Settlement) -> (Result<(), CliError>, String) {
@@ -674,6 +675,12 @@ async fn interrupt_pairing(settlement: Settlement) -> (Result<(), CliError>, Str
                 json!({"attempt_id":ATTEMPT,"state":"expired","reason":"fed_pairing_expired"}),
             ),
             Settlement::SecondInterrupt => signal.send(Ok(())).await.unwrap(),
+            Settlement::ResultUnknown => send(
+                &daemon,
+                &watch,
+                FrameType::StreamData,
+                json!({"attempt_id":ATTEMPT,"state":"result_unknown"}),
+            ),
             _ => {}
         }
     };
@@ -727,6 +734,18 @@ async fn a_second_interrupt_exits_with_an_unknown_result() {
     let (result, output) = interrupt_pairing(Settlement::SecondInterrupt).await;
     assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
     assert!(output.contains(CANCEL_UNKNOWN), "{output}");
+}
+
+/// The daemon's own bounded wait for the target ended without a result: the
+/// command says so and tells the person how to check, not that it failed.
+#[tokio::test]
+async fn interrupt_reports_the_daemons_unknown_result_with_how_to_check() {
+    let (result, output) = interrupt_pairing(Settlement::ResultUnknown).await;
+    assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
+    assert!(output.contains("Pairing result unknown"), "{output}");
+    assert!(output.contains("Check status"), "{output}");
+    assert!(!output.contains("Pairing failed"), "{output}");
+    assert!(!output.contains(CANCEL_UNKNOWN), "{output}");
 }
 
 #[test]

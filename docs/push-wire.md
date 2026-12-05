@@ -2186,9 +2186,15 @@ new device's side of the ceremony.
   attempt id is local; the wire window id and generation are not exposed.
 - `callosum.remote_pairing_watch {}` streams `idle` when no attempt exists, then
   states `open`, `connecting`, `code`, `cancelling`, and a terminal `granted`, `declined`,
-  `expired` or `failed`. Non-idle states carry `attempt_id`. `code` carries the
+  `expired`, `failed` or `result_unknown`. Non-idle states carry `attempt_id`. `code` carries the
   grouped six-digit `code` and `confirm_by_ms`. A refusal can include `reason`
   and, at the hourly limit, `retry_after_s`. A terminal state ends the watch.
+  After T opened its window, a cancel (the operator's or the attempt's
+  deadline) is settled only by T's final result, since T may have granted the
+  device just before. If that result does not arrive within 30 seconds of the
+  cancel, the attempt ends `result_unknown`, as a batch target does: the
+  outcome on T is not known here, so the person should check the device's
+  status. It is never a failure, and it frees the attempt for a new one.
 - `callosum.remote_pairing_confirm {attempt_id, decision}` takes `confirm` or
   `decline`. Confirm raises the local enrollment prompt; typed confirmation
   uses the explicit `decision: "confirm"` only when the daemon reports that
