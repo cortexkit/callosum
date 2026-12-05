@@ -335,7 +335,7 @@ pub fn finish(
         digest,
         overrides,
         write_settings,
-        notices,
+        mut notices,
     } = state
     else {
         let Import::Complete { summary, notices } = state else {
@@ -363,17 +363,26 @@ pub fn finish(
     };
     let summary =
         (has_overrides && !published).then(|| format!("{IMPORT_SUMMARY_PREFIX}{overrides}"));
-    archive(
-        &path,
-        &store.data_dir().join("fed-profile.imported.json"),
-        &digest,
-    )
-    .map_err(|error| {
-        format!(
-            "archive old device configuration {}: {error}",
-            path.display()
-        )
-    })?;
+    let destination = store.data_dir().join("fed-profile.imported.json");
+    if let Err(error) = archive(&path, &destination, &digest) {
+        if error.kind() != io::ErrorKind::InvalidData {
+            return Err(format!(
+                "archive old device configuration {}: {error}",
+                path.display()
+            ));
+        }
+        // The policy is already durable. Leave the file work pending so a restart
+        // can finish it after the operator resolves the conflict, without reimporting.
+        notices.insert(0, format!(
+            "Legacy profile archive conflict: source {}; archive {}. Keep backups, move any conflicting archive aside or restore the original source, then restart Connected Devices",
+            path.display(), destination.display(),
+        ));
+        return Ok(FinishedImport {
+            settings_written: published,
+            summary,
+            notices,
+        });
+    }
     store
         .complete_legacy_device_import(&record(&Import::Complete {
             summary: summary.clone(),
@@ -554,6 +563,40 @@ mod tests {
         assert!(!rig.old_file.exists());
         assert_eq!(fs::read(&rig.user_file).unwrap(), override_bytes);
         assert!(!rig.finish(true).settings_written);
+        assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn profile_import_archive_conflict_preserves_files_and_allows_startup() {
+        let rig = Rig::new(&json!({"wan_port_mapping":false}));
+        let legacy = fs::read(&rig.old_file).unwrap();
+        let archive = rig.archive_path();
+        fs::write(&archive, b"different previous archive").unwrap();
+        rig.commit(true);
+
+        for expected_write in [true, false] {
+            let result = finish(&rig.store, &rig.user_file, true)
+                .expect("an archive conflict must not block startup on the committed policy");
+            assert_eq!(result.settings_written, expected_write);
+            assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+            assert!(LegacyProfile::load(&rig.store, &rig.old_file)
+                .unwrap()
+                .is_none());
+            assert_eq!(fs::read(&rig.old_file).unwrap(), legacy);
+            assert_eq!(fs::read(&archive).unwrap(), b"different previous archive");
+            let notice = &result.notices[0];
+            assert!(
+                notice.contains(&*rig.old_file.to_string_lossy()),
+                "{notice}"
+            );
+            assert!(notice.contains(&*archive.to_string_lossy()), "{notice}");
+            assert!(notice.contains("restart"), "{notice}");
+        }
+
+        fs::rename(&archive, rig.root.join("previous-archive.json")).unwrap();
+        assert!(rig.finish(true).notices.is_empty());
+        assert!(!rig.old_file.exists());
+        assert_eq!(fs::read(&archive).unwrap(), legacy);
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
     }
 
