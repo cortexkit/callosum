@@ -3844,21 +3844,45 @@ async fn pong_within_staleness_window_keeps_session_alive() {
 
 #[tokio::test]
 async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
+    use rusqlite::hooks::{AuthAction, Authorization};
+
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [29; 32]);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (root, shared, runtime) =
         test_runtime_with_control("pong-stale-reconnect", listener.local_addr().unwrap());
     let config = control_test_config(&root, &shared, &account_key, listener.local_addr().unwrap());
-    let (registry_marker, barrier) =
-        registry_barrier_with_marker(&account_key, shared.keypair.public());
-    let (first_authenticated, first_authenticated_rx) = tokio::sync::oneshot::channel();
+    let barrier = barrier_snapshot_frame(&account_key);
+    // The registry can commit before the session finishes its first outbox
+    // read. Hold that read so the test cannot rely on it happening quickly.
+    let (outbox_started, outbox_started_rx) = tokio::sync::oneshot::channel();
+    let (release_outbox, outbox_release_rx) = std::sync::mpsc::channel::<()>();
+    shared
+        .store
+        .observe_sql_for_test({
+            let mut outbox_started = Some(outbox_started);
+            move |context| {
+                let AuthAction::Read {
+                    table_name: "rdv_ack_outbox",
+                    ..
+                } = context.action
+                else {
+                    return Authorization::Allow;
+                };
+                if let Some(started) = outbox_started.take() {
+                    let _ = started.send(());
+                    let _ = outbox_release_rx.recv();
+                }
+                Authorization::Allow
+            }
+        })
+        .unwrap();
     let (session_loop_ready, session_loop_ready_rx) = tokio::sync::oneshot::channel();
+    let (first_ping_seen, first_ping_seen_rx) = tokio::sync::oneshot::channel();
+    let (first_closed, first_closed_rx) = tokio::sync::oneshot::channel();
     let (second_dial_seen, second_dial_seen_rx) = tokio::sync::oneshot::channel();
-    let first_ping_seen = Arc::new(AtomicBool::new(false));
     let server_hold_cancel = CancellationToken::new();
     let server = tokio::spawn({
-        let first_ping_seen = Arc::clone(&first_ping_seen);
         let server_hold_cancel = server_hold_cancel.clone();
         async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -3869,34 +3893,35 @@ async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
             for _ in 0..2 {
                 first.next().await.unwrap().unwrap();
             }
-            first_authenticated.send(()).unwrap();
-            // The extra candidate update is sent only after the client has entered
-            // its select loop, which also means the heartbeat interval is installed.
-            first.next().await.unwrap().unwrap();
             first.send(barrier).await.unwrap();
+            let update = first.next().await.unwrap().unwrap();
+            assert!(matches!(
+                parse_client_message(update.to_text().unwrap().as_bytes()).unwrap(),
+                ClientMessage::CandidateUpdate(_)
+            ));
             session_loop_ready.send(()).unwrap();
             assert!(matches!(
                 first.next().await.unwrap().unwrap(),
                 Message::Ping(_)
             ));
-            first_ping_seen.store(true, Ordering::SeqCst);
+            first_ping_seen.send(()).unwrap();
 
-            // Reading another server-side frame would flush tungstenite's automatic
-            // Pong. Keep this socket parked after its Ping so the client observes
-            // the same half-open condition as an evicted durable object.
-            let first_holder = tokio::spawn({
-                let server_hold_cancel = server_hold_cancel.clone();
-                async move {
-                    server_hold_cancel.cancelled().await;
-                    drop(first);
-                }
-            });
+            // Read EOF directly from TCP. Polling the WebSocket again would
+            // flush its automatic Pong and keep the client connected.
+            let mut byte = [0];
+            assert_eq!(
+                tokio::io::AsyncReadExt::read(first.get_mut(), &mut byte)
+                    .await
+                    .unwrap(),
+                0,
+                "the client must close the first connection"
+            );
+            first_closed.send(()).unwrap();
 
             let (second, _) = listener.accept().await.unwrap();
             second_dial_seen.send(()).unwrap();
             server_hold_cancel.cancelled().await;
-            drop(second);
-            first_holder.await.unwrap();
+            drop((first, second));
         }
     });
     let (_relay_handle, relay_requests) = crate::rdv_relay::relay_control_channel();
@@ -3913,48 +3938,45 @@ async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
     )
     .expect("test profile configures control");
 
-    first_authenticated_rx.await.unwrap();
+    liveness_wait(
+        outbox_started_rx,
+        "the first barrier must reach its outbox read",
+    )
+    .await
+    .unwrap();
+    // Request an advertisement while the outbox read is held. Seeing it on
+    // the wire proves the client has returned to the already-armed select loop.
     candidate_sender.send(CandidateSet::empty()).unwrap();
-    session_loop_ready_rx.await.unwrap();
-    wait_for_registry_marker(&shared, registry_marker).await;
-    tokio::time::pause();
-    tokio::time::advance(CONTROL_PING_INTERVAL).await;
-    // The Ping crosses a real loopback socket to the server task, and how many
-    // scheduler passes that takes depends on host load. Step paused time in small
-    // increments and yield each step so the I/O driver can deliver the frame.
-    // Stepping by hand keeps time from auto-advancing, and the total budget stays
-    // far below CONTROL_PONG_STALENESS so the client's staleness check cannot
-    // fire while this loop is still waiting for the first Ping.
-    const PING_WAIT_STEP: Duration = Duration::from_millis(10);
-    const PING_WAIT_STEPS: u32 = 200;
-    const {
-        assert!(
-            PING_WAIT_STEP.as_millis() * PING_WAIT_STEPS as u128
-                <= CONTROL_PONG_STALENESS.as_millis() / 4
-        );
-    }
-    let mut ping_wait_steps = 0;
-    while !first_ping_seen.load(Ordering::SeqCst) {
-        assert!(
-            ping_wait_steps < PING_WAIT_STEPS,
-            "the heartbeat must send its first Ping after the configured interval"
-        );
-        tokio::time::advance(PING_WAIT_STEP).await;
-        tokio::task::yield_now().await;
-        ping_wait_steps += 1;
-    }
-    tokio::time::advance(CONTROL_PONG_STALENESS).await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        shared.health.snapshot()["rendezvous"],
-        "unreachable",
-        "the missing Pong must end the first authenticated session before backoff"
-    );
+    release_outbox.send(()).unwrap();
+    liveness_wait(
+        session_loop_ready_rx,
+        "the client must leave the barrier handler",
+    )
+    .await
+    .unwrap();
+    // The watchdog prevents Tokio from auto-advancing while loopback I/O
+    // completes. Only the two protocol intervals advance the simulated clock.
+    liveness_wait(
+        async {
+            tokio::time::pause();
+            tokio::time::advance(CONTROL_PING_INTERVAL).await;
+            first_ping_seen_rx.await.unwrap();
+            tokio::time::advance(CONTROL_PONG_STALENESS).await;
+            first_closed_rx.await.unwrap();
+            assert_eq!(
+                shared.health.snapshot()["rendezvous"],
+                "unreachable",
+                "the missing Pong must end the first authenticated session before backoff"
+            );
+            tokio::time::resume();
+        },
+        "the heartbeat must send its first Ping and then close the silent connection",
+    )
+    .await;
     // Reconnect checks enrollment custody on the blocking pool before the
     // next generation begins. Advancing timers and yielding twice does not
     // guarantee that disk work has run. Resume real time and wait for the
     // server to accept the next dial, retaining both sockets until teardown.
-    tokio::time::resume();
     liveness_wait(
         second_dial_seen_rx,
         "the stale-Pong session must redial after backoff",
