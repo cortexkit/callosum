@@ -1131,6 +1131,7 @@ type NativeGateway = igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>;
 pub(crate) struct NativeIgdPortMapper {
     gateway: Option<Arc<NativeGateway>>,
     mapping_entries: Option<Vec<ListedTcpEntry>>,
+    interfaces: Option<crate::rdv_control::InterfaceTable>,
 }
 
 impl NativeIgdPortMapper {
@@ -1138,6 +1139,7 @@ impl NativeIgdPortMapper {
         Self {
             gateway: None,
             mapping_entries: None,
+            interfaces: None,
         }
     }
 
@@ -1246,7 +1248,11 @@ impl IgdPortMapper for NativeIgdPortMapper {
         let IpAddr::V4(gateway_ip) = gateway_ip else {
             return Err(format!("IGD gateway {gateway_ip} is not IPv4"));
         };
-        crate::rdv_control::bound_interface_for_gateway(gateway_ip).await
+        let interfaces = self
+            .interfaces
+            .as_ref()
+            .ok_or_else(|| "no observed interface snapshot".to_string())?;
+        crate::rdv_control::bound_interface_for_gateway(interfaces, gateway_ip)
     }
 }
 
@@ -1300,6 +1306,15 @@ pub(crate) struct PortMappingController<C: IgdPortMapper, E, M> {
 }
 
 type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+impl<E, M> PortMappingController<NativeIgdPortMapper, E, M> {
+    pub(crate) fn set_interface_snapshot(
+        &mut self,
+        interfaces: crate::rdv_control::InterfaceTable,
+    ) {
+        self.client.interfaces = Some(interfaces);
+    }
+}
 
 impl<C, E, M> PortMappingController<C, E, M>
 where
@@ -2873,6 +2888,7 @@ mod tests {
         let mut native = NativeIgdPortMapper {
             gateway: Some(Arc::new(loopback_gateway(listener.local_addr().unwrap()))),
             mapping_entries: None,
+            interfaces: None,
         };
         let (seen, received) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {

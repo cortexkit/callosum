@@ -17,7 +17,7 @@ impl fmt::Display for CandidateEnumerationError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct InterfaceTable {
+pub(crate) struct InterfaceTable {
     default_interface: String,
     interfaces: Vec<InterfaceRecord>,
 }
@@ -655,7 +655,7 @@ async fn refresh_local_candidates_with_mapping<M>(
     mdns: &mut M,
     updates: &watch::Sender<CandidateSet>,
     consecutive_failures: &mut usize,
-    mapping: Option<
+    mut mapping: Option<
         &mut PortMappingController<
             NativeIgdPortMapper,
             RendezvousAddressEcho,
@@ -671,7 +671,13 @@ async fn refresh_local_candidates_with_mapping<M>(
     let base = enumerate_local_candidates_with(move || {
         local_candidate_advertisement(listen_addr.as_deref(), listener_families)
     })
-    .await;
+    .await
+    .map(|(candidates, interfaces)| {
+        if let Some(mapping) = mapping.as_deref_mut() {
+            mapping.set_interface_snapshot(interfaces);
+        }
+        candidates
+    });
     publish_candidates_around_mapping_refresh(
         shared,
         candidate_publication,
@@ -1018,7 +1024,7 @@ fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
 fn local_candidate_advertisement(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
-) -> Result<CandidateSet, CandidateEnumerationError> {
+) -> Result<(CandidateSet, InterfaceTable), CandidateEnumerationError> {
     // Outbound LAN policy needs every interface even when the listener is
     // concrete or disabled. Publishing prefixes never advertises extra endpoints.
     let table = match enumerate_interface_table() {
@@ -1032,18 +1038,19 @@ fn local_candidate_advertisement(
     // Keep the route-table preference separate from the existing advertisement
     // ranking hint so this display change cannot reorder cloud or mDNS data.
     let default_interface = default_route::interface_name(&table.interfaces);
-    local_candidate_advertisement_from_table(
+    let candidates = local_candidate_advertisement_from_table(
         listen_addr,
         listener_families,
-        table,
+        &table,
         default_interface.as_deref(),
-    )
+    )?;
+    Ok((candidates, table))
 }
 
 fn local_candidate_advertisement_from_table(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
-    table: InterfaceTable,
+    table: &InterfaceTable,
     default_interface: Option<&str>,
 ) -> Result<CandidateSet, CandidateEnumerationError> {
     let mut candidates =
@@ -1132,11 +1139,10 @@ fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSu
     subnets
 }
 
-async fn enumerate_local_candidates_with<F>(
-    enumerate: F,
-) -> Result<CandidateSet, CandidateEnumerationError>
+async fn enumerate_local_candidates_with<F, T>(enumerate: F) -> Result<T, CandidateEnumerationError>
 where
-    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError> + Send + 'static,
+    F: FnOnce() -> Result<T, CandidateEnumerationError> + Send + 'static,
+    T: Send + 'static,
 {
     blocking_control_unit(enumerate)
         .await
@@ -1751,32 +1757,28 @@ fn ipv6_address_flags_by_interface(
     Err("IPv6 address flags are unsupported on this operating system".into())
 }
 
-pub(crate) async fn bound_interface_for_gateway(
+pub(crate) fn bound_interface_for_gateway(
+    table: &InterfaceTable,
     gateway: Ipv4Addr,
 ) -> Result<BoundInterface, String> {
-    blocking_control_unit(move || {
-        let table = enumerate_interface_table().map_err(|error| error.to_string())?;
-        table
-            .interfaces
-            .iter()
-            .find_map(|interface| {
-                interface
-                    .ipv4_subnets
-                    .iter()
-                    .copied()
-                    .find(|subnet| subnet.contains(gateway))
-                    .map(|subnet| BoundInterface {
-                        name: interface.name.clone(),
-                        index: interface.index,
-                        gateway_ip: gateway,
-                        subnet: subnet.network(),
-                        prefix_len: subnet.prefix_len(),
-                    })
-            })
-            .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    table
+        .interfaces
+        .iter()
+        .find_map(|interface| {
+            interface
+                .ipv4_subnets
+                .iter()
+                .copied()
+                .find(|subnet| subnet.contains(gateway))
+                .map(|subnet| BoundInterface {
+                    name: interface.name.clone(),
+                    index: interface.index,
+                    gateway_ip: gateway,
+                    subnet: subnet.network(),
+                    prefix_len: subnet.prefix_len(),
+                })
+        })
+        .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
 }
 
 fn candidates_from_interface_table(

@@ -617,3 +617,39 @@ fn advertiser_teardown_outlasts_the_mapping_delete_it_waits_for() {
         crate::wan_mapping::SOAP_TIMEOUT
     );
 }
+
+#[test]
+fn wan_gateway_match_does_not_enumerate_interfaces_again() {
+    let source = include_str!("rdv_control/candidates.rs");
+    let gateway_match = source
+        .split_once("fn bound_interface_for_gateway(")
+        .and_then(|(_, tail)| tail.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("gateway interface matching function");
+    assert!(
+        !gateway_match.contains("enumerate_interface_table("),
+        "the WAN gateway match must consume the advertiser's interface snapshot"
+    );
+}
+
+#[test]
+fn wan_gateway_match_uses_the_gateway_subnet_from_the_supplied_snapshot() {
+    let mut interfaces = fake_interface_table(
+        "vpn",
+        &[("vpn", &["10.7.0.2"]), ("wifi", &["192.168.3.42"])],
+    );
+    for (interface, address) in interfaces.interfaces.iter_mut().zip([
+        Ipv4Addr::new(10, 7, 0, 2),
+        Ipv4Addr::new(192, 168, 3, 42),
+    ]) {
+        interface.ipv4_subnets.push(Ipv4Subnet {
+            address,
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+        });
+    }
+    let gateway = "192.168.3.1".parse().unwrap();
+    let matched = bound_interface_for_gateway(&interfaces, gateway).unwrap();
+    assert_eq!(matched.name, "wifi");
+    assert_eq!(matched.gateway_ip, gateway);
+    assert!(bound_interface_for_gateway(&interfaces, "172.30.0.1".parse().unwrap()).is_err());
+}
