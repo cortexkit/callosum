@@ -260,12 +260,36 @@ struct PhoneDeclarationCache {
     provider: String,
     generation: Option<u64>,
     modules: BTreeMap<String, CachedPhoneDeclaration>,
+    #[cfg(test)]
+    validations: usize,
 }
 
 #[derive(Clone)]
 struct CachedPhoneDeclaration {
     raw: Option<serde_json::Map<String, serde_json::Value>>,
     parsed: ModulePhoneDeclaration,
+    surfaces: BTreeSet<(PhoneOperationSurface, String)>,
+    warning: Option<&'static str>,
+}
+
+fn phone_surface_names(entry: &CatalogEntry) -> BTreeSet<(PhoneOperationSurface, String)> {
+    let mut surfaces = BTreeSet::new();
+    for role in &entry.roles {
+        match role {
+            ProviderRole::ToolProvider { tools, .. } => surfaces.extend(
+                tools
+                    .iter()
+                    .map(|tool| (PhoneOperationSurface::Tool, tool.name.clone())),
+            ),
+            ProviderRole::ManagementSurface { operations, .. } => surfaces.extend(
+                operations
+                    .iter()
+                    .map(|op| (PhoneOperationSurface::Management, op.name.clone())),
+            ),
+            _ => {}
+        }
+    }
+    surfaces
 }
 
 fn parse_phone_operations(
@@ -527,8 +551,12 @@ impl CatalogClient {
         };
         let mut warnings = Vec::new();
         let mut incomplete = false;
+        let live_modules: BTreeSet<_> = modules
+            .iter()
+            .map(|entry| entry.module_id.as_str())
+            .collect();
         next.modules
-            .retain(|id, _| modules.iter().any(|entry| &entry.module_id == id));
+            .retain(|id, _| live_modules.contains(id.as_str()));
         for entry in &modules {
             if !fed_core::profile::valid_identifier(&entry.module_id) {
                 continue;
@@ -576,7 +604,24 @@ impl CatalogClient {
             } else {
                 previous.and_then(|previous| previous.raw.clone())
             };
-            let (operations, warning) = parse_phone_operations(entry, raw.as_ref());
+            let surfaces = if raw.is_some() {
+                phone_surface_names(entry)
+            } else {
+                BTreeSet::new()
+            };
+            // Only the declaration and its operation names affect validation.
+            // Describe the current registration below even when parsing is reused.
+            let (operations, warning) = if let Some(previous) =
+                previous.filter(|previous| previous.raw == raw && previous.surfaces == surfaces)
+            {
+                (previous.parsed.operations.clone(), previous.warning)
+            } else {
+                #[cfg(test)]
+                if raw.is_some() {
+                    next.validations += 1;
+                }
+                parse_phone_operations(entry, raw.as_ref())
+            };
             // Warnings describe the module once per catalog change, not every poll.
             if let Some(warning) =
                 warning.filter(|_| changed_digest || cache.generation != Some(generation))
@@ -586,7 +631,12 @@ impl CatalogClient {
             let parsed = ModulePhoneDeclaration::for_entry(entry, operations);
             next.modules.insert(
                 entry.module_id.clone(),
-                CachedPhoneDeclaration { raw, parsed },
+                CachedPhoneDeclaration {
+                    raw,
+                    parsed,
+                    surfaces,
+                    warning,
+                },
             );
         }
         let phone_declarations = modules
@@ -5857,6 +5907,38 @@ pub(crate) mod tests {
             );
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn phone_declaration_revalidation_only_runs_when_raw_or_live_surfaces_change() {
+        let entry = phone_catalog_entry("stable");
+        let mut removed = entry.clone();
+        for role in &mut removed.roles {
+            if let ProviderRole::ToolProvider { tools, .. } = role {
+                tools.clear();
+            }
+        }
+        let (client, server, reads) = phone_catalog_script(vec![
+            (None, 1, entry.clone()),
+            (Some("quota"), 1, phone_catalog_filtered(entry.clone())),
+            (None, 1, entry),
+            (None, 2, removed),
+        ])
+        .await;
+        let mut validations = Vec::new();
+        for expected_grant in [true, true, false] {
+            let catalog = client.list_for_provider("custom-callosum").await.unwrap();
+            assert_eq!(
+                catalog.phone_declarations["quota"]
+                    .operations
+                    .contains_key(&(PhoneOperationSurface::Tool, "read".into())),
+                expected_grant
+            );
+            validations.push(client.phone_declarations.lock().await.validations);
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        server.await.unwrap();
+        assert_eq!(validations, [1, 1, 2]);
     }
 
     #[tokio::test]
