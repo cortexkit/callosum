@@ -432,7 +432,18 @@ impl PeerAdmission {
         if state.device_access == input {
             return;
         }
+        let changed = match (&state.device_access, &input) {
+            (Some(old), Some(next)) if old.choices == next.choices => {
+                Self::access_catalog_changed_locked(&state, old, next)
+            }
+            _ => true,
+        };
+        // Keep the new catalog even when this device's current view is the
+        // same: a later profile or proof change may use different entries.
         state.device_access = input;
+        if !changed {
+            return;
+        }
         if let Some(next) =
             Self::checked_generation_increment(state.capability_generation, "capability_generation")
         {

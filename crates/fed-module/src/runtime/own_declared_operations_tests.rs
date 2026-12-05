@@ -392,15 +392,33 @@ async fn device_access_switch_withdraws_phone_profile_grant_before_dispatch() {
 #[tokio::test]
 async fn device_access_final_start_refuses_pending_choices_as_retryable() {
     let p = SwitchPeer::new(DeviceClass::Phone, false).await;
-    let peer = p.runtime.shared.profile.peer_by_key(&p.harness.peer_public).unwrap();
+    let peer = p
+        .runtime
+        .shared
+        .profile
+        .peer_by_key(&p.harness.peer_public)
+        .unwrap();
     let before = p.harness.admission.authority_snapshot();
-    assert!(p.harness.admission.final_start_checked(peer, CallSurfaceKind::Tool, "remote", "write", &before).is_ok());
+    assert!(p
+        .harness
+        .admission
+        .final_start_checked(peer, CallSurfaceKind::Tool, "remote", "write", &before)
+        .is_ok());
     {
         let mut state = p.harness.admission.lock_state();
         state.device_access = None;
         state.capability_generation += 1;
     }
-    assert!(matches!(p.harness.admission.final_start_checked(peer, CallSurfaceKind::Tool, "remote", "write", &before), Err("fed_not_ready")));
+    assert!(matches!(
+        p.harness.admission.final_start_checked(
+            peer,
+            CallSurfaceKind::Tool,
+            "remote",
+            "write",
+            &before
+        ),
+        Err("fed_not_ready")
+    ));
     p.close().await;
 }
 
@@ -454,6 +472,63 @@ async fn device_access_app_choices_also_withdraw_profile_and_declared_access() {
             .final_start(peer, CallSurfaceKind::Tool, "remote", name, &after)
             .is_none());
     }
+    p.close().await;
+}
+
+#[tokio::test]
+async fn unrelated_catalog_change_does_not_fence_an_admitted_call_or_watch() {
+    let p = SwitchPeer::new(DeviceClass::Phone, true).await;
+    let shared = &p.runtime.shared;
+    let peer = shared.profile.peer_by_key(&p.harness.peer_public).unwrap();
+    let admission = &p.harness.admission;
+    let captured = admission.authority_snapshot();
+    let local = Arc::clone(
+        shared
+            .catalog_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap(),
+    );
+    let mut facts = (*shared.sharing.access_catalog().facts).clone();
+    facts.insert(
+        "unrelated".into(),
+        crate::device_access::ModuleFacts {
+            display_name: "Unrelated module".into(),
+            operations: BTreeMap::from([(
+                (crate::device_access::Surface::Tool, "new_tool".into()),
+                crate::device_access::Facts::default(),
+            )]),
+            ..Default::default()
+        },
+    );
+    shared
+        .sharing
+        .install_access_catalog_with_facts(&local, facts.clone());
+    assert_eq!(
+        admission.authority_snapshot().capability_generation,
+        captured.capability_generation,
+        "an unrelated catalog change cannot change this device's capabilities"
+    );
+    assert!(admission
+        .final_start_checked(peer, CallSurfaceKind::Tool, "remote", "search", &captured)
+        .is_ok());
+    assert!(admission
+        .subscription_recheck(peer, "callosum", WATCH, &captured)
+        .is_ok());
+
+    facts
+        .get_mut("remote")
+        .unwrap()
+        .operations
+        .remove(&(crate::device_access::Surface::Tool, "search".into()));
+    shared
+        .sharing
+        .install_access_catalog_with_facts(&local, facts);
+    assert!(admission
+        .final_start_checked(peer, CallSurfaceKind::Tool, "remote", "search", &captured)
+        .is_err());
     p.close().await;
 }
 

@@ -95,6 +95,22 @@ pub(crate) struct Universe {
     pub catalog: Arc<Catalog>,
 }
 
+impl Universe {
+    pub(crate) fn same_facts(&self, other: &Self) -> bool {
+        self.members == other.members
+            && self.members.iter().all(|(operation, member)| {
+                let left = self.catalog.get(&operation.module);
+                let right = other.catalog.get(&operation.module);
+                left.map_or(&operation.module, |module| &module.display_name)
+                    == right.map_or(&operation.module, |module| &module.display_name)
+                    && member.facts.group.as_ref().is_none_or(|id| {
+                        left.and_then(|module| module.groups.get(id))
+                            == right.and_then(|module| module.groups.get(id))
+                    })
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Change {

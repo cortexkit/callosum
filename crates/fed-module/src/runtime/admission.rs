@@ -614,6 +614,56 @@ impl PeerAdmission {
         ))
     }
 
+    pub(super) fn access_catalog_changed_locked(
+        state: &PeerAdmissionState,
+        old: &device_access::AccessInput,
+        next: &device_access::AccessInput,
+    ) -> bool {
+        let Some(class) = state
+            .roster_entry
+            .as_ref()
+            .and_then(|entry| entry.device_class)
+            .filter(|class| device_access::layered(Some(*class)))
+        else {
+            return false;
+        };
+        let release_phone = Self::release_phone_locked(state);
+        let profile = fed_core::profile::effective_expose(
+            state.org_grant_exposure.as_deref(),
+            &state.static_expose,
+        );
+        let universe = old.catalog.universe(class, release_phone, profile);
+        if !universe.same_facts(&next.catalog.universe(class, release_phone, profile)) {
+            return true;
+        }
+        if state.exposure_indeterminate
+            || declared_operations::eligible_audience(Some(class), release_phone).is_none()
+        {
+            return false;
+        }
+
+        // Equal device facts and choices produce the same enabled operations.
+        // Check the route targets only if a declaration in that universe changed.
+        let target_changed = |operation: &crate::device_access::Operation| {
+            universe.members[operation].source != crate::device_access::Source::Profile
+                && old
+                    .catalog
+                    .declarations
+                    .get(&operation.module)
+                    .and_then(declared_operations::fence)
+                    != next
+                        .catalog
+                        .declarations
+                        .get(&operation.module)
+                        .and_then(declared_operations::fence)
+        };
+        universe.members.keys().any(target_changed)
+            && crate::device_access::evaluate(&universe, &next.choices)
+                .enabled
+                .iter()
+                .any(target_changed)
+    }
+
     fn release_phone_locked(state: &PeerAdmissionState) -> bool {
         state
             .roster_entry
