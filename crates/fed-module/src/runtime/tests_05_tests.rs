@@ -1473,7 +1473,7 @@
                 peer_key,
                 "noise-fallback-peer".to_string(),
                 &candidates,
-                None,
+                (None, CancellationToken::new()),
                 PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
                     peer_key,
                     Arc::new(HealthState::default()),

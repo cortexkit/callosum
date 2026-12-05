@@ -20,6 +20,7 @@ struct DialLegs {
     peer_key: PublicKey,
     peer_name: String,
     admission: Arc<PeerAdmission>,
+    shutdown: CancellationToken,
 }
 
 impl DialLegs {
@@ -87,6 +88,11 @@ impl DialLegs {
             }
         };
         let pipe_id = ticket.grant().pipe_id.clone();
+        let mut diagnostics = crate::rdv_relay::RelayDiagnostics::new(
+            Some(&self.store),
+            &ticket,
+            self.shutdown.clone(),
+        );
         let raw = ConnectionManager::relay_ticket_to_raw_checked(
             &self.keypair,
             &self.store,
@@ -95,6 +101,7 @@ impl DialLegs {
             (Some(attempt_id), source),
             None,
             &self.admission,
+            &mut diagnostics,
         )
         .await;
         if raw.is_some() {
@@ -586,12 +593,12 @@ impl ConnectionManager {
         // A grant describes the other side's need to connect, not proof that
         // our existing session is dead. Redemption must not hold up accepts,
         // controls or activation; completed transports arbitrate in the manager.
-        let dial = self.relay_grant_to_raw(ticket.clone(), None, CandidateSource::LiveOffer);
+        let (dial, diagnostics_done) =
+            self.relay_grant_to_raw(ticket, None, CandidateSource::LiveOffer);
         let shutdown = self.runtime.shared.shutdown.clone();
         let membership = self.runtime.admission.membership_token();
         let tombstone = self.runtime.admission.tombstone_token();
         let cancel = self.relay_cancel.clone();
-        let store = Arc::clone(&self.runtime.shared.store);
         let task = self.relay_dials.spawn(async move {
             tokio::select! {
                 biased;
@@ -603,9 +610,16 @@ impl ConnectionManager {
                         () = cancel.cancelled() => {},
                     }
                 } => {
-                    Self::record_relay_cancelled(&store, &ticket, "cancelled").await;
+                    // Dropping the dial queued cancellation. Bound the join
+                    // here, never on a successful connection's handoff.
+                    if let Some(done) = diagnostics_done {
+                        let _ = tokio::time::timeout(
+                            crate::rdv_relay::RELAY_DIAGNOSTIC_SHUTDOWN_GRACE,
+                            done.cancelled(),
+                        ).await;
+                    }
                     None
-                }
+                },
                 raw = dial => raw,
             }
         });
@@ -1250,7 +1264,10 @@ impl ConnectionManager {
         let peer_name = peer.name.clone();
         let peer_key = peer.public_key;
         let keypair = Arc::clone(&self.runtime.shared.keypair);
-        let relay_control = self.runtime.shared.relay_control.clone();
+        let relay = (
+            self.runtime.shared.relay_control.clone(),
+            self.runtime.shared.shutdown.clone(),
+        );
         let store = Arc::clone(&self.runtime.shared.store);
         let admission = Arc::clone(&self.runtime.admission);
         let dialable = &dialable;
@@ -1269,13 +1286,7 @@ impl ConnectionManager {
                 };
             }
             Self::dial_sweep(
-                keypair,
-                store,
-                peer_key,
-                peer_name,
-                dialable,
-                relay_control,
-                admission,
+                keypair, store, peer_key, peer_name, dialable, relay, admission,
             )
             .await
         };
@@ -1793,14 +1804,17 @@ impl ConnectionManager {
             .health
             .set_for_peer(self.peer().public_key, &peer_name, "dialing");
         let keypair = Arc::clone(&self.runtime.shared.keypair);
-        let relay_control = self.runtime.shared.relay_control.clone();
+        let relay = (
+            self.runtime.shared.relay_control.clone(),
+            self.runtime.shared.shutdown.clone(),
+        );
         let dial = Self::dial_sweep(
             keypair,
             Arc::clone(&self.runtime.shared.store),
             peer_key,
             peer_name.clone(),
             &candidates,
-            relay_control,
+            relay,
             Arc::clone(&self.runtime.admission),
         );
         // The dial is created once and polled across loop iterations, as in
@@ -1876,17 +1890,11 @@ impl ConnectionManager {
         peer_key: PublicKey,
         peer_name: String,
         candidates: &[DirectCandidate],
-        relay_control: Option<RelayControlHandle>,
+        relay: (Option<RelayControlHandle>, CancellationToken),
         admission: Arc<PeerAdmission>,
     ) -> Option<RawConnection> {
         Self::dial_sweep(
-            keypair,
-            store,
-            peer_key,
-            peer_name,
-            candidates,
-            relay_control,
-            admission,
+            keypair, store, peer_key, peer_name, candidates, relay, admission,
         )
         .await
         .winner
@@ -1911,7 +1919,7 @@ impl ConnectionManager {
         peer_key: PublicKey,
         peer_name: String,
         candidates: &[DirectCandidate],
-        relay_control: Option<RelayControlHandle>,
+        (relay_control, shutdown): (Option<RelayControlHandle>, CancellationToken),
         admission: Arc<PeerAdmission>,
     ) -> DialSweep {
         let legs = DialLegs {
@@ -1920,6 +1928,7 @@ impl ConnectionManager {
             peer_key,
             peer_name,
             admission,
+            shutdown,
         };
         let mut next_direct = std::collections::VecDeque::new();
         let mut relay_candidate = None;
@@ -1991,7 +2000,10 @@ impl ConnectionManager {
         ticket: RelayGrantTicket,
         local_attempt_id: Option<String>,
         source: CandidateSource,
-    ) -> impl std::future::Future<Output = Option<RawConnection>> + Send + 'static {
+    ) -> (
+        impl std::future::Future<Output = Option<RawConnection>> + Send + 'static,
+        Option<CancellationToken>,
+    ) {
         // Owning the future owns its half-open transport. Cancelling its task
         // closes the socket before it can become a candidate session.
         let keypair = Arc::clone(&self.runtime.shared.keypair);
@@ -1999,9 +2011,17 @@ impl ConnectionManager {
         let store = Arc::clone(&self.runtime.shared.store);
         let remote_pairing = self.runtime.shared.remote_pairing.get().cloned();
         let admission = Arc::clone(&self.runtime.admission);
+        // The writer is owned by the redemption future even before its first
+        // poll; dropping that future queues a terminal cancellation in order.
+        let mut diagnostics = crate::rdv_relay::RelayDiagnostics::new(
+            Some(&store),
+            &ticket,
+            self.runtime.shared.shutdown.clone(),
+        );
+        let diagnostics_done = diagnostics.completion();
         #[cfg(test)]
         let test_attempt = self.take_test_relay_grant_attempt();
-        async move {
+        let dial = async move {
             #[cfg(test)]
             if let Some(attempt) = test_attempt {
                 let _ = attempt.entered.send(());
@@ -2015,9 +2035,11 @@ impl ConnectionManager {
                 (local_attempt_id, source),
                 remote_pairing.as_ref(),
                 &admission,
+                &mut diagnostics,
             )
             .await
-        }
+        };
+        (dial, diagnostics_done)
     }
 
     #[cfg(test)]
@@ -2030,7 +2052,9 @@ impl ConnectionManager {
         source: CandidateSource,
         remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
     ) -> Option<RawConnection> {
-        Self::relay_ticket_to_raw_inner(
+        let mut diagnostics =
+            crate::rdv_relay::RelayDiagnostics::new(Some(store), &ticket, CancellationToken::new());
+        let result = Self::relay_ticket_to_raw_inner(
             keypair,
             store,
             peer_key,
@@ -2038,10 +2062,14 @@ impl ConnectionManager {
             (local_attempt_id, source),
             remote_pairing,
             None,
+            &mut diagnostics,
         )
-        .await
+        .await;
+        diagnostics.join().await;
+        result
     }
 
+    #[allow(clippy::too_many_arguments)] // The attempt writer is separate from network admission.
     async fn relay_ticket_to_raw_checked(
         keypair: &Arc<DeviceKeypair>,
         store: &Arc<FedStore>,
@@ -2050,6 +2078,7 @@ impl ConnectionManager {
         metadata: (Option<String>, CandidateSource),
         remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
         admission: &Arc<PeerAdmission>,
+        diagnostics: &mut crate::rdv_relay::RelayDiagnostics,
     ) -> Option<RawConnection> {
         Self::relay_ticket_to_raw_inner(
             keypair,
@@ -2059,10 +2088,12 @@ impl ConnectionManager {
             metadata,
             remote_pairing,
             Some(admission),
+            diagnostics,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)] // Tests also dial without an admission fixture.
     async fn relay_ticket_to_raw_inner(
         keypair: &Arc<DeviceKeypair>,
         store: &Arc<FedStore>,
@@ -2071,32 +2102,17 @@ impl ConnectionManager {
         (local_attempt_id, source): (Option<String>, CandidateSource),
         remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
         admission: Option<&Arc<PeerAdmission>>,
+        diagnostics: &mut crate::rdv_relay::RelayDiagnostics,
     ) -> Option<RawConnection> {
-        let dial_started_monotonic = Instant::now();
-        if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
-            let durable_store = Arc::clone(store);
-            let receipt_ms = ticket
-                .receipt()
-                .receipt_to_dial_monotonic_ms(dial_started_monotonic.into());
-            // A panicked stamp task was already logged by `run_blocking`; either
-            // way the stamp is dropped and the dial goes on.
-            if let Ok(Err(error)) = run_blocking("relay dial stamp", move || {
-                durable_store.rdv_mark_relay_attempt_dial_started(row_id, unix_now_ms(), receipt_ms)
-            })
-            .await
-            {
-                // The dial remains authoritative; this row is diagnostic only.
-                tracing::warn!(target: "runtime",
-                    "dropping relay-attempt dial-start stamp for pipe {}: {error}",
-                    ticket.grant().pipe_id
-                );
-            }
-        }
-
-        // The diagnostic stamp can wait on the store; do not redeem on a check made before it.
+        diagnostics.started(&ticket, tokio::time::Instant::now());
         if let Some(admission) = admission {
             if !Self::dial_admitted_async(store, peer_key, admission).await {
-                Self::record_relay_cancelled(store, &ticket, "not_admitted").await;
+                diagnostics.finish(Some(RelayAttemptOutcome::Failure {
+                    class: "not_admitted".into(),
+                    relay_close_code: None,
+                    relay_refusal_site: None,
+                    relay_close_stage: None,
+                }));
                 return None;
             }
         }
@@ -2106,25 +2122,13 @@ impl ConnectionManager {
             peer_key,
             &ticket,
             role,
-            Some(store),
+            diagnostics,
             remote_pairing,
         )
         .await
         {
             Ok(Some((stream, noise))) => {
-                if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
-                    let durable_store = Arc::clone(store);
-                    if let Ok(Err(error)) = run_blocking("relay success stamp", move || {
-                        durable_store.rdv_finish_relay_attempt(row_id, RelayAttemptOutcome::Success)
-                    })
-                    .await
-                    {
-                        tracing::warn!(target: "runtime",
-                            "dropping relay-attempt success stamp for pipe {}: {error}",
-                            ticket.grant().pipe_id
-                        );
-                    }
-                }
+                diagnostics.finish(Some(RelayAttemptOutcome::Success));
                 Some(RawConnection {
                     stream: Box::new(stream),
                     noise,
@@ -2134,22 +2138,12 @@ impl ConnectionManager {
                     remote_endpoint: RemoteEndpoint::Relay,
                 })
             }
-            Ok(None) => None,
+            Ok(None) => {
+                diagnostics.finish(None);
+                None
+            }
             Err(error) => {
-                if let Some(row_id) = ticket.receipt().relay_attempt_row_id() {
-                    let durable_store = Arc::clone(store);
-                    let outcome = relay_attempt_failure(&error);
-                    if let Ok(Err(record_error)) = run_blocking("relay failure stamp", move || {
-                        durable_store.rdv_finish_relay_attempt(row_id, outcome)
-                    })
-                    .await
-                    {
-                        tracing::warn!(target: "runtime",
-                            "dropping relay-attempt failure stamp for pipe {}: {record_error}",
-                            ticket.grant().pipe_id
-                        );
-                    }
-                }
+                diagnostics.finish(Some(relay_attempt_failure(&error)));
                 tracing::warn!(target: "runtime",
                     "relay websocket dial to {} for pipe {} failed: {error}",
                     ticket.grant().peer,

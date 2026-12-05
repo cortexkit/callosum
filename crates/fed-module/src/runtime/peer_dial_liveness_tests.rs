@@ -33,7 +33,7 @@ async fn later_direct_candidate_starts_before_slow_noise_leg_closes() {
             peer_key,
             "staggered-direct-peer".into(),
             &candidates,
-            None,
+            (None, CancellationToken::new()),
             admission,
         )
         .await
