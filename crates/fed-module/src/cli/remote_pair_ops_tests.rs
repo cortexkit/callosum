@@ -753,6 +753,187 @@ async fn interrupt_reports_the_daemons_unknown_result_with_how_to_check() {
     assert!(!output.contains(CANCEL_UNKNOWN), "{output}");
 }
 
+const BATCH: &str = "42424242424242424242424242424242";
+const BATCH_TARGET_KEY: &str = "1010101010101010101010101010101010101010101010101010101010101010";
+
+fn batch_opened() -> Value {
+    json!({
+        "batch_id": BATCH,
+        "device": {"class": "phone", "fingerprint": PHONE, "name": "Pocket"},
+        "targets": [{"name": "Build box", "short_fp": "11111111", "target_key": BATCH_TARGET_KEY}],
+    })
+}
+
+fn batch_state(state: &str, outcome: Option<&str>, target: Value) -> Value {
+    let mut target_row =
+        json!({"fingerprint": TARGET, "name": "Build box", "target_key": BATCH_TARGET_KEY});
+    target_row
+        .as_object_mut()
+        .unwrap()
+        .extend(target.as_object().unwrap().clone());
+    let mut value = json!({
+        "batch_id": BATCH,
+        "device": {"class": "phone", "fingerprint": PHONE, "name": "Pocket"},
+        "state": state,
+        "targets": [target_row],
+    });
+    if let Some(outcome) = outcome {
+        value["outcome"] = json!(outcome);
+    }
+    value
+}
+
+/// Ctrl-C after the batch started cancels that exact batch and reports how
+/// it ended. A grant a computer already reported is reported as such, and
+/// cancelling never claims to undo it.
+#[tokio::test]
+async fn add_all_interrupt_cancels_its_batch_and_keeps_reported_grants() {
+    for granted_first in [false, true] {
+        let (ops, mut daemon) = daemon("remote-cli-add-all-interrupt").await;
+        let (mut input, _typed, signal) = channels(CANCEL_WAIT);
+        let script = async {
+            respond(
+                &mut daemon,
+                "callosum.devices_read",
+                json!({}),
+                paired_inventory(),
+            )
+            .await;
+            respond(
+                &mut daemon,
+                "callosum.remote_pairing_batch_open",
+                json!({"device": PHONE}),
+                batch_opened(),
+            )
+            .await;
+            let watch = request(
+                &mut daemon,
+                "callosum.remote_pairing_batch_watch",
+                json!({"batch_id": BATCH}),
+            )
+            .await;
+            let progress = if granted_first {
+                json!({"state": "granted"})
+            } else {
+                json!({"state": "waiting"})
+            };
+            send(
+                &daemon,
+                &watch,
+                FrameType::StreamData,
+                batch_state("pairing", None, progress.clone()),
+            );
+            signal.send(Ok(())).await.unwrap();
+            respond(
+                &mut daemon,
+                "callosum.remote_pairing_batch_cancel",
+                json!({"batch_id": BATCH}),
+                json!({}),
+            )
+            .await;
+            let ended = if granted_first {
+                progress
+            } else {
+                json!({"state": "skipped", "code": "fed_pairing_expired"})
+            };
+            send(
+                &daemon,
+                &watch,
+                FrameType::StreamData,
+                batch_state("ended", Some("cancelled"), ended),
+            );
+        };
+        let mut output = Vec::new();
+        let (result, ()) = time::timeout(Duration::from_secs(30), async {
+            tokio::join!(add_all(&ops, PHONE, &mut input, &mut output), script)
+        })
+        .await
+        .expect("Ctrl-C must cancel the batch and report its end");
+        result.unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains(&format!("Cancelling batch {BATCH}")),
+            "{output}"
+        );
+        assert!(output.contains("Batch cancelled."), "{output}");
+        assert!(output.contains(BATCH_CANCEL_KEEPS_GRANTS), "{output}");
+        if granted_first {
+            assert!(
+                output.contains("Build box (11111111): grant reported by computer"),
+                "{output}"
+            );
+        } else {
+            assert!(
+                output.contains("Build box (11111111): skipped (fed_pairing_expired)"),
+                "{output}"
+            );
+        }
+    }
+}
+
+/// Ctrl-C while the batch is still being opened waits for the daemon's reply,
+/// then cancels the batch it names.
+#[tokio::test]
+async fn add_all_interrupt_during_open_cancels_the_opened_batch() {
+    let (ops, mut daemon) = daemon("remote-cli-add-all-open-interrupt").await;
+    let (mut input, _typed, signal) = channels(Duration::from_millis(500));
+    let script = async {
+        respond(
+            &mut daemon,
+            "callosum.devices_read",
+            json!({}),
+            paired_inventory(),
+        )
+        .await;
+        let open = request(
+            &mut daemon,
+            "callosum.remote_pairing_batch_open",
+            json!({"device": PHONE}),
+        )
+        .await;
+        signal.send(Ok(())).await.unwrap();
+        send(&daemon, &open, FrameType::Response, batch_opened());
+        respond(
+            &mut daemon,
+            "callosum.remote_pairing_batch_cancel",
+            json!({"batch_id": BATCH}),
+            json!({}),
+        )
+        .await;
+        let watch = request(
+            &mut daemon,
+            "callosum.remote_pairing_batch_watch",
+            json!({"batch_id": BATCH}),
+        )
+        .await;
+        send(
+            &daemon,
+            &watch,
+            FrameType::StreamData,
+            batch_state("offered", None, json!({"state": "waiting"})),
+        );
+    };
+    let mut output = Vec::new();
+    let (result, ()) = time::timeout(Duration::from_secs(30), async {
+        tokio::join!(add_all(&ops, PHONE, &mut input, &mut output), script)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.contains(&format!("Cancelling batch {BATCH}")),
+        "{output}"
+    );
+    assert!(
+        output.contains(&format!(
+            "Batch {BATCH}: cancellation requested; the final result isn't known yet."
+        )),
+        "{output}"
+    );
+    assert!(output.contains("Build box (11111111): waiting"), "{output}");
+}
+
 #[test]
 fn set_profile_reports_changed_and_nothing_changed_lines() {
     let root = std::env::temp_dir().join(format!("remote-set-profile-{}", uuid::Uuid::new_v4()));
