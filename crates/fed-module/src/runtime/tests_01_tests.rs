@@ -842,6 +842,7 @@
                     authority: Arc::clone(&authority),
                     provider_generation: 0,
                     force_cancel: CancellationToken::new(),
+                    drain_started: CancellationToken::new(),
                     facts: SessionFacts {
                         peer_incarnation: "probe".into(),
                         peer_ledger_epoch: "probe".into(),
@@ -1662,6 +1663,7 @@
             authority: Arc::clone(&authority),
             provider_generation: 0,
             force_cancel: CancellationToken::new(),
+            drain_started: CancellationToken::new(),
             facts: SessionFacts {
                 peer_incarnation: "probe".into(),
                 peer_ledger_epoch: "probe".into(),

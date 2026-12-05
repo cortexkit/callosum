@@ -1661,7 +1661,8 @@ impl PeerAdmission {
             // DRAIN retires admission but deliberately does not cancel a
             // provider future: serving-side ledgered work owns its own terminal
             // deadline and must not be turned into a manufactured ambiguity.
-            provider.lifecycle = ProviderLifecycle::Draining;
+            // Only re-exported watches stop at the drain's start.
+            provider.begin_draining();
         }
         if hard_fence {
             state.membership_token.cancel();
@@ -1683,7 +1684,7 @@ impl PeerAdmission {
         let _local_barrier = self.local_membership.admission_barrier();
         let mut state = self.lock_state();
         for provider in state.providers.values_mut() {
-            provider.lifecycle = ProviderLifecycle::Draining;
+            provider.begin_draining();
         }
         if hard_fence {
             Self::close_session_admission_locked(&mut state, SENDER_MEMBERSHIP_FENCED_BYE);
@@ -2092,6 +2093,7 @@ impl PeerAdmission {
                 accepted_futures: 0,
                 serve_terminated: false,
                 force_cancel: CancellationToken::new(),
+                drain_started: CancellationToken::new(),
             },
         );
         Some(generation)
@@ -2179,7 +2181,7 @@ impl PeerAdmission {
     pub(super) fn freeze_provider(&self, generation: u64) {
         let mut state = self.lock_state();
         if let Some(provider) = state.providers.get_mut(&generation) {
-            provider.lifecycle = ProviderLifecycle::Draining;
+            provider.begin_draining();
         }
         drop(state);
         self.forget_machine_provider(generation);
@@ -2305,6 +2307,7 @@ impl PeerAdmission {
             authority: Arc::clone(self),
             provider_generation: generation,
             force_cancel: provider.force_cancel.clone(),
+            drain_started: provider.drain_started.clone(),
             facts,
         })
     }
@@ -2852,7 +2855,7 @@ impl PeerAdmission {
             .catalog_rejected = true;
         state.away_since_ms = None;
         for provider in state.providers.values_mut() {
-            provider.lifecycle = ProviderLifecycle::Draining;
+            provider.begin_draining();
         }
         drop(state);
         self.changed.notify_waiters();

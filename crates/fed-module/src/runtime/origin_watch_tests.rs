@@ -950,3 +950,97 @@ async fn origin_watch_local_vectors_match_production_relay_and_sdk() {
         );
     }
 }
+
+/// Open one origin watch on `harness`'s provider generation and return the
+/// handler's task, the generation and the peer-side subscription id.
+async fn origin_watch_start_on_provider(
+    harness: &mut Harness,
+) -> (
+    tokio::task::JoinHandle<subc_client_rs::HandlerOutcome>,
+    u64,
+    u64,
+) {
+    let handler = origin_watch_handler(harness);
+    let generation = handler.provider_generation;
+    let route = subc_client_rs::RouteHandle::detached(12, 1);
+    subc_client_rs::ModuleHandler::on_bind(handler.as_ref(), &origin_watch_bind(route)).await;
+    let task = tokio::spawn(async move {
+        handler
+            .handle_attested_request(route, CancellationToken::new(), origin_watch_body())
+            .await
+    });
+    let id = origin_watch_open(harness).await;
+    (task, generation, id)
+}
+
+/// A drain of the remote module's provider generation (a remote upgrade,
+/// re-registration or removal) stops its open watches as soon as it begins,
+/// so the drain never waits out its deadline for a watch that cannot finish
+/// on its own. The local viewer is told to reopen (`module_restarted`), not
+/// that the stream completed.
+#[tokio::test]
+async fn origin_watch_provider_drain_stops_the_watch_at_once_with_module_restarted() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let _pump = harness.spawn_origin_pump();
+    let (task, generation, id) = origin_watch_start_on_provider(&mut harness).await;
+    harness.admission.freeze_provider(generation);
+    harness.admission.provider_task_terminated(generation);
+    assert_eq!(
+        harness.next_peer_non_keepalive().await.header,
+        FedHeader::Unsubscribe { id },
+        "the drain must ask the peer to stop the watch at once"
+    );
+    // No `end` from the peer yet: the drain must not wait on a round trip.
+    timeout(
+        Duration::from_secs(30),
+        harness.admission.wait_provider_fully_quiescent(generation),
+    )
+    .await
+    .expect("the drained generation quiesces without waiting for the peer's end");
+    assert_eq!(
+        timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        peer_session::end_outcome(crate::subscription::END_MODULE_RESTARTED, &[])
+    );
+    // The peer's late `end` for the stopped watch is still a valid frame.
+    origin_watch_send(
+        &mut harness,
+        serde_json::json!({"type":"end","id":id,"reason":"unsubscribed"}),
+        &[],
+    )
+    .await;
+    assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
+    harness.cleanup();
+}
+
+/// A force-cancel of the provider generation (a drain's deadline, or a
+/// registration abandoned mid-replacement) ends the watch with the same
+/// reopen terminal, never a clean `StreamEnd`, even when the peer answers the
+/// unsubscribe with `end {unsubscribed}`.
+#[tokio::test]
+async fn origin_watch_provider_force_cancel_ends_module_restarted_not_streamed() {
+    let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
+    let _pump = harness.spawn_origin_pump();
+    let (task, generation, id) = origin_watch_start_on_provider(&mut harness).await;
+    harness.admission.force_cancel_provider(generation);
+    assert_eq!(
+        harness.next_peer_non_keepalive().await.header,
+        FedHeader::Unsubscribe { id }
+    );
+    origin_watch_send(
+        &mut harness,
+        serde_json::json!({"type":"end","id":id,"reason":"unsubscribed"}),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap(),
+        peer_session::end_outcome(crate::subscription::END_MODULE_RESTARTED, &[])
+    );
+    harness.cleanup();
+}

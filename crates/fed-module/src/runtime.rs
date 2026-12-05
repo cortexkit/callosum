@@ -1299,6 +1299,19 @@ struct ProviderGeneration {
     accepted_futures: usize,
     serve_terminated: bool,
     force_cancel: CancellationToken,
+    /// Cancelled when this generation starts draining, so handlers that never
+    /// finish on their own (re-exported watches) stop at once rather than
+    /// holding the drain until its deadline.
+    drain_started: CancellationToken,
+}
+
+impl ProviderGeneration {
+    /// Stop admitting new calls through this generation and tell its open
+    /// re-exported watches to stop now.
+    fn begin_draining(&mut self) {
+        self.lifecycle = ProviderLifecycle::Draining;
+        self.drain_started.cancel();
+    }
 }
 
 /// The session generation and the authority generations captured for each org.
@@ -1569,6 +1582,7 @@ struct HandlerPermit {
     authority: Arc<PeerAdmission>,
     provider_generation: u64,
     force_cancel: CancellationToken,
+    drain_started: CancellationToken,
     facts: SessionFacts,
 }
 

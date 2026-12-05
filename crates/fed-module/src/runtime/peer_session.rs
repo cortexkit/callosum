@@ -1,5 +1,5 @@
 use super::*;
-use cortexkit_fed_client::{route_status_reply, WatchError, WatchSession};
+use cortexkit_fed_client::{route_status_reply, Watch, WatchError, WatchSession};
 use std::future::Future;
 use subc_client_rs::HandlerOutcome;
 
@@ -157,6 +157,10 @@ impl ReexportHandler {
         loop {
             tokio::select! {
                 biased;
+                // Checked first so a watch that keeps receiving notices still
+                // stops at once when its provider generation starts draining.
+                () = permit.drain_started.cancelled() => return drained_watch_outcome(watch),
+                () = permit.force_cancel.cancelled() => return drained_watch_outcome(watch),
                 notice = watch.next() => match notice {
                     Some(Ok(body)) if !cancelled => {
                         if !emit(body).await {
@@ -172,11 +176,26 @@ impl ReexportHandler {
                     cancelled = true;
                     watch.unsubscribe().await;
                 }
-                () = permit.force_cancel.cancelled(), if !cancelled => {
-                    cancelled = true;
-                    watch.unsubscribe().await;
-                }
             }
+        }
+    }
+}
+
+/// The outcome of an origin watch whose provider generation started draining
+/// (the remote module was replaced, removed or withdrawn) or was
+/// force-cancelled. The watch stops now instead of holding the drain open,
+/// and dropping it sends the peer its `unsubscribe`. A terminal the peer has
+/// already sent still decides the outcome, so a watch the remote module
+/// completed ends cleanly. Otherwise the local viewer is told the module
+/// restarted, the terminal it treats as "reopen", never a clean end.
+fn drained_watch_outcome(mut watch: Watch) -> HandlerOutcome {
+    use futures_util::FutureExt;
+    loop {
+        match watch.next().now_or_never() {
+            Some(Some(Ok(_))) => {}
+            Some(Some(Err(error))) => return watch_error_outcome(error),
+            Some(None) => return HandlerOutcome::Streamed,
+            None => return end_outcome(crate::subscription::END_MODULE_RESTARTED, &[]),
         }
     }
 }
