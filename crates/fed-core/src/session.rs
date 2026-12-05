@@ -2794,7 +2794,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Linger<S> {
     /// peer closes its side or [`CLOSE_LINGER_BYTES`] have been discarded,
     /// and release the stream. The whole linger, the half-close included,
     /// ends within [`CLOSE_LINGER`]; on a WebSocket carrier the half-close
-    /// sends the WebSocket close. A fence ends it at once.
+    /// sends the WebSocket close. The session's fence (raised through
+    /// [`SessionHandle::fence`] when this side must stop writing at once, such
+    /// as for a revoked peer or an owner that closes the session without a
+    /// goodbye) ends the linger immediately.
     async fn run(self) {
         let Self {
             mut reader,

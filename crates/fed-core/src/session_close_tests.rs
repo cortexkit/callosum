@@ -1006,7 +1006,9 @@ async fn rotation_staged_before_a_close_is_not_delivered() {
     );
 }
 
-/// A fence still ends a close at once, even while it lingers.
+/// The session's fence, raised when this side must stop writing at once (a
+/// revoked peer, or an owner closing the session without a goodbye), still
+/// ends a close immediately, even while it lingers.
 #[tokio::test(start_paused = true)]
 async fn fence_ends_a_lingering_close() {
     let (driver, handle, _events, _peer, _noise, script) = scripted_driver().await;
