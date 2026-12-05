@@ -1075,3 +1075,59 @@ async fn remote_pair_single_prompt_fits_the_daemon_limit() {
         assert!(summary.contains(&target_name[..8]), "{summary}");
     }
 }
+
+/// One target whose control queue stays full must not hold up the batch:
+/// another accepted target's open goes out without waiting for the first
+/// target's three-second enqueue deadline.
+#[tokio::test]
+async fn remote_pair_batch_parked_target_queue_does_not_hold_the_other_target() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let parked = t_peer(&rig, &rig.confirmer, "Parked computer").await;
+    let mut healthy = t_peer(
+        &rig,
+        &DeviceKeypair::generate().unwrap(),
+        "Healthy computer",
+    )
+    .await;
+    let _batch = start(&rig, &d, true).await;
+    let requester = peer(&rig, &d);
+    let mut watch = requester
+        .watch(&request(OFFER_WATCH, json!({})))
+        .await
+        .unwrap();
+    let offered = offer_watch(&mut *watch).await;
+    let handle = parked.control.handle.clone();
+    let held = hold_queue(&handle);
+    assert!(!held.is_empty());
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    // The parked target is opened first.
+    ok(requester
+        .serve(
+            OFFER_ACCEPT,
+            &request(
+                OFFER_ACCEPT,
+                b::OfferAcceptParams {
+                    batch_id: offered.batch_id,
+                    targets: vec![key(&parked), key(&healthy)],
+                    excluded: vec![],
+                    capability: None,
+                },
+            ),
+        )
+        .await);
+    assert!(matches!(
+        healthy.next().await,
+        FedHeader::RemotePairOpen { .. }
+    ));
+    let waited = started.elapsed();
+    tokio::time::resume();
+    assert!(
+        waited < Duration::from_secs(3),
+        "the healthy target waited {waited:?} behind the parked queue"
+    );
+    drop(held);
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
