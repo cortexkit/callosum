@@ -6,6 +6,46 @@
 use super::*;
 use tracing::instrument::WithSubscriber;
 
+#[tokio::test]
+async fn local_subnet_change_wakes_parked_dial_without_peer_control() {
+    use futures_util::FutureExt;
+
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+        ..
+    } = dormant_relay_test_manager("local-subnet-wakes-dial");
+    let (observed, updates) = watch::channel(Vec::new());
+    manager.local_subnets = updates;
+    let candidates = CandidateSet::default();
+    let mut parked = Box::pin(manager.next_connection(&candidates));
+    assert!(parked.as_mut().now_or_never().is_none());
+
+    let subnet = fed_core::rdv::PrivateSubnet::new("172.29.252.0".parse().unwrap(), 24).unwrap();
+    observed.send_replace(vec![subnet]);
+    let wake = parked.as_mut().now_or_never();
+    drop(parked);
+    assert!(
+        matches!(wake, Some(DialAttempt::Retry)),
+        "joining a subnet must replan with no inbound connection or peer control"
+    );
+
+    manager.backoff = Duration::from_secs(30);
+    let dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(90));
+    let mut parked = Box::pin(manager.wait_dormant_without_candidates(dormant));
+    assert!(parked.as_mut().now_or_never().is_none());
+    observed.send_replace(Vec::new());
+    let wake = parked.as_mut().now_or_never();
+    drop(parked);
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+    assert!(matches!(wake, Some(DormantTransition::Remain(_))));
+    assert_eq!(manager.backoff, DIAL_BACKOFF_INITIAL);
+}
+
 /// The events that reach `next_connection` while a dial is in flight and
 /// carry nothing for the manager to act on.
 #[derive(Clone, Copy, Debug)]

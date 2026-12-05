@@ -1740,6 +1740,7 @@ struct ConnectionManager {
     /// Keep them excluded until the dial sweep ends so a failed hello cannot
     /// repeatedly send the manager back to the same endpoint.
     attempted_dial_endpoints: Vec<(DirectCandidateKind, Option<String>)>,
+    local_subnets: watch::Receiver<Vec<fed_core::rdv::PrivateSubnet>>,
     #[cfg(test)]
     test_preparation_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]

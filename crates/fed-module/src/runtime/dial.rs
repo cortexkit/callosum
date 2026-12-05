@@ -690,6 +690,7 @@ impl ConnectionManager {
             preparations: tokio::task::JoinSet::new(),
             outbound_preparations: HashSet::new(),
             attempted_dial_endpoints: Vec::new(),
+            local_subnets: crate::rdv_control::own_private_subnets().subscribe(),
             #[cfg(test)]
             test_preparation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
@@ -928,9 +929,15 @@ impl ConnectionManager {
                         peer_name
                     );
                 }
-                let candidates =
-                    CandidateSet::refresh_async(&self.runtime.shared, peer, &self.live_offers)
-                        .await;
+                // Observe the watch before reading the plan. A move during the
+                // off-thread refresh must still wake the wait that follows it.
+                drop(self.local_subnets.borrow_and_update());
+                let candidates = CandidateSet::refresh_async(
+                    &self.runtime.shared,
+                    &self.runtime.peer,
+                    &self.live_offers,
+                )
+                .await;
                 let raw = match self.next_connection(&candidates).await {
                     DialAttempt::Prepared(prepared) => {
                         self.admit_prepared(&mut active, &mut dormant, *prepared)
@@ -1228,6 +1235,7 @@ impl ConnectionManager {
             return DormantTransition::Cleared;
         }
 
+        drop(self.local_subnets.borrow_and_update());
         let candidates =
             CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
         let dialable = self.dialable_candidates(&candidates);
@@ -1277,6 +1285,7 @@ impl ConnectionManager {
             Dialed(DialSweep),
             Accepted(Option<AcceptedConnection>),
             Control(Option<PeerControl>),
+            LocalSubnetsChanged,
             GraceElapsed,
             Shutdown,
         }
@@ -1306,6 +1315,7 @@ impl ConnectionManager {
                     command = self.runtime.control_rx.recv(), if !self.runtime.control_rx.is_closed() => {
                         break DialWait::Control(command);
                     }
+                    Ok(()) = self.local_subnets.changed() => break DialWait::LocalSubnetsChanged,
                     () = dormant.demand_gate.notified() => {
                         self.backoff = DIAL_BACKOFF_INITIAL;
                     }
@@ -1336,6 +1346,10 @@ impl ConnectionManager {
             }
             DialWait::Control(Some(command)) => {
                 return self.apply_control_to_dormant(command, dormant).await
+            }
+            DialWait::LocalSubnetsChanged => {
+                self.reset_for_local_network_change();
+                return DormantTransition::Remain(dormant);
             }
             DialWait::GraceElapsed => {
                 self.partition_dormant("dormant reconnect grace elapsed")
@@ -1384,6 +1398,10 @@ impl ConnectionManager {
                 self.backoff = DIAL_BACKOFF_INITIAL;
                 DormantTransition::Remain(dormant)
             }
+            Ok(()) = self.local_subnets.changed() => {
+                self.reset_for_local_network_change();
+                DormantTransition::Remain(dormant)
+            }
             () = sleep(dormant.deadline.saturating_duration_since(Instant::now())) => {
                 self.partition_dormant("dormant reconnect grace elapsed").await;
                 DormantTransition::Cleared
@@ -1430,6 +1448,10 @@ impl ConnectionManager {
             }
             () = dormant.demand_gate.notified() => {
                 self.backoff = DIAL_BACKOFF_INITIAL;
+                DormantTransition::Remain(dormant)
+            }
+            Ok(()) = self.local_subnets.changed() => {
+                self.reset_for_local_network_change();
                 DormantTransition::Remain(dormant)
             }
             () = self.runtime.shared.shutdown.cancelled() => {
@@ -1643,6 +1665,11 @@ impl ConnectionManager {
         candidates
     }
 
+    fn reset_for_local_network_change(&mut self) {
+        self.backoff = DIAL_BACKOFF_INITIAL;
+        self.attempted_dial_endpoints.clear();
+    }
+
     pub(super) async fn next_connection(&mut self, set: &CandidateSet) -> DialAttempt {
         let candidates = self.dialable_candidates(set);
         let peer = self.peer();
@@ -1717,6 +1744,10 @@ impl ConnectionManager {
                     }
                     () = self.runtime.shared.shutdown.cancelled() => {
                         return DialAttempt::Shutdown;
+                    }
+                    Ok(()) = self.local_subnets.changed() => {
+                        self.reset_for_local_network_change();
+                        return DialAttempt::Retry;
                     }
                 }
             }
@@ -3229,6 +3260,10 @@ impl ConnectionManager {
                     }
                 }
                 () = self.runtime.shared.shutdown.cancelled() => return DialAttempt::Shutdown,
+                Ok(()) = self.local_subnets.changed() => {
+                    self.reset_for_local_network_change();
+                    return DialAttempt::Retry;
+                }
             }
         }
     }

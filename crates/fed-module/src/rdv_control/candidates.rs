@@ -829,7 +829,7 @@ fn local_candidate_advertisement(
     let table = match enumerate_interface_table() {
         Ok(table) => table,
         Err(error) => {
-            own_private_subnets().send_replace(Vec::new());
+            replace_private_subnets(own_private_subnets(), Vec::new());
             return Err(error);
         }
     };
@@ -887,7 +887,24 @@ pub(crate) fn qr_lan_hints(
 }
 
 fn publish_private_subnets(updates: &watch::Sender<Vec<PrivateSubnet>>, table: &InterfaceTable) {
-    updates.send_replace(private_subnets_from_interface_table(table));
+    replace_private_subnets(updates, private_subnets_from_interface_table(table));
+}
+
+fn replace_private_subnets(
+    updates: &watch::Sender<Vec<PrivateSubnet>>,
+    subnets: Vec<PrivateSubnet>,
+) {
+    // Interface enumeration order is not a network change. Do not disturb
+    // parked or in-flight dials every time an unchanged snapshot is polled.
+    updates.send_if_modified(|previous| {
+        if previous.len() == subnets.len() && previous.iter().all(|subnet| subnets.contains(subnet))
+        {
+            false
+        } else {
+            *previous = subnets;
+            true
+        }
+    });
 }
 
 fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSubnet> {
