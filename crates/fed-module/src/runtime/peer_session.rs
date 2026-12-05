@@ -1581,6 +1581,7 @@ impl PeerSession {
                     .await;
                 None
             }
+            Some(SessionEvent::RekeyDue { .. }) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::RekeyDue { triggered_at }) => {
                 // Subscriptions never finish on their own, so the rotation
                 // drain would wait for them forever. End them all `rotating`

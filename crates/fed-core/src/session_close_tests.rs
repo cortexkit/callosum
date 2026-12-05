@@ -880,3 +880,76 @@ async fn bytes_after_a_peer_bye_in_its_record_are_ignored() {
     );
     let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
 }
+/// The initiator's 24-hour rotation deadline that falls while the session is
+/// already closing raises no `RekeyDue`: the session is ending for another
+/// reason, and announcing a rotation would start a drain for nothing.
+#[tokio::test(start_paused = true)]
+async fn rotation_deadline_during_a_close_raises_no_rekey() {
+    let mut alice = params("alice", INC_A);
+    let mut bob = params("bob", INC_B);
+    alice.keepalive_interval_ms = 60 * 1000;
+    bob.keepalive_interval_ms = 60 * 1000;
+    let ((sa, na, ra), (mut sb, mut nb, _rb)) =
+        establish_pair_with_params(CarrierKind::Tcp, alice.clone(), bob).await;
+    let (driver, handle, mut events) = SessionDriver::new(sa, na, ra, alice);
+    let task = tokio::spawn(driver.run());
+    tokio::task::yield_now().await;
+    // Keep the session alive until two minutes before the rotation deadline.
+    for _ in 0..(24 * 60 - 2) {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        send_test_frame(&mut sb, &mut nb, br#"{"type":"keepalive"}"#, &[])
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+    }
+    // A frame larger than the pipe stalls part-way, since the peer never
+    // reads; dropping the handle then starts a close that waits behind it.
+    handle
+        .send(OutboundFrame {
+            header_json: keepalive_header(None),
+            body: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let header = call_frame_header(
+        INC_B,
+        1,
+        CallFrameKind::Response.as_str(),
+        false,
+        true,
+        false,
+    );
+    handle
+        .send(OutboundFrame {
+            header_json: header,
+            body: vec![b'x'; 2 << 20],
+        })
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    drop(handle);
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+    }
+    let mut seen = Vec::new();
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(600), events.recv()).await
+    {
+        let closed = matches!(event, SessionEvent::Closed(_));
+        seen.push(format!("{event:?}"));
+        if closed {
+            break;
+        }
+    }
+    assert!(
+        seen.last().is_some_and(|last| last.starts_with("Closed")),
+        "the session must close: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|event| event.starts_with("RekeyDue")),
+        "no rotation may be announced during a close: {seen:?}"
+    );
+    task.abort();
+}

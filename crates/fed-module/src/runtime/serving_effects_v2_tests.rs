@@ -643,5 +643,32 @@ async fn keepalive_confirmations_after_admission_closed_close_with_a_bye() {
         harness.cleanup();
     }
 }
+/// A rotation notice that reaches a session already closing is dropped like
+/// the session's other late events: no rotation is announced to the
+/// connection manager, so no drain starts for a session that is ending anyway.
+#[tokio::test]
+async fn rotation_notice_reaching_a_closing_session_is_ignored() {
+    let mut harness = Harness::new(&[fed_core::session::FEATURE_EFFECTS_V1]).await;
+    let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+    let (notice_tx, mut notices) = mpsc::channel(1);
+    let mut state = PeerSessionState::Closing;
+    let close = session
+        .handle_session_event(
+            Some(SessionEvent::RekeyDue {
+                triggered_at: tokio::time::Instant::now(),
+            }),
+            &forwarder,
+            &retention,
+            &mut incoming,
+            &mut state,
+            Some(&notice_tx),
+        )
+        .await;
+    assert!(close.is_none());
+    assert!(notices.try_recv().is_err(), "a closing session announced a rotation");
+    forwarder.shutdown();
+    drop(session);
+    harness.cleanup();
+}
     };
 }

@@ -2132,7 +2132,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 () = shutdown.notified(), if closing.is_none() => {
                     close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                 },
-                () = sleep_until(rekey_at), if !self.share_serving && !rekey_notified => {
+                // A session that is already closing announces no rotation:
+                // the rotation drain would start for a session that is ending.
+                () = sleep_until(rekey_at), if !self.share_serving && !rekey_notified && closing.is_none() => {
                     self.notify_retiring();
                     rekey_notified = true;
                     rekey_at = far_future();
