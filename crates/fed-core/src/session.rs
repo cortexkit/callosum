@@ -1351,6 +1351,30 @@ impl RekeyTrigger {
 /// Channel capacities: outbound commands and inbound events. Bounded so a
 /// stalled composition layer applies backpressure instead of growing queues.
 const CHANNEL_DEPTH: usize = 256;
+/// The least body bytes a session's event queue may hold for a consumer that
+/// has not taken them yet; see [`event_byte_budget`].
+const EVENT_BYTE_BUDGET_FLOOR: usize = 4 * 1024 * 1024;
+
+/// Body bytes a session's event queue may hold before the driver stops
+/// reading: `max(2 x max_body_bytes, 4 MiB)` for our own body cap. The count
+/// bound alone would let a stalled consumer pin [`CHANNEL_DEPTH`] maximal
+/// bodies, 4 GiB at the default 16 MiB cap.
+fn event_byte_budget(max_body_bytes: u64) -> usize {
+    usize::try_from(max_body_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(2)
+        .max(EVENT_BYTE_BUDGET_FLOOR)
+}
+
+/// The body bytes an event holds, which the event byte budget counts.
+fn event_body_len(event: &SessionEvent) -> usize {
+    match event {
+        SessionEvent::Frame(frame)
+        | SessionEvent::ShareFrame { frame, .. }
+        | SessionEvent::CatalogFrame { frame, .. } => frame.body.len(),
+        _ => 0,
+    }
+}
 /// Maximum notices queued in a session's notice lane.
 pub const NOTICE_LANE_DEPTH: usize = 8;
 const FRAME_SEGMENT_COUNT: usize = 4;
@@ -1631,6 +1655,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut episode: Option<Adjudication> = None;
         let mut pending_event = None;
         let mut staged_events = VecDeque::new();
+        // The body bytes of each event delivered to the channel and not yet
+        // received, oldest first, and their sum. The consumer takes events in
+        // order, so the channel's current length tells how many of the oldest
+        // have left it.
+        let event_byte_budget = event_byte_budget(self.ours.max_body_bytes);
+        let mut delivered_bodies: VecDeque<usize> = VecDeque::new();
+        let mut queued_body_bytes = 0usize;
         let mut credit = None;
         let mut acquisition: Option<CreditWait> = None;
         let mut credit_needed = None;
@@ -1708,6 +1739,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 };
             }
             let now = Instant::now();
+            let in_channel = events.max_capacity() - events.capacity();
+            while delivered_bodies.len() > in_channel {
+                queued_body_bytes -= delivered_bodies.pop_front().unwrap_or(0);
+            }
+            // Delivery waits for room in our own queue: a free slot for the
+            // pending event, or bytes under the queue's byte budget. Either way
+            // the driver stops reading, and the wait is a local overload.
+            let events_blocked = pending_event.is_some() || queued_body_bytes >= event_byte_budget;
             // Receiver credit pauses inbound clocks, never a peer's obligation
             // to drain outbound bytes. Successful writes and flushes renew the
             // independent outbound progress deadline.
@@ -1715,7 +1754,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 break 'pump CloseReason::Stale;
             }
             if acquisition.is_none() {
-                if pending_event.is_some() && now >= stale_at {
+                if events_blocked && now >= stale_at {
                     break 'pump CloseReason::LocalOverload {
                         queue: "session_events",
                     };
@@ -1727,7 +1766,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                 } else if now >= stale_at {
                     if closing.is_some()
-                        || pending_event.is_some()
+                        || events_blocked
                         || input_offset.is_some()
                         || credit_needed.is_some()
                     {
@@ -1737,7 +1776,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     episode = Some(Adjudication::new(now));
                 }
                 if assembly_at.is_some_and(|deadline| now >= deadline) && closing.is_none() {
-                    if pending_event.is_some() {
+                    if events_blocked {
                         // We stopped reading to wait for room in our own event
                         // queue, so the rest of the frame may be sitting unread.
                         // A local limit must not be blamed on the peer as a
@@ -1978,10 +2017,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     let _ = observer.send(assembler.buffered_len());
                 }
             }
-            let inbound_enabled = pending_event.is_none()
+            let events_blocked = pending_event.is_some() || queued_body_bytes >= event_byte_budget;
+            let inbound_enabled = !events_blocked
                 && input_offset.is_none()
                 && acquisition.is_none()
                 && closing.is_none();
+            // The pending event goes out when the queue has room for its body
+            // too; one frame always goes out into an empty queue.
+            let deliverable = pending_event.as_ref().is_some_and(|event| {
+                queued_body_bytes == 0
+                    || queued_body_bytes + event_body_len(event) <= event_byte_budget
+            });
+            // When the byte budget, not a slot, holds delivery back, wake as
+            // soon as the consumer takes any event: waiting for one slot more
+            // than are free now completes exactly then.
+            let awaiting_consumer = !deliverable && events_blocked && queued_body_bytes > 0;
+            let one_more_slot = (events.capacity() + 1).min(events.max_capacity());
             #[cfg(test)]
             if credit_waiting && outbound.is_some() && queued_frame.is_some() {
                 if let Some(signal) = self.parked_credit_write.take() {
@@ -2014,9 +2065,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     rekey_at = far_future();
                     staged_events.push_back(SessionEvent::RekeyDue { triggered_at: Instant::now() });
                 },
-                permit = events.reserve(), if pending_event.is_some() => {
+                permit = events.reserve(), if deliverable => {
                     match permit {
-                        Ok(permit) => permit.send(pending_event.take().unwrap()),
+                        Ok(permit) => {
+                            let event = pending_event.take().unwrap();
+                            let bytes = event_body_len(&event);
+                            delivered_bodies.push_back(bytes);
+                            queued_body_bytes += bytes;
+                            permit.send(event);
+                        }
                         Err(_) => {
                             // Undeliverable events must not keep the biased permit arm
                             // ready ahead of the write that flushes the bye.
@@ -2024,6 +2081,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             staged_events.clear();
                             close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                         },
+                    }
+                },
+                taken = events.reserve_many(one_more_slot), if awaiting_consumer => {
+                    // The consumer took an event: the next pass recounts the
+                    // queue's bytes. Dropping the reservation frees its slots.
+                    if taken.is_err() {
+                        pending_event = None;
+                        staged_events.clear();
+                        close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                     }
                 },
                 granted = async { acquisition.as_mut().unwrap().future.as_mut().await }, if acquisition.is_some() => {
@@ -8435,5 +8501,67 @@ mod tests {
             );
             task.await.unwrap();
         }
+    }
+
+    /// The event queue is bounded by the bytes it holds, not only by its
+    /// count: a consumer that stops reading pins at most
+    /// `max(2 x max_body_bytes, 4 MiB)` of bodies, and taking one frame lets
+    /// the next one through.
+    #[tokio::test]
+    async fn a_stalled_consumer_holds_at_most_the_event_byte_budget() {
+        const BODY: usize = 64 * 1024;
+        const BUDGET: usize = 4 * 1024 * 1024;
+        let mut ours = params("bob", INC_B);
+        ours.max_body_bytes = 1024 * 1024;
+        ours.keepalive_interval_ms = 60_000;
+        let mut theirs = params("alice", INC_A);
+        theirs.keepalive_interval_ms = 60_000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_capacity(CarrierKind::Tcp, theirs, ours.clone(), 8 << 20).await;
+        let (driver, _handle, mut events) =
+            SessionDriver::new(stream, driver_noise, negotiated, ours);
+        let task = tokio::spawn(driver.run());
+        let writer = tokio::spawn(async move {
+            for seq in 1..=300u64 {
+                let header = call_frame_header(
+                    INC_A,
+                    seq,
+                    CallFrameKind::Response.as_str(),
+                    false,
+                    true,
+                    false,
+                );
+                let frame = encode_frame(&header, &vec![b'x'; BODY]).unwrap();
+                if noise.send_all(&mut wire, &frame).await.is_err() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        let fits = BUDGET / BODY;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.len() < fits {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the budget's worth of frames never arrived");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let queued = events.len();
+        assert!(
+            queued * BODY <= BUDGET,
+            "a stalled consumer's queue holds {queued} events with {} body bytes, over the {BUDGET}-byte budget",
+            queued * BODY
+        );
+        assert!(matches!(events.recv().await, Some(SessionEvent::Frame(_))));
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.len() < fits {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the driver did not resume once the consumer took a frame");
+        writer.abort();
+        task.abort();
     }
 }
