@@ -758,6 +758,7 @@ async fn run_module(
     let handler_state = Arc::new(FedModuleHandlerState {
         settings: Some(Arc::clone(&managed_settings)),
         imported_settings: std::sync::OnceLock::new(),
+        legacy_import_notices: std::sync::OnceLock::new(),
         consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
         config_consent: std::sync::OnceLock::new(),
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
@@ -859,6 +860,9 @@ async fn run_module(
         .map_err(|error| error.to_string())??;
         if let Some(summary) = imported.summary {
             let _ = handler_state.imported_settings.set(summary);
+        }
+        if !imported.notices.is_empty() {
+            let _ = handler_state.legacy_import_notices.set(imported.notices);
         }
         if imported.settings_written {
             if matches!(initial_delivery, Delivery::Files) {
@@ -1474,6 +1478,7 @@ struct FedModuleHandler {
 struct FedModuleHandlerState {
     settings: Option<Arc<ModuleSettings>>,
     imported_settings: std::sync::OnceLock<String>,
+    legacy_import_notices: std::sync::OnceLock<Vec<String>>,
     consent_served: bool,
     config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
@@ -2356,6 +2361,10 @@ impl ModuleHandler for FedModuleHandler {
             first,
             latest.as_ref(),
             self.state.imported_settings.get().map(String::as_str),
+            self.state
+                .legacy_import_notices
+                .get()
+                .map_or(&[], Vec::as_slice),
         );
         metrics["listen_addr"] =
             serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
@@ -3720,6 +3729,7 @@ mod tests {
         let state = Arc::new(FedModuleHandlerState {
             settings: None,
             imported_settings: std::sync::OnceLock::new(),
+            legacy_import_notices: std::sync::OnceLock::new(),
             consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
             config_consent: std::sync::OnceLock::new(),
             storage_tx: std::sync::Mutex::new(None),
@@ -3960,6 +3970,7 @@ mod tests {
             state: Arc::new(FedModuleHandlerState {
                 settings: None,
                 imported_settings: std::sync::OnceLock::new(),
+                legacy_import_notices: std::sync::OnceLock::new(),
                 consent_served,
                 config_consent: std::sync::OnceLock::new(),
                 storage_tx: std::sync::Mutex::new(None),

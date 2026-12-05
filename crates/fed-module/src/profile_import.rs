@@ -39,9 +39,13 @@ enum Import {
         digest: String,
         overrides: Value,
         write_settings: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notices: Vec<String>,
     },
     Complete {
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notices: Vec<String>,
     },
 }
 
@@ -158,7 +162,7 @@ impl LegacyProfile {
                 .unwrap_or(PeerExposureClass::Other)
         })
         .map_err(|error| format!("old device configuration: {error}"))?;
-        let overrides = overrides(&profile);
+        let (overrides, notices) = overrides(&profile);
         // When settings require daemon approval we only report the old values,
         // even if the current process cannot use an old development endpoint.
         if unstamped {
@@ -169,6 +173,7 @@ impl LegacyProfile {
             digest: hash(&self.bytes),
             overrides,
             write_settings: unstamped,
+            notices,
         };
         store
             .commit_legacy_device_import(
@@ -181,15 +186,22 @@ impl LegacyProfile {
     }
 }
 
-fn overrides(profile: &Profile) -> Value {
+fn overrides(profile: &Profile) -> (Value, Vec<String>) {
     let defaults = settings::Settings::default();
     let mut result = json!({});
+    let mut notices = Vec::new();
     if let Some(listen) = profile
         .listen_addr
         .as_deref()
         .filter(|listen| !listen.is_empty())
     {
-        result["network"]["listen_address"] = json!(listen);
+        if settings::valid_listen_address(listen) {
+            result["network"]["listen_address"] = json!(listen);
+        } else {
+            notices.push(format!(
+                "Could not import listen address {listen}: enter an IP address with a port in Connected Devices settings"
+            ));
+        }
     }
     if profile.mdns_advertise != defaults.restart.mdns_advertise {
         result["network"]["announce_on_local_network"] = json!(profile.mdns_advertise);
@@ -211,7 +223,7 @@ fn overrides(profile: &Profile) -> Value {
     if profile.audit_max_rows != defaults.live.audit_max_rows {
         result["audit"]["max_records"] = json!(profile.audit_max_rows);
     }
-    result
+    (result, notices)
 }
 
 fn parent(path: &Path) -> io::Result<&Path> {
@@ -297,6 +309,7 @@ pub const IMPORT_SUMMARY_PREFIX: &str =
 pub struct FinishedImport {
     pub settings_written: bool,
     pub summary: Option<String>,
+    pub notices: Vec<String>,
 }
 
 /// Apply file steps only after the transaction commits. Either completed step
@@ -313,6 +326,7 @@ pub fn finish(
         return Ok(FinishedImport {
             settings_written: false,
             summary: None,
+            notices: Vec::new(),
         });
     };
     let state: Import = serde_json::from_value(value).map_err(|error| error.to_string())?;
@@ -321,14 +335,16 @@ pub fn finish(
         digest,
         overrides,
         write_settings,
+        notices,
     } = state
     else {
-        let Import::Complete { summary } = state else {
+        let Import::Complete { summary, notices } = state else {
             unreachable!()
         };
         return Ok(FinishedImport {
             settings_written: false,
             summary,
+            notices,
         });
     };
     let has_overrides = overrides != json!({});
@@ -361,11 +377,13 @@ pub fn finish(
     store
         .complete_legacy_device_import(&record(&Import::Complete {
             summary: summary.clone(),
+            notices: notices.clone(),
         })?)
         .map_err(|error| error.to_string())?;
     Ok(FinishedImport {
         settings_written: published,
         summary,
+        notices,
     })
 }
 
@@ -469,6 +487,47 @@ mod tests {
             fs::read(rig.archive_path()).unwrap(),
             profile.to_string().as_bytes()
         );
+    }
+
+    #[test]
+    fn profile_import_does_not_carry_over_hostname_listener() {
+        let rig = Rig::new(&json!({"listen_addr":"localhost:7841","wan_port_mapping":false}));
+        rig.commit(true);
+        let result = rig.finish(true);
+        assert!(result.settings_written);
+        let written: Value = serde_json::from_slice(&fs::read(&rig.user_file).unwrap()).unwrap();
+        assert_eq!(written, json!({"network":{"router_port_mapping":false}}));
+        let persisted = rig.store.legacy_device_import().unwrap().unwrap();
+        let notice = persisted["notices"][0].as_str().unwrap();
+        assert!(notice.contains("localhost:7841"), "{notice}");
+        assert!(notice.contains("IP address"), "{notice}");
+    }
+
+    #[test]
+    fn profile_import_listener_value_is_subject_to_the_same_ip_rule_as_settings_review() {
+        use subc_client_rs::config::{ConfigLayer, ConfigLayerSnapshot, ConfigReviewRequest};
+
+        let review = |address| {
+            let body = json!({"network":{"listen_address":address}}).to_string();
+            let request = ConfigReviewRequest::new(
+                1,
+                vec![ConfigLayerSnapshot::file(
+                    "callosum",
+                    ConfigLayer::User,
+                    "/settings/callosum.jsonc",
+                    Some(body.into_bytes()),
+                )],
+                None,
+            );
+            settings::review("callosum", &request, DeveloperFlags::default())
+        };
+        let refused = review("localhost:7841");
+        assert_eq!(refused.refusals.len(), 1);
+        let reply = serde_json::to_string(&refused.refusals[0]).unwrap();
+        assert!(reply.contains("IP address with a port"), "{reply}");
+        for address in ["", "127.0.0.1:7841", "[::1]:7841"] {
+            assert!(review(address).refusals.is_empty(), "{address}");
+        }
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub fn document() -> Value {
         "Connected Devices",
         json!({
             "network": group("Network", json!({
-                "listen_address": leaf(json!({"type":"string", "default":""}), "Listen address", "Address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
+                "listen_address": leaf(json!({"type":"string", "default":""}), "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
                 "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network.", "module_restart"),
                 "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), "Router port mapping", "Ask the router to map a port for incoming device connections.", "live"),
             })),
@@ -243,6 +243,10 @@ impl Default for Settings {
     }
 }
 
+pub(crate) fn valid_listen_address(address: &str) -> bool {
+    address.is_empty() || address.parse::<std::net::SocketAddr>().is_ok()
+}
+
 impl Settings {
     /// Validate the complete candidate before making it visible to any reader.
     pub fn validate(
@@ -280,20 +284,10 @@ impl Settings {
         let boolean =
             |group: &str, key: &str| effective[group][key].as_bool().expect("validated boolean");
         let listen = string("network", "listen_address");
-        if !listen.is_empty() {
-            let valid = listen.parse::<std::net::SocketAddr>().is_ok()
-                || listen.split_once(':').is_some_and(|(host, port)| {
-                    !host.is_empty()
-                        && host
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-                        && port.parse::<u16>().is_ok()
-                });
-            if !valid {
-                return Err(
-                    "/network/listen_address must be an address with a port, or empty".into(),
-                );
-            }
+        if !valid_listen_address(listen) {
+            return Err(
+                "/network/listen_address must be an IP address with a port, or empty".into(),
+            );
         }
         let control = string("cloud", "service_url");
         let control_url = normalize_control_url(control).map_err(|_| {
