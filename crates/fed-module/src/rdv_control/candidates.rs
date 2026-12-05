@@ -118,6 +118,7 @@ impl Eq for CandidateSet {}
 struct CandidatePublicationState {
     last_published: Option<CandidateSet>,
     pending: Option<CandidateSet>,
+    mdns_installed: Option<Option<MdnsAdvertisement>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -193,6 +194,10 @@ trait MdnsPublisher {
 
 enum LocalMdnsPublisher {
     Disabled,
+    Starting {
+        retry_at: Instant,
+        retry_delay: Duration,
+    },
     Active(MdnsSdPublisher),
 }
 
@@ -201,11 +206,33 @@ impl LocalMdnsPublisher {
         if !enabled {
             return Self::Disabled;
         }
-        match MdnsSdPublisher::new() {
-            Ok(publisher) => Self::Active(publisher),
+        Self::Starting {
+            retry_at: Instant::now(),
+            retry_delay: CANDIDATE_REFRESH_INTERVAL,
+        }
+    }
+
+    fn try_start(
+        &mut self,
+        now: Instant,
+        start: impl FnOnce() -> Result<MdnsSdPublisher, mdns_sd::Error>,
+    ) {
+        let Self::Starting {
+            retry_at,
+            retry_delay,
+        } = self
+        else {
+            return;
+        };
+        if now < *retry_at {
+            return;
+        }
+        match start() {
+            Ok(publisher) => *self = Self::Active(publisher),
             Err(error) => {
                 tracing::warn!(target: "rdv-control", "could not start local mDNS advertiser: {error}");
-                Self::Disabled
+                *retry_at = now + *retry_delay;
+                *retry_delay = (*retry_delay * 2).min(Duration::from_secs(5 * 60));
             }
         }
     }
@@ -216,9 +243,11 @@ impl MdnsPublisher for LocalMdnsPublisher {
         &mut self,
         advertisement: Option<MdnsAdvertisement>,
     ) -> MdnsPublicationOutcome {
+        self.try_start(Instant::now(), MdnsSdPublisher::new);
         match self {
             Self::Active(publisher) => publisher.set_advertisement(advertisement),
             Self::Disabled => MdnsPublicationOutcome::Disabled,
+            Self::Starting { .. } => MdnsPublicationOutcome::Failed,
         }
     }
 
@@ -276,13 +305,14 @@ impl MdnsSdPublisher {
     }
 
     fn withdraw(&mut self) -> MdnsPublicationOutcome {
-        let Some(fullname) = self.fullname.take() else {
+        let Some(fullname) = self.fullname.as_deref() else {
             return MdnsPublicationOutcome::Withdrawn;
         };
-        if let Err(error) = self.daemon.unregister(&fullname) {
+        if let Err(error) = self.daemon.unregister(fullname) {
             tracing::warn!(target: "rdv-control", "could not withdraw local mDNS advertisement: {error}");
             return MdnsPublicationOutcome::Failed;
         }
+        self.fullname = None;
         MdnsPublicationOutcome::Withdrawn
     }
 
@@ -310,9 +340,32 @@ where
     M: MdnsPublisher,
     F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
 {
-    let current = enumerate()?;
+    let current = match enumerate() {
+        Ok(current) => current,
+        Err(error) => {
+            if let (true, Some(published)) = (mdns_advertise, &state.last_published) {
+                reconcile_mdns_advertisement(
+                    &mut state.mdns_installed,
+                    mdns,
+                    published,
+                    transport_pubkey,
+                    true,
+                );
+            }
+            return Err(error);
+        }
+    };
     let had_previous_candidates = state.last_published.is_some();
     if state.last_published.as_ref() == Some(&current) {
+        if mdns_advertise {
+            reconcile_mdns_advertisement(
+                &mut state.mdns_installed,
+                mdns,
+                &current,
+                transport_pubkey,
+                true,
+            );
+        }
         // Route-only changes update the local inventory, not cloud or mDNS data.
         state.last_published = Some(current);
         state.pending = None;
@@ -322,56 +375,92 @@ where
         && mode == CandidatePublicationMode::Settle
         && state.pending.as_ref() != Some(&current)
     {
+        if let (true, Some(published)) = (mdns_advertise, &state.last_published) {
+            reconcile_mdns_advertisement(
+                &mut state.mdns_installed,
+                mdns,
+                published,
+                transport_pubkey,
+                true,
+            );
+        }
         state.pending = Some(current);
         return Ok(None);
     }
 
     state.pending = None;
     if mdns_advertise {
-        let advertisement = MdnsAdvertisement::from_candidates(&current, transport_pubkey);
-        let registration = advertisement.as_ref().map(|advertisement| {
-            (
-                format!("cortexkit-{}", advertisement.txt_fingerprint),
-                advertisement.port,
-                advertisement.addresses.len(),
-            )
-        });
-        let absence_reason = registration
-            .is_none()
-            .then_some(if current.listen_port == 0 {
-                "the listen port is zero"
-            } else {
-                "there are no usable candidate addresses"
-            });
-        match (mdns.set_advertisement(advertisement), registration) {
-            (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
-                tracing::info!(target: "rdv-control",
-                    "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
-                );
-            }
-            (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
-                tracing::info!(target: "rdv-control",
-                    "withdrew local mDNS advertisement: {}",
-                    absence_reason.expect("an absent advertisement has a reason")
-                );
-            }
-            (MdnsPublicationOutcome::Withdrawn, None) => {
-                tracing::info!(target: "rdv-control",
-                    "did not register local mDNS advertisement: {}",
-                    absence_reason.expect("an absent advertisement has a reason")
-                );
-            }
-            (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
-            (outcome, registration) => {
-                tracing::warn!(target: "rdv-control",
-                    "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
-                    registration.is_some()
-                );
-            }
-        }
+        reconcile_mdns_advertisement(
+            &mut state.mdns_installed,
+            mdns,
+            &current,
+            transport_pubkey,
+            had_previous_candidates,
+        );
     }
     state.last_published = Some(current.clone());
     Ok(Some(current))
+}
+
+fn reconcile_mdns_advertisement(
+    installed: &mut Option<Option<MdnsAdvertisement>>,
+    mdns: &mut impl MdnsPublisher,
+    current: &CandidateSet,
+    transport_pubkey: PublicKey,
+    had_previous_candidates: bool,
+) {
+    let advertisement = MdnsAdvertisement::from_candidates(current, transport_pubkey);
+    if installed.as_ref() == Some(&advertisement) {
+        return;
+    }
+    let registration = advertisement.as_ref().map(|advertisement| {
+        (
+            format!("cortexkit-{}", advertisement.txt_fingerprint),
+            advertisement.port,
+            advertisement.addresses.len(),
+        )
+    });
+    let absence_reason = registration
+        .is_none()
+        .then_some(if current.listen_port == 0 {
+            "the listen port is zero"
+        } else {
+            "there are no usable candidate addresses"
+        });
+    let outcome = mdns.set_advertisement(advertisement.clone());
+    // Keep failed mDNS commands pending without changing the address list
+    // published to rendezvous. The next poll retries only the local record.
+    *installed = matches!(
+        (outcome, advertisement.is_some()),
+        (MdnsPublicationOutcome::Registered, true) | (MdnsPublicationOutcome::Withdrawn, false)
+    )
+    .then_some(advertisement);
+    match (outcome, registration) {
+        (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
+            tracing::info!(target: "rdv-control",
+                "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
+            );
+        }
+        (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
+            tracing::info!(target: "rdv-control",
+                "withdrew local mDNS advertisement: {}",
+                absence_reason.expect("an absent advertisement has a reason")
+            );
+        }
+        (MdnsPublicationOutcome::Withdrawn, None) => {
+            tracing::info!(target: "rdv-control",
+                "did not register local mDNS advertisement: {}",
+                absence_reason.expect("an absent advertisement has a reason")
+            );
+        }
+        (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
+        (outcome, registration) => {
+            tracing::warn!(target: "rdv-control",
+                "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
+                registration.is_some()
+            );
+        }
+    }
 }
 
 /// Starts the one local interface enumeration loop used by cloud candidate

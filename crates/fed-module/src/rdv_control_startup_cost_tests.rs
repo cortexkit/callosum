@@ -574,7 +574,7 @@ async fn lan_change_beside_a_mapping_still_settles_for_one_interval() {
     let new = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
     let mut publication = CandidatePublicationState {
         last_published: Some(old.clone()),
-        pending: None,
+        ..CandidatePublicationState::default()
     };
     let mut mdns = RecordingMdnsPublisher::default();
     let (updates, mut receiver) = watch::channel(old.clone());

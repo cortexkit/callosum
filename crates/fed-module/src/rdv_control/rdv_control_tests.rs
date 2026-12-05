@@ -7142,6 +7142,74 @@ impl MdnsPublisher for RecordingMdnsPublisher {
     }
 }
 
+#[test]
+fn failed_mdns_registration_is_retried_without_republishing_cloud_candidates() {
+    #[derive(Default)]
+    struct FailOnce(usize);
+
+    impl MdnsPublisher for FailOnce {
+        fn set_advertisement(
+            &mut self,
+            advertisement: Option<MdnsAdvertisement>,
+        ) -> MdnsPublicationOutcome {
+            assert!(advertisement.is_some());
+            self.0 += 1;
+            if self.0 == 1 {
+                MdnsPublicationOutcome::Failed
+            } else {
+                MdnsPublicationOutcome::Registered
+            }
+        }
+    }
+
+    let candidates = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+    let key = DeviceKeypair::generate().unwrap().public();
+    let mut publisher = FailOnce::default();
+    let mut state = CandidatePublicationState::default();
+    let mut poll = || {
+        publish_changed_local_candidates(
+            &mut state,
+            CandidatePublicationMode::Settle,
+            true,
+            key,
+            &mut publisher,
+            || Ok(candidates.clone()),
+        )
+        .unwrap()
+    };
+    assert!(
+        poll().is_some(),
+        "mDNS must not block first publication to the cloud"
+    );
+    assert!(
+        poll().is_none(),
+        "retrying mDNS must not republish cloud candidates"
+    );
+    assert!(poll().is_none());
+    assert_eq!(
+        publisher.0, 2,
+        "retry the failure once, not every unchanged poll"
+    );
+}
+
+#[test]
+fn mdns_start_failure_backs_off_before_retrying() {
+    let mut publisher = LocalMdnsPublisher::new(true);
+    let now = Instant::now();
+    let mut starts = 0;
+    let mut fail = || {
+        starts += 1;
+        Err(mdns_sd::Error::Msg("mDNS start failed".into()))
+    };
+    let first_retry = now + CANDIDATE_REFRESH_INTERVAL;
+    publisher.try_start(now, &mut fail);
+    publisher.try_start(now, &mut fail);
+    publisher.try_start(first_retry, &mut fail);
+    publisher.try_start(first_retry + CANDIDATE_REFRESH_INTERVAL, &mut fail);
+    assert_eq!(starts, 2, "the second failure doubles the delay");
+    assert!(matches!(publisher, LocalMdnsPublisher::Starting { .. }));
+}
+
 /// Builds the `CandidateSet` the real enumeration path would produce for a
 /// given interface table, so mDNS and cloud publication exercise the same
 /// builder rather than a hand-rolled second one.
@@ -7737,9 +7805,10 @@ fn exercise_candidate_refresh_with_tag(
     RecordingMdnsPublisher,
 ) {
     let (root, shared, _) = test_runtime(tag);
-    let keypair = DeviceKeypair::generate().unwrap();
+    let key = shared.keypair.public();
     let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
     let mut candidate_publication = CandidatePublicationState {
+        mdns_installed: Some(MdnsAdvertisement::from_candidates(&published, key)),
         last_published: Some(published.clone()),
         pending: None,
     };
@@ -7752,7 +7821,7 @@ fn exercise_candidate_refresh_with_tag(
             &mut candidate_publication,
             CandidatePublicationMode::Settle,
             true,
-            keypair.public(),
+            key,
             &mut mdns,
             &updates,
             &mut consecutive_failures,
@@ -7816,7 +7885,7 @@ fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
             CandidateEnumerationError::Other("no route".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND,
         );
-    let keypair = DeviceKeypair::generate().unwrap();
+    let key = shared.keypair.public();
     receiver.borrow_and_update();
     let mut consecutive_failures = CANDIDATE_ENUMERATION_FAILURE_BOUND;
     let recovered = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
@@ -7825,7 +7894,7 @@ fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
         &mut last_published,
         CandidatePublicationMode::Settle,
         true,
-        keypair.public(),
+        key,
         &mut mdns,
         &updates,
         &mut consecutive_failures,
@@ -7838,7 +7907,7 @@ fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
         &mut last_published,
         CandidatePublicationMode::Settle,
         true,
-        keypair.public(),
+        key,
         &mut mdns,
         &updates,
         &mut consecutive_failures,
