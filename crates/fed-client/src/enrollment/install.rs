@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     invalid, validate_key, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-    PushSealProvider, WriterReservation,
+    PendingEnrollment, PushSealProvider, WriterReservation,
 };
 
 #[derive(Deserialize)]
@@ -35,6 +35,11 @@ struct AccountClaims {
 struct ActiveClaims {
     account_id: String,
     x25519_pubkey_hex: String,
+}
+
+pub(super) struct RecoveredInstall {
+    pub(super) key_id: String,
+    pub(super) collected_pending: bool,
 }
 
 /// Read only the account claim for enrollment pinning. Legacy credentials
@@ -68,13 +73,16 @@ impl EnrollmentClient {
     /// Complete an interrupted install and return its account signing key ID.
     pub async fn recover_key_id(&self) -> Result<Option<String>, EnrollmentError> {
         let writer = self.reserve_writer().await;
-        self.recover_unlocked(&writer).await
+        Ok(self
+            .recover_unlocked(&writer)
+            .await?
+            .map(|recovered| recovered.key_id))
     }
 
     pub(super) async fn recover_unlocked(
         &self,
         writer: &WriterReservation,
-    ) -> Result<Option<String>, EnrollmentError> {
+    ) -> Result<Option<RecoveredInstall>, EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
         let push = self.push.clone();
@@ -96,7 +104,7 @@ impl EnrollmentClient {
         public: Option<String>,
     ) -> Result<(), EnrollmentError> {
         let writer = self.reserve_writer().await;
-        self.install_unlocked(&writer, response, public).await
+        self.install_unlocked(&writer, response, public, None).await
     }
 
     pub(super) async fn install_active(
@@ -105,6 +113,7 @@ impl EnrollmentClient {
         active: ActiveEnrollment,
         requested_account: &str,
         public: Option<String>,
+        pending_enrollment_id: Option<String>,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
         let claims = decode_token_claims::<ActiveClaims>(&active.device_token)
             .map_err(|error| invalid(format!("active enrollment token: {error}")))?;
@@ -116,7 +125,8 @@ impl EnrollmentClient {
         }
         let response = active.into_credential_response();
         let key_id = response.account_signing_key.key_id.clone();
-        self.install_unlocked(writer, response, public).await?;
+        self.install_unlocked(writer, response, public, pending_enrollment_id)
+            .await?;
         Ok(EnrollmentOutcome::Active { key_id })
     }
 
@@ -125,6 +135,7 @@ impl EnrollmentClient {
         writer: &WriterReservation,
         response: EnrollmentResponse,
         public: Option<String>,
+        pending_enrollment_id: Option<String>,
     ) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
@@ -136,7 +147,14 @@ impl EnrollmentClient {
         let writer = Arc::clone(writer);
         self.storage(move || {
             let _writer = writer;
-            install(store, credentials, push, response, public)
+            install(
+                store,
+                credentials,
+                push,
+                response,
+                public,
+                pending_enrollment_id,
+            )
         })
         .await
     }
@@ -148,6 +166,7 @@ fn install(
     push: Option<Arc<dyn PushSealProvider>>,
     enrollment: EnrollmentResponse,
     public: Option<String>,
+    pending_enrollment_id: Option<String>,
 ) -> Result<(), EnrollmentError> {
     let credential = Credential {
         device_token: enrollment.device_token,
@@ -169,6 +188,9 @@ fn install(
         "account_signing_key": credential.account_signing_key,
         "device_joined": [], "acked_device_fingerprints": [], "tombstones": [],
     }});
+    if let Some(id) = pending_enrollment_id {
+        transition["pending_enrollment_id"] = json!(id);
+    }
     if let (Some(push), Some(public)) = (&push, public) {
         let previous = push
             .active()
@@ -188,7 +210,7 @@ fn recover(
     store: &dyn EnrollmentStore,
     credentials: &dyn CredentialStore,
     push: Option<&dyn PushSealProvider>,
-) -> Result<Option<String>, EnrollmentError> {
+) -> Result<Option<RecoveredInstall>, EnrollmentError> {
     let Some(raw) = store.read_transition().map_err(EnrollmentError::Store)? else {
         return Ok(None);
     };
@@ -218,6 +240,18 @@ fn recover(
     }
     let credential: Credential = serde_json::from_value(transition["credential"].clone())
         .map_err(|error| invalid(format!("enrollment transition credential: {error}")))?;
+    let pending_install = transition
+        .get("pending_enrollment_id")
+        .map(|id| {
+            let id = id.as_str().ok_or_else(|| {
+                invalid("enrollment transition has an invalid pending enrollment ID")
+            })?;
+            let claims = decode_token_claims::<ActiveClaims>(&credential.device_token)
+                .map_err(|error| invalid(format!("enrollment transition token: {error}")))?;
+            Ok((id, claims))
+        })
+        .transpose()?;
+    let collected_pending = pending_install.is_some();
     let key_id = credential.account_signing_key.key_id.clone();
     check_pin(credentials, &credential)?;
     if let Some((push, public)) = sealing {
@@ -243,6 +277,23 @@ fn recover(
         )
         .map_err(EnrollmentError::Store)?;
     }
+    // Older journals do not identify the pending enrollment they collected.
+    // Keep an ambiguous pending record even if it uses the same device keys.
+    if let Some((id, claims)) = pending_install {
+        if let Some(raw) = store.read_pending().map_err(EnrollmentError::Store)? {
+            let pending = PendingEnrollment::decode(&raw, push.is_some())?;
+            if pending.enrollment.enrollment_id == id
+                && pending.enrollment.account == claims.account_id
+                && pending.enrollment.device_id == claims.x25519_pubkey_hex
+                && pending.push_seal_pubkey_hex.as_deref() == public
+            {
+                store.delete_pending().map_err(EnrollmentError::Store)?;
+            }
+        }
+    }
     store.delete_transition().map_err(EnrollmentError::Store)?;
-    Ok(Some(key_id))
+    Ok(Some(RecoveredInstall {
+        key_id,
+        collected_pending,
+    }))
 }

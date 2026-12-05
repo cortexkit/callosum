@@ -242,7 +242,10 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         .unwrap()
         .replace_for_test(credential)
         .unwrap();
-    rdv_pending::delete(&root.join("device-token.json")).unwrap();
+    cortexkit_fed_client::enrollment::EnrollmentStore::delete_pending(
+        shared.secrets().unwrap().as_ref(),
+    )
+    .unwrap();
     let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
         .await
         .expect("credential installation must resume ordinary control dialing")

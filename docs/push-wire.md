@@ -1147,7 +1147,10 @@ terminal clients hold no device key or cloud credential and make no cloud calls.
 `callosum.device_approvals_read` is a query with `{}`. It fetches the account's
 pending enrollment and removal views with this computer's credential, checking
 account ownership and reconstructing the fingerprint and code from full device
-keys. It replies `{"approvals":[...]}`. Each card has `kind` (`join` for an
+keys. It replies `{"approvals":[...]}`. A computer that has never enrolled replies
+`{"approvals":[]}` without a cloud request; the watch uses the same snapshot.
+Missing credentials for a previously enrolled computer still report a failure.
+Each card has `kind` (`join` for an
 enrollment, including replacement, or `removal`), `id`, `device_name`, `platform`,
 `fingerprint`, `created_at_ms`, `automatic_hold`, and
 either `activate_after_ms` or `execute_after_ms`. Removal cards also carry
@@ -1178,7 +1181,9 @@ available, then changed snapshots at most once per second. Identical snapshots
 send nothing. One shared refresher serves all subscribers, using the read's
 credential checks and renew-only-on-401-expired-token behavior. A subscriber
 joining an in-flight refresh waits for that refresh, never starting another.
-An existing cached snapshot is sent immediately. After the last subscriber
+An existing cached snapshot for the current account is sent immediately. An
+account change discards the previous account's cache and triggers a new read;
+a late reply from the previous account is ignored. After the last subscriber
 leaves, no further cloud reads start; an already-started read may finish. The
 cache survives for 30 seconds for reconnects, then is discarded.
 
@@ -1188,10 +1193,12 @@ shared snapshot. Registry invalidation compares membership, display names and
 platforms, enrollment lineage/generation, and account/key bindings. Candidate
 addresses, presence timestamps, transport sequences and replayed registry or
 notice versions do not refetch. While subscribed, a five-minute
-backstop also refreshes it. A cloud failure logs a warning, retains the last
-snapshot and leaves the watch open; the next trigger or five-minute backstop
-retries. With no successful snapshot yet, the watch waits rather than inventing
-an empty list. Cancellation, route teardown, module draining or process shutdown
+backstop also refreshes it. A cloud failure logs a warning and leaves the
+watch open. With a last snapshot for the current account, it keeps that snapshot
+and waits for the next trigger or backstop. Without a snapshot it retries with
+backoff from five seconds up to one minute, and a new subscriber requests a
+read unless one is already in flight. It does not invent an empty list.
+Cancellation, route teardown, module draining or process shutdown
 ends the watch with `StreamEnd`. Production-generated notice sequences for both
 local inventory watches are in `test-vectors/local-management-watches-v1/`.
 

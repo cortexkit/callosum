@@ -1140,7 +1140,8 @@ impl HealthState {
     /// faults remain loud even while the computer is away.
     ///
     /// The first boolean marks failure when no peer is available and at least
-    /// one is down (or there are no peers and rendezvous is refused). The second
+    /// one is down (or there are no peers and rendezvous is refused), or the
+    /// account key does not match the saved key. The second
     /// also includes dormant non-computers, retained transport/catalog faults,
     /// rendezvous, publication, profile, mapping, identity and audit problems.
     pub fn status(&self) -> (bool, bool) {
@@ -1208,7 +1209,9 @@ impl HealthState {
         let audit_broken = crate::lock_poison::lock(&self.audit_chain_broken).is_some();
         const RENDEZVOUS_REFUSED: &str = "the device connection service refused the connection";
         let rendezvous_failure = total == 0 && rendezvous_down;
-        let failing = if !available && down > 0 {
+        let failing = if rendezvous == RendezvousHealth::AccountKeyMismatch {
+            Some("the account signing key does not match the saved key")
+        } else if !available && down > 0 {
             Some(if paired_down > 0 {
                 "no paired device can be reached"
             } else {

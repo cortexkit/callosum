@@ -1216,11 +1216,11 @@ impl FedStore {
     }
 
     pub fn qr_select_credential(&self, path: Option<&Path>, now: u64) -> Result<(), StoreError> {
-        with_registry_write_transaction(self, |tx| select_credential(tx, path, now))
+        with_registry_write_transaction(self, None, |tx| select_credential(tx, path, now))
     }
 
     pub fn qr_select_vault_credential(&self, available: bool, now: u64) -> Result<(), StoreError> {
-        with_registry_write_transaction(self, |tx| {
+        with_registry_write_transaction(self, None, |tx| {
             tx.execute(
                 "INSERT INTO qr_credential_selector (id, path, vault) VALUES (1, NULL, ?1)
                  ON CONFLICT(id) DO UPDATE SET path = NULL, vault = excluded.vault",
@@ -1239,6 +1239,15 @@ impl FedStore {
     {
         self.store
             .with_conn_mut(|conn| conn.authorizer(Some(observer)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_sql_steps_for_test<F>(&self, observer: F) -> Result<(), StoreError>
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        self.store
+            .with_conn_mut(|conn| conn.progress_handler(1, Some(observer)))
     }
 }
 

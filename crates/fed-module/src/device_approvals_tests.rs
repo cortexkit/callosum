@@ -54,7 +54,7 @@ impl Backend for Fixture {
         self.renewals.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure> {
+    async fn pending(&self) -> Result<PendingList, RequestFailure> {
         let read = self.reads.fetch_add(1, Ordering::SeqCst);
         if read < self.token_refusals.load(Ordering::SeqCst) {
             return Err(RequestFailure::for_bearer(
@@ -69,7 +69,10 @@ impl Backend for Fixture {
         if self.fail {
             Err(error("fed_target_unavailable", "cloud unavailable").into())
         } else {
-            Ok(rows())
+            Ok(PendingList {
+                account: None,
+                rows: rows(),
+            })
         }
     }
     async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome> {

@@ -82,6 +82,7 @@ pub struct SecretSource {
     store: Arc<FedStore>,
     token: Mutex<TokenState>,
     enrollment_changes: watch::Sender<()>,
+    approval_account: watch::Sender<Option<String>>,
     backend: Option<Arc<vault::Backend>>,
     boot_waiting_for_approval: Result<bool, String>,
     boot_transition_present: bool,
@@ -130,6 +131,7 @@ impl SecretSource {
                 legacy_unimportable: Vec::new(),
             }),
             enrollment_changes: watch::Sender::new(()),
+            approval_account: watch::Sender::new(None),
             backend: None,
             boot_waiting_for_approval: Ok(false),
             boot_transition_present: false,
@@ -350,6 +352,28 @@ impl SecretSource {
         self.enrollment_changes.subscribe()
     }
 
+    pub(crate) fn approval_account_changes(&self) -> watch::Receiver<Option<String>> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let account = state
+            .token
+            .as_ref()
+            .ok()
+            .and_then(Option::as_deref)
+            .and_then(|token| enrollment_account(token).ok());
+        self.set_approval_account(account);
+        self.approval_account.subscribe()
+    }
+
+    fn set_approval_account(&self, account: Option<String>) {
+        self.approval_account.send_if_modified(|current| {
+            if *current == account {
+                return false;
+            }
+            *current = account;
+            true
+        });
+    }
+
     pub(crate) fn optional_authentication_credential(
         &self,
     ) -> Result<Option<RendezvousCredential>, String> {
@@ -447,14 +471,17 @@ impl SecretSource {
         state.pin_digest = Some(digest);
         if let Err(error) = written {
             state.token = Err(CREDENTIAL_BINDING_ERROR.into());
+            self.set_approval_account(None);
             self.enrollment_changes.send_replace(());
             return Err(error);
         }
         state.token = Ok(Some(token));
+        let has_account = account.is_some();
+        self.set_approval_account(account);
         self.enrollment_changes.send_replace(());
         if state.backend.is_some() {
             self.store
-                .qr_select_vault_credential(account.is_some(), crate::qr_pairing::now_ms())
+                .qr_select_vault_credential(has_account, crate::qr_pairing::now_ms())
                 .map_err(|error| error.to_string())?;
         }
         if !state.legacy_unimportable.is_empty() {

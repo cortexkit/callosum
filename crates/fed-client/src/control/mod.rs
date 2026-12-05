@@ -78,6 +78,7 @@ use fed_core::rdv::message::{MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
 // service to send its challenge promptly.
 const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_PING_INTERVAL: Duration = Duration::from_secs(30);
 const CONTROL_PONG_STALENESS: Duration = Duration::from_secs(10);
@@ -87,7 +88,9 @@ const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 // A connection that lasts beyond that cycle resets the backoff.
 const CONTROL_HEALTHY_SESSION: Duration = Duration::from_secs(300);
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
-const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const REJECTED_TOKEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PENDING_APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(60);
 // Only candidate_update refreshes the service's 24-hour candidate TTL.
 const CANDIDATE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const CANDIDATE_UPDATE_RETRY_DEFAULT: Duration = Duration::from_secs(30);

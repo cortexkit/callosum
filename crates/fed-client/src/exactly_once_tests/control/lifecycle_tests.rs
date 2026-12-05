@@ -1,0 +1,299 @@
+use super::*;
+use cortexkit_fed_client::control::{ControlHooks, ControlStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+struct ChangingCredentials {
+    current: Mutex<Credentials>,
+    pending: AtomicBool,
+    changed: watch::Sender<()>,
+}
+
+impl ControlCredentials for ChangingCredentials {
+    fn credential(&self) -> Result<ControlCredential, ControlError> {
+        self.current.lock().unwrap().credential()
+    }
+
+    fn enrollment_changes(&self) -> Option<watch::Receiver<()>> {
+        Some(self.changed.subscribe())
+    }
+
+    fn waiting_for_approval(&self) -> Result<bool, ControlError> {
+        Ok(self.pending.load(Ordering::Acquire))
+    }
+}
+
+impl CloudScript {
+    fn bearer(&self, account: &str) -> String {
+        let body = serde_json::json!({
+            "account_id": account, "x25519_pubkey_hex": self.identity.public().to_hex(),
+            "token_id": "01J4K9M3T2D0RZ1P1A9P7D6V5Q", "token_version": "1",
+            "expires_at_ms": LONG_EXPIRY.to_string(),
+        });
+        format!(
+            "{}.seal",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+        )
+    }
+
+    fn changing_credentials(&self, pending: bool) -> Arc<ChangingCredentials> {
+        Arc::new(ChangingCredentials {
+            current: Mutex::new(Credentials(
+                self.bearer(RENEW_ACCOUNT),
+                self.account_key.pin(),
+            )),
+            pending: AtomicBool::new(pending),
+            changed: watch::channel(()).0,
+        })
+    }
+
+    fn renewal(&self) -> Renewal {
+        let store = Arc::new(RenewingCredentials(
+            Mutex::new(self.bearer(RENEW_ACCOUNT)),
+            self.account_key.pin(),
+            Mutex::default(),
+            Mutex::default(),
+            Mutex::default(),
+        ));
+        Renewal::new(
+            store,
+            Arc::new(self.identity.clone()),
+            Arc::new(self.identity.clone()),
+            &self.config.control_url,
+            Arc::new(TwoRenewalExchanges(Default::default())),
+            Arc::new(FixedRenewalClock),
+        )
+    }
+}
+
+#[derive(Default)]
+struct HookSignals {
+    registry: Option<mpsc::UnboundedSender<String>>,
+    statuses: Option<mpsc::UnboundedSender<ControlStatus>>,
+    outbox: Option<mpsc::UnboundedSender<()>>,
+}
+
+#[async_trait::async_trait]
+impl ControlHooks for HookSignals {
+    type Candidates = ();
+
+    async fn apply_registry(
+        &self,
+        binding: Option<&str>,
+        _: PublicKey,
+        _: RegistryUpdate,
+    ) -> Result<(), ControlError> {
+        if let Some(tx) = &self.registry {
+            let _ = tx.send(binding.unwrap().to_owned());
+        }
+        Ok(())
+    }
+
+    fn status(&self, status: ControlStatus) {
+        if let Some(tx) = &self.statuses {
+            let _ = tx.send(status);
+        }
+    }
+
+    async fn ack_outbox(&self) -> Result<Vec<String>, ControlError> {
+        if let Some(tx) = &self.outbox {
+            let _ = tx.send(());
+        }
+        Ok(Vec::new())
+    }
+
+    async fn before_relay_open(&self, _: PublicKey) -> Result<(), RelayControlError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // The handshake callback uses tungstenite's HTTP error type.
+async fn control_retires_old_session_after_account_change() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let source = cloud.changing_credentials(false);
+    let renewal = cloud.renewal();
+    let (registry, mut commits) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        registry: Some(registry),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        source.clone(),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        let binding_a = account_binding_for_pin(RENEW_ACCOUNT, &cloud.account_key.pin());
+        assert_eq!(commits.recv().await.as_deref(), Some(binding_a.as_str()));
+        let replacement = cloud.bearer("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+        let key_b = AccountSigningKeyPair::from_seed("cloud-b", [25; 32]);
+        *source.current.lock().unwrap() = Credentials(replacement.clone(), key_b.pin());
+        source.changed.send_replace(());
+
+        let SignedPayload::RegistrySnapshot(mut old) = cloud.snapshot() else {
+            unreachable!()
+        };
+        old.server_seq = 2_u64.into();
+        let _ = ws
+            .send(Message::Text(
+                canonical_json(&cloud.signed(SignedPayload::RegistrySnapshot(old)))
+                    .unwrap()
+                    .into(),
+            ))
+            .await;
+        tokio::select! {
+            old = commits.recv() => panic!("retired account still published a registry update: {old:?}"),
+            second = cloud.listener.accept() => {
+                let expected = format!("Bearer {replacement}");
+                let (checked, check) = tokio::sync::oneshot::channel();
+                let _ = accept_hdr_async(second.unwrap().0, |request: &Request, _: Response| {
+                    checked.send(request.headers()["authorization"].to_str().unwrap() == expected).unwrap();
+                    Err(tokio_tungstenite::tungstenite::http::Response::builder().status(503).body(None).unwrap())
+                }).await;
+                assert!(check.await.unwrap(), "new upgrade reused retired account credentials");
+            },
+        }
+        stop.cancel();
+    };
+    timeout(GUARD, async {
+        tokio::join!(client.run(&renewal, &mut requests, None), script);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn control_requires_the_registry_barrier_after_hello() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let (statuses, mut reports) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        statuses: Some(statuses),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        cloud.changing_credentials(false),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let service = async {
+        let _ws = cloud.accept_hello().await;
+        assert_eq!(reports.recv().await, Some(ControlStatus::Connected));
+        tokio::time::pause();
+        // The socket remains open, but the service never launches its dispatcher.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    };
+    timeout(GUARD, async {
+        tokio::select! {
+            result = client.run_once(&mut requests, None) => assert!(
+                matches!(result, Err(ControlError::Protocol(ref reason)) if reason.contains("registry snapshot timeout")),
+                "{result:?}"
+            ),
+            () = service => panic!("a transport without a registry snapshot never timed out"),
+        }
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_pending_gate_is_signal_driven_with_a_slow_fallback() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let renewal = cloud.renewal();
+    let source = cloud.changing_credentials(true);
+    let (statuses, mut reports) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        statuses: Some(statuses),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        source.clone(),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        assert_eq!(
+            reports.recv().await,
+            Some(ControlStatus::WaitingForApproval)
+        );
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_secs(20), reports.recv())
+                .await
+                .is_err(),
+            "pending state ran a fast periodic poll"
+        );
+        source.pending.store(false, Ordering::Release);
+        source.changed.send_replace(());
+        tokio::time::resume();
+        let _ws = cloud.accept_hello().await;
+        stop.cancel();
+    };
+    timeout(GUARD, async {
+        tokio::join!(client.run(&renewal, &mut requests, None), script);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn control_outbox_uses_a_slow_idle_poll() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let (outbox, mut reads) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        outbox: Some(outbox),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        cloud.changing_credentials(false),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        let mut ws = cloud.accept_hello().await;
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        assert_eq!(reads.recv().await, Some(()));
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_secs(20), reads.recv())
+                .await
+                .is_err(),
+            "control polled the empty outbox before its fallback interval"
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(15), reads.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        stop.cancel();
+        ws
+    };
+    let (result, _socket) = timeout(Duration::from_secs(40), async {
+        tokio::join!(client.run_once(&mut requests, None), script)
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}

@@ -38,6 +38,10 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod lifecycle {
+    include!("lifecycle_tests.rs");
+}
+
 const ACCOUNT: &str = "scripted-account";
 
 impl RegistryStore for MemoryStore {
@@ -116,7 +120,17 @@ struct RenewingCredentials(
     Mutex<String>,
     AccountSigningKeyPin,
     Mutex<Option<RenewalReadPause>>,
+    Mutex<Option<RenewalReadPause>>,
+    Mutex<Option<RenewalReadPause>>,
 );
+
+fn pause_credential_call(gate: &Mutex<Option<RenewalReadPause>>) {
+    let pause = gate.lock().unwrap().take();
+    if let Some(pause) = pause {
+        let _ = pause.entered.send(());
+        let _ = pause.resume.recv();
+    }
+}
 
 impl ControlCredentials for RenewingCredentials {
     fn credential(&self) -> Result<ControlCredential, ControlError> {
@@ -125,15 +139,16 @@ impl ControlCredentials for RenewingCredentials {
             account_signing_key: self.1.clone(),
         })
     }
+
+    fn current_token(&self) -> Result<String, ControlError> {
+        pause_credential_call(&self.3);
+        Ok(self.0.lock().unwrap().clone())
+    }
 }
 
 impl CredentialStore for RenewingCredentials {
     fn renewal_token(&self) -> Result<String, StoreError> {
-        let pause = self.2.lock().unwrap().take();
-        if let Some(pause) = pause {
-            let _ = pause.entered.send(());
-            let _ = pause.resume.recv();
-        }
+        pause_credential_call(&self.2);
         Ok(self.0.lock().unwrap().clone())
     }
     fn account_pin(&self) -> Result<Option<(String, AccountSigningKeyPin)>, StoreError> {
@@ -143,6 +158,7 @@ impl CredentialStore for RenewingCredentials {
         unreachable!()
     }
     fn renew(&self, expected: &str, replacement: String) -> Result<bool, StoreError> {
+        pause_credential_call(&self.4);
         let mut token = self.0.lock().unwrap();
         if *token != expected {
             return Ok(false);
@@ -203,7 +219,7 @@ async fn control_renews_the_same_bearer_again_if_the_service_rejects_it() {
             "token_id":"01J4K9M3T2D0RZ1P1A9P7D6V5Q", "token_version":"1", "expires_at_ms":expiry.to_string(),
         })).unwrap()));
         let (t0, t1, t2) = (bearer("first", RENEW_NOW), bearer("second", LONG_EXPIRY), bearer("third", LONG_EXPIRY + 1));
-        let credentials = Arc::new(RenewingCredentials(Mutex::new(t0.clone()), cloud.account_key.pin(), Mutex::default()));
+        let credentials = Arc::new(RenewingCredentials(Mutex::new(t0.clone()), cloud.account_key.pin(), Mutex::default(), Mutex::default(), Mutex::default()));
         let renewal = Renewal::new(credentials.clone(), Arc::new(cloud.identity.clone()), Arc::new(cloud.identity.clone()),
             &cloud.config.control_url, Arc::new(TwoRenewalExchanges([(t0, t1.clone(), LONG_EXPIRY), (t1.clone(), t2.clone(), LONG_EXPIRY + 1)])), Arc::new(FixedRenewalClock));
         assert_eq!(renewal.check(false).await, CheckOutcome::Usable);
@@ -253,6 +269,8 @@ async fn control_shutdown_joins_a_started_scheduled_renewal_read() {
             entered,
             resume: paused,
         })),
+        Mutex::default(),
+        Mutex::default(),
     ));
     let renewal = Renewal::new(
         credentials,
@@ -280,6 +298,107 @@ async fn control_shutdown_joins_a_started_scheduled_renewal_read() {
     resume.send(()).unwrap();
     timeout(GUARD, control).await.unwrap();
 
+    assert_eq!(renewal.check(false).await, CheckOutcome::Usable);
+}
+
+#[tokio::test]
+async fn control_shutdown_joins_the_rejection_token_lookup() {
+    assert_rejection_shutdown_drains(false).await;
+}
+
+#[tokio::test]
+async fn control_shutdown_joins_the_rejected_token_persist() {
+    assert_rejection_shutdown_drains(true).await;
+}
+
+#[allow(clippy::result_large_err)] // The handshake callback uses tungstenite's HTTP error type.
+async fn assert_rejection_shutdown_drains(pause_write: bool) {
+    let cloud = CloudScript::new().await;
+    let token = |seal: &str, expiry: u64| {
+        let claims = serde_json::json!({
+            "account_id": RENEW_ACCOUNT, "x25519_pubkey_hex": cloud.identity.public().to_hex(),
+            "token_id": "01J4K9M3T2D0RZ1P1A9P7D6V5Q", "token_version": "1",
+            "expires_at_ms": expiry.to_string(),
+        });
+        format!(
+            "{}.{seal}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        )
+    };
+    let old = token("first", LONG_EXPIRY);
+    let replacement = token("second", LONG_EXPIRY + 1);
+    let (scheduled, scheduled_started) = tokio::sync::oneshot::channel();
+    let (release_schedule, scheduled_resume) = std::sync::mpsc::channel();
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let mut gate = Some(RenewalReadPause {
+        entered,
+        resume: paused,
+    });
+    let credentials = Arc::new(RenewingCredentials(
+        Mutex::new(old.clone()),
+        cloud.account_key.pin(),
+        Mutex::new(Some(RenewalReadPause {
+            entered: scheduled,
+            resume: scheduled_resume,
+        })),
+        Mutex::new(if pause_write { None } else { gate.take() }),
+        Mutex::new(gate),
+    ));
+    let renewal = Renewal::new(
+        credentials.clone(),
+        Arc::new(cloud.identity.clone()),
+        Arc::new(cloud.identity.clone()),
+        &cloud.config.control_url,
+        Arc::new(TwoRenewalExchanges([
+            (old, replacement.clone(), LONG_EXPIRY + 1),
+            Default::default(),
+        ])),
+        Arc::new(FixedRenewalClock),
+    );
+    let stop = CancellationToken::new();
+    let mirror = RegistryMirror::new(MemoryStore::new());
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        credentials.clone(),
+        &mirror,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let control = client.run(&renewal, &mut requests, None);
+    tokio::pin!(control);
+    let reject = async {
+        scheduled_started.await.unwrap();
+        release_schedule.send(()).unwrap();
+        assert_eq!(renewal.check(false).await, CheckOutcome::Usable);
+        let (socket, _) = cloud.listener.accept().await.unwrap();
+        let rejected = accept_hdr_async(socket, |_: &Request, _: Response| {
+            Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(401)
+                .body(Some(r#"{"error":"device_token_expired"}"#.into()))
+                .unwrap())
+        })
+        .await;
+        assert!(rejected.is_err());
+        observed.await.unwrap();
+    };
+    tokio::select! {
+        () = &mut control => panic!("control exited before rejection work started"),
+        ready = timeout(GUARD, reject) => ready.unwrap(),
+    }
+    stop.cancel();
+    let completed_early = control.as_mut().now_or_never().is_some();
+    resume.send(()).unwrap();
+    assert!(
+        !completed_early,
+        "control returned with rejected-token credential work still running"
+    );
+    timeout(GUARD, control).await.unwrap();
+    if pause_write {
+        assert_eq!(credentials.renewal_token().unwrap(), replacement);
+    }
     assert_eq!(renewal.check(false).await, CheckOutcome::Usable);
 }
 

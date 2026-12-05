@@ -1,6 +1,10 @@
 //! Event-driven local snapshots for pairing candidates and pending approvals.
 
-use crate::{computer_pairing, device_approvals, runtime::RendezvousRuntime};
+use crate::{
+    computer_pairing,
+    device_approvals::{self, ApprovalSnapshot},
+    runtime::RendezvousRuntime,
+};
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -14,6 +18,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const BACKSTOP: Duration = Duration::from_secs(300);
+const BLANK_RETRY_INITIAL: Duration = Duration::from_secs(5);
+const BLANK_RETRY_CAP: Duration = Duration::from_secs(60);
 const CACHE_GRACE: Duration = Duration::from_secs(30);
 pub(crate) const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
 
@@ -187,12 +193,19 @@ where
             let subscription = cloud.watch.subscribe(
                 move || {
                     let reader = reader.clone();
-                    async move { device_approvals::snapshot(&reader).await }
+                    async move { device_approvals::tagged_snapshot(&reader).await }
                 },
                 runtime.management_signals().approvals.subscribe(),
+                cloud.accounts.clone(),
                 runtime.shutdown_signal(),
             );
-            snapshots(subscription.snapshots.clone(), emit, ended).await
+            snapshots(
+                subscription.snapshots.clone(),
+                |snapshot| subscription.visible(snapshot),
+                emit,
+                ended,
+            )
+            .await
         }
         _ => error("fed_bad_request", "unknown local management watch"),
     }
@@ -206,12 +219,14 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
 }
 
 /// Send only changed full snapshots, folding updates inside the notice interval.
-async fn snapshots<E, EF>(
-    mut updates: watch::Receiver<Option<Value>>,
+async fn snapshots<T, E, EF>(
+    mut updates: watch::Receiver<Option<T>>,
+    visible: impl Fn(Option<T>) -> Option<Value>,
     mut emit: E,
     ended: impl Future<Output = ()>,
 ) -> HandlerOutcome
 where
+    T: Clone,
     E: FnMut(Vec<u8>) -> EF,
     EF: Future<Output = bool>,
 {
@@ -220,10 +235,12 @@ where
     let mut next = Instant::now();
     loop {
         let snapshot = updates.borrow_and_update().clone();
+        let snapshot = visible(snapshot);
         if snapshot.is_some() && snapshot != last {
             tokio::select! { biased; () = &mut ended => return HandlerOutcome::Streamed, () = tokio::time::sleep_until(next) => {} }
             // Read after the wait so several changes become one current snapshot.
             let current = updates.borrow_and_update().clone();
+            let current = visible(current);
             if current != last {
                 if let Some(ref snapshot) = current {
                     let body =
@@ -296,7 +313,7 @@ where
     );
     tokio::select! {
         outcome = refresh => outcome,
-        outcome = snapshots(snapshots_rx, emit, ended) => outcome,
+        outcome = snapshots(snapshots_rx, std::convert::identity, emit, ended) => outcome,
     }
 }
 
@@ -346,7 +363,7 @@ pub(crate) struct ApprovalsHub {
 }
 #[derive(Default)]
 struct HubState {
-    snapshots: watch::Sender<Option<Value>>,
+    snapshots: watch::Sender<Option<ApprovalSnapshot>>,
     subscribers: usize,
     idle_since: Option<Instant>,
     running: bool,
@@ -355,7 +372,39 @@ struct HubState {
 }
 struct Subscription {
     hub: Arc<ApprovalsHub>,
-    snapshots: watch::Receiver<Option<Value>>,
+    snapshots: watch::Receiver<Option<ApprovalSnapshot>>,
+    accounts: watch::Receiver<Option<String>>,
+}
+impl Subscription {
+    fn visible(&self, snapshot: Option<ApprovalSnapshot>) -> Option<Value> {
+        visible_approval_snapshot(snapshot, &self.accounts)
+    }
+}
+
+fn visible_approval_snapshot(
+    snapshot: Option<ApprovalSnapshot>,
+    accounts: &watch::Receiver<Option<String>>,
+) -> Option<Value> {
+    snapshot
+        .filter(|snapshot| snapshot.account == *accounts.borrow())
+        .map(|snapshot| snapshot.body)
+}
+
+fn discard_previous_account(
+    snapshots: &watch::Sender<Option<ApprovalSnapshot>>,
+    account: &Option<String>,
+) {
+    snapshots.send_if_modified(|current| {
+        if current
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.account != *account)
+        {
+            *current = None;
+            true
+        } else {
+            false
+        }
+    });
 }
 impl Drop for Subscription {
     fn drop(&mut self) {
@@ -373,13 +422,16 @@ impl ApprovalsHub {
         self: &Arc<Self>,
         read: R,
         changes: watch::Receiver<u64>,
+        accounts: watch::Receiver<Option<String>>,
         shutdown: CancellationToken,
     ) -> Subscription
     where
         R: Fn() -> RF + Send + 'static,
-        RF: Future<Output = Result<Value, HandlerOutcome>> + Send,
+        RF: Future<Output = Result<ApprovalSnapshot, HandlerOutcome>> + Send,
     {
+        let current_account = accounts.borrow().clone();
         let mut state = self.state.lock().unwrap();
+        discard_previous_account(&state.snapshots, &current_account);
         if state.subscribers == 0
             && state
                 .idle_since
@@ -387,7 +439,7 @@ impl ApprovalsHub {
         {
             state.snapshots.send_replace(None);
         }
-        if state.subscribers == 0 && !state.in_flight && state.snapshots.borrow().is_none() {
+        if !state.in_flight && state.snapshots.borrow().is_none() {
             state.needs_refresh = true;
         }
         state.subscribers += 1;
@@ -396,14 +448,17 @@ impl ApprovalsHub {
         if !state.running {
             state.running = true;
             let hub = Arc::clone(self);
+            let changes_to_account = accounts.clone();
             tokio::spawn(async move {
-                hub.refresh(read, changes, shutdown).await;
+                hub.refresh(read, changes, changes_to_account, shutdown)
+                    .await;
             });
         }
         self.wake.notify_one();
         Subscription {
             hub: Arc::clone(self),
             snapshots,
+            accounts,
         }
     }
 
@@ -411,15 +466,25 @@ impl ApprovalsHub {
         self: Arc<Self>,
         read: R,
         mut changes: watch::Receiver<u64>,
+        mut accounts: watch::Receiver<Option<String>>,
         shutdown: CancellationToken,
     ) where
         R: Fn() -> RF,
-        RF: Future<Output = Result<Value, HandlerOutcome>>,
+        RF: Future<Output = Result<ApprovalSnapshot, HandlerOutcome>>,
     {
         changes.borrow_and_update();
+        let mut active_account = accounts.borrow_and_update().clone();
         let mut pending = std::mem::take(&mut self.state.lock().unwrap().needs_refresh);
         let mut next = Instant::now() + BACKSTOP;
+        let mut blank_retry = BLANK_RETRY_INITIAL;
         loop {
+            let current_account = accounts.borrow_and_update().clone();
+            if active_account != current_account {
+                active_account = current_account;
+                discard_previous_account(&self.state.lock().unwrap().snapshots, &active_account);
+                blank_retry = BLANK_RETRY_INITIAL;
+                pending = true;
+            }
             let wake = self.wake.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
@@ -468,8 +533,9 @@ impl ApprovalsHub {
                     break;
                 }
                 if let Some(result) = result {
-                    match result {
-                        Ok(snapshot) => {
+                    let current_account = accounts.borrow().clone();
+                    let delay = match result {
+                        Ok(snapshot) if snapshot.account == current_account => {
                             self.state
                                 .lock()
                                 .unwrap()
@@ -481,13 +547,32 @@ impl ApprovalsHub {
                                     *current = Some(snapshot);
                                     true
                                 });
+                            blank_retry = BLANK_RETRY_INITIAL;
+                            BACKSTOP
                         }
+                        Ok(_) => BACKSTOP,
                         Err(_) => {
-                            tracing::warn!(target: "management-watch", "device approvals watch refresh failed; retaining the last snapshot")
+                            let visible = self
+                                .state
+                                .lock()
+                                .unwrap()
+                                .snapshots
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|snapshot| snapshot.account == current_account);
+                            if visible {
+                                tracing::warn!(target: "management-watch", "device approvals watch refresh failed; retaining the last snapshot");
+                                BACKSTOP
+                            } else {
+                                let delay = blank_retry;
+                                blank_retry = (blank_retry * 2).min(BLANK_RETRY_CAP);
+                                tracing::warn!(target: "management-watch", retry_seconds = delay.as_secs(), "device approvals watch has no snapshot; retrying the refresh");
+                                delay
+                            }
                         }
-                    }
+                    };
                     pending = false;
-                    next = Instant::now() + BACKSTOP;
+                    next = Instant::now() + delay;
                 }
                 continue;
             }
@@ -501,12 +586,19 @@ impl ApprovalsHub {
                     if result.is_err() { break; }
                     pending = true;
                 }
+                () = approval_account_changed(&mut accounts) => {},
                 () = tokio::time::sleep_until(next) => pending = true,
             }
         }
         let mut state = self.state.lock().unwrap();
         state.snapshots.send_replace(None);
         state.running = false;
+    }
+}
+
+async fn approval_account_changed(accounts: &mut watch::Receiver<Option<String>>) {
+    if accounts.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
