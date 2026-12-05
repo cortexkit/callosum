@@ -1193,10 +1193,12 @@ shared snapshot. Registry invalidation compares membership, display names and
 platforms, enrollment lineage/generation, and account/key bindings. Candidate
 addresses, presence timestamps, transport sequences and replayed registry or
 notice versions do not refetch. While subscribed, a five-minute
-backstop also refreshes it. A cloud failure logs a warning, retains the last
-snapshot and leaves the watch open; the next trigger or five-minute backstop
-retries. With no successful snapshot yet, the watch waits rather than inventing
-an empty list. Cancellation, route teardown, module draining or process shutdown
+backstop also refreshes it. A cloud failure logs a warning and leaves the
+watch open. With a last snapshot for the current account, it keeps that snapshot
+and waits for the next trigger or backstop. Without a snapshot it retries with
+backoff from five seconds up to one minute, and a new subscriber requests a
+read unless one is already in flight. It does not invent an empty list.
+Cancellation, route teardown, module draining or process shutdown
 ends the watch with `StreamEnd`. Production-generated notice sequences for both
 local inventory watches are in `test-vectors/local-management-watches-v1/`.
 

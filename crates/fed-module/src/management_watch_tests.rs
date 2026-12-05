@@ -369,6 +369,53 @@ async fn approvals_failure_retains_snapshot_and_retries_only_on_trigger() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn approvals_blank_hub_reads_for_a_joining_viewer_and_retries_a_failed_first_read() {
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    for joining_viewer in [true, false] {
+        let hub = Arc::new(ApprovalsHub::default());
+        let cloud = Arc::new(CloudFixture::default());
+        cloud.fail.store(true, Ordering::SeqCst);
+        let first = subscribe(&hub, &cloud, &signals, &shutdown);
+        let (mut notices, ended, task) = watch_snapshots(&first);
+        settle().await;
+        assert_eq!(cloud.reads.load(Ordering::SeqCst), 1);
+        assert!(first.snapshots.borrow().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(
+            cloud.reads.load(Ordering::SeqCst),
+            1,
+            "blank retries must not spin"
+        );
+        cloud.fail.store(false, Ordering::SeqCst);
+
+        if joining_viewer {
+            let second = subscribe(&hub, &cloud, &signals, &shutdown);
+            settle().await;
+            assert_eq!(
+                cloud.reads.load(Ordering::SeqCst),
+                2,
+                "joining a blank hub should refresh without waiting for its retry timer"
+            );
+            assert!(second.snapshots.borrow().is_some());
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(20), notices.recv())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "a blank hub must retry before the backstop even without a new viewer"
+            );
+            assert_eq!(cloud.reads.load(Ordering::SeqCst), 2);
+        }
+        ended.cancel();
+        assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    }
+    shutdown.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn snapshots_are_throttled_coalesced_and_never_repeated() {
     let (tx, rx) = watch::channel(Some(json!({"approvals":[]})));
     let (out, mut notices) = mpsc::unbounded_channel();

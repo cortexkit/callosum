@@ -18,6 +18,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const BACKSTOP: Duration = Duration::from_secs(300);
+const BLANK_RETRY_INITIAL: Duration = Duration::from_secs(5);
+const BLANK_RETRY_CAP: Duration = Duration::from_secs(60);
 const CACHE_GRACE: Duration = Duration::from_secs(30);
 pub(crate) const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
 
@@ -437,7 +439,7 @@ impl ApprovalsHub {
         {
             state.snapshots.send_replace(None);
         }
-        if state.subscribers == 0 && !state.in_flight && state.snapshots.borrow().is_none() {
+        if !state.in_flight && state.snapshots.borrow().is_none() {
             state.needs_refresh = true;
         }
         state.subscribers += 1;
@@ -474,11 +476,13 @@ impl ApprovalsHub {
         let mut active_account = accounts.borrow_and_update().clone();
         let mut pending = std::mem::take(&mut self.state.lock().unwrap().needs_refresh);
         let mut next = Instant::now() + BACKSTOP;
+        let mut blank_retry = BLANK_RETRY_INITIAL;
         loop {
             let current_account = accounts.borrow_and_update().clone();
             if active_account != current_account {
                 active_account = current_account;
                 discard_previous_account(&self.state.lock().unwrap().snapshots, &active_account);
+                blank_retry = BLANK_RETRY_INITIAL;
                 pending = true;
             }
             let wake = self.wake.notified();
@@ -530,7 +534,7 @@ impl ApprovalsHub {
                 }
                 if let Some(result) = result {
                     let current_account = accounts.borrow().clone();
-                    match result {
+                    let delay = match result {
                         Ok(snapshot) if snapshot.account == current_account => {
                             self.state
                                 .lock()
@@ -543,14 +547,32 @@ impl ApprovalsHub {
                                     *current = Some(snapshot);
                                     true
                                 });
+                            blank_retry = BLANK_RETRY_INITIAL;
+                            BACKSTOP
                         }
-                        Ok(_) => {}
+                        Ok(_) => BACKSTOP,
                         Err(_) => {
-                            tracing::warn!(target: "management-watch", "device approvals watch refresh failed; retaining the last snapshot")
+                            let visible = self
+                                .state
+                                .lock()
+                                .unwrap()
+                                .snapshots
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|snapshot| snapshot.account == current_account);
+                            if visible {
+                                tracing::warn!(target: "management-watch", "device approvals watch refresh failed; retaining the last snapshot");
+                                BACKSTOP
+                            } else {
+                                let delay = blank_retry;
+                                blank_retry = (blank_retry * 2).min(BLANK_RETRY_CAP);
+                                tracing::warn!(target: "management-watch", retry_seconds = delay.as_secs(), "device approvals watch has no snapshot; retrying the refresh");
+                                delay
+                            }
                         }
-                    }
+                    };
                     pending = false;
-                    next = Instant::now() + BACKSTOP;
+                    next = Instant::now() + delay;
                 }
                 continue;
             }
