@@ -19,6 +19,22 @@ use crate::{
     store::{DeviceConfiguration, FedStore},
 };
 
+/// A resolved path as a person should read it. On Windows, `fs::canonicalize`
+/// returns the verbatim form (`\\?\C:\...`, `\\?\UNC\host\share\...`), which most
+/// tools and the file manager don't accept, so the prefix is dropped for display.
+fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    text
+}
+
 pub fn legacy_path(user_file: &Path) -> PathBuf {
     std::env::var_os("FED_PROFILE")
         .map(PathBuf::from)
@@ -376,7 +392,7 @@ pub fn finish(
         // it after the operator resolves the conflict, without importing again.
         notices.insert(0, format!(
             "Legacy profile archive conflict: source {}; archive {}. Keep backups, move any conflicting archive aside or restore the original source, then restart Connected Devices",
-            path.display(), destination.display(),
+            shown(&path), shown(&destination),
         ));
         return Ok(FinishedImport {
             settings_written: published,
@@ -402,6 +418,22 @@ mod tests {
     use super::*;
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::identity::DeviceKeypair;
+
+    #[test]
+    fn shown_paths_drop_only_the_windows_verbatim_prefix() {
+        let plain = Path::new("relative/fed-profile.json");
+        assert_eq!(shown(plain), plain.display().to_string());
+        if cfg!(windows) {
+            assert_eq!(
+                shown(Path::new(r"\\?\C:\Users\a\x.json")),
+                r"C:\Users\a\x.json"
+            );
+            assert_eq!(
+                shown(Path::new(r"\\?\UNC\host\share\x.json")),
+                r"\\host\share\x.json"
+            );
+        }
+    }
 
     struct Rig {
         root: PathBuf,
@@ -585,12 +617,16 @@ mod tests {
                 .is_none());
             assert_eq!(fs::read(&rig.old_file).unwrap(), legacy);
             assert_eq!(fs::read(&archive).unwrap(), b"different previous archive");
+            // The notice names the resolved paths: on Windows the temporary folder
+            // may be a short (8.3) name that resolves to its long form.
             let notice = &result.notices[0];
+            let source = shown(&fs::canonicalize(&rig.old_file).unwrap());
+            assert!(notice.contains(&source), "{notice}");
             assert!(
-                notice.contains(&*rig.old_file.to_string_lossy()),
+                notice.contains(&shown(&fs::canonicalize(&archive).unwrap())),
                 "{notice}"
             );
-            assert!(notice.contains(&*archive.to_string_lossy()), "{notice}");
+            assert!(!notice.contains(r"\\?\"), "{notice}");
             assert!(notice.contains("restart"), "{notice}");
         }
 

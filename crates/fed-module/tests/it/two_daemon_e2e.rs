@@ -450,7 +450,8 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
 }
 
 /// A catalog mutability change must replace the re-export handler because the
-/// handler captures execution modes at registration time.
+/// handler captures execution modes at registration time. The daemon fixes a
+/// tool's kind per registration, so the serving module changes it by restarting.
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log() {
@@ -478,7 +479,13 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
         "the initial pure call must not create an origin send-log intent"
     );
 
-    modeflip.catalog_update(ExecutionMode::Mutating).await;
+    let modeflip = modeflip
+        .restart(
+            &rig.serving.connection_file,
+            ExecutionMode::Mutating,
+            SETUP_TIMEOUT,
+        )
+        .await;
     wait_for_tool_mode(&mut consumer, &fed_id, "mutating", SETUP_TIMEOUT).await;
     let mutating_route = route_open(&mut consumer, &fed_id, 30_002, READ_TIMEOUT).await;
     let mutating = tool_call(&mut consumer, mutating_route, 30_003, "write", READ_TIMEOUT).await;
