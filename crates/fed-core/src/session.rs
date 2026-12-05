@@ -25,7 +25,7 @@ use std::{
 };
 
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore},
     time::{sleep_until, Instant},
 };
@@ -1641,6 +1641,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut flushing = false;
         let mut write_deadline: Option<Instant> = None;
         let mut closing: Option<CloseReason> = None;
+        // Set once our own bye has been written and flushed, which is when
+        // the close lingers before releasing the stream.
+        let mut bye_written = false;
         // Bytes the peer sent in the same Noise message as its hello are
         // assembled before anything is read from the stream.
         self.plaintext_scratch = std::mem::take(&mut self.noise.unread_plaintext);
@@ -1936,6 +1939,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         // finished. Write the bye queued behind it, or end the
                         // session if the frame just finished was the bye.
                         if outbound.is_none() {
+                            bye_written = true;
                             break 'pump closing.take().unwrap();
                         }
                         continue;
@@ -2161,8 +2165,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             *observer.lock().unwrap() = (stale_at, episode.is_some());
         }
         self.commands.close();
-        drop(reader);
-        drop(writer);
         drop(outbound);
         drop(queued_frame);
         drop(acquisition);
@@ -2176,6 +2178,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             }
             self.terminal_events.push_back(event);
         }
+        if bye_written {
+            linger_after_bye(&mut reader, &mut writer, window, &fence).await;
+        }
+        drop(reader);
+        drop(writer);
         reason
     }
 
@@ -2547,6 +2554,53 @@ async fn advance_write<W: AsyncWrite + Unpin>(
     } else {
         writer.flush().await?;
         Ok(true)
+    }
+}
+
+/// How long a closing driver keeps reading after its bye while it waits for
+/// the peer to close its side, and how many bytes it discards at most.
+const CLOSE_LINGER: Duration = Duration::from_secs(2);
+const CLOSE_LINGER_BYTES: usize = 1024 * 1024;
+
+/// Half-close the stream after our bye, then read and discard inbound bytes
+/// until the peer closes its side, [`CLOSE_LINGER`] passes, or
+/// [`CLOSE_LINGER_BYTES`] have been discarded.
+///
+/// Releasing a TCP socket that still holds unread input makes the kernel
+/// reset the connection instead of closing it, and the reset discards
+/// whatever this side wrote that has not left the machine yet: the bye, and
+/// often the frame before it. The half-close is bounded like any write, by
+/// `write_window`; on a WebSocket carrier it also sends the WebSocket close.
+/// A fence still ends everything at once.
+async fn linger_after_bye<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    write_window: Duration,
+    fence: &SessionFence,
+) {
+    let shut = tokio::select! {
+        biased;
+        () = fence.cancelled() => return,
+        () = sleep_until(Instant::now() + write_window) => return,
+        result = writer.shutdown() => result,
+    };
+    if shut.is_err() {
+        return;
+    }
+    let deadline = Instant::now() + CLOSE_LINGER;
+    let mut discard = vec![0u8; 16 * 1024];
+    let mut discarded = 0;
+    while discarded < CLOSE_LINGER_BYTES {
+        let read = tokio::select! {
+            biased;
+            () = fence.cancelled() => return,
+            () = sleep_until(deadline) => return,
+            read = reader.read(&mut discard) => read,
+        };
+        match read {
+            Ok(0) | Err(_) => return,
+            Ok(count) => discarded += count,
+        }
     }
 }
 
@@ -3384,6 +3438,8 @@ mod tests {
         block_writes: bool,
         block_flush: bool,
         write_allowance: Option<usize>,
+        /// Keep the scripted peer's side open after ours is half-closed.
+        peer_ignores_close: bool,
     }
 
     struct ScriptStream {
@@ -3461,6 +3517,15 @@ mod tests {
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
         ) -> Poll<std::io::Result<()>> {
+            // A scripted peer closes its side as soon as ours is half-closed,
+            // so a closing driver's linger ends at once, as it does against a
+            // peer that hangs up after reading our bye.
+            {
+                let mut script = self.script.lock().unwrap();
+                if !script.peer_ignores_close {
+                    script.eof = true;
+                }
+            }
             Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     }
@@ -6605,14 +6670,19 @@ mod tests {
             nb.send_chunk(&mut sb, &[]).await.unwrap();
         }
 
-        let (driver, _handle, mut events) = SessionDriver::new(sa, na, ra, alice);
+        let (driver, handle, mut events) = SessionDriver::new(sa, na, ra, alice);
         let driver_task = tokio::spawn(driver.run());
         tokio::task::yield_now().await;
         tokio::time::advance(ASSEMBLY_TIMEOUT + Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
+        assert!(
+            handle.is_closed(),
+            "the assembly deadline must begin the close despite ready inbound"
+        );
 
-        match events.try_recv() {
-            Ok(SessionEvent::Closed(CloseReason::Violation { what })) => assert_eq!(
+        // `Closed` follows the driver's bounded linger after its bye.
+        match tokio::time::timeout(Duration::from_secs(30), events.recv()).await {
+            Ok(Some(SessionEvent::Closed(CloseReason::Violation { what }))) => assert_eq!(
                 what, "frame assembly exceeded 60s budget",
                 "unexpected violation label"
             ),
@@ -6799,13 +6869,11 @@ mod tests {
             let closed = tokio::io::AsyncReadExt::read(&mut sa, &mut byte).await;
             match closed {
                 Ok(0) => {}
-                // The existing violation path drops the transport, without a
-                // WebSocket close exchange; WsCarrier reports that as a reset.
+                // Over a WebSocket the bye is followed by the WebSocket close,
+                // which the carrier reports as the end of the stream.
                 Err(error)
                     if matches!(carrier, CarrierKind::Ws)
-                        && error
-                            .to_string()
-                            .contains("Connection reset without closing handshake") => {}
+                        && error.kind() == std::io::ErrorKind::UnexpectedEof => {}
                 other => panic!("violation bye must be followed by transport close: {other:?}"),
             }
         }

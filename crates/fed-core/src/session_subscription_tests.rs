@@ -170,11 +170,11 @@ async fn subscription_assert_protocol_close(
     let mut byte = [0];
     match tokio::io::AsyncReadExt::read(stream, &mut byte).await {
         Ok(0) => {}
+        // Over a WebSocket the bye is followed by the WebSocket close, which
+        // the carrier reports as the end of the stream.
         Err(error)
             if matches!(carrier, CarrierKind::Ws)
-                && error
-                    .to_string()
-                    .contains("Connection reset without closing handshake") => {}
+                && error.kind() == std::io::ErrorKind::UnexpectedEof => {}
         other => panic!("violation bye must close transport: {other:?}"),
     }
 }

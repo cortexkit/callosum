@@ -304,7 +304,10 @@ async fn violation_during_flush_sends_bye_without_reading_later_input() {
     assert!(matches!(&frames[..], [frame, bye]
         if frame.body == b"finished bytes"
         && matches!(&bye.header, FedHeader::Bye { code, .. } if code == "fed_protocol_violation")));
-    assert_eq!(script.lock().unwrap().bytes.len(), later);
+    // After the bye the closing driver drains the later record off the
+    // carrier so closing cannot reset the connection, but it never decrypts
+    // or delivers it: no event follows `Closed`.
+    assert!(script.lock().unwrap().bytes.is_empty());
     assert!(matches!(
         events.try_recv(),
         Ok(SessionEvent::Closed(CloseReason::Violation { .. }))
@@ -566,4 +569,231 @@ async fn hello_refusal_carries_the_deadline_of_its_exchange() {
         .expect("a refusal that gets a bye has a deadline");
     assert!(started + HELLO_DEADLINE <= deadline && deadline <= Instant::now() + HELLO_DEADLINE);
     assert_eq!(HelloError::Timeout.bye_deadline(), None);
+}
+
+/// Every frame the peer reads until its stream ends, and the error that ended it.
+async fn frames_until_end<R: AsyncRead + Unpin>(
+    peer: &mut R,
+    noise: &mut NoiseSession,
+) -> (Vec<FedFrame>, TransportError) {
+    let mut assembler = FrameAssembler::new(32 * 1024 * 1024);
+    let mut frames = Vec::new();
+    loop {
+        let mut plaintext = Vec::new();
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            noise.recv_chunk(peer, &mut plaintext),
+        )
+        .await
+        .expect("the peer's read did not end")
+        {
+            Ok(_) => frames.extend(assembler.feed(&plaintext).unwrap()),
+            Err(error) => return (frames, error),
+        }
+    }
+}
+
+/// When a closing driver drops its socket with inbound bytes still unread,
+/// the kernel resets the connection instead of closing it and throws away
+/// whatever the driver wrote that has not left the machine yet: the last
+/// frame and the bye. The driver must half-close and drain inbound first.
+#[tokio::test]
+async fn unread_inbound_bytes_do_not_reset_away_the_closing_bye() {
+    const BODY: usize = 192 * 1024;
+    // A small receive buffer at the peer keeps most of our last frame and
+    // the bye queued on our side when the driver closes.
+    let listen = tokio::net::TcpSocket::new_v4().unwrap();
+    listen.set_send_buffer_size(1 << 20).unwrap();
+    listen.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = listen.listen(4).unwrap();
+    let address = listener.local_addr().unwrap();
+    let connect = tokio::net::TcpSocket::new_v4().unwrap();
+    connect.set_recv_buffer_size(4096).unwrap();
+    let (accepted, peer) = tokio::join!(listener.accept(), connect.connect(address));
+    let (mut ours, _) = accepted.unwrap();
+    let mut peer = peer.unwrap();
+    let alice = DeviceKeypair::generate().unwrap();
+    let bob = DeviceKeypair::generate().unwrap();
+    let pinned = [bob.public()];
+    let (our_noise, peer_noise) = tokio::join!(
+        respond(&mut ours, Arc::new(alice.clone()), &pinned),
+        initiate(&mut peer, Arc::new(bob.clone()), alice.public()),
+    );
+    let (mut our_noise, mut peer_noise) = (our_noise.unwrap(), peer_noise.unwrap());
+    let mut our_params = params("alice", INC_A);
+    our_params.keepalive_interval_ms = 60_000;
+    let mut peer_params = params("bob", INC_B);
+    peer_params.keepalive_interval_ms = 60_000;
+    let (negotiated, peer_view) = tokio::join!(
+        exchange_hello(&mut ours, &mut our_noise, &our_params),
+        exchange_hello(&mut peer, &mut peer_noise, &peer_params),
+    );
+    peer_view.unwrap();
+    let (driver, handle, events) =
+        SessionDriver::new(ours, our_noise, negotiated.unwrap(), our_params);
+    let alive = driver.rekey_trigger();
+    let task = tokio::spawn(driver.run());
+
+    // 300 small replies fill the event queue, so the driver stops reading;
+    // 256 KiB of keepalives behind them stay unread in its socket.
+    let mut inbound = Vec::new();
+    for seq in 1..=300u64 {
+        let header = call_frame_header(
+            INC_B,
+            seq,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        let mut record = Vec::new();
+        peer_noise
+            .encrypt_outer_record_into(&encode_frame(&header, b"r").unwrap(), &mut record)
+            .unwrap();
+        inbound.extend_from_slice(&record);
+    }
+    let keepalive = encode_frame(&keepalive_header(None), &[]).unwrap();
+    while inbound.len() < 512 * 1024 {
+        let mut record = Vec::new();
+        peer_noise
+            .encrypt_outer_record_into(&keepalive, &mut record)
+            .unwrap();
+        inbound.extend_from_slice(&record);
+    }
+    let (mut peer_read, mut peer_write) = peer.into_split();
+    let writer = tokio::spawn(async move {
+        let _ = peer_write.write_all(&inbound).await;
+        let _ = peer_write.shutdown().await;
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while events.len() < CHANNEL_DEPTH {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the event queue did not fill");
+
+    handle
+        .send(OutboundFrame {
+            header_json: call_frame_header(
+                INC_A,
+                1,
+                CallFrameKind::Response.as_str(),
+                false,
+                true,
+                false,
+            ),
+            body: vec![b'y'; BODY],
+        })
+        .await
+        .unwrap();
+    handle.bye("fed_shutdown").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while alive.is_live() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the driver did not finish closing");
+
+    let (frames, end) = frames_until_end(&mut peer_read, &mut peer_noise).await;
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [
+                FedFrame { header: FedHeader::CallFrame { .. }, body },
+                FedFrame { header: FedHeader::Bye { code, .. }, .. },
+            ] if body.len() == BODY && code == "fed_shutdown"
+        ),
+        "the peer must read the last frame and the bye before the stream ends; it read {} \
+         frames and the stream ended with {end}",
+        frames.len()
+    );
+    drop(events);
+    writer.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+}
+
+/// Over a WebSocket carrier the closing bye is followed by the WebSocket
+/// close, not by a connection dropped without the closing handshake.
+#[tokio::test]
+async fn websocket_close_follows_the_closing_bye() {
+    let ((ours, our_noise, negotiated), (mut peer, mut peer_noise, _)) =
+        establish_pair(CarrierKind::Ws).await;
+    let (driver, handle, _events) =
+        SessionDriver::new(ours, our_noise, negotiated, params("alice", INC_A));
+    let task = tokio::spawn(driver.run());
+    handle.bye("fed_shutdown").await.unwrap();
+    let (frames, end) = frames_until_end(&mut peer, &mut peer_noise).await;
+    assert!(
+        matches!(
+            frames.as_slice(),
+            [FedFrame { header: FedHeader::Bye { code, .. }, .. }] if code == "fed_shutdown"
+        ),
+        "{frames:?}"
+    );
+    assert!(
+        matches!(end, TransportError::WsClosed { .. }),
+        "the carrier must end with the WebSocket close, not {end}"
+    );
+    drop(peer);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the driver did not finish after the peer went away")
+        .unwrap();
+}
+
+/// A peer that never closes its side holds a closing driver for at most
+/// `CLOSE_LINGER` after the bye.
+#[tokio::test(start_paused = true)]
+async fn closing_linger_is_bounded_when_the_peer_never_closes() {
+    let (driver, handle, mut events, _peer, _noise, script) = scripted_driver().await;
+    script.lock().unwrap().peer_ignores_close = true;
+    handle.bye("fed_shutdown").await.unwrap();
+    let mut run = Box::pin(driver.run());
+    assert!(
+        futures_util::poll!(run.as_mut()).is_pending(),
+        "the driver lingers after its bye"
+    );
+    tokio::time::advance(CLOSE_LINGER - Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(futures_util::poll!(run.as_mut()).is_ready());
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::Closed(CloseReason::LocalBye { code })) if code == "fed_shutdown"
+    ));
+}
+
+/// A peer that keeps sending after our bye is drained for at most
+/// `CLOSE_LINGER_BYTES`, then the driver lets the stream go.
+#[tokio::test(start_paused = true)]
+async fn closing_linger_discards_at_most_its_byte_allowance() {
+    let (driver, handle, _events, _peer, _noise, script) = scripted_driver().await;
+    script.lock().unwrap().peer_ignores_close = true;
+    handle.bye("fed_shutdown").await.unwrap();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    script
+        .lock()
+        .unwrap()
+        .bytes
+        .extend(vec![0u8; 2 * CLOSE_LINGER_BYTES]);
+    assert!(
+        futures_util::poll!(run.as_mut()).is_ready(),
+        "the byte allowance ends the linger without waiting for its timer"
+    );
+    assert_eq!(script.lock().unwrap().bytes.len(), CLOSE_LINGER_BYTES);
+}
+
+/// A fence still ends a close at once, even while it lingers.
+#[tokio::test(start_paused = true)]
+async fn fence_ends_a_lingering_close() {
+    let (driver, handle, _events, _peer, _noise, script) = scripted_driver().await;
+    script.lock().unwrap().peer_ignores_close = true;
+    handle.bye("fed_shutdown").await.unwrap();
+    let mut run = Box::pin(driver.run());
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    handle.fence();
+    assert!(futures_util::poll!(run.as_mut()).is_ready());
 }
