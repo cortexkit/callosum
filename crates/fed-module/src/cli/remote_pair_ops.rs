@@ -713,7 +713,7 @@ async fn add(
     })?;
     let attempt_id =
         hex_id(&opened["attempt_id"]).ok_or_else(|| unreadable("pairing attempt id"))?;
-    let mut events = watch(ops);
+    let mut events = watch(ops, attempt_id);
     let outcome = if interrupted {
         None
     } else {
@@ -735,12 +735,15 @@ async fn add(
 
 type Watch = mpsc::Receiver<Result<Value, ErrorBody>>;
 
-fn watch(ops: &DaemonOps) -> Watch {
+/// Follow one attempt. Naming it keeps its result even when a newer attempt
+/// replaces it on the daemon before this watch reads it.
+fn watch(ops: &DaemonOps, attempt_id: &str) -> Watch {
     let ops = ops.clone();
     let (sender, events) = mpsc::channel(16);
+    let params = json!({"attempt_id": attempt_id});
     tokio::spawn(async move {
         let mut subscription = match ops
-            .subscribe_management(REMOTE_PAIRING_WATCH_OPERATION, json!({}))
+            .subscribe_management(REMOTE_PAIRING_WATCH_OPERATION, params)
             .await
         {
             Ok(subscription) => subscription,

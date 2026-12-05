@@ -1022,6 +1022,126 @@ async fn remote_pair_confirmer_cancel_without_done_ends_result_unknown() {
     assert!(rig.hub.drain(WAIT).await);
 }
 
+/// A watch that names its attempt gets that attempt's own terminal state,
+/// even when a newer attempt replaced it on the shared watch first: while
+/// the watch's delivery was held up, or before the watch subscribed.
+#[tokio::test]
+async fn remote_pair_watch_for_an_attempt_keeps_its_terminal_after_a_retry() {
+    use subc_protocol::Principal;
+    for subscribe_late in [false, true] {
+        let rig = Rig::new();
+        let mut link = rig.control().await;
+        assert!(rig.hub.register(link.control.clone()));
+        let peer = rig.confirmer.public().fingerprint();
+        let device = rig.device.public().fingerprint();
+        let first = rig
+            .hub
+            .open_confirmer(&peer, &device, Class::Phone)
+            .await
+            .unwrap();
+        assert!(matches!(
+            link.next().await,
+            FedHeader::RemotePairOpen { .. }
+        ));
+        let window = wire::Window {
+            id: [9; 16],
+            generation: std::num::NonZeroU64::MIN,
+        };
+        rig.hub
+            .control_frame(&link.control, Frame::Opened(window))
+            .await;
+        let request = serde_json::json!({
+            "method": crate::REMOTE_PAIRING_WATCH_OPERATION,
+            "params": {"attempt_id": first},
+        });
+        let (sender, mut notices) = mpsc::unbounded_channel::<serde_json::Value>();
+        let (release, parked) = tokio::sync::oneshot::channel::<()>();
+        let start = |parked: Option<tokio::sync::oneshot::Receiver<()>>| {
+            let hub = Arc::clone(&rig.hub);
+            let request = request.clone();
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let mut parked = parked;
+                crate::remote_pairing::serve(
+                    Some(&hub),
+                    Some(&Principal::Direct),
+                    &request,
+                    |_| async { Ok(()) },
+                    |body| {
+                        let parked = parked.take();
+                        let sender = sender.clone();
+                        async move {
+                            let _ = sender.send(serde_json::from_slice(&body).unwrap());
+                            // Hold delivery after the first notice.
+                            if let Some(parked) = parked {
+                                let _ = parked.await;
+                            }
+                            true
+                        }
+                    },
+                    std::future::pending(),
+                )
+                .await
+            })
+        };
+        let mut watcher = None;
+        if !subscribe_late {
+            watcher = Some(start(Some(parked)));
+            let notice = timeout(WAIT, notices.recv()).await.unwrap().unwrap();
+            assert_eq!(notice["attempt_id"], first);
+            assert_eq!(notice["state"], "connecting");
+        }
+        // The first attempt ends with the target's grant, and a retry starts.
+        rig.hub
+            .control_frame(
+                &link.control,
+                Frame::Done {
+                    window,
+                    outcome: wire::DoneOutcome::Granted,
+                },
+            )
+            .await;
+        let second = rig
+            .hub
+            .open_confirmer(&peer, &device, Class::Phone)
+            .await
+            .unwrap();
+        assert_ne!(second, first);
+        assert!(matches!(
+            link.next().await,
+            FedHeader::RemotePairOpen { .. }
+        ));
+        let watcher = match watcher {
+            Some(watcher) => {
+                release.send(()).unwrap();
+                watcher
+            }
+            None => start(None),
+        };
+        let outcome = timeout(WAIT, watcher)
+            .await
+            .expect("the named attempt's watch must end with its own terminal state")
+            .unwrap();
+        assert!(matches!(outcome, HandlerOutcome::Streamed));
+        drop(sender);
+        let mut last = None;
+        while let Some(notice) = notices.recv().await {
+            assert_eq!(
+                notice["attempt_id"], first,
+                "subscribe_late={subscribe_late}: the retry's events reached the first attempt's watch: {notice}"
+            );
+            last = Some(notice);
+        }
+        assert_eq!(
+            last.unwrap()["state"],
+            "granted",
+            "subscribe_late={subscribe_late}"
+        );
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
 /// Hold every slot of the target's control queue. The reservations bypass
 /// Tokio's cooperative budget, which would otherwise stop the loop early with
 /// slots still free.

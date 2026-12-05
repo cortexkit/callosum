@@ -82,6 +82,11 @@ struct Clear {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Watch {
+    attempt_id: Option<String>,
+}
 
 fn response(value: Value) -> HandlerOutcome {
     HandlerOutcome::Response(serde_json::to_vec(&value).expect("management response serializes"))
@@ -281,20 +286,38 @@ where
             }
         }
         REMOTE_PAIRING_WATCH_OPERATION => {
-            read!(Empty);
+            let params = read!(Watch);
+            if params
+                .attempt_id
+                .as_deref()
+                .is_some_and(|id| !fingerprint(id))
+            {
+                return error("fed_bad_call");
+            }
             let mut updates = hub.confirmer.subscribe();
+            // With an attempt id the watch follows only that attempt, and once
+            // a newer attempt replaced it, reports its retained terminal state.
+            let mut last: Option<Value> = None;
             loop {
-                let state = updates.borrow_and_update().clone();
-                let state = if state.is_null() {
-                    json!({"state": "idle"})
-                } else {
-                    state
+                let current = updates.borrow_and_update().clone();
+                let state = match params.attempt_id.as_deref() {
+                    None if current.is_null() => json!({"state": "idle"}),
+                    None => current,
+                    Some(id) if current["attempt_id"] == id => current,
+                    Some(id) => match hub.confirmer.retained(id) {
+                        Some(terminal) => terminal,
+                        // Never seen here, or ended too long ago.
+                        None if last.is_none() => return error("fed_pairing_expired"),
+                        None => break,
+                    },
                 };
-                let body = serde_json::to_vec(&state).expect("watch state serializes");
-                tokio::select! {
-                    biased;
-                    () = &mut ended => break,
-                    delivered = emit(body) => if !delivered { break; },
+                if params.attempt_id.is_none() || last.as_ref() != Some(&state) {
+                    let body = serde_json::to_vec(&state).expect("watch state serializes");
+                    tokio::select! {
+                        biased;
+                        () = &mut ended => break,
+                        delivered = emit(body) => if !delivered { break; },
+                    }
                 }
                 if matches!(
                     state["state"].as_str(),
@@ -302,6 +325,7 @@ where
                 ) {
                     break;
                 }
+                last = Some(state);
                 tokio::select! {
                     biased;
                     () = &mut ended => break,

@@ -6,11 +6,21 @@ use tokio::sync::watch;
 /// How long a cancelled attempt waits for the target's final `done` before
 /// it ends as `result_unknown`.
 pub(crate) const CANCEL_RESULT_WAIT: Duration = Duration::from_secs(30);
+/// How many ended attempts keep their terminal state for a watch that
+/// names them.
+const RETAINED_RESULTS: usize = 8;
+/// How long an ended attempt's terminal state stays available.
+const RETAINED_FOR: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub(crate) struct Confirmer {
     current: Mutex<Option<Outgoing>>,
     updates: watch::Sender<Value>,
+    /// Terminal states of recently ended attempts, oldest first, with when
+    /// they ended. `updates` keeps only the newest state, so a newer attempt
+    /// can replace an older one's result before its watch reads it; a watch
+    /// that names its attempt finds the result here.
+    retained: Mutex<std::collections::VecDeque<(String, Value, Instant)>>,
 }
 
 struct Outgoing {
@@ -43,6 +53,11 @@ pub(crate) struct Answer {
 
 impl Confirmer {
     fn publish(&self, outgoing: &Outgoing, state: &str, fields: Value) {
+        self.updates
+            .send_replace(Self::state(outgoing, state, fields));
+    }
+
+    fn state(outgoing: &Outgoing, state: &str, fields: Value) -> Value {
         let mut value = json!({"attempt_id": outgoing.id, "state": state});
         if let Some(fields) = fields.as_object() {
             value
@@ -50,11 +65,23 @@ impl Confirmer {
                 .expect("watch object")
                 .extend(fields.clone());
         }
-        self.updates.send_replace(value);
+        value
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<Value> {
         self.updates.subscribe()
+    }
+
+    /// The terminal state of the recently ended attempt `id`, if it is still
+    /// retained.
+    pub(crate) fn retained(&self, id: &str) -> Option<Value> {
+        let mut retained = self.retained.lock().ok()?;
+        let now = Instant::now();
+        retained.retain(|(_, _, ended)| now < *ended + RETAINED_FOR);
+        retained
+            .iter()
+            .find(|(attempt, _, _)| attempt == id)
+            .map(|(_, state, _)| state.clone())
     }
 
     pub(crate) fn lost(&self, control: &Control) {
@@ -82,7 +109,16 @@ impl Confirmer {
         attempt.leases.take();
         attempt.prompt_ended.cancel();
         attempt.settled.cancel();
-        self.publish(attempt, state, fields);
+        let state = Self::state(attempt, state, fields);
+        // Retain before publishing: a watcher woken by a newer attempt's
+        // state must already find this one's result.
+        if let Ok(mut retained) = self.retained.lock() {
+            if retained.len() == RETAINED_RESULTS {
+                retained.pop_front();
+            }
+            retained.push_back((attempt.id.clone(), state.clone(), Instant::now()));
+        }
+        self.updates.send_replace(state);
     }
 
     /// End a cancelled attempt whose target never sent its final `done`

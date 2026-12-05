@@ -2195,6 +2195,12 @@ new device's side of the ceremony.
   cancel, the attempt ends `result_unknown`, as a batch target does: the
   outcome on T is not known here, so the person should check the device's
   status. It is never a failure, and it frees the attempt for a new one.
+  The optional `attempt_id` (`{"attempt_id":"…"}`) names one attempt: the
+  watch then streams only that attempt's states, without `idle`, and ends with
+  its terminal state even when a newer attempt replaced it first. Callosum
+  keeps the terminal states of the last 8 attempts for 10 minutes; an attempt
+  id that is neither current nor kept gives `fed_pairing_expired`. Without
+  `attempt_id` the watch follows whichever attempt is current, as before.
 - `callosum.remote_pairing_confirm {attempt_id, decision}` takes `confirm` or
   `decline`. Confirm raises the local enrollment prompt; typed confirmation
   uses the explicit `decision: "confirm"` only when the daemon reports that

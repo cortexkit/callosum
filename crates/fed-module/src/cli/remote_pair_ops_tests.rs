@@ -449,7 +449,12 @@ async fn opened(daemon: &mut ScriptedDaemon, device: &str, class: &str) -> Frame
         json!({"attempt_id":ATTEMPT}),
     )
     .await;
-    request(daemon, "callosum.remote_pairing_watch", json!({})).await
+    request(
+        daemon,
+        "callosum.remote_pairing_watch",
+        json!({"attempt_id":ATTEMPT}),
+    )
+    .await
 }
 
 #[tokio::test]
