@@ -7,12 +7,12 @@ use super::*;
 
 /// An activation that is cancelled or unwinds drops the barrier's sender
 /// without sending. Serving admission never opened for that session, so the
-/// wait must close it, queueing a BYE for the peer, instead of reporting the
+/// wait must close it, writing a BYE for the peer, instead of reporting the
 /// barrier as passed and going on to serve.
 #[tokio::test]
 async fn abandoned_startup_barrier_closes_the_session_fenced() {
     let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-    let (session, _driver_events, dispatch, _link) = harness.peer_session(None, None);
+    let (session, mut event_rx, dispatch, _link) = harness.peer_session(None, None);
     let pending = pending_status_queries();
     let (pending_tx, pending_rx) = oneshot::channel();
     pending.lock().await.insert(
@@ -26,9 +26,8 @@ async fn abandoned_startup_barrier_closes_the_session_fenced() {
         session.startup_buffer_policy,
         Arc::clone(&session.shared.startup_buffer_budget),
     );
-    // The event channel stays open, so the dropped barrier is the only thing
-    // the wait can observe.
-    let (_event_tx, mut event_rx) = mpsc::channel(1);
+    // The peer sends nothing, so the dropped barrier is the only thing the
+    // wait can observe until the driver reports that it has closed.
     let (barrier_tx, barrier_rx) = oneshot::channel::<()>();
     drop(barrier_tx);
     let catalog_rx = session.shared.catalog_tx.subscribe();
@@ -326,6 +325,32 @@ async fn shutdown_during_catalog_credit_reacquire_writes_its_bye() {
     shared.shutdown.cancel();
     let bye = peer_bye_after_a_pause(&mut harness).await;
     assert_eq!(bye.as_deref(), Some("fed_shutdown"));
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    harness.cleanup();
+}
+
+/// An activation abandoned before the startup barrier opens writes its bye
+/// before the run loop returns.
+#[tokio::test]
+async fn abandoned_startup_barrier_writes_its_bye() {
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let (barrier_tx, barrier_rx) = oneshot::channel::<()>();
+    let (session, events, _dispatch, _link) = harness.peer_session(
+        Some(StartupBarrier {
+            done: barrier_rx,
+            pending_status: pending_status_queries(),
+        }),
+        None,
+    );
+    hold_driver_writes(&harness).await;
+    let task = harness.spawn_production_session(session, events);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(barrier_tx);
+    let bye = peer_bye_after_a_pause(&mut harness).await;
+    assert_eq!(bye.as_deref(), Some("fed_admission_fenced"));
     timeout(Duration::from_secs(30), task)
         .await
         .unwrap()

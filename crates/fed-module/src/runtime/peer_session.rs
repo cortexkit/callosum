@@ -1314,7 +1314,7 @@ impl PeerSession {
                     // opened. A dropped sender means activation failed, was
                     // cancelled or unwound before that, so this session must close
                     // instead of starting to serve.
-                    Err(_) => return Some(self.startup_barrier_abandoned(&barrier.pending_status).await),
+                    Err(_) => return Some(self.startup_barrier_abandoned(events, &barrier.pending_status).await),
                 },
                 event = events.recv() => match event {
                     Some(SessionEvent::ShareFrame { .. }) => return Some(CloseReason::Violation { what: "share frame on ordinary session".into() }),
@@ -1395,6 +1395,7 @@ impl PeerSession {
     /// serve buffered or later calls.
     async fn startup_barrier_abandoned(
         &self,
+        events: &mut mpsc::Receiver<SessionEvent>,
         pending_status: &PendingStatusQueries,
     ) -> CloseReason {
         pending_status.lock().await.clear();
@@ -1402,11 +1403,11 @@ impl PeerSession {
             "session activation for {} ended without opening the startup barrier; closing fail-closed",
             self.peer().name
         );
-        // A best-effort BYE so the peer can learn why the session ended. The
-        // handle is not fenced, because a fence stops the driver at once and
-        // would drop the queued BYE. The session task still aborts the driver
-        // once this run loop returns, so delivery is not guaranteed.
+        // A BYE so the peer can learn why the session ended. The handle is not
+        // fenced, because a fence stops the driver at once and would drop the
+        // queued BYE.
         self.close_with_bye("fed_admission_fenced").await;
+        Self::await_driver_closed(events).await;
         CloseReason::LocalBye {
             code: "fed_admission_fenced".to_string(),
         }
