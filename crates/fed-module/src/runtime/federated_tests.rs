@@ -108,7 +108,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
         .unwrap();
     assert_ne!(ordinary.selector, second.selector);
     {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         assert_eq!(state.claims.len(), 2);
         assert_eq!(state.claim_creations.len(), 2);
         assert_eq!(state.routes.len(), 2);
@@ -649,7 +649,7 @@ async fn scope_test_manager(
         windows: Arc::default(),
         route_changed: Arc::default(),
         catalog,
-        state: Mutex::new(ScopeState::default()),
+        state: StdMutex::new(ScopeState::default()),
         control: Mutex::new(()),
     });
     (scopes, harness, directory)
@@ -659,7 +659,7 @@ async fn scope_test_manager(
 async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
     let (scopes, mut harness, directory) = scope_test_manager("legacy-selector").await;
     let unpaired = DeviceKeypair::generate().unwrap().public();
-    assert!(scopes.state.lock().await.bases.is_empty());
+    assert!(scopes.state.lock().unwrap().bases.is_empty());
     assert!(scopes.roster.entry(unpaired).is_none());
     assert!(scopes
         .selector_for_provider(unpaired, "legacy-probe")
@@ -690,7 +690,7 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
     let peer = DeviceKeypair::generate().unwrap().public();
     let claim_selector = ScopeSelector::new(scopes.owner.clone(), "claim", Some(1));
     {
-        let mut state = scopes.state.lock().await;
+        let mut state = scopes.state.lock().unwrap();
         state.bases.insert(
             peer,
             BaseScope {
@@ -754,7 +754,7 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
         scopes
             .state
             .lock()
-            .await
+            .unwrap()
             .active_calls(peer, "stub", CallSurfaceKind::Tool),
         2
     );
@@ -768,12 +768,12 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
         scopes
             .state
             .lock()
-            .await
+            .unwrap()
             .active_calls(peer, "stub", CallSurfaceKind::Tool),
         2
     );
     assert_eq!(
-        scopes.state.lock().await.routes.len(),
+        scopes.state.lock().unwrap().routes.len(),
         2,
         "the base route reuses its credit"
     );
@@ -785,7 +785,7 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
         scopes
             .state
             .lock()
-            .await
+            .unwrap()
             .active_calls(peer, "stub", CallSurfaceKind::Tool),
         0
     );
@@ -884,6 +884,14 @@ struct ScriptedScopeControl {
     apply_generations: StdMutex<Vec<u64>>,
     sync_refusal: StdMutex<Option<subc_client_rs::ScopeCallError>>,
     apply_refusal: StdMutex<Option<subc_client_rs::ScopeCallError>>,
+    /// Holds the next `scope.apply` before it answers: the first sender is
+    /// told it arrived, and it answers once the receiver is released.
+    park_next_apply: StdMutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 
 fn scope_test_refusal(code: &str) -> subc_client_rs::ScopeCallError {
@@ -1002,6 +1010,11 @@ impl FederatedScopeControl for ScriptedScopeControl {
         end: Vec<ScopeEnd>,
     ) -> Result<ScopeApplyAck, subc_client_rs::ScopeCallError> {
         self.apply_generations.lock().unwrap().push(generation);
+        let park = self.park_next_apply.lock().unwrap().take();
+        if let Some((arrived, release)) = park {
+            let _ = arrived.send(());
+            let _ = release.await;
+        }
         if let Some(error) = self.apply_refusal.lock().unwrap().take() {
             return Err(error);
         }
@@ -1103,7 +1116,7 @@ async fn seed_scope_test_base(
         .lock()
         .unwrap()
         .insert(record.scope_ref.clone(), record.clone());
-    scopes.state.lock().await.bases.insert(
+    scopes.state.lock().unwrap().bases.insert(
         peer,
         BaseScope {
             record,
@@ -1127,7 +1140,7 @@ async fn seed_scope_test_claim(
             .unwrap()
             .to_string(),
     );
-    let mut state = scopes.state.lock().await;
+    let mut state = scopes.state.lock().unwrap();
     let base = &state.bases[&peer].record;
     let attributes = base
         .attributes
@@ -1209,7 +1222,7 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
             selectors.push(prepared.selector.clone().unwrap());
         }
         assert_eq!(selectors[0], selectors[1]);
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         let record = &state.claims[&(peer, unnamed.to_string())].record;
         assert_eq!(record.scope_ref, selectors[0].scope_ref);
         assert_eq!(
@@ -1218,7 +1231,7 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
             named
         );
     }
-    assert_eq!(scopes.state.lock().await.claims.len(), 2);
+    assert_eq!(scopes.state.lock().unwrap().claims.len(), 2);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
@@ -1299,7 +1312,7 @@ async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts(
     for i in [2, 3, 4] {
         assert_ne!(selectors[0], selectors[i]);
     }
-    assert_eq!(scopes.state.lock().await.claims.len(), 4);
+    assert_eq!(scopes.state.lock().unwrap().claims.len(), 4);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
@@ -1368,7 +1381,7 @@ async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope(
         .await
         .unwrap();
     let (base_carriers, claim_carriers) = {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         (
             state.bases[&peer].record.carriers.len(),
             state.claims[&key].record.carriers.len(),
@@ -1460,7 +1473,7 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
     seed_scope_test_base(&scopes, &control, peer, None).await;
     let key = seed_scope_test_claim(&scopes, &control, peer, "sage", None).await;
     let reference = {
-        let mut state = scopes.state.lock().await;
+        let mut state = scopes.state.lock().unwrap();
         let reference = state.claims[&key].record.scope_ref.clone();
         state.routes.push(ClaimRoute {
             peer,
@@ -1481,7 +1494,7 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
     };
     {
         let started = scopes
-            .begin_eviction(&mut *scopes.state.lock().await, &key)
+            .begin_eviction(&mut *scopes.state.lock().unwrap(), &key)
             .unwrap();
         // Enabled after the close starts, so it fires when the close returns.
         let wake = scopes.close_notifier();
@@ -1505,7 +1518,7 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
             .unwrap()
             .unwrap();
     }
-    let state = scopes.state.lock().await;
+    let state = scopes.state.lock().unwrap();
     assert!(!state.claims.contains_key(&key));
     assert!(state.routes.is_empty());
     assert!(!control.live.lock().unwrap().contains_key(&reference));
@@ -1554,7 +1567,7 @@ async fn federated_claim_regression_lowered_peer_budget_evicts_down_to_the_cap()
         .await
         .unwrap();
     assert_eq!(
-        scopes.state.lock().await.claims.len(),
+        scopes.state.lock().unwrap().claims.len(),
         2,
         "a reduced max_in_flight needs repeated idle eviction before adding a claim"
     );
@@ -1686,7 +1699,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
         Err("fed_busy")
     ));
     {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         assert_eq!(state.uncertain_claims.len(), 1);
         assert_eq!(state.peer_claim_count(peer), 1);
         assert_eq!(state.claim_creations.len(), 1);
@@ -1706,7 +1719,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
         .await
         .unwrap();
     {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         assert!(state.uncertain_claims.is_empty());
         assert_eq!(state.claims.len(), 1);
         assert_ne!(
@@ -1729,7 +1742,7 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     Arc::get_mut(&mut scopes).unwrap().dispatch = Arc::downgrade(&dispatch);
     let peer = DeviceKeypair::generate().unwrap().public();
     {
-        let mut state = scopes.state.lock().await;
+        let mut state = scopes.state.lock().unwrap();
         for index in 0..256 {
             let activity = ClaimActivity::new(tokio::time::Instant::now());
             if index != 0 {
@@ -1752,7 +1765,7 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     // Starting a close never waits for it, so the starter returning (or its
     // caller's deadline passing) cannot end the close or free its credit.
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().await, |route| {
+        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |route| {
             route.module == "module-0"
         })
         .unwrap();
@@ -1761,7 +1774,7 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
         .unwrap()
         .unwrap();
     let task = {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         assert_eq!(state.routes.len(), 256);
         assert_eq!(
             state.route_victim(peer),
@@ -1776,9 +1789,9 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
         "the close has not returned despite the caller's deadline"
     );
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
+        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |_| false)
         .unwrap();
-    assert_eq!(scopes.state.lock().await.routes.len(), 256);
+    assert_eq!(scopes.state.lock().unwrap().routes.len(), 256);
     assert!(
         release.send(()).is_ok(),
         "the close outlives the call that started it"
@@ -1786,14 +1799,14 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     assert!(task.wait().await.closed);
     tokio::time::advance(Duration::from_secs(29)).await;
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
+        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |_| false)
         .unwrap();
-    assert_eq!(scopes.state.lock().await.routes.len(), 256);
+    assert_eq!(scopes.state.lock().unwrap().routes.len(), 256);
     tokio::time::advance(Duration::from_secs(1)).await;
     scopes
-        .close_matching_routes(&mut *scopes.state.lock().await, |_| false)
+        .close_matching_routes(&mut *scopes.state.lock().unwrap(), |_| false)
         .unwrap();
-    assert_eq!(scopes.state.lock().await.routes.len(), 255);
+    assert_eq!(scopes.state.lock().unwrap().routes.len(), 255);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
@@ -1819,7 +1832,7 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
     };
     let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
     let base = {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         let base = &state.bases[&peer].record;
         ScopeSelector::new(
             scopes.owner.clone(),
@@ -1833,7 +1846,7 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
     for agent in ["first", "second", "third"] {
         let key = seed_scope_test_claim(&scopes, &control, peer, agent, None).await;
         let claim = {
-            let state = scopes.state.lock().await;
+            let state = scopes.state.lock().unwrap();
             let record = &state.claims[&key].record;
             ScopeSelector::new(
                 scopes.owner.clone(),
@@ -1846,14 +1859,14 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
             .await;
         assert_eq!(dispatch.route_build_class_count(), 2);
         let eviction = {
-            let mut state = scopes.state.lock().await;
+            let mut state = scopes.state.lock().unwrap();
             scopes.begin_eviction(&mut state, &key).unwrap()
         };
         tokio::time::timeout(Duration::from_secs(60), scopes.finish_eviction(eviction))
             .await
             .unwrap()
             .unwrap();
-        assert!(!scopes.state.lock().await.claims.contains_key(&key));
+        assert!(!scopes.state.lock().unwrap().claims.contains_key(&key));
         assert_eq!(
             dispatch.route_build_class_count(),
             1,
@@ -1892,7 +1905,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
         seed_scope_test_claim(&scopes, &control, evicting, "old", Some(provider.clone())).await;
     seed_scope_test_claim(&scopes, &control, other, "sage", Some(provider.clone())).await;
     {
-        let mut state = scopes.state.lock().await;
+        let mut state = scopes.state.lock().unwrap();
         let reference = state.claims[&old].record.scope_ref.clone();
         state.routes.push(ClaimRoute {
             peer: evicting,
@@ -1960,7 +1973,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
         "the eviction still observes the grace"
     );
     {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         assert_eq!(
             state.peer_claim_count(evicting),
             1,
@@ -1975,10 +1988,109 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
         .unwrap()
         .unwrap();
     {
-        let state = scopes.state.lock().await;
+        let state = scopes.state.lock().unwrap();
         assert!(!state.claims.contains_key(&old));
         assert_eq!(state.peer_claim_count(evicting), 1);
     }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A daemon `scope.apply` that has not answered must not hold another
+/// device's call. Creating one computer's claim scope waits on the daemon;
+/// a phone's call on its own installed base scope needs no scope change and
+/// binds its route meanwhile.
+#[tokio::test]
+async fn parked_scope_apply_does_not_hold_another_devices_unrelated_call() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("parked-scope-apply").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let computer = seed_scope_test_peer(&scopes, &directory);
+    let phone = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    seed_scope_test_base(&scopes, &control, computer, Some(provider.clone())).await;
+    seed_scope_test_base(&scopes, &control, phone, Some(provider)).await;
+    let phone_base = control
+        .live
+        .lock()
+        .unwrap()
+        .values()
+        .find(|record| {
+            record
+                .attributes
+                .federated
+                .as_ref()
+                .is_some_and(|facts| facts.peer_fingerprint == phone.fingerprint())
+        })
+        .cloned()
+        .expect("the phone's base scope is live");
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *control.park_next_apply.lock().unwrap() = Some((arrived_tx, release_rx));
+    let creating = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move {
+            scopes
+                .prepare_claim(
+                    computer,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(&serde_json::json!({"kind":"agent","agent_id":"sage"})),
+                    None,
+                    64,
+                    32,
+                )
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), arrived_rx)
+        .await
+        .expect("the claim creation reaches the daemon")
+        .unwrap();
+
+    let selector = ScopeSelector::new(
+        scopes.owner.clone(),
+        &phone_base.scope_ref,
+        Some(phone_base.scope_epoch),
+    );
+    let lease = tokio::time::timeout(
+        Duration::from_secs(30),
+        scopes.bind_route(
+            phone,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-phone:peer", "fed"),
+            Some(selector),
+            false,
+        ),
+    )
+    .await
+    .expect("another device's scope.apply must not hold this bind")
+    .expect("the phone's base scope is current");
+    assert!(scopes.route_lease_is_open(&lease).await);
+    assert!(
+        !creating.is_finished(),
+        "the claim creation is still waiting for the daemon"
+    );
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), creating)
+        .await
+        .expect("the claim creation finishes once the daemon answers")
+        .unwrap()
+        .expect("the claim scope is created");
+    drop(lease);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
