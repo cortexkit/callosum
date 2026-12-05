@@ -675,10 +675,28 @@ impl AcceptRouter {
         drop(self.route_task(stream, session));
     }
 
+    pub(super) fn route_from_listener(
+        &self,
+        stream: TcpStream,
+        session: NoiseSession,
+        handoff: Arc<super::listener::ListenerHandoff>,
+    ) {
+        drop(self.route_task_with_handoff(stream, session, Some(handoff)));
+    }
+
     pub(super) fn route_task(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+    ) -> crate::blocking::BlockingTask<()> {
+        self.route_task_with_handoff(stream, session, None)
+    }
+
+    fn route_task_with_handoff(
+        &self,
+        stream: TcpStream,
+        session: NoiseSession,
+        handoff: Option<Arc<super::listener::ListenerHandoff>>,
     ) -> crate::blocking::BlockingTask<()> {
         // Each routing job holds the socket until its durable checks finish. If
         // those stall, sockets that keep authenticating would each start one
@@ -698,7 +716,7 @@ impl AcceptRouter {
         let router = self.clone();
         crate::blocking::start_blocking("accepted socket routing", move || {
             let _permit = permit;
-            router.route_checked(stream, session)
+            router.route_checked_with_handoff(stream, session, handoff.as_deref());
         })
     }
 
@@ -726,7 +744,17 @@ impl AcceptRouter {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
+        self.route_checked_with_handoff(stream, session, None);
+    }
+
+    fn route_checked_with_handoff(
+        &self,
+        stream: TcpStream,
+        session: NoiseSession,
+        handoff: Option<&super::listener::ListenerHandoff>,
+    ) {
         let remote_endpoint = stream
             .peer_addr()
             .map(RemoteEndpoint::Inbound)
@@ -809,15 +837,22 @@ impl AcceptRouter {
             // Keep this handoff bounded so a stalled peer runtime cannot build
             // an unbounded backlog of authenticated sockets. The dropped socket
             // is logged because it had already completed Noise authentication.
-            match tx.try_send((Box::new(stream), session, remote_endpoint)) {
-                Ok(()) => {}
-                Err(error) => {
-                    let reason = match error {
+            let send = || {
+                tx.try_send((Box::new(stream), session, remote_endpoint))
+                    .err()
+                    .map(|error| match error {
                         mpsc::error::TrySendError::Full(_) => "its accept queue was full",
                         mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
-                    };
-                    self.log_accept_drop(peer_static, reason);
-                }
+                    })
+            };
+            // Routing can outlive the listener while it waits on SQLite. The
+            // last check is here, immediately before the peer queue handoff.
+            let refusal = match handoff {
+                Some(handoff) => handoff.if_open(send).flatten(),
+                None => send(),
+            };
+            if let Some(reason) = refusal {
+                self.log_accept_drop(peer_static, reason);
             }
         }
     }

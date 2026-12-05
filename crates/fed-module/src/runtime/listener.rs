@@ -1,5 +1,37 @@
 use super::*;
 
+pub(super) struct ListenerHandoff {
+    shutdown: CancellationToken,
+    stopped: StdMutex<bool>,
+}
+
+impl ListenerHandoff {
+    fn new(shutdown: CancellationToken) -> Self {
+        Self {
+            shutdown,
+            stopped: StdMutex::new(false),
+        }
+    }
+
+    pub(super) fn if_open<T>(&self, handoff: impl FnOnce() -> T) -> Option<T> {
+        let stopped = self.stopped.lock().ok()?;
+        // A handoff that passes the final check just before the shared token
+        // is cancelled is treated like one completed before shutdown. The
+        // downstream session teardown already handles those connections.
+        if *stopped || self.shutdown.is_cancelled() {
+            return None;
+        }
+        Some(handoff())
+    }
+
+    fn close(&self) {
+        *self
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    }
+}
+
 pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     keypair: &Arc<DeviceKeypair>,
@@ -117,7 +149,7 @@ where
     let mut delay = Duration::from_millis(100);
     let mut last_log = None;
     loop {
-        match tokio::select! { result = accept() => result, () = shutdown.cancelled() => return None }
+        match tokio::select! { biased; () = shutdown.cancelled() => return None, result = accept() => result }
         {
             Ok(accepted) => return Some(accepted),
             Err(error) => {
@@ -191,10 +223,13 @@ pub(super) async fn run_listener_with_pairing_limits(
     // Lifetime refused-handshake totals for the health snapshot. The
     // listener keeps counting under its own lock; health only reads.
     health.set_inbound_source_limits(source_limits.clone());
+    let handoff = Arc::new(ListenerHandoff::new(shutdown.clone()));
+    let mut handshakes = tokio::task::JoinSet::new();
     loop {
+        while handshakes.try_join_next().is_some() {}
         let Some((stream, addr)) = accept_with_backoff(|| listener.accept(), &shutdown).await
         else {
-            return;
+            break;
         };
         // Over the source's or the process-wide half-open cap: the stream is
         // dropped unread and unanswered (fed-wire §3.4).
@@ -215,7 +250,8 @@ pub(super) async fn run_listener_with_pairing_limits(
         let probe_watch = probe_watch.clone();
         let pairing_limits = pairing_limits.clone();
         let accepted_at = tokio::time::Instant::now();
-        tokio::spawn(async move {
+        let handoff = Arc::clone(&handoff);
+        handshakes.spawn(async move {
             // The process-wide permit and `source_slot` are both released when
             // this task ends: routed, failed, timed out or closed.
             let _permit = permit;
@@ -250,7 +286,7 @@ pub(super) async fn run_listener_with_pairing_limits(
             // failures are conspicuous; malformed traffic remains debug-only.
             match result {
                 Ok(Ok(Some((stream, session)))) => {
-                    if let Some(accepted) = session.remote_pairing {
+                    let _ = handoff.if_open(|| if let Some(accepted) = session.remote_pairing {
                         drop(_permit);
                         drop(source_slot);
                         let hub = Arc::clone(&remote_pairing);
@@ -277,8 +313,8 @@ pub(super) async fn run_listener_with_pairing_limits(
                             Arc::clone(&router.inner.grant_publisher),
                         ));
                     } else {
-                        router.route(stream.into_inner(), session.noise);
-                    }
+                        router.route_from_listener(stream.into_inner(), session.noise, Arc::clone(&handoff));
+                    });
                 }
                 Ok(Ok(None)) => {
                     tracing::debug!(target: "runtime", "accepted attributed WAN reachability probe from {addr}");
@@ -310,4 +346,6 @@ pub(super) async fn run_listener_with_pairing_limits(
             }
         });
     }
+    handoff.close();
+    handshakes.shutdown().await;
 }
