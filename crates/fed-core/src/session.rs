@@ -1584,7 +1584,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_wait_observer: None,
                 catalog_credits,
                 peer_catalog_slot: Arc::new(Semaphore::new(1)),
-                record_reader: OuterRecordReadState::new(),
+                record_reader: OuterRecordReadState::buffered(),
                 plaintext_scratch: Vec::new(),
                 frame_scratch: Vec::new(),
                 outbound_record_scratch: Vec::with_capacity(4 + MAX_NOISE_MESSAGE),
@@ -3801,7 +3801,10 @@ mod tests {
         let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
         let mut run = Box::pin(driver.run());
         assert!(futures_util::poll!(run.as_mut()).is_pending());
-        script_record(&script, &mut noise, &[]);
+        // The carrier hands over the empty record alone, so the driver could
+        // only see the valid record by reading past the empty one.
+        let empty = script_record(&script, &mut noise, &[]);
+        script.lock().unwrap().cuts.push_back(empty);
         script_record(
             &script,
             &mut noise,
@@ -8756,6 +8759,105 @@ mod tests {
         assert!(
             elapsed >= Duration::from_secs(120) && elapsed <= Duration::from_secs(140),
             "the 4 MiB frame was closed after {elapsed:?}, not near its 128 s budget"
+        );
+        drop(wire);
+        task.abort();
+    }
+
+    /// Counts the reads that returned bytes.
+    struct CountingReads<S> {
+        inner: S,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for CountingReads<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let before = buf.filled().len();
+            let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if result.is_ready() && buf.filled().len() > before {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+            }
+            result
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for CountingReads<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, bytes)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// Small records waiting back to back on the carrier are read many per
+    /// carrier read, not two reads (length prefix, then payload) per record.
+    #[tokio::test]
+    async fn back_to_back_small_records_share_carrier_reads() {
+        const RECORDS: usize = 2000;
+        let ((mut wire, mut noise, _), (stream, driver_noise, negotiated)) =
+            establish_pair_with_capacity(
+                CarrierKind::Tcp,
+                params("alice", INC_A),
+                params("bob", INC_B),
+                8 << 20,
+            )
+            .await;
+        // Every record is queued before the driver first reads.
+        let keepalive = encode_frame(&keepalive_header(None), &[]).unwrap();
+        for _ in 0..RECORDS {
+            noise.send_all(&mut wire, &keepalive).await.unwrap();
+        }
+        let header = call_frame_header(
+            INC_A,
+            1,
+            CallFrameKind::Response.as_str(),
+            false,
+            true,
+            false,
+        );
+        noise
+            .send_all(&mut wire, &encode_frame(&header, b"done").unwrap())
+            .await
+            .unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (driver, _handle, mut events) = SessionDriver::new(
+            CountingReads {
+                inner: stream,
+                reads: Arc::clone(&reads),
+            },
+            driver_noise,
+            negotiated,
+            params("bob", INC_B),
+        );
+        let task = tokio::spawn(driver.run());
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&event, Some(SessionEvent::Frame(frame)) if frame.body == b"done"),
+            "{}",
+            event_summary(&event)
+        );
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(
+            reads * 8 <= RECORDS,
+            "{reads} carrier reads for {} small records",
+            RECORDS + 1
         );
         drop(wire);
         task.abort();

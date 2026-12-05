@@ -285,11 +285,14 @@ async fn violation_during_flush_sends_bye_without_reading_later_input() {
         .unwrap();
     let mut run = Box::pin(driver.run());
     assert!(futures_util::poll!(run.as_mut()).is_pending());
-    script_record(
+    // The carrier hands over the malformed record alone, so the later record
+    // stays on it unless the driver keeps reading after the violation.
+    let malformed = script_record(
         &script,
         &mut noise,
         &encode_frame(br#"{"type":0}"#, &[]).unwrap(),
     );
+    script.lock().unwrap().cuts.push_back(malformed);
     let later = script_record(
         &script,
         &mut noise,
