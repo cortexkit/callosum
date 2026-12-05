@@ -483,12 +483,19 @@ impl RendezvousRuntime {
                     let universe = target.universe(catalog);
                     let (edit, access, refused) = if let Some(changes) = changes {
                         let preview = model::preview(&universe, previous, changes);
-                        let mut next = previous.to_vec();
-                        next.extend_from_slice(&preview.choices);
-                        let changed = !preview.choices.is_empty();
+                        let next = model::merge_choices(previous, preview.choices);
+                        let changed = next != previous;
                         let access = target.access(&universe, revision + u64::from(changed), &next);
                         let edit = if changed {
-                            DeviceAccessEdit::Append(preview.choices)
+                            let keep = previous
+                                .iter()
+                                .zip(&next)
+                                .take_while(|(old, new)| old == new)
+                                .count();
+                            DeviceAccessEdit::ReplaceTail {
+                                keep,
+                                choices: next[keep..].to_vec(),
+                            }
                         } else {
                             DeviceAccessEdit::Unchanged
                         };

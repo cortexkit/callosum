@@ -649,6 +649,33 @@ async fn device_access_watch_emits_full_bodies_on_catalog_and_choice_changes() {
 }
 
 #[tokio::test]
+async fn a_second_identical_off_switch_does_not_append_or_advance_revision() {
+    let mut f = Fixture::new();
+    f.install(false);
+    f.save("off-first", vec![operation("read", false)]).await;
+    let choices = || {
+        f.inventory
+            .shared
+            .store
+            .device_access_choices(f.key)
+            .unwrap()
+            .unwrap()
+    };
+    let first = choices();
+    let revision = first.revision;
+    f.save("off-again", vec![operation("read", false)]).await;
+    let repeated = f
+        .inventory
+        .shared
+        .store
+        .device_access_choices(f.key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(repeated.choices, first.choices);
+    assert_eq!(repeated.revision, revision);
+}
+
+#[tokio::test]
 async fn device_access_repair_fences_a_stale_desktop_revision() {
     let mut f = Fixture::new();
     f.install(false);

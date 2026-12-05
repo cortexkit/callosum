@@ -1,6 +1,7 @@
 use super::*;
 use crate::subc::{ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface};
 use serde_json::{json, Value};
+use std::sync::atomic::AtomicU64;
 use subc_client_rs::HandlerOutcome;
 
 const READ: &str = "callosum.own_declared_operations_read";
@@ -13,6 +14,7 @@ struct SwitchPeer {
     runtime: Arc<RendezvousRuntime>,
     session_task: tokio::task::JoinHandle<CloseReason>,
     seq: u64,
+    next_request_id: AtomicU64,
     cases: Vec<Value>,
 }
 
@@ -180,6 +182,7 @@ impl SwitchPeer {
             runtime,
             session_task,
             seq: 0,
+            next_request_id: AtomicU64::new(0),
             cases: vec![],
         }
     }
@@ -290,11 +293,12 @@ impl SwitchPeer {
 
     async fn set_tool(&self, name: &str, enabled: bool) {
         let revision = self.choices().revision;
+        let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let result = device_access::handle_value(
             Some(&self.runtime),
             Some(&subc_protocol::Principal::Direct),
             &json!({"method":SAVE, "params":{"fingerprint":self.harness.peer_public.fingerprint(),
-                "revision":revision,"request_id":format!("request-{revision}"),"changes":[{"module":"remote", "surface":"tool", "name":name, "enabled":enabled}]}}),
+                "revision":revision,"request_id":format!("request-{request_id}"),"changes":[{"module":"remote", "surface":"tool", "name":name, "enabled":enabled}]}}),
         )
         .await;
         assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");

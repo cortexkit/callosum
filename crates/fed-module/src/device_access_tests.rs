@@ -80,6 +80,54 @@ fn names(ids: &[&str]) -> BTreeSet<Operation> {
 }
 
 #[test]
+fn compact_choice_history_replays_identically_after_catalog_changes() {
+    let rule = |change| Choice {
+        change,
+        also_on: BTreeSet::new(),
+        also_off: BTreeSet::new(),
+        refused: BTreeSet::new(),
+    };
+    let mut group = rule(Change::Group(GroupChange {
+        module: "m".into(),
+        group: "read".into(),
+        enabled: true,
+    }));
+    group.refused.insert(id("b"));
+    let mut enable = rule(change("a", true));
+    enable.also_on = names(&["other/c", "b"]);
+    let mut disable = rule(change("b", false));
+    disable.also_off.insert(id("a"));
+    let history = vec![
+        rule(change("other/d", false)),
+        rule(change("other/d", true)),
+        rule(Change::Module(ModuleChange {
+            module: "other".into(),
+            enabled: false,
+        })),
+        group,
+        enable,
+        disable,
+        rule(change("b", false)),
+    ];
+    let compact = merge_choices(&[], history.clone());
+    assert_eq!(compact.len(), history.len() - 2);
+
+    let before = inputs();
+    let mut after = inputs();
+    after.members.get_mut(&id("a")).unwrap().facts.requires = vec![requirement("other/d")];
+    after.members.get_mut(&id("b")).unwrap().facts.group = None;
+    after
+        .members
+        .insert(id("fresh"), member(Kind::Read, Some("read"), &["other/d"]));
+    for universe in [&before, &after] {
+        assert_eq!(
+            evaluate(universe, &history).enabled,
+            evaluate(universe, &compact).enabled
+        );
+    }
+}
+
+#[test]
 fn default_and_transitive_on_and_off() {
     let universe = inputs();
     assert_eq!(
