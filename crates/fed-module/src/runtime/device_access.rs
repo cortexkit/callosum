@@ -236,6 +236,25 @@ impl AccessCatalog {
                 },
             );
         }
+        if class == DeviceClass::Phone {
+            for operation in builtin_phone_vault_operations() {
+                let Some(facts) = self.facts.get(&operation.module).and_then(|module| {
+                    module
+                        .operations
+                        .get(&(operation.surface, operation.name.clone()))
+                }) else {
+                    continue;
+                };
+                members
+                    .entry(operation)
+                    .and_modify(|member| member.source = Source::Both)
+                    .or_insert_with(|| Member {
+                        source: Source::Declared,
+                        facts: facts.clone(),
+                        unavailable: (!release_phone).then_some(Reason::ReleaseBuildRequired),
+                    });
+            }
+        }
         let audience = if class == DeviceClass::Phone {
             PhoneAudience::Phone
         } else {
@@ -282,6 +301,16 @@ impl AccessCatalog {
             catalog: Arc::clone(&self.facts),
         }
     }
+}
+
+pub(super) fn builtin_phone_vault_operations() -> impl Iterator<Item = Operation> {
+    fed_core::profile::PHONE_VAULT_OPERATIONS
+        .iter()
+        .map(|name| Operation {
+            module: "claustrum".into(),
+            surface: Surface::Management,
+            name: (*name).into(),
+        })
 }
 
 fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
@@ -397,7 +426,7 @@ impl RendezvousRuntime {
         let admission = self.device_access_admission(key);
         let authority = admission
             .as_ref()
-            .map(|admission| admission.authority_snapshot());
+            .map(|admission| admission.authority_snapshot_for_device_access());
         let (name, profile) = self
             .shared
             .sharing

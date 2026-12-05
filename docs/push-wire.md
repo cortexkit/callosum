@@ -1565,13 +1565,21 @@ its `first_party` marker. The daemon uses requested declarations for a verified
 spawn that declares it does not host third-party code; otherwise it uses the
 approved set. Duplicate entries combine their audiences.
 
+Connected Devices itself supplies one built-in declaration: the management
+operations on its fixed `PHONE_VAULT_OPERATIONS` list for the vault (`claustrum`).
+Only a phone whose current session proved a release build gets them from this
+source. They have individual off switches under the vault module. They use the
+existing vault route and its checks, not a module-declaration digest; they do
+not allow the vault to offer its own declarations. A remote-paired phone's
+vault hold applies to this source too (see `callosum.vault_hold_clear` below).
+
 The device's profile and eligible declarations are the ceiling for access.
-Saved switches can narrow either source. A declaration-only request must reach the same spawn,
+Saved switches can narrow either source. A module-declaration-only request must reach the same spawn,
 incarnation and effective declaration digest that granted it. A mismatch fails
 as retryable, never sent, and triggers a catalog reread. A route served by a
 child process that a module starts under its own id prefix carries no such
 digest, so a declaration admits nothing on it. Changes take effect through the live permission update without
-disconnecting the phone. A declaration-only request, whether a tool, a watch, or
+disconnecting the phone. A module-declaration-only request, whether a tool, a watch, or
 a plain or framed management call, is sent once on the route whose target was
 checked; it is never reopened or resent on another route. A management reply
 keeps its binary flag exactly as on a profile-granted call. A declaration-only
@@ -1826,16 +1834,20 @@ missing fields, wrong types and unknown fields receive `fed_bad_request`.
 Request and reply bodies on callosum's local management surface:
 
 ```json
-{"method":"callosum.pairing_qr_open","params":{"class":"phone","expose_profile":"mobile"}}
+{"method":"callosum.pairing_qr_open","params":{"class":"phone"}}
 ```
 
 ```json
 {"window_id":42,"qr_payload":"<exact QR text>","expires_at_ms":1792500300000}
 ```
 
-`class` is `phone|sim|app`, and `expose_profile` must name an existing profile group,
-exactly as for `ck callosum pair --qr`; an unknown group returns `fed_bad_request`
-without replacing the current window. A signed, account-bound device snapshot
+`class` is `phone|sim|app`. Omit `expose_profile` to pair without a permission
+group. The device then gets only its eligible declared operations, subject to
+its device-access switches; simulators have no eligible declarations. If given,
+`expose_profile` must name an existing group, as with `ck callosum pair --qr
+--group <group>` (also `--expose-profile`). The group adds to the declarations;
+an unknown group returns `fed_bad_request` without replacing the current window.
+A signed, account-bound device snapshot
 and a LAN IPv4 listener are required. The payload is the exact encoded string
 the CLI renders, accepted by the existing QR decoder, not an image or a second
 envelope. It contains a fresh pairing secret: render it locally, never log it.
@@ -1843,6 +1855,9 @@ envelope. It contains a fresh pairing secret: render it locally, never log it.
 Opening expires any existing open, claimed or pending window. Invalid options
 do not replace the existing window. The QR expires after five minutes; a
 claimed handshake has the existing two-minute confirmation deadline.
+
+See [`pairing-qr-ops-v1`](../test-vectors/pairing-qr-ops-v1) for generated open
+requests and outcomes with and without a group.
 
 For `pair --qr --attest`, pass `attest` (the fingerprint of a verified paired
 phone) instead of `class` and `expose_profile`. Only that phone can claim the
@@ -2179,9 +2194,13 @@ new device's side of the ceremony.
   actions are omitted from its catalog and refuse with `fed_not_exposed`.
 
 T chooses the initial permission group from its stored `phone` or `app`
-assignment, set with `ck callosum remote-pair set-profile`. Each assignment
-names an existing group; a missing assignment disallows that class. The T
-device inventory and watch mark held phones with `vault_held: true`; computer
+assignment, if any, set with `ck callosum remote-pair set-profile`. With no
+assignment the new device gets only its eligible declared operations, subject
+to its device-access switches. An assignment adds the group's operations to
+those declarations. If the assignment or its contents changed since open,
+the grant is refused and the person can retry. The permission for C to confirm
+this class is required whether or not T has an assignment. The T device
+inventory and watch mark held phones with `vault_held: true`; computer
 rows with remote pairing activity list `remote_pairing.confirm_classes` and
 `remote_pairing.confirmed_devices` (fingerprints).
 

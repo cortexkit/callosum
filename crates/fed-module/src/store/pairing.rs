@@ -133,7 +133,7 @@ pub struct QrWindow {
     pub id: i64,
     pub psk: [u8; 32],
     pub class: String,
-    pub group: String,
+    pub group: Option<String>,
     pub expires_at_ms: u64,
     pub state: String,
     pub peer: Option<PublicKey>,
@@ -167,7 +167,7 @@ pub(crate) struct QrApproval {
     peer: Option<String>,
     name: Option<String>,
     class: String,
-    group: String,
+    group: Option<String>,
     proof: Option<[u8; 65]>,
     attest_target: Option<String>,
 }
@@ -276,7 +276,7 @@ fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Opti
 /// The columns `window_row` maps, in its order.
 macro_rules! window_columns {
     () => {
-        "id, psk, device_class, expose_group, expires_at_ms, state,
+        "id, psk, device_class, NULLIF(expose_group, ''), expires_at_ms, state,
          peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials, attest_public_key,
          attest_target_pubkey"
     };
@@ -535,7 +535,7 @@ pub(crate) fn qr_cli_open_managed(
     path: &Path,
     psk: &[u8; 32],
     class: &str,
-    group: &str,
+    group: Option<&str>,
     attest: Option<&str>,
     now: u64,
 ) -> Result<i64, StoreError> {
@@ -556,7 +556,9 @@ pub(crate) fn qr_cli_open_managed(
             }
             Ok(("phone".into(), String::new(), Some(target)))
         } else {
-            Ok((class.to_owned(), group.to_owned(), None))
+            // The window column is not nullable. An empty string represents
+            // no group and cannot name a stored permission group.
+            Ok((class.to_owned(), group.unwrap_or_default().to_owned(), None))
         }
     })
 }
@@ -840,7 +842,7 @@ pub(crate) fn qr_cli_confirm_managed(
                             .unwrap_or_else(|| peer.fingerprint()[..8].to_owned()),
                         address: None,
                         bind_session: String::new(),
-                        permission_group: Some(row.group.clone()),
+                        permission_group: row.group.clone(),
                     },
                 )?;
             }

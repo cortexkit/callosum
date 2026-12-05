@@ -46,10 +46,49 @@ impl VaultPeer {
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);
-        let local = sender_local_catalog(1, vec![sender_local_module(
-            "claustrum".into(), vec![],
-            fed_core::profile::PHONE_VAULT_OPERATIONS.iter().map(|name| (*name).into()).collect(),
-        )]);
+        let mut local = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "claustrum".into(),
+                vec![],
+                fed_core::profile::PHONE_VAULT_OPERATIONS
+                    .iter()
+                    .copied()
+                    .chain(["secret.read"])
+                    .map(str::to_owned)
+                    .collect(),
+            )],
+        );
+        use crate::subc::{
+            ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
+        };
+        // A live declaration from the consumed service is not the source of
+        // either the built-in grant or any extra vault operation.
+        local.phone_declarations = Arc::new(BTreeMap::from([(
+            "claustrum".into(),
+            ModulePhoneDeclaration {
+                module_name: "Vault".into(),
+                incarnation: Some("daemon".into()),
+                spawn: Some(7),
+                effective_digest: Some("b".repeat(64)),
+                management_descriptions: Default::default(),
+                operations: ["secret.home", "secret.read"]
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            (PhoneOperationSurface::Management, name.into()),
+                            PhoneOperation {
+                                audiences: BTreeSet::from([
+                                    PhoneAudience::Phone,
+                                    PhoneAudience::App,
+                                ]),
+                                ..PhoneOperation::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            },
+        )]));
         harness.register_access_catalog(&session, &local);
         dispatch.set_scripted_outcome(DispatchOutcome::Response {
             body: b"vault reply".to_vec(),
@@ -136,9 +175,115 @@ impl VaultPeer {
 
 fn assert_refused(frame: &crate::forwarder::OutboundCallFrame) {
     assert_eq!(
+        frame.kind,
+        "error",
+        "{:?}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["code"],
         "fed_not_exposed"
     );
+}
+
+#[tokio::test]
+async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_actions() {
+    let mut peer = VaultPeer::new(Some(DeviceClass::Phone), false).await;
+    let proof = peer
+        .harness
+        .admission
+        .session_release_build(peer.session.admission_generation);
+    proof.store(true, Ordering::Release);
+    peer.release_build.store(true, Ordering::Release);
+    let authority = peer.harness.admission.authority_snapshot();
+    assert!(authority
+        .declaration_fence("claustrum", CallSurfaceKind::Management, "secret.home")
+        .is_none());
+    for (seq, operation) in fed_core::profile::PHONE_VAULT_OPERATIONS.iter().enumerate() {
+        assert_eq!(
+            peer.call(seq as u64 + 2, operation).await.body,
+            b"vault reply",
+            "{operation}"
+        );
+    }
+    assert_refused(&peer.call(12, "secret.read").await);
+
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&peer.session.shared));
+    let key = peer.harness.peer_public;
+    let entry = peer.harness.store.roster_entry(key).unwrap().unwrap();
+    runtime.publish_roster_entry_startup(key, entry);
+    // Building the test runtime registers a second admission. Send switch
+    // updates to the one used by the session under test.
+    peer.session
+        .shared
+        .sharing
+        .register(&peer.harness.store, key, &peer.harness.admission)
+        .unwrap();
+    peer.session.shared.health.track_release_build(key, &proof);
+    let fingerprint = key.fingerprint();
+    let runtime = &runtime;
+    let handle = |method, params| async move {
+        let reply = device_access::handle_value(
+            Some(runtime),
+            Some(&subc_protocol::Principal::Direct),
+            &serde_json::json!({"method":method,"params":params}),
+        )
+        .await;
+        let subc_client_rs::HandlerOutcome::Response(body) = reply else {
+            panic!("expected a device-access response: {reply:?}");
+        };
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    };
+    let read = handle(
+        device_access::READ,
+        serde_json::json!({"fingerprint":fingerprint}),
+    )
+    .await;
+    let modules = read["modules"].as_array().unwrap();
+    assert_eq!(modules.len(), 1);
+    assert_eq!(modules[0]["module"], "claustrum");
+    let operations = modules[0]["operations"].as_array().unwrap();
+    assert_eq!(operations.len(), 10);
+    for name in fed_core::profile::PHONE_VAULT_OPERATIONS {
+        let row = operations.iter().find(|row| row["name"] == *name).unwrap();
+        assert_eq!(row["surface"], "management");
+        assert_eq!(row["source"], "declared");
+        assert_eq!(row["state"], "on");
+    }
+    let saved = handle(
+        device_access::SAVE,
+        serde_json::json!({"fingerprint":fingerprint,
+            "revision":read["revision"], "request_id":"vault-off", "changes":[
+            {"module":"claustrum","surface":"management","name":"secret.home","enabled":false}]
+        }),
+    )
+    .await;
+    assert_eq!(saved["refused"], serde_json::json!([]));
+    assert_refused(&peer.call(13, "secret.home").await);
+    assert_eq!(peer.call(14, "secret.deposit").await.body, b"vault reply");
+    let before = peer.harness.admission.authority_snapshot();
+    let may_start_deposit = || {
+        peer.harness
+            .admission
+            .final_start(
+                &peer.session.peer,
+                CallSurfaceKind::Management,
+                "claustrum",
+                "secret.deposit",
+                &before,
+            )
+            .is_some()
+    };
+    assert!(may_start_deposit());
+    proof.store(false, Ordering::Release);
+    peer.release_build.store(false, Ordering::Release);
+    assert!(
+        !may_start_deposit(),
+        "final start must not reuse the earlier proof"
+    );
+    assert_eq!(peer.call(15, "secret.deposit").await.kind, "error");
+    assert_eq!(peer.dispatch.dispatched_calls(), 11);
+    peer.cleanup();
 }
 
 #[tokio::test]
@@ -164,13 +309,25 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
     peer.cleanup();
 }
 
-async fn vault_peer_with_hold() -> (VaultPeer, mpsc::Receiver<SessionEvent>) {
+async fn vault_peer_with_hold(
+    exposed: bool,
+    release: bool,
+) -> (VaultPeer, mpsc::Receiver<SessionEvent>) {
     let (mut peer, events) = VaultPeer::with_events(
         Some(DeviceClass::Phone),
-        true,
+        exposed,
         Arc::new(AtomicBool::new(false)),
     )
     .await;
+    if release {
+        let proof = peer
+            .harness
+            .admission
+            .session_release_build(peer.session.admission_generation);
+        proof.store(true, Ordering::Release);
+        peer.session.release_build = Arc::clone(&proof);
+        peer.release_build = proof;
+    }
     let key = peer.harness.peer_public;
     let store = Arc::clone(&peer.harness.store);
     let path = peer.harness.root.join("store.db");
@@ -204,7 +361,7 @@ async fn vault_peer_with_hold() -> (VaultPeer, mpsc::Receiver<SessionEvent>) {
 }
 
 pub(crate) async fn held_vault_dispatch_case() -> serde_json::Value {
-    let (mut peer, _events) = vault_peer_with_hold().await;
+    let (mut peer, _events) = vault_peer_with_hold(true, false).await;
     let request = serde_json::json!({"method": "secret.home", "params": {}});
     let frame = peer.call_request(1, request.clone()).await;
     assert_refused(&frame);
@@ -234,7 +391,16 @@ pub(crate) async fn held_vault_dispatch_case() -> serde_json::Value {
 
 #[tokio::test]
 async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_until_cleared() {
-    let (mut peer, events) = vault_peer_with_hold().await;
+    assert_remote_pair_vault_hold(true, false).await;
+}
+
+#[tokio::test]
+async fn remote_pair_vault_hold_applies_to_built_in_operations_for_a_release_phone() {
+    assert_remote_pair_vault_hold(false, true).await;
+}
+
+async fn assert_remote_pair_vault_hold(exposed: bool, release: bool) {
+    let (mut peer, events) = vault_peer_with_hold(exposed, release).await;
     let key = peer.harness.peer_public;
     let store = Arc::clone(&peer.harness.store);
     let local = sender_local_catalog(
@@ -257,10 +423,15 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
     let mut passes = peer.session.snapshot_passes_completed.subscribe();
     let mut harness = peer.harness;
     let task = harness.spawn_production_session(peer.session, events);
-    assert_eq!(
-        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
-        serde_json::json!([])
-    );
+    let (_, held_catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+    let held_modules = held_catalog["modules"].as_array().unwrap();
+    if release {
+        assert!(held_modules
+            .iter()
+            .all(|module| module["module_id"] != "claustrum"));
+    } else {
+        assert!(held_modules.is_empty());
+    }
     tokio::time::timeout(
         Duration::from_secs(30),
         passes.wait_for(|passes| *passes >= 2),
@@ -271,11 +442,16 @@ async fn remote_pair_vault_hold_withholds_catalog_and_fences_final_dispatch_unti
 
     let generation = store.remote_pair_vault_hold(key).unwrap().unwrap();
     assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
-    let modules = catalog_frame(harness.next_peer_catalog_frame().await).1["modules"].clone();
-    assert_eq!(
-        modules[0]["management"]["operations"][0]["name"],
-        "secret.home"
-    );
+    let (_, cleared_catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+    let modules = cleared_catalog["modules"].as_array().unwrap();
+    let vault = modules
+        .iter()
+        .find(|module| module["module_id"] == "claustrum")
+        .expect("the vault is advertised once the hold is cleared");
+    if !release {
+        assert_eq!(&modules[0], vault);
+    }
+    assert_eq!(vault["management"]["operations"][0]["name"], "secret.home");
     shutdown.cancel();
     task.await.unwrap();
     drop((store, peer.forwarder, peer.output, peer.dispatch));

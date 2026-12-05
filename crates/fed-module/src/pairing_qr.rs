@@ -119,12 +119,12 @@ fn failure(error: impl std::fmt::Display) -> CliError {
 fn open_managed(
     store: &Path,
     class: &str,
-    group: &str,
+    group: Option<&str>,
     attest: Option<&str>,
     listen_addr: &str,
 ) -> Result<OpenedWindow, CliError> {
     let own = load_own_public_key(Some(store.to_path_buf()))?;
-    if attest.is_none() {
+    if let Some(group) = group {
         let profile = read_device_policy(store)?;
         if !profile.expose_profiles.contains_key(group) {
             return Err(CliError::unknown_expose_profile(group));
@@ -253,7 +253,7 @@ impl PairingQr {
         };
         let (class, group, attest) =
             match (p.class, p.expose_profile, p.attest) {
-                (Some(class), Some(group), None)
+                (Some(class), group, None)
                     if matches!(class.as_str(), "phone" | "sim" | "app") =>
                 {
                     (class, group, None)
@@ -264,13 +264,13 @@ impl PairingQr {
                 {
                     (
                         "phone".into(),
-                        String::new(),
+                        None,
                         Some(fingerprint.to_ascii_lowercase()),
                     )
                 }
                 _ => return error(
                     "fed_bad_request",
-                    "supply a class and permission group, or the fingerprint of a phone to attest",
+                    "supply a class with an optional permission group, or the fingerprint of a phone to attest",
                 ),
             };
         let this = self.clone();
@@ -278,7 +278,7 @@ impl PairingQr {
             open_managed(
                 &this.store,
                 &class,
-                &group,
+                group.as_deref(),
                 attest.as_deref(),
                 &this.listen_addr.to_string(),
             )
@@ -475,13 +475,17 @@ impl PairingQr {
         let summary = if row.attest_target.is_some() {
             attest_prompt(&row, key)
         } else {
+            let access = match row.group.as_deref() {
+                Some(group) => format!("with \"{}\" access", display_safe(group)),
+                None if row.class == "sim" => "with no operations shared".to_owned(),
+                None => "with the actions its modules declare".to_owned(),
+            };
             format!(
-                "Pair \"{}\" (key {} {}) as a {} with \"{}\" access{}?",
+                "Pair \"{}\" (key {} {}) as a {} {access}{}?",
                 display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
                 &fingerprint[..4],
                 &fingerprint[4..8],
                 row.class,
-                display_safe(&row.group),
                 row.release_build_suffix()
             )
         };
@@ -823,6 +827,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_without_permission_groups_qr_grants_phone() {
+        crate::runtime::assert_group_free_pairing_access(
+            crate::roster::DeviceClass::Phone,
+            |key| async move {
+                let mut f = Fixture::new();
+                f.phone = key;
+                f.seed(&[key]);
+                pair_without_group(&f).await;
+                f
+            },
+        )
+        .await;
+    }
+
+    async fn pair_without_group(f: &Fixture) {
+        assert!(f.store.device_configuration().unwrap().groups.is_empty());
+        let service = PairingQr::from_store(
+            f.path.clone(),
+            f.store.clone(),
+            "192.168.1.20:43123".parse().unwrap(),
+        );
+        let opened = reply(
+            service
+                .open(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"class":"phone"}}),
+                )
+                .await,
+        );
+        let id = opened["window_id"].as_i64().unwrap();
+        let payload =
+            QrPayload::parse(opened["qr_payload"].as_str().unwrap(), now_ms() / 1000).unwrap();
+        assert_eq!(f.row(id).psk, derive_psk(f.local.public(), &payload.secret));
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        f.store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap();
+        assert_eq!(
+            reply(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":WORDS}}),
+                        |prompt| async move {
+                            assert!(prompt.contains("actions its modules declare"), "{prompt}");
+                            Ok(())
+                        },
+                    )
+                    .await
+            ),
+            json!({"result":"granted"})
+        );
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_open_ops_vectors_match_handlers() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let mut cases = Vec::new();
+        for (id, params) in [
+            ("without-group", json!({"class":"phone"})),
+            (
+                "named-group",
+                json!({"class":"app", "expose_profile":"mobile"}),
+            ),
+            (
+                "unknown-group",
+                json!({"class":"phone", "expose_profile":"missing"}),
+            ),
+        ] {
+            let request = json!({"method":crate::PAIRING_QR_OPEN_OPERATION, "params":params});
+            let outcome = match service.open(Some(&Principal::Direct), &request).await {
+                HandlerOutcome::Response(body) if id != "unknown-group" => {
+                    let mut body: Value = serde_json::from_slice(&body).unwrap();
+                    let payload =
+                        QrPayload::parse(body["qr_payload"].as_str().unwrap(), now_ms() / 1000)
+                            .unwrap();
+                    assert_eq!(payload.computer_key, f.local.public());
+                    assert!(body["window_id"].as_i64().unwrap() > 0);
+                    assert_eq!(
+                        body["expires_at_ms"].as_u64().unwrap() / 1000,
+                        u64::from(payload.expiry_unix)
+                    );
+                    // Keep the response fields and types, but not the live QR
+                    // secret, host name, window counter or clock reading.
+                    body["qr_payload"] = json!("<exact QR text>");
+                    body["window_id"] = json!(42);
+                    body["expires_at_ms"] = json!(1792500300000u64);
+                    json!({"response":body})
+                }
+                HandlerOutcome::Error { code, message } if id == "unknown-group" => {
+                    assert_eq!(code, "fed_bad_request");
+                    json!({"error":{"code":code,"message":message}})
+                }
+                other => panic!("unexpected outcome for {id}: {other:?}"),
+            };
+            cases.push(json!({"id":id,"request":request,"outcome":outcome}));
+        }
+        let generated = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
+        if let Some(path) = std::env::var_os("WRITE_PAIRING_QR_OPS_VECTORS") {
+            std::fs::write(path, generated).unwrap();
+        } else {
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test-vectors/pairing-qr-ops-v1/ops.json"
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+        }
+    }
+
+    #[tokio::test]
     async fn open_payload_decodes_and_replaces_prior_window() {
         let f = Fixture::new();
         let service = setup(&f);
@@ -838,7 +956,7 @@ mod tests {
         assert_eq!(row.expires_at_ms, opened["expires_at_ms"]);
         assert_eq!(u64::from(payload.expiry_unix), row.expires_at_ms / 1000);
         assert_eq!(row.class, "phone");
-        assert_eq!(row.group, "mobile");
+        assert_eq!(row.group.as_deref(), Some("mobile"));
         assert_eq!(f.row(old).state, "expired");
         assert_eq!(row.state, "open");
         for params in [
@@ -866,7 +984,14 @@ mod tests {
         let f = Fixture::new();
         let service = setup(&f);
         let missing = f.dir.join("missing.db");
-        assert!(open_managed(&missing, "phone", "mobile", None, "192.168.1.20:43123").is_err());
+        assert!(open_managed(
+            &missing,
+            "phone",
+            Some("mobile"),
+            None,
+            "192.168.1.20:43123"
+        )
+        .is_err());
         assert!(!missing.exists(), "QR open must not create its own store");
 
         let conn = rusqlite::Connection::open(&f.path).unwrap();
