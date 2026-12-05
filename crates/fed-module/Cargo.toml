@@ -111,6 +111,9 @@ netlink-sys = "0.8.8"
 netlink-packet-core = "0.7.0"
 netlink-packet-route = "0.17.1"
 
+[target.'cfg(windows)'.dependencies]
+winnet = { path = "../winnet" }
+
 [dev-dependencies]
 subc-config = "0.1.14"
 # The integration tests run the `ck-callosum` binary with the

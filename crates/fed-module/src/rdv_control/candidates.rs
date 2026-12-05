@@ -1492,14 +1492,84 @@ fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInte
 
 #[cfg(windows)]
 fn ipv6_address_flags_by_interface(
-    _interfaces: &[default_net::Interface],
+    interfaces: &[default_net::Interface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
-    // Windows exposes IPv6 privacy origin and deprecation lifetime through
-    // the IP Helper API. That reader is deferred until it can be executed on
-    // a Windows test runner. Without those flags rotating privacy addresses
-    // cannot be distinguished from stable dial targets, so withhold IPv6
-    // rather than guess; IPv4 and relay remain usable.
-    Err("Windows IPv6 address flags are unavailable".into())
+    let snapshot = winnet::ipv6_snapshot(interfaces.iter().map(|interface| interface.index))
+        .map_err(|error| format!("read Windows unicast address table: {error}"))?;
+    let mut by_address: HashMap<_, Vec<_>> = HashMap::new();
+    for row in &snapshot.addresses {
+        by_address.entry(row.address).or_default().push(row);
+    }
+    let mut adapter_counts = HashMap::new();
+    for network in interfaces.iter().flat_map(|interface| &interface.ipv6) {
+        *adapter_counts.entry(network.addr).or_insert(0_u32) += 1;
+    }
+
+    let mut observed = HashMap::<_, HashSet<_>>::new();
+    let mut flags = Ipv6AddressFlagsByInterface::default();
+    for interface in interfaces {
+        // default-net exposes the Windows IPv4 index, which need not equal
+        // the IPv6 index. LUID identifies the adapter in both families.
+        let luid = snapshot.interface_luids.get(&interface.index);
+        for network in &interface.ipv6 {
+            let Some(rows) = by_address.get(&network.addr) else {
+                continue;
+            };
+            let mut matching = rows.iter().filter(|row| match luid {
+                Some(luid) => *luid == row.interface_luid,
+                // An IPv6-only adapter can lack an IPv4 index. Only use an
+                // address match if it identifies one adapter in both snapshots.
+                None => adapter_counts[&network.addr] == 1,
+            });
+            let Some(row) = matching.next().filter(|_| matching.next().is_none()) else {
+                continue;
+            };
+            let Some((temporary, deprecated)) = classify_windows_ipv6_flags(row) else {
+                continue;
+            };
+            let address = IpAddr::V6(network.addr);
+            observed
+                .entry(interface.name.clone())
+                .or_default()
+                .insert(address);
+            if temporary {
+                flags
+                    .temporary
+                    .entry(interface.name.clone())
+                    .or_default()
+                    .insert(address);
+            }
+            if deprecated {
+                flags
+                    .deprecated
+                    .entry(interface.name.clone())
+                    .or_default()
+                    .insert(address);
+            }
+        }
+    }
+    flags.observed = Some(observed);
+    Ok(flags)
+}
+
+#[cfg(windows)]
+fn classify_windows_ipv6_flags(row: &winnet::Ipv6Address) -> Option<(bool, bool)> {
+    use winnet::{DadState, SuffixOrigin};
+
+    let deprecated = match row.dad_state {
+        DadState::Preferred => row.preferred_lifetime == 0,
+        DadState::Deprecated => true,
+        _ => return None,
+    };
+    let temporary = match row.suffix_origin {
+        SuffixOrigin::Random => true,
+        SuffixOrigin::Manual
+        | SuffixOrigin::WellKnown
+        | SuffixOrigin::Dhcp
+        | SuffixOrigin::LinkLayerAddress => false,
+        SuffixOrigin::Unknown => return None,
+    };
+    Some((temporary, deprecated))
 }
 
 #[cfg(any(target_os = "linux", test))]

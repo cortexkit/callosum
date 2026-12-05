@@ -195,8 +195,8 @@ impl SocketDeviceBinder for NativeSocketDeviceBinder {
         }
         #[cfg(windows)]
         {
-            let _ = (socket, interface);
-            windows_interface_binding_unavailable()
+            winnet::bind_ipv4_unicast(socket, interface.index)
+                .map_err(|error| format!("could not bind socket to {}: {error}", interface.name))
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
         {
@@ -207,14 +207,6 @@ impl SocketDeviceBinder for NativeSocketDeviceBinder {
             )
         }
     }
-}
-
-#[cfg(any(windows, test))]
-fn windows_interface_binding_unavailable() -> Result<(), String> {
-    // Keep the request fail-closed until socket2 offers a safe Windows
-    // IP_UNICAST_IF setter. The IPv4 interface index must use network byte order;
-    // a multicast option or an unbound connection would not pin this route.
-    Err("interface-bound rendezvous requests are unavailable: no safe Windows IP_UNICAST_IF API exists yet".to_string())
 }
 
 #[cfg(test)]
@@ -4466,11 +4458,34 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn windows_binding_without_safe_api_refuses_unbound_fallback() {
-        let error = windows_interface_binding_unavailable()
-            .expect_err("Windows requests must refuse rather than use an unbound socket");
-        assert!(error.contains("no safe Windows IP_UNICAST_IF API"));
+    fn windows_mapping_refuses_an_unbound_fallback_for_an_invalid_index() {
+        let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let mut bind = interface();
+        bind.index = 0;
+        NativeSocketDeviceBinder
+            .bind(&socket, &bind)
+            .expect_err("the zero index must not clear binding and allow an unbound request");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mapping_binds_an_ipv4_socket_to_the_loopback_interface() {
+        let loopback = default_net::get_interfaces()
+            .into_iter()
+            .find(|interface| {
+                interface
+                    .ipv4
+                    .iter()
+                    .any(|network| network.addr.is_loopback())
+            })
+            .expect("Windows loopback interface is required for the native bind test");
+        let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let mut bind = interface();
+        bind.name = loopback.name;
+        bind.index = loopback.index;
+        NativeSocketDeviceBinder.bind(&socket, &bind).unwrap();
     }
 
     #[tokio::test]

@@ -6614,6 +6614,40 @@ fn linux_native_ipv6_flag_dump_is_complete() {
         .any(|addresses| addresses.contains(&"::1".parse::<IpAddr>().unwrap())));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_candidate_native_flags_can_read_windows_address_table() {
+    let interfaces = default_net::get_interfaces();
+    assert!(ipv6_address_flags_by_interface(&interfaces)
+        .unwrap()
+        .observed
+        .is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_candidate_flags_withhold_temporary_and_unclassified_addresses() {
+    use winnet::{DadState, Ipv6Address, SuffixOrigin};
+
+    let mut row = Ipv6Address {
+        address: "fd12:3456:789a::19".parse().unwrap(),
+        interface_luid: 7,
+        dad_state: DadState::Preferred,
+        suffix_origin: SuffixOrigin::Manual,
+        preferred_lifetime: 60,
+    };
+    assert_eq!(classify_windows_ipv6_flags(&row), Some((false, false)));
+    row.suffix_origin = SuffixOrigin::Random;
+    assert_eq!(classify_windows_ipv6_flags(&row), Some((true, false)));
+    row.suffix_origin = SuffixOrigin::Unknown;
+    assert_eq!(classify_windows_ipv6_flags(&row), None);
+    row.suffix_origin = SuffixOrigin::Manual;
+    row.dad_state = DadState::Tentative;
+    assert_eq!(classify_windows_ipv6_flags(&row), None);
+    row.dad_state = DadState::Deprecated;
+    assert_eq!(classify_windows_ipv6_flags(&row), Some((false, true)));
+}
+
 #[test]
 fn ipv4_wildcard_never_publishes_ipv6() {
     let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
