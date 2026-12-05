@@ -1701,4 +1701,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE qr_credential_selector ADD COLUMN vault INTEGER NOT NULL DEFAULT 0 CHECK (vault IN (0, 1));
          ",
     },
+    Migration {
+        version: 83,
+        statements: "
+            CREATE INDEX IF NOT EXISTS rdv_join_notices_acknowledged_age
+                ON rdv_join_notices (acked_at_ms, join_event_id) WHERE acked_at_ms IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS qr_pairing_windows_terminal_age
+                ON qr_pairing_windows (MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + 120000), id)
+                WHERE state IN ('granted','declined','expired');
+        ",
+    },
 ];

@@ -1,5 +1,22 @@
 use super::*;
 
+macro_rules! acked_notices_for_prune {
+    () => {
+        "SELECT join_event_id FROM rdv_join_notices n
+         WHERE acked_at_ms < ?1 AND NOT EXISTS (
+             SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)
+         ORDER BY acked_at_ms, join_event_id LIMIT ?2"
+    };
+}
+
+// Match the indexed retention expression exactly. If the pending lifetime
+// changes, the new expression needs a new migration rather than a bound parameter.
+const _: () = assert!(QR_PENDING_MS == 120_000);
+const QR_WINDOWS_FOR_PRUNE: &str = "SELECT id FROM qr_pairing_windows
+     WHERE state IN ('granted','declined','expired')
+       AND MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + 120000) < ?1
+     ORDER BY MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + 120000), id LIMIT ?2";
+
 impl AuditEvent {
     pub(crate) fn refusal_detail(code: &str, payload_len: Option<usize>) -> String {
         let mut detail = serde_json::json!({ "code": code });
@@ -280,30 +297,41 @@ impl FedStore {
         batch_rows: u64,
     ) -> Result<u64, StoreError> {
         let limit = decimal_sql_value(batch_rows, "pairing retention batch_rows")?;
+        if limit == 0 {
+            return Ok(0);
+        }
+        let due = self.store.with_conn(|conn| {
+            for selection in [acked_notices_for_prune!(), QR_WINDOWS_FOR_PRUNE] {
+                if conn
+                    .prepare_cached(counted_sql(selection))?
+                    .exists(rusqlite::params![cutoff_ms, 1])?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        if !due {
+            return Ok(0);
+        }
         with_maybe_write_transaction(self, |tx| {
             let notices = tx.execute(
-                "DELETE FROM rdv_join_notices WHERE join_event_id IN (
-                    SELECT join_event_id FROM rdv_join_notices n
-                    WHERE acked_at_ms < ?1 AND NOT EXISTS (
-                        SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)
-                    ORDER BY acked_at_ms, join_event_id LIMIT ?2)",
+                concat!(
+                    "DELETE FROM rdv_join_notices WHERE join_event_id IN (",
+                    acked_notices_for_prune!(),
+                    ")"
+                ),
                 rusqlite::params![cutoff_ms, limit],
             )?;
             // Pending confirmation can outlive the advertised open-window
             // expiry. Use the later of expiry and the pending deadline so a
             // recently completed ceremony retains its diagnostics for a window.
             let ids = {
-                let mut select = tx.prepare(
-                    "SELECT id FROM qr_pairing_windows
-                     WHERE state IN ('granted','declined','expired')
-                     AND MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + ?3) < ?1
-                     ORDER BY id LIMIT ?2",
-                )?;
+                let mut select = tx.prepare_cached(QR_WINDOWS_FOR_PRUNE)?;
                 let rows = select
-                    .query_map(
-                        rusqlite::params![cutoff_ms, limit, QR_PENDING_MS as i64],
-                        |row| row.get::<_, i64>(0),
-                    )?
+                    .query_map(rusqlite::params![cutoff_ms, limit], |row| {
+                        row.get::<_, i64>(0)
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 rows
             };
