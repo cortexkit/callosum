@@ -1020,6 +1020,31 @@ fn qr_confirm_attest(
 }
 
 impl FedStore {
+    /// Retire every QR window past its lifetime or pending deadline at `now`
+    /// (expired, secret cleared, audited), as its session or a watcher would.
+    /// A window nobody claimed or watches has neither, so retention runs this
+    /// before its cleanup. Only the clock retires a window here; an account
+    /// binding change is left to the window's owner. Takes the write lock
+    /// only when a window is due. Returns whether it retired anything.
+    pub(crate) fn qr_settle_due_windows(&self, now: u64) -> Result<bool, StoreError> {
+        let due = self.store.with_conn(|conn| {
+            conn.prepare_cached(concat!(
+                "SELECT EXISTS(SELECT 1 FROM qr_pairing_windows WHERE ",
+                due_windows!(),
+                ")"
+            ))?
+            .query_row(
+                rusqlite::params![sql_integer(now)?, false, sql_integer(QR_PENDING_MS)?],
+                |row| row.get::<_, bool>(0),
+            )
+        })?;
+        if !due {
+            return Ok(false);
+        }
+        with_write_transaction(self, |tx| expire(tx, now, false))?;
+        Ok(true)
+    }
+
     /// Recover windows before accepting connections. Unclaimed QR windows can
     /// still be used, but the previous process cannot deliver a pending result.
     pub fn recover_pairing_windows(&self, now: u64) -> Result<(), StoreError> {

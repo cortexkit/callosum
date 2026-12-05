@@ -58,6 +58,38 @@ fn idle_pairing_diagnostics_retention_does_not_open_writer() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A QR window nobody claimed or watches is never retired by a session or a
+/// watcher. The retention pass settles it once its lifetime has passed
+/// (expired, secret cleared), then removes it after the diagnostics cutoff.
+#[test]
+fn pairing_retention_settles_an_expired_unwatched_qr_window() {
+    use rusqlite::OptionalExtension;
+    let root = temp_dir("unwatched-qr-window");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    store.store.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state)
+             VALUES (randomblob(32), 'phone', 'phone', 1000, 2000, 'open')", [],
+        )?;
+        Ok(())
+    }).unwrap();
+    let row = |store: &FedStore| {
+        store.store.with_conn(|conn| {
+            conn.query_row("SELECT state, psk FROM qr_pairing_windows", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .optional()
+        }).unwrap()
+    };
+    // Past the window's lifetime but not the diagnostics cutoff.
+    store.prune_pairing_diagnostics_batch(500, 3000, 512).unwrap();
+    assert_eq!(row(&store), Some(("expired".to_owned(), vec![0; 32])));
+    store.prune_pairing_diagnostics_batch(999_999, 999_999, 512).unwrap();
+    assert_eq!(row(&store), None);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn append_notifications_are_batched_and_failed_appends_do_not_wake() {
     let root = temp_dir("append-wakes");
