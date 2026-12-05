@@ -378,7 +378,8 @@ async fn parked_mutation(widen_back: bool) {
         s.apply(&base_exposure());
     }
     release_tx.send(()).unwrap();
-    s.terminal(10, Some("fed_admission_fenced")).await;
+    // The fence trips before admission, so nothing ran: a retryable fed_busy.
+    s.terminal(10, Some("fed_busy")).await;
     assert_eq!(
         s.dispatch.dispatched_calls(),
         0,

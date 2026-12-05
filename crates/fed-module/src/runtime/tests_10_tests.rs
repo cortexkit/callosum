@@ -386,7 +386,21 @@
             terminal.kind, "error",
             "a call whose final-start fence fails must be refused, not dispatched"
         );
-        assert_eq!(frame_error_code(&terminal), "fed_admission_fenced");
+        // Nothing was admitted, so the refusal is one the calling machine
+        // settles as never sent, and may retry.
+        assert_eq!(frame_error_code(&terminal), "fed_busy");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&terminal.body).unwrap()["message"],
+            "authority changed before admission; retry"
+        );
+        assert_eq!(
+            cortexkit_fed_client::ledgered_terminal_disposition(
+                &effect,
+                CallFrameKind::Error,
+                &terminal.body
+            ),
+            LedgeredTerminalDisposition::NotSent
+        );
         assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 0);
         assert!(matches!(
             harness.store.ledger_lookup(&harness.peer_fp, &effect),
@@ -415,7 +429,7 @@
                 Arc::clone(&dispatch), ledger_admission, Arc::clone(&harness.store), harness.peer_fp.clone(),
                 Arc::clone(&link.execution_budget), Duration::from_millis(peer.ledger_dispatch_max_ms), true,
                 session.negotiated.peer_max_body_bytes, Some(Arc::clone(&harness.admission)),
-                session.shared.catalog_tx.subscribe(), out));
+                crate::forwarder::test_catalog_watch(), out));
             let permit = harness.admission.inbound_permit(session.admission_generation, session.authority_generation).unwrap();
             let watch = SessionSubscriptionAuthority { admission: Arc::clone(&harness.admission), session_generation: session.admission_generation };
             assert!(watch.still_exposed(&peer, "remote", "watch", &permit.snapshot).is_ok());

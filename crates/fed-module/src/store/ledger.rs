@@ -1087,63 +1087,29 @@ impl FedStore {
 
     /// Apply all confirmations from one frame atomically. A frame exceeding the
     /// per-incarnation range limit is ignored without affecting its other fields.
+    ///
+    /// An origin may repeat the same confirmations on every call. A frame that
+    /// would leave the stored ranges as they are is answered from a read, with
+    /// no write transaction and so no commit, unless orphan releases are
+    /// queued for the peer: those ride on the next ledger write.
     pub fn ledger_apply_confirmed_ranges(
         &self,
         peer_fp: &str,
         ranges: &[fed_core::frame::ConfirmedRange],
     ) -> Result<(), StoreError> {
-        self.with_ledger_transaction(peer_fp, |conn| {
-            let mut updates: std::collections::BTreeMap<String, Vec<(u64, u64)>> =
-                std::collections::BTreeMap::new();
-            for range in ranges {
-                let Some(meta) = query_ledger_meta(conn, peer_fp, &range.incarnation)? else {
-                    continue;
-                };
-                let Some(high) = meta.high_water_seq else {
-                    continue;
-                };
-                let start = meta
-                    .expired_floor_seq
-                    .map_or(range.from, |floor| range.from.max(floor.saturating_add(1)));
-                let end = range.to.min(high);
-                if start > end {
-                    continue;
-                }
-                let current = match updates.entry(range.incarnation.clone()) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(query_confirmed_ranges(conn, peer_fp, &range.incarnation)?)
-                    }
-                };
-                let mut cursor = start;
-                let mut orphans = conn.prepare_cached(
-                    "SELECT seq FROM dedup_ledger
-                     WHERE peer_fp = ?1 AND incarnation = ?2
-                       AND seq BETWEEN ?3 AND ?4 AND state = 'admitted'
-                       AND outcome_kind IS NULL ORDER BY seq",
-                )?;
-                let orphan_seqs = orphans.query_map(
-                    rusqlite::params![
-                        peer_fp,
-                        range.incarnation,
-                        sql_seq(start, "confirmed range start")?,
-                        sql_seq(end, "confirmed range end")?
-                    ],
-                    |row| row.get::<_, i64>(0),
-                )?;
-                for orphan in orphan_seqs {
-                    let orphan = nonnegative_i64(orphan?, "dedup_ledger.seq")?;
-                    if cursor < orphan {
-                        current.push((cursor, orphan - 1));
-                    }
-                    cursor = orphan + 1;
-                }
-                if cursor <= end {
-                    current.push((cursor, end));
-                }
-                merge_confirmed_ranges(current);
+        if self.pending_release_keys(peer_fp)?.is_empty() {
+            let writes_nothing = self.store.with_read(|conn| {
+                Ok(confirmed_range_updates_write_nothing(
+                    &confirmed_range_updates(conn, peer_fp, ranges)?,
+                ))
+            })?;
+            if writes_nothing {
+                return Ok(());
             }
-            if updates.values().any(|ranges| ranges.len() > 64) {
+        }
+        self.with_ledger_transaction(peer_fp, |conn| {
+            let updates = confirmed_range_updates(conn, peer_fp, ranges)?;
+            if updates.values().any(|update| update.merged.len() > 64) {
                 return Ok(());
             }
             let mut delete = conn.prepare(
@@ -1153,9 +1119,12 @@ impl FedStore {
                 "INSERT INTO ledger_confirmed_ranges (peer_fp, incarnation, from_seq, to_seq)
                  VALUES (?1, ?2, ?3, ?4)",
             )?;
-            for (incarnation, merged) in updates {
+            for (incarnation, update) in updates {
+                if update.stored == update.merged {
+                    continue;
+                }
                 delete.execute(rusqlite::params![peer_fp, incarnation])?;
-                for (from, to) in merged {
+                for (from, to) in update.merged {
                     insert.execute(rusqlite::params![
                         peer_fp,
                         incarnation,
@@ -1576,6 +1545,92 @@ fn query_confirmed_ranges(
         ))
     })?;
     rows.collect()
+}
+
+/// One incarnation's confirmed ranges as stored, and as they would be after a
+/// frame's confirmations are merged in.
+struct ConfirmedRangeUpdate {
+    stored: Vec<(u64, u64)>,
+    merged: Vec<(u64, u64)>,
+}
+
+/// The stored and merged ranges for every incarnation a frame's
+/// confirmations touch, following the fed-wire §8.8 rules: a range is ignored
+/// without a high-water mark, clipped to that mark and above the expired
+/// floor, and split around admitted rows that have no outcome.
+fn confirmed_range_updates(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    ranges: &[fed_core::frame::ConfirmedRange],
+) -> rusqlite::Result<std::collections::BTreeMap<String, ConfirmedRangeUpdate>> {
+    let mut updates: std::collections::BTreeMap<String, ConfirmedRangeUpdate> =
+        std::collections::BTreeMap::new();
+    for range in ranges {
+        let Some(meta) = query_ledger_meta(conn, peer_fp, &range.incarnation)? else {
+            continue;
+        };
+        let Some(high) = meta.high_water_seq else {
+            continue;
+        };
+        let start = meta
+            .expired_floor_seq
+            .map_or(range.from, |floor| range.from.max(floor.saturating_add(1)));
+        let end = range.to.min(high);
+        if start > end {
+            continue;
+        }
+        let update = match updates.entry(range.incarnation.clone()) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let stored = query_confirmed_ranges(conn, peer_fp, &range.incarnation)?;
+                entry.insert(ConfirmedRangeUpdate {
+                    merged: stored.clone(),
+                    stored,
+                })
+            }
+        };
+        let current = &mut update.merged;
+        let mut cursor = start;
+        let mut orphans = conn.prepare_cached(
+            "SELECT seq FROM dedup_ledger
+             WHERE peer_fp = ?1 AND incarnation = ?2
+               AND seq BETWEEN ?3 AND ?4 AND state = 'admitted'
+               AND outcome_kind IS NULL ORDER BY seq",
+        )?;
+        let orphan_seqs = orphans.query_map(
+            rusqlite::params![
+                peer_fp,
+                range.incarnation,
+                sql_seq(start, "confirmed range start")?,
+                sql_seq(end, "confirmed range end")?
+            ],
+            |row| row.get::<_, i64>(0),
+        )?;
+        for orphan in orphan_seqs {
+            let orphan = nonnegative_i64(orphan?, "dedup_ledger.seq")?;
+            if cursor < orphan {
+                current.push((cursor, orphan - 1));
+            }
+            cursor = orphan + 1;
+        }
+        if cursor <= end {
+            current.push((cursor, end));
+        }
+        merge_confirmed_ranges(current);
+    }
+    Ok(updates)
+}
+
+/// True when applying these updates would change nothing: every merged set
+/// equals what is stored, or one exceeds the per-key limit, which makes the
+/// whole frame's confirmations an ignore.
+fn confirmed_range_updates_write_nothing(
+    updates: &std::collections::BTreeMap<String, ConfirmedRangeUpdate>,
+) -> bool {
+    updates.values().any(|update| update.merged.len() > 64)
+        || updates
+            .values()
+            .all(|update| update.stored == update.merged)
 }
 
 fn merge_confirmed_ranges(ranges: &mut Vec<(u64, u64)>) {

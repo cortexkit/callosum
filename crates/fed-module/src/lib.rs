@@ -147,6 +147,11 @@ mod logger_name_tests {
     const LOGGING_FILES: &[(&str, &str, &str)] = &[
         ("blocking.rs", include_str!("blocking.rs"), "blocking"),
         ("forwarder.rs", include_str!("forwarder.rs"), "forwarder"),
+        (
+            "forwarder/audit_queue.rs",
+            include_str!("forwarder/audit_queue.rs"),
+            "forwarder",
+        ),
         ("ledger.rs", include_str!("ledger.rs"), "ledger"),
         ("main.rs", include_str!("main.rs"), "callosum"),
         (

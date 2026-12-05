@@ -32,7 +32,7 @@ async fn refreshed_call_authority_does_not_adopt_a_replacement_session() {
         false,
         u64::MAX,
         Some(Arc::clone(&harness.admission)),
-        new_catalog_watch().subscribe(),
+        crate::forwarder::test_catalog_watch(),
         out,
     );
     let call = |seq, authority_snapshot| InboundCall {
@@ -64,7 +64,7 @@ async fn refreshed_call_authority_does_not_adopt_a_replacement_session() {
     assert_eq!(refused.kind, "error");
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["code"],
-        "fed_admission_fenced"
+        "fed_busy"
     );
     assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
 

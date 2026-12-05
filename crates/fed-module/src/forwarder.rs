@@ -49,6 +49,15 @@ use crate::{
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
 
+mod audit_queue;
+mod canonical;
+
+pub(crate) use audit_queue::AuditJob;
+pub use canonical::{canonicalize_call_body, CanonicalCall};
+pub(crate) use canonical::{canonicalize_framed_management_body, canonicalize_management_body};
+#[cfg(test)]
+use canonical::{number_round_trips, ExactDecimal};
+
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 const SETTLED_RING: usize = 4096;
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
@@ -65,6 +74,9 @@ pub(crate) const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 /// fence lets anything run, so it always proves non-execution.
 pub(crate) const FED_NOT_READY: &str = "fed_not_ready";
 const MODULE_NOT_READY_MESSAGE: &str = "this module is not available yet";
+/// The never-sent refusal for a target module that is not running.
+const FED_TARGET_UNAVAILABLE: &str = "fed_target_unavailable";
+const TARGET_UNAVAILABLE_MESSAGE: &str = "target module is unavailable";
 
 /// Local management operation that returns every peer the one accessor for
 /// peer names and sealing keys serves.
@@ -1011,6 +1023,10 @@ pub struct OutboundCallFrame {
     /// Keeps the inbound-dispatch guard alive until the session command is queued,
     /// so membership drain cannot finish before the terminal handoff.
     pub(crate) wire_handoff: Option<Arc<InboundDispatchGuard>>,
+    /// The audit row that must be durable before this frame is sent. Such a
+    /// frame goes through the session's audit queue, which writes the row and
+    /// then sends the frame; `None` for a frame with no row of its own.
+    pub(crate) pending_audit: Option<Box<AuditEvent>>,
 }
 
 impl std::fmt::Debug for OutboundCallFrame {
@@ -1051,12 +1067,23 @@ impl OutboundCallFrame {
             binary: false,
             body_omitted: false,
             wire_handoff: None,
+            pending_audit: None,
         }
     }
 
     pub(crate) fn with_wire_handoff(mut self, guard: Option<InboundDispatchGuard>) -> Self {
         self.wire_handoff = guard.map(Arc::new);
         self
+    }
+
+    fn with_pending_audit(mut self, event: AuditEvent) -> Self {
+        self.pending_audit = Some(Box::new(event));
+        self
+    }
+
+    /// Whether this frame carries an audit row that must be written first.
+    pub(crate) fn needs_audit(&self) -> bool {
+        self.pending_audit.is_some()
     }
 }
 
@@ -1259,31 +1286,31 @@ impl PrecommitState {
         }
     }
 
-    /// Returns true when a committed row lost its only possible dispatcher.
-    fn release(&self) -> bool {
+    /// Release the slot. A committed row that lost its only possible
+    /// dispatcher hands its slot back, so the caller can keep the slot's
+    /// drain-gauge unit until it has settled the row; any other slot is
+    /// dropped here. Once released, `transfer` can never succeed, so no
+    /// dispatch can start for this admission afterwards.
+    fn release_committed(&self) -> Option<AdmissionSlot> {
         let Ok(mut phase) = self.phase.lock() else {
             // An unreadable phase cannot prove that the committed admission
             // lost its dispatcher. Leave the ledger row alone; the slot is
             // dropped with the precommit state.
-            return false;
+            return None;
         };
         match std::mem::replace(&mut *phase, PrecommitPhase::Released) {
-            PrecommitPhase::Committed(slot) => {
-                drop(phase);
-                drop(slot);
-                true
-            }
+            PrecommitPhase::Committed(slot) => Some(slot),
             PrecommitPhase::Acquired(slot) => {
                 drop(phase);
                 drop(slot);
-                false
+                None
             }
             PrecommitPhase::Transferred => {
                 *phase = PrecommitPhase::Transferred;
-                false
+                None
             }
-            PrecommitPhase::Released => false,
-            PrecommitPhase::Classifying | PrecommitPhase::Failed => false,
+            PrecommitPhase::Released => None,
+            PrecommitPhase::Classifying | PrecommitPhase::Failed => None,
         }
     }
 
@@ -1333,6 +1360,11 @@ struct PendingOwnerGuard {
     pending_id: u64,
     precommit: Arc<PrecommitState>,
     transferred: bool,
+    /// Set while a release would prove the call never ran: from the start of
+    /// the admission wait until promotion. A committed row released in that
+    /// span is recorded as never dispatched; one released on an internal
+    /// failure stays outcome-unknown.
+    released_unrun: Option<ReleasedCall>,
 }
 
 impl PendingOwnerGuard {
@@ -1351,8 +1383,74 @@ impl Drop for PendingOwnerGuard {
             &self.effect,
             self.pending_id,
         );
-        if self.precommit.release() {
-            self.admission.abandon_admitted(&self.peer_fp, &self.effect);
+        let Some(AdmissionSlot { permit, ledgered }) = self.precommit.release_committed() else {
+            return;
+        };
+        drop(permit);
+        // A panic is treated as a crash: nothing more is written, and the row
+        // stays for reconciliation as outcome-unknown.
+        let released = self
+            .released_unrun
+            .take()
+            .filter(|_| !std::thread::panicking());
+        match (released, tokio::runtime::Handle::try_current()) {
+            (Some(released), Ok(_)) => {
+                let admission = Arc::clone(&self.admission);
+                let peer_fp = self.peer_fp.clone();
+                // Detached: the proof is written after the refusal returns. The
+                // gauge unit is held until it is, so a drain waits for it.
+                drop(crate::blocking::start_blocking(
+                    "ledger non-dispatch proof",
+                    move || {
+                        let _ledgered = ledgered;
+                        released.record_not_dispatched(admission.as_ref(), &peer_fp);
+                    },
+                ));
+            }
+            _ => {
+                drop(ledgered);
+                self.admission.abandon_admitted(&self.peer_fp, &self.effect);
+            }
+        }
+    }
+}
+
+/// A ledgered call whose admitted row may outlive the call without a
+/// dispatch, with what its never-dispatched record needs.
+#[derive(Clone)]
+struct ReleasedCall {
+    call: CallMeta,
+    module: String,
+    tool: String,
+    started: tokio::time::Instant,
+}
+
+impl ReleasedCall {
+    /// Record the admitted row as never dispatched, with its audit row, in one
+    /// transaction. Callers reach here only after the row's sole owner gave
+    /// it up before promotion, and promotion is the only way to dispatch a
+    /// row, so nothing can run it afterwards. If the write fails, the row
+    /// stays admitted (outcome unknown) and its reservation is queued for
+    /// release.
+    fn record_not_dispatched(&self, admission: &dyn EffectAdmission, peer_fp: &str) {
+        let audit = settled_audit_event(
+            peer_fp,
+            &self.call.effect,
+            &self.module,
+            &self.tool,
+            ("not_dispatched", None),
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        if let Err(error) = admission.not_dispatched_audited(peer_fp, &self.call, &[audit]) {
+            tracing::warn!(target: "forwarder",
+                "released admitted row {}:{} stays outcome-unknown: {error}",
+                self.call.effect.incarnation,
+                self.call.effect.seq
+            );
+            log_refused_abandon(
+                admission.abandon_admitted(peer_fp, &self.call.effect),
+                &self.call.effect,
+            );
         }
     }
 }
@@ -1383,6 +1481,82 @@ fn remove_pending(state: &mut ForwarderState, effect: &EffectRef, pending_id: u6
     removed
 }
 
+/// The local catalog a forwarder from the test-only constructors starts with.
+/// It names, as pure operations, every module and operation those tests call,
+/// so a declared-pure call passes the mutability check as it would against a
+/// daemon that published these modules. Tests about the catalog build their
+/// forwarder with their own catalog instead.
+#[cfg(test)]
+fn test_constructor_catalog() -> crate::subc::LocalCatalog {
+    use fed_core::catalog::{
+        LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency,
+    };
+    let module = |id: &str, tools: &[&str], operations: &[&str]| LocalModule {
+        module_id: id.to_string(),
+        management_concurrency: WireConcurrency::Serial,
+        operation_payload: Default::default(),
+        confirm_operations: Default::default(),
+        operation_delivery: Default::default(),
+        module_version: "1.0.0".to_string(),
+        concurrency: None,
+        tools: tools
+            .iter()
+            .map(|name| LocalTool {
+                name: (*name).to_string(),
+                description: None,
+                execution_mode: WireExecutionMode::Pure,
+                schema: serde_json::json!({"type": "object"}),
+            })
+            .collect(),
+        management: (!operations.is_empty()).then(|| ManagementSurface {
+            operations: operations
+                .iter()
+                .map(|name| ManagementOp {
+                    payload_max_bytes: None,
+                    name: (*name).to_string(),
+                    kind: WireOpKind::Query,
+                })
+                .collect(),
+            config_schema: serde_json::json!({"type": "object"}),
+        }),
+    };
+    crate::subc::LocalCatalog {
+        sharing: Default::default(),
+        phone_declarations: Default::default(),
+        operation_metadata: Default::default(),
+        generation: 1,
+        modules: vec![
+            module("stub", &["stub_echo"], &["usage.get", "private_op"]),
+            module("quota", &["read"], &["usage.get", "usage.set"]),
+            module("remote", &["pure", "mutate"], &[]),
+            module("demo", &["run"], &[]),
+            module("m", &[], &["x"]),
+            module("org-only", &["read"], &[]),
+            // Modules the tests drive through a scripted daemon.
+            module("cancel-propagation-module", &["stub_echo"], &[]),
+            module("route-close-callsite-771902", &["stub_echo"], &[]),
+            module("callosum", &[], &["callosum.health", "fed.effect_status"]),
+            module(
+                "claustrum",
+                &[],
+                [
+                    ["credential.public_key", "secret.unlisted", "secret.home"].as_slice(),
+                    fed_core::profile::PHONE_VAULT_OPERATIONS,
+                ]
+                .concat()
+                .as_slice(),
+            ),
+        ],
+    }
+}
+
+/// A catalog stream holding [`test_constructor_catalog`], for tests that build
+/// a forwarder with the production constructor but are not about the catalog.
+#[cfg(test)]
+pub(crate) fn test_catalog_watch() -> watch::Receiver<CatalogWatchValue> {
+    watch::channel(Some(Ok(Arc::new(test_constructor_catalog())))).1
+}
+
 /// Test hook that parks a forwarder just before it queues an inline
 /// terminal, so a test can observe the moment between deciding and sending.
 #[cfg(test)]
@@ -1411,6 +1585,10 @@ pub struct Forwarder<D> {
     /// peer-wide pure tracker are both needed, this lock is acquired first.
     state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
+    /// Writes the audit rows of refusals, replays and pure-call terminals
+    /// that keep a row of their own, then sends their frames (see
+    /// `audit_queue`). Started on first use, inside the session's runtime.
+    audit_queue: std::sync::OnceLock<mpsc::Sender<AuditJob>>,
     shutdown: CancellationToken,
     /// Present for production sessions. Unit-only constructors intentionally
     /// omit the runtime authority and use the supplied static snapshot.
@@ -1498,6 +1676,8 @@ struct DispatchTask<D> {
     admission: Arc<dyn EffectAdmission>,
     state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
+    /// Where the terminal goes when it carries an audit row of its own.
+    audit_queue: mpsc::Sender<AuditJob>,
     #[cfg(test)]
     output_attempt_order: Arc<StdMutex<Vec<u64>>>,
     shutdown: CancellationToken,
@@ -1635,7 +1815,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             effects_v1,
             peer_max_body_bytes,
             None,
-            watch::channel(None).1,
+            test_catalog_watch(),
             out,
         )
     }
@@ -1674,6 +1854,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 in_flight: HashMap::new(),
             })),
             out,
+            audit_queue: std::sync::OnceLock::new(),
             shutdown: CancellationToken::new(),
             authority,
             drain: ServingDrain::new(),
@@ -1731,6 +1912,37 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     pub(crate) fn output_sender(&self) -> mpsc::Sender<OutboundCallFrame> {
         self.out.clone()
+    }
+
+    /// The session's audit queue, started on first use.
+    fn audit_queue(&self) -> mpsc::Sender<AuditJob> {
+        self.audit_queue
+            .get_or_init(|| audit_queue::start(Arc::clone(&self.store), self.out.clone()))
+            .clone()
+    }
+
+    /// Where the session queues a terminal that [`OutboundCallFrame::needs_audit`]:
+    /// the queue writes its row, then hands it to the output channel. The
+    /// session keeps draining that channel while it waits for room.
+    pub(crate) fn audited_output_sender(&self) -> mpsc::Sender<AuditJob> {
+        self.audit_queue()
+    }
+
+    /// The audit queue if it was ever started; nothing to flush otherwise.
+    pub(crate) fn started_audit_queue(&self) -> Option<mpsc::Sender<AuditJob>> {
+        self.audit_queue.get().cloned()
+    }
+
+    /// Test stand-in for the session's routing of an audited terminal: queue
+    /// it, then wait until its row is written and the frame is in the output
+    /// channel, as an inline send would have left it.
+    #[cfg(test)]
+    pub(crate) async fn send_audited(&self, frame: OutboundCallFrame) {
+        let queue = self.audit_queue();
+        let _ = queue.send(AuditJob::Terminal(frame)).await;
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        let _ = queue.send(AuditJob::Flush(done)).await;
+        let _ = flushed.await;
     }
 
     async fn final_start(
@@ -1793,7 +2005,9 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// The terminal for a call the final-start fence refused. A route that no
     /// longer permits the call is a definite refusal; a module whose sharing
     /// became unavailable after the call was checked is transient, like the
-    /// same verdict at the first check; anything else is a fence.
+    /// same verdict at the first check. Any other fence is answered
+    /// `fed_busy` with `retry_message`: the fence runs before ledger admission
+    /// and before dispatch, so nothing ran and the caller may retry.
     fn final_start_refusal(
         &self,
         code: &'static str,
@@ -1801,6 +2015,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         surface: CallSurfaceKind,
         name: &str,
         fenced_message: &'static str,
+        retry_message: &'static str,
     ) -> (&'static str, &'static str) {
         if matches!(code, "fed_busy" | "fed_not_exposed") {
             (code, fenced_message)
@@ -1809,7 +2024,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         } else if code == FED_NOT_READY {
             (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
         } else {
-            ("fed_admission_fenced", fenced_message)
+            ("fed_busy", retry_message)
         }
     }
 
@@ -1847,7 +2062,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .lock()
                 .expect("output attempt order lock poisoned")
                 .push(frame.effect.seq);
-            let _ = self.out.send(frame).await;
+            if frame.needs_audit() {
+                self.send_audited(frame).await;
+            } else {
+                let _ = self.out.send(frame).await;
+            }
         }
     }
 
@@ -2539,6 +2758,28 @@ impl<D: LocalDispatch> Forwarder<D> {
             !own_declared_operation_call
                 && Self::surface_requires_ledger(local, surface_kind, &canonical.name)
         };
+        // The check above can only clear a pure declaration against a local
+        // catalog that names the module. Without one, the operation may be a
+        // mutation, and running it on the pure path would leave no durable
+        // record on either side, so it is refused before any dispatch. The
+        // fixed lists answer mutability without the catalog, and a batch offer
+        // already demanded a ledgered surface above.
+        if declared_pure && !consent_key_call && !own_declared_operation_call && !batch_offer {
+            if catalog.is_none() {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_NOT_READY,
+                    "the local module catalog has not been read yet",
+                ));
+            }
+            if local.is_none() {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_TARGET_UNAVAILABLE,
+                    TARGET_UNAVAILABLE_MESSAGE,
+                ));
+            }
+        }
         if declared_pure && requires_ledger {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
@@ -2638,6 +2879,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             pending_id,
             precommit: Arc::clone(&precommit),
             transferred: false,
+            released_unrun: None,
+        };
+        let released_call = ReleasedCall {
+            call: call_meta.clone(),
+            module: call.module.clone(),
+            tool: canonical.name.clone(),
+            started: received_at,
         };
 
         let ledger_final_start_guard = match timings
@@ -2661,6 +2909,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     surface_kind,
                     &canonical.name,
                     "authority changed before ledger admission",
+                    "authority changed before admission; retry",
                 );
                 return Some(
                     self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
@@ -2695,6 +2944,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         let drain = Arc::clone(&self.drain);
         let blocking_precommit = Arc::clone(&precommit);
         let reservation_bytes = self.peer_max_body_bytes;
+        let blocking_released = released_call.clone();
+        // From here until promotion, a release means the call never reached
+        // its dispatch task: a committed row it leaves is recorded as never
+        // dispatched, here or by the admission thread below.
+        owner_guard.released_unrun = Some(released_call);
         let mut admission_task = crate::blocking::start_blocking("ledger admission", move || {
             let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
             // After the daemon's drain notice no new call may start, so
@@ -2749,16 +3003,21 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                     };
                     failure_guard.committed();
-                    if !owner_alive || !matches!(result.decision, AdmissionDecision::Admit) {
+                    if !matches!(result.decision, AdmissionDecision::Admit) {
                         log_refused_abandon(
                             admission.abandon_admitted(&peer_fingerprint, &late_effect),
                             &late_effect,
                         );
-                    }
-                    if !matches!(result.decision, AdmissionDecision::Admit) {
                         return Err(
                             "admission transaction committed a non-Admit decision".to_string()
                         );
+                    }
+                    if !owner_alive {
+                        // The call was released (deadline, cancel, session
+                        // close or a dropped owner) before this commit, so
+                        // nothing will ever promote the row to a dispatch.
+                        blocking_released
+                            .record_not_dispatched(admission.as_ref(), &peer_fingerprint);
                     }
                 }
                 Ok(result) if matches!(result.decision, AdmissionDecision::Admit) => {
@@ -2805,6 +3064,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         let typed = match transition {
             PrecommitTransition::Completed(Ok(result)) => result,
             PrecommitTransition::Completed(Err(message)) => {
+                // An internal failure proves nothing about the row it may
+                // have left: keep it outcome-unknown.
+                owner_guard.released_unrun = None;
                 tracing::error!(target: "forwarder",
                     "forwarder admission transaction failed for {}:{}: {message}",
                     effect.incarnation,
@@ -2916,6 +3178,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
         let Some(AdmissionSlot { permit, ledgered }) = slot else {
+            // Promotion failed on an internal inconsistency, not a release:
+            // the row stays outcome-unknown.
+            owner_guard.released_unrun = None;
             if occupied {
                 tracing::error!(target: "forwarder",
                     "committed ledger admission collided with an existing in-flight owner for {}:{}",
@@ -3136,6 +3401,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     surface_kind,
                     &canonical.name,
                     "authority changed before dispatch",
+                    "authority changed before dispatch; retry",
                 );
                 return Some(
                     self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
@@ -3195,6 +3461,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             admission: Arc::clone(&self.admission),
             state: Arc::clone(&self.state),
             out: self.out.clone(),
+            audit_queue: self.audit_queue(),
             #[cfg(test)]
             output_attempt_order: Arc::clone(&self.output_attempt_order),
             shutdown: self.shutdown.clone(),
@@ -3227,6 +3494,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             dispatch,
             prepared,
             out,
+            audit_queue,
             #[cfg(test)]
             output_attempt_order,
             shutdown,
@@ -3374,26 +3642,19 @@ impl<D: LocalDispatch> Forwarder<D> {
             duration_ms: Some(started.elapsed().as_millis() as u64),
             detail: payload_audit_detail(payload_len, detail),
         };
-        if payload_len.is_some() {
-            // A framed call keeps its own row, with its payload length, even
-            // when it succeeds: the per-minute read summary has no place for
-            // a length, and an upload is not a read.
-            let individual_store = Arc::clone(&store);
-            match crate::blocking::run_blocking("call audit append", move || {
-                individual_store.append_audit_batch(&[audit_event])
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::error!(target: "forwarder", "audit append failed: {error}")
-                }
-                Err(error) => {
-                    tracing::error!(target: "forwarder", "audit append task failed: {error}")
-                }
+        // A framed call keeps its own row, with its payload length, even when
+        // it succeeds: the per-minute read summary has no place for a length,
+        // and an upload is not a read. Any other outcome than a response
+        // keeps its row too. Those rows go through the session's audit queue,
+        // which writes them, grouped with any other queued rows, before the
+        // frame is sent.
+        let own_row = payload_len.is_some() || audit_event.outcome.as_deref() != Some("response");
+        if payload_len.is_none() {
+            if own_row {
+                store.record_pure_summary(audit_event.clone()).await;
+            } else {
+                store.audit_pure(audit_event.clone()).await;
             }
-        } else {
-            store.audit_pure(audit_event).await;
         }
         // A read admitted before drain may finish after the drain barrier.
         // Flush its partial bucket too rather than waiting for another minute.
@@ -3405,7 +3666,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             .lock()
             .expect("output attempt order lock poisoned")
             .push(effect.seq);
-        let _ = out.send(frame.with_wire_handoff(final_start_guard)).await;
+        let frame = frame.with_wire_handoff(final_start_guard);
+        if own_row {
+            let _ = audit_queue
+                .send(AuditJob::Terminal(frame.with_pending_audit(audit_event)))
+                .await;
+        } else {
+            let _ = out.send(frame).await;
+        }
     }
 
     /// Run an admitted ledgered call. Its outcome is recorded in the ledger
@@ -3897,6 +4165,10 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// Record a refusal without storing its body or message. A framed call's
     /// known payload length stays in the audit detail alongside the code.
+    ///
+    /// The frame carries its audit row: the session queues it on its audit
+    /// queue, which writes the row before the frame reaches the wire, so the
+    /// session's frame loop never waits for the store here.
     async fn refuse_with_payload_len(
         &self,
         peer: &Peer,
@@ -3911,23 +4183,24 @@ impl<D: LocalDispatch> Forwarder<D> {
             peer.public_key.fingerprint(), fed_core::pairing::display_safe(&peer.name), call.module,
             canonical_name.is_empty().then(|| call.operation_for_refusal_log()).flatten().as_deref().unwrap_or(canonical_name),
         );
-        self.audit(
+        let event = self.audit_event(
             &call.effect,
             &call.module,
             canonical_name,
             (code, Some(code)),
-            None,
             Some(AuditEvent::refusal_detail(code, payload_len)),
-        )
-        .await;
+        );
         cap_compliant_terminal(
             OutboundCallFrame::error(&call.effect, code, message),
             "fed_internal",
             self.peer_max_body_bytes,
         )
         .0
+        .with_pending_audit(event)
     }
 
+    /// A recorded effect's terminal, replayed. Like a refusal, it carries its
+    /// audit row for the session's audit queue to write first.
     async fn replay_recorded(
         &self,
         effect: &EffectRef,
@@ -3936,15 +4209,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         body: Vec<u8>,
         binary: bool,
     ) -> OutboundCallFrame {
-        self.audit(
-            effect,
-            &call.module,
-            "",
-            ("replayed", Some(kind)),
-            None,
-            None,
-        )
-        .await;
+        let event = self.audit_event(effect, &call.module, "", ("replayed", Some(kind)), None);
         let body_omitted = body.len() as u64 > self.peer_max_body_bytes;
         OutboundCallFrame {
             effect: effect.clone(),
@@ -3953,26 +4218,21 @@ impl<D: LocalDispatch> Forwarder<D> {
             binary: binary && kind == "response" && !body_omitted,
             body_omitted,
             wire_handoff: None,
+            pending_audit: None,
         }
+        .with_pending_audit(event)
     }
 
-    /// Appends one audit row for a refusal or a replay, and returns once it is
-    /// written, so the row exists before the frame reaches the wire.
-    ///
-    /// The append runs on a blocking thread, like the per-call audit in the
-    /// dispatch path. The store has one connection behind a mutex, and an
-    /// admission or settlement transaction (fsync included) may hold it: a
-    /// direct call here would park an async worker thread for that whole time.
-    async fn audit(
+    /// The audit row for a refusal or a replay of this session's peer.
+    fn audit_event(
         &self,
         effect: &EffectRef,
         module: &str,
         tool: &str,
         (decision, outcome): (&str, Option<&str>),
-        duration_ms: Option<u64>,
         detail: Option<String>,
-    ) {
-        let event = AuditEvent {
+    ) -> AuditEvent {
+        AuditEvent {
             ts_unix_ms: now_unix_ms(),
             peer_fingerprint: self.peer_fingerprint.clone(),
             incarnation: effect.incarnation.clone(),
@@ -3981,20 +4241,8 @@ impl<D: LocalDispatch> Forwarder<D> {
             tool: tool.to_string(),
             decision: decision.to_string(),
             outcome: outcome.map(str::to_string),
-            duration_ms,
+            duration_ms: None,
             detail,
-        };
-        let store = Arc::clone(&self.store);
-        // Audit failure must not take down the data plane, but it must scream:
-        // it means the tamper-evident record has a gap.
-        match crate::blocking::run_blocking("refusal audit append", move || {
-            store.append_audit(&event)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::error!(target: "forwarder", "audit append failed: {e}"),
-            Err(e) => tracing::error!(target: "forwarder", "audit append task failed: {e}"),
         }
     }
 }
@@ -4310,17 +4558,15 @@ fn body_too_large_message(body_len: u64, peer_max_body_bytes: u64) -> String {
 /// serving-authored `detail`, the same shape `reserved_module_error_body`
 /// uses; only the closed fields of [`HostRefusalHint`] can appear in it.
 pub(crate) fn target_unavailable_error_body(hint: Option<&HostRefusalHint>) -> Vec<u8> {
-    const CODE: &str = "fed_target_unavailable";
-    const MESSAGE: &str = "target module is unavailable";
     let body = match hint {
         Some(hint) => serde_json::json!({
-            "code": CODE,
-            "message": MESSAGE,
+            "code": FED_TARGET_UNAVAILABLE,
+            "message": TARGET_UNAVAILABLE_MESSAGE,
             "detail": hint,
         }),
         None => serde_json::json!({
-            "code": CODE,
-            "message": MESSAGE,
+            "code": FED_TARGET_UNAVAILABLE,
+            "message": TARGET_UNAVAILABLE_MESSAGE,
         }),
     };
     serde_json::to_vec(&body).expect("target unavailable error serialization cannot fail")
@@ -4406,6 +4652,7 @@ fn dispatch_outcome_to_frame(
                 binary: false,
                 body_omitted: false,
                 wire_handoff: None,
+                pending_audit: None,
             };
             if ledgered {
                 return DispatchFrame::NotDispatched { frame };
@@ -4432,6 +4679,7 @@ fn dispatch_outcome_to_frame(
                 binary,
                 body_omitted: false,
                 wire_handoff: None,
+                pending_audit: None,
             },
             "response",
             None,
@@ -4458,6 +4706,7 @@ fn dispatch_outcome_to_frame(
                     body,
                     body_omitted: false,
                     wire_handoff: None,
+                    pending_audit: None,
                 },
                 "module_error",
                 detail,
@@ -4481,6 +4730,7 @@ fn dispatch_outcome_to_frame(
                     binary: false,
                     body_omitted: false,
                     wire_handoff: None,
+                    pending_audit: None,
                 },
                 "fed_target_unavailable",
                 None,
@@ -4704,290 +4954,6 @@ impl LedgeredAudit<'_> {
             }
         }
     }
-}
-
-/// The §8.3 canonicalization: strict-parse the body, extract the checked
-/// surface name, re-serialize. The returned bytes are what ship to the
-/// loopback route — checked object and executed object are the same value by
-/// construction.
-pub struct CanonicalCall {
-    pub name: String,
-    pub bytes: Vec<u8>,
-    /// For a framed call, the raw payload's length; `bytes` is then the framed
-    /// body (re-serialized head plus the payload unchanged). `None` for JSON.
-    pub payload_len: Option<usize>,
-}
-
-/// Top-level body fields a peer may never set, on either call surface.
-///
-/// `preset` (subc-protocol `ToolCallRequest.preset`) is chosen by the
-/// session's owner and forwarded by its carrier, and a remote peer is
-/// neither. Stripping it instead would fail open, because the forwarded call
-/// is unscoped and a multi-preset provider gives such a call its local
-/// default. A management body has no preset today; it is refused there too so
-/// that a later protocol version adding one cannot open the same hole on the
-/// other surface.
-const PEER_RESERVED_BODY_FIELDS: &[&str] = &["preset"];
-
-fn refuse_peer_reserved_fields(
-    obj: &serde_json::Map<String, serde_json::Value>,
-) -> Result<(), String> {
-    match PEER_RESERVED_BODY_FIELDS
-        .iter()
-        .find(|field| obj.contains_key(**field))
-    {
-        Some(field) => Err(format!("body '{field}' is never accepted from a peer")),
-        None => Ok(()),
-    }
-}
-
-/// Re-serialize a strict-parsed body, refusing it when any number in it would
-/// change value on the way.
-///
-/// The forwarded body is the re-serialization of the parsed document, and
-/// the parser keeps numbers as 64-bit integers or doubles. Member order and
-/// number spelling may change (`1E2` goes out as `100.0`), but a number's
-/// value must not: an integer beyond 64 bits or a decimal with more digits
-/// than a double holds would otherwise reach the module as a different
-/// number than the peer sent (fed-wire §8.3).
-fn reserialize_exactly(body: &[u8], doc: &serde_json::Value) -> Result<Vec<u8>, String> {
-    if let Some(lexeme) = first_inexact_number(body) {
-        const SHOWN: usize = 40;
-        let shown = if lexeme.len() > SHOWN {
-            // Number text is ASCII, so any byte index is a char boundary.
-            format!("{}...", &lexeme[..SHOWN])
-        } else {
-            lexeme.to_string()
-        };
-        return Err(format!(
-            "body number {shown} cannot be forwarded exactly; send it as a string"
-        ));
-    }
-    Ok(serde_json::to_vec(doc).expect("re-serialization of parsed JSON cannot fail"))
-}
-
-/// The first number in `body` whose value changes when it is parsed and
-/// written back out, as its text in `body`. `body` must already have passed
-/// the strict parse, so it is valid JSON: every byte that starts a number
-/// outside a string is a number's first byte.
-fn first_inexact_number(body: &[u8]) -> Option<&str> {
-    let mut index = 0;
-    while index < body.len() {
-        match body[index] {
-            b'"' => {
-                // Skip the string. UTF-8 continuation bytes are never `"` or
-                // `\`, so a byte scan finds the closing quote.
-                index += 1;
-                while index < body.len() {
-                    match body[index] {
-                        b'\\' => index += 2,
-                        b'"' => {
-                            index += 1;
-                            break;
-                        }
-                        _ => index += 1,
-                    }
-                }
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = index;
-                while index < body.len()
-                    && matches!(body[index], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
-                {
-                    index += 1;
-                }
-                let lexeme =
-                    std::str::from_utf8(&body[start..index]).expect("number text is ASCII");
-                if !number_round_trips(lexeme) {
-                    return Some(lexeme);
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-/// Whether the number `lexeme` keeps its exact decimal value when parsed and
-/// serialized the way a forwarded body is.
-fn number_round_trips(lexeme: &str) -> bool {
-    let Ok(number) = serde_json::from_str::<serde_json::Number>(lexeme) else {
-        return false;
-    };
-    let Ok(written) = serde_json::to_string(&number) else {
-        return false;
-    };
-    match (ExactDecimal::parse(lexeme), ExactDecimal::parse(&written)) {
-        (Some(sent), Some(forwarded)) => sent == forwarded,
-        _ => false,
-    }
-}
-
-/// The exact value of a JSON number's text: its significant digits, with no
-/// leading or trailing zeros, times ten to `exponent`. Zero has no digits and
-/// no sign, so `-0` and `0.0` compare equal.
-#[derive(Debug, PartialEq, Eq)]
-struct ExactDecimal {
-    negative: bool,
-    digits: Vec<u8>,
-    exponent: i64,
-}
-
-impl ExactDecimal {
-    fn parse(text: &str) -> Option<Self> {
-        let bytes = text.as_bytes();
-        let (negative, rest) = match bytes.split_first() {
-            Some((b'-', rest)) => (true, rest),
-            _ => (false, bytes),
-        };
-        let mantissa_end = rest
-            .iter()
-            .position(|byte| matches!(byte, b'e' | b'E'))
-            .unwrap_or(rest.len());
-        let (mantissa, exponent_text) = rest.split_at(mantissa_end);
-        // An exponent too large for i64 saturates. Such a number never
-        // parses to a finite non-zero value, so the comparison still fails
-        // unless both sides are zero.
-        let mut exponent: i64 = 0;
-        if let Some((_, exponent_text)) = exponent_text.split_first() {
-            let (exponent_negative, exponent_digits) = match exponent_text.split_first() {
-                Some((b'-', digits)) => (true, digits),
-                Some((b'+', digits)) => (false, digits),
-                _ => (false, exponent_text),
-            };
-            if exponent_digits.is_empty() {
-                return None;
-            }
-            for byte in exponent_digits {
-                if !byte.is_ascii_digit() {
-                    return None;
-                }
-                exponent = exponent
-                    .saturating_mul(10)
-                    .saturating_add(i64::from(byte - b'0'));
-            }
-            if exponent_negative {
-                exponent = -exponent;
-            }
-        }
-        let (integer, fraction) = match mantissa.iter().position(|byte| *byte == b'.') {
-            Some(dot) => (&mantissa[..dot], &mantissa[dot + 1..]),
-            None => (mantissa, &mantissa[mantissa.len()..]),
-        };
-        if integer.is_empty() {
-            return None;
-        }
-        let mut digits = Vec::with_capacity(integer.len() + fraction.len());
-        for byte in integer.iter().chain(fraction) {
-            if !byte.is_ascii_digit() {
-                return None;
-            }
-            digits.push(*byte);
-        }
-        exponent = exponent.saturating_sub(i64::try_from(fraction.len()).unwrap_or(i64::MAX));
-        let leading = digits.iter().take_while(|digit| **digit == b'0').count();
-        digits.drain(..leading);
-        if digits.is_empty() {
-            return Some(Self {
-                negative: false,
-                digits,
-                exponent: 0,
-            });
-        }
-        while digits.last() == Some(&b'0') {
-            digits.pop();
-            exponent = exponent.saturating_add(1);
-        }
-        Some(Self {
-            negative,
-            digits,
-            exponent,
-        })
-    }
-}
-
-pub fn canonicalize_call_body(body: &[u8]) -> Result<CanonicalCall, String> {
-    let doc = fed_core::strict_json::parse(body).map_err(|e| format!("body: {e}"))?;
-    let obj = doc.as_object().expect("strict parse guarantees an object");
-
-    let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
-        return Err("body must carry a string 'name'".to_string());
-    };
-    if name.is_empty() {
-        return Err("body 'name' must be non-empty".to_string());
-    }
-    match obj.get("arguments") {
-        Some(v) if v.is_object() => {}
-        Some(_) => return Err("body 'arguments' must be an object".to_string()),
-        None => return Err("body must carry an 'arguments' object".to_string()),
-    }
-    // Unknown fields pass through (fed-wire §8.3); the reserved ones never do.
-    refuse_peer_reserved_fields(obj)?;
-
-    let bytes = reserialize_exactly(body, &doc)?;
-    Ok(CanonicalCall {
-        name: name.to_string(),
-        bytes,
-        payload_len: None,
-    })
-}
-
-pub(crate) fn canonicalize_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
-    let (method, _, bytes) = checked_management_document(body)?;
-    Ok(CanonicalCall {
-        name: method,
-        bytes,
-        payload_len: None,
-    })
-}
-
-/// The management-contract checks shared by JSON and framed calls: strict
-/// parse, `method` and `params`, the reserved fields and exact numbers.
-/// Returns the method, the parsed document and its re-serialization.
-fn checked_management_document(
-    body: &[u8],
-) -> Result<(String, serde_json::Value, Vec<u8>), String> {
-    let doc = fed_core::strict_json::parse(body).map_err(|e| format!("body: {e}"))?;
-    let obj = doc.as_object().expect("strict parse guarantees an object");
-
-    let Some(method) = obj.get("method").and_then(|v| v.as_str()) else {
-        return Err("body must carry a string 'method'".to_string());
-    };
-    if !valid_operation_name(method) {
-        return Err("body 'method' must be a valid operation name".to_string());
-    }
-    match obj.get("params") {
-        Some(v) if v.is_object() => {}
-        Some(_) => return Err("body 'params' must be an object".to_string()),
-        None => return Err("body must carry a 'params' object".to_string()),
-    }
-    refuse_peer_reserved_fields(obj)?;
-
-    let bytes = reserialize_exactly(body, &doc)?;
-    let method = method.to_string();
-    Ok((method, doc, bytes))
-}
-
-/// The framed form of the management canonicalization (fed-wire §8.3): split
-/// the body with subc-protocol's `framed_body` codec, give the JSON head every
-/// check a JSON management body gets, and rebuild the body from the
-/// re-serialized head and the payload, byte for byte as received.
-///
-/// The codec's own JSON parse accepts duplicate keys, so the head's raw bytes
-/// are parsed again under the strict rules rather than trusting its value.
-pub(crate) fn canonicalize_framed_management_body(body: &[u8]) -> Result<CanonicalCall, String> {
-    use subc_protocol::framed_body;
-
-    let (_, payload) = framed_body::decode(body).map_err(|e| format!("framed body: {e}"))?;
-    // A decoded body is exactly the 4-byte length, the head and the payload.
-    let head = &body[4..body.len() - payload.len()];
-    let (method, doc, _) = checked_management_document(head)?;
-    let bytes = framed_body::encode(&doc, payload).map_err(|e| format!("framed head: {e}"))?;
-    Ok(CanonicalCall {
-        name: method,
-        bytes,
-        payload_len: Some(payload.len()),
-    })
 }
 
 #[cfg(test)]
@@ -5718,6 +5684,20 @@ mod tests {
             let queued = self.inner.abandon_admitted(peer_fp, effect);
             let _ = self.abandoned.send(());
             queued
+        }
+
+        /// A committed row that lost its call is recorded as never
+        /// dispatched instead of being queued as an orphan; the same signal
+        /// tells the test the admission thread has dealt with it.
+        fn not_dispatched_audited(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            audit: &[AuditEvent],
+        ) -> Result<(), String> {
+            let result = self.inner.not_dispatched_audited(peer_fp, call, audit);
+            let _ = self.abandoned.send(());
+            result
         }
 
         fn settle(
@@ -7224,6 +7204,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Before the local catalog is read, or when reading it failed, nothing
+    /// says whether a declared-pure operation is really pure. Running it would
+    /// skip the ledger for what may be a mutation, so it is refused as not
+    /// ready, a refusal the caller may retry because nothing ran.
+    #[tokio::test]
+    async fn declared_pure_call_without_a_local_catalog_is_refused_without_dispatch() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("mutability-no-catalog");
+        let (forwarder, mut incoming, budget, catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            4,
+            true,
+            tool_catalog(1, WireExecutionMode::Mutating),
+        );
+        catalog_tx.send_replace(None);
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(error_code(&incoming.recv().await.unwrap()), FED_NOT_READY);
+
+        catalog_tx.send_replace(Some(Err(crate::runtime::IncompatibleTerminal {
+            message: "daemon too old".into(),
+        })));
+        forwarder
+            .on_call(peer, effects_call(2, "stub", "stub_echo", false))
+            .await;
+        assert_eq!(error_code(&incoming.recv().await.unwrap()), FED_NOT_READY);
+        assert_eq!(
+            dispatch.calls.load(Ordering::SeqCst),
+            0,
+            "an unchecked pure declaration must never reach local dispatch"
+        );
+        assert_eq!(budget.available_permits(), 4);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A read catalog without the module cannot vouch for the operation
+    /// either. The module is not running, so the call is refused as an
+    /// unavailable target, which proves it never ran.
+    #[tokio::test]
+    async fn declared_pure_call_for_a_module_missing_from_the_catalog_is_refused_without_dispatch()
+    {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: Vec::new(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("mutability-module-missing");
+        let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            Arc::clone(&store),
+            4,
+            true,
+            management_catalog(1, WireOpKind::Query),
+        );
+        forwarder
+            .on_call(peer, effects_call(1, "stub", "stub_echo", false))
+            .await;
+        let refused = incoming.recv().await.unwrap();
+        assert_eq!(error_code(&refused), "fed_target_unavailable");
+        assert_eq!(refused.body, target_unavailable_error_body(None));
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn stale_pure_refusal_skips_ledger_and_execution_permit() {
         let profile = test_peer();
@@ -7358,7 +7412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unary_watch_is_refused_without_dispatch_but_startup_calls_still_work() {
+    async fn unary_watch_is_refused_without_dispatch_and_startup_calls_wait_for_the_catalog() {
         let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.set" }"#);
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
@@ -7394,6 +7448,8 @@ mod tests {
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(budget.available_permits(), 1);
 
+        // Before the catalog is read, nothing can confirm the operation is
+        // not a mutation, so the call is refused as not ready, without dispatch.
         catalog_tx.send_replace(None);
         forwarder
             .on_call(
@@ -7402,12 +7458,10 @@ mod tests {
             )
             .await;
         assert_eq!(
-            recv_frame(&mut incoming, "startup management response")
-                .await
-                .kind,
-            "response"
+            error_code(&recv_frame(&mut incoming, "startup management refusal").await),
+            FED_NOT_READY
         );
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
 
         let mut catalog = management_catalog(2, WireOpKind::Query);
         catalog.modules[0]
@@ -7426,7 +7480,7 @@ mod tests {
                 .kind,
             "response"
         );
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         drop(forwarder);
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
@@ -8092,6 +8146,116 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A refusal must not hold the session's frame loop while its audit row
+    /// waits for the store: the loop gets the refusal back at once, and the
+    /// refusal's frame still goes out only after its row is written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_refusal_does_not_hold_the_frame_loop_on_its_audit_row() {
+        let profile = test_peer();
+        let peer = profile.peers[0].clone();
+        let dispatch = Arc::new(FakeDispatch::never());
+        let (store, dir) = temp_store("busy-refusal-off-loop");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+        let fwd = Arc::new(fwd);
+        // SQLite's write lock, taken from a second connection, makes every
+        // audit row wait. The store's busy timeout is 5 s, longer than the
+        // bound below, so a refusal that wrote its row inline would still be
+        // waiting.
+        let writer = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let returned = tokio::time::timeout(
+            Duration::from_secs(2),
+            fwd.on_session_call(&peer, call(1, "stub", "stub_echo")),
+        )
+        .await;
+        // The same refusal sent the way the session sends it must still wait
+        // for its row.
+        let queued = tokio::spawn({
+            let fwd = Arc::clone(&fwd);
+            let peer = peer.clone();
+            async move { fwd.on_call(&peer, call(2, "stub", "stub_echo")).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let early_frame = rx.try_recv().ok();
+        writer.execute_batch("ROLLBACK").unwrap();
+        let refusal = returned
+            .expect("the refusal held the frame loop while its row waited for the store")
+            .expect("an over-cap call is refused");
+        assert_eq!(error_code(&refusal), "fed_busy");
+        assert!(
+            early_frame.is_none(),
+            "a refusal frame went out before its row: {early_frame:?}"
+        );
+        tokio::time::timeout(TERMINAL_HANG_GUARD, queued)
+            .await
+            .expect("the queued refusal is sent once its row is written")
+            .unwrap();
+        let frame = recv_frame(&mut rx, "the queued refusal").await;
+        assert_eq!(frame.effect, effect(2));
+        assert_eq!(error_code(&frame), "fed_busy");
+        assert_eq!(
+            audit_decisions(&dir, &effect(2)),
+            vec!["fed_busy".to_string()]
+        );
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A burst of refusals keeps one audit row each, but the rows queued
+    /// together are written in one transaction instead of one commit apiece.
+    #[tokio::test]
+    async fn a_burst_of_refusals_writes_its_audit_rows_in_fewer_commits() {
+        const BURST: u64 = 16;
+        let profile = test_peer();
+        let peer = profile.peers[0].clone();
+        let dispatch = Arc::new(FakeDispatch::never());
+        let (store, dir) = temp_store("busy-refusal-burst");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+        let fwd = Arc::new(fwd);
+        let commits = store.count_writer_commits();
+        // Hold the write lock while the burst arrives, so every refusal is
+        // waiting on the store at once, as under load.
+        let writer = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let calls: Vec<_> = (1..=BURST)
+            .map(|seq| {
+                let fwd = Arc::clone(&fwd);
+                let peer = peer.clone();
+                tokio::spawn(
+                    async move { fwd.on_call(&peer, call(seq, "stub", "stub_echo")).await },
+                )
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        writer.execute_batch("ROLLBACK").unwrap();
+        for task in calls {
+            tokio::time::timeout(TERMINAL_HANG_GUARD, task)
+                .await
+                .expect("every refusal is sent")
+                .unwrap();
+        }
+        let mut refused = std::collections::BTreeSet::new();
+        for _ in 0..BURST {
+            let frame = recv_frame(&mut rx, "a burst refusal").await;
+            assert_eq!(error_code(&frame), "fed_busy");
+            refused.insert(frame.effect.seq);
+        }
+        assert_eq!(refused, (1..=BURST).collect());
+        for seq in 1..=BURST {
+            assert_eq!(
+                audit_decisions(&dir, &effect(seq)),
+                vec!["fed_busy".to_string()],
+                "refusal {seq} keeps its own audit row"
+            );
+        }
+        let commits = commits.load(Ordering::SeqCst);
+        assert!(
+            (1..BURST as usize).contains(&commits),
+            "{BURST} refusals took {commits} commits"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn execution_budget_resize_grandfathers_existing_dispatches() {
         let budget = ExecutionBudget::new(2);
@@ -8388,8 +8552,9 @@ mod tests {
 
     /// The deadline wins after the admission has taken its execution slot and
     /// committed the admitted row, but before the forwarder has seen that
-    /// result. The committed row has no dispatcher left and must be abandoned
-    /// as an orphan by the admission thread itself.
+    /// result. The committed row has no dispatcher left, and the call never
+    /// reached the module, so the admission thread records the row as never
+    /// dispatched: reconciliation can then prove the call did not run.
     #[tokio::test(start_paused = true)]
     async fn ledgered_admission_deadline_releases_permit_and_suppresses_late_commit() {
         let run = ledgered_deadline_while_admission_parked(
@@ -8399,21 +8564,28 @@ mod tests {
         .await;
         assert!(run.committed, "the parked transaction must commit its row");
         let abandoned = run.abandoned;
-        // Hang guard only: the admission thread abandons the row as soon as it
+        // Hang guard only: the admission thread settles the row as soon as it
         // learns the owner is gone, but on its own thread, so the test waits
         // for that signal instead of assuming it already happened.
         tokio::task::spawn_blocking(move || abandoned.recv_timeout(Duration::from_secs(30)))
             .await
-            .expect("abandon waiter must not panic")
-            .expect("a late admitted-row commit must be abandoned");
+            .expect("settlement waiter must not panic")
+            .expect("a late admitted-row commit must be settled");
 
         assert_eq!(
             run.store.ledger_lookup("fp", &effect(1)).unwrap(),
-            LedgerAnswer::NotFound {
-                ledger_complete: false,
-            }
+            LedgerAnswer::NotDispatched
         );
-        assert_eq!(run.store.queued_orphan_releases("fp"), 1);
+        assert_eq!(run.store.queued_orphan_releases("fp"), 0);
+        assert_eq!(run.store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+        assert_eq!(
+            audit_records(&run.dir, &effect(1))
+                .into_iter()
+                .filter(|(decision, _, _)| decision == "settled")
+                .map(|(_, outcome, _)| outcome)
+                .collect::<Vec<_>>(),
+            vec![Some("not_dispatched".to_string())]
+        );
         assert_eq!(run.dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(run.forwarder.execution_budget.available_permits(), 1);
         std::fs::remove_dir_all(&run.dir).ok();
@@ -10735,15 +10907,18 @@ mod tests {
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
 
         // The final-start fence keeps the transient answer, but a route that
-        // no longer permits the call stays a definite refusal.
+        // no longer permits the call stays a definite refusal. Any other
+        // fence trips before admission and is a retryable `fed_busy`.
         let message = "authority changed before dispatch";
+        let retry = "authority changed before dispatch; retry";
         assert_eq!(
             fwd.final_start_refusal(
                 FED_NOT_READY,
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
-                message
+                message,
+                retry
             ),
             (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
         );
@@ -10753,9 +10928,10 @@ mod tests {
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
-                message
+                message,
+                retry
             ),
-            ("fed_admission_fenced", message)
+            ("fed_busy", retry)
         );
         assert_eq!(
             fwd.final_start_refusal(
@@ -10763,7 +10939,8 @@ mod tests {
                 "claustrum",
                 CallSurfaceKind::Management,
                 "op",
-                message
+                message,
+                retry
             ),
             ("fed_not_exposed", message)
         );
@@ -11141,6 +11318,69 @@ mod tests {
             std::collections::BTreeSet::from([1])
         );
         drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A cancel that lands after the admitted row committed, but before the
+    /// call was handed to its dispatch task, releases the call unrun. The row
+    /// is recorded as never dispatched, with its audit row, so reconciliation
+    /// can prove the call did not run instead of reading an orphan.
+    #[tokio::test]
+    async fn cancel_after_the_admitted_commit_records_the_row_not_dispatched() {
+        let profile = test_peer();
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("ledger-cancel-after-commit");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(1),
+        );
+        let fwd = Arc::new(fwd);
+        let canceller = Arc::clone(&fwd);
+        store
+            .fault_hooks()
+            .arm_callback(FaultPoint::AfterAdmittedFsyncBeforeDispatch, move || {
+                canceller.on_cancel(&effect(1))
+            });
+
+        fwd.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        assert_eq!(
+            error_code(&recv_frame(&mut rx, "the cancel refusal").await),
+            "fed_cancelled"
+        );
+        // The proof is written on a blocking thread once the call is
+        // released; wait for it rather than assume it already landed.
+        let deadline = tokio::time::Instant::now() + TEST_EVENT_DEADLINE;
+        while store.ledger_lookup("fp", &effect(1)).unwrap() != LedgerAnswer::NotDispatched {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the released row was never recorded as not dispatched"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(store.queued_orphan_releases("fp"), 0);
+        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
+        assert_eq!(fwd.execution_budget.available_permits(), 4);
+        assert_eq!(
+            audit_records(&dir, &effect(1))
+                .into_iter()
+                .filter(|(decision, _, _)| decision == "settled")
+                .map(|(_, outcome, _)| outcome)
+                .collect::<Vec<_>>(),
+            vec![Some("not_dispatched".to_string())]
+        );
+        drop(fwd);
         std::fs::remove_dir_all(&dir).ok();
     }
 

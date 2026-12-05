@@ -18,6 +18,12 @@ Callosum terminates federation sessions with paired peers and forwards admitted 
 | `CATALOG_PARSE_CONCURRENCY`; `CATALOG_RETAINED_BODY_BYTE_LIMIT` | 8 parses; 8 × 1 MiB = 8 MiB process-wide retained catalog bodies | `crates/fed-module/src/runtime.rs` `CATALOG_PARSE_CONCURRENCY`, `CATALOG_RETAINED_BODY_BYTE_LIMIT`; `crates/fed-module/src/runtime/catalog.rs` `new_catalog_parse_permits`, `new_catalog_credit_pool` | Catalog parsing and assembled/queued/parsing catalog body credit shared across peers. A catalog moved into the startup buffer releases its catalog credit and is charged to the startup-buffer limits instead (`crates/fed-core/src/session.rs` `CatalogCredit::release_for_startup_buffer`). | Wait for credit before resuming assembly (`crates/fed-core/src/session.rs` `CatalogCreditPool::acquire`); no capacity refusal. |
 | `SETTLED_RING` | 4096 settled pure effects per peer | `crates/fed-module/src/forwarder.rs` `SETTLED_RING`, `PureDedupTracker::remember_settled` | Pure-call dedup history; oldest entry evicted when full. | Full ring evicts oldest; a duplicate still retained is refused `fed_duplicate_effect` (`PureDedupTracker::reserve`). |
 
+## Origin-side calls
+
+| Name | Value | Definition | Bounds | On limit |
+|---|---|---|---|---|
+| Origin mutating lane (`PeerRuntime::mutating_lane`) | 1 mutating call in flight per peer | `crates/fed-module/src/runtime/rendezvous.rs` `RendezvousRuntime::add_peer_runtime`; `crates/fed-module/src/runtime/admission.rs` `PeerAdmission::begin_mutation`; `crates/fed-module/src/runtime/reexport.rs` `ReexportHandler::handle_request_with_provider`, `ReexportHandler::await_outcome` | Mutating calls from this computer to one peer, across its sessions (fed-wire §8.8, one ordered mutating lane per peer). A call holds the lane from mutation admission until its terminal settles or its effect is handed to recovery, so the remote module's run time counts against it; pure calls never take it. | A waiting mutating call that does not get the lane before its deadline is answered `fed_busy` ("peer mutation admission queue is full"), never sent. |
+
 ## Remote pairing batches (fed-wire §3.10)
 
 | Name | Value | Definition | Bounds | On limit |

@@ -622,6 +622,12 @@ async fn federated_claim_regression_rotation_classifies_replays_before_busy() {
             session
                 .on_frame(frame, &forwarder, &retention, &mut outputs)
                 .await;
+            // Refusals and replays reach the wire through the audit queue,
+            // which writes their rows first; this test drives frames rather
+            // than the session loop, so it sends what the queue hands back.
+            session
+                .flush_audited_forwarder_outputs(&forwarder, &mut outputs)
+                .await;
             let response = harness.next_peer_non_keepalive().await;
             let outcome = match response.header {
                 FedHeader::CallFrame {
@@ -742,6 +748,12 @@ async fn federated_claim_regression_rotation_withholds_matching_outcome_without_
                 &retention,
                 &mut outputs,
             )
+            .await;
+        // Refusals and replays reach the wire through the audit queue, which
+        // writes their rows first; this test drives frames rather than the
+        // session loop, so it sends what the queue hands back itself.
+        session
+            .flush_audited_forwarder_outputs(&forwarder, &mut outputs)
             .await;
         let reply = harness.next_peer_non_keepalive().await;
         assert!(matches!(
