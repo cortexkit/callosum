@@ -1634,13 +1634,22 @@ impl PeerSession {
                     )
                     .and_then(|permit| permit.admit_dispatch());
                 let Some(_admission_guard) = admitted else {
-                    // Serving admission has closed: a trust change fenced this
-                    // session, or a close already under way has queued its own
-                    // bye. Leave these confirmations unapplied and close as a
-                    // call does here. Queuing the bye and staying in the loop
-                    // until the driver reports Closed lets that bye be written;
-                    // ending the loop at once would make the session task abort
-                    // the driver first. A bye already queued goes first.
+                    // A soft membership refusal closes serving admission while
+                    // admitted dispatches finish. Leave the loop without a bye:
+                    // the drain after it writes their terminals first, and the
+                    // connection manager then sends the suspension bye.
+                    if self.link.admission.soft_membership_refused() {
+                        return Some(CloseReason::LocalBye {
+                            code: "fed_admission_fenced".to_string(),
+                        });
+                    }
+                    // Otherwise a trust change fenced this session, or a close
+                    // already under way has queued its own bye. Leave these
+                    // confirmations unapplied and close as a call does here.
+                    // Queuing the bye and staying in the loop until the driver
+                    // reports Closed lets that bye be written; ending the loop
+                    // at once would make the session task abort the driver
+                    // first. A bye already queued goes first.
                     self.close_with_bye("fed_admission_fenced").await;
                     *state = PeerSessionState::Closing;
                     return None;
