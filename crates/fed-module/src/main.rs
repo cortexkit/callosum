@@ -343,6 +343,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
     }
     let mut manifest = ModuleManifest::builder(module_id.to_string(), env!("CARGO_PKG_VERSION").to_string())
+        .ready(false)
         .display_name(Some("Connected Devices".to_owned()))
         .expect("the Connected Devices display name is valid")
         .module_name(Some("Callosum".to_owned()))
@@ -759,6 +760,10 @@ async fn run_module(
         settings: Some(Arc::clone(&managed_settings)),
         imported_settings: std::sync::OnceLock::new(),
         legacy_import_notices: std::sync::OnceLock::new(),
+        startup_stage: std::sync::Mutex::new(Some((
+            "settings",
+            "Waiting for Connected Devices settings",
+        ))),
         consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
         config_consent: std::sync::OnceLock::new(),
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
@@ -792,6 +797,7 @@ async fn run_module(
     let Some(initial_delivery) = managed_settings.ready_at_start(&mut connection_end).await? else {
         return Ok(Stop::Closed);
     };
+    handler_state.set_startup_stage(Some(("store", "Opening the Connected Devices store")));
     let storage_value = storage_rx
         .await
         .map_err(|_| "connection closed before HELLO_ACK storage arrived")?
@@ -837,10 +843,18 @@ async fn run_module(
     let vault = dispatch
         .secret_vault()
         .ok_or("module consumer unavailable")?;
+    handler_state.set_startup_stage(Some((
+        "identity",
+        "Waiting for the vault to load this computer's identity",
+    )));
     let secrets = tokio::select! {
         result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), token_import, store.clone(), vault, health.clone()) => result?,
         _ = &mut connection_end => return Ok(Stop::Closed),
     };
+    handler_state.set_startup_stage(Some((
+        "device_configuration",
+        "Loading saved device configuration",
+    )));
     let keypair = secrets.keypair();
     let policy = {
         let store = Arc::clone(&store);
@@ -1036,7 +1050,9 @@ async fn run_module(
         leaf_bridges: Default::default(),
     });
 
+    handler_state.set_startup_stage(Some(("catalog", "Waiting for the local module catalog")));
     seed_catalog_hub(&shared).await?;
+    handler_state.set_startup_stage(Some(("listener", "Starting device connections")));
     // Phones' consent-key operations are answered by callosum itself, from
     // its own store, on the peer dispatch path.
     shared
@@ -1187,6 +1203,13 @@ async fn run_module(
     let device_configuration =
         rendezvous_runtime.spawn_device_configuration_changes(policy.revision);
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
+
+    // Publish readiness for dial-out-only setups as well as for a bound listener.
+    handle
+        .set_ready(true)
+        .await
+        .map_err(|error| format!("publish Connected Devices readiness: {error}"))?;
+    handler_state.set_startup_stage(None);
 
     // Three ways this process ends. The daemon closes the registration
     // connection, which is how the module supervisor stops or restarts it. The
@@ -1479,6 +1502,7 @@ struct FedModuleHandlerState {
     settings: Option<Arc<ModuleSettings>>,
     imported_settings: std::sync::OnceLock<String>,
     legacy_import_notices: std::sync::OnceLock<Vec<String>>,
+    startup_stage: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     consent_served: bool,
     config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
@@ -1506,6 +1530,15 @@ struct FedModuleHandlerState {
     module_handle: std::sync::OnceLock<subc_client_rs::ModuleHandle>,
     registration_teardown: Arc<RegistrationTeardown>,
     health: Arc<HealthState>,
+}
+
+impl FedModuleHandlerState {
+    fn set_startup_stage(&self, stage: Option<(&'static str, &'static str)>) {
+        *self
+            .startup_stage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = stage;
+    }
 }
 
 struct ModuleSettings {
@@ -2343,7 +2376,21 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn health(&self) -> subc_protocol::session::HealthReport {
-        let (mut status, summary, mut metrics) = self.state.health.report_async().await;
+        let stage = *self
+            .state
+            .startup_stage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (mut status, mut summary, mut metrics) = self.state.health.report_async().await;
+        if let Some((stage, message)) = stage {
+            metrics["startup_stage"] = serde_json::json!(stage);
+            // The daemon delays opening new routes until the module is ready.
+            // Normal startup is not a health failure, but vault and settings failures still are.
+            if status != subc_protocol::session::HealthStatus::Failing {
+                status = subc_protocol::session::HealthStatus::Ok;
+                summary = Some(message.into());
+            }
+        }
         let first = self
             .state
             .settings
@@ -3730,6 +3777,7 @@ mod tests {
             settings: None,
             imported_settings: std::sync::OnceLock::new(),
             legacy_import_notices: std::sync::OnceLock::new(),
+            startup_stage: std::sync::Mutex::new(None),
             consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
             config_consent: std::sync::OnceLock::new(),
             storage_tx: std::sync::Mutex::new(None),
@@ -3971,6 +4019,7 @@ mod tests {
                 settings: None,
                 imported_settings: std::sync::OnceLock::new(),
                 legacy_import_notices: std::sync::OnceLock::new(),
+                startup_stage: std::sync::Mutex::new(None),
                 consent_served,
                 config_consent: std::sync::OnceLock::new(),
                 storage_tx: std::sync::Mutex::new(None),
