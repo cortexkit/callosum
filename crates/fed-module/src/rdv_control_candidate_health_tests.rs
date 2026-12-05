@@ -15,6 +15,10 @@ fn fixture(tag: &str) -> CandidateRefreshFixture {
     let keypair = DeviceKeypair::generate().unwrap();
     let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
     let candidate_publication = CandidatePublicationState {
+        mdns_installed: Some(MdnsAdvertisement::from_candidates(
+            &published,
+            keypair.public(),
+        )),
         last_published: Some(published),
         pending: None,
     };

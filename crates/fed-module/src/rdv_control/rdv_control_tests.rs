@@ -4751,8 +4751,10 @@ async fn snapshot_candidate_wake_observes_the_committed_bulk_state() {
     let (root, shared, runtime) = test_runtime("snapshot-wake-after-commit");
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [12; 32]);
     let peer = DeviceKeypair::generate().unwrap().public();
-    let old = registry_candidate(CandidateKind::Public, Some("203.0.113.20:7841"), 1);
-    let newest = registry_candidate(CandidateKind::Public, Some("203.0.113.21:7841"), 2);
+    // Both endpoints must pass the public-candidate filter for this to be a
+    // dial-plan change. Documentation addresses never wake a peer.
+    let old = registry_candidate(CandidateKind::Public, Some("8.8.8.20:7841"), 1);
+    let newest = registry_candidate(CandidateKind::Public, Some("8.8.8.21:7841"), 2);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 
@@ -6683,6 +6685,40 @@ fn linux_native_ipv6_flag_dump_is_complete() {
         .any(|addresses| addresses.contains(&"::1".parse::<IpAddr>().unwrap())));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_candidate_native_flags_can_read_windows_address_table() {
+    let interfaces = default_net::get_interfaces();
+    assert!(ipv6_address_flags_by_interface(&interfaces)
+        .unwrap()
+        .observed
+        .is_some());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_candidate_flags_withhold_temporary_and_unclassified_addresses() {
+    use winnet::{DadState, Ipv6Address, SuffixOrigin};
+
+    let mut row = Ipv6Address {
+        address: "fd12:3456:789a::19".parse().unwrap(),
+        interface_luid: 7,
+        dad_state: DadState::Preferred,
+        suffix_origin: SuffixOrigin::Manual,
+        preferred_lifetime: 60,
+    };
+    assert_eq!(classify_windows_ipv6_flags(&row), Some((false, false)));
+    row.suffix_origin = SuffixOrigin::Random;
+    assert_eq!(classify_windows_ipv6_flags(&row), Some((true, false)));
+    row.suffix_origin = SuffixOrigin::Unknown;
+    assert_eq!(classify_windows_ipv6_flags(&row), None);
+    row.suffix_origin = SuffixOrigin::Manual;
+    row.dad_state = DadState::Tentative;
+    assert_eq!(classify_windows_ipv6_flags(&row), None);
+    row.dad_state = DadState::Deprecated;
+    assert_eq!(classify_windows_ipv6_flags(&row), Some((false, true)));
+}
+
 #[test]
 fn ipv4_wildcard_never_publishes_ipv6() {
     let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
@@ -7211,6 +7247,74 @@ impl MdnsPublisher for RecordingMdnsPublisher {
     }
 }
 
+#[test]
+fn failed_mdns_registration_is_retried_without_republishing_cloud_candidates() {
+    #[derive(Default)]
+    struct FailOnce(usize);
+
+    impl MdnsPublisher for FailOnce {
+        fn set_advertisement(
+            &mut self,
+            advertisement: Option<MdnsAdvertisement>,
+        ) -> MdnsPublicationOutcome {
+            assert!(advertisement.is_some());
+            self.0 += 1;
+            if self.0 == 1 {
+                MdnsPublicationOutcome::Failed
+            } else {
+                MdnsPublicationOutcome::Registered
+            }
+        }
+    }
+
+    let candidates = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+    let key = DeviceKeypair::generate().unwrap().public();
+    let mut publisher = FailOnce::default();
+    let mut state = CandidatePublicationState::default();
+    let mut poll = || {
+        publish_changed_local_candidates(
+            &mut state,
+            CandidatePublicationMode::Settle,
+            true,
+            key,
+            &mut publisher,
+            || Ok(candidates.clone()),
+        )
+        .unwrap()
+    };
+    assert!(
+        poll().is_some(),
+        "mDNS must not block first publication to the cloud"
+    );
+    assert!(
+        poll().is_none(),
+        "retrying mDNS must not republish cloud candidates"
+    );
+    assert!(poll().is_none());
+    assert_eq!(
+        publisher.0, 2,
+        "retry the failure once, not every unchanged poll"
+    );
+}
+
+#[test]
+fn mdns_start_failure_backs_off_before_retrying() {
+    let mut publisher = LocalMdnsPublisher::new(true);
+    let now = Instant::now();
+    let mut starts = 0;
+    let mut fail = || {
+        starts += 1;
+        Err(mdns_sd::Error::Msg("mDNS start failed".into()))
+    };
+    let first_retry = now + CANDIDATE_REFRESH_INTERVAL;
+    publisher.try_start(now, &mut fail);
+    publisher.try_start(now, &mut fail);
+    publisher.try_start(first_retry, &mut fail);
+    publisher.try_start(first_retry + CANDIDATE_REFRESH_INTERVAL, &mut fail);
+    assert_eq!(starts, 2, "the second failure doubles the delay");
+    assert!(matches!(publisher, LocalMdnsPublisher::Starting { .. }));
+}
+
 /// Builds the `CandidateSet` the real enumeration path would produce for a
 /// given interface table, so mDNS and cloud publication exercise the same
 /// builder rather than a hand-rolled second one.
@@ -7424,6 +7528,54 @@ fn candidate_set_flap_does_not_publish() {
     assert_eq!(candidate_publication.last_published, Some(first));
     assert!(candidate_publication.pending.is_none());
     assert_eq!(mdns.advertisements.len(), 1);
+}
+
+#[test]
+fn candidate_publication_compares_only_the_ordered_wire_prefix() {
+    let candidates = CandidateSet {
+        listen_port: 7841,
+        lan_candidates: Vec::new(),
+        public_candidates: (1..=MAX_PUBLIC_CANDIDATES + 1)
+            .map(|host| PublicCandidate {
+                addr: format!("8.8.8.{host}:7841"),
+            })
+            .collect(),
+        inventory_lan_addrs: Vec::new(),
+    };
+    let mut state = CandidatePublicationState::default();
+    let key = DeviceKeypair::generate().unwrap().public();
+    let mut mdns = RecordingMdnsPublisher::default();
+    let mut poll = |candidates: &CandidateSet| {
+        publish_changed_local_candidates(
+            &mut state,
+            CandidatePublicationMode::Settle,
+            false,
+            key,
+            &mut mdns,
+            || Ok(candidates.clone()),
+        )
+        .unwrap()
+    };
+    assert!(poll(&candidates).is_some());
+
+    let mut promoted = candidates.clone();
+    promoted.public_candidates.swap(0, MAX_PUBLIC_CANDIDATES);
+    assert!(poll(&promoted).is_none());
+    assert!(
+        poll(&promoted).is_some(),
+        "moving an address into the cap changes the wire payload"
+    );
+
+    promoted.public_candidates[MAX_PUBLIC_CANDIDATES].addr = "8.8.4.4:7841".into();
+    assert!(poll(&promoted).is_none());
+    assert!(
+        poll(&promoted).is_none(),
+        "a discarded endpoint cannot change the wire payload"
+    );
+
+    let verified = PublicCandidate { addr: "9.9.9.9:7841".into() };
+    prioritize_mapped_public_candidate(&mut promoted, Some(verified.clone()));
+    assert_eq!(promoted.public_candidates.first(), Some(&verified));
 }
 
 #[test]
@@ -7806,9 +7958,10 @@ fn exercise_candidate_refresh_with_tag(
     RecordingMdnsPublisher,
 ) {
     let (root, shared, _) = test_runtime(tag);
-    let keypair = DeviceKeypair::generate().unwrap();
+    let key = shared.keypair.public();
     let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
     let mut candidate_publication = CandidatePublicationState {
+        mdns_installed: Some(MdnsAdvertisement::from_candidates(&published, key)),
         last_published: Some(published.clone()),
         pending: None,
     };
@@ -7821,7 +7974,7 @@ fn exercise_candidate_refresh_with_tag(
             &mut candidate_publication,
             CandidatePublicationMode::Settle,
             true,
-            keypair.public(),
+            key,
             &mut mdns,
             &updates,
             &mut consecutive_failures,
@@ -7885,7 +8038,7 @@ fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
             CandidateEnumerationError::Other("no route".to_string()),
             CANDIDATE_ENUMERATION_FAILURE_BOUND,
         );
-    let keypair = DeviceKeypair::generate().unwrap();
+    let key = shared.keypair.public();
     receiver.borrow_and_update();
     let mut consecutive_failures = CANDIDATE_ENUMERATION_FAILURE_BOUND;
     let recovered = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
@@ -7894,7 +8047,7 @@ fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
         &mut last_published,
         CandidatePublicationMode::Settle,
         true,
-        keypair.public(),
+        key,
         &mut mdns,
         &updates,
         &mut consecutive_failures,
@@ -7907,7 +8060,7 @@ fn candidate_enumeration_recovery_republishes_and_clears_enumeration_health() {
         &mut last_published,
         CandidatePublicationMode::Settle,
         true,
-        keypair.public(),
+        key,
         &mut mdns,
         &updates,
         &mut consecutive_failures,

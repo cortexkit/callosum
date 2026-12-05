@@ -1,10 +1,11 @@
 //! Callosum diagnostics and serving-side Noise trials on relay pipes.
 
 #[cfg(test)]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use std::{future::Future, sync::Arc};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
 
-use crate::store::{FedStore, RelayAttemptStage};
+use crate::store::{FedStore, RelayAttemptOutcome, RelayAttemptStage};
 pub(crate) use cortexkit_fed_client::RelayCarrier;
 pub use cortexkit_fed_client::RelayDialError;
 use cortexkit_fed_client::{
@@ -78,16 +79,19 @@ pub(crate) async fn connect_relay_noise_with_store(
     role: RelayNoiseRole,
     store: Option<&Arc<FedStore>>,
 ) -> Result<(RelayCarrier, NoiseSession), RelayDialError> {
-    connect_relay_granted(
+    let mut diagnostics = RelayDiagnostics::new(store, ticket, CancellationToken::new());
+    let result = connect_relay_granted(
         &Arc::new(keypair.clone()),
         peer_key,
         ticket,
         role,
-        store,
+        &diagnostics,
         None,
     )
-    .await?
-    .ok_or_else(|| RelayDialError::Noise("unexpected standalone session".into()))
+    .await;
+    diagnostics.finish(None);
+    diagnostics.join().await;
+    result?.ok_or_else(|| RelayDialError::Noise("unexpected standalone session".into()))
 }
 
 pub(crate) async fn connect_relay_granted(
@@ -95,17 +99,16 @@ pub(crate) async fn connect_relay_granted(
     peer_key: PublicKey,
     ticket: &RelayGrantTicket,
     role: RelayNoiseRole,
-    store: Option<&Arc<FedStore>>,
+    diagnostics: &RelayDiagnostics,
     remote_pairing: Option<&Arc<crate::remote_pair_runtime::RemotePairHub>>,
 ) -> Result<Option<(RelayCarrier, NoiseSession)>, RelayDialError> {
-    let mut stamps = RelayStageStamps::new(store, ticket);
-    let result = async {
+    async {
         let mut carrier = open_relay_pipe(
             keypair.as_ref(),
             keypair.as_ref(),
             peer_key,
             ticket,
-            |stage| stamps.observe(stage),
+            |stage| diagnostics.observe(stage),
         )
         .await?;
         let noise = match role {
@@ -166,12 +169,7 @@ pub(crate) async fn connect_relay_granted(
         };
         Ok(Some((carrier, noise)))
     }
-    .await;
-    // The caller records the attempt's outcome next, and a stage stamp written
-    // after the outcome is refused, so the stamps land first. By now the setup
-    // and Noise handshake are finished, so waiting here costs the dial nothing.
-    stamps.settle().await;
-    result
+    .await
 }
 
 /// Open a granted relay pipe up to `relay_ready`, without a Noise handshake,
@@ -185,12 +183,13 @@ pub(crate) async fn connect_relay_carrier_for_pairing(
     ticket: &RelayGrantTicket,
     store: Option<&Arc<FedStore>>,
 ) -> Result<RelayCarrier, RelayDialError> {
-    let mut stamps = RelayStageStamps::new(store, ticket);
+    let mut diagnostics = RelayDiagnostics::new(store, ticket, CancellationToken::new());
     let result = open_relay_pipe(keypair, keypair, peer_key, ticket, |stage| {
-        stamps.observe(stage)
+        diagnostics.observe(stage)
     })
     .await;
-    stamps.settle().await;
+    diagnostics.finish(None);
+    diagnostics.join().await;
     result
 }
 
@@ -201,12 +200,13 @@ async fn connect_relay_carrier(
     store: Option<&Arc<FedStore>>,
 ) -> Result<RelayCarrier, RelayDialError> {
     let peer = PublicKey::from_hex(&ticket.grant().peer).unwrap();
-    let mut stamps = RelayStageStamps::new(store, ticket);
+    let mut diagnostics = RelayDiagnostics::new(store, ticket, CancellationToken::new());
     let result = open_relay_pipe(keypair, keypair, peer, ticket, |stage| {
-        stamps.observe(stage)
+        diagnostics.observe(stage)
     })
     .await;
-    stamps.settle().await;
+    diagnostics.finish(None);
+    diagnostics.join().await;
     result
 }
 
@@ -226,65 +226,155 @@ async fn connect_relay_carrier_with_ready_timeout(
     .await
 }
 
-/// Diagnostic timestamps for one relay attempt's setup stages.
-///
-/// Each stamp is an immediate SQLite write transaction, and the first one falls
-/// between the relay websocket opening and the PoP `relay_hello`, which the
-/// server allows only a few seconds for. Writing it on the dialing task would
-/// spend that window waiting for the store, so each stamp takes its time when
-/// the stage is reached and is written on the blocking pool while the dial
-/// carries on. `settle` waits for the writes once the dial is over.
-struct RelayStageStamps {
-    target: Option<(Arc<FedStore>, i64)>,
-    pipe_id: String,
-    writes: Vec<crate::blocking::BlockingTask<()>>,
+enum RelayDiagnostic {
+    DialStarted(u64, u64),
+    Stage(RelayAttemptStage, u64),
+    Finish(Option<RelayAttemptOutcome>),
 }
 
-impl RelayStageStamps {
-    fn new(store: Option<&Arc<FedStore>>, ticket: &RelayGrantTicket) -> Self {
+pub(crate) const RELAY_DIAGNOSTIC_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// A pipe does not wait on its diagnostic store. One ordered writer owns the
+/// timestamps and outcome, so a slow early write cannot put a later stage or
+/// the terminal outcome ahead of an already observed stage.
+#[derive(Default)]
+pub(crate) struct RelayDiagnostics {
+    sender: Option<tokio::sync::mpsc::Sender<RelayDiagnostic>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    done: Option<CancellationToken>,
+}
+
+impl RelayDiagnostics {
+    pub(crate) fn new(
+        store: Option<&Arc<FedStore>>,
+        ticket: &RelayGrantTicket,
+        shutdown: CancellationToken,
+    ) -> Self {
+        let Some((store, row_id)) = store.zip(ticket.receipt().relay_attempt_row_id()) else {
+            return Self::default();
+        };
+        let store = Arc::clone(store);
+        let pipe_id = ticket.grant().pipe_id.clone();
+        // A dial emits at most start, pipe-open, ready and terminal events.
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let done = CancellationToken::new();
+        let done_on_exit = done.clone().drop_guard();
+        let worker = tokio::spawn(async move {
+            let _done_on_exit = done_on_exit;
+            let shutdown_deadline = async {
+                shutdown.cancelled().await;
+                tokio::time::sleep(RELAY_DIAGNOSTIC_SHUTDOWN_GRACE).await;
+            };
+            tokio::pin!(shutdown_deadline);
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = &mut shutdown_deadline => return,
+                    event = receiver.recv() => event,
+                };
+                let Some(event) = event else {
+                    return;
+                };
+                if matches!(event, RelayDiagnostic::Finish(None)) {
+                    return;
+                }
+                let terminal = matches!(event, RelayDiagnostic::Finish(_));
+                let store = Arc::clone(&store);
+                let write =
+                    crate::blocking::start_blocking(
+                        "relay diagnostic write",
+                        move || match event {
+                            RelayDiagnostic::DialStarted(at_ms, receipt_ms) => {
+                                store.rdv_mark_relay_attempt_dial_started(row_id, at_ms, receipt_ms)
+                            }
+                            RelayDiagnostic::Stage(stage, at_ms) => {
+                                store.rdv_mark_relay_attempt_stage(row_id, stage, at_ms)
+                            }
+                            RelayDiagnostic::Finish(Some(outcome)) => {
+                                store.rdv_finish_relay_attempt(row_id, outcome)
+                            }
+                            RelayDiagnostic::Finish(None) => Ok(()),
+                        },
+                    );
+                // A started blocking store call cannot be aborted, but the
+                // writer must stop at the shutdown deadline or timeout, not start a later
+                // write that could overtake the still-running call.
+                let result = tokio::select! {
+                    biased;
+                    () = &mut shutdown_deadline => return,
+                    result = tokio::time::timeout(Duration::from_secs(8), write) => result,
+                };
+                match result {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(error) => {
+                        tracing::warn!(target: "rdv-relay", %pipe_id, "relay diagnostic write failed: {error:?}")
+                    }
+                    Err(_) => {
+                        tracing::warn!(target: "rdv-relay", %pipe_id, "relay diagnostic write timed out");
+                        return;
+                    }
+                }
+                if terminal {
+                    return;
+                }
+            }
+        });
         Self {
-            target: store
-                .zip(ticket.receipt().relay_attempt_row_id())
-                .map(|(store, row_id)| (Arc::clone(store), row_id)),
-            pipe_id: ticket.grant().pipe_id.clone(),
-            writes: Vec::new(),
+            sender: Some(sender),
+            worker: Some(worker),
+            done: Some(done),
         }
     }
 
-    fn observe(&mut self, stage: RelayPipeStage) {
+    pub(crate) fn completion(&self) -> Option<CancellationToken> {
+        self.done.clone()
+    }
+
+    fn send(&self, event: RelayDiagnostic) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.try_send(event);
+        }
+    }
+
+    pub(crate) fn started(&self, ticket: &RelayGrantTicket, now: tokio::time::Instant) {
+        let receipt_ms = ticket.receipt().receipt_to_dial_monotonic_ms(now);
+        self.send(RelayDiagnostic::DialStarted(
+            fed_core::time::now_ms(),
+            receipt_ms,
+        ));
+    }
+
+    fn observe(&self, stage: RelayPipeStage) {
         let stage = match stage {
             RelayPipeStage::PipeOpen => RelayAttemptStage::PipeOpen,
             RelayPipeStage::Ready => RelayAttemptStage::RelayReady,
         };
-        let Some((store, row_id)) = &self.target else {
-            return;
-        };
-        let local_at_ms = fed_core::time::now_ms();
-        let store = Arc::clone(store);
-        let row_id = *row_id;
-        let pipe_id = self.pipe_id.clone();
-        let write = move || {
-            if let Err(error) = store.rdv_mark_relay_attempt_stage(row_id, stage, local_at_ms) {
-                // These timestamps only diagnose slow relay dials. Failing to
-                // store one must not stop the dial from using the relay grant.
-                tracing::warn!(target: "rdv-relay",
-                    "dropping relay-attempt {stage:?} stamp for pipe {pipe_id}: {error}"
-                );
-            }
-        };
-        self.writes
-            .push(crate::blocking::start_blocking("relay stage stamp", write));
+        self.send(RelayDiagnostic::Stage(stage, fed_core::time::now_ms()));
     }
 
-    async fn settle(self) {
-        for write in self.writes {
-            if let Err(error) = write.await {
-                tracing::warn!(target: "rdv-relay",
-                    "relay-attempt stamp write for pipe {} did not finish: {error}",
-                    self.pipe_id
-                );
-            }
+    pub(crate) fn finish(&mut self, outcome: Option<RelayAttemptOutcome>) {
+        self.send(RelayDiagnostic::Finish(outcome));
+        self.sender = None;
+    }
+
+    pub(crate) async fn join(mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.await;
         }
+    }
+}
+
+impl Drop for RelayDiagnostics {
+    fn drop(&mut self) {
+        if self.sender.is_none() {
+            return;
+        }
+        self.finish(Some(RelayAttemptOutcome::Failure {
+            class: "cancelled".into(),
+            relay_close_code: None,
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        }));
     }
 }
 
@@ -1147,17 +1237,20 @@ mod tests {
             assert_eq!(hello.peer_incarnation, CLIENT_INCARNATION);
         });
         timeout(Duration::from_secs(30), async {
+            let mut diagnostics =
+                RelayDiagnostics::new(Some(&store), &ticket, CancellationToken::new());
             let (mut carrier, mut noise) = connect_relay_granted(
                 &target,
                 device_key,
                 &ticket,
                 RelayNoiseRole::Responder,
-                Some(&store),
+                &diagnostics,
                 Some(&hub),
             )
             .await
             .unwrap()
             .expect("ordinary Noise carrier");
+            diagnostics.finish(None);
             let hello = exchange_hello(&mut carrier, &mut noise, &hello_params("client"))
                 .await
                 .unwrap();

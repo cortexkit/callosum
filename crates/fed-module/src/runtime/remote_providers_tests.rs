@@ -20,6 +20,7 @@ fn remote_providers_register_test_peer(
             withdrawing: false,
             retired: CancellationToken::new(),
             hub_live_candidates: vec![],
+            last_notified_candidates: None,
         },
     );
     // Production announces a peer-runtime change the same way.

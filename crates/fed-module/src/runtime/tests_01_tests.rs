@@ -6,6 +6,70 @@
     #[cfg(test)]
     include!("relay_manager_progress_tests.rs");
     #[cfg(test)]
+    #[tokio::test]
+    async fn wan_listener_does_not_handoff_after_shutdown() {
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let (root, store) = store_with_reenrolled_peer("listener-handoff-shutdown", peer.public());
+        store
+            .roster_commit(peer.public(), RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        let router = Arc::new(AcceptRouter::new(store));
+        let routing_limit = router.inner.routing_permits.available_permits() as u32;
+        let (tx, mut rx) = mpsc::channel(1);
+        router.register(peer.public(), tx);
+        let (entered_tx, reached_store) = oneshot::channel();
+        let (continue_store, parked) = std::sync::mpsc::channel();
+        *router.inner.before_route_store.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = parked.recv();
+        }));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener_public = listener_key.public();
+        let shutdown = CancellationToken::new();
+        let running = tokio::spawn(run_listener(
+            listener,
+            listener_key,
+            vec![peer.public()],
+            router.clone(),
+            ProbeWatch::default(),
+            shutdown.clone(),
+            Arc::new(HealthState::default()),
+        ));
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let _noise = initiate(&mut stream, Arc::new(peer), listener_public)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(30), reached_store)
+            .await
+            .unwrap()
+            .unwrap();
+        shutdown.cancel();
+        timeout(Duration::from_secs(30), running)
+            .await
+            .unwrap()
+            .unwrap();
+        continue_store.send(()).unwrap();
+
+        // All routing permits cannot be acquired until the parked routing job
+        // has passed its final handoff decision and returned.
+        let _idle = timeout(
+            Duration::from_secs(30),
+            router.inner.routing_permits.acquire_many(routing_limit),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let received = rx.try_recv();
+        std::fs::remove_dir_all(root).ok();
+        assert!(
+            matches!(received, Err(mpsc::error::TryRecvError::Empty)),
+            "a completed handshake handed off after the listener stopped"
+        );
+    }
+
+    #[cfg(test)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn accept_store_wait_does_not_block_async_heartbeat() {
         let key = DeviceKeypair::generate().unwrap();

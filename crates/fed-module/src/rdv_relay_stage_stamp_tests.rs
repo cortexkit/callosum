@@ -2,9 +2,8 @@
 //
 // The pipe-open stamp is a SQLite write that falls between the relay websocket
 // opening and the PoP `relay_hello`, and the server allows that exchange only a
-// few seconds. A slow store must not spend that window, and the stamps must
-// still be written before the dial returns, because the caller records the
-// attempt's outcome next and a stamp written after the outcome is refused.
+// few seconds. A slow store must not spend that window or hold up hello. The
+// background writer must still persist stages before the terminal outcome.
 use super::*;
 
 /// How long the injected store stall holds the pipe-open stamp write.
@@ -37,7 +36,10 @@ async fn tracked_dial(store: &Arc<FedStore>) -> StandInDial {
 
 /// Dials a stand-in relay that sends a challenge, times how long the dialer
 /// takes to answer it with `relay_hello`, then completes relay_ready and Noise.
-async fn dial_timing_relay_hello(store: &Arc<FedStore>, dial: StandInDial) -> Duration {
+async fn dial_timing_relay_hello(
+    store: &Arc<FedStore>,
+    dial: StandInDial,
+) -> (Duration, RelayDiagnostics) {
     let StandInDial {
         client,
         peer,
@@ -85,20 +87,25 @@ async fn dial_timing_relay_hello(store: &Arc<FedStore>, dial: StandInDial) -> Du
         .unwrap();
         let mut carrier = WsCarrier::new(ws);
         let pinned = [client_pub];
-        let _noise = respond(&mut carrier, std::sync::Arc::new(peer.clone()), &pinned).await.unwrap();
+        let _noise = respond(&mut carrier, std::sync::Arc::new(peer.clone()), &pinned)
+            .await
+            .unwrap();
         hello_wait
     });
 
-    let dialed = connect_relay_noise_with_store(
-        &client,
+    let mut diagnostics = RelayDiagnostics::new(Some(store), &ticket, CancellationToken::new());
+    let dialed = connect_relay_granted(
+        &Arc::new(client),
         peer_pub,
         &ticket,
         RelayNoiseRole::Initiator,
-        Some(store),
+        &diagnostics,
+        None,
     )
     .await;
     assert!(dialed.is_ok(), "relay dial failed: {:?}", dialed.err());
-    server.await.unwrap()
+    diagnostics.finish(Some(RelayAttemptOutcome::Success));
+    (server.await.unwrap(), diagnostics)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -114,7 +121,8 @@ async fn slow_pipe_open_stamp_does_not_delay_relay_hello() {
             std::thread::sleep(STAMP_STALL)
         });
 
-    let hello_wait = dial_timing_relay_hello(&store, dial).await;
+    let (hello_wait, diagnostics) = dial_timing_relay_hello(&store, dial).await;
+    diagnostics.join().await;
 
     println!(
         "relay_hello followed relay_challenge after {hello_wait:?} with a {STAMP_STALL:?} stamp stall"
@@ -134,34 +142,33 @@ async fn slow_pipe_open_stamp_does_not_delay_relay_hello() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn relay_dial_returns_only_after_its_stage_stamps_are_written() {
+async fn relay_dial_hands_pipe_to_hello_while_stage_write_is_parked() {
     let (dir, store) = attempt_store();
     let dial = tracked_dial(&store).await;
-    let relay_ready_write_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // The pipe-open write passes through and re-arms the hook, so the
-    // relay-ready write, which starts just before the Noise handshake, is the
-    // slow one. A dial that returned without waiting for it would return well
-    // inside the stall.
-    let hooks_store = Arc::clone(&store);
-    let done = Arc::clone(&relay_ready_write_done);
+    let (entered_tx, entered) = oneshot::channel();
+    let (release, parked) = std::sync::mpsc::channel();
     store
         .fault_hooks()
         .arm_callback(crate::store::FaultPoint::RdvRelayAttemptWrite, move || {
-            hooks_store.fault_hooks().arm_callback(
-                crate::store::FaultPoint::RdvRelayAttemptWrite,
-                move || {
-                    std::thread::sleep(Duration::from_millis(500));
-                    done.store(true, std::sync::atomic::Ordering::SeqCst);
-                },
-            );
+            let _ = entered_tx.send(());
+            let _ = parked.recv();
         });
-
-    dial_timing_relay_hello(&store, dial).await;
-
-    assert!(
-        relay_ready_write_done.load(std::sync::atomic::Ordering::SeqCst),
-        "the dial returned before its relay-ready stamp write finished"
-    );
+    let dialing_store = Arc::clone(&store);
+    let mut dialing =
+        tokio::spawn(async move { dial_timing_relay_hello(&dialing_store, dial).await });
+    tokio::time::timeout(Duration::from_secs(30), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let returned = tokio::time::timeout(Duration::from_secs(30), &mut dialing).await;
+    release.send(()).unwrap();
+    let (_, diagnostics) = returned
+        .expect("the usable pipe waited for a parked diagnostic write")
+        .unwrap();
+    diagnostics.join().await;
+    let row = store.rdv_relay_attempts().unwrap().pop().unwrap();
+    assert!(row.local_relay_ready_at_ms.is_some());
+    assert_eq!(row.outcome.as_deref(), Some("success"));
     drop(store);
     std::fs::remove_dir_all(dir).ok();
 }

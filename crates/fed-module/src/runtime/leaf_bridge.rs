@@ -852,7 +852,7 @@ async fn dial_relay(
         peer.public_key,
         peer.name.clone(),
         &[relay],
-        Some(control),
+        (Some(control), shared.shutdown.clone()),
         admission,
     )
     .await
@@ -982,7 +982,7 @@ impl RendezvousRuntime {
                 peer.public_key,
                 peer.name.clone(),
                 &direct,
-                None,
+                (None, shared.shutdown.clone()),
                 Arc::clone(admission),
             )
             .await

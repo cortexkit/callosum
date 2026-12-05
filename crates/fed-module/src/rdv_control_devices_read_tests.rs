@@ -72,7 +72,7 @@ fn candidates_with_virtual_interfaces() -> (CandidateSet, Vec<InterfaceRecord>) 
             ipv4: true,
             ipv6: true,
         },
-        InterfaceTable {
+        &InterfaceTable {
             default_interface: "en0".into(),
             interfaces: interfaces.clone(),
         },

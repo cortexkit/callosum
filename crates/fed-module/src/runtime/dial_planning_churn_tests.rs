@@ -109,7 +109,7 @@ async fn dial_once(
         fixture.manager.peer().public_key,
         fixture.manager.peer().name.clone(),
         candidates,
-        relay_control,
+        (relay_control, fixture.shared.shutdown.clone()),
         Arc::clone(&fixture.manager.runtime.admission),
     )
     .await;

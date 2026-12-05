@@ -147,7 +147,7 @@
             DeviceKeypair::generate().unwrap().public(),
             "suspended".into(),
             &[candidate],
-            None,
+            (None, CancellationToken::new()),
             admission,
         )
         .await;

@@ -30,6 +30,76 @@ fn fill_control_queue(registry: &RendezvousRuntime, key: PublicKey) {
     while control.tx.try_send(PeerControl::CandidatesRefreshed).is_ok() {}
 }
 
+#[tokio::test]
+async fn metadata_only_registry_row_does_not_restart_the_peer_dial_plan() {
+    let (root, shared, registry) = test_registry("same-registry-endpoints");
+    let (key, mut runtime) = idle_peer(&registry, PeerOrigin::StaticProfile);
+    let mut row = snapshot_registry_row(key);
+    row.candidates.push(Candidate {
+        kind: CandidateKind::Public,
+        provenance: CandidateProvenance::SelfReported,
+        addr: Some("8.8.8.9:7841".into()),
+        generation: 1.into(),
+        observed_at_ms: 10.into(),
+        expires_at_ms: 100_000.into(),
+    });
+    registry.notify_registry_row(&row).await;
+    assert!(matches!(
+        runtime.control_rx.try_recv(),
+        Ok(PeerControl::CandidatesRefreshed)
+    ));
+
+    row.name = "renamed peer".into();
+    row.last_seen_ms = 20.into();
+    registry.notify_registry_row(&row).await;
+    let restarted = std::iter::from_fn(|| runtime.control_rx.try_recv().ok())
+        .any(|command| matches!(command, PeerControl::CandidatesRefreshed));
+
+    row.candidates[0].addr = Some("8.8.8.10:7841".into());
+    registry.notify_registry_row(&row).await;
+    assert!(matches!(
+        runtime.control_rx.try_recv(),
+        Ok(PeerControl::CandidatesRefreshed)
+    ));
+    drop((runtime, registry));
+    finish(root, shared);
+    assert!(!restarted, "metadata-only registry row reset the dial plan");
+}
+
+#[tokio::test]
+async fn first_changed_row_after_bulk_snapshot_wakes_the_peer() {
+    let (root, shared, registry) = test_registry("bulk-snapshot-candidate-wake");
+    let (key, mut runtime) = idle_peer(&registry, PeerOrigin::StaticProfile);
+    let mut row = snapshot_registry_row(key);
+    row.candidates.push(Candidate {
+        kind: CandidateKind::Public,
+        provenance: CandidateProvenance::SelfReported,
+        addr: Some("8.8.8.9:7841".into()),
+        generation: 1.into(),
+        observed_at_ms: 10.into(),
+        expires_at_ms: 100_000.into(),
+    });
+    registry.notify_registry_row(&row).await;
+    assert!(matches!(
+        runtime.control_rx.try_recv(),
+        Ok(PeerControl::CandidatesRefreshed)
+    ));
+
+    row.candidates[0].addr = Some("8.8.8.10:7841".into());
+    row.candidates[0].generation = 2.into();
+    assert!(registry.apply_registry_snapshot(&[row.clone()], 2).await);
+    registry.notify_registry_row(&row).await;
+    assert!(
+        matches!(
+            runtime.control_rx.try_recv(),
+            Ok(PeerControl::CandidatesRefreshed)
+        ),
+        "committing the snapshot must not hide a changed endpoint from its peer"
+    );
+    drop((runtime, registry));
+    finish(root, shared);
+}
+
 /// One past `u64::MAX`: a valid decimal string that does not fit the field.
 fn overflowing_generation_row(peer: PublicKey, sticky: bool) -> RegistryRow {
     let mut row = snapshot_registry_row(peer);

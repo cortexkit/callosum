@@ -675,10 +675,28 @@ impl AcceptRouter {
         drop(self.route_task(stream, session));
     }
 
+    pub(super) fn route_from_listener(
+        &self,
+        stream: TcpStream,
+        session: NoiseSession,
+        handoff: Arc<super::listener::ListenerHandoff>,
+    ) {
+        drop(self.route_task_with_handoff(stream, session, Some(handoff)));
+    }
+
     pub(super) fn route_task(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+    ) -> crate::blocking::BlockingTask<()> {
+        self.route_task_with_handoff(stream, session, None)
+    }
+
+    fn route_task_with_handoff(
+        &self,
+        stream: TcpStream,
+        session: NoiseSession,
+        handoff: Option<Arc<super::listener::ListenerHandoff>>,
     ) -> crate::blocking::BlockingTask<()> {
         // Each routing job holds the socket until its durable checks finish. If
         // those stall, sockets that keep authenticating would each start one
@@ -698,7 +716,7 @@ impl AcceptRouter {
         let router = self.clone();
         crate::blocking::start_blocking("accepted socket routing", move || {
             let _permit = permit;
-            router.route_checked(stream, session)
+            router.route_checked_with_handoff(stream, session, handoff.as_deref());
         })
     }
 
@@ -726,7 +744,17 @@ impl AcceptRouter {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
+        self.route_checked_with_handoff(stream, session, None);
+    }
+
+    fn route_checked_with_handoff(
+        &self,
+        stream: TcpStream,
+        session: NoiseSession,
+        handoff: Option<&super::listener::ListenerHandoff>,
+    ) {
         let remote_endpoint = stream
             .peer_addr()
             .map(RemoteEndpoint::Inbound)
@@ -809,15 +837,22 @@ impl AcceptRouter {
             // Keep this handoff bounded so a stalled peer runtime cannot build
             // an unbounded backlog of authenticated sockets. The dropped socket
             // is logged because it had already completed Noise authentication.
-            match tx.try_send((Box::new(stream), session, remote_endpoint)) {
-                Ok(()) => {}
-                Err(error) => {
-                    let reason = match error {
+            let send = || {
+                tx.try_send((Box::new(stream), session, remote_endpoint))
+                    .err()
+                    .map(|error| match error {
                         mpsc::error::TrySendError::Full(_) => "its accept queue was full",
                         mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
-                    };
-                    self.log_accept_drop(peer_static, reason);
-                }
+                    })
+            };
+            // Routing can outlive the listener while it waits on SQLite. The
+            // last check is here, immediately before the peer queue handoff.
+            let refusal = match handoff {
+                Some(handoff) => handoff.if_open(send).flatten(),
+                None => send(),
+            };
+            if let Some(reason) = refusal {
+                self.log_accept_drop(peer_static, reason);
             }
         }
     }
@@ -1286,6 +1321,7 @@ impl RendezvousRuntime {
             peer.public_key,
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
+                last_notified_candidates: None,
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
@@ -2266,27 +2302,30 @@ impl RendezvousRuntime {
             .peers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| entry.control.clone());
+            .get_mut(&pubkey)
+            .map(|entry| {
+                (
+                    entry.control.clone(),
+                    entry
+                        .last_notified_candidates
+                        .replace(row.candidates.clone()),
+                )
+            });
         self.registry_rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, row.clone());
-        if let Some(control) = existing_control {
-            // The peer already has a runtime (a static profile peer, or one
-            // discovered earlier). Wake it so it re-reads the candidates we just
-            // persisted — otherwise a peer that started with no dialable
-            // candidate stays parked in `awaiting_dial` forever.
-            //
-            // Release the lifecycle lock first and never wait for queue room:
-            // a peer whose control queue is full would otherwise hold up the
-            // rendezvous handler and every topology change behind it. A full
-            // queue already guarantees the runtime wakes and re-reads its
-            // candidates, so dropping this wake loses only the backoff reset.
+        if let Some((control, previous)) = existing_control {
+            // Never wait for queue room: one busy peer must not hold up the
+            // rendezvous handler or any topology change behind it.
             drop(_lifecycle);
-            #[cfg(test)]
-            self.run_before_candidate_refresh_hook();
-            control.try_send(PeerControl::CandidatesRefreshed);
+            if let Some(command) =
+                self.registry_candidate_wake(pubkey, previous.as_deref(), &row.candidates)
+            {
+                #[cfg(test)]
+                self.run_before_candidate_refresh_hook();
+                control.try_send(command);
+            }
             let _ = self.refresh_federated_scopes(None).await;
             return;
         }
@@ -2300,9 +2339,64 @@ impl RendezvousRuntime {
         let _ = self.refresh_federated_scopes(None).await;
     }
 
+    fn registry_candidate_wake(
+        &self,
+        peer: PublicKey,
+        previous: Option<&[Candidate]>,
+        current: &[Candidate],
+    ) -> Option<PeerControl> {
+        use fed_core::rdv::policy::{classify_candidate, CandidateDisposition};
+
+        let Some(previous) = previous else {
+            return Some(PeerControl::CandidatesRefreshed);
+        };
+        let verified = self.shared.roster.effective_verified(peer);
+        let may_open_relay = lower_pubkey_initiates(self.shared.keypair.public(), peer);
+        let subnets = crate::rdv_control::own_private_subnets().borrow();
+        let endpoints = |candidates: &[Candidate]| {
+            let mut keys = candidates
+                .iter()
+                .filter_map(|candidate| {
+                    let CandidateDisposition::Accepted(candidate) =
+                        classify_candidate(candidate, verified, &subnets)
+                    else {
+                        return None;
+                    };
+                    let kind = match candidate.kind {
+                        CandidateKind::Lan => 0,
+                        CandidateKind::Public => 1,
+                        CandidateKind::Relay if may_open_relay => 2,
+                        CandidateKind::Relay => return None,
+                    };
+                    Some((kind, candidate.addr))
+                })
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        };
+        let current = endpoints(current);
+        if endpoints(previous) != current {
+            Some(PeerControl::CandidatesRefreshed)
+        } else if !current.is_empty() {
+            Some(PeerControl::RegistryLifetimesRefreshed)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn start_discovered_peer(&self, pubkey: PublicKey, row: &RegistryRow) {
         let peer = synthetic_peer_from_registry(&self.shared, pubkey, row);
-        self.start_peer(peer, PeerOrigin::RendezvousDiscovered);
+        let runtime = self.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
+        if let Some(entry) = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&pubkey)
+        {
+            entry.last_notified_candidates = Some(row.candidates.clone());
+        }
+        self.spawn_peer_runtime(runtime);
     }
 
     fn start_peer(&self, peer: Peer, origin: PeerOrigin) {
@@ -2670,6 +2764,7 @@ impl RendezvousRuntime {
                 .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
                 .map(|(pubkey, entry)| {
                     entry.hub_live_candidates.clear();
+                    entry.last_notified_candidates = None;
                     if entry.origin == PeerOrigin::RendezvousDiscovered {
                         entry.withdrawing = true;
                     }

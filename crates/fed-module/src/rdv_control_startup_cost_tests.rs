@@ -425,8 +425,13 @@ struct SilentIgd;
 
 #[async_trait::async_trait]
 impl IgdPortMapper for SilentIgd {
+    type Gateway = ();
+
     async fn discover(&mut self) -> Result<(), crate::wan_mapping::DiscoveryError> {
         std::future::pending().await
+    }
+    fn current_gateway(&self) -> Option<&Self::Gateway> {
+        None
     }
     async fn map_tcp(
         &mut self,
@@ -436,9 +441,23 @@ impl IgdPortMapper for SilentIgd {
     ) -> Result<u16, String> {
         Err("no IGD".to_string())
     }
-    async fn release_own_tcp(&mut self, _external_port: u16, _internal_addr: SocketAddr) {}
+    async fn release_own_tcp(
+        &mut self,
+        _gateway: &(),
+        _external_port: u16,
+        _internal_addr: SocketAddr,
+    ) -> bool {
+        false
+    }
     async fn remove_stale_tcp(&mut self, _kept_external_port: u16, _internal_addr: SocketAddr) {}
     async fn external_ip(&mut self) -> Result<IpAddr, String> {
+        Err("no IGD".to_string())
+    }
+    async fn owns_tcp(
+        &mut self,
+        _external_port: u16,
+        _internal_addr: SocketAddr,
+    ) -> Result<bool, String> {
         Err("no IGD".to_string())
     }
     async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
@@ -520,6 +539,7 @@ async fn first_advertisement_is_published_before_the_mapping_refresh() {
                 &updates,
                 &mut failures,
                 Some(&mut mapping),
+                || true,
                 Ok(lan.clone()),
                 Some(published),
             )
@@ -554,7 +574,7 @@ async fn lan_change_beside_a_mapping_still_settles_for_one_interval() {
     let new = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.45"])]));
     let mut publication = CandidatePublicationState {
         last_published: Some(old.clone()),
-        pending: None,
+        ..CandidatePublicationState::default()
     };
     let mut mdns = RecordingMdnsPublisher::default();
     let (updates, mut receiver) = watch::channel(old.clone());
@@ -571,6 +591,7 @@ async fn lan_change_beside_a_mapping_still_settles_for_one_interval() {
         &updates,
         &mut failures,
         Some(&mut mapping),
+        || true,
         Ok(new.clone()),
         None,
     )
@@ -595,4 +616,40 @@ fn advertiser_teardown_outlasts_the_mapping_delete_it_waits_for() {
         "advertiser teardown budget {ADVERTISER_SHUTDOWN_TIMEOUT:?} leaves no margin over the {:?} mapping delete",
         crate::wan_mapping::SOAP_TIMEOUT
     );
+}
+
+#[test]
+fn wan_gateway_match_does_not_enumerate_interfaces_again() {
+    let source = include_str!("rdv_control/candidates.rs");
+    let gateway_match = source
+        .split_once("fn bound_interface_for_gateway(")
+        .and_then(|(_, tail)| tail.split_once("\n}\n"))
+        .map(|(body, _)| body)
+        .expect("gateway interface matching function");
+    assert!(
+        !gateway_match.contains("enumerate_interface_table("),
+        "the WAN gateway match must consume the advertiser's interface snapshot"
+    );
+}
+
+#[test]
+fn wan_gateway_match_uses_the_gateway_subnet_from_the_supplied_snapshot() {
+    let mut interfaces = fake_interface_table(
+        "vpn",
+        &[("vpn", &["10.7.0.2"]), ("wifi", &["192.168.3.42"])],
+    );
+    for (interface, address) in interfaces.interfaces.iter_mut().zip([
+        Ipv4Addr::new(10, 7, 0, 2),
+        Ipv4Addr::new(192, 168, 3, 42),
+    ]) {
+        interface.ipv4_subnets.push(Ipv4Subnet {
+            address,
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+        });
+    }
+    let gateway = "192.168.3.1".parse().unwrap();
+    let matched = bound_interface_for_gateway(&interfaces, gateway).unwrap();
+    assert_eq!(matched.name, "wifi");
+    assert_eq!(matched.gateway_ip, gateway);
+    assert!(bound_interface_for_gateway(&interfaces, "172.30.0.1".parse().unwrap()).is_err());
 }

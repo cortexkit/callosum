@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fed-core", "crates/fed-module", "crates/fed-client"]
+members = ["crates/fed-core", "crates/fed-module", "crates/fed-client", "crates/winnet"]
 
 # callosum — the InterSUBC federation module (cross-machine subc-to-subc:
 # Noise IK data plane, catalog re-export, exposure-gated cross-machine tool calls).

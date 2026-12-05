@@ -17,7 +17,7 @@ impl fmt::Display for CandidateEnumerationError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct InterfaceTable {
+pub(crate) struct InterfaceTable {
     default_interface: String,
     interfaces: Vec<InterfaceRecord>,
 }
@@ -64,10 +64,8 @@ impl Ipv4Subnet {
     }
 }
 
-/// The candidate advertisement this node would publish: the listen port plus the
-/// LAN and public candidate vectors. Compared as a SET (order-independent) so that
-/// a reordering of the OS interface table does not look like a change, while two
-/// addresses swapping simultaneously -- the DHCP-reassignment shape -- still does.
+/// Candidate vectors include the full local inventory, but equality is the
+/// ordered, capped advertisement the rendezvous service will receive.
 #[derive(Debug, Clone)]
 pub struct CandidateSet {
     listen_port: u16,
@@ -102,11 +100,19 @@ impl CandidateSet {
 
 impl PartialEq for CandidateSet {
     fn eq(&self, other: &Self) -> bool {
+        use fed_core::rdv::message::{MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES};
+
         self.listen_port == other.listen_port
-            && sorted_candidate_addrs(&self.lan_candidates)
-                == sorted_candidate_addrs(&other.lan_candidates)
-            && sorted_public_candidate_addrs(&self.public_candidates)
-                == sorted_public_candidate_addrs(&other.public_candidates)
+            && self
+                .lan_candidates
+                .iter()
+                .take(MAX_LAN_CANDIDATES)
+                .eq(other.lan_candidates.iter().take(MAX_LAN_CANDIDATES))
+            && self
+                .public_candidates
+                .iter()
+                .take(MAX_PUBLIC_CANDIDATES)
+                .eq(other.public_candidates.iter().take(MAX_PUBLIC_CANDIDATES))
     }
 }
 
@@ -118,6 +124,7 @@ impl Eq for CandidateSet {}
 struct CandidatePublicationState {
     last_published: Option<CandidateSet>,
     pending: Option<CandidateSet>,
+    mdns_installed: Option<Option<MdnsAdvertisement>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +170,7 @@ impl MdnsAdvertisement {
         if addresses.is_empty() {
             return None;
         }
+        addresses.sort_unstable();
 
         // Use the same transport-key fingerprint derivation everywhere so one
         // identity cannot silently acquire incompatible truncation schemes.
@@ -193,6 +201,10 @@ trait MdnsPublisher {
 
 enum LocalMdnsPublisher {
     Disabled,
+    Starting {
+        retry_at: Instant,
+        retry_delay: Duration,
+    },
     Active(MdnsSdPublisher),
 }
 
@@ -201,11 +213,33 @@ impl LocalMdnsPublisher {
         if !enabled {
             return Self::Disabled;
         }
-        match MdnsSdPublisher::new() {
-            Ok(publisher) => Self::Active(publisher),
+        Self::Starting {
+            retry_at: Instant::now(),
+            retry_delay: CANDIDATE_REFRESH_INTERVAL,
+        }
+    }
+
+    fn try_start(
+        &mut self,
+        now: Instant,
+        start: impl FnOnce() -> Result<MdnsSdPublisher, mdns_sd::Error>,
+    ) {
+        let Self::Starting {
+            retry_at,
+            retry_delay,
+        } = self
+        else {
+            return;
+        };
+        if now < *retry_at {
+            return;
+        }
+        match start() {
+            Ok(publisher) => *self = Self::Active(publisher),
             Err(error) => {
                 tracing::warn!(target: "rdv-control", "could not start local mDNS advertiser: {error}");
-                Self::Disabled
+                *retry_at = now + *retry_delay;
+                *retry_delay = (*retry_delay * 2).min(Duration::from_secs(5 * 60));
             }
         }
     }
@@ -216,9 +250,11 @@ impl MdnsPublisher for LocalMdnsPublisher {
         &mut self,
         advertisement: Option<MdnsAdvertisement>,
     ) -> MdnsPublicationOutcome {
+        self.try_start(Instant::now(), MdnsSdPublisher::new);
         match self {
             Self::Active(publisher) => publisher.set_advertisement(advertisement),
             Self::Disabled => MdnsPublicationOutcome::Disabled,
+            Self::Starting { .. } => MdnsPublicationOutcome::Failed,
         }
     }
 
@@ -276,13 +312,14 @@ impl MdnsSdPublisher {
     }
 
     fn withdraw(&mut self) -> MdnsPublicationOutcome {
-        let Some(fullname) = self.fullname.take() else {
+        let Some(fullname) = self.fullname.as_deref() else {
             return MdnsPublicationOutcome::Withdrawn;
         };
-        if let Err(error) = self.daemon.unregister(&fullname) {
+        if let Err(error) = self.daemon.unregister(fullname) {
             tracing::warn!(target: "rdv-control", "could not withdraw local mDNS advertisement: {error}");
             return MdnsPublicationOutcome::Failed;
         }
+        self.fullname = None;
         MdnsPublicationOutcome::Withdrawn
     }
 
@@ -310,9 +347,41 @@ where
     M: MdnsPublisher,
     F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError>,
 {
-    let current = enumerate()?;
+    let current = match enumerate() {
+        Ok(current) => current,
+        Err(error) => {
+            if let (true, Some(published)) = (mdns_advertise, &state.last_published) {
+                reconcile_mdns_advertisement(
+                    &mut state.mdns_installed,
+                    mdns,
+                    published,
+                    transport_pubkey,
+                    true,
+                );
+            }
+            return Err(error);
+        }
+    };
     let had_previous_candidates = state.last_published.is_some();
-    if state.last_published.as_ref() == Some(&current) {
+    let same_local_publication = |previous: &CandidateSet| {
+        previous == &current
+            && sorted_candidate_addrs(&previous.lan_candidates)
+                == sorted_candidate_addrs(&current.lan_candidates)
+    };
+    if state
+        .last_published
+        .as_ref()
+        .is_some_and(same_local_publication)
+    {
+        if mdns_advertise {
+            reconcile_mdns_advertisement(
+                &mut state.mdns_installed,
+                mdns,
+                &current,
+                transport_pubkey,
+                true,
+            );
+        }
         // Route-only changes update the local inventory, not cloud or mDNS data.
         state.last_published = Some(current);
         state.pending = None;
@@ -320,58 +389,95 @@ where
     }
     if had_previous_candidates
         && mode == CandidatePublicationMode::Settle
-        && state.pending.as_ref() != Some(&current)
+        && !state.pending.as_ref().is_some_and(same_local_publication)
     {
+        if let (true, Some(published)) = (mdns_advertise, &state.last_published) {
+            reconcile_mdns_advertisement(
+                &mut state.mdns_installed,
+                mdns,
+                published,
+                transport_pubkey,
+                true,
+            );
+        }
         state.pending = Some(current);
         return Ok(None);
     }
 
     state.pending = None;
     if mdns_advertise {
-        let advertisement = MdnsAdvertisement::from_candidates(&current, transport_pubkey);
-        let registration = advertisement.as_ref().map(|advertisement| {
-            (
-                format!("cortexkit-{}", advertisement.txt_fingerprint),
-                advertisement.port,
-                advertisement.addresses.len(),
-            )
+        reconcile_mdns_advertisement(
+            &mut state.mdns_installed,
+            mdns,
+            &current,
+            transport_pubkey,
+            had_previous_candidates,
+        );
+    }
+    let wire_changed = state.last_published.as_ref() != Some(&current);
+    state.last_published = Some(current.clone());
+    Ok(wire_changed.then_some(current))
+}
+
+fn reconcile_mdns_advertisement(
+    installed: &mut Option<Option<MdnsAdvertisement>>,
+    mdns: &mut impl MdnsPublisher,
+    current: &CandidateSet,
+    transport_pubkey: PublicKey,
+    had_previous_candidates: bool,
+) {
+    let advertisement = MdnsAdvertisement::from_candidates(current, transport_pubkey);
+    if installed.as_ref() == Some(&advertisement) {
+        return;
+    }
+    let registration = advertisement.as_ref().map(|advertisement| {
+        (
+            format!("cortexkit-{}", advertisement.txt_fingerprint),
+            advertisement.port,
+            advertisement.addresses.len(),
+        )
+    });
+    let absence_reason = registration
+        .is_none()
+        .then_some(if current.listen_port == 0 {
+            "the listen port is zero"
+        } else {
+            "there are no usable candidate addresses"
         });
-        let absence_reason = registration
-            .is_none()
-            .then_some(if current.listen_port == 0 {
-                "the listen port is zero"
-            } else {
-                "there are no usable candidate addresses"
-            });
-        match (mdns.set_advertisement(advertisement), registration) {
-            (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
-                tracing::info!(target: "rdv-control",
-                    "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
-                );
-            }
-            (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
-                tracing::info!(target: "rdv-control",
-                    "withdrew local mDNS advertisement: {}",
-                    absence_reason.expect("an absent advertisement has a reason")
-                );
-            }
-            (MdnsPublicationOutcome::Withdrawn, None) => {
-                tracing::info!(target: "rdv-control",
-                    "did not register local mDNS advertisement: {}",
-                    absence_reason.expect("an absent advertisement has a reason")
-                );
-            }
-            (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
-            (outcome, registration) => {
-                tracing::warn!(target: "rdv-control",
-                    "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
-                    registration.is_some()
-                );
-            }
+    let outcome = mdns.set_advertisement(advertisement.clone());
+    // Keep failed mDNS commands pending without changing the address list
+    // published to rendezvous. The next poll retries only the local record.
+    *installed = matches!(
+        (outcome, advertisement.is_some()),
+        (MdnsPublicationOutcome::Registered, true) | (MdnsPublicationOutcome::Withdrawn, false)
+    )
+    .then_some(advertisement);
+    match (outcome, registration) {
+        (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
+            tracing::info!(target: "rdv-control",
+                "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
+            );
+        }
+        (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
+            tracing::info!(target: "rdv-control",
+                "withdrew local mDNS advertisement: {}",
+                absence_reason.expect("an absent advertisement has a reason")
+            );
+        }
+        (MdnsPublicationOutcome::Withdrawn, None) => {
+            tracing::info!(target: "rdv-control",
+                "did not register local mDNS advertisement: {}",
+                absence_reason.expect("an absent advertisement has a reason")
+            );
+        }
+        (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
+        (outcome, registration) => {
+            tracing::warn!(target: "rdv-control",
+                "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
+                registration.is_some()
+            );
         }
     }
-    state.last_published = Some(current.clone());
-    Ok(Some(current))
 }
 
 /// Starts the one local interface enumeration loop used by cloud candidate
@@ -430,20 +536,18 @@ pub async fn spawn_local_candidate_advertiser(
                 }
                 mapping_enabled = enabled;
                 if enabled {
-                    mapping = mapping_controller(&shared, enabled);
-                } else if let Some(mut controller) = mapping.take() {
-                    if let Some(candidate) = controller.candidate() {
-                        if let Some(current) = &mut candidate_publication.last_published {
-                            current
-                                .public_candidates
-                                .retain(|entry| entry.addr != candidate.addr);
-                            updates.send_replace(current.clone());
-                        }
-                        candidate_publication.pending = None;
+                    if let Some(controller) = mapping.as_mut() {
+                        controller.resume(Instant::now());
+                    } else {
+                        mapping = mapping_controller(&shared, enabled);
                     }
-                    shared
-                        .health
-                        .set_wan_port_mapping(crate::wan_mapping::MappingState::Unsupported, None);
+                } else if let Some(controller) = mapping.as_mut() {
+                    withdraw_disabled_mapping(
+                        &shared,
+                        &mut candidate_publication,
+                        &updates,
+                        [controller.candidate().as_ref(), None],
+                    );
                     controller.shutdown().await;
                 }
             }
@@ -457,7 +561,7 @@ pub async fn spawn_local_candidate_advertiser(
                     &mut mdns,
                     &updates,
                     &mut consecutive_failures,
-                    mapping.as_mut(),
+                    mapping.as_mut().filter(|_| mapping_enabled),
                     listener_families,
                     None,
                 ),
@@ -582,7 +686,7 @@ async fn refresh_local_candidates_with_mapping<M>(
     mdns: &mut M,
     updates: &watch::Sender<CandidateSet>,
     consecutive_failures: &mut usize,
-    mapping: Option<
+    mut mapping: Option<
         &mut PortMappingController<
             NativeIgdPortMapper,
             RendezvousAddressEcho,
@@ -598,7 +702,13 @@ async fn refresh_local_candidates_with_mapping<M>(
     let base = enumerate_local_candidates_with(move || {
         local_candidate_advertisement(listen_addr.as_deref(), listener_families)
     })
-    .await;
+    .await
+    .map(|(candidates, interfaces)| {
+        if let Some(mapping) = mapping.as_deref_mut() {
+            mapping.set_interface_snapshot(interfaces);
+        }
+        candidates
+    });
     publish_candidates_around_mapping_refresh(
         shared,
         candidate_publication,
@@ -608,6 +718,7 @@ async fn refresh_local_candidates_with_mapping<M>(
         updates,
         consecutive_failures,
         mapping,
+        || wants_port_mapping(shared),
         base,
         published,
     )
@@ -635,6 +746,7 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     updates: &watch::Sender<CandidateSet>,
     consecutive_failures: &mut usize,
     mapping: Option<&mut PortMappingController<C, E, R>>,
+    mapping_wanted: impl Fn() -> bool,
     base: Result<CandidateSet, CandidateEnumerationError>,
     published: Option<tokio::sync::oneshot::Sender<()>>,
 ) where
@@ -673,11 +785,20 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     let first_publication = candidate_publication.last_published.is_none();
     let with_mapped = |candidate: Option<PublicCandidate>| {
         let mut candidates = base.clone();
-        candidates.public_candidates.extend(candidate);
+        prioritize_mapped_public_candidate(&mut candidates, candidate);
         candidates
     };
     let mapped_before = mapping.candidate();
-    let before_refresh = with_mapped(mapped_before.clone());
+    let enabled = mapping_wanted();
+    if !enabled {
+        withdraw_disabled_mapping(
+            shared,
+            candidate_publication,
+            updates,
+            [mapped_before.as_ref(), None],
+        );
+    }
+    let before_refresh = with_mapped(if enabled { mapped_before.clone() } else { None });
     refresh_local_candidates_with(
         shared,
         candidate_publication,
@@ -691,22 +812,61 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     );
     signal_published(published);
 
+    if !enabled {
+        mapping.shutdown().await;
+        return;
+    }
+
     let update = mapping
         .refresh(Instant::now(), &mapping_lan_ips(&base))
         .await;
+    let mapped_after = mapping.candidate();
+    if !mapping_wanted() {
+        // The setting can change while waiting for the router or the outside
+        // probe. Publish neither port when mapping is now off.
+        withdraw_disabled_mapping(
+            shared,
+            candidate_publication,
+            updates,
+            [mapped_before.as_ref(), mapped_after.as_ref()],
+        );
+        mapping.shutdown().await;
+        return;
+    }
     shared
         .health
         .set_wan_port_mapping(mapping.state().clone(), mapping.reachability());
-    let mapped_after = mapping.candidate();
     if mapped_after == mapped_before {
         return;
     }
-    let mode = if update.withdraw_immediately || first_publication {
+    let immediate = update.withdraw_immediately || mapped_before.is_some() || first_publication;
+    let mode = if immediate {
         CandidatePublicationMode::Immediate
     } else {
         CandidatePublicationMode::Settle
     };
-    let after_refresh = with_mapped(mapped_after);
+    let mut pending = None;
+    let after_refresh = if immediate && !first_publication {
+        // A known dead WAN port cannot wait for the interface settle pass.
+        // Change just that port in the settled set and keep any LAN change
+        // pending for its next confirmation.
+        pending = candidate_publication.pending.take();
+        let swap_mapping = |candidates: &mut CandidateSet| {
+            remove_mapped_candidates(candidates, [mapped_before.as_ref(), None]);
+            prioritize_mapped_public_candidate(candidates, mapped_after.clone());
+        };
+        if let Some(candidate) = &mut pending {
+            swap_mapping(candidate);
+        }
+        let mut settled = candidate_publication
+            .last_published
+            .clone()
+            .unwrap_or_else(|| base.clone());
+        swap_mapping(&mut settled);
+        settled
+    } else {
+        with_mapped(mapped_after)
+    };
     refresh_local_candidates_with(
         shared,
         candidate_publication,
@@ -718,6 +878,56 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
         consecutive_failures,
         || Ok(after_refresh),
     );
+    if pending.is_some() {
+        candidate_publication.pending = pending;
+    }
+}
+
+fn prioritize_mapped_public_candidate(
+    candidates: &mut CandidateSet,
+    mapped: Option<PublicCandidate>,
+) {
+    if let Some(mapped) = mapped {
+        // The probe established that this endpoint actually reaches our
+        // listener. Keep it ahead of unverified native addresses at the cap.
+        candidates
+            .public_candidates
+            .retain(|candidate| candidate.addr != mapped.addr);
+        candidates.public_candidates.insert(0, mapped);
+    }
+}
+
+fn remove_mapped_candidates(
+    candidates: &mut CandidateSet,
+    remove: [Option<&PublicCandidate>; 2],
+) -> bool {
+    let before = candidates.public_candidates.len();
+    candidates.public_candidates.retain(|entry| {
+        !remove
+            .iter()
+            .flatten()
+            .any(|mapped| mapped.addr == entry.addr)
+    });
+    candidates.public_candidates.len() != before
+}
+
+fn withdraw_disabled_mapping(
+    shared: &Shared,
+    publication: &mut CandidatePublicationState,
+    updates: &watch::Sender<CandidateSet>,
+    remove: [Option<&PublicCandidate>; 2],
+) {
+    if let Some(published) = &mut publication.last_published {
+        if remove_mapped_candidates(published, remove) {
+            updates.send_replace(published.clone());
+        }
+    }
+    if let Some(pending) = &mut publication.pending {
+        remove_mapped_candidates(pending, remove);
+    }
+    shared
+        .health
+        .set_wan_port_mapping(crate::wan_mapping::MappingState::Unsupported, None);
 }
 
 fn mapping_lan_ips(candidates: &CandidateSet) -> Vec<IpAddr> {
@@ -839,28 +1049,19 @@ fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
     addrs
 }
 
-fn sorted_public_candidate_addrs(candidates: &[PublicCandidate]) -> Vec<&str> {
-    let mut addrs: Vec<&str> = candidates
-        .iter()
-        .map(|candidate| candidate.addr.as_str())
-        .collect();
-    addrs.sort_unstable();
-    addrs
-}
-
 /// Enumerates this machine's interfaces once, publishes their private subnets to
 /// the dialer, and builds the candidate set. Synchronous: callers run it on the
 /// blocking pool through `enumerate_local_candidates_with`.
 fn local_candidate_advertisement(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
-) -> Result<CandidateSet, CandidateEnumerationError> {
+) -> Result<(CandidateSet, InterfaceTable), CandidateEnumerationError> {
     // Outbound LAN policy needs every interface even when the listener is
     // concrete or disabled. Publishing prefixes never advertises extra endpoints.
     let table = match enumerate_interface_table() {
         Ok(table) => table,
         Err(error) => {
-            own_private_subnets().send_replace(Vec::new());
+            replace_private_subnets(own_private_subnets(), Vec::new());
             return Err(error);
         }
     };
@@ -868,18 +1069,19 @@ fn local_candidate_advertisement(
     // Keep the route-table preference separate from the existing advertisement
     // ranking hint so this display change cannot reorder cloud or mDNS data.
     let default_interface = default_route::interface_name(&table.interfaces);
-    local_candidate_advertisement_from_table(
+    let candidates = local_candidate_advertisement_from_table(
         listen_addr,
         listener_families,
-        table,
+        &table,
         default_interface.as_deref(),
-    )
+    )?;
+    Ok((candidates, table))
 }
 
 fn local_candidate_advertisement_from_table(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
-    table: InterfaceTable,
+    table: &InterfaceTable,
     default_interface: Option<&str>,
 ) -> Result<CandidateSet, CandidateEnumerationError> {
     let mut candidates =
@@ -918,7 +1120,24 @@ pub(crate) fn qr_lan_hints(
 }
 
 fn publish_private_subnets(updates: &watch::Sender<Vec<PrivateSubnet>>, table: &InterfaceTable) {
-    updates.send_replace(private_subnets_from_interface_table(table));
+    replace_private_subnets(updates, private_subnets_from_interface_table(table));
+}
+
+fn replace_private_subnets(
+    updates: &watch::Sender<Vec<PrivateSubnet>>,
+    subnets: Vec<PrivateSubnet>,
+) {
+    // Interface enumeration order is not a network change. Do not disturb
+    // parked or in-flight dials every time an unchanged snapshot is polled.
+    updates.send_if_modified(|previous| {
+        if previous.len() == subnets.len() && previous.iter().all(|subnet| subnets.contains(subnet))
+        {
+            false
+        } else {
+            *previous = subnets;
+            true
+        }
+    });
 }
 
 fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSubnet> {
@@ -951,11 +1170,10 @@ fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSu
     subnets
 }
 
-async fn enumerate_local_candidates_with<F>(
-    enumerate: F,
-) -> Result<CandidateSet, CandidateEnumerationError>
+async fn enumerate_local_candidates_with<F, T>(enumerate: F) -> Result<T, CandidateEnumerationError>
 where
-    F: FnOnce() -> Result<CandidateSet, CandidateEnumerationError> + Send + 'static,
+    F: FnOnce() -> Result<T, CandidateEnumerationError> + Send + 'static,
+    T: Send + 'static,
 {
     blocking_control_unit(enumerate)
         .await
@@ -1333,14 +1551,84 @@ fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInte
 
 #[cfg(windows)]
 fn ipv6_address_flags_by_interface(
-    _interfaces: &[default_net::Interface],
+    interfaces: &[default_net::Interface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
-    // Windows exposes IPv6 privacy origin and deprecation lifetime through
-    // the IP Helper API. That reader is deferred until it can be executed on
-    // a Windows test runner. Without those flags rotating privacy addresses
-    // cannot be distinguished from stable dial targets, so withhold IPv6
-    // rather than guess; IPv4 and relay remain usable.
-    Err("Windows IPv6 address flags are unavailable".into())
+    let snapshot = winnet::ipv6_snapshot(interfaces.iter().map(|interface| interface.index))
+        .map_err(|error| format!("read Windows unicast address table: {error}"))?;
+    let mut by_address: HashMap<_, Vec<_>> = HashMap::new();
+    for row in &snapshot.addresses {
+        by_address.entry(row.address).or_default().push(row);
+    }
+    let mut adapter_counts = HashMap::new();
+    for network in interfaces.iter().flat_map(|interface| &interface.ipv6) {
+        *adapter_counts.entry(network.addr).or_insert(0_u32) += 1;
+    }
+
+    let mut observed = HashMap::<_, HashSet<_>>::new();
+    let mut flags = Ipv6AddressFlagsByInterface::default();
+    for interface in interfaces {
+        // default-net exposes the Windows IPv4 index, which need not equal
+        // the IPv6 index. LUID identifies the adapter in both families.
+        let luid = snapshot.interface_luids.get(&interface.index);
+        for network in &interface.ipv6 {
+            let Some(rows) = by_address.get(&network.addr) else {
+                continue;
+            };
+            let mut matching = rows.iter().filter(|row| match luid {
+                Some(luid) => *luid == row.interface_luid,
+                // An IPv6-only adapter can lack an IPv4 index. Only use an
+                // address match if it identifies one adapter in both snapshots.
+                None => adapter_counts[&network.addr] == 1,
+            });
+            let Some(row) = matching.next().filter(|_| matching.next().is_none()) else {
+                continue;
+            };
+            let Some((temporary, deprecated)) = classify_windows_ipv6_flags(row) else {
+                continue;
+            };
+            let address = IpAddr::V6(network.addr);
+            observed
+                .entry(interface.name.clone())
+                .or_default()
+                .insert(address);
+            if temporary {
+                flags
+                    .temporary
+                    .entry(interface.name.clone())
+                    .or_default()
+                    .insert(address);
+            }
+            if deprecated {
+                flags
+                    .deprecated
+                    .entry(interface.name.clone())
+                    .or_default()
+                    .insert(address);
+            }
+        }
+    }
+    flags.observed = Some(observed);
+    Ok(flags)
+}
+
+#[cfg(windows)]
+fn classify_windows_ipv6_flags(row: &winnet::Ipv6Address) -> Option<(bool, bool)> {
+    use winnet::{DadState, SuffixOrigin};
+
+    let deprecated = match row.dad_state {
+        DadState::Preferred => row.preferred_lifetime == 0,
+        DadState::Deprecated => true,
+        _ => return None,
+    };
+    let temporary = match row.suffix_origin {
+        SuffixOrigin::Random => true,
+        SuffixOrigin::Manual
+        | SuffixOrigin::WellKnown
+        | SuffixOrigin::Dhcp
+        | SuffixOrigin::LinkLayerAddress => false,
+        SuffixOrigin::Unknown => return None,
+    };
+    Some((temporary, deprecated))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1500,32 +1788,28 @@ fn ipv6_address_flags_by_interface(
     Err("IPv6 address flags are unsupported on this operating system".into())
 }
 
-pub(crate) async fn bound_interface_for_gateway(
+pub(crate) fn bound_interface_for_gateway(
+    table: &InterfaceTable,
     gateway: Ipv4Addr,
 ) -> Result<BoundInterface, String> {
-    blocking_control_unit(move || {
-        let table = enumerate_interface_table().map_err(|error| error.to_string())?;
-        table
-            .interfaces
-            .iter()
-            .find_map(|interface| {
-                interface
-                    .ipv4_subnets
-                    .iter()
-                    .copied()
-                    .find(|subnet| subnet.contains(gateway))
-                    .map(|subnet| BoundInterface {
-                        name: interface.name.clone(),
-                        index: interface.index,
-                        gateway_ip: gateway,
-                        subnet: subnet.network(),
-                        prefix_len: subnet.prefix_len(),
-                    })
-            })
-            .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
-    })
-    .await
-    .map_err(|error| error.to_string())?
+    table
+        .interfaces
+        .iter()
+        .find_map(|interface| {
+            interface
+                .ipv4_subnets
+                .iter()
+                .copied()
+                .find(|subnet| subnet.contains(gateway))
+                .map(|subnet| BoundInterface {
+                    name: interface.name.clone(),
+                    index: interface.index,
+                    gateway_ip: gateway,
+                    subnet: subnet.network(),
+                    prefix_len: subnet.prefix_len(),
+                })
+        })
+        .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
 }
 
 fn candidates_from_interface_table(
