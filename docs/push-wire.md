@@ -1181,7 +1181,9 @@ available, then changed snapshots at most once per second. Identical snapshots
 send nothing. One shared refresher serves all subscribers, using the read's
 credential checks and renew-only-on-401-expired-token behavior. A subscriber
 joining an in-flight refresh waits for that refresh, never starting another.
-An existing cached snapshot is sent immediately. After the last subscriber
+An existing cached snapshot for the current account is sent immediately. An
+account change discards the previous account's cache and triggers a new read;
+a late reply from the previous account is ignored. After the last subscriber
 leaves, no further cloud reads start; an already-started read may finish. The
 cache survives for 30 seconds for reconnects, then is discarded.
 

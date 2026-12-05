@@ -109,11 +109,22 @@ impl Pending {
 
 pub(crate) trait Backend {
     async fn renew(&self, rejected: &str) -> Result<(), HandlerOutcome>;
-    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure>;
+    async fn pending(&self) -> Result<PendingList, RequestFailure>;
     fn validate_answer(&self, _pending: &Pending, _approve: bool) -> Result<(), HandlerOutcome> {
         Ok(())
     }
     async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome>;
+}
+
+pub(crate) struct PendingList {
+    pub(crate) account: Option<String>,
+    pub(crate) rows: Vec<Pending>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ApprovalSnapshot {
+    pub(crate) account: Option<String>,
+    pub(crate) body: Value,
 }
 
 pub(crate) struct RequestFailure {
@@ -143,7 +154,7 @@ impl From<HandlerOutcome> for RequestFailure {
     }
 }
 
-async fn pending_with_renewal<B: Backend>(backend: &B) -> Result<Vec<Pending>, HandlerOutcome> {
+async fn pending_with_renewal<B: Backend>(backend: &B) -> Result<PendingList, HandlerOutcome> {
     match backend.pending().await {
         Err(RequestFailure {
             rejected: Some(rejected),
@@ -210,14 +221,21 @@ async fn read_with<B: Backend>(
 }
 
 pub(crate) async fn snapshot<B: Backend>(backend: &B) -> Result<Value, HandlerOutcome> {
-    pending_with_renewal(backend)
-        .await
-        .and_then(|rows| {
-            rows.iter()
-                .map(Pending::card)
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .map(|cards| json!({"approvals":cards}))
+    Ok(tagged_snapshot(backend).await?.body)
+}
+
+pub(crate) async fn tagged_snapshot<B: Backend>(
+    backend: &B,
+) -> Result<ApprovalSnapshot, HandlerOutcome> {
+    let PendingList { account, rows } = pending_with_renewal(backend).await?;
+    let cards = rows
+        .iter()
+        .map(Pending::card)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ApprovalSnapshot {
+        account,
+        body: json!({"approvals":cards}),
+    })
 }
 
 pub async fn answer<F, Fut>(
@@ -287,7 +305,7 @@ where
     // credential possession, not consent to the answer; action signatures still
     // follow code validation and operator confirmation.
     let rows = match pending_with_renewal(backend).await {
-        Ok(rows) => rows,
+        Ok(list) => list.rows,
         Err(e) => return e,
     };
     let Some(row) = rows
@@ -363,6 +381,7 @@ where
 #[derive(Clone)]
 pub struct Cloud {
     pub(crate) watch: Arc<crate::management_watch::ApprovalsHub>,
+    pub(crate) accounts: tokio::sync::watch::Receiver<Option<String>>,
     secrets: Arc<crate::secret_source::SecretSource>,
     control: String,
     device: Arc<DeviceKeypair>,
@@ -376,6 +395,7 @@ impl Cloud {
     ) -> Self {
         Self {
             watch: Arc::new(crate::management_watch::ApprovalsHub::default()),
+            accounts: secrets.approval_account_changes(),
             device: secrets.keypair(),
             secrets,
             control,

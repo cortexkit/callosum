@@ -1,5 +1,5 @@
 use super::*;
-use crate::device_approvals::{Backend, Pending, RequestFailure};
+use crate::device_approvals::{Backend, Pending, PendingList, RequestFailure};
 use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{identity::PublicKey, rdv::approval_wire::EnrollmentView};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,7 +28,7 @@ impl Backend for CloudFixture {
         self.renewals.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure> {
+    async fn pending(&self) -> Result<PendingList, RequestFailure> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.expired.swap(false, Ordering::SeqCst) {
             return Err(RequestFailure::for_bearer(
@@ -43,10 +43,13 @@ impl Backend for CloudFixture {
         if self.fail.load(Ordering::SeqCst) {
             return Err(error("fed_target_unavailable", "offline").into());
         }
-        Ok(if self.empty.load(Ordering::SeqCst) {
-            vec![]
-        } else {
-            vec![pending()]
+        Ok(PendingList {
+            account: None,
+            rows: if self.empty.load(Ordering::SeqCst) {
+                vec![]
+            } else {
+                vec![pending()]
+            },
         })
     }
     async fn submit(&self, _: Pending, _: bool) -> Result<Pending, HandlerOutcome> {
@@ -63,9 +66,10 @@ fn subscribe(
     hub.subscribe(
         move || {
             let cloud = Arc::clone(&cloud);
-            async move { device_approvals::snapshot(cloud.as_ref()).await }
+            async move { device_approvals::tagged_snapshot(cloud.as_ref()).await }
         },
         signals.approvals.subscribe(),
+        watch::channel(None).1,
         shutdown.clone(),
     )
 }
@@ -80,9 +84,11 @@ fn watch_snapshots(
     let end = CancellationToken::new();
     let ended = end.clone();
     let updates = subscription.snapshots.clone();
+    let accounts = subscription.accounts.clone();
     let task = tokio::spawn(async move {
         snapshots(
             updates,
+            |snapshot| visible_approval_snapshot(snapshot, &accounts),
             move |body| {
                 let delivered = tx.send(serde_json::from_slice(&body).unwrap()).is_ok();
                 async move { delivered }
@@ -122,7 +128,7 @@ async fn approvals_share_refreshes_keep_cache_and_stop_when_idle() {
         "five subscribers share the first read"
     );
     let first = subscriptions[0].snapshots.borrow().clone().unwrap();
-    assert!(first["approvals"][0].get("code").is_none());
+    assert!(first.body["approvals"][0].get("code").is_none());
     assert_eq!(cloud.renewals.load(Ordering::SeqCst), 0);
     signals.approvals_changed();
     settle().await;
@@ -223,9 +229,10 @@ async fn approvals_without_enrollment_are_empty_on_read_and_watch() {
     let subscription = cloud.watch.subscribe(
         move || {
             let reader = reader.clone();
-            async move { device_approvals::snapshot(&reader).await }
+            async move { device_approvals::tagged_snapshot(&reader).await }
         },
         store.management_signals.approvals.subscribe(),
+        cloud.accounts.clone(),
         shutdown.clone(),
     );
     let (mut notices, ended, task) = watch_snapshots(&subscription);
@@ -240,6 +247,69 @@ async fn approvals_without_enrollment_are_empty_on_read_and_watch() {
     let read = device_approvals::read(Some(&cloud), Some(&Principal::Direct), &request).await;
     assert!(matches!(read, HandlerOutcome::Error { code, .. } if code == "fed_target_unavailable"));
     assert_eq!(http.count(), 0);
+}
+
+#[tokio::test]
+async fn approvals_watch_does_not_publish_a_fetch_for_the_previous_account() {
+    let hub = Arc::new(ApprovalsHub::default());
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    let (accounts, account_changes) = watch::channel(Some("account-a".to_owned()));
+    let (read_started, mut reads) = mpsc::unbounded_channel();
+    let finish_old_request = Arc::new(tokio::sync::Semaphore::new(0));
+    let subscription = hub.subscribe(
+        {
+            let finish_old_request = finish_old_request.clone();
+            move || {
+                let account = account_changes.borrow().clone();
+                let started = read_started.clone();
+                let finish_old_request = finish_old_request.clone();
+                async move {
+                    started.send(account.clone()).unwrap();
+                    if account.as_deref() == Some("account-a") {
+                        finish_old_request.acquire().await.unwrap().forget();
+                    }
+                    Ok(ApprovalSnapshot {
+                        body: json!({"approvals":[{"device_name":account}]}),
+                        account,
+                    })
+                }
+            }
+        },
+        signals.approvals.subscribe(),
+        accounts.subscribe(),
+        shutdown.clone(),
+    );
+    let (mut notices, stop, watch) = watch_snapshots(&subscription);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), reads.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .as_deref(),
+        Some("account-a")
+    );
+    accounts.send_replace(Some("account-b".into()));
+    finish_old_request.add_permits(1);
+    assert_eq!(
+        next(&mut notices).await,
+        json!({"approvals":[{"device_name":"account-b"}]})
+    );
+    stop.cancel();
+    assert_eq!(watch.await.unwrap(), HandlerOutcome::Streamed);
+    drop(subscription);
+    accounts.send_replace(Some("account-c".into()));
+    let reconnected = hub.subscribe(
+        || async { Err(error("fed_target_unavailable", "offline")) },
+        signals.approvals.subscribe(),
+        accounts.subscribe(),
+        shutdown.clone(),
+    );
+    assert!(
+        reconnected.snapshots.borrow().is_none(),
+        "a cache from another account cannot be shown on reconnect"
+    );
+    shutdown.cancel();
 }
 
 #[tokio::test(start_paused = true)]
@@ -259,7 +329,14 @@ async fn approvals_failure_retains_snapshot_and_retries_only_on_trigger() {
     cloud.fail.store(true, Ordering::SeqCst);
     signals.approvals_changed();
     settle().await;
-    assert_eq!(subscription.snapshots.borrow().as_ref(), Some(&first));
+    assert_eq!(
+        subscription
+            .snapshots
+            .borrow()
+            .as_ref()
+            .map(|snapshot| &snapshot.body),
+        Some(&first)
+    );
     let reads = cloud.reads.load(Ordering::SeqCst);
     let joined = subscribe(&hub, &cloud, &signals, &shutdown);
     tokio::time::advance(Duration::from_secs(299)).await;
@@ -300,6 +377,7 @@ async fn snapshots_are_throttled_coalesced_and_never_repeated() {
     let task = tokio::spawn(async move {
         snapshots(
             rx,
+            std::convert::identity,
             move |body| {
                 out.send((
                     Instant::now(),
@@ -703,10 +781,14 @@ async fn approvals_subscribers_join_one_in_flight_read_even_after_reconnect() {
                 async move {
                     reads.fetch_add(1, Ordering::SeqCst);
                     gate.acquire().await.unwrap().forget();
-                    Ok(json!({"approvals":[]}))
+                    Ok(ApprovalSnapshot {
+                        account: None,
+                        body: json!({"approvals":[]}),
+                    })
                 }
             },
             signals.approvals.subscribe(),
+            watch::channel(None).1,
             shutdown.clone(),
         )
     };
@@ -726,7 +808,11 @@ async fn approvals_subscribers_join_one_in_flight_read_even_after_reconnect() {
     gate.add_permits(1);
     settle().await;
     assert_eq!(
-        reconnected.snapshots.borrow().as_ref(),
+        reconnected
+            .snapshots
+            .borrow()
+            .as_ref()
+            .map(|snapshot| &snapshot.body),
         Some(&json!({"approvals":[]}))
     );
     assert_eq!(reads.load(Ordering::SeqCst), 1);

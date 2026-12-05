@@ -91,7 +91,7 @@ impl Backend for Cloud {
             }
         })
     }
-    async fn pending(&self) -> Result<Vec<Pending>, RequestFailure> {
+    async fn pending(&self) -> Result<PendingList, RequestFailure> {
         let this = self.clone();
         crate::blocking::run_blocking("device approval read", move || {
             let Some(credential) = this
@@ -99,7 +99,10 @@ impl Backend for Cloud {
                 .optional_authentication_credential()
                 .map_err(failure)?
             else {
-                return Ok(Vec::new());
+                return Ok(PendingList {
+                    account: None,
+                    rows: Vec::new(),
+                });
             };
             let (http, token, account) = this.session_with(credential)?;
             let approvals: Approvals = http
@@ -141,7 +144,10 @@ impl Backend for Cloud {
                     rows.push(Pending::Removal(v));
                 }
             }
-            Ok(rows)
+            Ok(PendingList {
+                account: Some(account),
+                rows,
+            })
         })
         .await
         .map_err(failure)?
