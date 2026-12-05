@@ -9,6 +9,21 @@ macro_rules! acked_notices_for_prune {
     };
 }
 
+macro_rules! terminal_cpair_windows_for_prune {
+    () => {
+        "SELECT id FROM cpair_windows
+         WHERE state IN ('granted','failed','declined','expired') AND ended_at_ms < ?1
+         ORDER BY id LIMIT ?2"
+    };
+}
+
+macro_rules! expired_remote_receipts_for_prune {
+    () => {
+        "SELECT rowid FROM remote_pair_receipts WHERE expires_ms <= ?1
+         ORDER BY expires_ms, rowid LIMIT ?2"
+    };
+}
+
 // Match the indexed retention expression exactly. If the pending lifetime
 // changes, the new expression needs a new migration rather than a bound parameter.
 const _: () = assert!(QR_PENDING_MS == 120_000);
@@ -289,22 +304,30 @@ impl FedStore {
         })
     }
 
-    /// Reclaim acknowledged notices and terminal QR diagnostics, child rows
-    /// first. Pending notices and active ceremonies are obligations, not garbage.
+    /// Reclaim acknowledged notices and terminal pairing diagnostics, with a
+    /// separate deadline for remote receipts. Pending notices and active
+    /// ceremonies are obligations, not garbage.
     pub(crate) fn prune_pairing_diagnostics_batch(
         &self,
         cutoff_ms: i64,
+        now_ms: u64,
         batch_rows: u64,
     ) -> Result<u64, StoreError> {
         let limit = decimal_sql_value(batch_rows, "pairing retention batch_rows")?;
+        let now_ms = decimal_sql_value(now_ms, "pairing retention current time")?;
         if limit == 0 {
             return Ok(0);
         }
         let due = self.store.with_conn(|conn| {
-            for selection in [acked_notices_for_prune!(), QR_WINDOWS_FOR_PRUNE] {
+            for (selection, cutoff) in [
+                (acked_notices_for_prune!(), cutoff_ms),
+                (QR_WINDOWS_FOR_PRUNE, cutoff_ms),
+                (terminal_cpair_windows_for_prune!(), cutoff_ms),
+                (expired_remote_receipts_for_prune!(), now_ms),
+            ] {
                 if conn
                     .prepare_cached(counted_sql(selection))?
-                    .exists(rusqlite::params![cutoff_ms, 1])?
+                    .exists(rusqlite::params![cutoff, 1])?
                 {
                     return Ok(true);
                 }
@@ -339,7 +362,23 @@ impl FedStore {
                 tx.execute("DELETE FROM qr_foreign_attempts WHERE window_id = ?1", [id])?;
                 tx.execute("DELETE FROM qr_pairing_windows WHERE id = ?1", [id])?;
             }
-            let deleted = notices as u64 + ids.len() as u64;
+            let computer_windows = tx.execute(
+                concat!(
+                    "DELETE FROM cpair_windows WHERE id IN (",
+                    terminal_cpair_windows_for_prune!(),
+                    ")"
+                ),
+                rusqlite::params![cutoff_ms, limit],
+            )?;
+            let remote_receipts = tx.execute(
+                concat!(
+                    "DELETE FROM remote_pair_receipts WHERE rowid IN (",
+                    expired_remote_receipts_for_prune!(),
+                    ")"
+                ),
+                rusqlite::params![now_ms, limit],
+            )?;
+            let deleted = (notices + ids.len() + computer_windows + remote_receipts) as u64;
             Ok((deleted, deleted > 0))
         })
     }

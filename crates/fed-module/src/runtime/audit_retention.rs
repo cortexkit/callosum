@@ -332,10 +332,15 @@ pub(super) async fn run_audit_retention_task(
             if shutdown.is_cancelled() {
                 return;
             }
-            let cutoff = audit_cutoff_unix_ms(unix_now_ms(), read_limits().0);
+            let now_ms = unix_now_ms();
+            let cutoff = audit_cutoff_unix_ms(now_ms, read_limits().0);
             let maintenance_store = Arc::clone(&store);
             match run_blocking("pairing retention prune", move || {
-                maintenance_store.prune_pairing_diagnostics_batch(cutoff, AUDIT_PRUNE_BATCH_ROWS)
+                maintenance_store.prune_pairing_diagnostics_batch(
+                    cutoff,
+                    now_ms,
+                    AUDIT_PRUNE_BATCH_ROWS,
+                )
             })
             .await
             {
