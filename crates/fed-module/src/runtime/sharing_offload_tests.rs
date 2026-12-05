@@ -105,6 +105,66 @@ async fn sharing_catalog_install_keeps_the_async_worker_free_and_precedes_public
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn unchanged_catalog_does_not_block_an_async_worker_on_an_access_transaction() {
+    let (root, shared) = catalog_test_shared("access-edit-catalog-offload", vec![]);
+    super::super::catalog::publish_catalog_if_changed(&shared, local_catalog(1))
+        .await
+        .unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::App);
+    shared.store.roster_upsert(peer, roster).unwrap();
+    let choices = shared.store.device_access_choices(peer).unwrap().unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let write_shared = Arc::clone(&shared);
+    let writer = tokio::task::spawn_blocking(move || {
+        write_shared.sharing.edit_device_access(
+            &write_shared.store,
+            peer,
+            &choices,
+            "hold-edit",
+            |_, _| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                (crate::store::DeviceAccessEdit::Unchanged, b"{}".to_vec())
+            },
+        )
+    });
+    timeout(Duration::from_secs(30), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let worker_progressed = polled_rx.recv_timeout(Duration::from_secs(30)).is_ok();
+        release_tx.send(()).unwrap();
+        worker_progressed
+    });
+    let progressed = {
+        let publication =
+            super::super::catalog::publish_catalog_if_changed(&shared, local_catalog(1));
+        tokio::pin!(publication);
+        let polled = futures_util::poll!(publication.as_mut());
+        let _ = polled_tx.send(());
+        let progressed = watchdog.join().unwrap();
+        match polled {
+            std::task::Poll::Ready(result) => result.unwrap(),
+            std::task::Poll::Pending => publication.await.unwrap(),
+        }
+        progressed
+    };
+    writer.await.unwrap().unwrap();
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        progressed,
+        "catalog publication blocked the async worker during a store transaction"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn sharing_registration_stays_on_the_peer_creation_blocking_worker() {
     let (root, shared) = catalog_test_shared("sharing-register-offload", vec![]);
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
