@@ -113,7 +113,7 @@ pub(super) async fn publish_catalog_if_changed(
         if catalog_changed {
             sharing.catalog(&store, &local.sharing);
         }
-        // Install the sharing projection before any peer sees this catalog.
+        // Install the access catalog before any peer sees this catalog.
         if changed {
             sharing.install_access_catalog(&local);
         }
