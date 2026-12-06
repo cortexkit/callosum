@@ -33,6 +33,7 @@ pub struct SessionState {
     /// When to resend the current advertisement after the service refused one
     /// for a reason that may pass (`rate_limited`, `internal`).
     pub candidate_republish_at: Option<Instant>,
+    pub ack_outbox_retry_at: Option<Instant>,
     pub requested: HashMap<PublicKey, RequestedConnect>,
     /// How many connect_requests in a row each peer has left unanswered in
     /// this session; it sets the delay before the next retry.

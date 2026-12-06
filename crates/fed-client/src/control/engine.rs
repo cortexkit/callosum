@@ -131,6 +131,17 @@ pub trait ControlHooks: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Signals a committed local insert. The store is still authoritative and
+    /// the control session checks for writes from other processes every five minutes.
+    fn ack_outbox_changes(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
+    /// Ask whether to keep the retry timer armed after persisting a receipt.
+    async fn has_pending_join_acks(&self) -> Result<bool, ControlError> {
+        Ok(!self.ack_outbox().await?.is_empty())
+    }
+
     /// Decide whether this peer may exchange serving candidates now. `offer`
     /// distinguishes a new inbound offer from an accept or deferred handoff.
     async fn candidate_exchange_allowed(&self, _peer: PublicKey, _offer: bool) -> bool {
@@ -250,6 +261,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         {
             let mut backoff = CONTROL_BACKOFF_INITIAL;
             let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
+            let mut reconnect_failures = fed_core::time::FailureLogThrottle::default();
             let mut enrollment_changes = self.credentials.enrollment_changes();
             let mut not_enrolled = false;
             loop {
@@ -316,6 +328,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                                 candidates.as_deref_mut(),
                                 SessionProgress {
                                     healthy_since: &mut healthy_since,
+                                    reconnect_failures: Some(&mut reconnect_failures),
                                     enrollment_changes: enrollment_changes.as_mut(),
                                     credential_replaced: &mut credential_replaced,
                                 },
@@ -365,15 +378,19 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {error}");
                         if matches!(error, ControlError::LocalCredential(_)) {
                             self.host.credential_error(true);
                         }
-                        if deterministic_refusal.observe(&error) {
+                        let refused = deterministic_refusal.observe(&error);
+                        if let Some(repeated_failures) = reconnect_failures.failed(Instant::now()) {
+                            if refused {
+                                tracing::error!(target: "rdv-control", repeated_failures, "rendezvous control websocket refused: {error}");
+                            } else {
+                                tracing::warn!(target: "rdv-control", repeated_failures, "rendezvous control websocket unavailable: {error}");
+                            }
+                        }
+                        if refused {
                             self.host.status(ControlStatus::Refused);
-                            tracing::error!(target: "rdv-control",
-                                "rendezvous control plane is down after {} consecutive identical refusals: {error}",
-                                DETERMINISTIC_REFUSAL_THRESHOLD);
                         } else {
                             self.host.status(ControlStatus::Unreachable);
                         }
@@ -407,6 +424,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
             candidate_updates,
             SessionProgress {
                 healthy_since: &mut None,
+                reconnect_failures: None,
                 enrollment_changes: enrollment_changes.as_mut(),
                 credential_replaced: &mut false,
             },
@@ -659,6 +677,7 @@ impl ControlSocketLiveness {
 
 struct SessionProgress<'a> {
     healthy_since: &'a mut Option<Instant>,
+    reconnect_failures: Option<&'a mut fed_core::time::FailureLogThrottle>,
     enrollment_changes: Option<&'a mut watch::Receiver<()>>,
     credential_replaced: &'a mut bool,
 }
@@ -750,6 +769,7 @@ where
         candidate_updates,
         SessionProgress {
             healthy_since,
+            reconnect_failures: None,
             enrollment_changes: None,
             credential_replaced: &mut false,
         },
@@ -781,6 +801,7 @@ where
         }
         let local_pubkey = client.identity.public_key();
         let mut state = SessionState::new();
+        let mut ack_outbox_changes = client.host.ack_outbox_changes();
         let context = HelloPopContext::new(
             client.identity,
             claims.account_id.clone(),
@@ -844,8 +865,12 @@ where
         loop {
             // The cursor is seeded by the first signed snapshot. Only start
             // healthy time once its handler has completed successfully.
-            if state.server_cursor.expected_next.is_some() {
-                progress.healthy_since.get_or_insert_with(Instant::now);
+            if state.server_cursor.expected_next.is_some() && progress.healthy_since.is_none() {
+                *progress.healthy_since = Some(Instant::now());
+                if let Some(unreported_failures) = progress.reconnect_failures.as_deref_mut()
+                    .and_then(fed_core::time::FailureLogThrottle::recovered) {
+                    tracing::info!(target: "rdv-control", unreported_failures, "rendezvous control websocket recovered");
+                }
             }
             if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
                 return Ok(());
@@ -894,6 +919,18 @@ where
                     );
                 }
                 _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() => {
+                    drain_ack_outbox(ws, client.host, &mut state).await?;
+                }
+                changed = async { ack_outbox_changes.as_mut().expect("outbox change receiver").changed().await },
+                    if state.server_cursor.expected_next.is_some() && ack_outbox_changes.is_some() => {
+                    if changed.is_ok() {
+                        drain_ack_outbox(ws, client.host, &mut state).await?;
+                    } else {
+                        ack_outbox_changes = None;
+                    }
+                }
+                () = sleep_until(state.ack_outbox_retry_at.unwrap_or_else(Instant::now)),
+                    if state.ack_outbox_retry_at.is_some() => {
                     drain_ack_outbox(ws, client.host, &mut state).await?;
                 }
                 () = sleep_until(relay_deadline.unwrap_or_else(Instant::now)), if relay_deadline.is_some() => {
@@ -1435,9 +1472,13 @@ where
             queue_pending_candidates(state, pubkey, accepted.candidates, None)?;
             flush_pending_candidates(ws, host, state, pubkey).await?;
         }
-        notice @ (SignedPayload::DeviceJoined(_)
-        | SignedPayload::DeviceJoinedReceipt(_)
-        | SignedPayload::EpochPush(_)) => {
+        notice @ SignedPayload::DeviceJoinedReceipt(_) => {
+            host.notice(state.qr_binding.as_deref(), notice).await?;
+            if state.ack_outbox_retry_at.is_some() && !host.has_pending_join_acks().await? {
+                state.ack_outbox_retry_at = None;
+            }
+        }
+        notice @ (SignedPayload::DeviceJoined(_) | SignedPayload::EpochPush(_)) => {
             host.notice(state.qr_binding.as_deref(), notice).await?;
         }
         SignedPayload::Tombstone(tombstone) => {
@@ -1610,7 +1651,11 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    write_join_acks(ws, state, host.ack_outbox().await?).await
+    let rows = host.ack_outbox().await?;
+    let pending = !rows.is_empty();
+    write_join_acks(ws, state, rows).await?;
+    state.ack_outbox_retry_at = pending.then(|| Instant::now() + ACK_OUTBOX_RETRY_INTERVAL);
+    Ok(())
 }
 
 pub async fn write_notice_ack<W, F>(

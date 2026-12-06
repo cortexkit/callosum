@@ -210,25 +210,40 @@ pub(super) fn is_unpaired_discovered_peer(
 /// logged, or `None` when it falls inside the interval and is only counted.
 /// The caller passes the time, so tests can use exact instants.
 pub(super) fn accept_drop_log_decision(
-    states: &mut HashMap<PublicKey, InboundAcceptDropLogState>,
+    states: &mut InboundAcceptDropLogs,
     peer: PublicKey,
     now: tokio::time::Instant,
 ) -> Option<usize> {
-    match states.get_mut(&peer) {
+    states.sequence = states.sequence.wrapping_add(1);
+    let last_used = states.sequence;
+    match states.entries.get_mut(&peer) {
         Some(state) if now.duration_since(state.last_logged_at) < ACCEPT_DROP_LOG_INTERVAL => {
-            state.suppressed += 1;
+            state.last_used = last_used;
+            state.suppressed = state.suppressed.saturating_add(1);
             None
         }
         Some(state) => {
             state.last_logged_at = now;
+            state.last_used = last_used;
             Some(std::mem::take(&mut state.suppressed))
         }
         None => {
-            states.insert(
+            if states.entries.len() == ACCEPT_DROP_LOG_LIMIT {
+                let oldest = states
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| *key)
+                    .expect("full log cache");
+                states.entries.remove(&oldest);
+                states.overflow = states.overflow.saturating_add(1);
+            }
+            states.entries.insert(
                 peer,
                 InboundAcceptDropLogState {
                     last_logged_at: now,
                     suppressed: 0,
+                    last_used,
                 },
             );
             Some(0)
@@ -237,6 +252,9 @@ pub(super) fn accept_drop_log_decision(
 }
 
 impl AcceptRouter {
+    fn accept_drop_log_overflow(&self) -> u64 {
+        crate::lock_poison::lock(&self.inner.inbound_accept_drop_logs).overflow
+    }
     #[cfg(test)]
     fn mark_retry_pass(&self) {
         self.inner.retry_passes.fetch_add(1, Ordering::SeqCst);
@@ -265,7 +283,7 @@ impl AcceptRouter {
                 ),
                 grant_publisher,
                 senders: StdMutex::new(HashMap::new()),
-                inbound_accept_drop_logs: StdMutex::new(HashMap::new()),
+                inbound_accept_drop_logs: StdMutex::default(),
                 transient_tombstones: StdMutex::new(HashMap::new()),
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
@@ -1059,6 +1077,13 @@ impl RendezvousRuntime {
         &self.shared.store.management_signals
     }
 
+    pub(crate) fn external_store_revision(
+        &self,
+        cadence: Duration,
+    ) -> Arc<crate::management_watch::ExternalRevision> {
+        self.shared.store.external_revision(cadence)
+    }
+
     /// The inventory reader every open `callosum.devices_watch` shares.
     pub(crate) fn devices_feed(&self) -> &crate::devices_watch::InventoryFeed {
         &self.devices_feed
@@ -1077,6 +1102,8 @@ impl RendezvousRuntime {
             devices_feed: Arc::default(),
             peer_keys_feed: Arc::default(),
             device_access_feeds: Arc::default(),
+            roster_failure_log: Arc::default(),
+            grace_failure_log: Arc::default(),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -1307,7 +1334,7 @@ impl RendezvousRuntime {
     }
 
     #[cfg(test)]
-    async fn wait_before_grace_cas(&self) {
+    pub(super) async fn wait_before_grace_cas(&self) {
         let wait = self
             .before_grace_cas
             .lock()
@@ -2639,6 +2666,10 @@ impl RendezvousRuntime {
         entry.retired.cancel();
         drop(peers);
         self.shared.store.management_signals.pairing_changed();
+    }
+
+    pub fn accept_drop_log_overflow(&self) -> u64 {
+        self.router.accept_drop_log_overflow()
     }
 
     pub(super) fn retire_failed_peer(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
@@ -4118,46 +4149,6 @@ impl RendezvousRuntime {
         }
     }
 
-    /// Sweep roster entries whose assertion grace has expired. Each downgrade
-    /// first publishes a fail-closed in-memory latch, then commits only while the
-    /// complete observed Member row is still the durable predecessor.
-    pub async fn sweep_assertion_grace(&self, now_ms: u64) {
-        let store = Arc::clone(&self.shared.store);
-        let expired = run_supervised_blocking(&self.shared, "grace sweep read", move || {
-            store.roster_grace_expired(now_ms)
-        })
-        .await
-        .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
-        let Ok(expired) = expired else {
-            tracing::error!(target: "runtime", "assertion grace sweep could not read roster");
-            return;
-        };
-        for (pubkey, current) in expired {
-            if !matches!(
-                current.provenance,
-                Provenance::OrgGrant(OrgMembership::Member)
-            ) {
-                continue;
-            }
-            #[cfg(test)]
-            self.wait_before_grace_cas().await;
-            let _ = self.apply_grace_suspension(pubkey, current).await;
-        }
-    }
-
-    pub fn spawn_assertion_grace_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tokio::select! {
-                    () = runtime.shared.shutdown.cancelled() => return,
-                    _ = tick.tick() => runtime.sweep_assertion_grace(unix_now_ms()).await,
-                }
-            }
-        })
-    }
-
     async fn retry_indeterminate_exposures(&self) -> usize {
         let targets = self
             .peers
@@ -4191,36 +4182,18 @@ impl RendezvousRuntime {
                     return;
                 }
                 let unresolved = runtime.retry_indeterminate_exposures().await;
-                let delay = if unresolved == 0 {
+                let retry = if unresolved == 0 {
                     backoff = EXPOSURE_RECOVERY_RETRY_INITIAL;
-                    EXPOSURE_RECOVERY_IDLE_POLL
+                    None
                 } else {
                     let delay = crate::backoff::EXPOSURE_RECOVERY.delay(backoff);
                     backoff = (backoff * 2).min(EXPOSURE_RECOVERY_RETRY_CAP);
-                    delay
+                    Some(delay)
                 };
                 tokio::select! {
                     () = runtime.shared.shutdown.cancelled() => return,
-                    () = sleep(delay) => {}
-                }
-            }
-        })
-    }
-
-    /// Poll all durable roster state for CLI writes while the WAN is quiet.
-    /// Connect offers use a separate primary-key lookup for their sender.
-    pub fn spawn_roster_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(DEFAULT_KEEPALIVE_MS));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // A pairing in this process releases a restored device at once.
-            let mut pairing = runtime.shared.store.management_signals.subscribe_pairing();
-            loop {
-                tokio::select! {
-                    () = runtime.shared.shutdown.cancelled() => return,
-                    _ = tick.tick() => runtime.refresh_roster_from_store().await,
-                    Ok(()) = pairing.changed() => runtime.reload_restore_holds().await,
+                    () = runtime.shared.store.management_signals.exposure_recovery_requested() => {},
+                    () = sleep(retry.unwrap_or_default()), if retry.is_some() => {}
                 }
             }
         })
@@ -4400,6 +4373,10 @@ impl RendezvousRuntime {
     /// reconciliation and withdrawals are async and follow it, for the changed
     /// and the vanished rows only.
     pub async fn refresh_roster_from_store(&self) {
+        self.refresh_roster_pass().await;
+    }
+
+    pub(super) async fn refresh_roster_pass(&self) -> bool {
         let runtime = self.clone();
         #[cfg(test)]
         Self::roster_refresh_passes(1);
@@ -4425,9 +4402,18 @@ impl RendezvousRuntime {
         .await
         .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
         let Ok((changed, missing)) = refreshed else {
-            tracing::warn!(target: "runtime", "roster refresh failed; retaining current fail-closed authority");
-            return;
+            if let Some(repeated_failures) = crate::lock_poison::lock(&self.roster_failure_log)
+                .failed(tokio::time::Instant::now())
+            {
+                tracing::warn!(target: "runtime", repeated_failures, "roster refresh failed; retaining current fail-closed authority");
+            }
+            return false;
         };
+        if let Some(unreported_failures) =
+            crate::lock_poison::lock(&self.roster_failure_log).recovered()
+        {
+            tracing::info!(target: "runtime", unreported_failures, "roster refresh recovered");
+        }
         for (pubkey, entry) in changed {
             self.reconcile_exposure_for_roster(pubkey, &entry).await;
         }
@@ -4437,6 +4423,7 @@ impl RendezvousRuntime {
         let _ = self.refresh_federated_scopes(None).await;
         // A pairing made by another process releases a restored device.
         self.reload_restore_holds().await;
+        true
     }
 
     /// Release the restored devices a signed snapshot bound to `binding`

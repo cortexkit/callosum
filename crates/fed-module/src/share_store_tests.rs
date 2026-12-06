@@ -761,6 +761,33 @@ fn share_settlement_is_conditional_on_the_admission_epoch() {
 }
 
 #[test]
+fn share_maintenance_skips_writer_until_work_is_due() {
+    let f = Fixture::new();
+    let writers = || f.store.share.maintenance_writers.load(Ordering::SeqCst);
+    assert_eq!(f.store.share_prune(NOW).unwrap(), 0);
+    assert_eq!(writers(), 0, "an empty sweep must not acquire the writer");
+
+    let share_id = id(NOW, 13);
+    let (owner, _) = run(f.admit(&share_id, b"r", NOW, None));
+    let terminal = ShareReply {
+        kind: ShareResultKind::Response,
+        body: b"recorded".to_vec(),
+        never_ran: false,
+    };
+    f.finish(&share_id, &owner.id, "recorded", Some(&terminal))
+        .unwrap();
+    assert_eq!(f.store.share_prune(NOW).unwrap(), 0);
+    assert_eq!(writers(), 0, "young recorded rows are not work yet");
+    assert_eq!(
+        f.store
+            .share_prune(NOW + SHARE_ROW_RETENTION.as_millis() as u64 + 1)
+            .unwrap(),
+        1
+    );
+    assert_eq!(writers(), 1, "due rows still take the writer");
+}
+
+#[test]
 fn share_maintenance_marks_only_dead_owners_and_releases_their_retention_barriers() {
     let f = Fixture::new();
     let live_id = id(NOW, 14);

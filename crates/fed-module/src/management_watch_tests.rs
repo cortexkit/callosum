@@ -484,6 +484,7 @@ fn start_candidates(
     tokio::task::JoinHandle<HandlerOutcome>,
 ) {
     let changes = f.store.management_signals.candidates.subscribe();
+    let probe = f.store.external_revision(LOCAL_BACKSTOP);
     let (tx, rx) = mpsc::unbounded_channel();
     let ended = CancellationToken::new();
     let stop = ended.clone();
@@ -491,6 +492,7 @@ fn start_candidates(
         candidates(
             &pairing,
             changes,
+            probe,
             move |body| {
                 let delivered = tx.send(serde_json::from_slice(&body).unwrap()).is_ok();
                 async move { delivered }
@@ -503,33 +505,22 @@ fn start_candidates(
 }
 
 #[tokio::test]
-async fn candidate_watch_backstop_skips_a_signalled_change_but_finds_an_external_write() {
+async fn candidate_watch_reads_on_shared_revision_but_not_while_it_is_unchanged() {
     use std::{cell::Cell, future::ready};
 
     tokio::time::pause();
     let (signal, changes) = watch::channel(0);
+    let (version, external) = watch::channel(0);
     let (snapshots, _notices) = watch::channel(None);
-    let revision = Cell::new(1);
     let snapshots_read = Cell::new(0);
-    let revisions_read = Cell::new(0);
-    let updates = candidate_updates(
-        changes,
-        &snapshots,
-        revision.get(),
-        || {
-            snapshots_read.set(snapshots_read.get() + 1);
-            ready(HandlerOutcome::Response(b"{}".to_vec()))
-        },
-        || {
-            revisions_read.set(revisions_read.get() + 1);
-            ready(Some(revision.get()))
-        },
-    );
+    let updates = candidate_updates(changes, external, &snapshots, || {
+        snapshots_read.set(snapshots_read.get() + 1);
+        ready(HandlerOutcome::Response(b"{}".to_vec()))
+    });
     tokio::pin!(updates);
     assert!(futures_util::poll!(&mut updates).is_pending());
     assert_eq!(snapshots_read.get(), 1);
 
-    revision.set(2);
     signal.send_replace(1);
     assert!(futures_util::poll!(&mut updates).is_pending());
     // Reads are at least one notice interval apart, so the signalled change
@@ -538,23 +529,20 @@ async fn candidate_watch_backstop_skips_a_signalled_change_but_finds_an_external
     assert!(futures_util::poll!(&mut updates).is_pending());
     assert_eq!(snapshots_read.get(), 2);
 
-    let revision_reads_before_backstop = revisions_read.get();
     tokio::time::advance(LOCAL_BACKSTOP + Duration::from_millis(1)).await;
     assert!(futures_util::poll!(&mut updates).is_pending());
-    assert!(revisions_read.get() > revision_reads_before_backstop);
     assert_eq!(
         snapshots_read.get(),
         2,
-        "backstop reread an already handled change"
+        "no candidate snapshot is needed when the store revision is unchanged"
     );
 
-    revision.set(3);
-    tokio::time::advance(LOCAL_BACKSTOP + Duration::from_millis(1)).await;
+    version.send_replace(1);
     assert!(futures_util::poll!(&mut updates).is_pending());
     assert_eq!(
         snapshots_read.get(),
         3,
-        "backstop missed an unsignalled write"
+        "a change detected by the shared probe must wake the watch"
     );
 }
 
@@ -564,20 +552,15 @@ async fn candidate_watch_backstop_skips_a_signalled_change_but_finds_an_external
 async fn candidate_watch_folds_a_burst_of_pairing_signals_into_two_reads() {
     use std::future::ready;
     let (signal, changes) = watch::channel(0u64);
+    let (_version, external) = watch::channel(0u64);
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let updates = tokio::spawn(async move {
         let (snapshots, _notices) = watch::channel(None);
-        candidate_updates(
-            changes,
-            &snapshots,
-            1,
-            move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-                ready(HandlerOutcome::Response(b"{}".to_vec()))
-            },
-            || ready(Some(1)),
-        )
+        candidate_updates(changes, external, &snapshots, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            ready(HandlerOutcome::Response(b"{}".to_vec()))
+        })
         .await
     });
     tokio::time::timeout(Duration::from_secs(30), async {

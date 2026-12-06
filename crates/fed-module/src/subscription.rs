@@ -116,10 +116,6 @@ pub(crate) const RELAY_QUEUE_BYTES: usize = 256 * 1024;
 /// the relay queue, so a phone that falls behind overflows the relay queue
 /// first; the SDK buffer fills only if callosum itself stops taking events.
 pub(crate) const MODULE_EVENT_BUFFER: usize = 128;
-/// How long the notice pump waits before trying a full lane again when it has
-/// no write of its own to wait for. Only a lane shared with another producer
-/// can be full that way, so this is a safety net, not a schedule.
-const LANE_RETRY: Duration = Duration::from_millis(10);
 /// How long a `completed` or `module_error` end waits without any of its
 /// subscription's queued notices being written before it gives up on them
 /// and ends the subscription `lagged` instead. A phone that stops reading
@@ -743,6 +739,12 @@ pub(crate) trait SubscriptionWire: Send + Sync + 'static {
     async fn send(&self, header: FedHeader, body: Vec<u8>);
     /// The notice producer for one subscription id.
     fn notice_lane(&self, id: u64) -> Arc<dyn NoticeLane>;
+    #[cfg(test)]
+    async fn wait_notice_capacity(&self) -> bool {
+        std::future::pending().await
+    }
+    #[cfg(not(test))]
+    async fn wait_notice_capacity(&self) -> bool;
 }
 
 #[async_trait::async_trait]
@@ -756,6 +758,10 @@ impl SubscriptionWire for SessionHandle {
 
     fn notice_lane(&self, id: u64) -> Arc<dyn NoticeLane> {
         Arc::new(SessionHandle::notice_lane(self, id))
+    }
+
+    async fn wait_notice_capacity(&self) -> bool {
+        SessionHandle::wait_notice_capacity(self).await.is_ok()
     }
 }
 
@@ -2537,15 +2543,19 @@ async fn run_notice_pump(
         // `notify_one` keeps a permit when nobody waits, so a notice queued
         // while the lane is being filled still wakes the next wait.
         let queued = wake.notified();
-        let full = match relay.upgrade() {
-            Some(relay) => relay.fill_lane(&mut written),
+        let capacity = match relay.upgrade() {
+            Some(relay) => {
+                let full = relay.fill_lane(&mut written);
+                (full && written.is_empty()).then(|| Arc::clone(&relay.wire))
+            }
             None => return,
         };
         tokio::select! {
             () = shutdown.cancelled() => return,
             Some(served) = written.next(), if !written.is_empty() => served.left_lane(),
             () = queued => {}
-            () = tokio::time::sleep(LANE_RETRY), if full && written.is_empty() => {}
+            open = async { capacity.as_ref().expect("full shared lane").wait_notice_capacity().await },
+                if capacity.is_some() => if !open { return; },
         }
     }
 }

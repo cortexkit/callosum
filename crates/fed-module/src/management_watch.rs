@@ -29,9 +29,15 @@ pub struct Signals {
     candidates: watch::Sender<u64>,
     automatic_shares: watch::Sender<Vec<crate::sharing::AutomaticShareDisplay>>,
     approvals: watch::Sender<u64>,
+    join_ack_outbox: watch::Sender<u64>,
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
+    exposure_recovery: tokio::sync::Notify,
+    assertion_grace: tokio::sync::Notify,
+    durable_roster: watch::Sender<u64>,
+    external_revision: Mutex<std::sync::Weak<ExternalRevision>>,
+    diagnostics_maintenance: tokio::sync::Notify,
     device_configuration: watch::Sender<u64>,
     /// Peer addresses changed: rendezvous candidates or live hub offers.
     /// Presence traffic, so only the watches that show addresses follow it.
@@ -40,6 +46,78 @@ pub struct Signals {
     /// process send nothing, so readers keep a slow backstop.
     qr: watch::Sender<u64>,
     qr_proof_checks: crate::qr_pairing::ProofChecks,
+}
+
+/// A single, connection-relative SQLite version for all local watch feeds.
+pub(crate) struct ExternalRevision {
+    changed: watch::Receiver<u64>,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl ExternalRevision {
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.clone()
+    }
+}
+
+impl Drop for ExternalRevision {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl Signals {
+    pub(crate) fn external_revision(
+        &self,
+        path: std::path::PathBuf,
+        cadence: Duration,
+    ) -> Arc<ExternalRevision> {
+        let mut current = crate::lock_poison::lock(&self.external_revision);
+        if let Some(probe) = current.upgrade() {
+            return probe;
+        }
+        let (notify, changed) = watch::channel(0u64);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let keep = Arc::new(ExternalRevision {
+            changed,
+            stop: stop.clone(),
+        });
+        *current = Arc::downgrade(&keep);
+        let connection = Arc::new(Mutex::new(None));
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                let path = path.clone();
+                let connection = Arc::clone(&connection);
+                let sample = crate::blocking::run_blocking("external store revision", move || {
+                    let mut connection = crate::lock_poison::lock(&connection);
+                    if connection.is_none() {
+                        *connection = Some(rusqlite::Connection::open_with_flags(
+                            path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )?);
+                    }
+                    connection
+                        .as_ref()
+                        .expect("revision connection opened")
+                        .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                })
+                .await
+                .ok()
+                .and_then(Result::ok);
+                // A failed observation is not evidence that the store stayed unchanged.
+                if sample.is_none() || sample != last {
+                    notify.send_modify(|rev| *rev = rev.wrapping_add(1));
+                }
+                last = sample;
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(cadence) => {},
+                }
+            }
+        });
+        keep
+    }
 }
 /// Run one local management read on the blocking pool. These reads hold no
 /// state worth keeping across a failure, so a panicked or cancelled lookup
@@ -93,12 +171,42 @@ impl Signals {
     }
     pub(crate) fn remote_pairing_changed(&self) {
         self.pairing_changed();
+        self.diagnostics_changed();
         self.remote_pairing
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     pub(crate) fn subscribe_remote_pairing(&self) -> watch::Receiver<u64> {
         self.remote_pairing.subscribe()
+    }
+
+    pub(crate) fn request_exposure_recovery(&self) {
+        self.exposure_recovery.notify_one();
+    }
+
+    pub(crate) async fn exposure_recovery_requested(&self) {
+        self.exposure_recovery.notified().await;
+    }
+
+    pub(crate) fn reschedule_assertion_grace(&self) {
+        self.assertion_grace.notify_one();
+    }
+
+    pub(crate) async fn assertion_grace_changed(&self) {
+        self.assertion_grace.notified().await;
+    }
+
+    pub(crate) fn durable_roster_changed(&self) {
+        self.durable_roster
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_durable_roster(&self) -> watch::Receiver<u64> {
+        self.durable_roster.subscribe()
+    }
+
+    pub(crate) fn vault_hold_revision(&self) -> (u64, u64) {
+        (*self.remote_pairing.borrow(), *self.durable_roster.borrow())
     }
     /// A registry write committed. `pairing_changed` is false when it changed
     /// only timestamps or addresses, which the pairing watches do not show.
@@ -129,6 +237,13 @@ impl Signals {
     pub(crate) fn has_approvals_listener(&self) -> bool {
         self.approvals.receiver_count() != 0
     }
+    pub(crate) fn join_ack_outbox_changed(&self) {
+        self.join_ack_outbox
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn join_ack_outbox_changes(&self) -> watch::Receiver<u64> {
+        self.join_ack_outbox.subscribe()
+    }
     pub(crate) fn device_removed_changed(&self) {
         self.device_removed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -151,8 +266,17 @@ impl Signals {
     }
 
     pub(crate) fn qr_changed(&self) {
+        self.diagnostics_changed();
         self.qr
             .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn diagnostics_changed(&self) {
+        self.diagnostics_maintenance.notify_one();
+    }
+
+    pub(crate) async fn diagnostics_maintenance_requested(&self) {
+        self.diagnostics_maintenance.notified().await;
     }
 
     pub(crate) fn subscribe_qr(&self) -> watch::Receiver<u64> {
@@ -213,6 +337,7 @@ where
             candidates(
                 pairing,
                 runtime.management_signals().subscribe_pairing(),
+                runtime.external_store_revision(LOCAL_BACKSTOP),
                 emit,
                 ended,
             )
@@ -301,6 +426,7 @@ where
 async fn candidates<E, EF>(
     pairing: &Arc<computer_pairing::LocalPairing>,
     changes: watch::Receiver<u64>,
+    probe: Arc<ExternalRevision>,
     emit: E,
     ended: impl Future<Output = ()>,
 ) -> HandlerOutcome
@@ -308,61 +434,24 @@ where
     E: FnMut(Vec<u8>) -> EF,
     EF: Future<Output = bool>,
 {
-    let path = pairing.store_path().to_path_buf();
-    // data_version is connection-relative: retain one read-only connection for
-    // the entire watch so writes by CLI processes are visible between checks.
-    let connection = crate::blocking::run_blocking("candidate revision connection", move || {
-        let conn = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        Ok::<_, rusqlite::Error>((conn, version))
-    })
-    .await;
-    let Ok(Ok((connection, version))) = connection else {
-        return error(
-            "fed_target_unavailable",
-            "could not read pairing candidates",
-        );
-    };
-    let connection = Arc::new(Mutex::new(connection));
     let (snapshots_tx, snapshots_rx) = watch::channel(None);
-    let refresh = candidate_updates(
-        changes,
-        &snapshots_tx,
-        version,
-        || async { computer_pairing::candidates(Some(pairing), &json!({"params":{}})).await },
-        || {
-            let conn = Arc::clone(&connection);
-            async move {
-                crate::blocking::run_blocking("candidate revision", move || {
-                    conn.lock()
-                        .unwrap()
-                        .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-                })
-                .await
-                .ok()?
-                .ok()
-            }
-        },
-    );
+    let refresh = candidate_updates(changes, probe.changes(), &snapshots_tx, || async {
+        computer_pairing::candidates(Some(pairing), &json!({"params":{}})).await
+    });
     tokio::select! {
         outcome = refresh => outcome,
         outcome = snapshots(snapshots_rx, std::convert::identity, emit, ended) => outcome,
     }
 }
 
-async fn candidate_updates<Snapshot, Revision>(
+async fn candidate_updates<Snapshot>(
     mut changes: watch::Receiver<u64>,
+    mut external: watch::Receiver<u64>,
     snapshots: &watch::Sender<Option<Value>>,
-    mut version: i64,
     read_snapshot: impl Fn() -> Snapshot,
-    read_revision: impl Fn() -> Revision,
 ) -> HandlerOutcome
 where
     Snapshot: Future<Output = HandlerOutcome>,
-    Revision: Future<Output = Option<i64>>,
 {
     let mut last_read: Option<Instant> = None;
     loop {
@@ -372,6 +461,7 @@ where
             tokio::time::sleep_until(read_at + crate::devices_watch::NOTICE_INTERVAL).await;
         }
         changes.borrow_and_update();
+        external.borrow_and_update();
         let snapshot = read_snapshot().await;
         last_read = Some(Instant::now());
         match snapshot {
@@ -381,21 +471,12 @@ where
             }
             refusal => return refusal,
         }
-        loop {
-            tokio::select! {
-                result = changes.changed() => {
-                    if result.is_err() { return HandlerOutcome::Streamed; }
-                    // Sample before rereading. A CLI write that arrives during
-                    // the snapshot must still be visible to the backstop.
-                    if let Some(current) = read_revision().await { version = current; }
-                    break;
-                }
-                () = tokio::time::sleep(LOCAL_BACKSTOP) => {
-                    if let Some(current) = read_revision().await {
-                        if current != version { version = current; break; }
-                    }
-                }
-            }
+        let changed = tokio::select! {
+            changed = changes.changed() => changed,
+            changed = external.changed() => changed,
+        };
+        if changed.is_err() {
+            return HandlerOutcome::Streamed;
         }
     }
 }

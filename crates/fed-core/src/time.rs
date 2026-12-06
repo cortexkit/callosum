@@ -1,6 +1,37 @@
 //! Wall-clock timestamps shared by persistence and management callers.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
+
+/// Coalesce logs during a persistent failure without changing the retry clock.
+#[derive(Debug, Default)]
+pub struct FailureLogThrottle {
+    last_reported: Option<Instant>,
+    unreported: u64,
+}
+
+impl FailureLogThrottle {
+    /// `Some(0)` reports the first failure. A later report counts the new
+    /// failures, including the current one, since the last report.
+    pub fn failed(&mut self, now: Instant) -> Option<u64> {
+        let Some(last) = self.last_reported else {
+            self.last_reported = Some(now);
+            return Some(0);
+        };
+        self.unreported = self.unreported.saturating_add(1);
+        if now.duration_since(last) < Duration::from_secs(600) {
+            return None;
+        }
+        self.last_reported = Some(now);
+        Some(std::mem::take(&mut self.unreported))
+    }
+
+    /// End a failure run and return the count not yet reported in a log line.
+    pub fn recovered(&mut self) -> Option<u64> {
+        self.last_reported.take()?;
+        Some(std::mem::take(&mut self.unreported))
+    }
+}
 
 /// Unix milliseconds, or zero when the wall clock precedes the epoch.
 /// Saturation avoids wrapping timestamps even beyond 584 million years after 1970.
@@ -57,6 +88,21 @@ mod tests {
             milliseconds_since_epoch(UNIX_EPOCH - Duration::from_millis(1)),
             0
         );
+    }
+
+    #[test]
+    fn persistent_failure_logs_a_first_failure_counts_and_recovery() {
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        let mut throttle = FailureLogThrottle::default();
+        assert_eq!(throttle.failed(now), Some(0));
+        assert_eq!(throttle.failed(at(1)), None);
+        assert_eq!(throttle.failed(at(599)), None);
+        assert_eq!(throttle.failed(at(600)), Some(3));
+        assert_eq!(throttle.failed(at(610)), None);
+        assert_eq!(throttle.recovered(), Some(1));
+        assert_eq!(throttle.recovered(), None);
+        assert_eq!(throttle.failed(at(611)), Some(0));
     }
 
     #[test]

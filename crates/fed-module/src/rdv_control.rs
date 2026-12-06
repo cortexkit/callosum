@@ -476,6 +476,24 @@ impl ControlHooks for CallosumControl<'_> {
         read_join_ack_outbox(self.shared).await
     }
 
+    fn ack_outbox_changes(&self) -> Option<watch::Receiver<u64>> {
+        Some(
+            self.shared
+                .store
+                .management_signals
+                .join_ack_outbox_changes(),
+        )
+    }
+
+    async fn has_pending_join_acks(&self) -> Result<bool, ControlError> {
+        let store = Arc::clone(&self.shared.store);
+        blocking_control_unit(move || store.rdv_ack_outbox_pending())
+            .await?
+            .map_err(|error| {
+                ControlError::Protocol(format!("read rendezvous ack outbox status: {error}"))
+            })
+    }
+
     async fn candidate_exchange_allowed(&self, peer: PublicKey, offer: bool) -> bool {
         let allowed = candidate_exchange_allowed(self.shared, self.runtime, peer).await;
         if offer && !allowed {

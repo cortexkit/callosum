@@ -88,7 +88,8 @@ const CONTROL_BACKOFF_CAP: Duration = Duration::from_secs(60);
 // A connection that lasts beyond that cycle resets the backoff.
 const CONTROL_HEALTHY_SESSION: Duration = Duration::from_secs(300);
 const RDV_SUBPROTOCOL: &str = "rdv-v1";
-const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const ACK_OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(300);
+const ACK_OUTBOX_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const REJECTED_TOKEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const PENDING_APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(60);
 // Only candidate_update refreshes the service's 24-hour candidate TTL.

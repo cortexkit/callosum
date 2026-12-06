@@ -164,7 +164,6 @@ const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = crate::backoff::EXPOSURE_RECOVERY.initial;
 const EXPOSURE_RECOVERY_RETRY_CAP: Duration = crate::backoff::EXPOSURE_RECOVERY.cap;
-const EXPOSURE_RECOVERY_IDLE_POLL: Duration = Duration::from_secs(30);
 const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
 const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
 
@@ -352,6 +351,7 @@ struct BeforeIncompatibleCancel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AuditRetentionWakeOutcome {
+    idle_oldest: Option<Option<u64>>,
     continuation_target: Option<AuditPruneContinuation>,
     self_reschedule: bool,
     chain_broken_at: Option<i64>,
@@ -806,6 +806,8 @@ pub struct RendezvousRuntime {
     devices_feed: Arc<crate::devices_watch::InventoryFeed>,
     pub(crate) peer_keys_feed: Arc<crate::peer_keys::PeerKeyFeed>,
     device_access_feeds: Arc<device_access::DeviceAccessFeeds>,
+    roster_failure_log: Arc<StdMutex<fed_core::time::FailureLogThrottle>>,
+    grace_failure_log: Arc<StdMutex<fed_core::time::FailureLogThrottle>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -895,11 +897,20 @@ struct GraceRetryState {
 struct InboundAcceptDropLogState {
     last_logged_at: tokio::time::Instant,
     suppressed: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct InboundAcceptDropLogs {
+    entries: HashMap<PublicKey, InboundAcceptDropLogState>,
+    sequence: u64,
+    overflow: u64,
 }
 
 /// At most one log line per peer in this interval for dropped authenticated
 /// connections; the drops in between are counted and reported on the next line.
 const ACCEPT_DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+const ACCEPT_DROP_LOG_LIMIT: usize = 256;
 
 /// Authenticated sockets whose routing (durable tombstone and roster checks,
 /// then the handoff to the peer runtime) may be in flight at once. The
@@ -916,7 +927,7 @@ struct AcceptRouterInner {
     remote_pairing: Arc<crate::remote_pair_runtime::RemotePairHub>,
     grant_publisher: Arc<GrantPublisher>,
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
-    inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
+    inbound_accept_drop_logs: StdMutex<InboundAcceptDropLogs>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
@@ -1882,7 +1893,7 @@ const SNAPSHOT_ABSENT_BYE: &str = "fed_rdv_snapshot_absent";
 const FED_REKEY_BYE: &str = "fed_rekey";
 const FED_REKEY_NEEDED_BYE: &str = "fed_rekey_needed";
 
-const ORIGIN_COMPACTION_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const ORIGIN_COMPACTION_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const ORIGIN_COMPACTION_BATCH_ROWS: usize = 128;
 const ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES: usize = 2;
 
@@ -1945,6 +1956,7 @@ struct PeerSession {
     session_fence: CancellationToken,
     remote_pairing: Option<crate::remote_pair_runtime::Control>,
     pairing_counter: Option<u64>,
+    phone_vault_hold: StdMutex<Option<PhoneVaultHold>>,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
@@ -2004,6 +2016,12 @@ struct PeerSession {
     terminal_delivery_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
     #[cfg(test)]
     session_close_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
+}
+
+#[derive(Clone, Copy)]
+struct PhoneVaultHold {
+    revision: (u64, u64),
+    held: bool,
 }
 
 struct EffectStatusLimiter {
@@ -2572,6 +2590,7 @@ pub(crate) mod remote_providers;
 use reexport::*;
 
 mod rendezvous;
+mod roster_upkeep;
 pub use rendezvous::build_runtimes_with_control;
 pub(crate) use rendezvous::capture_relay_attempt_receipt;
 use rendezvous::*;
@@ -2643,6 +2662,7 @@ source_files!(
         "runtime/remote_pair/batch.rs",
         "runtime/remote_pair/batch_ceremony.rs",
         "runtime/rendezvous.rs",
+        "runtime/roster_upkeep.rs",
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
         "runtime/subscriptions.rs",

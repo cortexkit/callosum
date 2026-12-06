@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex as StdMutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -36,6 +36,7 @@ pub struct LedgerReachability {
     store: Arc<FedStore>,
     peer_fp: String,
     state: StdMutex<ReachabilityState>,
+    maintenance: tokio::sync::Notify,
 }
 
 struct ReachabilityState {
@@ -72,6 +73,7 @@ impl LedgerReachability {
                 last_sampled: Instant::now(),
                 pending_ms: 0,
             }),
+            maintenance: tokio::sync::Notify::new(),
         }
     }
 
@@ -107,6 +109,8 @@ impl LedgerReachability {
         let result = f(claimed_ms);
         if !result.as_ref().is_ok_and(committed) {
             self.give_back(claimed_ms);
+        } else {
+            self.maintenance.notify_one();
         }
         result
     }
@@ -243,6 +247,36 @@ impl LedgerRetention {
             crate::blocking::run_blocking("ledger retention", move || retention.prune_due()).await;
     }
 
+    pub(crate) fn note_retention_input_changed(&self) {
+        self.reachability.maintenance.notify_one();
+    }
+
+    pub(crate) async fn retention_input_changed(&self) {
+        self.reachability.maintenance.notified().await;
+    }
+
+    pub(crate) async fn next_prune(self: &Arc<Self>) -> Option<tokio::time::Instant> {
+        let retention = Arc::clone(self);
+        let delay = crate::blocking::run_blocking("ledger retention deadline", move || {
+            let pending = {
+                let mut state = retention.reachability.lock_state()?;
+                state.sample(Instant::now());
+                state.pending_ms
+            };
+            retention.store.ledger_retention_delay_ms(
+                &retention.peer_fp,
+                pending,
+                retention.grace_ms(),
+            )
+        })
+        .await;
+        match delay {
+            Ok(Ok(delay)) => delay
+                .and_then(|ms| tokio::time::Instant::now().checked_add(Duration::from_millis(ms))),
+            _ => Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+        }
+    }
+
     pub(crate) async fn note_watermark_async(
         self: &Arc<Self>,
         watermark: fed_core::frame::EffectRef,
@@ -291,6 +325,7 @@ impl LedgerRetention {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(watermark.incarnation.clone(), confirmed_seq);
+                self.note_retention_input_changed();
             }
             Ok(None) => {}
             Err(error) => {
@@ -302,6 +337,19 @@ impl LedgerRetention {
                 );
             }
         }
+    }
+
+    /// Only a watermark previously confirmed by SQLite can skip the store
+    /// job. Pending orphan releases still need the ledger write path.
+    pub(crate) fn watermark_already_applied(&self, watermark: &fed_core::frame::EffectRef) -> bool {
+        self.confirmed_watermarks.try_lock().is_ok_and(|cache| {
+            cache
+                .get(&watermark.incarnation)
+                .is_some_and(|seq| watermark.seq <= *seq)
+        }) && matches!(
+            self.store.has_queued_orphan_releases(&self.peer_fp),
+            Ok(false)
+        )
     }
 
     /// Persist a call-carried watermark only when admission did not already fold
@@ -364,15 +412,18 @@ impl LedgerRetention {
         *entry = (*entry).max(seq);
     }
 
-    pub fn prune_due(&self) {
+    fn grace_ms(&self) -> u64 {
         let retention = self.settings.as_ref().and_then(|settings| {
             settings
                 .borrow()
                 .as_ref()
                 .map(|settings| settings.live.ledger_retention_grace_ms)
         });
-        self.reachability
-            .prune_due(retention.unwrap_or(self.retention_grace_ms));
+        retention.unwrap_or(self.retention_grace_ms)
+    }
+
+    pub fn prune_due(&self) {
+        self.reachability.prune_due(self.grace_ms());
     }
 }
 

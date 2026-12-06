@@ -66,6 +66,7 @@ impl ReadSummaries {
             store,
             backlog: VecDeque::new(),
             retry_at: None,
+            append_failures: fed_core::time::FailureLogThrottle::default(),
             health: Arc::clone(&health),
         };
         tokio::spawn(run(writer, receiver, clock));
@@ -217,6 +218,7 @@ struct Unwritten {
 /// refusals and errors keep their individual durable audit rows elsewhere;
 /// only these per-minute read counts can be lost, and only past the cap.
 struct Writer {
+    append_failures: fed_core::time::FailureLogThrottle,
     store: Weak<FedStore>,
     backlog: VecDeque<Unwritten>,
     retry_at: Option<Instant>,
@@ -289,19 +291,21 @@ impl Writer {
             store.append_audit_batch(&batch)
         })
         .await;
-        match outcome {
+        let error = match outcome {
             Ok(Ok(())) => {
                 self.backlog.clear();
                 self.retry_at = None;
                 self.publish_backlog();
+                if let Some(unreported_failures) = self.append_failures.recovered() {
+                    tracing::info!(target: "store", unreported_failures, "read audit summary append recovered");
+                }
                 return true;
             }
-            Ok(Err(error)) => {
-                tracing::error!(target: "store", "read audit summary append failed, retrying: {error}")
-            }
-            Err(error) => {
-                tracing::error!(target: "store", "read audit summary task failed, retrying: {error}")
-            }
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        if let Some(repeated_failures) = self.append_failures.failed(Instant::now()) {
+            tracing::error!(target: "store", repeated_failures, "read audit summary append failed, retrying: {error}");
         }
         self.retry_at = Some(Instant::now() + RETRY_INTERVAL);
         false
@@ -318,7 +322,7 @@ async fn run(mut writer: Writer, mut receiver: mpsc::Receiver<Command>, clock: i
         let retry_at = writer.retry_at;
         tokio::select! {
             biased;
-            () = tokio::time::sleep(Duration::from_millis(next_minute - now)) => {
+            () = tokio::time::sleep(Duration::from_millis(next_minute - now)), if accumulator.oldest_minute.is_some() => {
                 let rows = accumulator.take(next_minute);
                 writer.write(rows, 1).await;
             }

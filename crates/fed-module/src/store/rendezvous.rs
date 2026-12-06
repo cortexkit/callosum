@@ -932,6 +932,7 @@ impl FedStore {
             schedule.dirty = true;
         }
         self.notify_audit_prune_wake();
+        self.management_signals.diagnostics_changed();
         Ok(row_id)
     }
 
@@ -1067,6 +1068,7 @@ impl FedStore {
         })?;
         crate::lock_poison::lock(&self.relay_retention).dirty = true;
         self.notify_audit_prune_wake();
+        self.management_signals.diagnostics_changed();
         Ok(())
     }
 
@@ -1308,7 +1310,7 @@ impl FedStore {
         requested_at_ms: u64,
     ) -> Result<usize, StoreError> {
         let requested_at_ms = decimal_sql_value(requested_at_ms, "requested_at_ms")?;
-        with_write_transaction(self, |tx| {
+        let requested = with_write_transaction(self, |tx| {
             let notices = {
                 let mut stmt = tx.prepare("SELECT join_event_id, device_pubkey FROM rdv_join_notices WHERE acked_at_ms IS NULL")?;
                 let rows = stmt
@@ -1329,7 +1331,11 @@ impl FedStore {
                 }
             }
             Ok(requested)
-        })
+        })?;
+        if requested != 0 {
+            self.management_signals.join_ack_outbox_changed();
+        }
+        Ok(requested)
     }
 
     pub fn rdv_ack_outbox(&self) -> Result<Vec<JoinAckOutboxRow>, StoreError> {
@@ -1350,6 +1356,14 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn rdv_ack_outbox_pending(&self) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM rdv_ack_outbox)", [], |row| {
+                row.get(0)
+            })
+        })
+    }
+
     /// A receipt is the only operation that clears an ACK-OUTBOX row.
     pub fn rdv_mark_join_receipt(
         &self,
@@ -1367,7 +1381,22 @@ impl FedStore {
                 rusqlite::params![join_event_id],
             )?;
             Ok(())
-        })
+        })?;
+        self.management_signals.diagnostics_changed();
+        Ok(())
+    }
+
+    pub(crate) fn next_relay_diagnostics_ms(&self, retention_ms: u64) -> Option<u64> {
+        let schedule = crate::lock_poison::lock(&self.relay_retention);
+        [schedule.oldest_terminal_ms, schedule.oldest_abandoned_ms]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|oldest| {
+                (oldest.max(0) as u64)
+                    .saturating_add(retention_ms)
+                    .saturating_add(1)
+            })
     }
 
     /// Append a locally enforced tombstone fact. The table is append-only:
@@ -1529,10 +1558,11 @@ impl FedStore {
                 // same final message id; non-selected history adds no noise.
                 if previous.as_ref() != Some(&event) {
                     outbox_inserted = tx.execute(
-                        "INSERT OR IGNORE INTO device_removed_outbox (fingerprint, removal_id, box_id)
+                        "INSERT OR IGNORE INTO device_removed_outbox (fingerprint, removal_id, box_id, enqueued_at_ms)
                          VALUES (?1, ?2, (SELECT peer_machine_id FROM roster
-                             WHERE peer_pubkey_hex = ?3 AND device_class = 'computer'))",
-                        rusqlite::params![event.fingerprint, event.removal_id, record.x25519_pubkey_hex],
+                             WHERE peer_pubkey_hex = ?3 AND device_class = 'computer'), ?4)",
+                        rusqlite::params![event.fingerprint, event.removal_id, record.x25519_pubkey_hex,
+                            sql_seq(created_ms, "removal enqueued_at_ms")?],
                     )? != 0;
                 }
             }
@@ -1561,6 +1591,47 @@ impl FedStore {
                 ))
             })?.collect();
             rows
+        })
+    }
+
+    /// Aggregate delivery obligations without disclosing keys or event ids.
+    pub fn outbox_backlog_health(&self, now_ms: u64) -> Result<serde_json::Value, StoreError> {
+        self.store.with_conn(|conn| {
+            let (joins, oldest_join, removals, oldest_removal, unknown): (
+                u64,
+                Option<u64>,
+                u64,
+                Option<u64>,
+                bool,
+            ) = conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM rdv_ack_outbox),
+                        (SELECT MIN(requested_at_ms) FROM rdv_ack_outbox),
+                        (SELECT COUNT(*) FROM device_removed_outbox),
+                        (SELECT MIN(enqueued_at_ms) FROM device_removed_outbox),
+                        EXISTS(SELECT 1 FROM device_removed_outbox WHERE enqueued_at_ms IS NULL)",
+                [],
+                |row| {
+                    Ok((
+                        sql_unsigned(row, 0)?,
+                        row.get::<_, Option<i64>>(1)?
+                            .map(|value| nonnegative_i64(value, "join ACK timestamp"))
+                            .transpose()?,
+                        sql_unsigned(row, 2)?,
+                        row.get::<_, Option<i64>>(3)?
+                            .map(|value| nonnegative_i64(value, "device removal timestamp"))
+                            .transpose()?,
+                        row.get(4)?,
+                    ))
+                },
+            )?;
+            let age = |stamp| now_ms.saturating_sub(stamp);
+            Ok(serde_json::json!({
+                "join_ack": {"pending": joins, "oldest_pending_age_ms": oldest_join.map(age)},
+                "device_removed": {
+                    "pending": removals,
+                    "oldest_pending_age_ms": if unknown { None } else { oldest_removal.map(age) },
+                },
+            }))
         })
     }
 

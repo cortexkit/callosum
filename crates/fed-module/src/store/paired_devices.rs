@@ -4,6 +4,26 @@ use super::*;
 pub(in crate::store) fn undo_paired_device_schema_fixture(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<()> {
+    // Both legacy fixtures begin with the current schema, then rewind the
+    // migration log. Remove its later scheduling metadata too.
+    conn.execute_batch(
+        "DROP TRIGGER fed_roster_revision_roster_insert;
+        DROP TRIGGER fed_roster_revision_roster_update;
+        DROP TRIGGER fed_roster_revision_roster_delete;
+        DROP TRIGGER fed_roster_revision_hold_insert;
+        DROP TRIGGER fed_roster_revision_hold_update;
+        DROP TRIGGER fed_roster_revision_hold_delete;
+        DROP TRIGGER fed_roster_revision_tombstone_insert;
+        DROP TRIGGER fed_roster_revision_supersession_insert;
+        DROP TRIGGER fed_roster_revision_supersession_update;
+        DROP TRIGGER fed_roster_revision_supersession_delete;
+        DROP TRIGGER fed_roster_revision_grant_insert;
+        DROP TRIGGER fed_roster_revision_grant_update;
+        DROP TRIGGER fed_roster_revision_grant_delete;
+        DROP INDEX roster_next_grace; DROP TABLE fed_roster_revision;
+        ALTER TABLE device_removed_outbox DROP COLUMN enqueued_at_ms;
+        DROP INDEX rdv_ack_outbox_publication_order; DROP INDEX cpair_windows_terminal_age;",
+    )?;
     conn.execute_batch("DROP TABLE remote_pair_groups;
         DROP TABLE paired_devices; DROP TABLE permission_groups; DROP TABLE device_configuration_state;
         ALTER TABLE rdv_pairing_ceremonies DROP COLUMN device_name;

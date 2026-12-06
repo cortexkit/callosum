@@ -719,6 +719,16 @@ impl SessionHandle {
         }
     }
 
+    /// Wait for a real slot in the shared notice lane, without building or
+    /// queueing a frame. The producer must still try to reserve before sending.
+    pub async fn wait_notice_capacity(&self) -> Result<(), SessionClosed> {
+        self.notices
+            .reserve()
+            .await
+            .map(drop)
+            .map_err(|_| SessionClosed)
+    }
+
     pub async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
         self.enqueue(SessionCommand::SetWatermark(watermark)).await
     }

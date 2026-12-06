@@ -537,7 +537,7 @@ impl FedStore {
         reason: &str,
         now: u64,
     ) -> Result<bool, StoreError> {
-        with_write_transaction(self, |tx| {
+        let ended = with_write_transaction(self, |tx| {
             let Some(row) = cpair_window_conn(tx, id)?.filter(|row| row.state.is_active()) else {
                 return Ok(false);
             };
@@ -545,13 +545,17 @@ impl FedStore {
                 return Ok(false);
             }
             end_window(tx, &row, state, reason, now)
-        })
+        })?;
+        if ended {
+            self.management_signals.diagnostics_changed();
+        }
+        Ok(ended)
     }
 
     /// `callosum.pairing_cancel` for a computer window. `None` when no window
     /// has that id; otherwise whether an active window was ended.
     pub fn cpair_cancel(&self, id: i64, now: u64) -> Result<Option<bool>, StoreError> {
-        with_write_transaction(self, |tx| {
+        let ended = with_write_transaction(self, |tx| {
             let Some(row) = cpair_window_conn(tx, id)? else {
                 return Ok(None);
             };
@@ -559,7 +563,11 @@ impl FedStore {
                 return Ok(Some(false));
             }
             end_window(tx, &row, CpairState::Expired, "here", now).map(Some)
-        })
+        })?;
+        if ended == Some(true) {
+            self.management_signals.diagnostics_changed();
+        }
+        Ok(ended)
     }
 
     /// Rule 4, run once at startup before the listener binds: a window that
@@ -781,6 +789,7 @@ impl FedStore {
         match granted {
             Err(reason) => Ok(CpairGrantOutcome::Refused(reason)),
             Ok(()) => {
+                self.management_signals.diagnostics_changed();
                 if device.is_some() {
                     self.management_signals.notify_device_configuration();
                 }

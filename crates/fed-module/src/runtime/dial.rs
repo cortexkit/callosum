@@ -1470,8 +1470,7 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
-        self.attempted_dial_endpoints.clear();
-        let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
+        let wait = self.next_failed_dial_wait();
         let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
         let until = tokio::time::Instant::now() + wait;
         loop {
@@ -2562,6 +2561,7 @@ impl ConnectionManager {
             session_fence,
             remote_pairing,
             pairing_counter: prepared.remote_pairing_generation,
+            phone_vault_hold: StdMutex::default(),
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
@@ -3283,8 +3283,7 @@ impl ConnectionManager {
     /// to prepare, a hello that finished meanwhile, or a command that may
     /// change what is dialled; otherwise returns `Retry` at the deadline.
     pub(super) async fn sleep_after_failed_dial(&mut self) -> DialAttempt {
-        self.attempted_dial_endpoints.clear();
-        let wait = cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP);
+        let wait = self.next_failed_dial_wait();
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {
@@ -3321,7 +3320,7 @@ impl ConnectionManager {
                         // but `deadline` above was fixed before they arrived, so
                         // only a return to `run` lets fresh addresses (including a
                         // live offer with a short lifetime) be dialled now rather
-                        // than after the stale backoff, up to 72 s with jitter.
+                        // than after the previous backoff deadline.
                         let wakes_dial_plan = !matches!(command, PeerControl::RelayGrant(_));
                         let mut active = None;
                         let mut dormant = None;
@@ -3335,6 +3334,21 @@ impl ConnectionManager {
                     return DialAttempt::Retry;
                 }
             }
+        }
+    }
+
+    fn next_failed_dial_wait(&mut self) -> Duration {
+        let static_endpoint = self
+            .attempted_dial_endpoints
+            .iter()
+            .any(|(kind, _)| *kind == DirectCandidateKind::StaticProfile);
+        self.attempted_dial_endpoints.clear();
+        if static_endpoint {
+            let cap = Duration::from_secs(300);
+            cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, cap).min(cap)
+        } else {
+            self.backoff = self.backoff.min(DIAL_BACKOFF_CAP);
+            cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, DIAL_BACKOFF_CAP)
         }
     }
 }
