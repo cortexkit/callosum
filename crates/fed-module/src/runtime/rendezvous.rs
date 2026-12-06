@@ -1067,6 +1067,7 @@ impl RendezvousRuntime {
             executor: tokio::runtime::Handle::try_current().ok(),
             registry_rows: Arc::new(StdMutex::new(HashMap::new())),
             devices_feed: Arc::default(),
+            device_access_feeds: Arc::default(),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]

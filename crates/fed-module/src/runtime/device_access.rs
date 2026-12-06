@@ -719,6 +719,47 @@ pub async fn handle_watch(
     .await
 }
 
+type AccessWatchSnapshot = Option<Result<Arc<[u8]>, (String, String)>>;
+
+/// Share projection work for a device, without keeping any reader alive after
+/// its last subscriber leaves. A weak entry can be removed on the next join.
+#[derive(Default)]
+pub(super) struct DeviceAccessFeeds(StdMutex<HashMap<PublicKey, Weak<DeviceAccessFeed>>>);
+
+struct DeviceAccessFeed {
+    snapshots: watch::Receiver<AccessWatchSnapshot>,
+    stop: CancellationToken,
+}
+
+impl Drop for DeviceAccessFeed {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl DeviceAccessFeeds {
+    fn join(&self, runtime: &Arc<RendezvousRuntime>, key: PublicKey) -> Arc<DeviceAccessFeed> {
+        let mut feeds = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        feeds.retain(|_, feed| feed.strong_count() != 0);
+        if let Some(feed) = feeds.get(&key).and_then(Weak::upgrade) {
+            if feed.snapshots.has_changed().is_ok() {
+                return feed;
+            }
+        }
+        let (publish, snapshots) = watch::channel(None);
+        let stop = CancellationToken::new();
+        tokio::spawn(refresh_access_feed(
+            runtime.clone(),
+            key,
+            publish,
+            stop.clone(),
+        ));
+        let feed = Arc::new(DeviceAccessFeed { snapshots, stop });
+        feeds.insert(key, Arc::downgrade(&feed));
+        feed
+    }
+}
+
 async fn watch<E, F>(
     runtime: Option<&Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
@@ -743,12 +784,43 @@ where
     let Some(key) = runtime.device_access_key(&params.fingerprint) else {
         return not_paired();
     };
+    let feed = runtime.device_access_feeds.join(runtime, key);
+    let mut snapshots = feed.snapshots.clone();
+    let mut last: Option<Arc<[u8]>> = None;
+    tokio::pin!(ended);
+    loop {
+        let snapshot = snapshots.borrow_and_update().clone();
+        match snapshot {
+            Some(Ok(body)) if last.as_deref() != Some(body.as_ref()) => {
+                let sent = tokio::select! { biased; () = &mut ended => false, sent = emit(body.to_vec()) => sent };
+                if !sent {
+                    return HandlerOutcome::Streamed;
+                }
+                last = Some(body);
+            }
+            Some(Err((code, message))) => return HandlerOutcome::Error { code, message },
+            _ => {}
+        }
+        tokio::select! {
+            biased;
+            () = &mut ended => return HandlerOutcome::Streamed,
+            changed = snapshots.changed() => if changed.is_err() { return HandlerOutcome::Streamed; },
+        }
+    }
+}
+
+async fn refresh_access_feed(
+    runtime: Arc<RendezvousRuntime>,
+    key: PublicKey,
+    publish: watch::Sender<AccessWatchSnapshot>,
+    stop: CancellationToken,
+) {
+    let fingerprint = key.fingerprint();
     let mut changes = runtime.shared.sharing.subscribe_declared_operations();
     let mut device_changes = runtime.shared.sharing.subscribe_device_access(key);
     let mut pairing = runtime.management_signals().subscribe_pairing();
     let unarmed = Notify::new();
-    let mut last = None;
-    tokio::pin!(ended);
+    let mut last: Option<Arc<[u8]>> = None;
     loop {
         drop(changes.borrow_and_update());
         drop(device_changes.borrow_and_update());
@@ -761,23 +833,32 @@ where
         tokio::pin!(changed);
         changed.as_mut().enable();
         let reply = tokio::select! {
-            () = &mut ended => return HandlerOutcome::Streamed,
-            result = read_reply(Arc::clone(runtime), params.fingerprint.clone()) => result,
+            biased;
+            () = stop.cancelled() => return,
+            result = read_reply(runtime.clone(), fingerprint.clone()) => result,
         };
         let read_at = tokio::time::Instant::now();
         match reply {
-            Ok(body) if last.as_ref() != Some(&body) => {
+            Ok(body) if last.as_deref() != Some(body.as_slice()) => {
+                let body: Arc<[u8]> = body.into();
                 last = Some(body.clone());
-                let sent = tokio::select! { () = &mut ended => false, sent = emit(body) => sent };
-                if !sent {
-                    return HandlerOutcome::Streamed;
-                }
+                publish.send_replace(Some(Ok(body)));
             }
             Ok(_) => {}
-            Err(error) => return error,
+            Err(error) => {
+                let refusal = match error {
+                    HandlerOutcome::Error { code, message } => (code, message),
+                    _ => (
+                        "fed_target_unavailable".into(),
+                        "could not load device access".into(),
+                    ),
+                };
+                publish.send_replace(Some(Err(refusal)));
+                return;
+            }
         }
         tokio::select! {
-            () = &mut ended => return HandlerOutcome::Streamed,
+            () = stop.cancelled() => return,
             () = changed => {},
             _ = changes.changed() => {},
             _ = device_changes.changed() => {},
@@ -787,7 +868,7 @@ where
         // Fold a burst of signals (every registry or roster write raises a
         // pairing signal) into one read per notice interval.
         tokio::select! {
-            () = &mut ended => return HandlerOutcome::Streamed,
+            () = stop.cancelled() => return,
             () = tokio::time::sleep_until(read_at + crate::devices_watch::NOTICE_INTERVAL) => {},
         }
     }
