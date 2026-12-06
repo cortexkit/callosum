@@ -22,6 +22,8 @@ pub(crate) struct ShareStoreState {
     sweeps_completed: AtomicU64,
     #[cfg(test)]
     cap_count_queries: AtomicU64,
+    #[cfg(test)]
+    maintenance_writers: AtomicU64,
 }
 
 impl Default for ShareStoreState {
@@ -39,6 +41,8 @@ impl Default for ShareStoreState {
             sweeps_completed: AtomicU64::new(0),
             #[cfg(test)]
             cap_count_queries: AtomicU64::new(0),
+            #[cfg(test)]
+            maintenance_writers: AtomicU64::new(0),
         }
     }
 }
@@ -136,6 +140,10 @@ impl FedStore {
             let result = (|| {
                 let tx =
                     rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+                #[cfg(test)]
+                self.share
+                    .maintenance_writers
+                    .fetch_add(1, Ordering::SeqCst);
                 within_bound(deadline)?;
                 let result = f(&tx)?;
                 conn.busy_timeout(within_bound(deadline)?)?;
@@ -366,6 +374,33 @@ impl FedStore {
             .orphan_scan
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let row_cutoff = decimal_sql_value(
+            now_ms.saturating_sub(SHARE_ROW_RETENTION.as_millis() as u64),
+            "share row cutoff",
+        )?;
+        let body_cutoff = decimal_sql_value(
+            now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64),
+            "share body cutoff",
+        )?;
+        // A running row might have lost its owner. Leave that check and all
+        // mutations in the transaction, and finish any scan already in progress.
+        if *scan == (0, 0)
+            && !self.store.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM share_calls WHERE state='running')
+                         OR EXISTS(SELECT 1 FROM share_calls WHERE state!='running' AND created_ms < ?1)
+                         OR EXISTS(SELECT 1 FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?2)",
+                    params![row_cutoff, body_cutoff],
+                    |row| row.get::<_, bool>(0),
+                )
+            })?
+        {
+            return Ok(SharePruneBatch {
+                removed_rows: 0,
+                cleared_bodies: 0,
+                scanning_orphans: false,
+            });
+        }
         let (pruned, bodies, cursor, ceiling) = self.with_share_maintenance_transaction(deadline, |tx| {
             let (cursor, ceiling) = *scan;
             // Freeze the pass boundary so new arrivals cannot postpone revisiting older owners.
@@ -388,10 +423,9 @@ impl FedStore {
             let (cursor, ceiling) = if running.len() == SHARE_PRUNE_BATCH && running.last().unwrap().0 < ceiling {
                 (running.last().unwrap().0, ceiling)
             } else { (0, 0) };
-            let cutoff = now_ms.saturating_sub(SHARE_ROW_RETENTION.as_millis() as u64);
             let mut stmt = tx.prepare("SELECT peer_fp, share_id, uuid_ms FROM share_calls WHERE state!='running' AND created_ms < ?1 ORDER BY created_ms LIMIT ?2")?;
             let rows = stmt
-                .query_map([sql_integer(cutoff)?, limit], |r| {
+                .query_map([row_cutoff, limit], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -406,7 +440,7 @@ impl FedStore {
                     params![peer, id],
                 )?;
             }
-            let bodies = tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT ?2)", [sql_integer(now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64))?, limit])?;
+            let bodies = tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT ?2)", [body_cutoff, limit])?;
             Ok((rows.len(), bodies, cursor, ceiling))
         })?;
         *scan = (cursor, ceiling);
