@@ -2618,16 +2618,35 @@ impl PushDeviceReader {
     }
 
     async fn read(&self, target_x25519_pubkey_hex: &str) -> Result<Vec<u8>, String> {
-        validate_target_x25519_pubkey_hex(target_x25519_pubkey_hex)?;
+        let url = self.device_url(target_x25519_pubkey_hex)?;
         let credential = self.credential().await?;
-        let url = self
-            .base_url
-            .join(target_x25519_pubkey_hex)
-            .map_err(|error| format!("could not build push device URL: {error}"))?;
         let response = self
             .send_with_renewal_check(&credential.device_token, || self.client.get(url.clone()))
-            .await
-            .map_err(|error| format!("push device request failed: {error}"))?;
+            .await;
+        Self::read_reply(response).await
+    }
+
+    fn device_url(&self, target: &str) -> Result<Url, String> {
+        validate_target_x25519_pubkey_hex(target)?;
+        self.base_url
+            .join(target)
+            .map_err(|error| format!("could not build push device URL: {error}"))
+    }
+
+    async fn read_with_bearer(&self, target: &str, bearer: &str) -> Result<Vec<u8>, String> {
+        let response = self
+            .client
+            .get(self.device_url(target)?)
+            .bearer_auth(bearer)
+            .send()
+            .await;
+        Self::read_reply(response).await
+    }
+
+    async fn read_reply(
+        response: Result<reqwest::Response, reqwest::Error>,
+    ) -> Result<Vec<u8>, String> {
+        let response = response.map_err(|error| format!("push device request failed: {error}"))?;
         if response.status() != StatusCode::OK {
             return Err(format!(
                 "push device request returned HTTP {}",
@@ -2767,18 +2786,20 @@ async fn read_push_device(
     reader: Option<&PushDeviceReader>,
     target: &str,
 ) -> Result<Vec<u8>, HandlerOutcome> {
-    if let Some(reader) = reader {
-        match reader.read(target).await {
-            Ok(body) => return Ok(body),
-            Err(error) => {
-                tracing::warn!(target: "callosum", "callosum.push_device_read failed: {error}");
-            }
-        }
-    }
-    Err(HandlerOutcome::Error {
+    let reader = reader.ok_or_else(push_device_read_unavailable)?;
+    reader.read(target).await.map_err(push_device_lookup_error)
+}
+
+fn push_device_lookup_error(error: String) -> HandlerOutcome {
+    tracing::warn!(target: "callosum", "callosum.push_device_read failed: {error}");
+    push_device_read_unavailable()
+}
+
+fn push_device_read_unavailable() -> HandlerOutcome {
+    HandlerOutcome::Error {
         code: "fed_target_unavailable".to_string(),
         message: "could not read push device state".to_string(),
-    })
+    }
 }
 
 fn local_management_method(value: &Value) -> Result<String, String> {

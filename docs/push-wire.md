@@ -2397,7 +2397,10 @@ credential), embedded unchanged. A failed lookup instead supplies
 on that entry without failing other targets. Callosum reloads the roster and
 reads the hosted service on every call, with at most four concurrent lookups and the
 same validation and timeout as `callosum.push_device_read`. A completed lookup frees
-a slot immediately; the reply remains ordered by fingerprint. Nothing is cached.
+a slot immediately; the reply remains ordered by fingerprint. A discovery checks
+one current device credential and uses that bearer for all its lookups. A missing
+or invalid credential produces an error on each target without making hosted GETs.
+Nothing is cached between discoveries.
 
 The transport key only names the target: the payload is sealed to
 `push.push_seal_pubkey`, not `target_x25519_pubkey_hex`. Generated discovery

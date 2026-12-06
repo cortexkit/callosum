@@ -1,4 +1,7 @@
-use super::{push_submit, read_push_device, HandlerOutcome, PushDeviceReader, Value};
+use super::{
+    push_device_lookup_error, push_device_read_unavailable, push_submit, HandlerOutcome,
+    PushDeviceReader, Value,
+};
 use fed_core::identity::PublicKey;
 use fed_module::blocking::run_blocking;
 use fed_module::runtime::{PushTarget, RendezvousRuntime};
@@ -69,8 +72,34 @@ async fn lookup_targets(
     reader: Option<&PushDeviceReader>,
     targets: Vec<PushTarget>,
 ) -> HandlerOutcome {
+    if targets.is_empty() {
+        return build_reply([]);
+    }
+    let credential = match reader {
+        Some(reader) => match reader.credential().await {
+            Ok(credential) => Some((reader, credential.device_token)),
+            Err(error) => {
+                let _ = push_device_lookup_error(error);
+                None
+            }
+        },
+        None => None,
+    };
+    let Some((reader, bearer)) = credential else {
+        return build_reply(
+            targets
+                .into_iter()
+                .map(|target| (target, Err(push_device_read_unavailable()))),
+        );
+    };
+    let bearer = bearer.as_str();
+    // Keep the entire batch in the account selected before the fan-out, even
+    // if the local credential changes while requests are in flight.
     lookup_targets_with(targets, |key| async move {
-        read_push_device(reader, &key.to_hex()).await
+        reader
+            .read_with_bearer(&key.to_hex(), bearer)
+            .await
+            .map_err(push_device_lookup_error)
     })
     .await
 }
@@ -133,7 +162,10 @@ fn build_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{response_value, temp_dir, test_push_device_reader};
+    use crate::{
+        read_push_device,
+        tests::{response_value, temp_dir, test_push_device_reader, test_secret_source},
+    };
     use serde_json::json;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -420,6 +452,72 @@ mod tests {
             expected
         );
         task.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_uses_one_bearer_across_lookup_waves() {
+        let root = temp_dir("push-targets-bearer-wave");
+        let phones: Vec<_> = (1..=5).map(|id| target(id, "handset")).collect();
+        let gate = Arc::new(Semaphore::new(0));
+        let (url, mut events, _, worker) = worker(
+            phones
+                .iter()
+                .map(|phone| (phone.clone(), "200 OK", ready()))
+                .collect(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        let secrets = reader.secrets.clone();
+        let loads = reader.credential_loads.clone();
+        let lookup = tokio::spawn(async move { lookup_targets(Some(&reader), phones).await });
+        for _ in 0..4 {
+            tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+                .await
+                .expect("first wave did not reach the worker")
+                .unwrap();
+        }
+        assert!(secrets
+            .renew_token("test-device-bearer", "next-bearer".into())
+            .unwrap());
+        gate.add_permits(5);
+        let value = response_value(lookup.await.unwrap());
+        let entries = value["targets"].as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["push"]["state"] == "ready"),
+            "all five lookups should use the first wave's bearer: {value}"
+        );
+        worker.await.unwrap();
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_missing_bearer_loads_once_and_errors_each_phone() {
+        let root = temp_dir("push-targets-no-credential");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
+        let reader =
+            PushDeviceReader::from_control_url(&url, test_secret_source(&root.join("absent.json")))
+                .unwrap();
+        let targets = vec![target(0x21, "first"), target(0x32, "second")];
+        let result = response_value(lookup_targets(Some(&reader), targets).await);
+        assert_eq!(result["targets"].as_array().unwrap().len(), 2);
+        for entry in result["targets"].as_array().unwrap() {
+            assert_eq!(entry["error"]["code"], "fed_target_unavailable");
+            assert!(entry.get("push").is_none());
+        }
+        assert_eq!(reader.credential_loads.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(reader);
         std::fs::remove_dir_all(root).unwrap();
     }
 
