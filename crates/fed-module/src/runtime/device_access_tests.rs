@@ -80,7 +80,6 @@ impl Fixture {
                 management_concurrency: WireConcurrency::Serial,
                 operation_delivery: Default::default(),
                 operation_payload: Default::default(),
-                confirm_operations: Vec::new(),
             }],
         };
         local.phone_declarations = Arc::new(BTreeMap::from([(

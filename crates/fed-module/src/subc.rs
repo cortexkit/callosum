@@ -1401,7 +1401,6 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
         management_concurrency,
         operation_payload,
         operation_delivery,
-        confirm_operations: entry.confirm_operations.unwrap_or_default(),
     })
 }
 
@@ -6574,40 +6573,70 @@ pub(crate) mod tests {
         assert!(module.management.is_some());
     }
 
+    /// The daemon's `confirm_operations` lists the operations a trusted local
+    /// app may confirm without a prompt. That is not what the peer catalog's
+    /// `confirm` mark means (fed-wire §7.1), so a listed operation must reach
+    /// a paired device unmarked.
     #[test]
-    fn catalog_entry_carries_confirm_operations_from_catalog_list() {
+    fn confirm_operations_never_mark_peer_catalog_operations() {
         let mut entry = serde_json::to_value(CatalogEntry::new(
             "quota",
             vec![management_role(Concurrency::ModuleManaged)],
             vec![],
         ))
         .unwrap();
-        entry["confirm_operations"] = json!(["usage.reset", "undeclared"]);
+        entry["confirm_operations"] = json!(["usage.get", "usage.reset"]);
         let body = serde_json::to_vec(
             &json!({"op": "catalog.list", "generation": 1, "modules": [entry], "subc_ops": []}),
         )
         .unwrap();
-        let ClientControlResponse::CatalogList { mut modules, .. } =
+        let ClientControlResponse::CatalogList { modules, .. } =
             decode_catalog_response(&body).unwrap()
         else {
             panic!("catalog.list response expected");
         };
-        let module = local_module_from_catalog_entry(modules.remove(0)).unwrap();
-        assert_eq!(module.confirm_operations, ["usage.reset", "undeclared"]);
-
-        let mut older_entry = serde_json::to_value(CatalogEntry::new(
-            "quota",
-            vec![management_role(Concurrency::ModuleManaged)],
-            vec![],
-        ))
-        .unwrap();
-        older_entry
-            .as_object_mut()
+        let local: Vec<LocalModule> = modules
+            .into_iter()
+            .filter_map(local_module_from_catalog_entry)
+            .collect();
+        let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
-            .remove("confirm_operations");
-        let plain =
-            local_module_from_catalog_entry(serde_json::from_value(older_entry).unwrap()).unwrap();
-        assert!(plain.confirm_operations.is_empty());
+            .public();
+        let key = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public()
+            .to_hex();
+        let profile = json!({
+            "device_key_path": "unused-test-key",
+            "expose_profiles": {"phone": {"expose": [
+                {"module": "quota", "operation": "usage.get"},
+                {"module": "quota", "operation": "usage.reset"}
+            ]}},
+            "peers": [{"name": "phone", "public_key_hex": key, "expose_profile": "phone",
+                       "bind_identity": {"project_root": "/fixture", "session": "fixture"}}]
+        });
+        let peer = fed_core::profile::Profile::parse(&profile.to_string(), own)
+            .unwrap()
+            .peers
+            .remove(0);
+        let snapshot = fed_core::catalog::build_snapshot_with_exposure(
+            &local,
+            &peer,
+            true,
+            &peer.expose,
+            None,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            snapshot["modules"][0]["management"]["operations"],
+            json!([
+                {"name": "usage.get", "kind": "query"},
+                {"name": "usage.reset", "kind": "mutate"}
+            ])
+        );
     }
 
     #[test]
