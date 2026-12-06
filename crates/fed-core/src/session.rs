@@ -1002,7 +1002,12 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
             // Reject non-hello headers before buffering any body.
             let mut assembler = FrameAssembler::hello_only();
             loop {
-                let ciphertext = read_outer_record(&mut reader).await?;
+                let ciphertext = match read_outer_record(&mut reader).await {
+                    Err(error @ TransportError::OversizeRecord { .. }) => {
+                        return Ok(Err(protocol(error.to_string())));
+                    }
+                    result => result?,
+                };
                 let mut plaintext = noise.decrypt_message(&ciphertext)?;
                 match assembler.feed_hello(&plaintext) {
                     Ok((consumed, Some(frame))) => {
@@ -1012,7 +1017,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok((_, None)) => {}
                     // Finish any partial outbound record before sending a
                     // typed refusal. A transport failure instead ends both halves.
-                    Err(error) => return Ok(Err(error)),
+                    Err(error) => return Ok(Err(protocol(error.to_string()))),
                 }
             }
         };
@@ -1022,7 +1027,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     let received = tokio::time::timeout_at(deadline, exchange)
         .await
         .map_err(|_| HelloError::Timeout)??;
-    let (frame, unread_plaintext) = received.map_err(|e| protocol(e.to_string()))?;
+    let (frame, unread_plaintext) = received?;
     let FedHeader::Hello(theirs) = frame.header else {
         unreachable!("the hello-only assembler refuses every other first frame");
     };
@@ -3538,6 +3543,37 @@ mod tests {
             establish_pair_with_capacity(CarrierKind::Tcp, a, b, CAPACITY).await;
         assert_eq!(alice.peer_incarnation, INC_B);
         assert_eq!(bob.peer_incarnation, INC_A);
+    }
+
+    async fn handshake_on_test_streams(
+        capacity: usize,
+    ) -> (
+        (tokio::io::DuplexStream, NoiseSession),
+        (tokio::io::DuplexStream, NoiseSession),
+    ) {
+        let alice = DeviceKeypair::generate().unwrap();
+        let bob = DeviceKeypair::generate().unwrap();
+        let (mut a, mut b) = tokio::io::duplex(capacity);
+        let bob_public = bob.public();
+        let pinned = [alice.public()];
+        let (na, nb) = tokio::join!(
+            initiate(&mut a, Arc::new(alice), bob_public),
+            respond(&mut b, Arc::new(bob), &pinned),
+        );
+        ((a, na.unwrap()), (b, nb.unwrap()))
+    }
+
+    #[tokio::test]
+    async fn oversized_outer_record_during_hello_has_a_typed_refusal() {
+        let ((mut local, mut noise), (mut peer, _)) = handshake_on_test_streams(1024).await;
+        let too_large = u32::try_from(crate::transport::MAX_NOISE_MESSAGE + 1).unwrap();
+        peer.write_all(&too_large.to_le_bytes()).await.unwrap();
+
+        let error = exchange_hello(&mut local, &mut noise, &params("alice", INC_A))
+            .await
+            .unwrap_err();
+        assert_eq!(error.bye_code(), Some("fed_protocol_violation"));
+        assert!(error.bye_deadline().is_some());
     }
 
     trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
