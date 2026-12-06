@@ -430,16 +430,19 @@ impl FedStore {
             if let Some(watermark) =
                 confirmed_watermark.filter(|watermark| watermark.incarnation != effect.incarnation)
             {
-                let mut watermark_meta =
+                // Another incarnation's watermark only bounds rows already
+                // held for it; see `ledger_note_confirmed_watermark`.
+                if let Some(mut watermark_meta) =
                     query_ledger_meta(&transaction, peer_fp, &watermark.incarnation)?
-                        .unwrap_or_default();
-                if advance_confirmed_watermark(&mut watermark_meta, watermark) {
-                    upsert_ledger_meta(
-                        &transaction,
-                        peer_fp,
-                        &watermark.incarnation,
-                        &watermark_meta,
-                    )?;
+                {
+                    if advance_confirmed_watermark(&mut watermark_meta, watermark) {
+                        upsert_ledger_meta(
+                            &transaction,
+                            peer_fp,
+                            &watermark.incarnation,
+                            &watermark_meta,
+                        )?;
+                    }
                 }
             }
             #[cfg(feature = "fault-hooks")]
@@ -1140,14 +1143,33 @@ impl FedStore {
 
     /// Note an origin-provided confirmed settlement watermark. Regressions are
     /// ignored, as required by fed-wire §8.8.
+    ///
+    /// A watermark only bounds the pruning of rows this server holds, so one
+    /// that names an incarnation with no ledger state is ignored, the same way
+    /// a confirmed range for such an incarnation is. Recording it would let a
+    /// peer add a never-deleted metadata row for every fresh incarnation it
+    /// names. Ignoring it loses nothing: the only readers of a confirmed
+    /// watermark are retention and its read cache, an admission records the
+    /// watermark its own call carries in the admitting transaction, and every
+    /// later call and keepalive carries the current watermark again.
     pub fn ledger_note_confirmed_watermark(
         &self,
         peer_fp: &str,
         watermark: &EffectRef,
     ) -> Result<Option<u64>, StoreError> {
+        // Answered from a read when there is nothing to write. Queued orphan
+        // releases still need a ledger write, so they take the transaction.
+        if self.pending_release_keys(peer_fp)?.is_empty()
+            && self
+                .ledger_meta_get(peer_fp, &watermark.incarnation)?
+                .is_none()
+        {
+            return Ok(None);
+        }
         self.with_ledger_transaction(peer_fp, |conn| {
-            let mut meta =
-                query_ledger_meta(conn, peer_fp, &watermark.incarnation)?.unwrap_or_default();
+            let Some(mut meta) = query_ledger_meta(conn, peer_fp, &watermark.incarnation)? else {
+                return Ok(None);
+            };
             if advance_confirmed_watermark(&mut meta, watermark) {
                 upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &meta)?;
             }

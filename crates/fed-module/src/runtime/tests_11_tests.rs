@@ -1137,6 +1137,17 @@
         }
 
         let mut serving = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        // The origin's incarnation already has serving-ledger state here: a
+        // watermark is recorded only for an incarnation the server holds
+        // state for, and this test checks the refusal path still records it.
+        serving
+            .store
+            .ledger_meta_set(
+                &serving.peer_fp,
+                &fallback_watermark.incarnation,
+                &crate::store::LedgerMeta::default(),
+            )
+            .unwrap();
         let (session, forwarder, retention, mut terminals) = serving_path(&mut serving);
         let quota = session.peer().max_ledger_bytes_per_peer;
         let filler = EffectRef {

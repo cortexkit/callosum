@@ -703,6 +703,12 @@
             incarnation: INC_B.to_string(),
             seq: 3,
         };
+        // A watermark is recorded only for an incarnation the server already
+        // holds ledger state for.
+        harness
+            .store
+            .ledger_meta_set(&harness.peer_fp, INC_B, &crate::store::LedgerMeta::default())
+            .unwrap();
         let commits_before = harness.store.durable_transaction_commit_count();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let mut state = PeerSessionState::Active;
@@ -823,6 +829,12 @@
             incarnation: INC_B.to_string(),
             seq: 8,
         };
+        // A watermark is recorded only for an incarnation the server already
+        // holds ledger state for.
+        harness
+            .store
+            .ledger_meta_set(&harness.peer_fp, INC_B, &crate::store::LedgerMeta::default())
+            .unwrap();
         let commits_before = harness.store.durable_transaction_commit_count();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
 
@@ -932,6 +944,12 @@
             incarnation: INC_B.to_string(),
             seq: 9,
         };
+        // A watermark is recorded only for an incarnation the server already
+        // holds ledger state for.
+        harness
+            .store
+            .ledger_meta_set(&harness.peer_fp, INC_B, &crate::store::LedgerMeta::default())
+            .unwrap();
         let commits_before = harness.store.durable_transaction_commit_count();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
 

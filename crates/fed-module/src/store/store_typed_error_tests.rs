@@ -79,6 +79,10 @@ fn ledger_writes_accept_the_largest_seq_and_refuse_one_past_it() {
         incarnation: incarnation.to_string(),
         seq,
     };
+    // A watermark is recorded only for an incarnation with ledger state.
+    store
+        .ledger_meta_set(peer, incarnation, &crate::store::LedgerMeta::default())
+        .unwrap();
 
     // The boundary itself fits the column.
     store

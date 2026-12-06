@@ -901,6 +901,15 @@ mod tests {
         }
     }
 
+    /// Give `peer_fp` serving-ledger state under [`INCARNATION`]. A confirmed
+    /// watermark is recorded only for an incarnation the server already holds
+    /// state for, so tests that watch a watermark land start from this.
+    pub(super) fn hold_ledger_state(store: &FedStore, peer_fp: &str) {
+        store
+            .ledger_meta_set(peer_fp, INCARNATION, &crate::store::LedgerMeta::default())
+            .unwrap();
+    }
+
     fn seed_recorded(store: &FedStore, peer_fp: &str, effect: &EffectRef) {
         store
             .ledger_admit_typed(
@@ -1042,14 +1051,19 @@ mod tests {
             peer_fp.to_string(),
             1_000,
         ));
+        hold_ledger_state(&store, peer_fp);
 
         crate::blocking::fault::arm_panic("ledger watermark");
         retention.note_watermark_async(effect(INCARNATION, 5)).await;
         assert_eq!(crate::blocking::fault::pending("ledger watermark"), 0);
-        assert!(store
-            .ledger_meta_get(peer_fp, INCARNATION)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            store
+                .ledger_meta_get(peer_fp, INCARNATION)
+                .unwrap()
+                .unwrap()
+                .confirmed_watermark_seq,
+            None
+        );
 
         retention.note_watermark_async(effect(INCARNATION, 5)).await;
         assert_eq!(
@@ -1072,6 +1086,7 @@ mod tests {
         let peer_fp = "peer-watermark-repeat";
         let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
         let watermark = effect(INCARNATION, 5);
+        hold_ledger_state(&store, peer_fp);
         let commits_before = store.durable_transaction_commit_count();
 
         for _ in 0..4 {
@@ -1098,6 +1113,7 @@ mod tests {
         let (store, dir) = temp_store("watermark-cache-advance");
         let peer_fp = "peer-watermark-advance";
         let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
+        hold_ledger_state(&store, peer_fp);
         let commits_before = store.durable_transaction_commit_count();
 
         retention.note_watermark(&effect(INCARNATION, 5));
@@ -1122,6 +1138,7 @@ mod tests {
     fn regressed_cache_miss_uses_the_authoritative_durable_watermark() {
         let (store, dir) = temp_store("watermark-cache-regression");
         let peer_fp = "peer-watermark-regression";
+        hold_ledger_state(&store, peer_fp);
         store
             .ledger_note_confirmed_watermark(peer_fp, &effect(INCARNATION, 7))
             .unwrap();

@@ -569,6 +569,9 @@ async fn call_confirmations_are_gated_before_watermark_and_dispatch() {
         harness.store.ledger_admit_typed(&harness.peer_fp, &recorded, 4096, fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER, fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER, 0, None, &mut || true)
             .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit)).unwrap();
         harness.store.ledger_record(&harness.peer_fp, &recorded, "response", b"ok", false, 0).unwrap();
+        // A watermark is recorded only for an incarnation with ledger state, so
+        // give the watermark's incarnation some; the gate is what keeps it out.
+        harness.store.ledger_meta_set(&harness.peer_fp, &watermark.incarnation, &crate::store::LedgerMeta::default()).unwrap();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         let mut frame = inbound_call_frame(EffectRef { incarnation: INC_B.into(), seq: 3 }, "remote", false, watermark.clone());
         if let FedHeader::Call { confirmed_effects, .. } = &mut frame.header {
@@ -605,6 +608,10 @@ async fn keepalive_confirmations_after_admission_closed_close_with_a_bye() {
     let watermark = EffectRef { incarnation: "22222222-2222-4222-8222-222222222222".into(), seq: 2 };
     for close_in_progress in [false, true] {
         let mut harness = Harness::new(&[fed_core::session::FEATURE_EFFECTS_V1]).await;
+        // A watermark is recorded only for an incarnation with ledger state, so
+        // give the watermark's incarnation some; closed admission is what
+        // must keep it out.
+        harness.store.ledger_meta_set(&harness.peer_fp, &watermark.incarnation, &crate::store::LedgerMeta::default()).unwrap();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
         session.link.admission.close_session_admission("graceful close in progress");
         if close_in_progress {

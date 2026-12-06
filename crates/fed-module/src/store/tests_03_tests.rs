@@ -237,6 +237,15 @@
             .store
             .with_conn(|conn| Ok(conn.is_autocommit()))
             .unwrap());
+        // A watermark is recorded only for an incarnation with ledger state,
+        // so give it some; the write after the failed commit is what matters.
+        store
+            .ledger_meta_set(
+                "peer-a",
+                "11111111-1111-4111-8111-111111111111",
+                &crate::store::LedgerMeta::default(),
+            )
+            .unwrap();
         assert_eq!(
             store
                 .ledger_note_confirmed_watermark(
@@ -696,6 +705,21 @@
             incarnation: inc_b.to_string(),
             seq: 7,
         };
+        // A watermark only bounds pruning of rows this server holds, so the
+        // second incarnation needs an admitted row before its watermark lands.
+        store
+            .ledger_admit_typed(
+                "peer-a",
+                &b7,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
         store
             .ledger_note_confirmed_watermark("peer-a", &b7)
             .unwrap();
@@ -706,6 +730,73 @@
             store.ledger_meta_for_peer("peer-a").unwrap().len(),
             2,
             "each origin incarnation tracks its own watermark state"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A confirmed watermark only bounds the pruning of rows this server
+    /// holds. One that names an incarnation with no ledger state must write
+    /// nothing: otherwise a paired peer adds a never-deleted `ledger_meta` row
+    /// for every fresh incarnation it names, on keepalives and calls alike.
+    #[cfg(test)]
+    #[test]
+    fn a_watermark_for_an_incarnation_with_no_ledger_state_writes_nothing() {
+        let dir = temp_dir("ledger-watermark-unknown-incarnation");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer_fp = "peer-unknown-incarnations";
+        let unknown = |seq| EffectRef {
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            seq,
+        };
+        for seq in 1..=50 {
+            assert_eq!(
+                store
+                    .ledger_note_confirmed_watermark(peer_fp, &unknown(seq))
+                    .unwrap(),
+                None
+            );
+        }
+        assert!(
+            store.ledger_meta_for_peer(peer_fp).unwrap().is_empty(),
+            "watermarks for incarnations with no rows must not create ledger state"
+        );
+
+        // An admission whose watermark names another, unknown incarnation
+        // creates state for its own incarnation only.
+        let known = EffectRef {
+            incarnation: "44444444-4444-4444-8444-444444444444".to_string(),
+            seq: 1,
+        };
+        let other = unknown(9);
+        store
+            .ledger_admit_typed(
+                peer_fp,
+                &known,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                Some(&other),
+                &mut || true,
+            )
+            .map(|result| assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit))
+            .unwrap();
+        let metas = store.ledger_meta_for_peer(peer_fp).unwrap();
+        assert_eq!(
+            metas
+                .iter()
+                .map(|meta| meta.incarnation.as_str())
+                .collect::<Vec<_>>(),
+            vec![known.incarnation.as_str()]
+        );
+
+        // The incarnation that has rows still records its watermark.
+        assert_eq!(
+            store
+                .ledger_note_confirmed_watermark(peer_fp, &known)
+                .unwrap(),
+            Some(1)
         );
         drop(store);
         std::fs::remove_dir_all(&dir).ok();

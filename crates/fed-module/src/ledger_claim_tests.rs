@@ -77,6 +77,7 @@ fn a_write_that_does_not_commit_returns_its_claimed_time() {
 fn a_cached_confirmation_answers_without_reading_ledger_metadata() {
     let (store, dir) = temp_store("watermark-cache-first");
     let peer = "peer-watermark";
+    hold_ledger_state(&store, peer);
     // Admission folds a call's watermark into its own transaction; this
     // stands in for that fold.
     store
