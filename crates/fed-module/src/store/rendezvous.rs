@@ -1308,7 +1308,7 @@ impl FedStore {
         requested_at_ms: u64,
     ) -> Result<usize, StoreError> {
         let requested_at_ms = decimal_sql_value(requested_at_ms, "requested_at_ms")?;
-        with_write_transaction(self, |tx| {
+        let requested = with_write_transaction(self, |tx| {
             let notices = {
                 let mut stmt = tx.prepare("SELECT join_event_id, device_pubkey FROM rdv_join_notices WHERE acked_at_ms IS NULL")?;
                 let rows = stmt
@@ -1329,7 +1329,11 @@ impl FedStore {
                 }
             }
             Ok(requested)
-        })
+        })?;
+        if requested != 0 {
+            self.management_signals.join_ack_outbox_changed();
+        }
+        Ok(requested)
     }
 
     pub fn rdv_ack_outbox(&self) -> Result<Vec<JoinAckOutboxRow>, StoreError> {
@@ -1347,6 +1351,14 @@ impl FedStore {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
+        })
+    }
+
+    pub(crate) fn rdv_ack_outbox_pending(&self) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM rdv_ack_outbox)", [], |row| {
+                row.get(0)
+            })
         })
     }
 

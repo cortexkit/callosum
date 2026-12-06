@@ -72,6 +72,7 @@ struct HookSignals {
     registry: Option<mpsc::UnboundedSender<String>>,
     statuses: Option<mpsc::UnboundedSender<ControlStatus>>,
     outbox: Option<mpsc::UnboundedSender<()>>,
+    outbox_updates: Option<watch::Receiver<u64>>,
 }
 
 #[async_trait::async_trait]
@@ -101,6 +102,10 @@ impl ControlHooks for HookSignals {
             let _ = tx.send(());
         }
         Ok(Vec::new())
+    }
+
+    fn ack_outbox_changes(&self) -> Option<watch::Receiver<u64>> {
+        self.outbox_updates.clone()
     }
 
     async fn before_relay_open(&self, _: PublicKey) -> Result<(), RelayControlError> {
@@ -257,8 +262,10 @@ async fn control_outbox_uses_a_slow_idle_poll() {
     let cloud = CloudScript::new().await;
     let stop = CancellationToken::new();
     let (outbox, mut reads) = mpsc::unbounded_channel();
+    let (inserted, updates) = watch::channel(0);
     let host = HookSignals {
         outbox: Some(outbox),
+        outbox_updates: Some(updates),
         ..HookSignals::default()
     };
     let client = ControlClient::new(
@@ -276,15 +283,14 @@ async fn control_outbox_uses_a_slow_idle_poll() {
         assert_eq!(reads.recv().await, Some(()));
         tokio::time::pause();
         assert!(
-            timeout(Duration::from_secs(20), reads.recv())
+            timeout(Duration::from_secs(32), reads.recv())
                 .await
                 .is_err(),
             "control polled the empty outbox before its fallback interval"
         );
+        inserted.send_replace(1);
         assert_eq!(
-            timeout(Duration::from_secs(15), reads.recv())
-                .await
-                .unwrap(),
+            timeout(Duration::from_secs(2), reads.recv()).await.unwrap(),
             Some(())
         );
         stop.cancel();

@@ -1802,4 +1802,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: 89,
+        statements: "
+            CREATE INDEX rdv_ack_outbox_publication_order
+                ON rdv_ack_outbox (requested_at_ms, join_event_id);
+            CREATE INDEX cpair_windows_terminal_age
+                ON cpair_windows (ended_at_ms, id)
+                WHERE state IN ('granted','failed','declined','expired');
+        ",
+    },
 ];

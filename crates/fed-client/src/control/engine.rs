@@ -131,6 +131,17 @@ pub trait ControlHooks: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Signals a committed local insert. The store is still authoritative and
+    /// the control session checks for writes from other processes every five minutes.
+    fn ack_outbox_changes(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
+    /// Ask whether to keep the retry timer armed after persisting a receipt.
+    async fn has_pending_join_acks(&self) -> Result<bool, ControlError> {
+        Ok(!self.ack_outbox().await?.is_empty())
+    }
+
     /// Decide whether this peer may exchange serving candidates now. `offer`
     /// distinguishes a new inbound offer from an accept or deferred handoff.
     async fn candidate_exchange_allowed(&self, _peer: PublicKey, _offer: bool) -> bool {
@@ -781,6 +792,7 @@ where
         }
         let local_pubkey = client.identity.public_key();
         let mut state = SessionState::new();
+        let mut ack_outbox_changes = client.host.ack_outbox_changes();
         let context = HelloPopContext::new(
             client.identity,
             claims.account_id.clone(),
@@ -894,6 +906,18 @@ where
                     );
                 }
                 _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() => {
+                    drain_ack_outbox(ws, client.host, &mut state).await?;
+                }
+                changed = async { ack_outbox_changes.as_mut().expect("outbox change receiver").changed().await },
+                    if state.server_cursor.expected_next.is_some() && ack_outbox_changes.is_some() => {
+                    if changed.is_ok() {
+                        drain_ack_outbox(ws, client.host, &mut state).await?;
+                    } else {
+                        ack_outbox_changes = None;
+                    }
+                }
+                () = sleep_until(state.ack_outbox_retry_at.unwrap_or_else(Instant::now)),
+                    if state.ack_outbox_retry_at.is_some() => {
                     drain_ack_outbox(ws, client.host, &mut state).await?;
                 }
                 () = sleep_until(relay_deadline.unwrap_or_else(Instant::now)), if relay_deadline.is_some() => {
@@ -1435,9 +1459,13 @@ where
             queue_pending_candidates(state, pubkey, accepted.candidates, None)?;
             flush_pending_candidates(ws, host, state, pubkey).await?;
         }
-        notice @ (SignedPayload::DeviceJoined(_)
-        | SignedPayload::DeviceJoinedReceipt(_)
-        | SignedPayload::EpochPush(_)) => {
+        notice @ SignedPayload::DeviceJoinedReceipt(_) => {
+            host.notice(state.qr_binding.as_deref(), notice).await?;
+            if state.ack_outbox_retry_at.is_some() && !host.has_pending_join_acks().await? {
+                state.ack_outbox_retry_at = None;
+            }
+        }
+        notice @ (SignedPayload::DeviceJoined(_) | SignedPayload::EpochPush(_)) => {
             host.notice(state.qr_binding.as_deref(), notice).await?;
         }
         SignedPayload::Tombstone(tombstone) => {
@@ -1610,7 +1638,11 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    write_join_acks(ws, state, host.ack_outbox().await?).await
+    let rows = host.ack_outbox().await?;
+    let pending = !rows.is_empty();
+    write_join_acks(ws, state, rows).await?;
+    state.ack_outbox_retry_at = pending.then(|| Instant::now() + ACK_OUTBOX_RETRY_INTERVAL);
+    Ok(())
 }
 
 pub async fn write_notice_ack<W, F>(

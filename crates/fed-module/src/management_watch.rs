@@ -29,6 +29,7 @@ pub struct Signals {
     candidates: watch::Sender<u64>,
     automatic_shares: watch::Sender<Vec<crate::sharing::AutomaticShareDisplay>>,
     approvals: watch::Sender<u64>,
+    join_ack_outbox: watch::Sender<u64>,
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
@@ -128,6 +129,13 @@ impl Signals {
     }
     pub(crate) fn has_approvals_listener(&self) -> bool {
         self.approvals.receiver_count() != 0
+    }
+    pub(crate) fn join_ack_outbox_changed(&self) {
+        self.join_ack_outbox
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+    pub(crate) fn join_ack_outbox_changes(&self) -> watch::Receiver<u64> {
+        self.join_ack_outbox.subscribe()
     }
     pub(crate) fn device_removed_changed(&self) {
         self.device_removed
