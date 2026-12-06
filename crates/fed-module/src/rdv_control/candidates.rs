@@ -1876,13 +1876,12 @@ fn record_linux_ipv6_row(
 
     let mut flags = u32::from(address.header.flags);
     let mut preferred = None;
-    let mut ip = None;
+    let mut address_bytes = None;
+    let mut local_bytes = None;
     for nla in address.nlas {
         match nla {
-            Nla::Address(bytes) => {
-                let octets: [u8; 16] = bytes.try_into().map_err(|_| "invalid IPv6 address")?;
-                ip = Some(IpAddr::V6(octets.into()));
-            }
+            Nla::Address(bytes) => address_bytes = Some(bytes),
+            Nla::Local(bytes) => local_bytes = Some(bytes),
             Nla::Flags(value) => flags = value,
             Nla::CacheInfo(bytes) => {
                 let bytes: [u8; 16] = bytes.try_into().map_err(|_| "invalid IPv6 cache info")?;
@@ -1891,7 +1890,13 @@ fn record_linux_ipv6_row(
             _ => {}
         }
     }
-    let ip = ip.ok_or("missing IPv6 address")?;
+    // On a point-to-point link IFA_ADDRESS names the peer if IFA_LOCAL exists.
+    let octets: [u8; 16] = local_bytes
+        .or(address_bytes)
+        .ok_or("missing IPv6 address")?
+        .try_into()
+        .map_err(|_| "invalid IPv6 address")?;
+    let ip = IpAddr::V6(octets.into());
     // An address that has not passed duplicate address detection cannot
     // advertise a listener even when it is present in the interface list.
     const IFA_F_DADFAILED: u32 = 0x08;
