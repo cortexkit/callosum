@@ -2,6 +2,14 @@
 
 use super::InterfaceRecord;
 
+#[cfg(windows)]
+const ROUTE_DESTINATIONS: [std::net::IpAddr; 2] = [
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
+    std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+        0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111,
+    )),
+];
+
 pub(super) fn interface_name(interfaces: &[InterfaceRecord]) -> Option<String> {
     read_interface_name(interfaces).ok().flatten()
 }
@@ -141,7 +149,34 @@ fn default_route(route: &netlink_packet_route::RouteMessage) -> Option<(bool, u3
     ))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn read_interface_name(interfaces: &[InterfaceRecord]) -> Result<Option<String>, String> {
+    Ok(ROUTE_DESTINATIONS.into_iter().find_map(|destination| {
+        let route = winnet::best_interface(destination).ok()?;
+        windows_interface_name(interfaces, route, |index| {
+            winnet::interface_luid(index).ok()
+        })
+    }))
+}
+
+#[cfg(windows)]
+fn windows_interface_name(
+    interfaces: &[InterfaceRecord],
+    route: winnet::InterfaceIdentity,
+    interface_luid: impl Fn(u32) -> Option<u64>,
+) -> Option<String> {
+    interfaces.iter().find_map(|interface| {
+        // The adapter list supplies the IPv4 index and the adapter GUID.
+        // An IPv6-only adapter may have no IPv4 index for `interface_luid` to convert.
+        let same_guid = route.adapter_guid.is_some_and(|guid| {
+            uuid::Uuid::try_parse(&interface.name).is_ok_and(|id| id.as_u128() == guid)
+        });
+        (same_guid || (interface.index != 0 && interface_luid(interface.index) == Some(route.luid)))
+            .then(|| interface.name.clone())
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn read_interface_name(_interfaces: &[InterfaceRecord]) -> Result<Option<String>, String> {
     Ok(None)
 }
@@ -160,6 +195,47 @@ mod tests {
         );
         assert_eq!(parse_route_interface("gateway: 192.168.1.1\n"), None);
         assert_eq!(parse_route_interface("interface: \n"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_route_matches_adapter_identity_not_address_or_index_order() {
+        let name = "{10B29DBB-CC8C-4D47-91F6-D59CF01B142F}";
+        let adapters = [("other", 8), (name, 0)].map(|(name, index)| InterfaceRecord {
+            name: name.into(),
+            index,
+            addresses: Vec::new(),
+            ipv4_subnets: Vec::new(),
+            ipv6_subnets: Vec::new(),
+            deprecated_addresses: Default::default(),
+            temporary_addresses: Default::default(),
+        });
+        let guid = uuid::Uuid::parse_str(name).unwrap().as_u128();
+        assert_eq!(
+            windows_interface_name(
+                &adapters,
+                winnet::InterfaceIdentity {
+                    luid: 9,
+                    adapter_guid: Some(guid)
+                },
+                |_| Some(8),
+            )
+            .as_deref(),
+            Some(name),
+            "the adapter with no IPv4 index still has a stable GUID"
+        );
+        assert_eq!(
+            windows_interface_name(
+                &adapters,
+                winnet::InterfaceIdentity {
+                    luid: 8,
+                    adapter_guid: None
+                },
+                |index| Some(u64::from(index)),
+            )
+            .as_deref(),
+            Some("other")
+        );
     }
 
     #[cfg(target_os = "linux")]

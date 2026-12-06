@@ -253,8 +253,9 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 
 - **Choosing the main network.** On Linux, Connected Devices reads the default
   route from the kernel's routing table. On macOS, it asks the `route`
-  command. On Windows, it doesn't look up the default route, so local addresses
-  are listed without that preference.
+  command. On Windows, it asks IP Helper which adapter Windows would use. If
+  the lookup doesn't identify an available adapter, local addresses keep their
+  existing order.
 - **IPv6 addresses.** Connected Devices skips temporary IPv6 addresses and
   prefers non-deprecated ones. On Linux it reads address flags from the kernel;
   on macOS it reads them from `ifconfig`. On Windows it uses IP Helper to
