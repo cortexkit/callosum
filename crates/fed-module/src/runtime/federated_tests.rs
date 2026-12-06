@@ -292,6 +292,35 @@ fn abandoned_rename_releases_admission_fence() {
     assert!(admission.begin_scope_dispatch().is_some());
 }
 
+/// A call refused because of the pending rename never used the old scope,
+/// but its frame-level dispatch guard rides with the refusal to the wire,
+/// through the audit queue. That guard must not hold the rename, or a peer
+/// that keeps calling could defer its own rename indefinitely. The membership
+/// drain still counts it.
+#[test]
+fn a_frame_guard_that_never_used_the_scope_does_not_hold_a_rename() {
+    let admission = PeerAdmission::new();
+    admission.lock_state().rotating = true;
+    let frame = admission
+        .hold_rotating_inbound_dispatch()
+        .expect("a rotating admission holds a frame-level guard");
+    admission.lock_state().rotating = false;
+    let pause = RenamePause::start(Arc::clone(&admission));
+    assert!(admission.begin_scope_dispatch().is_none());
+    assert!(
+        pause.quiescent(),
+        "a guard that never used the scope held the rename"
+    );
+    assert_eq!(
+        admission.inbound_dispatches(),
+        1,
+        "the membership drain still counts the frame-level guard"
+    );
+    drop(pause);
+    drop(frame);
+    assert_eq!(admission.inbound_dispatches(), 0);
+}
+
 #[test]
 fn unsafe_registry_name_and_refused_record_are_isolated_to_their_peers() {
     let first = DeviceKeypair::generate().unwrap().public();

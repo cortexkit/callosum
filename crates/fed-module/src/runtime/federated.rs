@@ -704,7 +704,8 @@ impl RenamePause {
     }
 
     fn quiescent(&self) -> bool {
-        self.0.lock_state().inbound_dispatches == 0
+        // Only dispatches that may run under the current scope hold a rename.
+        self.0.lock_state().scope_dispatches == 0
     }
 }
 
@@ -721,9 +722,12 @@ impl PeerAdmission {
         if state.scope_rename_pending {
             return None;
         }
+        let scope_dispatches = state.scope_dispatches.checked_add(1)?;
         state.inbound_dispatches = state.inbound_dispatches.checked_add(1)?;
+        state.scope_dispatches = scope_dispatches;
         Some(InboundDispatchGuard {
             authority: Arc::downgrade(self),
+            scope: true,
         })
     }
 }

@@ -1366,6 +1366,12 @@ impl DispatchAuthoritySnapshot {
 struct PeerAdmissionState {
     away_since_ms: Option<u64>,
     scope_rename_pending: bool,
+    /// Dispatches that took a scope guard: they may run under the peer's
+    /// current scope, so a scope rename waits for this to reach zero. A
+    /// frame-level guard (`inbound_dispatches` alone) does not count: a call
+    /// refused for the pending rename keeps that guard until its refusal is
+    /// on the wire, but it never used the scope.
+    scope_dispatches: usize,
     tombstoned: bool,
     tombstone_token: CancellationToken,
     /// Reversible roster membership fence. This is separate from the permanent
@@ -1625,6 +1631,8 @@ struct InboundAdmissionPermit {
 
 pub(crate) struct InboundDispatchGuard {
     authority: Weak<PeerAdmission>,
+    /// Whether this guard also counts in `scope_dispatches`.
+    scope: bool,
 }
 
 struct TransmitToken {

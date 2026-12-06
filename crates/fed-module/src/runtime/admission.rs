@@ -209,6 +209,7 @@ impl PeerAdmission {
             state: StdMutex::new(PeerAdmissionState {
                 away_since_ms: None,
                 scope_rename_pending: false,
+                scope_dispatches: 0,
                 tombstoned: false,
                 tombstone_token: CancellationToken::new(),
                 membership_latched: true,
@@ -2110,12 +2111,24 @@ impl PeerAdmission {
         if check_rename && state.scope_rename_pending {
             return Err("fed_busy");
         }
+        let scope_dispatches = if check_rename {
+            state
+                .scope_dispatches
+                .checked_add(1)
+                .ok_or("fed_admission_fenced")?
+        } else {
+            state.scope_dispatches
+        };
         state.inbound_dispatches = state
             .inbound_dispatches
             .checked_add(1)
             .ok_or("fed_admission_fenced")?;
+        // The final start's guard is held through dispatch, under the scope
+        // the call was placed on, so a rename waits for it.
+        state.scope_dispatches = scope_dispatches;
         Ok(InboundDispatchGuard {
             authority: Arc::downgrade(self),
+            scope: check_rename,
         })
     }
 
@@ -3229,6 +3242,7 @@ impl PeerAdmission {
         }
         Some(InboundDispatchGuard {
             authority: Arc::downgrade(self),
+            scope: false,
         })
     }
 
@@ -3760,6 +3774,7 @@ impl InboundAdmissionPermit {
         }
         Some(InboundDispatchGuard {
             authority: Arc::downgrade(&authority),
+            scope: false,
         })
     }
 }
@@ -3770,7 +3785,11 @@ impl Drop for InboundDispatchGuard {
             return;
         };
         let (mut state, poisoned) = authority.lock_for_drop();
-        let valid = PeerAdmission::checked_obligation_change(&mut state.inbound_dispatches, false);
+        let mut valid =
+            PeerAdmission::checked_obligation_change(&mut state.inbound_dispatches, false);
+        if self.scope {
+            valid &= PeerAdmission::checked_obligation_change(&mut state.scope_dispatches, false);
+        }
         if !valid {
             PeerAdmission::fence_obligation_error_locked(&mut state);
         }
