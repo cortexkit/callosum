@@ -846,11 +846,18 @@ async fn quarantine_deadline_is_fixed_at_claim_even_with_late_bytes() {
         Arc::default(),
     ));
     tokio::time::advance(Duration::from_secs(119)).await;
-    phone
-        .write_all(b"late bytes must not buy another two minutes")
-        .await
-        .unwrap();
-    tokio::task::yield_now().await;
+    // The start of a well-formed record that never completes: the reader
+    // keeps waiting for the rest, so only the deadline can end the window.
+    // Bytes that do not parse as a record header would end the connection
+    // at once instead, and whether that read or the deadline came first
+    // would depend on scheduling.
+    let mut late = 100u32.to_le_bytes().to_vec();
+    late.extend_from_slice(b"late bytes must not buy another two minutes");
+    phone.write_all(&late).await.unwrap();
+    // Let the quarantine read the late bytes before the deadline arrives.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
     tokio::time::advance(Duration::from_secs(1)).await;
     let cipher = record(&mut phone).await.unwrap();
     let mut plain = vec![0; cipher.len()];
