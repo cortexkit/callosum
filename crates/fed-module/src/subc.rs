@@ -3731,7 +3731,7 @@ impl LocalDispatch for PeerDispatch {
                     let _pending = self.pending_cancels.register(effect, cancel);
                     match reply.await {
                         Ok(reply) => DispatchOutcome::Response {
-                            binary: management && reply.is_binary(),
+                            binary: reply.is_binary(),
                             body: reply.into_body(),
                         },
                         Err(error) => classify_call_error(error),
@@ -3991,6 +3991,39 @@ mod consumed_route_tests {
             true,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn declared_tool_keeps_the_binary_reply_flag() {
+        let (_inner, mut daemon, call) = start_declared_tool(
+            release_phone_identity("test"),
+            PhoneAudience::Phone,
+            declared_target(7),
+        )
+        .await;
+        let request = daemon.next_of(FrameType::Request).await;
+        assert_eq!(request.header.channel, scripted_daemon::FIRST_ROUTE_CHANNEL);
+        assert!(!request.header.flags.is_binary());
+        let bytes = [0xff, 0x00, 0x41];
+        daemon.send(
+            Frame::build(
+                FrameType::Response,
+                Flags::new(true, Priority::Passive, true),
+                request.header.channel,
+                request.header.epoch,
+                request.header.corr,
+                bytes.to_vec(),
+            )
+            .unwrap(),
+        );
+        let outcome = timeout(Duration::from_secs(30), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&outcome, DispatchOutcome::Response { binary: true, body } if body == &bytes),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
