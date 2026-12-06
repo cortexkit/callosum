@@ -73,7 +73,7 @@ impl QrPayload {
     /// Check the scan cap before even examining the prefix or decoding base64.
     /// `now_unix` is supplied by the caller so expiry checks are deterministic.
     pub fn parse(scan: &str, now_unix: u64) -> Result<Self, QrError> {
-        if scan.chars().count() > MAX_SCAN_CHARACTERS {
+        if scan_exceeds_cap(scan.chars()) {
             return Err(QrError::ScanTooLong);
         }
         let encoded = scan.strip_prefix(QR_PREFIX).ok_or(QrError::WrongPrefix)?;
@@ -170,6 +170,10 @@ impl QrPayload {
     pub fn display_name(&self) -> String {
         display_safe(&self.name)
     }
+}
+
+fn scan_exceeds_cap(mut chars: impl Iterator<Item = char>) -> bool {
+    chars.nth(MAX_SCAN_CHARACTERS).is_some()
 }
 
 /// Strip characters that can disguise a device or computer name on screen.

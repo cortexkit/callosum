@@ -6,6 +6,19 @@ use super::*;
 use crate::identity::key_hygiene_tests::ORDER_EIGHT_POINT;
 use crate::identity::DeviceKeypair;
 
+#[test]
+fn scan_length_check_stops_at_the_first_excess_character() {
+    let scan = "é".repeat(MAX_SCAN_CHARACTERS);
+    assert_eq!(QrPayload::parse(&scan, 0).err(), Some(QrError::WrongPrefix));
+    let scan = format!("{scan}é");
+    assert_eq!(QrPayload::parse(&scan, 0).err(), Some(QrError::ScanTooLong));
+
+    let mut inspected = 0;
+    let chars = std::iter::repeat_n('é', MAX_SCAN_CHARACTERS * 2).inspect(|_| inspected += 1);
+    assert!(scan_exceeds_cap(chars));
+    assert_eq!(inspected, MAX_SCAN_CHARACTERS + 1);
+}
+
 fn payload_with_key(computer_key: PublicKey) -> QrPayload {
     QrPayload {
         computer_key,
