@@ -724,7 +724,9 @@ mod tests {
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
     }
 
-    #[cfg(unix)]
+    // Linux only: macOS file systems refuse a file name that isn't valid UTF-8
+    // (the rename below fails with EILSEQ), so the case can't arise there.
+    #[cfg(target_os = "linux")]
     #[test]
     fn profile_import_resumes_with_non_utf8_source_path() {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
