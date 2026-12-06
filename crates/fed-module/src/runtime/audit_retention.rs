@@ -30,6 +30,50 @@ fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
+/// How far the first age prune after a start may move the age cutoff past
+/// its base. The time the daemon spent stopped cannot be measured, so this
+/// stands in for it.
+const FIRST_PRUNE_AGE_ADVANCE_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Keeps audit age pruning from moving faster than real time.
+///
+/// The age cutoff is `now - retention`, and `now` is the wall clock, which a
+/// forward step can move by months; trusted as read, one drain then deletes
+/// the whole log. The cutoff the last prune used is stored with the seal, and
+/// a wake may move the cutoff past it by at most the monotonic time this
+/// process has measured since that prune, or by a day on the first prune after
+/// a start. A clock step therefore prunes at the normal real-time rate, and
+/// the row cap still bounds the table.
+#[derive(Default)]
+pub(super) struct AuditAgeClock {
+    last_prune: Option<tokio::time::Instant>,
+}
+
+impl AuditAgeClock {
+    /// How far the cutoff may move past its base on this wake.
+    pub(super) fn advance_ms(&self) -> u64 {
+        self.last_prune.map_or(FIRST_PRUNE_AGE_ADVANCE_MS, |at| {
+            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
+    /// The wall-clock cutoff, held to at most `base + advance_ms`. Without a
+    /// base (an empty log never pruned) there is nothing to protect.
+    pub(super) fn bound(wall_cutoff: i64, base: Option<i64>, advance_ms: u64) -> i64 {
+        match base {
+            Some(base) => {
+                wall_cutoff.min(base.saturating_add(i64::try_from(advance_ms).unwrap_or(i64::MAX)))
+            }
+            None => wall_cutoff,
+        }
+    }
+
+    /// A batch deleted rows, and its cutoff is now the stored base.
+    pub(super) fn pruned(&mut self) {
+        self.last_prune = Some(tokio::time::Instant::now());
+    }
+}
+
 #[cfg(test)]
 pub(super) async fn run_audit_retention_wake(
     store: &Arc<FedStore>,
@@ -70,10 +114,13 @@ pub(super) async fn run_audit_retention_wake_with_clock(
         max_batches_per_wake,
         now_unix_ms,
         continuation_target,
+        // Each call stands for the first wake after a start.
+        &mut AuditAgeClock::default(),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_audit_retention_batches(
     store: &Arc<FedStore>,
     read_limits: impl Fn() -> (u64, u64),
@@ -82,6 +129,7 @@ async fn run_audit_retention_batches(
     max_batches_per_wake: usize,
     now_unix_ms: u64,
     continuation_target: Option<AuditPruneContinuation>,
+    age_clock: &mut AuditAgeClock,
 ) -> AuditRetentionWakeOutcome {
     assert!(max_batches_per_wake > 0);
 
@@ -121,12 +169,14 @@ async fn run_audit_retention_batches(
         }
         let (retention_ms, max_rows) = limits;
         let low_water = audit_low_water(max_rows);
-        let cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
+        let wall_cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
+        let advance_ms = age_clock.advance_ms();
         let batch_store = Arc::clone(store);
         let incoming_target = continuation_target;
         let outcome = run_blocking("audit retention prune", move || {
+            let base = batch_store.audit_age_cutoff_base()?;
             batch_store.fed_audit_prune_batch(
-                cutoff_unix_ms,
+                AuditAgeClock::bound(wall_cutoff_unix_ms, base, advance_ms),
                 max_rows,
                 low_water,
                 AUDIT_PRUNE_BATCH_ROWS,
@@ -171,6 +221,9 @@ async fn run_audit_retention_batches(
         }
         wake_cap_pruned |= outcome.cap_pruned_within_window;
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
+        if outcome.deleted_rows != 0 {
+            age_clock.pruned();
+        }
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
         }
@@ -264,6 +317,7 @@ pub(super) async fn run_audit_retention_task(
     let mut audit_pruning_disabled = false;
     let mut cap_prune_log = CapPruneLog::default();
     let mut previous_limits = (retention_ms, max_rows);
+    let mut age_clock = AuditAgeClock::default();
 
     loop {
         let notified = wake.notified();
@@ -300,6 +354,7 @@ pub(super) async fn run_audit_retention_task(
                 max_batches_per_wake,
                 unix_now_ms(),
                 continuation_target,
+                &mut age_clock,
             )
             .await
         };

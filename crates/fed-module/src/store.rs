@@ -423,6 +423,7 @@ const NEVER_RESTORE_TABLES: &[&str] = &[
     "fed_counters",
     "fed_audit",
     "fed_audit_checkpoint",
+    "fed_audit_age_cutoff",
 ];
 
 const DERIVED_TABLES: &[&str] = &[

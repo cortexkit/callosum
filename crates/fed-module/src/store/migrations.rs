@@ -1756,4 +1756,18 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 ON fed_enrollment_seal_intent (challenge_id);
         ",
     },
+    // The age cutoff the last audit prune used. Age pruning may advance it
+    // only as fast as real time passes, so a forward clock step cannot delete
+    // the whole log at once. A table of its own, created only if absent, so
+    // the migration can run again over a store whose recorded version was
+    // rolled back.
+    Migration {
+        version: 86,
+        statements: "
+            CREATE TABLE IF NOT EXISTS fed_audit_age_cutoff (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                cutoff_unix_ms INTEGER NOT NULL
+            );
+        ",
+    },
 ];

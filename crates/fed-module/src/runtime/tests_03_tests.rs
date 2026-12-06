@@ -1548,6 +1548,82 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
+    /// Age pruning may not move faster than real time. With the clock stepped
+    /// 31 days ahead, every row is older than `now - retention`, but the first
+    /// wake after a start may only move the age cutoff a day past the oldest
+    /// row, so only that day's rows go and the rest of the history survives.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn a_forward_clock_step_prunes_audit_rows_no_faster_than_real_time() {
+        const HOUR_MS: u64 = 3_600_000;
+        let root = temp_dir("audit-retention-clock-step");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let now = unix_now_ms();
+        let oldest = now - 72 * HOUR_MS;
+        // One row an hour for the last three days, the oldest first.
+        let rows = (0..72_u64)
+            .map(|hour| audit_retention_event(hour, oldest + hour * HOUR_MS))
+            .collect::<Vec<_>>();
+        store.append_audit_batch(&rows).unwrap();
+        let shutdown = CancellationToken::new();
+
+        run_audit_retention_wake_with_clock(
+            &store,
+            fed_core::profile::DEFAULT_AUDIT_RETENTION_MS,
+            fed_core::profile::DEFAULT_AUDIT_MAX_ROWS,
+            &shutdown,
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            now + 31 * 24 * HOUR_MS,
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            store.audit_len().unwrap(),
+            48,
+            "a forward clock step may prune only the day after the oldest row"
+        );
+        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        let first_retained: i64 = conn
+            .query_row(
+                "SELECT ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(first_retained as u64, oldest + 24 * HOUR_MS);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+    /// After a prune in this process, the cutoff may move past its base by
+    /// exactly the monotonic time measured since that prune; before one, by a
+    /// day; and never past the wall-clock cutoff.
+    #[cfg(test)]
+    #[tokio::test(start_paused = true)]
+    async fn the_audit_age_cutoff_advances_only_with_measured_time() {
+        const DAY_MS: u64 = 86_400_000;
+        let mut clock = AuditAgeClock::default();
+        assert_eq!(clock.advance_ms(), DAY_MS);
+        assert_eq!(
+            AuditAgeClock::bound(i64::MAX, Some(1_000), clock.advance_ms()),
+            1_000 + DAY_MS as i64
+        );
+        assert_eq!(
+            AuditAgeClock::bound(500, Some(1_000), clock.advance_ms()),
+            500,
+            "the wall-clock cutoff is never exceeded"
+        );
+        assert_eq!(AuditAgeClock::bound(5_000, None, 0), 5_000);
+
+        clock.pruned();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(
+            AuditAgeClock::bound(i64::MAX, Some(1_000), clock.advance_ms()),
+            11_000
+        );
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn audit_retention_below_low_water_is_idle_without_self_reschedule() {

@@ -726,6 +726,14 @@ impl FedStore {
                     new_pruned,
                 ],
             )?;
+            // The cutoff this prune used is the base the next age cutoff is
+            // measured from (see `audit_age_cutoff_base`). It never moves back.
+            transaction.execute(
+                "INSERT INTO fed_audit_age_cutoff (id, cutoff_unix_ms) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET
+                    cutoff_unix_ms = MAX(cutoff_unix_ms, excluded.cutoff_unix_ms)",
+                rusqlite::params![cutoff_unix_ms],
+            )?;
 
             Ok(AuditPruneOutcome {
                 chain_broken_at: None,
@@ -751,6 +759,31 @@ impl FedStore {
             // A failed batch needs a prompt retry after the next committed
             // append, even when it falls between the usual burst wake marks.
             self.audit_append_wake_rows.store(0, std::sync::atomic::Ordering::Relaxed);
+        })
+    }
+
+    /// The base the next age cutoff is measured from: the age cutoff the last
+    /// prune used, or, before any prune recorded one, the oldest retained
+    /// row's timestamp (nothing older has been pruned yet). `None` for an
+    /// empty log with no recorded cutoff.
+    pub(crate) fn audit_age_cutoff_base(&self) -> Result<Option<i64>, StoreError> {
+        self.store.with_conn(|conn| {
+            let recorded: Option<i64> = conn
+                .query_row(
+                    "SELECT cutoff_unix_ms FROM fed_audit_age_cutoff WHERE id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if recorded.is_some() {
+                return Ok(recorded);
+            }
+            conn.query_row(
+                "SELECT ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
         })
     }
 
