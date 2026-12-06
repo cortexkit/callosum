@@ -1868,7 +1868,7 @@
         );
         drop(file);
         assert_eq!(
-            parse_roster_retirement_journal(&std::fs::read_to_string(&archived).unwrap()).unwrap(),
+            parse_roster_retirement_journal(std::fs::read_to_string(&archived).unwrap()).unwrap(),
             vec![retired, repaired]
         );
         std::fs::remove_dir_all(dir).unwrap();
