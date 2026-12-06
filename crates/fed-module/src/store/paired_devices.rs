@@ -256,12 +256,9 @@ pub(super) fn record_paired_device(
     {
         old.permission_group = peer.permission_group;
     } else {
-        let base = peer.name.clone();
-        let mut suffix = 2;
-        while policy.devices.iter().any(|other| other.name == peer.name) {
-            peer.name = format!("{base}-{suffix}");
-            suffix += 1;
-        }
+        peer.name = available_name(&peer.name, |name| {
+            Ok(policy.devices.iter().any(|other| other.name == name))
+        })?;
         peer.bind_session = format!("fed-peer-{}", peer.name);
         policy.devices.push(peer);
     }
@@ -273,6 +270,19 @@ pub(super) fn record_paired_device(
         .policy(own, |key| classes.get(&key).copied().unwrap_or_default())
         .map_err(|error| decode_error(0, error))?;
     write(tx, &policy)
+}
+
+fn available_name(
+    base: &str,
+    mut taken: impl FnMut(&str) -> rusqlite::Result<bool>,
+) -> rusqlite::Result<String> {
+    let mut name = base.to_owned();
+    let mut suffix = 2;
+    while taken(&name)? {
+        name = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    Ok(name)
 }
 
 pub(super) fn computer_display_name(peer: PublicKey, name: &str) -> String {
@@ -303,7 +313,14 @@ pub(super) fn follow_computer_name(
     let Some(previous) = previous else {
         return Ok(None);
     };
-    let name = computer_display_name(peer, name);
+    let name = {
+        let mut taken = tx.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM paired_devices WHERE name = ?1 AND public_key_hex <> ?2)",
+        )?;
+        available_name(&computer_display_name(peer, name), |candidate| {
+            taken.query_row(rusqlite::params![candidate, hex], |row| row.get(0))
+        })?
+    };
     if name == previous {
         return Ok(None);
     }
