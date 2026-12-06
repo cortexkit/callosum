@@ -1501,6 +1501,34 @@ fn removal(target: &DeviceKeypair, state: &str) -> RemovalView {
     }
 }
 
+#[test]
+fn removal_pages_refuse_more_than_fifty_rows() {
+    let target = DeviceKeypair::generate().unwrap();
+    let rows = |count| {
+        (0..count)
+            .map(|index| RemovalView {
+                removal_id: format!("01ARZ3NDEKTSV4RRFFQ69G{index:04}"),
+                ..removal(&target, "pending")
+            })
+            .collect::<Vec<_>>()
+    };
+    let server = Server::new(vec![
+        Step::get(
+            "/v1/device/removals",
+            json!({"removals": rows(50), "cursor": null}),
+        ),
+        Step::get(
+            "/v1/device/removals",
+            json!({"removals": rows(51), "cursor": null}),
+        ),
+    ]);
+    let http = Http::new(&server.url).unwrap();
+    assert_eq!(removal_list(&http, "enrollment-secret").unwrap().len(), 50);
+    let result = removal_list(&http, "enrollment-secret");
+    assert!(matches!(result, Err(Failure::Invalid(message)) if message.contains("50 rows")));
+    assert_eq!(server.finish(), 2);
+}
+
 fn d_challenge(v: &RemovalView, actor: &DeviceKeypair, action: &str) -> RemovalChallenge {
     let actor = actor.public().to_hex();
     RemovalChallenge { challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(), removal_id: v.removal_id.clone(), removal_version: v.state_version.clone(),

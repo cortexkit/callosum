@@ -444,6 +444,9 @@ pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<RemovalView>,
             path = url.to_string();
         }
         let page: Removals = http.request(&path, Some(token), None)?.value;
+        if page.removals.len() > 50 {
+            return Err(invalid("removal page exceeds 50 rows"));
+        }
         for view in &page.removals {
             view.validate().map_err(invalid)?;
         }
