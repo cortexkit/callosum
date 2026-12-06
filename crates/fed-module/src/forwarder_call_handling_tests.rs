@@ -21,7 +21,7 @@ async fn a_panic_before_a_pure_terminal_settles_releases_its_reservation() {
     fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
     wait_for_in_flight_drain(&fwd).await;
     assert!(
-        !fwd.pure_dedup.contains(&effect(1)),
+        !fwd.effect_registry.contains(&effect(1)),
         "the panicked call must not stay reserved in the peer-wide tracker"
     );
 

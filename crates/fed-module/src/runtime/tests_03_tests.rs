@@ -354,7 +354,7 @@
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
                 reachability,
-                Arc::clone(&session.link.pure_dedup),
+                Arc::clone(&session.link.effect_registry),
             )
             .with_quota_observer(
                 session

@@ -134,7 +134,7 @@ async fn assert_session_survives(
 /// before reaching the fixture would be invisible to it.
 ///
 /// MUTATION: drop the in-flight checks from pure admission
-/// (`PureDedupTracker::reserve` and the forwarder's session-local
+/// (`EffectRegistry::reserve` and the forwarder's session-local
 /// `state.in_flight` check); the duplicate is then admitted to dispatch, no
 /// `fed_duplicate_effect` refusal arrives, and the read for it goes silent
 /// (the serial fixture queues it behind the held original).

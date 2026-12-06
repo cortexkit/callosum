@@ -94,8 +94,8 @@ use crate::forwarder::TestInlineOutputWait;
 use crate::{
     admission::{OrgAuthoritySnapshot, OrgBindingRefusal, OrgTransportAdmission, OrgTransportGate},
     forwarder::{
-        CallSurfaceKind, EffectAdmission, ExecutionBudget, Forwarder, InboundCall,
-        OutboundCallFrame, PureDedupTracker, RingAdmission,
+        CallSurfaceKind, EffectAdmission, EffectRegistry, ExecutionBudget, Forwarder, InboundCall,
+        OutboundCallFrame, RingAdmission,
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
     rdv_relay::{RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole},
@@ -1732,7 +1732,7 @@ struct PeerLink {
     admission: Arc<PeerAdmission>,
     execution_budget: Arc<ExecutionBudget>,
     share_slot: Arc<share_serving::ShareSlot>,
-    pure_dedup: Arc<PureDedupTracker>,
+    effect_registry: Arc<EffectRegistry>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     pending_status: PendingStatusQueries,
     providers: StdMutex<Option<ProviderSet>>,

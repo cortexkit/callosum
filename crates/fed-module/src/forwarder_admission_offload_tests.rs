@@ -26,8 +26,8 @@ impl PureAdmitGate {
 }
 
 impl EffectAdmission for PureAdmitGate {
-    fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-        self.inner.pure_dedup()
+    fn effect_registry(&self) -> Arc<EffectRegistry> {
+        self.inner.effect_registry()
     }
 
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
@@ -87,7 +87,7 @@ fn plain_ledger_admission(store: &Arc<FedStore>) -> Arc<dyn EffectAdmission> {
         Arc::clone(store),
         64,
         u64::MAX,
-        PureDedupTracker::new(),
+        EffectRegistry::new(),
     ))
 }
 
@@ -482,7 +482,7 @@ async fn failed_settlement_still_audits_the_dispatch_as_allowed() {
         Duration::from_secs(30),
     );
     fwd.admission = Arc::new(FailingSettlementAdmission {
-        inner: LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX, PureDedupTracker::new()),
+        inner: LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX, EffectRegistry::new()),
         panic: false,
     });
     fwd.on_call(
