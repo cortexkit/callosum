@@ -145,7 +145,7 @@ pub struct CatalogClient {
     stream: Mutex<Option<TcpStream>>,
     next_corr: std::sync::atomic::AtomicU64,
     pub(crate) federated_providers:
-        Arc<std::sync::RwLock<HashMap<String, Option<subc_protocol::Principal>>>>,
+        Arc<std::sync::RwLock<HashMap<String, FederatedProviderRegistration>>>,
     call_origin_daemon: std::sync::atomic::AtomicBool,
     probe_scope_capabilities: std::sync::atomic::AtomicBool,
     daemon_version: std::sync::RwLock<Option<String>>,
@@ -694,7 +694,7 @@ impl CatalogClient {
         *self
             .federated_providers
             .write()
-            .unwrap_or_else(|p| p.into_inner()) = federated_provider_principals(&modules);
+            .unwrap_or_else(|p| p.into_inner()) = federated_provider_registrations(&modules);
         let mut operation_metadata = BTreeMap::new();
         let modules = modules
             .into_iter()
@@ -985,26 +985,37 @@ impl CatalogClient {
     }
 }
 
-fn federated_provider_principals(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FederatedProviderRegistration {
+    pub(crate) declares_federated: bool,
+    pub(crate) principal: Option<subc_protocol::Principal>,
+    pub(crate) incarnation: Option<String>,
+    pub(crate) spawn: Option<u64>,
+}
+
+fn federated_provider_registrations(
     entries: &[CatalogEntry],
-) -> HashMap<String, Option<subc_protocol::Principal>> {
+) -> HashMap<String, FederatedProviderRegistration> {
     entries
         .iter()
-        .filter(|entry| {
-            entry.capabilities.as_ref().is_some_and(|caps| {
+        .map(|entry| {
+            let declares_federated = entry.capabilities.as_ref().is_some_and(|caps| {
                 caps.provides
                     .iter()
                     .any(|cap| cap == subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY)
-            })
-        })
-        .map(|entry| {
+            });
             (
                 entry.module_id.clone(),
-                entry
-                    .nonce_verified
-                    .then(|| subc_protocol::Principal::Reserved {
-                        module_id: entry.module_id.clone(),
+                FederatedProviderRegistration {
+                    declares_federated,
+                    principal: (declares_federated && entry.nonce_verified).then(|| {
+                        subc_protocol::Principal::Reserved {
+                            module_id: entry.module_id.clone(),
+                        }
                     }),
+                    incarnation: entry.incarnation.clone(),
+                    spawn: entry.spawn,
+                },
             )
         })
         .collect()
@@ -3321,6 +3332,25 @@ impl LocalDispatch for PeerDispatch {
             finish!(operations.serve(&name, &body).await);
         }
         let declaration_fence = prepared.declaration_fence.take();
+        let provider_registration = prepared.provider_registration.take();
+        macro_rules! check_prepared_provider {
+            () => {
+                if let Some(expected) = &provider_registration {
+                    let current = self
+                        .inner
+                        .federated_scopes
+                        .get()
+                        .and_then(|scopes| scopes.provider_registration(module).ok());
+                    if current.as_ref() != Some(expected) {
+                        finish!(DispatchOutcome::NotDispatched(
+                            "provider registration changed after scope placement".into(),
+                            None
+                        ));
+                    }
+                }
+            };
+        }
+        check_prepared_provider!();
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -3329,9 +3359,9 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        let scope_selector = match prepared.selector.clone() {
-            Some(selector) => Some(selector),
-            None => match timings
+        let scope_selector = match (prepared.selector.clone(), provider_registration.is_some()) {
+            (selector, true) | (selector @ Some(_), false) => selector,
+            (None, false) => match timings
                 .measure(
                     PeerDispatchStage::Scope,
                     self.prepare_federated_scope_selector(module),
@@ -3370,6 +3400,7 @@ impl LocalDispatch for PeerDispatch {
             ),
             _ => None,
         };
+        check_prepared_provider!();
         let mut route_lease = match (self.federated_peer, self.inner.federated_scopes.get()) {
             (Some(peer), Some(scopes)) => match timings
                 .measure(
@@ -3420,6 +3451,8 @@ impl LocalDispatch for PeerDispatch {
                 .unwrap_or(opts.timeout),
             ..opts
         };
+        #[cfg(test)]
+        check_prepared_provider!();
         #[cfg(test)]
         if let Some(outcome) = self
             .inner
@@ -3479,6 +3512,7 @@ impl LocalDispatch for PeerDispatch {
                 };
             }
         }
+        check_prepared_provider!();
         // The two SDK calls return different future types, so each branch
         // awaits its own reply; both register the cancel handle the same way.
         // The handle stays findable for exactly as long as this call can still
@@ -4737,16 +4771,17 @@ pub(crate) mod tests {
         let mut unverified = declared.clone();
         unverified.module_id = "unverified".into();
         unverified.nonce_verified = false;
-        let providers = federated_provider_principals(&[legacy, declared, unverified]);
-        assert!(!providers.contains_key("legacy"));
+        let providers = federated_provider_registrations(&[legacy, declared, unverified]);
+        assert!(!providers["legacy"].declares_federated);
+        assert!(providers["declared"].declares_federated);
         assert_eq!(
-            providers["declared"],
+            providers["declared"].principal,
             Some(Principal::Reserved {
                 module_id: "declared".into()
             })
         );
         assert_eq!(
-            providers["unverified"], None,
+            providers["unverified"].principal, None,
             "a declaration must not mint a reserved principal"
         );
     }

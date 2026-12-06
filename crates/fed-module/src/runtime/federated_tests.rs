@@ -56,7 +56,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
     let peer = seed_scope_test_peer(&scopes, &directory);
     scopes.providers.write().unwrap().insert(
         "stub".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "stub".into(),
         }),
     );
@@ -146,6 +146,15 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+fn opted_in(principal: Principal) -> crate::subc::FederatedProviderRegistration {
+    crate::subc::FederatedProviderRegistration {
+        declares_federated: true,
+        principal: Some(principal),
+        incarnation: None,
+        spawn: None,
+    }
 }
 
 fn attributes() -> FederatedAttributes {
@@ -698,7 +707,7 @@ async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
         .is_none());
     scopes.providers.write().unwrap().insert(
         "declaring-probe".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "declaring-probe".into(),
         }),
     );
@@ -709,6 +718,89 @@ async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
             .is_err(),
         "declaring providers still require a current pairing and base"
     );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+#[tokio::test]
+async fn provider_opt_in_change_after_placement_does_not_dispatch() {
+    use crate::forwarder::{DispatchOutcome, LocalDispatch};
+
+    let (mut scopes, mut harness, directory) =
+        scope_test_manager("provider-placement-change").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, Some(provider.clone())).await;
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = crate::subc::PeerDispatch::new(
+        Arc::clone(&shared),
+        subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+    )
+    .with_federated_peer(key);
+    let claim = serde_json::json!({"kind":"agent","agent_id":"sage"});
+    let effect = fed_core::frame::EffectRef {
+        incarnation: uuid::Uuid::nil().to_string(),
+        seq: 1,
+    };
+    let mut stale_results = Vec::new();
+    for (before, after) in [(true, false), (false, true), (true, true), (false, false)] {
+        let set_registration = |enabled, spawn| {
+            let mut providers = scopes.providers.write().unwrap();
+            providers.insert(
+                "stub".into(),
+                crate::subc::FederatedProviderRegistration {
+                    declares_federated: enabled,
+                    principal: enabled.then(|| provider.clone()),
+                    incarnation: Some("fixture-daemon".into()),
+                    spawn: Some(spawn),
+                },
+            );
+        };
+        set_registration(before, 1);
+        let placed = dispatch
+            .prepare_claim("stub", CallSurfaceKind::Tool, Some(&claim), None, 2, 1)
+            .await
+            .unwrap();
+        assert_eq!(placed.selector.is_some(), before);
+        set_registration(after, 2);
+        let outcome = dispatch
+            .call_prepared(
+                &effect,
+                "stub",
+                "read",
+                CallSurfaceKind::Tool,
+                br#"{"name":"read","arguments":{}}"#.to_vec(),
+                false,
+                placed,
+            )
+            .await;
+        stale_results.push(matches!(outcome, DispatchOutcome::NotDispatched(_, None)));
+    }
+    assert_eq!(
+        stale_results,
+        [true, true, true, true],
+        "both opt-in directions and same-state provider restarts need a local never-sent proof"
+    );
+    assert_eq!(shared.dispatched_calls(), 0);
+    drop(dispatch);
+    drop(shared);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
@@ -1213,7 +1305,7 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
     let peer = seed_scope_test_peer(&scopes, &directory);
     scopes.providers.write().unwrap().insert(
         "stub".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "stub".into(),
         }),
     );
@@ -1276,7 +1368,7 @@ async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts(
     let peer = seed_scope_test_peer(&scopes, &directory);
     scopes.providers.write().unwrap().insert(
         "stub".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "stub".into(),
         }),
     );
@@ -1394,7 +1486,7 @@ async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope(
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, None).await;
     let key = seed_scope_test_claim(&scopes, &control, peer, "sage", Some(provider)).await;
     let prepared = scopes
@@ -1441,7 +1533,7 @@ async fn federated_claim_regression_lost_creation_reply_is_ended_and_not_untrack
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
     control.lose_reply.lock().unwrap().push_back(true);
     let result = scopes
@@ -1572,7 +1664,7 @@ async fn federated_claim_regression_lowered_peer_budget_evicts_down_to_the_cap()
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
     for index in 0..4 {
         seed_scope_test_claim(
@@ -1691,7 +1783,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
     *control.fail_before_apply.lock().unwrap() = [false, true, true].into();
     control.lose_reply.lock().unwrap().push_back(true);
@@ -1926,7 +2018,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     let evicting = seed_scope_test_peer(&scopes, &directory);
     let other = seed_scope_test_peer(&scopes, &directory);
     for peer in [evicting, other] {
@@ -2046,7 +2138,7 @@ async fn forwarder_placement_timeout_does_not_cancel_or_multiply_evictions() {
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     let key = seed_scope_test_peer(&scopes, &directory);
     seed_scope_test_base(&scopes, &control, key, Some(provider.clone())).await;
     let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
@@ -2210,7 +2302,7 @@ async fn parked_scope_apply_does_not_hold_another_devices_unrelated_call() {
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, computer, Some(provider.clone())).await;
     seed_scope_test_base(&scopes, &control, phone, Some(provider)).await;
     let phone_base = control
@@ -2306,7 +2398,7 @@ async fn over_budget_peer_with_idle_claim(
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     let peer = seed_scope_test_peer(scopes, directory);
     seed_scope_test_base(scopes, control, peer, Some(provider.clone())).await;
     let idle = seed_scope_test_claim(scopes, control, peer, "idle", Some(provider)).await;
@@ -2477,7 +2569,7 @@ async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     let peer = seed_scope_test_peer(&scopes, &directory);
     seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
     let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider)).await;

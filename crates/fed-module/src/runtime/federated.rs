@@ -100,7 +100,7 @@ pub(crate) struct FederatedScopes {
     store: Arc<FedStore>,
     roster: Arc<RosterAuthority>,
     owner: Principal,
-    providers: Arc<StdRwLock<HashMap<String, Option<Principal>>>>,
+    providers: Arc<StdRwLock<HashMap<String, crate::subc::FederatedProviderRegistration>>>,
     /// In-memory scope bookkeeping. Every peer's federated dispatch reads it,
     /// so it is a plain mutex held only for bookkeeping, never across an
     /// await: not a daemon call, a store write, a sleep or a close wait.
@@ -936,6 +936,18 @@ impl RendezvousRuntime {
 }
 
 impl FederatedScopes {
+    pub(crate) fn provider_registration(
+        &self,
+        module: &str,
+    ) -> Result<Option<crate::subc::FederatedProviderRegistration>, &'static str> {
+        Ok(self
+            .providers
+            .read()
+            .map_err(|_| "fed_busy")?
+            .get(module)
+            .cloned())
+    }
+
     pub(crate) fn close_notifier(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.route_changed)
     }
@@ -1712,17 +1724,19 @@ impl FederatedScopes {
             .map(crate::claims::Origin::parse)
             .transpose()
             .map_err(|_| "fed_bad_call")?;
-        let declares = self
-            .providers
-            .read()
-            .map_err(|_| "fed_busy")?
-            .contains_key(module);
+        let registration = self.provider_registration(module)?;
+        let declares = registration
+            .as_ref()
+            .is_some_and(|entry| entry.declares_federated);
         if claim.as_ref().is_some_and(|claim| claim.requires_support()) && !declares {
             return Err("fed_claim_unsupported");
         }
         if !declares {
             // Providers without scope-federated/v1 cannot receive attribution.
-            return Ok(crate::forwarder::PreparedDispatch::default());
+            return Ok(crate::forwarder::PreparedDispatch {
+                provider_registration: Some(registration),
+                ..Default::default()
+            });
         }
         let selector = self
             .base_selector(peer, module, false)
@@ -1877,6 +1891,7 @@ impl FederatedScopes {
         }
         Ok(crate::forwarder::PreparedDispatch {
             selector: Some(selector),
+            provider_registration: Some(registration),
             _lease: Some(Arc::new(lease)),
             ..Default::default()
         })
@@ -1984,8 +1999,7 @@ impl FederatedScopes {
             .read()
             .map_err(|_| "fed_busy")?
             .get(module)
-            .cloned()
-            .flatten()
+            .and_then(|entry| entry.principal.clone())
             .ok_or("fed_busy")?;
         let scope = state.claims.get(key).ok_or("fed_busy")?;
         let carried = scope
@@ -2627,7 +2641,8 @@ impl FederatedScopes {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(module)
-            .cloned();
+            .filter(|entry| entry.declares_federated)
+            .map(|entry| entry.principal.clone());
         let principal = match principal {
             Some(Some(principal)) => Some(principal),
             Some(None) => return Err("federated provider has no daemon-verified principal".into()),
