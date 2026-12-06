@@ -23,6 +23,8 @@ class SelectionTests(unittest.TestCase):
         for path in ("crates/fed-core/src/session.rs", "crates/fed-core/src/frame.rs",
                      "crates/fed-module/src/runtime.rs", "crates/fed-module/src/runtime/dial.rs",
                      "crates/fed-module/src/forwarder.rs", "crates/fed-module/src/store.rs",
+                     "crates/fed-module/src/forwarder/audit_queue.rs",
+                     "crates/fed-module/src/forwarder/canonical.rs",
                      "crates/fed-module/src/store/migrations.rs",
                      "crates/fed-module/tests/common/mod.rs",
                      "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/lib/motor_submit.sh", "Cargo.lock"):
