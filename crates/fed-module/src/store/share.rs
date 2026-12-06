@@ -382,8 +382,10 @@ impl FedStore {
             now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64),
             "share body cutoff",
         )?;
-        // A running row might have lost its owner. Leave that check and all
-        // mutations in the transaction, and finish any scan already in progress.
+        // Skip the writer only when nothing could need work: no running row
+        // (its owner may be gone, which only the transaction below can check)
+        // and no row or body past its cutoff. A scan already in progress
+        // always finishes. All changes still happen inside the transaction.
         if *scan == (0, 0)
             && !self.store.with_conn(|conn| {
                 conn.query_row(
