@@ -61,10 +61,10 @@ def resolve_data_home(env: Mapping[str, str], platform: str) -> str:
     if env.get("XDG_DATA_HOME"):
         return env["XDG_DATA_HOME"]
     if platform == "win32":
-        if env.get("APPDATA"):
-            return env["APPDATA"]
+        if env.get("LOCALAPPDATA"):
+            return env["LOCALAPPDATA"]
         if env.get("USERPROFILE"):
-            return os.path.join(env["USERPROFILE"], "AppData", "Roaming")
+            return os.path.join(env["USERPROFILE"], "AppData", "Local")
     if env.get("HOME"):
         return os.path.join(env["HOME"], ".local", "share")
     raise ValueError("no data home: set XDG_DATA_HOME or pass an explicit store path")
@@ -76,13 +76,20 @@ def default_store(env: Mapping[str, str], platform: str) -> str:
 
 def data_home_self_test() -> None:
     """Exercise competing and empty variables without changing the process env."""
-    env = {"XDG_DATA_HOME": "xdg", "APPDATA": "app", "USERPROFILE": "profile", "HOME": "home"}
+    env = {
+        "XDG_DATA_HOME": "xdg",
+        "LOCALAPPDATA": "local",
+        "APPDATA": "roaming",
+        "USERPROFILE": "profile",
+        "HOME": "home",
+    }
     cases = [
         (env, "win32", "xdg"),
-        ({**env, "XDG_DATA_HOME": ""}, "win32", "app"),
-        ({"APPDATA": "", "USERPROFILE": "profile", "HOME": "home"}, "win32",
-         os.path.join("profile", "AppData", "Roaming")),
-        ({"USERPROFILE": "", "HOME": "home"}, "win32", os.path.join("home", ".local", "share")),
+        ({**env, "XDG_DATA_HOME": ""}, "win32", "local"),
+        ({**env, "XDG_DATA_HOME": "", "LOCALAPPDATA": ""}, "win32",
+         os.path.join("profile", "AppData", "Local")),
+        ({"APPDATA": "roaming", "USERPROFILE": "", "HOME": "home"}, "win32",
+         os.path.join("home", ".local", "share")),
         ({**env, "XDG_DATA_HOME": ""}, "linux", os.path.join("home", ".local", "share")),
         (env, "darwin", "xdg"),
     ]
