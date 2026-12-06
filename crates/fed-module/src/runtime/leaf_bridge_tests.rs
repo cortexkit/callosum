@@ -1085,6 +1085,71 @@ async fn hub_unpair_between_admission_and_stop_registration_prevents_leaf_connec
     }
 }
 
+/// Run `action` on the second hub-row read of `store`. The hub computer's
+/// first read builds its hello; the second is its bridge admission, which
+/// runs while the bridging computer waits for `bridge_ready`.
+fn on_second_hub_read(store: &Arc<FedStore>, action: impl FnOnce() + Send + 'static) {
+    let weak = Arc::downgrade(store);
+    store
+        .fault_hooks()
+        .arm_callback(crate::store::FaultPoint::HubRead, move || {
+            if let Some(store) = weak.upgrade() {
+                store
+                    .fault_hooks()
+                    .arm_callback(crate::store::FaultPoint::HubRead, action);
+            }
+        });
+}
+
+#[tokio::test]
+async fn bridging_unpair_during_the_dial_refuses_the_bridge() {
+    let mut pair = pair("bridging-unpair-during-dial", true, true).await;
+    let hub = pair.hub.key();
+    let store = Arc::clone(&pair.bridging.shared.store);
+    let bridges = Arc::clone(&pair.bridging.shared.leaf_bridges);
+    let admission = pair.bridging.admission(hub);
+    let unpaired = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&unpaired);
+    // Unpair the hub on the bridging computer while it waits for
+    // `bridge_ready`, in the order the peer manager uses: publish the
+    // downgrade, then close the peer's bridges.
+    on_second_hub_read(&pair.hub.shared.store, move || {
+        let revoked = store
+            .roster_commit(hub, RosterEntry::local(LocalTrust::Revoked, 0))
+            .unwrap();
+        admission.publish_roster_downgrade(revoked);
+        bridges.close_peer(hub);
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+
+    assert_eq!(pair.open().await, Err(LeafBridgeRefusal::Unavailable));
+    assert_eq!(
+        unpaired.load(Ordering::SeqCst),
+        1,
+        "the unpair ran during the dial"
+    );
+    assert!(
+        pair.leaf.try_recv().is_err(),
+        "the hub's leaf port never got a connection"
+    );
+    assert!(
+        !pair.bridging.shared.leaf_bridges.has_stop_entry(hub),
+        "the refused bridge leaves no stop entry for the removed peer"
+    );
+}
+
+#[tokio::test]
+async fn a_finished_bridge_leaves_no_stop_entry() {
+    let mut pair = pair("stop-entry-released", true, true).await;
+    let hub = pair.hub.key();
+    let (_, mut ckbus, mut leaf) = pair.connected().await;
+    carry(&mut ckbus, &mut leaf, b"x").await;
+    assert!(pair.bridging.shared.leaf_bridges.has_stop_entry(hub));
+    drop(ckbus);
+    closes(&mut leaf).await;
+    wait_until(|| !pair.bridging.shared.leaf_bridges.has_stop_entry(hub)).await;
+}
+
 #[tokio::test]
 async fn an_unused_bridge_port_closes_after_the_accept_window() {
     let mut pair = pair("accept-window", true, true).await;
