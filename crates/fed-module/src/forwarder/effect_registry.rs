@@ -1,5 +1,11 @@
 //! The peer-wide registry of effect ids: which calls own an effect right now,
 //! and the ring of recently settled pure effects (fed-wire §8.2).
+//!
+//! Every session of one peer shares one registry, so a copy of an effect
+//! received on a replacement session sees the copy the earlier session is
+//! still admitting or running. Ledgered calls hold their effect here from
+//! just before their durable admission until their ledger row records what
+//! happened; pure calls hold it until their terminal.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -78,21 +84,129 @@ struct PureInFlight {
     cancel: CancellationToken,
 }
 
+/// One ledgered call's claim on its effect, from just before its durable
+/// admission until its row is recorded, released or left outcome-unknown.
+struct LedgeredEntry {
+    token: u64,
+    owner: SessionOwner,
+    cancel: CancellationToken,
+    claim: Option<Value>,
+    /// Set once the admitted row was handed to its dispatch task.
+    dispatching: bool,
+}
+
+/// How often the owners of one effect changed while some classification of
+/// that effect was reading the ledger.
+struct EffectWatchCount {
+    watchers: usize,
+    changes: u64,
+}
+
 pub(super) struct RegistryState {
     next_token: u64,
     next_owner: u64,
     in_flight: HashMap<EffectRef, PureInFlight>,
+    ledgered: HashMap<EffectRef, Vec<LedgeredEntry>>,
+    watched: HashMap<EffectRef, EffectWatchCount>,
     pub(super) settled: VecDeque<EffectRef>,
     pub(super) settled_members: HashMap<EffectRef, Option<Value>>,
 }
 
-/// Peer-scoped authority for pure-effect reservations and settled effects.
+impl RegistryState {
+    /// Count a change of who owns `effect` for anyone watching it.
+    fn touch(&mut self, effect: &EffectRef) {
+        if let Some(watch) = self.watched.get_mut(effect) {
+            watch.changes = watch.changes.wrapping_add(1);
+        }
+    }
+
+    fn next_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self
+            .next_token
+            .checked_add(1)
+            .expect("effect registry token overflow");
+        token
+    }
+}
+
+/// Why a watched pure reservation was not made.
+pub(super) enum ReserveError {
+    Refused(AdmissionDecision),
+    /// Another copy of the effect took it or gave it up after the caller
+    /// started classifying, so the ledger read the caller relies on may be
+    /// stale. The caller classifies again.
+    OwnershipChanged,
+}
+
+/// What [`EffectRegistry::promote_ledgered`] found.
+pub(super) enum Promotion<T> {
+    Promoted(T),
+    /// Another call already dispatches this effect, or a pure call owns it.
+    Occupied,
+    /// The admission gave up first (or its entry is gone); nothing promoted.
+    NotPromoted,
+}
+
+/// Peer-scoped authority for which calls own an effect id, and for the ring
+/// of settled pure effects.
 ///
-/// This tracker lives on `PeerLink`, so session replacement, rekey, reconnect,
-/// and dormancy preserve both live reservations and the settled ring. Process
-/// restart or full peer-runtime withdrawal creates a new tracker.
+/// This registry lives on `PeerLink`, so session replacement, rekey,
+/// reconnect, and dormancy preserve live reservations, ledgered admissions
+/// and the settled ring. Process restart or full peer-runtime withdrawal
+/// creates a new registry.
 pub struct EffectRegistry {
     pub(super) state: StdMutex<RegistryState>,
+}
+
+/// A ledgered call's entry in the registry. The entry ends when
+/// [`LedgeredHold::end`] runs or the last clone drops: the admission thread
+/// keeps a clone until its transaction has committed or rolled back, and a
+/// detached never-dispatched write keeps one until it is durable, so a copy
+/// on another session never finds the effect free while this call's row may
+/// still appear.
+pub(super) struct LedgeredHold {
+    registry: Arc<EffectRegistry>,
+    effect: EffectRef,
+    token: u64,
+}
+
+impl LedgeredHold {
+    /// Stop tracking the call. False when it was no longer tracked.
+    pub(super) fn end(&self) -> bool {
+        self.registry.end_ledgered(&self.effect, self.token)
+    }
+}
+
+impl Drop for LedgeredHold {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Marks one classification of an effect in progress. Created before the
+/// ledger read, it lets the reservation that follows tell whether any copy
+/// of the effect was admitted or left the registry in between.
+pub(super) struct EffectWatch {
+    registry: Arc<EffectRegistry>,
+    effect: EffectRef,
+    seen: u64,
+}
+
+impl Drop for EffectWatch {
+    fn drop(&mut self) {
+        let mut state = self
+            .registry
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(watch) = state.watched.get_mut(&self.effect) {
+            watch.watchers -= 1;
+            if watch.watchers == 0 {
+                state.watched.remove(&self.effect);
+            }
+        }
+    }
 }
 
 impl EffectRegistry {
@@ -102,6 +216,8 @@ impl EffectRegistry {
                 next_token: 0,
                 next_owner: 0,
                 in_flight: HashMap::new(),
+                ledgered: HashMap::new(),
+                watched: HashMap::new(),
                 settled: VecDeque::with_capacity(SETTLED_RING),
                 settled_members: HashMap::with_capacity(SETTLED_RING),
             }),
@@ -131,6 +247,7 @@ impl EffectRegistry {
         self.reserve_claim(effect, owner, cancel, None).ok()
     }
 
+    #[cfg(test)]
     pub(crate) fn reserve_claim(
         &self,
         effect: &EffectRef,
@@ -138,16 +255,41 @@ impl EffectRegistry {
         cancel: CancellationToken,
         claim: Option<Value>,
     ) -> Result<PureReservation, AdmissionDecision> {
+        self.reserve_watched(effect, owner, cancel, claim, None)
+            .map_err(|error| match error {
+                ReserveError::Refused(refusal) => refusal,
+                ReserveError::OwnershipChanged => Self::unavailable(),
+            })
+    }
+
+    /// Reserve `effect` for a pure call, unless some call owns it, it sits
+    /// in the settled ring, or, with `watch`, its owners changed since the
+    /// watch began.
+    pub(super) fn reserve_watched(
+        &self,
+        effect: &EffectRef,
+        owner: SessionOwner,
+        cancel: CancellationToken,
+        claim: Option<Value>,
+        watch: Option<&EffectWatch>,
+    ) -> Result<PureReservation, ReserveError> {
         let claim = crate::claims::identity(&claim);
-        let mut state = self.state.lock().map_err(|_| Self::unavailable())?;
-        if let Some(refusal) = Self::refusal(&state, effect, &claim) {
-            return Err(refusal);
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ReserveError::Refused(Self::unavailable()))?;
+        if let Some(refusal) = Self::refusal(&state, effect, &claim, false) {
+            return Err(ReserveError::Refused(refusal));
         }
-        let token = state.next_token;
-        state.next_token = state
-            .next_token
-            .checked_add(1)
-            .expect("pure dedup reservation token overflow");
+        if watch.is_some_and(|watch| {
+            state
+                .watched
+                .get(effect)
+                .is_none_or(|count| count.changes != watch.seen)
+        }) {
+            return Err(ReserveError::OwnershipChanged);
+        }
+        let token = state.next_token();
         state.in_flight.insert(
             effect.clone(),
             PureInFlight {
@@ -157,10 +299,147 @@ impl EffectRegistry {
                 cancel,
             },
         );
+        state.touch(effect);
         Ok(PureReservation {
             effect: effect.clone(),
             token,
         })
+    }
+
+    /// Start watching `effect`; see [`EffectWatch`].
+    pub(super) fn watch(self: &Arc<Self>, effect: &EffectRef) -> EffectWatch {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = state
+            .watched
+            .entry(effect.clone())
+            .or_insert(EffectWatchCount {
+                watchers: 0,
+                changes: 0,
+            });
+        count.watchers += 1;
+        EffectWatch {
+            registry: Arc::clone(self),
+            effect: effect.clone(),
+            seen: count.changes,
+        }
+    }
+
+    /// Register a ledgered call for `effect` before its durable admission.
+    /// Refused when a pure call owns the effect, or when any owner has a
+    /// different claim; another ledgered copy is left to the ledger, which
+    /// serializes the two admissions.
+    pub(super) fn begin_ledgered(
+        self: &Arc<Self>,
+        effect: &EffectRef,
+        owner: SessionOwner,
+        cancel: CancellationToken,
+        claim: Option<Value>,
+    ) -> Result<LedgeredHold, AdmissionDecision> {
+        let claim = crate::claims::identity(&claim);
+        let mut state = self.state.lock().map_err(|_| Self::unavailable())?;
+        if let Some(refusal) = Self::refusal(&state, effect, &claim, true) {
+            return Err(refusal);
+        }
+        let token = state.next_token();
+        state
+            .ledgered
+            .entry(effect.clone())
+            .or_default()
+            .push(LedgeredEntry {
+                token,
+                owner,
+                cancel,
+                claim,
+                dispatching: false,
+            });
+        state.touch(effect);
+        Ok(LedgeredHold {
+            registry: Arc::clone(self),
+            effect: effect.clone(),
+            token,
+        })
+    }
+
+    /// Hand an admitted ledgered call to its dispatch task. `transfer` runs
+    /// under the registry lock and returns what the dispatch task takes, or
+    /// `None` when the admission was released first.
+    pub(super) fn promote_ledgered<T>(
+        &self,
+        hold: &LedgeredHold,
+        transfer: impl FnOnce() -> Option<T>,
+    ) -> Promotion<T> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        let pure_owned = state.in_flight.contains_key(&hold.effect)
+            || state.settled_members.contains_key(&hold.effect);
+        let Some(entries) = state.ledgered.get_mut(&hold.effect) else {
+            return Promotion::NotPromoted;
+        };
+        if !entries.iter().any(|entry| entry.token == hold.token) {
+            return Promotion::NotPromoted;
+        }
+        if pure_owned || entries.iter().any(|entry| entry.dispatching) {
+            return Promotion::Occupied;
+        }
+        let Some(taken) = transfer() else {
+            return Promotion::NotPromoted;
+        };
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.token == hold.token) {
+            entry.dispatching = true;
+        }
+        Promotion::Promoted(taken)
+    }
+
+    fn end_ledgered(&self, effect: &EffectRef, token: u64) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entries) = state.ledgered.get_mut(effect) else {
+            return false;
+        };
+        let before = entries.len();
+        entries.retain(|entry| entry.token != token);
+        let removed = entries.len() != before;
+        if entries.is_empty() {
+            state.ledgered.remove(effect);
+        }
+        if removed {
+            state.touch(effect);
+        }
+        removed
+    }
+
+    /// The cancellation tokens of every call `owner` holds for `effect`.
+    pub(crate) fn cancellations(
+        &self,
+        effect: &EffectRef,
+        owner: SessionOwner,
+    ) -> Vec<CancellationToken> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .ledgered
+            .get(effect)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.owner == owner)
+            .map(|entry| entry.cancel.clone())
+            .chain(
+                state
+                    .in_flight
+                    .get(effect)
+                    .filter(|entry| entry.owner == owner)
+                    .map(|entry| entry.cancel.clone()),
+            )
+            .collect()
     }
 
     // A poisoned tracker cannot establish either a free ID or a duplicate.
@@ -172,12 +451,18 @@ impl EffectRegistry {
         }
     }
 
-    pub(crate) fn classify(&self, call: &CallMeta) -> AdmissionDecision {
+    /// Classify a call against every current owner of its effect.
+    /// `ledgered` says whether the call itself would be ledgered: another
+    /// ledgered copy is then no refusal, because the ledger transaction
+    /// serializes the two and answers the later one from the earlier one's
+    /// row (fed-wire §8.8 steps 1-3).
+    pub(crate) fn classify(&self, call: &CallMeta, ledgered: bool) -> AdmissionDecision {
         let incoming = crate::claims::identity(&call.on_behalf_of);
         self.state.lock().map_or_else(
             |_| Self::unavailable(),
             |state| {
-                Self::refusal(&state, &call.effect, &incoming).unwrap_or(AdmissionDecision::Admit)
+                Self::refusal(&state, &call.effect, &incoming, ledgered)
+                    .unwrap_or(AdmissionDecision::Admit)
             },
         )
     }
@@ -186,12 +471,31 @@ impl EffectRegistry {
         state: &RegistryState,
         effect: &EffectRef,
         incoming: &Option<Value>,
+        ledgered: bool,
     ) -> Option<AdmissionDecision> {
-        let claim = state
+        let ledgered_entries = state.ledgered.get(effect).map_or(&[][..], Vec::as_slice);
+        if ledgered_entries
+            .iter()
+            .any(|entry| entry.claim != *incoming)
+        {
+            return Some(AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                message: "effect claim differs from the original call".into(),
+            });
+        }
+        let Some(claim) = state
             .in_flight
             .get(effect)
             .map(|entry| &entry.claim)
-            .or_else(|| state.settled_members.get(effect))?;
+            .or_else(|| state.settled_members.get(effect))
+        else {
+            return (!ledgered && !ledgered_entries.is_empty()).then(|| {
+                AdmissionDecision::Refuse {
+                    code: "fed_duplicate_effect",
+                    message: "effect id already used".into(),
+                }
+            });
+        };
         Some(if claim != incoming {
             AdmissionDecision::Refuse {
                 code: "fed_claim_mismatch",
@@ -211,6 +515,21 @@ impl EffectRegistry {
         state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect)
     }
 
+    /// For each ledgered call registered for `effect`, whether it has been
+    /// handed to its dispatch task.
+    #[cfg(test)]
+    pub(crate) fn ledgered_dispatching(&self, effect: &EffectRef) -> Vec<bool> {
+        self.state
+            .lock()
+            .unwrap()
+            .ledgered
+            .get(effect)
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.dispatching)
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_settled(&self, effect: &EffectRef) -> bool {
         self.state
@@ -220,6 +539,7 @@ impl EffectRegistry {
             .contains_key(effect)
     }
 
+    #[cfg(test)]
     pub(crate) fn cancellation(
         &self,
         effect: &EffectRef,
@@ -246,6 +566,7 @@ impl EffectRegistry {
             return false;
         }
         Self::remember_settled(&mut state, &reservation.effect, claim);
+        state.touch(&reservation.effect);
         true
     }
 
@@ -255,14 +576,23 @@ impl EffectRegistry {
             .is_ok_and(|mut state| Self::remove_matching(&mut state, reservation))
     }
 
+    /// Calls `owner` is running: pure reservations and ledgered calls
+    /// handed to their dispatch task.
     pub(crate) fn in_flight_for(&self, owner: SessionOwner) -> usize {
-        // A drain must not infer idleness from an unreadable tracker.
+        // A drain must not infer idleness from an unreadable registry.
         self.state.lock().map_or(1, |state| {
-            state
+            let pure = state
                 .in_flight
                 .values()
                 .filter(|entry| entry.owner == owner)
-                .count()
+                .count();
+            let ledgered = state
+                .ledgered
+                .values()
+                .flatten()
+                .filter(|entry| entry.owner == owner && entry.dispatching)
+                .count();
+            pure + ledgered
         })
     }
 
@@ -274,7 +604,9 @@ impl EffectRegistry {
         {
             return false;
         }
-        state.in_flight.remove(&reservation.effect).is_some()
+        let removed = state.in_flight.remove(&reservation.effect).is_some();
+        state.touch(&reservation.effect);
+        removed
     }
 
     pub(crate) fn settle_without_reservation(
@@ -287,6 +619,7 @@ impl EffectRegistry {
             .lock()
             .map_err(|_| "effect replay state is unavailable".to_string())?;
         Self::remember_settled(&mut state, effect, claim);
+        state.touch(effect);
         Ok(())
     }
 
@@ -350,7 +683,7 @@ impl EffectAdmission for RingAdmission {
     }
 
     fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        self.effect_registry.classify(call)
+        self.effect_registry.classify(call, false)
     }
 
     fn settle(

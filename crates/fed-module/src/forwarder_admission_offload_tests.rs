@@ -393,14 +393,11 @@ async fn ledgered_admission_completes_before_on_session_call_returns() {
         },
         "the admitted row is durable once on_session_call returns"
     );
-    {
-        let state = fwd.state.lock().unwrap();
-        assert!(
-            state.pending_admissions.is_empty(),
-            "no admission is left pending for a later CANCEL to find"
-        );
-        assert!(state.in_flight.contains_key(&effect(1)));
-    }
+    assert_eq!(
+        fwd.effect_registry.ledgered_dispatching(&effect(1)),
+        vec![true],
+        "the call is in flight, and no admission is left pending for a later CANCEL to find"
+    );
 
     // So the CANCEL the loop reads next reaches the in-flight call: the peer
     // gets the advisory and the mutation still runs to its recorded outcome.

@@ -528,7 +528,7 @@ impl EffectAdmission for LedgerAdmission {
         );
         match result {
             Ok(LedgerAdmitDecision::Admit) => {
-                let decision = self.effect_registry.classify(call);
+                let decision = self.effect_registry.classify(call, ledgered);
                 if matches!(decision, AdmissionDecision::Admit)
                     && self.reachability.state.is_poisoned()
                 {
@@ -539,7 +539,7 @@ impl EffectAdmission for LedgerAdmission {
                 }
                 decision
             }
-            Ok(decision) => match self.effect_registry.classify(call) {
+            Ok(decision) => match self.effect_registry.classify(call, ledgered) {
                 refusal @ AdmissionDecision::Refuse {
                     code: "fed_claim_mismatch" | "fed_dispatch_ambiguous",
                     ..
