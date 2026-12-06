@@ -261,6 +261,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         {
             let mut backoff = CONTROL_BACKOFF_INITIAL;
             let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
+            let mut reconnect_failures = fed_core::time::FailureLogThrottle::default();
             let mut enrollment_changes = self.credentials.enrollment_changes();
             let mut not_enrolled = false;
             loop {
@@ -327,6 +328,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                                 candidates.as_deref_mut(),
                                 SessionProgress {
                                     healthy_since: &mut healthy_since,
+                                    reconnect_failures: Some(&mut reconnect_failures),
                                     enrollment_changes: enrollment_changes.as_mut(),
                                     credential_replaced: &mut credential_replaced,
                                 },
@@ -376,15 +378,19 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(target: "rdv-control", "rendezvous control websocket unavailable: {error}");
                         if matches!(error, ControlError::LocalCredential(_)) {
                             self.host.credential_error(true);
                         }
-                        if deterministic_refusal.observe(&error) {
+                        let refused = deterministic_refusal.observe(&error);
+                        if let Some(repeated_failures) = reconnect_failures.failed(Instant::now()) {
+                            if refused {
+                                tracing::error!(target: "rdv-control", repeated_failures, "rendezvous control websocket refused: {error}");
+                            } else {
+                                tracing::warn!(target: "rdv-control", repeated_failures, "rendezvous control websocket unavailable: {error}");
+                            }
+                        }
+                        if refused {
                             self.host.status(ControlStatus::Refused);
-                            tracing::error!(target: "rdv-control",
-                                "rendezvous control plane is down after {} consecutive identical refusals: {error}",
-                                DETERMINISTIC_REFUSAL_THRESHOLD);
                         } else {
                             self.host.status(ControlStatus::Unreachable);
                         }
@@ -418,6 +424,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
             candidate_updates,
             SessionProgress {
                 healthy_since: &mut None,
+                reconnect_failures: None,
                 enrollment_changes: enrollment_changes.as_mut(),
                 credential_replaced: &mut false,
             },
@@ -670,6 +677,7 @@ impl ControlSocketLiveness {
 
 struct SessionProgress<'a> {
     healthy_since: &'a mut Option<Instant>,
+    reconnect_failures: Option<&'a mut fed_core::time::FailureLogThrottle>,
     enrollment_changes: Option<&'a mut watch::Receiver<()>>,
     credential_replaced: &'a mut bool,
 }
@@ -761,6 +769,7 @@ where
         candidate_updates,
         SessionProgress {
             healthy_since,
+            reconnect_failures: None,
             enrollment_changes: None,
             credential_replaced: &mut false,
         },
@@ -856,8 +865,12 @@ where
         loop {
             // The cursor is seeded by the first signed snapshot. Only start
             // healthy time once its handler has completed successfully.
-            if state.server_cursor.expected_next.is_some() {
-                progress.healthy_since.get_or_insert_with(Instant::now);
+            if state.server_cursor.expected_next.is_some() && progress.healthy_since.is_none() {
+                *progress.healthy_since = Some(Instant::now());
+                if let Some(unreported_failures) = progress.reconnect_failures.as_deref_mut()
+                    .and_then(fed_core::time::FailureLogThrottle::recovered) {
+                    tracing::info!(target: "rdv-control", unreported_failures, "rendezvous control websocket recovered");
+                }
             }
             if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
                 return Ok(());

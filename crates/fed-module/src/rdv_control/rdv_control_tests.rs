@@ -7573,7 +7573,9 @@ fn candidate_publication_compares_only_the_ordered_wire_prefix() {
         "a discarded endpoint cannot change the wire payload"
     );
 
-    let verified = PublicCandidate { addr: "9.9.9.9:7841".into() };
+    let verified = PublicCandidate {
+        addr: "9.9.9.9:7841".into(),
+    };
     prioritize_mapped_public_candidate(&mut promoted, Some(verified.clone()));
     assert_eq!(promoted.public_candidates.first(), Some(&verified));
 }
@@ -7964,6 +7966,7 @@ fn exercise_candidate_refresh_with_tag(
         mdns_installed: Some(MdnsAdvertisement::from_candidates(&published, key)),
         last_published: Some(published.clone()),
         pending: None,
+        enumeration_failures: Default::default(),
     };
     let mut mdns = RecordingMdnsPublisher::default();
     let (updates, receiver) = watch::channel(CandidateSet::empty());
@@ -8161,14 +8164,20 @@ fn health_snapshot_distinguishes_control_plane_and_candidate_publication() {
 #[test]
 fn candidate_enumeration_give_up_log_is_distinct_from_failure_warning() {
     let log_mark = install_test_logger();
+    let injected_error = "candidate retry log regression";
     let (root, shared, _updates, _receiver, _last_published, _mdns) = exercise_candidate_refresh(
-        CandidateEnumerationError::Other("no route".to_string()),
+        CandidateEnumerationError::Other(injected_error.into()),
         CANDIDATE_ENUMERATION_FAILURE_BOUND,
     );
     let logs = test_log_since(log_mark);
-    assert!(logs
-        .iter()
-        .any(|line| line.contains("could not enumerate local interfaces")));
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("could not enumerate local interfaces")
+                && line.contains(injected_error))
+            .count(),
+        1,
+        "repeated failures must not repeat the warning"
+    );
     assert!(logs
         .iter()
         .any(|line| line.contains("reached the failure bound")));

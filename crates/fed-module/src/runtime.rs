@@ -806,6 +806,8 @@ pub struct RendezvousRuntime {
     devices_feed: Arc<crate::devices_watch::InventoryFeed>,
     pub(crate) peer_keys_feed: Arc<crate::peer_keys::PeerKeyFeed>,
     device_access_feeds: Arc<device_access::DeviceAccessFeeds>,
+    roster_failure_log: Arc<StdMutex<fed_core::time::FailureLogThrottle>>,
+    grace_failure_log: Arc<StdMutex<fed_core::time::FailureLogThrottle>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]

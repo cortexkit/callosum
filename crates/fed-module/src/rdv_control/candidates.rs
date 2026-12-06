@@ -122,6 +122,7 @@ impl Eq for CandidateSet {}
 /// confirmation by the next interface poll.
 #[derive(Default)]
 struct CandidatePublicationState {
+    enumeration_failures: fed_core::time::FailureLogThrottle,
     last_published: Option<CandidateSet>,
     pending: Option<CandidateSet>,
     mdns_installed: Option<Option<MdnsAdvertisement>>,
@@ -970,11 +971,21 @@ fn refresh_local_candidates_with<M, F>(
         enumerate,
     ) {
         Ok(Some(candidates)) => {
+            if let Some(unreported_failures) =
+                candidate_publication.enumeration_failures.recovered()
+            {
+                tracing::info!(target: "rdv-control", unreported_failures, "local candidate enumeration recovered");
+            }
             update_candidate_publication_health(shared, &candidates, previously_had_no_candidates);
             *consecutive_failures = 0;
             let _ = updates.send(candidates);
         }
         Ok(None) => {
+            if let Some(unreported_failures) =
+                candidate_publication.enumeration_failures.recovered()
+            {
+                tracing::info!(target: "rdv-control", unreported_failures, "local candidate enumeration recovered");
+            }
             if let Some(published) = &candidate_publication.last_published {
                 updates.send_if_modified(|snapshot| {
                     snapshot.inventory_lan_addrs = published.inventory_lan_addrs.clone();
@@ -997,16 +1008,21 @@ fn refresh_local_candidates_with<M, F>(
         }
         Err(error) => {
             *consecutive_failures = consecutive_failures.saturating_add(1);
-            tracing::warn!(target: "rdv-control", "could not enumerate local interfaces for candidate publication: {error}");
+            if let Some(repeated_failures) = candidate_publication
+                .enumeration_failures
+                .failed(Instant::now())
+            {
+                tracing::warn!(target: "rdv-control", repeated_failures, "could not enumerate local interfaces for candidate publication: {error}");
+            }
             if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
                 shared
                     .health
                     .set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
                 if *consecutive_failures == CANDIDATE_ENUMERATION_FAILURE_BOUND {
+                    // This is a health transition, not another retry warning.
                     tracing::error!(target: "rdv-control",
                         "local candidate enumeration reached the failure bound after {} consecutive failures; candidate publication health is being escalated",
-                        CANDIDATE_ENUMERATION_FAILURE_BOUND
-                    );
+                        CANDIDATE_ENUMERATION_FAILURE_BOUND);
                 }
             }
         }

@@ -1095,6 +1095,8 @@ impl RendezvousRuntime {
             devices_feed: Arc::default(),
             peer_keys_feed: Arc::default(),
             device_access_feeds: Arc::default(),
+            roster_failure_log: Arc::default(),
+            grace_failure_log: Arc::default(),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -4422,6 +4424,10 @@ impl RendezvousRuntime {
     /// reconciliation and withdrawals are async and follow it, for the changed
     /// and the vanished rows only.
     pub async fn refresh_roster_from_store(&self) {
+        self.refresh_roster_pass().await;
+    }
+
+    pub(super) async fn refresh_roster_pass(&self) -> bool {
         let runtime = self.clone();
         #[cfg(test)]
         Self::roster_refresh_passes(1);
@@ -4447,9 +4453,18 @@ impl RendezvousRuntime {
         .await
         .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
         let Ok((changed, missing)) = refreshed else {
-            tracing::warn!(target: "runtime", "roster refresh failed; retaining current fail-closed authority");
-            return;
+            if let Some(repeated_failures) = crate::lock_poison::lock(&self.roster_failure_log)
+                .failed(tokio::time::Instant::now())
+            {
+                tracing::warn!(target: "runtime", repeated_failures, "roster refresh failed; retaining current fail-closed authority");
+            }
+            return false;
         };
+        if let Some(unreported_failures) =
+            crate::lock_poison::lock(&self.roster_failure_log).recovered()
+        {
+            tracing::info!(target: "runtime", unreported_failures, "roster refresh recovered");
+        }
         for (pubkey, entry) in changed {
             self.reconcile_exposure_for_roster(pubkey, &entry).await;
         }
@@ -4459,6 +4474,7 @@ impl RendezvousRuntime {
         let _ = self.refresh_federated_scopes(None).await;
         // A pairing made by another process releases a restored device.
         self.reload_restore_holds().await;
+        true
     }
 
     /// Release the restored devices a signed snapshot bound to `binding`

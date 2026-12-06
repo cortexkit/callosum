@@ -21,6 +21,7 @@ fn fixture(tag: &str) -> CandidateRefreshFixture {
         )),
         last_published: Some(published),
         pending: None,
+        enumeration_failures: Default::default(),
     };
     let (updates, _receiver) = watch::channel(CandidateSet::empty());
 
