@@ -581,14 +581,16 @@ pub(crate) async fn hub_command(
                 .call("callosum.devices_read", serde_json::json!({}))
                 .await
                 .map_err(ops_error)?;
-            let mut devices = inventory["devices"].as_array().cloned().unwrap_or_default();
-            if inventory["self"]["fingerprint"].as_str().is_some() {
-                devices.push(
-                    serde_json::json!({"fingerprint": inventory["self"]["fingerprint"],
-                    "name": inventory["self"]["account_name"]}),
-                );
+            let devices = hub_choices(&inventory);
+            if inventory["devices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["fingerprint"].as_str() == Some(wanted) && !eligible_hub(row))
+            {
+                return Err(CliError::usage("hub must be a paired computer"));
             }
-            let device = resolve_paired_device(&devices, wanted)?;
+            let device = resolve_device(&devices, wanted, "paired computer")?;
             serde_json::json!({"fingerprint": device["fingerprint"]})
         }
         _ => {
@@ -602,6 +604,26 @@ pub(crate) async fn hub_command(
         .map_err(ops_error)
 }
 
+fn eligible_hub(device: &Value) -> bool {
+    device["device_class"] == "computer" && device["trust"] == "verified"
+}
+
+fn hub_choices(inventory: &Value) -> Vec<Value> {
+    let mut devices: Vec<_> = inventory["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|device| eligible_hub(device))
+        .cloned()
+        .collect();
+    if inventory["self"]["fingerprint"].as_str().is_some() {
+        devices.push(serde_json::json!({
+            "fingerprint": inventory["self"]["fingerprint"], "name": inventory["self"]["account_name"],
+        }));
+    }
+    devices
+}
+
 fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
     let mut lines = Vec::new();
     if let Some(name) = inventory["unpaired_hub"]["name"].as_str() {
@@ -610,10 +632,7 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
             fed_core::pairing::display_safe(name)
         ));
     }
-    let mut devices = inventory["devices"].as_array().cloned().unwrap_or_default();
-    devices.push(serde_json::json!({
-        "fingerprint": inventory["self"]["fingerprint"], "name": inventory["self"]["account_name"],
-    }));
+    let devices = hub_choices(inventory);
     let ours = inventory["hub"]["fingerprint"]
         .as_str()
         .or_else(|| inventory["unpaired_hub"]["fingerprint"].as_str())
@@ -644,6 +663,7 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
         if paired_hub.is_some() {
             let argument = if name == safe_name
                 && name != "self"
+                && !name.starts_with('-')
                 && resolve_paired_device(&devices, name)
                     .is_ok_and(|hub| hub["fingerprint"].as_str() == Some(theirs))
             {
