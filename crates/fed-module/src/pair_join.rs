@@ -384,8 +384,11 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
                 (attempt, false, None)
             }
             previous => {
-                // Only a key without an intent or an active/previous owner is
-                // abandoned. A vault write interrupted before publication has no intent.
+                // Prune staged sealing keys nothing still needs. A key is kept while
+                // it has a reservation (an enrollment whose outcome is unknown may
+                // still use it) or is the active or previously active sealing key.
+                // A key staged by a write interrupted before its reservation was
+                // published has none, so it is pruned here.
                 let keep = context
                     .secrets
                     .uncertain_enrollment_keys()
@@ -404,7 +407,8 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
             }
         };
         // The attempt and its reservation must become durable together, before
-        // the material can be returned. Clear any earlier result in that commit.
+        // the material can be returned. Clear any previously stored join result
+        // in that commit.
         context
             .secrets
             .store()

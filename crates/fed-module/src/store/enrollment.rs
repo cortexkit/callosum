@@ -165,7 +165,10 @@ impl FedStore {
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             let join = crate::pair_join::RESULT_FIELD;
-            // Renewal does not replace the enrollment and never calls this writer.
+            // Only a new sign-in (enroll or login) comes through this writer, so an
+            // active join result here names an enrollment it replaces. Device-token
+            // renewal keeps the same enrollment and never calls this writer, so the
+            // result survives it.
             if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
                 tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
             }
