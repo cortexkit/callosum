@@ -882,7 +882,6 @@ impl CatalogClient {
         control_timeout: Duration,
         connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
     ) -> Result<bool, CatalogClientError> {
-        self.record_scope_capabilities(&[]);
         let capabilities = self
             .server_capabilities_with_connector(control_timeout, connector)
             .await?;
@@ -907,14 +906,14 @@ impl CatalogClient {
         {
             return self.connect().await;
         }
-        self.record_scope_capabilities(&[]);
         let mut stream = self.connect().await?;
         match timeout(CONTROL_TIMEOUT, self.server_capabilities(&mut stream)).await {
             Ok(Ok(capabilities)) => {
                 self.record_scope_capabilities(&capabilities);
                 Ok(stream)
             }
-            // A legacy or unresponsive describe endpoint must not disable catalog.list.
+            // A failed probe isn't a confirmed change in scope support. Keep the
+            // last answer and allow catalog.list on a fresh socket.
             _ => self.connect().await,
         }
     }
@@ -4749,6 +4748,43 @@ pub(crate) mod tests {
         assert_eq!(
             providers["unverified"], None,
             "a declaration must not mint a reserved principal"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_or_failed_scope_describe_keeps_the_last_confirmed_capabilities() {
+        use super::*;
+
+        let client = CatalogClient::new(Path::new("unused-connector"));
+        assert!(client.record_scope_capabilities(&[
+            subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.into(),
+            SCOPE_FEDERATED_V2_CAPABILITY.into(),
+        ]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let check = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_frame(&mut stream).await.unwrap().unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<ClientControlRequest>(&request.body).unwrap(),
+                ClientControlRequest::ServerDescribe { .. }
+            ));
+            assert!(
+                client.supports_call_origin(),
+                "a pending describe is not a downgrade"
+            );
+            let reply =
+                scripted_daemon::reply(FrameType::Error, 0, 0, request.header.corr, b"{}".to_vec());
+            write_frame(&mut stream, &reply).await.unwrap();
+        };
+        let probe = client.federated_scopes_with_connector(CONTROL_TIMEOUT, async {
+            TcpStream::connect(address).await.map_err(io_err)
+        });
+        let (result, ()) = tokio::join!(probe, check);
+        assert!(result.is_err());
+        assert!(
+            client.supports_call_origin(),
+            "a failed describe is not a downgrade"
         );
     }
     /// The delta must be per-counter and must not report a cumulative value as
