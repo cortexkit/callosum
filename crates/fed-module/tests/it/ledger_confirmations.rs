@@ -105,28 +105,23 @@ fn clipping_excludes_dead_ranges_and_preserves_zero_without_a_floor() {
     // An absent expired_floor_seq uses the -1 sentinel in SQLite; it must not exclude seq 0.
     let other = "22222222-2222-4222-8222-222222222222";
     let watermark_only = "33333333-3333-4333-8333-333333333333";
+    // A watermark or confirmed range for an incarnation this server never
+    // admitted anything under writes no ledger state: with no rows there is
+    // nothing to prune, and an admission folds its own watermark in later.
     store
         .ledger_note_confirmed_watermark(PEER, &effect(watermark_only, 10))
         .unwrap();
-    assert_eq!(
-        store
-            .ledger_meta_get(PEER, watermark_only)
-            .unwrap()
-            .unwrap()
-            .high_water_seq,
-        None
-    );
+    assert!(store
+        .ledger_meta_get(PEER, watermark_only)
+        .unwrap()
+        .is_none());
     store
         .ledger_apply_confirmed_ranges(PEER, &[range(watermark_only, 0, 0)])
         .unwrap();
-    assert_eq!(
-        store
-            .ledger_lookup(PEER, &effect(watermark_only, 0))
-            .unwrap(),
-        LedgerAnswer::NotFound {
-            ledger_complete: true
-        }
-    );
+    assert!(store
+        .ledger_meta_get(PEER, watermark_only)
+        .unwrap()
+        .is_none());
     store
         .ledger_admit_typed(
             PEER,
