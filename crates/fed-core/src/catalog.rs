@@ -381,11 +381,15 @@ pub fn translate_snapshot(
     body: &[u8],
     negotiation: CatalogNegotiation,
 ) -> Result<Vec<RemoteModule>, CatalogError> {
-    let doc = strict_json::parse(body).map_err(CatalogError::Json)?;
-    let modules_raw = doc
-        .get("modules")
-        .and_then(Value::as_array)
-        .ok_or(CatalogError::MissingModules)?;
+    // The document is taken apart rather than read: module-authored schemas
+    // are most of a large catalog, and moving them out instead of copying
+    // them keeps one copy of the catalog in memory, not two.
+    let Value::Object(mut root) = strict_json::parse(body).map_err(CatalogError::Json)? else {
+        unreachable!("strict parse guarantees an object");
+    };
+    let Some(Value::Array(modules_raw)) = root.remove("modules") else {
+        return Err(CatalogError::MissingModules);
+    };
 
     // Count ids before surface filtering so an unusable duplicate cannot make
     // another entry with the same id win by position.
@@ -396,13 +400,13 @@ pub fn translate_snapshot(
         .filter_map(|entry| entry.get("module_id").and_then(Value::as_str))
     {
         if !seen_module_ids.insert(module_id) {
-            duplicate_module_ids.insert(module_id);
+            duplicate_module_ids.insert(module_id.to_owned());
         }
     }
     let mut modules = Vec::new();
 
     'module: for entry in modules_raw {
-        let Some(obj) = entry.as_object() else {
+        let Value::Object(mut obj) = entry else {
             log::warn!("catalog: dropping module entry: not an object");
             continue; // non-object module entry: drop module
         };
@@ -410,11 +414,12 @@ pub fn translate_snapshot(
             .get("module_id")
             .and_then(Value::as_str)
             .filter(|id| valid_identifier(id))
+            .map(str::to_owned)
         else {
             log::warn!("catalog: dropping module entry: invalid module_id");
             continue;
         };
-        if duplicate_module_ids.contains(module_id) {
+        if duplicate_module_ids.contains(&module_id) {
             log::warn!("catalog: dropping module {module_id}: duplicate module_id");
             continue;
         }
@@ -436,10 +441,6 @@ pub fn translate_snapshot(
                 .and_then(Value::as_array)
                 .is_some_and(Vec::is_empty);
         let (concurrency, tools) = if (tools_present || concurrency_present) && !empty_tools_alone {
-            let Some(tools_raw) = obj.get("tools").and_then(Value::as_array) else {
-                log::warn!("catalog: dropping module {module_id}: tools is not an array");
-                continue;
-            };
             let Some(concurrency) = obj
                 .get("concurrency")
                 .and_then(Value::as_str)
@@ -448,10 +449,14 @@ pub fn translate_snapshot(
                 log::warn!("catalog: dropping module {module_id}: missing or unknown concurrency");
                 continue; // concurrency is required with the tool surface
             };
+            let Some(Value::Array(tools_raw)) = obj.remove("tools") else {
+                log::warn!("catalog: dropping module {module_id}: tools is not an array");
+                continue;
+            };
             let mut seen_tool_names: HashSet<String> = HashSet::new();
             let mut tools = Vec::new();
             for tool in tools_raw {
-                let Some(tool_obj) = tool.as_object() else {
+                let Value::Object(mut tool_obj) = tool else {
                     continue; // non-object tool: drop tool
                 };
                 let Some(name) = tool_obj.get("name").and_then(Value::as_str) else {
@@ -460,7 +465,8 @@ pub fn translate_snapshot(
                 if !valid_identifier(name) {
                     continue;
                 }
-                if !seen_tool_names.insert(name.to_string()) {
+                let name = name.to_owned();
+                if !seen_tool_names.insert(name.clone()) {
                     log::warn!("catalog: dropping module {module_id}: duplicate tool name {name}");
                     continue 'module;
                 }
@@ -475,9 +481,9 @@ pub fn translate_snapshot(
                     .get("description")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let schema = tool_obj.get("schema").cloned().unwrap_or(json!({}));
+                let schema = tool_obj.remove("schema").unwrap_or(json!({}));
                 tools.push(RemoteTool {
-                    name: name.to_string(),
+                    name,
                     description,
                     execution_mode,
                     schema,
@@ -494,8 +500,8 @@ pub fn translate_snapshot(
         };
 
         let mut operation_delivery = BTreeMap::new();
-        let management = if let Some(raw_management) = obj.get("management") {
-            if let Some(management_obj) = raw_management.as_object() {
+        let management = if let Some(raw_management) = obj.get_mut("management") {
+            if let Some(management_obj) = raw_management.as_object_mut() {
                 if let Some(operations_raw) =
                     management_obj.get("operations").and_then(Value::as_array)
                 {
@@ -569,8 +575,7 @@ pub fn translate_snapshot(
                         Some(ManagementSurface {
                             operations,
                             config_schema: management_obj
-                                .get("config_schema")
-                                .cloned()
+                                .remove("config_schema")
                                 .unwrap_or(json!({})),
                         })
                     }
@@ -590,7 +595,7 @@ pub fn translate_snapshot(
         }
 
         modules.push(RemoteModule {
-            module_id: module_id.to_string(),
+            module_id,
             module_version,
             concurrency,
             tools,
