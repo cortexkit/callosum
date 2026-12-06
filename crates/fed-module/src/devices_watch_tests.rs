@@ -441,6 +441,37 @@ async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn late_devices_watcher_gets_an_immediate_first_notice_then_waits() {
+    let (publish, snapshots) = watch::channel(Some(Ok(serde_json::json!({"version": 1}))));
+    let feed = Arc::new(FeedHandle {
+        snapshots,
+        stop: CancellationToken::new(),
+    });
+    let (send, mut notices) = mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        feed,
+        move |body| std::future::ready(send.send(body).is_ok()),
+        stop.clone().cancelled_owned(),
+        NOTICE_INTERVAL,
+        change_key,
+    ));
+    assert_eq!(next_notice(&mut notices).await["version"], 1);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    publish.send_replace(Some(Ok(serde_json::json!({"version": 2}))));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), notices.recv())
+            .await
+            .is_err(),
+        "the second notice followed the first too soon"
+    );
+    publish.send_replace(Some(Ok(serde_json::json!({"version": 3}))));
+    assert_eq!(next_notice(&mut notices).await["version"], 3);
+    stop.cancel();
+    assert!(matches!(follower.await.unwrap(), HandlerOutcome::Streamed));
+}
+
 /// Every open watch follows one shared inventory reader. Each watch used to
 /// run its own, so three open watches cost three full inventory reads per
 /// interval; now they cost one, and the reader stops when the last watch
