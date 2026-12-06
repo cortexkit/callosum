@@ -27,6 +27,7 @@ use tokio::{
 use crate::{
     coordinator::QUEUE_TIMEOUT,
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
+    origin::Snapshot,
     pending_status_queries, read_epoch_watermark, route_status_reply, ClientCoordinator,
     ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
     ReconcileResult,
@@ -277,9 +278,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
             }
         }
         router.installed = Some(session.clone());
-        if let Some((generation, body)) = router.early_catalog.take() {
+        if let Some(snapshot) = router.early_catalog.take() {
             session
-                .apply_catalog(generation, &body)
+                .publish_catalog(snapshot)
                 .map_err(LeafSessionError::Catalog)?;
         }
 
@@ -379,7 +380,7 @@ struct LeafRouter {
     handle: SessionHandle,
     negotiated: NegotiatedSession,
     pending: PendingStatusQueries,
-    early_catalog: Option<(u64, Vec<u8>)>,
+    early_catalog: Option<Snapshot>,
     installed: Option<OriginSession>,
 }
 
@@ -389,8 +390,9 @@ impl LeafRouter {
         event: Option<SessionEvent>,
         events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
     ) -> Result<(), LeafSessionError> {
-        let frame = match event {
-            Some(SessionEvent::Frame(frame) | SessionEvent::CatalogFrame { frame, .. }) => frame,
+        let (frame, _credit) = match event {
+            Some(SessionEvent::Frame(frame)) => (frame, None),
+            Some(SessionEvent::CatalogFrame { frame, credit }) => (frame, Some(credit)),
             Some(SessionEvent::Closed(_) | SessionEvent::RekeyDue { .. }) | None => {
                 return Err(LeafSessionError::SessionClosed);
             }
@@ -407,18 +409,28 @@ impl LeafRouter {
         };
         match frame.header {
             FedHeader::Catalog { generation } => {
+                let snapshot = match Snapshot::translate(generation, &frame.body, &self.negotiated)
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        self.reject_protocol(error.to_string(), events).await;
+                        return Err(LeafSessionError::Catalog(OriginCallError::InvalidCatalog(
+                            error,
+                        )));
+                    }
+                };
                 if let Some(session) = &self.installed {
                     session
-                        .apply_catalog(generation, &frame.body)
+                        .publish_catalog(snapshot)
                         .map_err(LeafSessionError::Catalog)?;
                 } else if self
                     .early_catalog
                     .as_ref()
-                    .is_none_or(|(last, _)| generation > *last)
+                    .is_none_or(|last| generation > last.generation)
                 {
                     // Snapshots replace one another; retain only the newest while
                     // reconciliation reads replies on this same transport.
-                    self.early_catalog = Some((generation, frame.body));
+                    self.early_catalog = Some(snapshot);
                 }
             }
             FedHeader::CallFrame { .. } => {

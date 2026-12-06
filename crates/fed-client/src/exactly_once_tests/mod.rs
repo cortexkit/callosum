@@ -2418,6 +2418,35 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
 }
 
 #[tokio::test]
+async fn leaf_catalog_checks_class_a_before_freshness_and_sends_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, mut peer, _, _) = gated_leaf_session(&client).await;
+    assert!(session.apply_catalog(10, br#"{"modules":[]}"#).unwrap());
+    let modules = (0..65)
+        .map(|n| {
+            serde_json::json!({"module_id": format!("module-{n}"),
+            "management":{"operations":[{"name":"get", "kind":"query"}]}})
+        })
+        .collect::<Vec<_>>();
+    let body = serde_json::to_vec(&serde_json::json!({"modules": modules})).unwrap();
+    for generation in [9, 11] {
+        assert!(matches!(
+            session.apply_catalog(generation, &body),
+            Err(OriginCallError::InvalidCatalog(_))
+        ));
+        assert_eq!(session.applied_catalog().unwrap().generation, 10);
+    }
+    peer.send(serde_json::json!({"type":"catalog", "generation":9}), &body)
+        .await;
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&reason, Some(CloseReason::PeerBye { code }) if code == "fed_protocol_violation"),
+        "{reason:?}"
+    );
+    assert_eq!(session.applied_catalog().unwrap().generation, 10);
+}
+
+#[tokio::test]
 async fn leaf_rekey_drains_an_admitted_pure_call_before_rotation_bye() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let (local, remote) = leaf_transport().await;

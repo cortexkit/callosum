@@ -549,7 +549,7 @@ pub fn translate_snapshot(
                             operation_delivery.insert(name.to_string(), "watch".to_string());
                         }
                     }
-                    if operations.len() > 256 {
+                    if operations.len() > CLASS_A_OPERATIONS_PER_MODULE {
                         log::warn!(
                             "catalog: dropping module {module_id}: more than 256 operations"
                         );
@@ -593,10 +593,80 @@ pub fn translate_snapshot(
     Ok(modules)
 }
 
+pub const CLASS_A_MODULES_PER_PEER: usize = 64;
+pub const CLASS_A_TOOLS_PER_MODULE: usize = 256;
+pub const CLASS_A_OPERATIONS_PER_MODULE: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogCapViolation {
+    pub dimension: &'static str,
+    pub observed: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for CatalogCapViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "dimension={} observed={} limit={}",
+            self.dimension, self.observed, self.limit
+        )
+    }
+}
+
+/// Check the filtered catalog's module and surface counts against wire limits.
+/// The translator already drops individual modules over the operations cap.
+pub fn validate_class_a(modules: &[RemoteModule]) -> Result<(), CatalogCapViolation> {
+    validate_class_a_counts(
+        modules.len(),
+        modules.iter().map(|module| {
+            (
+                module.tools.len(),
+                module
+                    .management
+                    .as_ref()
+                    .map_or(0, |surface| surface.operations.len()),
+            )
+        }),
+    )
+}
+
+/// Check the wire limits from module and per-module tool and operation counts.
+pub fn validate_class_a_counts(
+    module_count: usize,
+    counts: impl Iterator<Item = (usize, usize)>,
+) -> Result<(), CatalogCapViolation> {
+    if module_count > CLASS_A_MODULES_PER_PEER {
+        return Err(CatalogCapViolation {
+            dimension: "modules_per_peer",
+            observed: module_count,
+            limit: CLASS_A_MODULES_PER_PEER,
+        });
+    }
+    for (tools, operations) in counts {
+        if tools > CLASS_A_TOOLS_PER_MODULE {
+            return Err(CatalogCapViolation {
+                dimension: "tools_per_module",
+                observed: tools,
+                limit: CLASS_A_TOOLS_PER_MODULE,
+            });
+        }
+        if operations > CLASS_A_OPERATIONS_PER_MODULE {
+            return Err(CatalogCapViolation {
+                dimension: "operations_per_module",
+                observed: operations,
+                limit: CLASS_A_OPERATIONS_PER_MODULE,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogError {
     Json(StrictJsonError),
     MissingModules,
+    ClassA(CatalogCapViolation),
 }
 
 impl std::fmt::Display for CatalogError {
@@ -604,6 +674,7 @@ impl std::fmt::Display for CatalogError {
         match self {
             Self::Json(e) => write!(f, "catalog json: {e}"),
             Self::MissingModules => write!(f, "catalog body missing 'modules' array"),
+            Self::ClassA(violation) => write!(f, "catalog exceeds a Class-A limit: {violation}"),
         }
     }
 }

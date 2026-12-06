@@ -9,8 +9,8 @@ use std::{
 
 use fed_core::{
     catalog::{
-        translate_snapshot, CatalogError, CatalogNegotiation, RemoteModule, WireExecutionMode,
-        WireOpKind,
+        translate_snapshot, validate_class_a, CatalogError, CatalogNegotiation, RemoteModule,
+        WireExecutionMode, WireOpKind,
     },
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
     session::{
@@ -275,12 +275,33 @@ impl From<RemoteModule> for ModuleCalls {
     }
 }
 
-struct Snapshot {
-    generation: u64,
+pub(crate) struct Snapshot {
+    pub(crate) generation: u64,
     modules: HashMap<String, ModuleCalls>,
 }
 
 impl Snapshot {
+    pub(crate) fn translate(
+        generation: u64,
+        body: &[u8],
+        negotiated: &NegotiatedSession,
+    ) -> Result<Self, CatalogError> {
+        let modules = translate_snapshot(
+            body,
+            CatalogNegotiation {
+                subscriptions: negotiated.peer_supports_subscriptions(),
+            },
+        )?;
+        validate_class_a(&modules).map_err(CatalogError::ClassA)?;
+        Ok(Self {
+            generation,
+            modules: modules
+                .into_iter()
+                .map(|module| (module.module_id.clone(), module.into()))
+                .collect(),
+        })
+    }
+
     fn applied(&self) -> AppliedCatalog {
         let mut modules = Vec::with_capacity(self.modules.len());
         for (module_id, module) in &self.modules {
@@ -487,7 +508,14 @@ impl OriginSession {
     /// If a snapshot arrives during installation, retain it and apply it on
     /// the returned session; keep routing status replies during installation.
     pub fn apply_catalog(&self, generation: u64, body: &[u8]) -> Result<bool, OriginCallError> {
+        let snapshot = Snapshot::translate(generation, body, &self.origin.negotiated)
+            .map_err(OriginCallError::InvalidCatalog)?;
+        self.publish_catalog(snapshot)
+    }
+
+    pub(crate) fn publish_catalog(&self, snapshot: Snapshot) -> Result<bool, OriginCallError> {
         let wire = &self.origin;
+        let generation = snapshot.generation;
         let mut highwater = wire
             .highwater
             .lock()
@@ -495,20 +523,6 @@ impl OriginSession {
         if highwater.is_some_and(|last| generation <= last) {
             return Ok(false);
         }
-        let modules = translate_snapshot(
-            body,
-            CatalogNegotiation {
-                subscriptions: wire.negotiated.peer_supports_subscriptions(),
-            },
-        )
-        .map_err(OriginCallError::InvalidCatalog)?;
-        let snapshot = Snapshot {
-            generation,
-            modules: modules
-                .into_iter()
-                .map(|module| (module.module_id.clone(), module.into()))
-                .collect(),
-        };
         let mut state = wire
             .state
             .lock()

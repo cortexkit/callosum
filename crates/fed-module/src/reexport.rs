@@ -4,54 +4,21 @@
 //! values, then re-exposes the subset that this build can honestly route through
 //! local subc provider connections.
 
-use fed_core::catalog::RemoteModule;
 use fed_core::catalog::WireOpKind;
+pub(crate) use fed_core::catalog::{validate_class_a, CatalogCapViolation};
+use fed_core::catalog::{validate_class_a_counts, RemoteModule};
+#[cfg(test)]
+pub(crate) use fed_core::catalog::{
+    CLASS_A_MODULES_PER_PEER, CLASS_A_OPERATIONS_PER_MODULE, CLASS_A_TOOLS_PER_MODULE,
+};
 use subc_protocol::manifest::{
     CapabilityDeclarations, Concurrency, ManagementOperation, ModuleManifest, ProviderRole, Tool,
 };
 
 use crate::subc::{to_subc_concurrency, to_subc_execution_mode, to_subc_operation_kind};
 
-pub(crate) const CLASS_A_MODULES_PER_PEER: usize = 64;
-pub(crate) const CLASS_A_TOOLS_PER_MODULE: usize = 256;
-pub(crate) const CLASS_A_OPERATIONS_PER_MODULE: usize = 256;
 pub(crate) const CLASS_B_MANIFEST_BYTES_PER_PEER: usize = 1024 * 1024;
 pub(crate) const CLASS_B_TOTAL_MODULES: usize = 512;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CatalogCapViolation {
-    pub dimension: &'static str,
-    pub observed: usize,
-    pub limit: usize,
-}
-
-impl std::fmt::Display for CatalogCapViolation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "dimension={} observed={} limit={}",
-            self.dimension, self.observed, self.limit
-        )
-    }
-}
-
-// Translation has already dropped modules over the operations cap. Keep the
-// shared count check for outbound snapshots; the remaining receive-side caps
-// bound local daemon provider registrations and each provider's tool surface.
-pub(crate) fn validate_class_a(modules: &[RemoteModule]) -> Result<(), CatalogCapViolation> {
-    validate_class_a_counts(
-        modules.len(),
-        modules.iter().map(|module| {
-            (
-                module.tools.len(),
-                module
-                    .management
-                    .as_ref()
-                    .map_or(0, |surface| surface.operations.len()),
-            )
-        }),
-    )
-}
 
 /// Count the actual outbound operations, including watches that the receive
 /// translator deliberately drops because they cannot be re-exported.
@@ -80,36 +47,6 @@ pub(crate) fn validate_outbound_class_a(
             )
         }),
     )
-}
-
-fn validate_class_a_counts(
-    module_count: usize,
-    counts: impl Iterator<Item = (usize, usize)>,
-) -> Result<(), CatalogCapViolation> {
-    if module_count > CLASS_A_MODULES_PER_PEER {
-        return Err(CatalogCapViolation {
-            dimension: "modules_per_peer",
-            observed: module_count,
-            limit: CLASS_A_MODULES_PER_PEER,
-        });
-    }
-    for (tools, operations) in counts {
-        if tools > CLASS_A_TOOLS_PER_MODULE {
-            return Err(CatalogCapViolation {
-                dimension: "tools_per_module",
-                observed: tools,
-                limit: CLASS_A_TOOLS_PER_MODULE,
-            });
-        }
-        if operations > CLASS_A_OPERATIONS_PER_MODULE {
-            return Err(CatalogCapViolation {
-                dimension: "operations_per_module",
-                observed: operations,
-                limit: CLASS_A_OPERATIONS_PER_MODULE,
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Serialized manifest sizes from the last preflight, kept per peer so a
