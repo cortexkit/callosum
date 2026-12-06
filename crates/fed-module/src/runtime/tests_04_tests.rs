@@ -1790,6 +1790,44 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
+    /// A tombstone is enforced in memory before its store write. The watches
+    /// that hide tombstoned devices (`paired_devices_watch`,
+    /// `remote_providers_watch`) re-read on the pairing signal, and the store
+    /// write raises it only when it succeeds. Publishing the in-memory refusal
+    /// must raise it too, so a failed or refused write is not left to the
+    /// watches' 30-second backstop.
+    #[cfg(test)]
+    #[test]
+    fn publishing_a_transient_tombstone_raises_the_pairing_signal() {
+        let root = temp_dir("transient-tombstone-signal");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let router = AcceptRouter::new(Arc::clone(&store));
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let mut pairing = store.management_signals.subscribe_pairing();
+        pairing.borrow_and_update();
+
+        router.publish_tombstone(peer, Some(3), "enrollment-a");
+        assert!(
+            pairing.has_changed().unwrap(),
+            "a transient supersession tombstone must wake the pairing watches"
+        );
+        pairing.borrow_and_update();
+
+        router.publish_tombstone(peer, None, "");
+        assert!(
+            pairing.has_changed().unwrap(),
+            "a transient permanent tombstone must wake the pairing watches"
+        );
+        pairing.borrow_and_update();
+
+        // Publishing a refusal that is already in force changes nothing a
+        // watch shows.
+        router.publish_tombstone(peer, Some(3), "enrollment-a");
+        assert!(!pairing.has_changed().unwrap());
+        assert!(store.rdv_is_tombstoned(peer).is_ok_and(|durable| !durable));
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
     #[cfg(test)]
     fn accept_queue_router_for_test(
         tag: &str,

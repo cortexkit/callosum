@@ -342,23 +342,31 @@ impl AcceptRouter {
         supersession_generation: Option<u64>,
         enrollment_id: &str,
     ) {
-        let mut tombstones = self
-            .inner
-            .transient_tombstones
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = tombstones.entry(pubkey).or_default();
-        match supersession_generation {
-            Some(generation) => {
-                state
+        let changed = {
+            let mut tombstones = self
+                .inner
+                .transient_tombstones
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = tombstones.entry(pubkey).or_default();
+            match supersession_generation {
+                Some(generation) => state
                     .generations
                     .entry(generation)
                     .or_default()
-                    .insert(enrollment_id.to_string());
+                    .insert(enrollment_id.to_string()),
+                // Missing or malformed capability metadata is a permanent local
+                // refusal. It must not be treated as generation zero.
+                None => !std::mem::replace(&mut state.legacy, true),
             }
-            // Missing or malformed capability metadata is a permanent local
-            // refusal. It must not be treated as generation zero.
-            None => state.legacy = true,
+        };
+        // The paired-device and remote-provider watches hide transiently
+        // tombstoned devices and re-read on the pairing signal. The durable
+        // write that follows raises it only when it succeeds, so raise it here
+        // too: a failed or refused write leaves this in-memory refusal as the
+        // only record, and the watches must not wait for their backstop.
+        if changed {
+            self.inner.store.management_signals.pairing_changed();
         }
     }
 
