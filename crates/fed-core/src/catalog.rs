@@ -427,7 +427,15 @@ pub fn translate_snapshot(
 
         let tools_present = obj.contains_key("tools");
         let concurrency_present = obj.contains_key("concurrency");
-        let (concurrency, tools) = if tools_present || concurrency_present {
+        // An empty `tools` array carries no tool surface (fed-wire §7.1), so
+        // without `concurrency` it is read as no tools at all and any
+        // management surface stands alone.
+        let empty_tools_alone = !concurrency_present
+            && obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty);
+        let (concurrency, tools) = if (tools_present || concurrency_present) && !empty_tools_alone {
             let Some(tools_raw) = obj.get("tools").and_then(Value::as_array) else {
                 log::warn!("catalog: dropping module {module_id}: tools is not an array");
                 continue;
@@ -1455,6 +1463,43 @@ mod tests {
 
         assert!(translate_snapshot(body, CatalogNegotiation::default())
             .expect("catalog with a malformed module still translates")
+            .is_empty());
+    }
+
+    /// An empty `tools` array is no tool surface (fed-wire §7.1), so it needs
+    /// no `concurrency`, and the module's management surface stands alone.
+    #[test]
+    fn empty_tools_without_concurrency_keeps_the_management_surface() {
+        let body = br#"{
+          "modules": [{
+            "module_id": "management_only",
+            "module_version": "1.0.0",
+            "tools": [],
+            "management": {"operations": [{"name": "usage.get", "kind": "query"}]}
+          }]
+        }"#;
+
+        let modules = translate_snapshot(body, CatalogNegotiation::default()).unwrap();
+        assert_eq!(modules.len(), 1);
+        assert!(modules[0].tools.is_empty());
+        assert_eq!(modules[0].concurrency, None);
+        assert_eq!(
+            modules[0].management.as_ref().unwrap().operations[0].name,
+            "usage.get"
+        );
+
+        // An unknown concurrency still drops the module, empty tools or not.
+        let body = br#"{
+          "modules": [{
+            "module_id": "management_only",
+            "module_version": "1.0.0",
+            "concurrency": "unbounded",
+            "tools": [],
+            "management": {"operations": [{"name": "usage.get", "kind": "query"}]}
+          }]
+        }"#;
+        assert!(translate_snapshot(body, CatalogNegotiation::default())
+            .unwrap()
             .is_empty());
     }
 
