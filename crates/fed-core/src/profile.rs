@@ -531,9 +531,72 @@ impl MemberExposureClaims {
 pub fn parse_federation_exposure(
     json: &[u8],
 ) -> Result<FederationExposure, FederationExposureError> {
-    let raw: Vec<RawFederationEntry> =
-        serde_json::from_slice(json).map_err(|e| FederationExposureError::Parse(e.to_string()))?;
-    parse_federation_exposure_entries(raw)
+    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    let mut too_many = false;
+    let decoded = serde::de::DeserializeSeed::deserialize(
+        BoundedEntries {
+            too_many: &mut too_many,
+        },
+        &mut deserializer,
+    )
+    .and_then(|raw| deserializer.end().map(|()| raw));
+    match decoded {
+        Ok(raw) => parse_federation_exposure_entries(raw),
+        Err(_) if too_many => Err(FederationExposureError::TooManyEntries {
+            actual: MAX_EXPOSURE_ENTRIES + 1,
+        }),
+        Err(error) => Err(FederationExposureError::Parse(error.to_string())),
+    }
+}
+
+/// Decodes a `federation_exposure` array one entry at a time and stops at the
+/// first entry past [`MAX_EXPOSURE_ENTRIES`], so an oversized claim is refused
+/// before the rest of it is decoded. That entry is skipped, not decoded, so
+/// the refusal is the count whatever it holds.
+struct BoundedEntries<'a> {
+    /// Set when decoding stopped because the array is over the cap.
+    too_many: &'a mut bool,
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for BoundedEntries<'_> {
+    type Value = Vec<RawFederationEntry>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for BoundedEntries<'_> {
+    type Value = Vec<RawFederationEntry>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a federation_exposure array")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut entries = Vec::new();
+        loop {
+            if entries.len() == MAX_EXPOSURE_ENTRIES {
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    *self.too_many = true;
+                    return Err(serde::de::Error::custom(
+                        "federation_exposure is over its entry cap",
+                    ));
+                }
+                return Ok(entries);
+            }
+            match seq.next_element()? {
+                Some(entry) => entries.push(entry),
+                None => return Ok(entries),
+            }
+        }
+    }
 }
 
 /// Parse the optional `federation_exposure` member from an already decoded A2.
@@ -550,10 +613,17 @@ pub fn parse_federation_exposure_claim(
     let Some(claim) = claim else {
         return Ok(None);
     };
-    if !claim.is_array() {
+    let Some(entries) = claim.as_array() else {
         return Err(FederationExposureError::Parse(
             "federation_exposure claim must be an array".to_string(),
         ));
+    };
+    // The claim is already decoded, so its length is known: refuse an
+    // oversized one before converting any entry.
+    if entries.len() > MAX_EXPOSURE_ENTRIES {
+        return Err(FederationExposureError::TooManyEntries {
+            actual: entries.len(),
+        });
     }
     let raw = Vec::<RawFederationEntry>::deserialize(claim)
         .map_err(|error| FederationExposureError::Parse(error.to_string()))?;
@@ -598,8 +668,9 @@ fn parse_federation_exposure_entries(
     // silently narrowed authority set it believes is complete. That is strictly
     // worse than a refusal and is the failure the bound exists to prevent.
     //
-    // Checked before the loop so an oversized array cannot drive per-entry
-    // validation work.
+    // Both entry points already stop at the first entry past the cap before
+    // decoding the rest; this check keeps the rule in one place for any
+    // caller and before the per-entry validation below.
     if raw.len() > MAX_EXPOSURE_ENTRIES {
         return Err(FederationExposureError::TooManyEntries { actual: raw.len() });
     }
@@ -790,7 +861,8 @@ pub enum FederationExposureError {
     /// The claim carries more entries than the authority bound permits.
     ///
     /// Carries the observed count so the refusal names what it saw rather than
-    /// only that a bound exists.
+    /// only that a bound exists. A claim read from bytes is not decoded past
+    /// the first entry over the cap, so there the count is the cap plus one.
     TooManyEntries {
         actual: usize,
     },
@@ -803,7 +875,7 @@ impl fmt::Display for FederationExposureError {
             Self::ConsumedService { module } => write!(f, "consumed service '{module}' cannot be exposed"),
             Self::TooManyEntries { actual } => write!(
                 f,
-                "federation_exposure has {actual} entries, exceeding {MAX_EXPOSURE_ENTRIES}"
+                "federation_exposure has at least {actual} entries, exceeding {MAX_EXPOSURE_ENTRIES}"
             ),
             Self::EntryHasBothFields {
                 module,
@@ -3278,6 +3350,33 @@ mod tests {
         // present + empty [] is the withdrawal signal (deny-all), a valid shape.
         let set = parse_federation_exposure(b"[]").unwrap();
         assert!(set.is_empty());
+    }
+
+    /// The entry cap bounds decoding, not just validation: the parser stops at
+    /// the first entry past it, so what follows is never decoded. The entry
+    /// after that one is not even a valid entry, and the refusal is still the
+    /// count.
+    #[test]
+    fn federation_exposure_stops_decoding_at_the_first_entry_past_the_cap() {
+        let mut entries: Vec<serde_json::Value> = (0..=MAX_EXPOSURE_ENTRIES)
+            .map(|i| serde_json::json!({"module": "m", "tool": format!("t{i}")}))
+            .collect();
+        entries.push(serde_json::json!({"not_an_entry": true}));
+        let bytes = serde_json::to_vec(&entries).unwrap();
+        assert_eq!(
+            parse_federation_exposure(&bytes),
+            Err(FederationExposureError::TooManyEntries {
+                actual: MAX_EXPOSURE_ENTRIES + 1
+            })
+        );
+
+        // Within the cap, the same malformed entry is decoded and refused.
+        let mut within_cap: Vec<serde_json::Value> = entries[..MAX_EXPOSURE_ENTRIES - 1].to_vec();
+        within_cap.push(serde_json::json!({"not_an_entry": true}));
+        assert!(matches!(
+            parse_federation_exposure(&serde_json::to_vec(&within_cap).unwrap()),
+            Err(FederationExposureError::Parse(_))
+        ));
     }
 
     #[test]
