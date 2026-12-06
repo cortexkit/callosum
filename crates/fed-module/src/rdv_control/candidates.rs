@@ -1114,6 +1114,20 @@ impl InterfaceCache {
         self.last = Some((cheap, table.clone(), route.clone(), deadline));
         (table, route)
     }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_with_live_inventory_route(
+        &mut self,
+        now: Instant,
+        cheap: Vec<InterfaceRecord>,
+        inspect: impl FnOnce() -> (InterfaceTable, Option<String>, bool),
+        route_lookup: impl FnOnce(&[InterfaceRecord]) -> Option<String>,
+    ) -> (InterfaceTable, Option<String>) {
+        let (table, _) = self.refresh(now, cheap, inspect);
+        // Policy rules and metrics can change while the interface records stay identical.
+        let route = route_lookup(&table.interfaces);
+        (table, route)
+    }
 }
 
 #[test]
@@ -1154,6 +1168,48 @@ fn interface_cache_inspects_only_on_change_or_rescue_deadline() {
     assert_eq!(updated.default_interface, "changed");
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_inventory_route_refreshes_with_unchanged_address_records() {
+    let mut cache = InterfaceCache::default();
+    let now = Instant::now();
+    let records = [("first", 1), ("second", 2)]
+        .map(|(name, index)| InterfaceRecord {
+            name: name.into(),
+            index,
+            addresses: Vec::new(),
+            ipv4_subnets: Vec::new(),
+            ipv6_subnets: Vec::new(),
+            deprecated_addresses: HashSet::new(),
+            temporary_addresses: HashSet::new(),
+        })
+        .to_vec();
+    let (first_table, first_route) = cache.refresh_with_live_inventory_route(
+        now,
+        records.clone(),
+        || {
+            (
+                InterfaceTable {
+                    default_interface: "advertisement".into(),
+                    interfaces: records.clone(),
+                },
+                None,
+                true,
+            )
+        },
+        |interfaces| Some(interfaces[0].name.clone()),
+    );
+    let (second_table, second_route) = cache.refresh_with_live_inventory_route(
+        now + CANDIDATE_REFRESH_INTERVAL,
+        records,
+        || panic!("a route-only change must reuse the address records"),
+        |interfaces| Some(interfaces[1].name.clone()),
+    );
+    assert_eq!(first_table, second_table);
+    assert_eq!(first_route.as_deref(), Some("first"));
+    assert_eq!(second_route.as_deref(), Some("second"));
+}
+
 fn local_candidate_advertisement(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
@@ -1175,7 +1231,8 @@ fn local_candidate_advertisement(
         let readable = flags.is_ok();
         (interface_records(interfaces.clone(), flags), readable)
     };
-    let (table, default_interface) = cache.refresh(Instant::now(), cheap.clone(), || {
+    let snapshot = cheap.clone();
+    let inspect = || {
         #[cfg(target_os = "macos")]
         let (records, flags_readable) = {
             let flags = ipv6_address_flags_by_interface(&interfaces);
@@ -1184,6 +1241,9 @@ fn local_candidate_advertisement(
         };
         #[cfg(not(target_os = "macos"))]
         let records = cheap;
+        #[cfg(target_os = "linux")]
+        let default_interface = None;
+        #[cfg(not(target_os = "linux"))]
         let default_interface = default_route::interface_name(&records);
         let table = InterfaceTable {
             default_interface: default_net::get_default_interface()
@@ -1192,7 +1252,16 @@ fn local_candidate_advertisement(
             interfaces: records,
         };
         (table, default_interface, flags_readable)
-    });
+    };
+    #[cfg(target_os = "linux")]
+    let (table, default_interface) = cache.refresh_with_live_inventory_route(
+        Instant::now(),
+        snapshot,
+        inspect,
+        default_route::interface_name,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (table, default_interface) = cache.refresh(Instant::now(), snapshot, inspect);
     publish_private_subnets(own_private_subnets(), &table);
     // Keep the route-table preference separate from the existing advertisement
     // ranking hint so this display change cannot reorder cloud or mDNS data.
