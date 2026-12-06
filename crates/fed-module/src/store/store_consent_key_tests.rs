@@ -265,6 +265,8 @@ fn device_access_migrates_old_off_rows_and_imports_old_trust_documents() {
         undo_paired_device_schema_fixture(conn)?;
         conn.execute_batch("DROP TABLE device_access_choices; DROP TABLE device_access_revisions;
             DROP TABLE device_access_replays;
+            DROP INDEX fed_enrollment_seal_intent_challenge;
+            ALTER TABLE fed_enrollment_seal_intent DROP COLUMN challenge_id;
             DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 80;")?;
         conn.execute_batch(MIGRATIONS.iter().find(|migration| migration.version == DECLARED_OPERATION_OFF_SCHEMA).unwrap().statements)?;
         conn.execute("INSERT INTO declared_operation_off VALUES (?1, 'quota', 'management', 'usage.get')", [phone.to_hex()])?;
